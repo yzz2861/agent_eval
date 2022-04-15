@@ -1,0 +1,510 @@
+Version: 1.0.33
+
+yarp-print: print deleted values correctly when dealing with truncated hives, print remnant value data (having no corresponding deleted key value).
+RegistryRecover: handle remnant value data.
+
+---
+
+Version: 1.0.32
+
+yarp-print: optimize the memory usage when dealing with deleted values and truncated hives.
+New module: RegistryUnicode.
+Registry, RegistryFuse: refactor the code to use a new uppercase function when validating the hive.
+Minor changes.
+
+---
+
+Version: 1.0.31
+
+Registry: use uppercase strings for case-insensitive comparison.
+Minor changes.
+
+---
+
+Version: 1.0.30
+
+RegistryFile: define a flag for the layered keys feature.
+RegistryRecords: define flags for the layered key bit fields.
+Registry: add methods to work with layered keys and their hives.
+RegistryLive: add a warning about hives in containers.
+yarp-print: add support for the layered key bit fields.
+Minor changes.
+
+---
+
+Version: 1.0.29
+
+RegistryCarve: add support for carving transaction log entries.
+RegistryFile: add a function to rebuild transaction log entries to a dummy transaction log file.
+yarp-carver: add an option to carve transaction log entries.
+yarp-print: add support for extracting data from transaction log files alone (without primary files).
+Minor changes.
+
+This is going to be the last release compatible with Python 2 (with incompatible features explicitly marked in the code).
+Future versions will not be tested against Python 2.7.
+
+---
+
+Version: 1.0.28
+
+RegistryCarve: add the 'carve_deep' method (MemoryCarver).
+Registry: add classes to work with standalone key nodes and key values, add the role for Syscache hives.
+yarp-memcarver: if requested, search for individual (leaked) registry keys and values.
+
+---
+
+Version: 1.0.27
+
+RegistryFile: handle an OSError exception during the seek operation.
+
+---
+
+Version: 1.0.26
+
+RegistrySqlite: expose the serialization timestamp (if present).
+Minor changes.
+
+---
+
+Version: 1.0.25
+
+Registry, RegistryFile: expose fields set by the offreg.dll library.
+yarp-print: print the serialization timestamp (if present).
+
+---
+
+Version: 1.0.24
+
+RegistryHelpers: improve the speed of the LZNT1 decompression function, use the Cython implementation of some functions (if available).
+New module: CyXpress.
+Migrate the setup script to the setuptools library.
+Minor changes.
+
+---
+
+Version: 1.0.23
+
+RegistryCarve: if requested, recover partial (remnant) compressed memory pages.
+yarp-memcarver: always recover partial (remnant) compressed memory pages.
+Minor changes.
+
+---
+
+Version: 1.0.22
+
+RegistryHelpers: add functions to work with compressed data (plain LZ77 and LZ77+Huffman).
+RegistryCarve: implement the carver to deal with memory images.
+New tool: yarp-memcarver.
+Minor changes.
+
+---
+
+Version: 1.0.21
+
+RegistryCarve: report a margin of each registry fragment (if requested).
+RegistryFile: add a function to rebuild a margin of a registry fragment to a new hive bin.
+yarp-carver: rebuild a registry fragment if it contains a margin (if requested).
+
+---
+
+Version: 1.0.20
+
+RegistryFile: handle truncated remnant log entries.
+yarp-timeline: change the message about remnant log entries.
+
+---
+
+Version: 1.0.19
+
+RegistryLive: fix the read() behaviour when the size is set to zero (NTFileLikeObject), minor changes.
+
+---
+
+Version: 1.0.18
+
+yarp-timeline: add the JSONL output.
+RegistrySqlite: yield values of a key in the original order (if requested), add the 'subkeys_with_name' method (YarpDB).
+New module: RegistryLive (Windows only).
+
+---
+
+Version: 1.0.17
+
+RegistryFile: add functions to extract remnant data from transaction log files.
+RegistryHelpers: add functions to work with security descriptors.
+RegistrySqlite: handle information about owners of keys.
+yarp-print: print owners for keys.
+yarp-timeline: handle remnant log entries from transaction log files.
+Minor changes.
+
+---
+
+Version: 1.0.16
+
+RegistryFile: minor changes.
+
+---
+
+Version: 1.0.15
+
+RegistrySqlite: recover deleted data from the slack space when parsing a truncated hive.
+
+---
+
+Version: 1.0.14
+
+Registry: add a function to guess the role of a hive, minor changes.
+
+---
+
+Version: 1.0.13
+
+RegistryHelpers: add functions to work with data attribute records (NTFS).
+RegistryCarve: implement the NTFS-aware carver.
+yarp-carver: if NTFS volume offsets were given, run the NTFS-aware carver.
+
+---
+
+Version: 1.0.12
+
+Registry: collect the slack space when parsing a truncated hive.
+
+---
+
+Version: 1.0.11
+
+Minor changes (documentation).
+
+---
+
+Version: 1.0.10
+
+Minor changes.
+
+---
+
+Version: 1.0.9
+
+RegistryCarve: add the incremental reconstruction mode.
+
+---
+
+Version: 1.0.8
+
+RegistryHelpers: improve the processing of bogus compressed data.
+
+---
+
+Version: 1.0.7
+
+RegistryCarve: add the HiveReconstructor class to carve and reconstruct fragmented hives, add the progress callbacks.
+yarp-carver: reconstruct fragmented hives, print the current progress.
+
+---
+
+Version: 1.0.6
+
+Registry, RegistrySqlite: handle an invalid reference to a parent key when parsing a truncated hive.
+RegistrySqlite: rename the 'values_deleted' method (YarpDB) to 'values_unassociated', clarify the docstring.
+Minor changes.
+
+---
+
+Version: 1.0.5
+
+RegistryCarve: improve the tracking of compressed hive bins from primary files when dealing with registry fragments.
+Minor changes.
+
+---
+
+Version: 1.0.4
+
+yarp-print, RegistrySqlite, RegistryRecover: improve the processing of cells in a truncated hive bin (resolve the ReadException bug).
+
+---
+
+Version: 1.0.3
+
+RegistryFile: improve the processing of cells in a truncated hive bin (when parsing a truncated hive).
+
+---
+
+Version: 1.0.2
+
+RegistryRecover: yield deleted records from free cells in the sorted order, minor changes.
+RegistryCarve: minor changes.
+
+---
+
+Version: 1.0.1
+
+RegistryFile: yield cells in a truncated hive in the sorted order, improve the recovery process.
+yarp-timeline: handle truncated hives and registry fragments.
+yarp-print: clarify the help message, handle registry fragments.
+
+---
+
+Version: 1.0.0
+
+Stable release.
+
+RegistryFuse: handle illegal characters in Unicode strings #2.
+RegistryFile: handle the old cell format in registry fragments.
+RegistrySqlite: mark registry fragments as rebuilt hives in a database, open existing databases without primary files, minor changes.
+yarp-print: handle truncated dirty hives.
+
+---
+
+Version: 1.0.0-beta39
+
+RegistryCarve, RegistryHelpers: improve the compressed data (LZNT1) recovery.
+
+---
+
+Version: 1.0.0-beta38
+
+Registry: tolerate truncated cell data in truncated hives.
+RegistryHelpers: add functions to work with the LZNT1 compression (NTFS).
+RegistryCarve: recover compressed data (LZNT1), minor changes.
+yarp-carver: always recover compressed data (LZNT1).
+
+---
+
+Version: 1.0.0-beta37
+
+RegistryCarve: recover registry fragments, minor changes.
+RegistryFile: add a function to work with registry fragments.
+RegistrySqlite: handle registry fragments.
+yarp-carver: always recover registry fragments.
+
+---
+
+Version: 1.0.0-beta36
+
+Minor changes.
+
+---
+
+Version: 1.0.0-beta35
+
+Minor changes.
+
+---
+
+Version: 1.0.0-beta34
+
+RegistryFuse: handle illegal characters in Unicode strings.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta33
+
+yarp-timeline: increase the speed of building a timeline.
+RegistrySqlite: allow multiple threads to use a connection.
+
+---
+
+Version: 1.0.0-beta32
+
+Registry: handle illegal characters in Unicode strings #2.
+
+---
+
+Version: 1.0.0-beta31
+
+RegistrySqlite: tolerate errors in associated deleted values.
+
+---
+
+Version: 1.0.0-beta30
+
+Registry: handle illegal characters in Unicode strings.
+RegistrySqlite: add the hive truncation status to a database.
+RegistryRecover: adjust the validation checks.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta29
+
+RegistrySqlite: resolve the AttributeError bug.
+
+---
+
+Version: 1.0.0-beta28
+
+RegistrySqlite: add the hive recovery status to a database.
+
+---
+
+Version: 1.0.0-beta27
+
+RegistrySqlite: handle reallocated deleted value data.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta26
+
+RegistrySqlite: several improvements.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta25
+
+Registry, RegistrySqlite: handle reallocated deleted values.
+RegistrySqlite: resolve the StopIteration leak.
+
+---
+
+Version: 1.0.0-beta24
+
+RegistrySqlite: resolve the TypeError bug #2.
+
+---
+
+Version: 1.0.0-beta23
+
+RegistrySqlite: resolve the TypeError bug.
+
+---
+
+Version: 1.0.0-beta22
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta21
+
+New module: RegistrySqlite.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta20
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta19
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta18
+
+RegistryFuse: handle the statfs() call.
+Registry, RegistryRecords: expose associated deleted values.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta17
+
+RegistryFuse: expose class names and data types using the xattr.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta16
+
+Registry: collect the data slack when parsing a value.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta15
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta14
+
+Registry: add proper checks for keys and values in truncated hives.
+
+---
+
+Version: 1.0.0-beta13
+
+RegistryRecover: validate the data offset of a deleted value.
+
+---
+
+Version: 1.0.0-beta12
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta11
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta10
+
+RegistryFuse: resolve the predefined handle bug.
+
+---
+
+Version: 1.0.0-beta9
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta8
+
+RegistryRecover: handle invalid timestamps.
+RegistryFuse: add a cache, fix error codes.
+
+---
+
+Version: 1.0.0-beta7
+
+RegistryFuse: work around invalid timestamps.
+
+---
+
+Version: 1.0.0-beta6
+
+RegistryFuse: resolve the EINVAL bug.
+
+---
+
+Version: 1.0.0-beta5
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta4
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta3
+
+New module: RegistryFuse.
+New tool: yarp-mount.
+Minor changes.
+
+---
+
+Version: 1.0.0-beta2
+
+Minor update.
+
+---
+
+Version: 1.0.0-beta1
+
+Initial release (beta).
