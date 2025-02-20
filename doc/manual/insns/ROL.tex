@@ -1,0 +1,9 @@
+\begin{instruction}{ROL}{Rotate Left}
+  \begin{encoding}
+    \mnemonic & \op{5}{00100} & \reg{d} & \reg{a} & \op{2}{01} & \reg{b} \\
+  \end{encoding}
+  \assembly{\mnemonic{} Rd, Ra, Rb}
+  \purpose{To perform a left rotate of a 16-bit integer in a register by a variable bit amount.}
+  \input{shift-restrictions.tex}
+  \begin{operation}\aluRR{\string{opA[15-opB:0], opA[15:16-opB]\string}}\wb\flagZS\end{operation}
+\end{instruction}

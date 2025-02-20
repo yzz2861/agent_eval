@@ -1,0 +1,15 @@
+\begin{instruction}{MOVI}{Move Immediate}
+  \begin{encoding*}{short}
+    \mnemonic & \op{5}{10000} & \reg{d} & \imm{8} \\
+  \end{encoding*}
+  \begin{encoding*}{long}
+    \exti
+    \mnemonic & \op{5}{10000} & \reg{d} & \imm{8} \\
+  \end{encoding*}
+  \assembly{\mnemonic{} Rd, imm}
+  \purpose{To load a register with a constant.}
+  \restrictions{If the long form is used, and \texttt{imm8[7:3]} are non-zero, the behavior is \unpredictable.}
+\begin{operation}\imm{8}
+mem[W+Rd] ← imm
+\end{operation}
+\end{instruction}

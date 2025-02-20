@@ -1,0 +1,16 @@
+\begin{instruction}{JAL}{Jump and Link}
+  \begin{encoding*}{short}
+    \mnemonic & \op{5}{10101} & \reg{d} & \off{8} \\
+  \end{encoding*}
+  \begin{encoding*}{long}
+    \exti
+    \mnemonic & \op{5}{10101} & \reg{d} & \off{8} \\
+  \end{encoding*}
+  \assembly{\mnemonic{} Rd, label}
+  \purpose{To transfer control to a subroutine.}
+  \input{off8-restrictions.tex}
+\begin{operation}\off{8}
+mem[W+Rd] ← PC + 1
+PC ← PC + 1 + off
+\end{operation}
+\end{instruction}

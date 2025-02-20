@@ -1,0 +1,200 @@
+\def←{$\leftarrow$}
+
+\newcommand{\insnref}[1]{\hyperref[insn:#1]{\texttt{#1}}}
+
+\newenvironment{instruction}[2]{
+  \subsection[#1 (#2)]{#1 \hfill #2}
+  \label{insn:#1}
+  \vspace{0.5cm}
+
+  \newcommand{\mnemonic}{\texttt{#1}{}}
+
+  \newcommand{\field}[1]{\par\textbf{##1:}\par}
+  \newcommand{\fieldindent}[2]{\field{##1}\begin{adjustwidth}{10pt}{0pt}##2\end{adjustwidth}}
+
+  \newenvironment{encoding}[1][Encoding]{
+    \newcommand{\bits}[2]{\multicolumn{####1}{c|}{####2}}
+    \newcommand{\op}[2]{\bits{####1}{\texttt{####2}}}
+    \newcommand{\opx}[2]{\bits{####1}{####2}}
+    \newcommand{\reg}[1]{\bits{3}{R####1}}
+    \newcommand{\imm}[1]{\bits{####1}{imm####1}}
+    \newcommand{\off}[1]{\bits{####1}{off####1}}
+    \newcommand{\exti}{\texttt{EXTI} & \op{3}{110} & \bits{13}{ext13} \\ \cline{2-17}}
+
+    \field{##1}
+    \begin{adjustwidth}{10pt}{0pt}
+    \begin{tabular}{R{2cm}|*{16}{c|}}
+    \cline{2-17}
+    & F & E & D & C & B & A & 9 & 8 & 7 & 6 & 5 & 4 & 3 & 2 & 1 & 0 \\
+    \cline{2-17}
+  }{
+    \cline{2-17}
+    \end{tabular}
+    \end{adjustwidth}
+  }
+  \newenvironment{encoding*}[1]{
+    \begin{encoding}[Encoding (##1 form)]
+  }{
+    \end{encoding}
+  }
+
+  \newcommand{\assembly}[1]{\fieldindent{Assembly}{\texttt{##1}}}
+
+  \newcommand{\purpose}[1]{\fieldindent{Purpose}{##1}}
+
+  % Restrictions often include \unpredictable, which tends to mess with line break algorithm,
+  % so we turn off hyphenation for these paragraphs with \raggedright.
+  \newcommand{\restrictions}[1]{\fieldindent{Restrictions}{\raggedright##1}}
+
+  \newenvironment{operation}{
+    \newcommand{\K}[1]{\textbf{####1}}
+
+    \newcommand{\aluRR}[1]{\begin{alltt}
+    opA ← mem[W+Ra]\\
+    opB ← mem[W+Rb]\\
+    res ← ####1
+    \end{alltt}}
+
+    \newcommand{\aluRI}[2]{
+    \begin{alltt}
+    opA ← mem[W+Ra]\\
+    \K{if} (has\_ext13)\\
+    \K{then} opB ← \string{ext13, imm3\string}\\
+    \K{else} opB ← decode\_imm\_####1(imm3)\\
+    res ← ####2
+    \end{alltt}}
+
+    \newcommand{\wb}{mem[W+Rd] ← res}
+
+    \newcommand{\flagZS}{\begin{alltt}
+    Z ← res[15:0] = 0\\
+    S ← res[15]\\
+    C ← \undefined\\
+    V ← \undefined
+    \end{alltt}}
+
+    \newcommand{\flagZSCV}{\begin{alltt}
+    Z ← res[15:0] = 0\\
+    S ← res[15]\\
+    C ← res[16]\\
+    V ← (opA[15] = opB[15]) \K{and} (opA[15] <> res[15])
+    \end{alltt}}
+
+    \newcommand{\flagZSBV}{\begin{alltt}
+    Z ← res[15:0] = 0\\
+    S ← res[15]\\
+    C ← res[16]\\
+    V ← (opA[15] = \K{not} opB[15]) \K{and} (opA[15] <> res[15])
+    \end{alltt}}
+
+    \newcommand{\imm}[1]{\begin{alltt}
+    \K{if} (has\_ext13)\\
+    \K{then} imm ← \string{ext13, imm{####1}[2:0]\string}\\
+    \K{else} imm ← sign\_extend\_16(imm{####1})
+    \end{alltt}}
+
+    \newcommand{\off}[1]{\begin{alltt}
+    \K{if} (has\_ext13)\\
+    \K{then} off ← \string{ext13, off{####1}[2:0]\string}\\
+    \K{else} off ← sign\_extend\_16(off{####1})
+    \end{alltt}}
+
+    \newcommand{\jump}[1]{\begin{alltt}
+    \K{if} (####1)\\
+    \K{then} PC ← PC + 1 + off\\
+    \K{else} PC ← PC + 1
+    \end{alltt}}
+
+    \field{Operation}
+    \begin{adjustwidth}{10pt}{0pt}
+    \begin{alltt}%
+  }{%
+    \end{alltt}
+    \end{adjustwidth}
+  }
+
+  \newenvironment{remarks}{
+    \field{Remarks}
+    \begin{adjustwidth}{10pt}{0pt}
+  }{
+    \end{adjustwidth}
+  }
+}{
+  \pagebreak
+}
+
+\input{ADC.tex}
+\input{ADCI.tex}
+\input{ADD.tex}
+\input{ADDI.tex}
+\input{ADJW.tex}
+\input{AND.tex}
+\input{ANDI.tex}
+\input{BC.tex}
+\input{BC0.tex}
+\input{BC1.tex}
+\input{BEQ.tex} % alias
+\input{BGES.tex}
+\input{BGEU.tex} % alias
+\input{BGTS.tex}
+\input{BGTU.tex}
+\input{BLES.tex}
+\input{BLEU.tex}
+\input{BLTS.tex}
+\input{BLTU.tex} % alias
+\input{BNC.tex}
+\input{BNE.tex} % alias
+\input{BNS.tex}
+\input{BNV.tex}
+\input{BNZ.tex}
+\input{BS.tex}
+\input{BS0.tex}
+\input{BS1.tex}
+\input{BV.tex}
+\input{BV0.tex}
+\input{BV1.tex}
+\input{BZ.tex}
+\input{BZ0.tex}
+\input{BZ1.tex}
+\input{CMP.tex}
+\input{CMPI.tex}
+\input{EXTI.tex}
+\input{J.tex}
+\input{JAL.tex}
+\input{JR.tex}
+\input{JRAL.tex}
+\input{JST.tex}
+\input{JVT.tex}
+\input{LD.tex}
+\input{LDR.tex}
+\input{LDW.tex}
+\input{LDX.tex}
+\input{LDXA.tex}
+\input{MOV.tex} % pseudo
+\input{MOVI.tex}
+\input{MOVR.tex}
+\input{NOP.tex}
+\input{OR.tex}
+\input{ORI.tex}
+\input{ROL.tex}
+\input{ROLI.tex}
+\input{RORI.tex} % pseudo
+\input{SBC.tex}
+\input{SBCI.tex}
+\input{SLL.tex}
+\input{SLLI.tex}
+\input{SRA.tex}
+\input{SRAI.tex}
+\input{SRL.tex}
+\input{SRLI.tex}
+\input{ST.tex}
+\input{STR.tex}
+\input{STW.tex}
+\input{STX.tex}
+\input{STXA.tex}
+\input{SUB.tex}
+\input{SUBI.tex}
+\input{XCHG.tex} % pseudo
+\input{XCHW.tex}
+\input{XOR.tex}
+\input{XORI.tex}

@@ -1,0 +1,17 @@
+\begin{instruction}{LDX}{Load External}
+  \begin{encoding*}{short}
+    \mnemonic & \op{5}{01100} & \reg{d} & \reg{a} & \off{5} \\
+  \end{encoding*}
+  \begin{encoding*}{long}
+    \exti
+    \mnemonic & \op{5}{01100} & \reg{d} & \reg{a} & \off{5} \\
+  \end{encoding*}
+  \assembly{\mnemonic{} Rd, Ra, off}
+  \purpose{To complete a load cycle on external bus at a variable address, with a constant offset.}
+  \input{off5-restrictions.tex}
+\begin{operation}\off{5}
+addr ← mem[W+Ra] + off
+data ← ext[addr]
+mem[W+Rd] ← data
+\end{operation}
+\end{instruction}
