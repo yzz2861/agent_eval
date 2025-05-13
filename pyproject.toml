@@ -1,0 +1,69 @@
+[tool.pdm.version]
+source = "scm"
+version_format = "pdm_build:format_version"
+
+[project]
+dynamic = ["version"]
+
+name = "naps"
+description = "naps - The Relaxed Amaranth Packages Collection"
+authors = [
+    {name = "Robin Heinemann", email = "robin.ole.heinemann+naps@gmail.com"},
+    {name = "Jaro Habiger", email = "jarohabiger@googlemail.com"},
+]
+dependencies = [
+    "amaranth==0.5.5",
+    "amaranth-boards @ git+https://github.com/amaranth-lang/amaranth-boards@c26a72e59c786b38e0e989ae64c6c2560ca7c29c",
+    "huffman",
+    "paramiko",
+]
+requires-python = ">=3.11"
+readme = "README.rst"
+license = {file = "LICENSE"}
+keywords = ["amaranth apertus fpga gateware video camera"]
+
+[project.urls]
+Homepage = "https://github.com/apertus-open-source-cinema/naps"
+Documentation = "https://apertus-open-source-cinema.github.io/naps/"
+"Bug Tracker" = "https://github.com/apertus-open-source-cinema/naps/issues"
+
+[project.optional-dependencies]
+publish = [
+    "twine>=4.0.2",
+]
+[tool.pdm.dev-dependencies]
+test = [
+    "PiDNG",
+    "bitarray",
+    "imageio>=2.16.2",
+    "matplotlib",
+    "numba",
+    "numpy",
+    "psutil",
+    "pytest",
+    "pytest-github-actions-annotate-failures",
+    "pytest-pycharm",
+    "pytest-xdist",
+    "rawpy",
+    "scipy",
+]
+doc = [
+    "sphinx<9",
+    "sphinx_rtd_theme",
+]
+
+[build-system]
+requires = ["pdm-backend"]
+build-backend = "pdm.backend"
+
+[tool.pdm.build]
+excludes = ["**/.sim_results"]
+
+[tool.pdm.scripts]
+test = "pytest"
+
+[tool.pytest.ini_options]
+python_files = ["*_test.py"]
+addopts = ["-n", "auto" ]
+testpaths = ["naps", "applets"]
+filterwarnings = ["ignore::cryptography.utils.CryptographyDeprecationWarning"]

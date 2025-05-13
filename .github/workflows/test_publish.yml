@@ -1,0 +1,98 @@
+name: python testsuite and deploy
+on: [push, pull_request]
+jobs:
+  run_testsuite:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      - name: Setup PDM
+        uses: pdm-project/setup-pdm@v3
+        with:
+          python-version: '3.11'
+      - uses: YosysHQ/setup-oss-cad-suite@v3
+      - name: Install dependencies
+        run: pdm install -G test
+      - name: Run test suite
+        run:
+          pdm test
+
+  publish_pypi:
+    if: github.ref == 'refs/heads/main'
+    needs:
+      - run_testsuite
+      - publish_docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+        with:
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      - name: Setup PDM
+        uses: pdm-project/setup-pdm@v3
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: |
+          pdm install -G publish
+      - name: Build package
+        env:
+          DOC_SHA: ${{ needs.publish_docs.outputs.doc_sha }}
+        run: |
+          pdm build
+      - name: Upload to pypi
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
+          TWINE_NON_INTERACTIVE: 1
+        run: |
+          pdm run twine upload dist/naps*
+      - name: upload
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+            name: sdist
+            path: dist/*
+
+  publish_docs:
+    if: github.ref == 'refs/heads/main'
+    needs: run_testsuite
+    runs-on: ubuntu-latest
+    outputs:
+      doc_sha: ${{ steps.pages.outputs.dst_sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+      - name: Setup PDM
+        uses: pdm-project/setup-pdm@v3
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: |
+          pdm install -G doc
+      - name: Build docs
+        run: |
+          pdm run sphinx-build doc/ doc/_build/ --keep-going
+      - name: Deploy
+        id: pages
+        uses: peaceiris/actions-gh-pages@7e55c73ee896b01b8b8668370794b96f1bc9c759 #514
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: ./doc/_build
+          allow_empty_commit: true
+      - name: Update docs server
+        run: |
+          curl ${{ secrets.DOCS_UPDATE_HOOK }}
