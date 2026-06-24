@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.Python
+env/
+venv/
+.venv/
+pip-wheel-metadata/
+
+# LiteDB runtime data
+litedb/data/
+*.wal
+*.sst
+*.db
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+# distributed cluster runtime data
+litedb-python/_cluster_data/
+_cluster_data/
+
+# build / tool caches
+litedb-java/out/
+litedb-java/target/
+*.class
+litedb-java/sources.txt
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
