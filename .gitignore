@@ -1,0 +1,16 @@
+# Database files
+*.db
+*.idx
+*.log
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+# Checkpoint temp files
+*.tmp
+
+# Tooling
+.pytest_cache/
+.venv/
+venv/
