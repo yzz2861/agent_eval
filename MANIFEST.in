@@ -1,0 +1,10 @@
+graft docs
+graft examples
+graft lib
+graft lib1
+graft lmdb
+graft tests
+include ChangeLog
+include LICENSE
+prune docs/_build
+prune lmdb/__pycache__
