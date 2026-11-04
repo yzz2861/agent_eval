@@ -1,0 +1,133 @@
+# See PyRTL's release documentation in docs/release/README.md
+#
+# This file configures PyRTL's distribution archives, which are built and
+# uploaded to PyPI with GitHub actions.
+#
+# This configuration is roughly based on the "Packaging Python Projects"
+# tutorial at
+# https://packaging.python.org/en/latest/tutorials/packaging-projects/
+
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pyrtl"
+# hatch-vcs determines the version number from the latest git tag.
+dynamic = ["version"]
+authors = [
+  {name="Timothy Sherwood", email="sherwood@cs.ucsb.edu"},
+  {name="John Clow"},
+  {name="UCSBarchlab"},
+]
+description = "RTL-level Hardware Design and Simulation Toolkit"
+readme = "README.md"
+license = {file = "LICENSE.md"}
+requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: BSD License",
+    "Natural Language :: English",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: System :: Hardware",
+]
+dependencies = []
+
+[project.optional-dependencies]
+# Required by `input_from_blif`.
+blif = ["pyparsing"]
+# Required by `block_to_svg`.
+svg = ["graphviz"]
+
+[project.urls]
+Homepage = "http://ucsbarchlab.github.io/PyRTL/"
+GitHub = "https://github.com/UCSBarchlab/PyRTL"
+Documentation = "https://pyrtl.readthedocs.io/"
+Changelog = "https://github.com/UCSBarchlab/PyRTL/blob/development/CHANGELOG.md"
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.ruff]
+exclude = ["*.ipynb", "docs/_build", "www/_build"]
+
+[tool.ruff.lint]
+# See https://docs.astral.sh/ruff/rules/
+select = [
+    # pycodestyle
+    "E", "W",
+    # Pyflakes
+    "F",
+     # pyupgrade
+    "UP",
+    # flake8-bugbear
+    "B",
+    # flake8-comprehensions
+    "C4",
+    # flake8-errmsg
+    "EM",
+    # flake8-future-annotations
+    "FA",
+    # flake8-return
+    "RET",
+    # flake8-simplify
+    "SIM",
+    # flake8-unused-arguments
+    "ARG",
+    # flynt
+    "FLY",
+    # isort
+    "I",
+    # pylint
+    "PLE", "PLW", "PLC",
+    # refurb
+    "FURB",
+    # ruff-specific checks
+    "RUF"
+]
+ignore = [
+    # Use ternary operator:
+    # Resulting code is harder to read.
+    "SIM108",
+    # Use a single `with` statement with multiple contexts instead of nested
+    # `with` statements:
+    # conditional_assignment is harder to read when combined.
+    "SIM117",
+    # Using the global statement to update ___ is discouraged:
+    # PyRTL uses many globals.
+    "PLW0603",
+    # `for` loop variable ___ overwritten by assignment target:
+    # Fixing this introduces more variables, which is harder to read.
+    "PLW2901",
+    # `import` should be at the top-level of a file:
+    # PyRTL uses many function-level imports to avoid circular dependencies.
+    "PLC0415",
+    # String/docstring/comment contains ambiguous <unicode>
+    "RUF001", "RUF002", "RUF003",
+    # `__all__` is not sorted
+    "RUF022",
+]
+
+[dependency-groups]
+dev = [
+    "furo>=2025.9.25",
+    "graphviz>=0.21",
+    "jupyterlite-pyodide-kernel>=0.8.6",
+    "jupyterlite-sphinx>=0.9.3",
+    "pyparsing>=3.2.5",
+    "pytest>=8.4.2",
+    "pytest-cov>=7.0.0",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.14.2",
+    "rust-just>=1.43.0",
+    "sphinx>=7.4.7",
+    "sphinx-autodoc-typehints>=2.3.0",
+    "sphinx-copybutton>=0.5.2",
+    "sphinx-design>=0.6.1",
+]
