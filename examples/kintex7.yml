@@ -1,0 +1,25 @@
+#
+# This file is part of LiteSATA.
+#
+# Copyright (c) 2020 Florent Kermarrec <florent@enjoy-digital.fr>
+# SPDX-License-Identifier: BSD-2-Clause
+
+{
+    # PHY ----------------------------------------------------------------------
+    "phy": "K7SATAPHY",
+    "gen": "gen3",
+
+    # PHY datapath width (16 or 32).
+    # "data_width": 16,
+
+    # Frequency ----------------------------------------------------------------
+    "clk_freq": 150e6,
+
+    # User Ports ---------------------------------------------------------------
+    "user_ports": {
+        "native_0" : {
+            "type": "native",
+            "data_width": 32,
+        },
+    },
+}
