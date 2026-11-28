@@ -1,6 +1,17 @@
 History
 #######
 
+Unreleased
+==========
+
+- Tolerant loading of headless captures via section-header resync and
+  recoverable SHB/IDB prefixes, with per-section byte order handling
+- Side-by-side preservation review producing true overlap, uncovered and
+  cross-generation (not directly comparable) opinions, keyed on interface
+  identity and capture generation
+- Handover batch fragment registry with opaque credentials that remain
+  valid across batch-number changes
+
 2.1.1
 =====
 
