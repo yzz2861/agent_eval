@@ -21,6 +21,7 @@ from __future__ import print_function
 import sys
 import ntpath
 from enum import Enum
+import hashlib
 
 from . import RegistryParse
 
@@ -39,6 +40,137 @@ RegResourceRequirementsList = 0x000A
 RegFileTime = 0x0010
 
 DEVPROP_MASK_TYPE = 0x00000FFF
+
+
+class InterpretationStatus(Enum):
+    """Interpretation states exposed with raw registry value evidence."""
+    CONFIRMED = "confirmed"
+    AMBIGUOUS = "ambiguous"
+    UNSUPPORTED = "unsupported"
+    FAILED = "failed"
+
+
+class RegistryValueEvidence(object):
+    """Raw location, encoding and interpretation state for a registry value."""
+    def __init__(self, key_path, value, include_legacy_parsing=False):
+        vkrecord = value._vkrecord
+        try:
+            raw_data = vkrecord.raw_data()
+            raw_error = None
+        except Exception as exc:
+            raw_data = b""
+            raw_error = str(exc)
+
+        try:
+            data_type = value.value_type()
+        except Exception as exc:
+            data_type = RegistryParse.RegNone
+            raw_error = raw_error or str(exc)
+        self.key_path = key_path
+        try:
+            self.name = value.name()
+        except Exception as exc:
+            self.name = "(default)"
+            raw_error = raw_error or str(exc)
+        self.path = key_path + "\\" + self.name
+        self.value_type = data_type
+        try:
+            self.value_type_str = value.value_type_str()
+        except Exception as exc:
+            self.value_type_str = "Unknown type"
+            raw_error = raw_error or str(exc)
+        self.raw_data = raw_data
+        self.raw_length = len(raw_data)
+        try:
+            self.declared_length = vkrecord.data_length()
+        except Exception as exc:
+            self.declared_length = None
+            raw_error = raw_error or str(exc)
+        try:
+            self.stored_length = vkrecord.raw_data_length()
+        except Exception as exc:
+            self.stored_length = None
+            raw_error = raw_error or str(exc)
+        try:
+            self.record_offset = vkrecord.offset()
+        except Exception as exc:
+            self.record_offset = None
+            raw_error = raw_error or str(exc)
+        try:
+            self.data_offset = vkrecord.data_offset()
+        except Exception as exc:
+            self.data_offset = None
+            raw_error = raw_error or str(exc)
+        self.source_location = {
+            "record_offset": self.record_offset,
+            "data_offset": self.data_offset
+        }
+        self.encoding = self._get_encoding(data_type)
+        self.include_legacy_parsing = include_legacy_parsing
+        self.interpretation_error = None
+        self.raw_data_hash = hashlib.sha256(raw_data).hexdigest()
+
+        if raw_error is not None:
+            self.interpretation_status = InterpretationStatus.FAILED.value
+            self.interpretation_error = raw_error
+        elif self.declared_length is None or self.raw_length != self.declared_length:
+            self.interpretation_status = InterpretationStatus.AMBIGUOUS.value
+        else:
+            self.interpretation_status = InterpretationStatus.CONFIRMED.value
+
+        if include_legacy_parsing and raw_error is None:
+            try:
+                self.parsed_value = value.value()
+                self.legacy_parsing = self.parsed_value
+                if self.interpretation_status != InterpretationStatus.AMBIGUOUS.value:
+                    self.interpretation_status = InterpretationStatus.CONFIRMED.value
+            except RegistryParse.NotSupportedException as exc:
+                self.parsed_value = None
+                self.legacy_parsing = None
+                self.interpretation_error = str(exc)
+                self.interpretation_status = InterpretationStatus.UNSUPPORTED.value
+            except (RegistryParse.UnknownTypeException,
+                    RegistryParse.ParseException) as exc:
+                self.parsed_value = None
+                self.legacy_parsing = None
+                self.interpretation_error = str(exc)
+                self.interpretation_status = InterpretationStatus.AMBIGUOUS.value
+            except Exception as exc:
+                self.parsed_value = None
+                self.legacy_parsing = None
+                self.interpretation_error = str(exc)
+                self.interpretation_status = InterpretationStatus.FAILED.value
+        else:
+            self.parsed_value = None
+            self.legacy_parsing = None
+
+        credential_source = "|".join([
+            self.path,
+            self.name,
+            str(self.value_type),
+            str(self.record_offset),
+            str(self.data_offset),
+            str(self.declared_length),
+            str(self.stored_length),
+            str(self.raw_length),
+            self.raw_data_hash
+        ])
+        self.credential = hashlib.sha256(credential_source.encode("utf-8")).hexdigest()
+        self.evidence_id = self.credential
+        self.status = self.interpretation_status
+
+    @staticmethod
+    def _get_encoding(data_type):
+        if data_type in (RegistryParse.RegSZ,
+                         RegistryParse.RegExpandSZ,
+                         RegistryParse.RegMultiSZ):
+            return "utf-16le"
+        return None
+
+    def __repr__(self):
+        return 'RegistryValueEvidence(path="{0}", type="{1}", status="{2}")'.format(
+            self.path, self.value_type_str, self.interpretation_status)
+
 
 class HiveType(Enum):
     UNKNOWN = ""
@@ -228,6 +360,13 @@ class RegistryValue(object):
     def raw_data(self, overrun=0):
         return self._vkrecord.raw_data(overrun)
 
+    def evidence(self, key_path, include_legacy_parsing=False):
+        """Return raw evidence and, optionally, the legacy parsed display value."""
+        return RegistryValueEvidence(
+            key_path,
+            self,
+            include_legacy_parsing)
+
     def timestamp(self):
         """
         Get the last modified timestamp as a Python datetime. Only valid for
@@ -337,18 +476,34 @@ class RegistryKey(object):
         except RegistryParse.RegistryStructureDoesNotExist:
             return []
 
-    def value(self, name):
+    def value(self, name, evidence=False, include_legacy_parsing=False, raw_only=False):
         """
         Return the value with the given name as a RegistryValue.
         Raises RegistryValueNotFoundExceptiono if the value with
           the given name does not exist.
+
+        Set evidence=True to return RegistryValueEvidence containing the raw
+        bytes, stable source location, type and interpretation status. Set
+        raw_only=True for strict raw confirmation, or include_legacy_parsing=True
+        to attach the legacy parsed display value as well.
         """
         if name == "(default)":
             name = ""
+        if raw_only:
+            evidence = True
+            include_legacy_parsing = False
+        if include_legacy_parsing:
+            evidence = True
         try:
             for v in self._nkrecord.values_list().values():
                 if v.name().lower() == name.lower():
-                    return RegistryValue(v)
+                    registry_value = RegistryValue(v)
+                    if evidence:
+                        return RegistryValueEvidence(
+                            self.path(),
+                            registry_value,
+                            include_legacy_parsing)
+                    return registry_value
         except RegistryParse.RegistryStructureDoesNotExist:
             raise RegistryValueNotFoundException(self.path() + " : " + name)
         raise RegistryValueNotFoundException(self.path() + " : " + name)

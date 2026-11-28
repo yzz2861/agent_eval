@@ -63,6 +63,31 @@ Find a key and print all string values
         print "%s: %s" % (value.name(), value.value())
 
 
+Inspect value evidence
+----------------------
+
+The high-level value reader can return evidence based on the raw hive bytes,
+including stable source offsets, value type, encoding, raw length, a raw-data
+hash, and interpretation status:
+
+
+    # Strict raw confirmation: do not attach the legacy parsed display value.
+    evidence = key.value("Setting", evidence=True)
+    print(evidence.source_location, evidence.encoding, evidence.raw_length)
+
+    # Equivalent strict query.
+    evidence = key.value("Setting", raw_only=True)
+
+    # Also retain the old parsed display value for comparison.
+    evidence = key.value(
+        "Setting", evidence=True, include_legacy_parsing=True)
+    print(evidence.interpretation_status, evidence.legacy_parsing)
+
+The evidence credential includes the value path, source offsets, declared and
+stored lengths, value type, and raw-data hash. Values with identical bytes at
+different key levels therefore have distinct credentials.
+
+
 Advanced users who wish to study the structure of the Windows
 Registry may find the `Registry.RegistryParse` module useful.
 This module implements all known structures of the Windows Registry.
