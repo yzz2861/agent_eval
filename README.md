@@ -284,6 +284,46 @@ assert example.magic == 1337
 assert example.data == b"arbitrary length data"
 ```
 
+### Evidence reads
+Regular reads raise an `EOFError` when the data ends before the structure does. When you need to
+know how much of a truncated value is still trustworthy, use an evidence read instead:
+
+```python
+from dissect.cstruct import cstruct
+
+ring_def = """
+struct ring_sample {
+    uint8  count;
+    uint16 values[count];
+    uint8  trailer;
+};
+"""
+
+ring = cstruct().load(ring_def)
+data = ring.ring_sample(count=3, values=[0x1111, 0x2222, 0x3333], trailer=0xAA).dumps()
+
+result = ring.ring_sample.read_evidence(data[:4])
+
+assert result.truncated
+assert result.last_verified == 3
+assert result.completed_names == ["ring_sample.count", "ring_sample.values[0]"]
+assert result.unknown_paths == ["ring_sample.values[1]"]
+assert result.undefined_paths == ["ring_sample.values[2]", "ring_sample.trailer"]
+assert result.values == {"count": 3, "values": [0x1111]}
+```
+
+Every field and array element is reported as `complete`, `unknown` or `undefined`:
+
+- `complete` elements were read in full.
+- `unknown` elements depend on the missing tail. They may be partially present, or their position
+  may depend on a header field that is itself missing.
+- `undefined` elements start wholly outside of the available data, so they can no longer be
+  verified.
+
+`result.last_verified` is the absolute end offset of the last verifiable value. The same is
+available as `read(data, evidence=True)`, as `type.evidence(data)` and on a `cstruct` instance as
+`cs.read_evidence("ring_sample", data)`. Regular reads are unchanged and keep raising `EOFError`.
+
 ### Custom definition parsers
 Don't like the C-like definition syntax? Write your own syntax parser!
 

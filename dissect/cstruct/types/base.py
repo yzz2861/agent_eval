@@ -42,6 +42,11 @@ class MetaType(type):
 
     def __call__(cls, *args, **kwargs) -> Self:  # type: ignore
         """Adds support for ``TypeClass(bytes | file-like object)`` parsing syntax."""
+        if len(args) == 1 and any(
+            kwargs.get(name) for name in ("evidence", "partial", "allow_partial", "with_evidence")
+        ):
+            return cls.read_evidence(args[0], endian=kwargs.get("endian"))
+
         if len(args) == 1 and not kwargs:
             # Fast path for the most common case without keyword arguments
             obj = args[0]
@@ -98,31 +103,59 @@ class MetaType(type):
         """Return the default value of this type."""
         return cls()
 
-    def reads(cls, data: bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None) -> Self:  # type: ignore
+    def reads(
+        cls,
+        data: bytes | memoryview | bytearray,
+        *,
+        endian: AllowedEndianness | None = None,
+        evidence: bool = False,
+        partial: bool = False,
+        allow_partial: bool = False,
+    ) -> Self:  # type: ignore
         """Parse the given data from a bytes-like object.
 
         Args:
             data: Bytes-like object to parse.
             endian: The endianness to use when parsing (little, big, network, <, >, !, @ or =).
                     When omitted, the cstruct instance's current endianness is used.
+            evidence: Return an evidence result instead of raising on truncated data.
+            partial: Alias for ``evidence``.
+            allow_partial: Alias for ``evidence``.
 
         Returns:
             The parsed value of this type.
         """
+        if evidence or partial or allow_partial:
+            return cls.read_evidence(data, endian=endian)  # type: ignore
+
         endian = normalize_endianness(endian) if endian is not None else cls.__cs__.endian
         return cls._read(BytesIO(data), endian=endian)
 
-    def read(cls, obj: BinaryIO | bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None) -> Self:  # type: ignore
+    def read(
+        cls,
+        obj: BinaryIO | bytes | memoryview | bytearray,
+        *,
+        endian: AllowedEndianness | None = None,
+        evidence: bool = False,
+        partial: bool = False,
+        allow_partial: bool = False,
+    ) -> Self:  # type: ignore
         """Parse the given data.
 
         Args:
             obj: Data to parse. Can be a bytes-like object or a file-like object.
             endian: The endianness to use when parsing (little, big, network, <, >, !, @ or =).
                     When omitted, the cstruct instance's current endianness is used.
+            evidence: Return an evidence result instead of raising on truncated data.
+            partial: Alias for ``evidence``.
+            allow_partial: Alias for ``evidence``.
 
         Returns:
             The parsed value of this type.
         """
+        if evidence or partial or allow_partial:
+            return cls.read_evidence(obj, endian=endian)  # type: ignore
+
         if _is_buffer_type(obj):
             return cls.reads(obj, endian=endian)
 
@@ -131,6 +164,47 @@ class MetaType(type):
 
         endian = normalize_endianness(endian) if endian is not None else cls.__cs__.endian
         return cls._read(obj, endian=endian)
+
+    def read_evidence(
+        cls, obj: BinaryIO | bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None
+    ) -> Any:
+        """Parse the given data and report how much of every element is verifiable.
+
+        This is an opt-in alternative to :meth:`read`: instead of raising :class:`EOFError` on
+        truncated data, it returns a :class:`~dissect.cstruct.evidence.ReadEvidence` result with the
+        complete prefix and ``complete``, ``unknown`` and ``undefined`` elements.
+
+        Args:
+            obj: Data to parse. Can be a bytes-like object or a file-like object.
+            endian: The endianness to use when parsing. Defaults to the cstruct instance endianness.
+
+        Returns:
+            A :class:`~dissect.cstruct.evidence.ReadEvidence` result.
+        """
+        from dissect.cstruct.evidence import read_evidence
+
+        return read_evidence(cls, obj, endian=endian)
+
+    def reads_evidence(cls, data: bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None) -> Any:
+        """Alias for :meth:`read_evidence` for bytes-like objects."""
+        return cls.read_evidence(data, endian=endian)
+
+    def evidence(
+        cls, obj: BinaryIO | bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None
+    ) -> Any:
+        """Alias for :meth:`read_evidence`."""
+        return cls.read_evidence(obj, endian=endian)
+
+    def read_with_evidence(
+        cls, obj: BinaryIO | bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None
+    ) -> Any:
+        """Alias for :meth:`read_evidence`."""
+        return cls.read_evidence(obj, endian=endian)
+
+    evidence_read = read_evidence
+    read_evidentiary = read_evidence
+    evidentiary_read = read_evidence
+    read_partial = read_evidence
 
     def write(cls, stream: BinaryIO, value: Any, *, endian: AllowedEndianness | None = None) -> int:
         """Write a value to a writable file-like object.

@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Declarative syntax for structures and unions in `dissect.cstruct.declarative`, using classes with type annotations.
+- Evidence reads via `read_evidence`, `read(data, evidence=True)` and `cs.read_evidence(name, data)`. They return the complete prefix of a truncated value and classify fields and array elements as complete, unknown or undefined, including the last verified offset.
 
 ### Changed
 

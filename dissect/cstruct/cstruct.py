@@ -427,17 +427,60 @@ class cstruct:
 
         return "\n\n".join(blocks)
 
-    def read(self, name: str, stream: BinaryIO) -> Any:
+    def read(
+        self,
+        name: str,
+        stream: BinaryIO | bytes | memoryview | bytearray,
+        *,
+        endian: AllowedEndianness | None = None,
+        evidence: bool = False,
+        partial: bool = False,
+        allow_partial: bool = False,
+    ) -> Any:
         """Parse data using a given type.
 
         Args:
             name: Type name to read.
             stream: File-like object or byte string to parse.
+            endian: Optional endianness to use when parsing.
+            evidence: Return an evidence result instead of raising on truncated data.
+            partial: Alias for ``evidence``.
+            allow_partial: Alias for ``evidence``.
 
         Returns:
             The parsed data.
         """
-        return self.resolve(name).read(stream)
+        if evidence or partial or allow_partial:
+            return self.read_evidence(name, stream, endian=endian)
+
+        return self.resolve(name).read(stream, endian=endian)
+
+    def read_evidence(
+        self, name: str, stream: BinaryIO | bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None
+    ) -> Any:
+        """Parse data using a given type and report how much of every element is verifiable.
+
+        Args:
+            name: Type name to read.
+            stream: File-like object or byte string to parse.
+            endian: Optional endianness to use when parsing.
+
+        Returns:
+            A :class:`~dissect.cstruct.evidence.ReadEvidence` result.
+        """
+        return self.resolve(name).read_evidence(stream, endian=endian)
+
+    def evidence(
+        self, name: str, stream: BinaryIO | bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None
+    ) -> Any:
+        """Alias for :meth:`read_evidence`."""
+        return self.read_evidence(name, stream, endian=endian)
+
+    def evidence_read(
+        self, name: str, stream: BinaryIO | bytes | memoryview | bytearray, *, endian: AllowedEndianness | None = None
+    ) -> Any:
+        """Alias for :meth:`read_evidence`."""
+        return self.read_evidence(name, stream, endian=endian)
 
     def resolve(self, name: type[BaseType] | str) -> type[BaseType]:
         """Resolve a type name to get the actual type object.

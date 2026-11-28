@@ -76,6 +76,11 @@ class StructureMetaType(MetaType):
         return super().__new__(metacls, name, bases, classdict, **kwargs)
 
     def __call__(cls, *args, **kwargs) -> Self:  # type: ignore
+        if len(args) == 1 and any(
+            kwargs.get(name) for name in ("evidence", "partial", "allow_partial", "with_evidence")
+        ):
+            return cls.read_evidence(args[0], endian=kwargs.get("endian"))
+
         if len(args) == 1 and not kwargs:
             # Fast paths for the most common cases
             obj = args[0]
@@ -520,7 +525,12 @@ class Structure(BaseType, metaclass=StructureMetaType):
     def __repr__(self) -> str:
         values = []
         for name, field in self.__class__.__members__.items():
-            value = self[name]
+            try:
+                value = self[name]
+            except AttributeError:
+                values.append(f"{name}=<unknown>")
+                continue
+
             if issubclass(field.type, int) and not issubclass(field.type, (Pointer, Enum)):
                 value = hex(value)
             else:
