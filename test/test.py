@@ -53,6 +53,7 @@ from signxml.xades import (
     XAdESSignaturePolicy,
     XAdESSigner,
     XAdESVerifier,
+    XAdESWitnessDeclaration,
     XAdESVerifyResult,
 )
 
@@ -1832,6 +1833,37 @@ class TestXAdES(unittest.TestCase, LoadExampleKeys):
     claimed_roles: ClassVar[list[str]] = ["signer"]
     data_object_format = XAdESDataObjectFormat(Description="Important Document", MimeType="text/xml")
 
+    def make_self_signed_cert(self, common_name: str):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, common_name)])
+        now = datetime.now(timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.KeyUsage(True, False, False, False, False, False, False, None, None), critical=True)
+            .sign(key, hashes.SHA256())
+        )
+        return cert, key
+
+    def make_witness_package(self, cert, key, role: str):
+        doc = etree.fromstring(
+            '<Receipt xmlns="urn:example:witness">'
+            '<Opinion Id="opinion-one">first attachment opinion</Opinion>'
+            '<Opinion Id="opinion-two">second attachment opinion</Opinion>'
+            "</Receipt>"
+        )
+        signer = XAdESSigner(
+            signature_policy=self.signature_policy,
+            claimed_roles=[role],
+            data_object_format=self.data_object_format,
+        )
+        return signer.sign(doc, key=key, cert=[cert], reference_uri=["opinion-one", "opinion-two"])
+
     def test_xades_roundtrip(self):
         cert, key = self.load_example_keys()
         with open(os.path.join(os.path.dirname(__file__), "example.xml"), "rb") as fh:
@@ -1887,6 +1919,61 @@ class TestXAdES(unittest.TestCase, LoadExampleKeys):
         )
         self.assertIsInstance(verify_results[1], XAdESVerifyResult)
         self.assertTrue(hasattr(verify_results[1], "signed_properties"))
+
+    def test_offline_witness_audit_does_not_duplicate_one_signature(self):
+        cert, key = self.make_self_signed_cert("Operations witness")
+        signed_doc = self.make_witness_package(cert, key, "operations-owner")
+        verify_results = XAdESVerifier().verify(signed_doc, x509_cert=cert, expect_references=4)
+        required_declarations = [
+            XAdESWitnessDeclaration(
+                reference_uri="#opinion-one",
+                usage_approval=self.signature_policy.Identifier,
+                signing_role="operations-owner",
+            ),
+            XAdESWitnessDeclaration(
+                reference_uri="#opinion-two",
+                usage_approval=self.signature_policy.Identifier,
+                signing_role="operations-owner",
+            ),
+        ]
+
+        audit = XAdESVerifier().audit_offline_witnesses(verify_results, required_declarations)
+
+        self.assertEqual(audit.independent_witness_count, 1)
+        self.assertEqual(len(audit.verified_declarations), 2)
+        self.assertEqual(audit.unsigned_declarations, ())
+
+    def test_offline_witness_audit_keeps_unsigned_counter_signature_declarations(self):
+        operations_cert, operations_key = self.make_self_signed_cert("Operations witness")
+        finance_cert, finance_key = self.make_self_signed_cert("Finance witness")
+        signed_doc = self.make_witness_package(operations_cert, operations_key, "operations-owner")
+        verify_results = XAdESVerifier().verify(signed_doc, x509_cert=operations_cert, expect_references=4)
+        required_declarations = [
+            XAdESWitnessDeclaration(
+                reference_uri="#opinion-one",
+                usage_approval=self.signature_policy.Identifier,
+                signing_role="operations-owner",
+            ),
+            XAdESWitnessDeclaration(
+                reference_uri="#opinion-two",
+                usage_approval=self.signature_policy.Identifier,
+                signing_role="finance-owner",
+            ),
+        ]
+
+        audit = XAdESVerifier().audit_offline_witnesses(verify_results, required_declarations)
+        self.assertEqual(audit.independent_witness_count, 1)
+        self.assertEqual(audit.unsigned_declarations, (required_declarations[1],))
+
+        finance_signed_doc = self.make_witness_package(finance_cert, finance_key, "finance-owner")
+        finance_results = XAdESVerifier().verify(
+            finance_signed_doc, x509_cert=finance_cert, expect_references=4
+        )
+        completed_audit = XAdESVerifier().audit_offline_witnesses(
+            [*verify_results, *finance_results], required_declarations
+        )
+        self.assertEqual(completed_audit.independent_witness_count, 2)
+        self.assertEqual(completed_audit.unsigned_declarations, ())
 
     def test_xades_interop_examples(self):
         error_conditions = {

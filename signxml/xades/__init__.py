@@ -30,5 +30,7 @@ from .xades import (
     XAdESSignaturePolicy,
     XAdESSigner,
     XAdESVerifier,
+    XAdESWitnessAuditResult,
+    XAdESWitnessDeclaration,
     XAdESVerifyResult,
 )

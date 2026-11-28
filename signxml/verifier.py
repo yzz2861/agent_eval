@@ -132,6 +132,9 @@ class VerifyResult:
     signature_key: bytes
     "The cryptographic key that was used to verify the signature, in PEM format (for asymmetric keys) or raw secret bytes (for HMAC keys)"
 
+    reference_uri: str
+    "The URI of the SignedInfo reference that was verified to produce this result"
+
 
 class XMLVerifier(XMLSignatureProcessor):
     """
@@ -720,7 +723,13 @@ class XMLVerifier(XMLSignatureProcessor):
             signature_key = signature_key_used
         else:
             signature_key = signature_key_used.public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
-        return VerifyResult(payload_c14n, payload_c14n_xml, signature, signature_key=signature_key)
+        return VerifyResult(
+            payload_c14n,
+            payload_c14n_xml,
+            signature,
+            signature_key=signature_key,
+            reference_uri=reference.get("URI", ""),
+        )
 
     def validate_schema(self, signature):
         last_exception = None

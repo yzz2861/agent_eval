@@ -27,7 +27,7 @@ import secrets
 from base64 import b64decode, b64encode
 from dataclasses import dataclass
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Iterable, cast
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -92,6 +92,34 @@ class XAdESVerifyResult(VerifyResult):
 
     signed_properties: _Element
     "The XAdES SignedProperties element that was verified as signed by the signature"
+
+
+@dataclass(frozen=True)
+class XAdESWitnessDeclaration:
+    """An offline witness requirement or a declaration carried by a verified XAdES signature."""
+
+    reference_uri: str
+    "The SignedInfo reference URI identifying the signed attachment or statement"
+
+    usage_approval: str | None
+    "The signature policy identifier that approves the intended usage, or None when no policy is present"
+
+    signing_role: str
+    "The responsibility group claimed by the signer"
+
+
+@dataclass(frozen=True)
+class XAdESWitnessAuditResult:
+    """The result of independently counting offline witnesses for verified XAdES declarations."""
+
+    independent_witness_count: int
+    "The number of distinct signing keys that satisfy each requested witness declaration"
+
+    verified_declarations: tuple[XAdESWitnessDeclaration, ...]
+    "Distinct signed declarations observed on payload references, deduplicated by signing key"
+
+    unsigned_declarations: tuple[XAdESWitnessDeclaration, ...]
+    "Requested declarations for which no independently signed witness is available and counter-signature remains possible"
 
 
 class XAdESProcessor(XMLSignatureProcessor):
@@ -426,6 +454,76 @@ class XAdESVerifier(XAdESProcessor, XMLVerifier):
             )
         return self._find(verify_result.signed_xml, "xades:SignedSignatureProperties")
 
+    @staticmethod
+    def _get_witness_roles(signed_signature_properties: _Element) -> list[str]:
+        role_nodes = signed_signature_properties.findall(
+            "xades:SignerRole/xades:ClaimedRoles/xades:ClaimedRole", namespaces=namespaces
+        )
+        return [role_node.text for role_node in role_nodes if role_node.text]
+
+    @staticmethod
+    def _get_usage_approval(signed_signature_properties: _Element) -> str | None:
+        identifier = signed_signature_properties.find(
+            "xades:SignaturePolicyIdentifier/xades:SignaturePolicyId/xades:SigPolicyId/xades:Identifier",
+            namespaces=namespaces,
+        )
+        return identifier.text if identifier is not None else None
+
+    def _get_payload_reference_uris(self, verify_result: XAdESVerifyResult) -> list[str]:
+        key_info = self._find(verify_result.signature_xml, "ds:KeyInfo")
+        metadata_reference_uris = {verify_result.reference_uri, f"#{key_info.get('Id')}"}
+        return [
+            reference.get("URI", "")
+            for reference in self._findall(verify_result.signature_xml, "ds:SignedInfo/ds:Reference")
+            if reference.get("URI") and reference.get("URI") not in metadata_reference_uris
+        ]
+
+    def audit_offline_witnesses(
+        self,
+        verify_results: list[VerifyResult],
+        required_declarations: Iterable[XAdESWitnessDeclaration] = (),
+    ) -> XAdESWitnessAuditResult:
+        """
+        Count independently verified offline witnesses from existing verification results.
+
+        A witness is the cryptographic signing key from a successfully verified XAdES signature. The signed payload
+        reference, signature policy identifier (usage approval), and claimed signer role identify the witnessed
+        declaration. Reusing one signature over several payload references only contributes that signing key once to
+        the requested declarations.
+        """
+        required = tuple(dict.fromkeys(required_declarations))
+        witnesses: dict[XAdESWitnessDeclaration, set[bytes]] = {}
+
+        for result in verify_results:
+            if not isinstance(result, XAdESVerifyResult) or result.signed_xml is None:
+                continue
+            signed_signature_properties = self._find(result.signed_xml, "xades:SignedSignatureProperties")
+            roles = self._get_witness_roles(signed_signature_properties)
+            usage_approval = self._get_usage_approval(signed_signature_properties)
+            for reference_uri in self._get_payload_reference_uris(result):
+                for role in roles:
+                    declaration = XAdESWitnessDeclaration(
+                        reference_uri=reference_uri,
+                        usage_approval=usage_approval,
+                        signing_role=role,
+                    )
+                    witnesses.setdefault(declaration, set()).add(result.signature_key)
+
+        requested_witnesses: set[bytes] = set()
+        unsigned_declarations: list[XAdESWitnessDeclaration] = []
+        declarations_to_report = required if required else tuple(witnesses)
+        for declaration in declarations_to_report:
+            signing_keys = witnesses.get(declaration, set())
+            if not signing_keys:
+                unsigned_declarations.append(declaration)
+            requested_witnesses.update(signing_keys)
+
+        return XAdESWitnessAuditResult(
+            independent_witness_count=len(requested_witnesses),
+            verified_declarations=tuple(witnesses),
+            unsigned_declarations=tuple(unsigned_declarations),
+        )
+
     def verify(
         self,
         data,
@@ -466,6 +564,7 @@ class XAdESVerifier(XAdESProcessor, XMLVerifier):
                     signature_xml=verify_result.signature_xml,
                     signature_key=verify_result.signature_key,
                     signed_properties=self._verify_signed_properties(verify_result),
+                    reference_uri=verify_result.reference_uri,
                 )
                 break
         else:
