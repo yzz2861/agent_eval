@@ -417,6 +417,65 @@ class ValidationContext():
 
         return self._revocation_mode
 
+    def retention_plan(self, cases, crls=None, ocsps=None, other_certs=None,
+                       whitelisted_certs=None, max_routes=128):
+        """
+        Builds an offline retention plan for one or more validation paths.
+
+        This never performs network access. It uses the CRLs, OCSP responses
+        and responder certificates already known to this context, plus any
+        provided explicitly.
+
+        :param cases:
+            A validation path, a list of (case_id, path) tuples, a dict of case
+            id to path, or a list of case dicts with case_id and path keys
+
+        :param crls:
+            None or a list of asn1crypto.crl.CertificateList objects or DER/PEM
+            byte strings. Defaults to the CRLs cached in this context.
+
+        :param ocsps:
+            None or a list of asn1crypto.ocsp.OCSPResponse objects or DER/PEM
+            byte strings. Defaults to the OCSP responses cached in this
+            context.
+
+        :param other_certs:
+            None or extra certificates needed to verify OCSP responses.
+            Defaults to certificates obtained from cached revocation data.
+
+        :param whitelisted_certs:
+            None or a list of SHA-1 fingerprints. Defaults to the whitelist
+            configured on this context.
+
+        :param max_routes:
+            The maximum number of alternative routes to materialize per case
+
+        :return:
+            A certvalidator.retention.RetentionPlan object
+        """
+
+        from .retention import plan_retention
+
+        if crls is None:
+            crls = self.crls
+        if ocsps is None:
+            ocsps = self.ocsps
+        if other_certs is None:
+            other_certs = self.new_revocation_certs
+        if whitelisted_certs is None and self._whitelisted_certs:
+            whitelisted_certs = list(self._whitelisted_certs)
+
+        return plan_retention(
+            cases,
+            crls=crls,
+            ocsps=ocsps,
+            other_certs=other_certs,
+            moment=self.moment,
+            revocation_mode=self.revocation_mode,
+            whitelisted_certs=whitelisted_certs,
+            max_routes=max_routes
+        )
+
     def is_whitelisted(self, cert):
         """
         Checks to see if a certificate has been whitelisted

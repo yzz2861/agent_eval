@@ -151,6 +151,7 @@ def test_classes():
     from .test_crl_client import CRLClientTests
     from .test_ocsp_client import OCSPClientTests
     from .test_registry import RegistryTests
+    from .test_retention import RetentionTests
     from .test_validate import ValidateTests
 
     return [
@@ -158,5 +159,6 @@ def test_classes():
         CRLClientTests,
         OCSPClientTests,
         RegistryTests,
+        RetentionTests,
         ValidateTests
     ]

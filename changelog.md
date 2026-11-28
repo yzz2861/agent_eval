@@ -1,5 +1,11 @@
 # changelog
 
+## Unreleased
+
+ - Added `certvalidator.retention` for offline retention planning of archived
+   validation results, including deduplicated revocation evidence, per-case
+   deadlines, alternative re-verification routes and material-loss impact.
+
 ## 0.11.1
 
  - Updated [asn1crypto](https://github.com/wbond/asn1crypto) dependency to

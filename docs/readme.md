@@ -6,6 +6,7 @@ The documentation consists of the following topics:
 
  - [Implementation Details](#implementation-details)
  - [Usage](usage.md)
+ - [Offline Retention Planning](retention.md)
  - [API Documentation](api.md)
 
 ## Implementation Details
@@ -48,6 +49,7 @@ Supported features include:
    - Caching of CRLs/OCSP responses
  - CRL and OCSP HTTP clients
  - Point-in-time validation
+ - Offline retention planning for archived validation results
 
 Currently unsupported features:
  

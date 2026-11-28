@@ -51,6 +51,7 @@ revocation checks.
    - Caching of CRLs/OCSP responses
  - CRL and OCSP HTTP clients
  - Point-in-time validation
+ - Offline retention planning for archived validation results
 
 Unsupported features:
  

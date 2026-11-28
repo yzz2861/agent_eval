@@ -200,3 +200,88 @@
 >
 > > A list of newly-fetched asn1crypto.x509.Certificate objects that were
 > > obtained from OCSP responses and CRLs
+
+##### `.retention_plan()` method
+
+> > ```python
+> > def retention_plan(self, cases, crls=None, ocsps=None, other_certs=None,
+> >                    whitelisted_certs=None, max_routes=128):
+> >     """
+> >     :param cases:
+> >         A ValidationPath, a list of (case_id, path) tuples, a dict of case
+> >         id to path, or a list of case dicts with case_id and path keys
+> >
+> >     :param crls:
+> >         None or a list of asn1crypto.crl.CertificateList objects or
+> >         DER/PEM byte strings. Defaults to the CRLs cached in the context.
+> >
+> >     :param ocsps:
+> >         None or a list of asn1crypto.ocsp.OCSPResponse objects or DER/PEM
+> >         byte strings. Defaults to the OCSP responses cached in the context.
+> >
+> >     :param other_certs:
+> >         None or extra certificates needed to verify OCSP responses
+> >
+> >     :param whitelisted_certs:
+> >         None or a list of SHA-1 fingerprints whose validity dates should not
+> >         bound retention. Defaults to the context's whitelist.
+> >
+> >     :param max_routes:
+> >         The maximum number of alternative routes to materialize per case
+> >
+> >     :return:
+> >         A certvalidator.retention.RetentionPlan object
+> >     """
+> > ```
+>
+> Builds an offline retention plan without performing network access.
+
+### `RetentionPlanner()` class
+
+> Used directly when validation results are already archived. Key methods:
+>
+>  - `add_case(case_id, path, moment=None, require_revocation=None)`
+>  - `plan()` returns a `RetentionPlan`
+>
+> `plan_retention(cases, crls=None, ocsps=None, ...)` is a convenience wrapper.
+
+### `RetentionPlan()` class
+
+> ##### `.cases` attribute
+>
+> > A dict of case id to `RetentionCaseResult`, with `.status`, `.deadline`,
+> > `.routes` and `.missing` attributes
+>
+> ##### `.materials` attribute
+>
+> > A dict of content-addressed material key to `RetentionMaterial`
+>
+> ##### `.shared_materials` attribute
+>
+> > A dict of material key to a tuple of case ids that reference it
+>
+> ##### `.missing_cases` attribute
+>
+> > A tuple of case ids that do not have a complete offline route
+>
+> ##### `.loss_impact()` method
+>
+> > Returns a `RetentionLoss` describing which cases become unverifiable, or
+> > lose deadline, if one material is not retained
+>
+> ##### `.single_points_of_failure()` method
+>
+> > Returns material keys whose loss leaves one case without any route
+>
+> ##### `.select()` method
+>
+> > Chooses the best route per case and returns a `RetentionSelection` with
+> > unique materials, shared-material accounting and per-case proofs
+>
+> ##### `.proof()` method
+>
+> > Returns a self-contained, JSON-serializable proof of one case's deadline
+
+> ##### `.assert_provable()` method
+>
+> > Recomputes a case's deadline from the deduplicated material registry

@@ -74,3 +74,13 @@ class RevokedError(PathValidationError):
 class InvalidCertificateError(PathValidationError):
 
     pass
+
+
+class RetentionError(Exception):
+
+    pass
+
+
+class RetentionProofError(RetentionError):
+
+    pass

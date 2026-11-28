@@ -5,7 +5,26 @@ from asn1crypto import pem
 from asn1crypto.x509 import Certificate
 
 from .context import ValidationContext
-from .errors import ValidationError, PathBuildingError, InvalidCertificateError
+from .errors import (
+    InvalidCertificateError,
+    PathBuildingError,
+    RetentionError,
+    RetentionProofError,
+    ValidationError,
+)
+from .retention import (
+    INCOMPLETE,
+    REVALIDATABLE,
+    RetentionCaseResult,
+    RetentionLoss,
+    RetentionMaterial,
+    RetentionPlan,
+    RetentionPlanner,
+    RetentionRoute,
+    RetentionSelection,
+    build_retention_plan,
+    plan_retention,
+)
 from .validate import validate_path, validate_tls_hostname, validate_usage
 from .version import __version__, __version_info__
 from ._errors import pretty_message
@@ -17,6 +36,19 @@ __all__ = [
     '__version_info__',
     'CertificateValidator',
     'ValidationContext',
+    'RetentionPlanner',
+    'RetentionPlan',
+    'RetentionSelection',
+    'RetentionMaterial',
+    'RetentionRoute',
+    'RetentionCaseResult',
+    'RetentionLoss',
+    'RetentionError',
+    'RetentionProofError',
+    'plan_retention',
+    'build_retention_plan',
+    'REVALIDATABLE',
+    'INCOMPLETE',
 ]
 
 
@@ -222,3 +254,34 @@ class CertificateValidator():
         self._validate_path()
         validate_tls_hostname(self._context, self._certificate, hostname)
         return self._path
+
+    def retention_plan(self, crls=None, ocsps=None, other_certs=None, max_routes=128):
+        """
+        Builds an offline retention plan for this validator's path.
+
+        The validation context supplies the moment and revocation mode. CRLs,
+        OCSP responses and responder certificates default to the evidence
+        already cached in the context.
+
+        :return:
+            A certvalidator.retention.RetentionPlan object with a single
+            "end_entity" case
+        """
+
+        self._validate_path()
+        return self._context.retention_plan(
+            [('end_entity', self._path)],
+            crls=crls,
+            ocsps=ocsps,
+            other_certs=other_certs,
+            max_routes=max_routes
+        )
+
+    def retention_deadline(self, crls=None, ocsps=None, other_certs=None):
+        """
+        Returns the latest datetime at which this path can still be
+        re-validated offline, or None if a complete route is missing.
+        """
+
+        plan = self.retention_plan(crls=crls, ocsps=ocsps, other_certs=other_certs)
+        return plan.cases['end_entity'].deadline
