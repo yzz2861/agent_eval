@@ -33,3 +33,15 @@ Usage::
 Prints information about all architectures in a
 Mach-O file as well as all libraries it links
 to.
+
+python -m macholib ranges
+-------------------------
+
+Usage::
+
+        $ python -mmacholib ranges file [--offset N] [--space file|vm] [--slice N]
+
+Print the segment/section range ledger for a Mach-O file.  With ``--offset``
+the command prints the intervals covering that offset together with the
+declarations and conflict reasons behind the conclusion.  Add ``--json`` for
+a machine-readable report.

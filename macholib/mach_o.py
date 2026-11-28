@@ -676,6 +676,9 @@ class section(Structure):
     def add_section_data(self, data):
         self.section_data = data
 
+    def is_zerofill(self):
+        return (int(self.flags) & SECTION_TYPE) in ZERO_FILL_SECTION_TYPES
+
 
 class section_64(Structure):
     _fields_ = (
@@ -720,6 +723,9 @@ class section_64(Structure):
     def add_section_data(self, data):
         self.section_data = data
 
+    def is_zerofill(self):
+        return (int(self.flags) & SECTION_TYPE) in ZERO_FILL_SECTION_TYPES
+
 
 SECTION_TYPE = 0xFF
 SECTION_ATTRIBUTES = 0xFFFFFF00
@@ -745,6 +751,13 @@ S_THREAD_LOCAL_ZEROFILL = 0x12
 S_THREAD_LOCAL_VARIABLES = 0x13
 S_THREAD_LOCAL_VARIABLE_POINTERS = 0x14
 S_THREAD_LOCAL_INIT_FUNCTION_POINTERS = 0x15
+
+# Section types whose contents are created by the loader instead of being
+# stored in the file.  ``S_ZEROFILL`` is the common one, but the GB and
+# thread-local variants follow the same rule.
+ZERO_FILL_SECTION_TYPES = frozenset(
+    (S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL)
+)
 
 FLAG_SECTION_TYPES = {
     S_REGULAR: "S_REGULAR",

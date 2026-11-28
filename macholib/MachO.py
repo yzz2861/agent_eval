@@ -29,7 +29,8 @@ from .mach_o import (
     MH_FILETYPE_SHORTNAMES,
     MH_MAGIC,
     MH_MAGIC_64,
-    S_ZEROFILL,
+    SECTION_TYPE,
+    ZERO_FILL_SECTION_TYPES,
     fat_arch,
     fat_arch64,
     fat_header,
@@ -116,6 +117,7 @@ class MachO(object):
 
         # initialized by load
         self.fat = None
+        self.file_size = None
         self.headers = []
         self.allow_unknown_load_commands = allow_unknown_load_commands
         with open(filename, "rb") as fp:
@@ -133,10 +135,14 @@ class MachO(object):
         else:
             fh.seek(0, 2)
             size = fh.tell()
+            self.file_size = size
             fh.seek(0)
             self.load_header(fh, 0, size)
 
     def load_fat(self, fh):
+        fh.seek(0, 2)
+        self.file_size = fh.tell()
+        fh.seek(0)
         self.fat = fat_header.from_fileobj(fh)
         if self.fat.magic == FAT_MAGIC:
             archs = [fat_arch.from_fileobj(fh) for i in range(self.fat.nfat_arch)]
@@ -178,6 +184,12 @@ class MachO(object):
         for header in self.headers:
             header.write(f)
 
+    def range_ledger(self):
+        """Return a :class:`macholib.ranges.RangeLedger` for all slices."""
+        from macholib.ranges import account_macho
+
+        return account_macho(self)
+
 
 class MachOHeader(object):
     """
@@ -214,6 +226,7 @@ class MachOHeader(object):
         self.parent = parent
         self.offset = offset
         self.size = size
+        self.file_size = getattr(parent, "file_size", None)
 
         self.endian = endian
         self.header = None
@@ -309,7 +322,9 @@ class MachOHeader(object):
                         seg = section_cls.from_fileobj(fh, **kw)
                         # if the segment has a size and is not zero filled
                         # then its beginning is the offset of this segment
-                        not_zerofill = (seg.flags & S_ZEROFILL) != S_ZEROFILL
+                        not_zerofill = (
+                            int(seg.flags) & SECTION_TYPE
+                        ) not in ZERO_FILL_SECTION_TYPES
                         if seg.offset > 0 and seg.size > 0 and not_zerofill:
                             low_offset = min(low_offset, seg.offset)
                         if not_zerofill:
@@ -317,7 +332,18 @@ class MachOHeader(object):
                             fh.seek(seg.offset)
                             sd = fh.read(seg.size)
                             seg.add_section_data(sd)
+                            # Keep track of how much of the declared section
+                            # the loader could actually obtain from the file.
+                            # The remainder is not file-backed; range accounting
+                            # uses this to distinguish zero-fill from malformed
+                            # declarations.
+                            seg.section_data_loaded = len(sd)
+                            seg.section_data_truncated = len(sd) != int(seg.size)
                             fh.seek(c)
+                        else:
+                            seg.add_section_data(b"")
+                            seg.section_data_loaded = 0
+                            seg.section_data_truncated = False
                         segs.append(seg)
                 # data is a list of segments
                 cmd_data = segs
@@ -462,6 +488,12 @@ class MachOHeader(object):
         # zero out the unused space, doubt this is strictly necessary
         # and is generally probably already the case
         fileobj.write(b"\x00" * (self.low_offset - fileobj.tell()))
+
+    def range_ledger(self):
+        """Return a :class:`macholib.ranges.RangeLedger` for this slice."""
+        from macholib.ranges import account_header
+
+        return account_header(self)
 
     def getSymbolTableCommand(self):
         for lc, cmd, _data in self.commands:

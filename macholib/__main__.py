@@ -46,6 +46,11 @@ def print_usage(fp):
     print("  python -mmacholib [help|--help]", file=fp)
     print("  python -mmacholib dump FILE ...", file=fp)
     print("  python -mmacholib find DIR ...", file=fp)
+    print(
+        "  python -mmacholib ranges FILE [--offset N] [--space file|vm] "
+        "[--slice N] [--json]",
+        file=fp,
+    )
     print("  python -mmacholib standalone DIR ...", file=fp)
 
 
@@ -62,6 +67,11 @@ def main():
 
     elif gCommand == "find":
         walk_tree(lambda fp, path: print(path, file=fp), sys.argv[2:])
+
+    elif gCommand == "ranges":
+        from macholib.ranges import main as ranges_main
+
+        sys.exit(ranges_main(sys.argv[2:]))
 
     elif gCommand == "standalone":
         for dn in sys.argv[2:]:

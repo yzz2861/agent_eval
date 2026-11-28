@@ -1,6 +1,17 @@
 Release history
 ===============
 
+Unreleased
+----------
+
+* Add ``macholib.ranges`` and the ``macho_ranges`` command, an
+  offset-queryable account of segment and section ranges.  It separates
+  readable, loader zero-fill and contradictory ranges while preserving
+  per-slice declaration evidence.
+
+* Recognise all Mach-O zero-fill section types when loading section data and
+  record whether a section read was truncated.
+
 macholib 1.16.4
 ---------------
 
