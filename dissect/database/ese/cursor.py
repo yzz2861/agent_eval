@@ -2,6 +2,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from dissect.database.ese.evidence import (
+    CursorView,
+    EvidenceReport,
+    IndexRoute,
+    RecordEvidence,
+    RecordPosition,
+    UnresolvedCandidate,
+)
 from dissect.database.ese.exception import KeyNotFoundError
 from dissect.database.ese.record import Record
 
@@ -189,25 +197,136 @@ class Cursor:
                 break
 
             record = self.record()
-            for k, v in other_columns.items():
-                value = record.get(k)
-                # If the record value is a list, we do a check based on the queried value
-                if isinstance(value, list):
-                    # If the queried value is also a list, we check if they are equal
-                    if isinstance(v, list):
-                        if value != v:
-                            break
-                    # Otherwise we check if the queried value is in the record value
-                    elif v not in value:
-                        break
-                else:
-                    if value != v:
-                        break
-            else:
+            if _record_matches(record, other_columns):
                 yield record
 
             if not self._primary.next():
                 break
+
+    def find_all_evidence(self, **kwargs: RecordValue) -> EvidenceReport:
+        """Find all records in the index that match the given values and collect forensic evidence.
+
+        This is the multi-result evidence mode counterpart of :meth:`find_all`. Instead of only returning
+        the matching records, it returns an :class:`~dissect.database.ese.evidence.EvidenceReport` that
+        describes, per confirmed record, where it was found (record position), how the query was routed
+        (index route) and what the read view of the cursor was.
+
+        Unlike :meth:`find_all`, unreadable parts of the index (for example a missing page in an archived
+        copy of the database) do not raise. Instead the report clearly states what was confirmed and which
+        remaining candidates cannot be excluded.
+
+        Searching modifies the cursor state, like the other search methods.
+
+        Args:
+            **kwargs: The columns and values to search for.
+        """
+        indexed_columns = {c.name: kwargs.pop(c.name) for c in self.index.columns}
+        other_columns = kwargs
+
+        key = self.index.make_key(indexed_columns)
+        report = EvidenceReport(
+            query={**indexed_columns, **other_columns},
+            key=key,
+            route=IndexRoute(
+                table_name=self.table.name,
+                index_name=self.index.name,
+                index_root_page=self.index.record.get("ColtypOrPgnoFDP"),
+                is_primary=self.index.is_primary,
+                table_root_page=None if self.index.is_primary else self.table.root_page,
+            ),
+            view_before=CursorView(self._primary._page.num, self._primary._idx),
+        )
+
+        cursor = self._primary
+        try:
+            cursor.search(key, exact=True)
+        except KeyNotFoundError:
+            # The index was fully readable, so we can positively state that no record matches
+            pass
+        except (IndexError, ValueError) as e:
+            report.unresolved.append(
+                UnresolvedCandidate(
+                    page_num=_pending_child_page(cursor),
+                    reason=str(e),
+                    description=(
+                        "Index page unreadable while descending the tree, "
+                        "no matching record can be confirmed or excluded"
+                    ),
+                )
+            )
+        else:
+            self._collect_evidence(report, key, other_columns)
+
+        report.view_after = CursorView(cursor._page.num, cursor._idx)
+        return report
+
+    def _collect_evidence(self, report: EvidenceReport, key: bytes, filters: dict[str, RecordValue]) -> None:
+        """Collect evidence for all entries matching `key`, starting from the current cursor position."""
+        cursor = self._primary
+        while True:
+            try:
+                node = cursor.node()
+            except (IndexError, ValueError) as e:
+                report.unresolved.append(
+                    UnresolvedCandidate(
+                        page_num=cursor._page.num,
+                        reason=str(e),
+                        description="Index node unreadable, matching records on this page cannot be excluded",
+                    )
+                )
+                return
+
+            # Entries with the same indexed columns are guaranteed to be adjacent
+            if node.key != key:
+                return
+
+            index_position = RecordPosition(cursor._page.num, cursor._idx)
+            try:
+                record_node = self._node()
+            except (IndexError, ValueError, KeyNotFoundError) as e:
+                report.unresolved.append(
+                    UnresolvedCandidate(
+                        page_num=_pending_child_page(self._secondary) if self._secondary is not None else None,
+                        reason=str(e),
+                        description=(
+                            f"Index entry at {index_position} matches the query key, "
+                            "but the record could not be resolved and cannot be excluded"
+                        ),
+                    )
+                )
+            else:
+                record = Record(self.table, record_node)
+                if _record_matches(record, filters):
+                    if self._secondary is not None:
+                        record_position = RecordPosition(self._secondary._page.num, self._secondary._idx)
+                    else:
+                        record_position = index_position
+                    report.records.append(
+                        RecordEvidence(
+                            record=record,
+                            key=node.key,
+                            index_position=index_position,
+                            record_position=record_position,
+                        )
+                    )
+
+            try:
+                has_next = cursor.next()
+            except (IndexError, ValueError) as e:
+                report.unresolved.append(
+                    UnresolvedCandidate(
+                        page_num=_pending_child_page(cursor),
+                        reason=str(e),
+                        description=(
+                            "Index page unreadable while walking to the next entry, "
+                            "additional matching records cannot be excluded"
+                        ),
+                    )
+                )
+                return
+
+            if not has_next:
+                return
 
 
 class RawCursor:
@@ -381,6 +500,34 @@ class RawCursor:
             raise KeyNotFoundError(f"Key not found: {key!r}")
 
         return self
+
+
+def _record_matches(record: Record, filters: dict[str, RecordValue]) -> bool:
+    """Check if a record matches all the given column filters."""
+    for k, v in filters.items():
+        value = record.get(k)
+        # If the record value is a list, we do a check based on the queried value
+        if isinstance(value, list):
+            # If the queried value is also a list, we check if they are equal
+            if isinstance(v, list):
+                if value != v:
+                    return False
+            # Otherwise we check if the queried value is in the record value
+            elif v not in value:
+                return False
+        elif value != v:
+            return False
+    return True
+
+
+def _pending_child_page(cursor: RawCursor) -> int | None:
+    """Return the child page number a cursor failed to descend into, or ``None`` if unknown."""
+    try:
+        if cursor._page.is_branch:
+            return cursor._page.node(cursor._idx).child
+    except (IndexError, ValueError):
+        pass
+    return None
 
 
 def find_node(page: Page, key: bytes, *, exact: bool) -> int:

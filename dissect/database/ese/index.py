@@ -10,6 +10,7 @@ from dissect.database.ese.cursor import Cursor
 from dissect.database.ese.lcmapstring import map_string
 
 if TYPE_CHECKING:
+    from dissect.database.ese.evidence import EvidenceReport
     from dissect.database.ese.page import Node, Page
     from dissect.database.ese.record import Record
     from dissect.database.ese.table import Column, Table
@@ -96,6 +97,20 @@ class Index:
             A :class:`~dissect.database.ese.page.Node` object of the found node.
         """
         return self.cursor().search_key(key)
+
+    def find_all_evidence(self, **kwargs) -> EvidenceReport:
+        """Find all records matching the given values and collect forensic evidence.
+
+        Convenience wrapper around :meth:`dissect.database.ese.cursor.Cursor.find_all_evidence`.
+
+        Args:
+            **kwargs: The columns and values to search for.
+
+        Returns:
+            An :class:`~dissect.database.ese.evidence.EvidenceReport` with the confirmed records
+            and the remaining candidates that cannot be excluded.
+        """
+        return self.cursor().find_all_evidence(**kwargs)
 
     def key_from_record(self, record: Record) -> bytes:
         """Generate a key for this index from a record.

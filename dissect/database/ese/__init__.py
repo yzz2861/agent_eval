@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dissect.database.ese.ese import ESE
+from dissect.database.ese.evidence import EvidenceReport
 from dissect.database.ese.exception import (
     InvalidDatabase,
     KeyNotFoundError,
@@ -14,6 +15,7 @@ from dissect.database.ese.table import Table
 __all__ = [
     "ESE",
     "CompressedTaggedDataError",
+    "EvidenceReport",
     "Index",
     "InvalidDatabase",
     "KeyNotFoundError",
