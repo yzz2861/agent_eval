@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Declarative syntax for structures and unions in `dissect.cstruct.declarative`, using classes with type annotations.
+- Read-only `field_map` queries that report decoded values together with their exact byte/bit ranges. Aliases of the
+  same physical bits, such as old and new names for one bit field, are grouped in a single physical region.
 
 ### Changed
 

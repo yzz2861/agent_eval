@@ -10,6 +10,7 @@ from dissect.cstruct.exception import (
     ResolveError,
 )
 from dissect.cstruct.expression import Expression
+from dissect.cstruct.fieldmap import BitRegion, FieldLocation, FieldMap, field_map
 from dissect.cstruct.types import (
     LEB128,
     Array,
@@ -57,12 +58,15 @@ __all__ = [
     "Array",
     "BaseType",
     "BitBuffer",
+    "BitRegion",
     "Char",
     "CharArray",
     "Enum",
     "Error",
     "Expression",
     "Field",
+    "FieldLocation",
+    "FieldMap",
     "Flag",
     "Int",
     "MetaType",
@@ -83,6 +87,7 @@ __all__ = [
     "f16",
     "f32",
     "f64",
+    "field_map",
     "hexdump",
     "p8",
     "p16",

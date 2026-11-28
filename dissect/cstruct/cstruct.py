@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
     from typing import TypeAlias
 
+    from dissect.cstruct.fieldmap import FieldMap
     from dissect.cstruct.types import (
         Array,
         Field,
@@ -438,6 +439,27 @@ class cstruct:
             The parsed data.
         """
         return self.resolve(name).read(stream)
+
+    def field_map(
+        self,
+        name: str | type[Structure],
+        data: bytes | bytearray | memoryview | BinaryIO | None = None,
+        *,
+        endian: AllowedEndianness | None = None,
+    ) -> FieldMap:
+        """Return a read-only map of field values, physical bit ranges and aliases.
+
+        Aliases of the same physical bits, such as an old and a new name for one bit field after a firmware upgrade,
+        are grouped in one region. Pass ``data`` to also report decoded values.
+
+        Args:
+            name: Structure type or type name to query.
+            data: Optional bytes-like object or readable binary stream to parse.
+            endian: Optional endianness override for reading and bit-position translation.
+        """
+        from dissect.cstruct.fieldmap import field_map
+
+        return field_map(self.resolve(name), data, endian=endian)
 
     def resolve(self, name: type[BaseType] | str) -> type[BaseType]:
         """Resolve a type name to get the actual type object.

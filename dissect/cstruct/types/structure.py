@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from typing_extensions import Self
 
-    from dissect.cstruct.cstruct import Endianness
+    from dissect.cstruct.cstruct import AllowedEndianness, Endianness
 
 
 class Field:
@@ -46,6 +46,9 @@ class Field:
         self.bits = bits
         self.offset = offset
         self.alignment = type_.__alignment__ or 1
+        # Bit position of this field within its storage unit, in declaration order. Unlike ``bits``, this is only
+        # set for bit fields. Use ``field_map`` to translate it to an absolute, endian-aware bit range.
+        self.bit_offset: int | None = None
 
     def __repr__(self) -> str:
         bits_str = f" : {self.bits}" if self.bits else ""
@@ -201,11 +204,15 @@ class StructureMetaType(MetaType):
                     bits_remaining = bits_count
                     bits_field_offset = offset
 
+                    field.bit_offset = 0
+
                     if offset is not None:
                         # We're not dynamic, update the structure size and current offset
                         offset += bits_type.__size__
 
                     field.offset = bits_field_offset
+                else:
+                    field.bit_offset = bits_count - bits_remaining
 
                 bits_remaining -= field.bits
 
@@ -215,6 +222,7 @@ class StructureMetaType(MetaType):
                 # Reset bits stuff
                 bits_type = None
                 bits_field_offset = bits_remaining = 0
+                field.bit_offset = None
 
                 field.offset = offset
 
@@ -499,6 +507,24 @@ class StructureMetaType(MetaType):
         return cls.__lookup__
 
 
+class _FieldMapDescriptor:
+    """Expose ``field_map`` on both structure classes and parsed structure instances."""
+
+    def __get__(self, obj: Structure | None, owner: type[Structure] | None = None):
+        from dissect.cstruct.fieldmap import field_map
+
+        if obj is None:
+
+            def query(data: Any = None, *, endian: AllowedEndianness | None = None) -> Any:
+                return field_map(owner, data, endian=endian)
+        else:
+
+            def query(*, endian: AllowedEndianness | None = None) -> Any:
+                return field_map(obj, endian=endian)
+
+        return query
+
+
 class Structure(BaseType, metaclass=StructureMetaType):
     """Base class for cstruct structure type classes.
 
@@ -507,6 +533,8 @@ class Structure(BaseType, metaclass=StructureMetaType):
     """
 
     __dynamic_sizes__: dict[str, int]
+
+    field_map = _FieldMapDescriptor()
 
     def __len__(self) -> int:
         return len(self.dumps())

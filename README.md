@@ -258,6 +258,45 @@ assert a.e == 0b111
 assert a.dumps() == d
 ```
 
+### Field maps for overlapping bit fields
+A firmware upgrade can rename or reinterpret a bit field without moving it. A `field_map` reports the decoded value,
+its exact physical bit range, and every declaration that uses those same bits. Aliases are grouped in one physical
+region instead of being duplicated as separate locations.
+Compiled and interpreted structures report the same map for the same declaration and bytes.
+
+```python
+from dissect.cstruct import cstruct
+
+field_def = """
+union Flags {
+    struct {
+        uint16 old_name:5;
+        uint16 old_rest:11;
+    } old_layout;
+    struct {
+        uint16 new_name:5;
+        uint16 new_rest:11;
+    } new_layout;
+};
+
+struct Event {
+    uint8 tag;
+    Flags flags;
+};
+"""
+
+field_parser = cstruct().load(field_def)
+field_map = field_parser.Event.field_map(b"\x01\x15\x00")
+
+new_name = field_map.get("flags.new_layout.new_name")
+assert new_name.value == 0b10101
+assert (new_name.bit_start, new_name.bit_end) == (8, 13)
+
+region = field_map.region(new_name)
+assert region.paths == ("flags.new_layout.new_name", "flags.old_layout.old_name")
+assert field_map.read(region) == b"\x15"
+```
+
 ### Enums and Flags
 The API to access enum and flag members and their values in the same way as the native Enum types in Python 3. Functionally, it's best comparable to the IntEnum or IntFlag type.
 
