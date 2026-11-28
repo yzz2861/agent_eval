@@ -37,6 +37,26 @@ Usage
     >>> sanitizer.sanitize('<span style="font-weight:bold">some text</span>')
     '<strong>some text</strong>'
 
+Sanitization manifests and offline publishing
+=============================================
+
+``Sanitizer.sanitize_with_manifest()`` returns sanitized HTML together with
+an immutable manifest. The manifest records every source element, retained
+elements, source elements that contributed safe output, and elements or
+subtrees removed without contributing safe output.
+
+The helpers in ``html_sanitizer.publishing`` bind a sanitization result to
+an offline publishing credential. Artifact manifests may declare only a
+subset of consumed source elements, for example when site, email and print
+caches use different parts of the same article.
+
+``OfflinePublishingService.request_permission_cleanup()`` compares an old
+credential with a more restrictive sanitizer and creates cleanup work only
+for artifacts whose consumed source elements are affected. A mock cache is
+provided for offline tests. Cancelled requests remain queryable through
+``unproven_artifacts()``; completed requests retain cleanup evidence with
+the old and new cache keys and the source elements cleaned per artifact.
+
 Settings
 ========
 
