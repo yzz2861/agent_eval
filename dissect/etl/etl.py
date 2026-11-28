@@ -96,6 +96,11 @@ class ETL:
         for buffer in self.buffers():
             yield from buffer
 
+    def records_with_offsets(self) -> Iterator[tuple[EventRecord, int]]:
+        """Yield every record with its absolute offset in the ETL file."""
+        for buffer in self.buffers():
+            yield from buffer.records_with_offsets()
+
     def calculate_timestamp(self, time_delta: int) -> datetime:
         return wintimestamp(self.get_filetime_for_event(time_delta))
 
@@ -165,9 +170,21 @@ class Buffer:
         except (EOFError, NoMoreEventsError):
             pass
 
+    def records_with_offsets(self) -> Iterator[tuple[EventRecord, int]]:
+        """Yield records together with their absolute offset in the ETL file."""
+        offset = 0
+        try:
+            while offset < self.filled_bytes:
+                event = self.read_record(offset)
+                yield event, self.data_offset + offset
+                offset += event.aligned_size
+        except (EOFError, NoMoreEventsError):
+            pass
+
     def read_record(self, offset: int) -> EventRecord:
         """Parse a record from a given offset inside a buffer."""
         event_record = EventRecord()
+        event_record.offset = offset
         data = self.data[offset:]
         header = select_event_header(
             data=data,
@@ -186,11 +203,13 @@ class EventRecord:
     __slots__ = (
         "_event",
         "_header",
+        "offset",
     )
 
     def __init__(self):
         self._event = None
         self._header = None
+        self.offset = 0
 
     @property
     def header(self) -> Header:

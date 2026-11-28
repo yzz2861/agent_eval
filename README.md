@@ -41,6 +41,45 @@ tox
 For a more elaborate explanation on how to build and test the project, please see [the
 documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
 
+## Field history and template provenance
+
+Provider manifests can reuse a field name for different meanings across Windows versions. `FieldHistory` indexes
+template bindings by provider GUID, event id, event version and template id, so identically named fields are never
+merged into one column. Each binding carries a SHA-256 template fingerprint and an optional validity window; old and new
+windows are allowed to overlap.
+
+```python
+from datetime import datetime, timezone
+
+from dissect.etl import FieldHistory, ValidityWindow
+
+history = FieldHistory()
+history.register_manifest(old_manifest_xml, valid_from=datetime(2020, 1, 1, tzinfo=timezone.utc))
+history.register_manifest(new_manifest_xml, valid_from=datetime(2022, 1, 1, tzinfo=timezone.utc))
+
+# Returns both templates when 2022-03 falls in their overlapping windows.
+for occurrence in history.query("Payload", at=datetime(2022, 3, 1, tzinfo=timezone.utc)):
+    print(occurrence.binding.event_id, occurrence.binding.event_version, occurrence.field.offset)
+```
+
+Per-column statistics keep the event's absolute file offset alongside every count:
+
+```python
+from dissect.etl import ETL, FieldHistory, samples_from_etl
+
+history = FieldHistory()
+history.register_manifest(manifest_xml)
+
+etl = ETL(open("sample.etl", "rb"))
+rows = history.statistics(samples_from_etl(etl), field_name="Payload")
+for row in rows:
+    print(row.occurrence.binding.template_id, row.count, row.event_offsets)
+```
+
+Use `compare_samples(old_samples, new_samples)` to render two normal samples of the same event side by side. Each row
+contains the template fingerprint, the field's payload offset, the count and the event offsets for each sample group.
+`statistics_to_csv` serialises either output shape.
+
 ## Contributing
 
 The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please
