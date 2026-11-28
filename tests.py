@@ -13,7 +13,7 @@ from xml.sax.saxutils import XMLGenerator
 from xml.sax import SAXParseException
 from pyexpat import ExpatError
 
-from defusedxml import ElementTree, minidom, pulldom, sax, xmlrpc, expatreader
+from defusedxml import ElementTree, minidom, pulldom, sax, xmlrpc, expatreader, intake
 from defusedxml import defuse_stdlib
 from defusedxml import (
     DTDForbidden,
@@ -255,6 +255,271 @@ class TestDefusedcElementTree(TestDefusedElementTree):
         self.assertTrue(cetree_warnings)
         self.assertEqual(cetree_warnings[0].category, DeprecationWarning)
         self.assertIn("tests.py", cetree_warnings[0].filename)
+
+
+class _IntakeClock(object):
+    def __init__(self, start=0.0):
+        self.value = start
+
+    def __call__(self):
+        self.value += 1.0
+        return self.value
+
+
+class TestSafeIntakeReceipts(unittest.TestCase):
+    document = '<root id="claim"><item>one</item><item>two</item></root>'
+    chunks = [
+        '<root id="claim">',
+        "<item>one</item>",
+        "<item>two</item>",
+        "</root>",
+    ]
+
+    def setUp(self):
+        self.clock = _IntakeClock()
+        self.ledger = intake.SafeIntake(max_revalidations=2, clock=self.clock)
+
+    @staticmethod
+    def validate_claim(root):
+        if root.tag != "root" or root.get("id") != "claim":
+            return False
+        return [child.tag for child in root] == ["item", "item"]
+
+    def test_prefix_end_and_upper_validation_are_distinct(self):
+        session = self.ledger.session(document_id="claim-1", path="session", received_at=0.5)
+        session.feed(self.chunks[0])
+        self.assertEqual(session.phase, intake.PREFIX)
+        self.assertIsNone(session.receipt)
+        self.assertIsNone(session.provisional_receipt)
+
+        for chunk in self.chunks[1:-1]:
+            session.feed(chunk)
+        self.assertEqual(session.phase, intake.PREFIX)
+        self.assertIsNone(session.receipt)
+
+        session.feed(self.chunks[-1])
+        self.assertEqual(session.phase, intake.PREFIX)
+        self.assertIsNone(session.receipt)
+
+        provisional = session.finish(validate=False)
+        self.assertEqual(session.phase, intake.END)
+        self.assertFalse(provisional.official)
+        self.assertIsNone(provisional.effective_at)
+        self.assertIsNone(self.ledger.get("claim-1"))
+
+        receipt = session.validate(self.validate_claim)
+        self.assertEqual(session.phase, intake.VALIDATED)
+        self.assertIs(session.receipt, receipt)
+        self.assertTrue(receipt.official)
+        self.assertTrue(receipt.accepted)
+        self.assertEqual(receipt.received_at, 0.5)
+        self.assertGreaterEqual(receipt.parsed_at, receipt.received_at)
+        self.assertGreaterEqual(receipt.validated_at, receipt.parsed_at)
+        self.assertEqual(receipt.effective_at, receipt.validated_at)
+        self.assertIs(self.ledger.get("claim-1"), receipt)
+        self.assertIs(self.ledger.get(token=receipt.token), receipt)
+        self.assertIsInstance(receipt.root, orig_elementtree.Element)
+
+    def test_prefix_without_end_never_creates_receipt(self):
+        session = self.ledger.session(document_id="unfinished")
+        session.feed('<root id="claim">')
+        with self.assertRaises(ElementTree.ParseError):
+            session.finish(validate=False)
+        self.assertEqual(session.phase, intake.REJECTED)
+        self.assertIsNone(session.receipt)
+        self.assertEqual(self.ledger.receipts, ())
+
+    def test_split_entity_definition_is_still_forbidden(self):
+        session = self.ledger.session(document_id="malicious")
+        bad_chunks = [
+            "<!DOCTYPE root [",
+            '<!ENTITY claim "expanded">',
+            "]><root>&claim;</root>",
+        ]
+        with self.assertRaises(EntitiesForbidden):
+            for chunk in bad_chunks:
+                session.feed(chunk)
+        self.assertEqual(session.phase, intake.REJECTED)
+        self.assertIsNone(session.receipt)
+        with self.assertRaises(EntitiesForbidden):
+            self.ledger.ingest(bad_chunks, document_id="malicious-complete")
+        self.assertEqual(self.ledger.receipts, ())
+
+    def test_upper_validation_failure_issues_no_official_receipt(self):
+        with self.assertRaises(intake.ReceiptValidationError):
+            self.ledger.ingest(
+                self.chunks,
+                document_id="claim-1",
+                validator=lambda root: False,
+            )
+        self.assertEqual(self.ledger.receipts, ())
+
+    def test_any_complete_path_returns_the_same_formal_receipt(self):
+        paths = [
+            ("text", self.document),
+            ("bytes", self.document.encode("utf-8")),
+            ("chunks", self.chunks),
+            ("tuple", tuple(self.chunks)),
+            ("generator", (chunk for chunk in self.chunks)),
+            ("string-stream", io.StringIO(self.document)),
+            ("bytes-stream", io.BytesIO(self.document.encode("utf-8"))),
+        ]
+        receipts = []
+        for label, source in paths:
+            receipts.append(
+                self.ledger.ingest(
+                    source,
+                    document_id="claim-1",
+                    path=label,
+                    validator=self.validate_claim,
+                )
+            )
+
+        first = receipts[0]
+        for receipt in receipts:
+            self.assertIs(receipt, first)
+        self.assertEqual(len(self.ledger.receipts), 1)
+        self.assertEqual(set(first.paths), {label for label, source in paths})
+        self.assertEqual(first.as_dict()["paths"], list(first.paths))
+
+    def test_complete_path_uses_the_existing_safe_entry_point(self):
+        expected = ElementTree.fromstringlist(self.chunks)
+        receipt = self.ledger.ingest(
+            self.chunks,
+            document_id="claim-1",
+            validator=self.validate_claim,
+        )
+        self.assertEqual(
+            ElementTree.tostring(receipt.root),
+            ElementTree.tostring(expected),
+        )
+        self.assertIsInstance(receipt.root, orig_elementtree.Element)
+
+    def test_finite_split_boundaries_share_one_receipt(self):
+        ledger = intake.SafeIntake(max_revalidations=0, clock=self.clock)
+        receipt = ledger.ingest(
+            [self.document[:1], self.document[1:]],
+            path="first-split",
+            validator=self.validate_claim,
+        )
+        for boundary in range(2, len(self.document)):
+            chunks = [self.document[:boundary], self.document[boundary:]]
+            self.assertIs(
+                ledger.ingest(
+                    chunks,
+                    path="split-%d" % boundary,
+                    validator=self.validate_claim,
+                ),
+                receipt,
+            )
+        self.assertEqual(len(ledger.receipts), 1)
+        self.assertEqual(receipt.revalidations, 0)
+
+    def test_bounded_revalidation_keeps_one_token(self):
+        receipt = self.ledger.ingest(
+            self.document,
+            document_id="claim-1",
+            validator=self.validate_claim,
+        )
+        self.assertEqual(receipt.revalidations, 0)
+        self.assertIs(
+            self.ledger.revalidate("claim-1", validator=self.validate_claim),
+            receipt,
+        )
+        self.assertIs(
+            self.ledger.revalidate(receipt.token, validator=self.validate_claim),
+            receipt,
+        )
+        self.assertEqual(receipt.revalidations, 2)
+        self.assertGreaterEqual(receipt.last_validated_at, receipt.validated_at)
+        with self.assertRaises(intake.RevalidationLimitExceeded):
+            self.ledger.revalidate(receipt, validator=self.validate_claim)
+        self.assertEqual(len(self.ledger.receipts), 1)
+
+    def test_duplicate_complete_paths_use_the_revalidation_budget(self):
+        receipt = self.ledger.ingest(
+            self.document,
+            document_id="claim-1",
+            path="first",
+            validator=self.validate_claim,
+        )
+        same = self.ledger.ingest(
+            self.chunks,
+            document_id="claim-1",
+            path="second",
+            validator=self.validate_claim,
+            revalidate=True,
+        )
+        self.assertIs(same, receipt)
+        self.assertEqual(receipt.revalidations, 1)
+        self.assertIs(
+            self.ledger.ingest(
+                self.chunks,
+                document_id="claim-1",
+                path="third",
+                validator=self.validate_claim,
+                revalidate=True,
+            ),
+            receipt,
+        )
+        self.assertEqual(receipt.revalidations, 2)
+        with self.assertRaises(intake.RevalidationLimitExceeded):
+            self.ledger.ingest(
+                self.chunks,
+                document_id="claim-1",
+                path="fourth",
+                validator=self.validate_claim,
+                revalidate=True,
+            )
+        self.assertEqual(len(self.ledger.receipts), 1)
+
+    def test_revalidation_duplicate_mode_is_finite(self):
+        ledger = intake.SafeIntake(
+            max_revalidations=1,
+            revalidate_duplicates=True,
+            clock=self.clock,
+        )
+        receipt = ledger.ingest(
+            self.document,
+            document_id="claim-1",
+            validator=self.validate_claim,
+        )
+        self.assertIs(
+            ledger.ingest(
+                self.chunks,
+                document_id="claim-1",
+                validator=self.validate_claim,
+            ),
+            receipt,
+        )
+        self.assertEqual(receipt.revalidations, 1)
+        with self.assertRaises(intake.RevalidationLimitExceeded):
+            ledger.ingest(
+                self.chunks,
+                document_id="claim-1",
+                validator=self.validate_claim,
+            )
+        self.assertEqual(len(ledger.receipts), 1)
+
+    def test_failed_revalidation_attempt_still_consumes_budget(self):
+        ledger = intake.SafeIntake(max_revalidations=1, clock=self.clock)
+        receipt = ledger.ingest(
+            self.document,
+            document_id="claim-1",
+            validator=self.validate_claim,
+        )
+        with self.assertRaises(intake.ReceiptValidationError):
+            ledger.revalidate(receipt, validator=lambda root: False)
+        self.assertEqual(receipt.revalidation_attempts, 1)
+        self.assertEqual(receipt.revalidations, 0)
+        with self.assertRaises(intake.RevalidationLimitExceeded):
+            ledger.revalidate(receipt, validator=self.validate_claim)
+        self.assertEqual(len(ledger.receipts), 1)
+
+    def test_same_document_id_with_different_xml_conflicts(self):
+        self.ledger.ingest(self.document, document_id="claim-1")
+        with self.assertRaises(intake.DocumentConflict):
+            self.ledger.ingest('<root id="other"/>', document_id="claim-1")
 
 
 class TestDefusedMinidom(BaseTests):
@@ -591,6 +856,7 @@ def test_main():
         TestDefusedLxml,
         TestXmlRpc,
         TestDefusedGzip,
+        TestSafeIntakeReceipts,
     ]
     for c in cls:
         suite.addTest(unittest.defaultTestLoader.loadTestsFromTestCase(c))

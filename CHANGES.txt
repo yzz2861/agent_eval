@@ -1,6 +1,15 @@
 Changelog
 =========
 
+defusedxml (unreleased)
+-----------------------
+
+- Add ``defusedxml.intake`` for chunked, safe XML intake.  It keeps consumer
+  receipt times separate from the secure parser's read-complete boundary,
+  exposes prefix/end/validated phases, bounds explicit revalidation, and
+  returns one official receipt per controlled document regardless of which
+  complete path delivered it.
+
 defusedxml 0.8.0
 ----------------
 
