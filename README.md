@@ -145,6 +145,14 @@ ratio.
 $ detect-secrets audit .secrets.baseline
 ```
 
+To track independent rotation attestations for every occurrence of a fake credential found in a
+baseline (owner, first-seen time, and domain-restricted sign-offs), use the `write-off` command;
+see [docs/revocation.md](docs/revocation.md) for the full workflow.
+
+```bash
+$ detect-secrets write-off .secrets.baseline --report
+```
+
 ### Usage in Other Python Scripts
 
 **Basic Use:**

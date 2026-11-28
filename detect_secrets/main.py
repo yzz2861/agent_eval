@@ -7,6 +7,7 @@ from typing import Optional
 from . import audit
 from .core import baseline
 from .core import plugins
+from .core import revocation
 from .core.log import log
 from .core.scan import get_files_to_scan
 from .core.scan import scan_for_allowlisted_secrets_in_file
@@ -14,6 +15,8 @@ from .core.scan import scan_line
 from .core.secrets_collection import SecretsCollection
 from .core.usage import ParserBuilder
 from .exceptions import InvalidBaselineError
+from .exceptions import RevocationError
+from .exceptions import UnableToReadBaselineError
 from .settings import get_plugins
 from .settings import get_settings
 
@@ -30,8 +33,47 @@ def main(argv: Optional[List[str]] = None) -> int:
         handle_scan_action(args)
     elif args.action == 'audit':
         handle_audit_action(args)
+    elif args.action == 'write-off':
+        handle_write_off_action(args)
 
     return 0
+
+
+def handle_write_off_action(args: argparse.Namespace) -> None:
+    try:
+        baseline_data = baseline.load_from_file(args.baseline)
+        secrets = baseline.load(baseline_data, args.baseline)
+
+        ledger = revocation.load_ledger(args.ledger)
+        if ledger is None:
+            ledger = revocation.RevocationLedger(approved_domains=[])
+        if args.approved_domains:
+            ledger.add_approved_domains(args.approved_domains)
+
+        ledger.sync_from_collection(secrets)
+
+        if args.claim:
+            instance_id, owner = args.claim
+            ledger.claim(instance_id, owner)
+        elif args.sign_off:
+            instance_id, domain, attestation = args.sign_off
+            ledger.sign_off(instance_id, domain, attestation)
+
+        revocation.save_ledger(ledger, args.ledger)
+
+        if args.report:
+            report = revocation.build_report(
+                ledger,
+                baseline_filename=args.baseline,
+                ledger_filename=args.ledger,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                print(revocation.format_report(report))
+    except (RevocationError, UnableToReadBaselineError) as e:
+        print('error: {}'.format(str(e)), file=sys.stderr)
+        sys.exit(1)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:

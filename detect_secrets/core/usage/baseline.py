@@ -20,6 +20,11 @@ def parse_args(args: argparse.Namespace) -> None:
     if not hasattr(args, 'baseline') or not args.baseline:
         return initialize_plugin_settings(args)
 
+    # The `write-off` action defines its own positional baseline argument; only the scan and
+    # pre-commit flows carry an optional `--baseline` file to configure plugin settings.
+    if getattr(args, 'action', None) == 'write-off':
+        return initialize_plugin_settings(args)
+
     try:
         loaded_baseline = baseline.load_from_file(args.baseline[0])
     except UnableToReadBaselineError:

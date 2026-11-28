@@ -28,3 +28,28 @@ class NoLineNumberError(Exception):
             'for auditing secret occurrences. Try recreating your baseline to fix '
             'this issue.',
         )
+
+
+class RevocationError(ValueError):
+    """Base error for the rotation revocation ledger workflow."""
+    pass
+
+
+class InvalidRevocationLedgerError(RevocationError):
+    """Think of this as a 400, if reading the ledger had a HTTP status code."""
+    pass
+
+
+class InstanceNotFoundError(RevocationError):
+    """Raised when a sign-off or claim references an unknown instance id."""
+    pass
+
+
+class UnclaimedInstanceError(RevocationError):
+    """Raised when sign-off is attempted before an owner claims the instance."""
+    pass
+
+
+class UnapprovedDomainError(RevocationError):
+    """Raised when sign-off targets a domain outside the approved copy list."""
+    pass
