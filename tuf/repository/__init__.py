@@ -11,3 +11,11 @@ The repository module is not considered part of the stable python-tuf API yet.
 """
 
 from tuf.repository._repository import AbortEdit, Repository  # noqa: F401
+from tuf.repository.quota import (  # noqa: F401
+    MissingMaterial,
+    QuotaCheckResult,
+    QuotaLimits,
+    QuotaMaterial,
+    QuotaViolation,
+    check_release_quota,
+)
