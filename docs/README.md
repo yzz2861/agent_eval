@@ -43,6 +43,11 @@ Dlint uses a simple, folder-based hierarchy written in [Markdown](https://en.wik
 * [`DUO137` `BadItsDangerousKwargUseLinter` insecure "itsdangerous" use allowing empty signing](https://github.com/dlint-py/dlint/blob/master/docs/linters/DUO137.md)
 * [`DUO138` `BadReCatastrophicUseLinter` catastrophic "re" usage - denial-of-service possible](https://github.com/dlint-py/dlint/blob/master/docs/linters/DUO138.md)
 
+# Additional analyses
+
+* [Registry contract analysis](registry-analysis.md) - limited-scope value and
+  registration tracking with `proven`, `violation`, and `needs-review` results.
+
 # FAQs
 
 ## Why not Bandit?

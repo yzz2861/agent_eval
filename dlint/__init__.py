@@ -9,6 +9,8 @@ from . import linters  # noqa F401
 from . import multi  # noqa F401
 from . import namespace  # noqa F401
 from . import redos  # noqa F401
+from . import scope  # noqa F401
+from . import registry  # noqa F401
 from . import test  # noqa F401
 from . import tree  # noqa F401
 from . import util  # noqa F401

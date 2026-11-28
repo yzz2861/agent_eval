@@ -85,6 +85,28 @@ To fine-tune your linting, check out the `flake8` help:
 $ python -m flake8 --help
 ```
 
+## Registry Contract Analysis
+
+Release gates often need to confirm that a static configuration registers only
+the packages allowed by a policy. Dlint includes a limited-scope registry
+analysis for literals, module constants, simple helper functions, and registry
+container writes:
+
+```
+$ python -m dlint.registry \
+    --allow-const ALLOWED_PACKAGES \
+    --register register \
+    --registry REGISTRY \
+    release_policy.py
+```
+
+Values that can be resolved and checked are reported as `proven` or
+`violation`. Anything outside the inferable subset, such as values imported
+from another module or an externally-called wrapper, is reported as
+`needs-review` rather than being treated as approved. See
+[`docs/registry-analysis.md`](docs/registry-analysis.md) for supported syntax,
+exit codes, and business-source fixtures.
+
 ## Inline Editor
 
 Dlint results can also be included inline in your editor for fast feedback.

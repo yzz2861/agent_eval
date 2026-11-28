@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+- `dlint.registry`: limited-scope value and registration analysis for allowlist
+  contracts, with `proven`, `violation`, and `needs-review` results
+- `dlint.scope`: non-executing resolver for literals, module constants, literal
+  containers, and simple helper functions
+- `python -m dlint.registry` release-gate CLI and business-source fixtures
 
 ## [0.10.2] - 2020-02-19
 ### Changed
