@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+* Add repository release preflight with a signing responsibility checklist
+  that reports each external group's independently covered targets.
+
 ### Changed
 
 * Add Python 3.15 to tested versions, remove 3.10 from tested versions.

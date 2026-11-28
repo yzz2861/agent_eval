@@ -23,3 +23,14 @@ This TUF Repository Application Example has the following features:
 Your repository is now running and is accessible on localhost, See e.g.
 http://127.0.0.1:8001/metadata/1.root.json. The
 [client example](../client/README.md) uses this address by default.
+
+### Signing responsibility preflight sample
+
+`preflight_sample.py` builds a small in-memory root/targets state for two
+regional signer groups. The groups deliberately share the release-wide
+`targets` key and one regional key, so the checklist shows that both regions
+can reach the thresholds but neither can approve its targets independently.
+
+```console
+PYTHONPATH=. python examples/repository/preflight_sample.py
+```

@@ -21,9 +21,13 @@ from tuf.api.metadata import (
     Targets,
     Timestamp,
 )
+from tuf.repository.preflight import (
+    ResponsibilityChecklist,
+    preflight_repository,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +174,17 @@ class Repository(ABC):
         if not isinstance(targets, Targets):
             raise AssertionError("Unexpected targets type")
         return targets
+
+    def preflight(
+        self, team_keys: Mapping[str, Iterable[str]]
+    ) -> ResponsibilityChecklist:
+        """Build a signing responsibility checklist for current metadata.
+
+        The checklist reports which targets each external group can approve
+        with exclusive keys. It is advisory and does not change the normal
+        TUF signature verification rules.
+        """
+        return preflight_repository(self, team_keys)
 
     def do_snapshot(
         self, force: bool = False
