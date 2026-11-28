@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from hashlib import sha1
 from statistics import median
 from typing import Any
 
@@ -19,6 +21,24 @@ from sigma.correlations import (
 from sigma.matching.event import Event
 from sigma.matching.match import SigmaMatch
 from sigma.matching.state import SlidingWindowState
+from sigma.matching.completeness import (
+    CompletenessAssessment,
+    CompletenessTracker,
+    CorrelationAssessment,
+)
+
+
+def _group_token(group_key: tuple[Any, ...]) -> tuple[str, ...]:
+    """Convert possibly unhashable group values into a stable mapping key."""
+    return tuple(repr(value) for value in group_key)
+
+
+@dataclass
+class _AlertRecord:
+    alert_id: str
+    window_start: datetime
+    window_end: datetime
+    events: list[Event] = field(default_factory=list)
 
 
 class SigmaCorrelationRuleMatcher:
@@ -29,13 +49,17 @@ class SigmaCorrelationRuleMatcher:
         rule: SigmaCorrelationRule,
         max_state: int | None = None,
         max_events_per_match: int | None = 100,
+        completeness: CompletenessTracker | None = None,
     ) -> None:
         self.rule = rule
         self.max_events_per_match = max_events_per_match
+        self.completeness = completeness or CompletenessTracker()
         self._state = SlidingWindowState(
             window_seconds=rule.timespan.seconds,
             max_entries=max_state,
         )
+        self._latest_timestamp: datetime | None = None
+        self._alerts: dict[tuple[str, tuple[str, ...]], _AlertRecord] = {}
         # Track which base rule names are relevant
         self._rule_names: set[str] = set()
         if rule.rules:
@@ -50,8 +74,17 @@ class SigmaCorrelationRuleMatcher:
         group_key = self._extract_group_key(match)
         self._state.add(group_key, match)
 
-        window_matches = self._state.get_window(group_key, match.timestamp)
-        result = self._evaluate(window_matches, group_key, match.timestamp)
+        # Recovered/late events still belong to the newest open window. Evaluating at
+        # the latest event time prevents a backfilled event from rewinding the window
+        # and keeps its evidence attached to the alert already raised for this group.
+        now = match.timestamp
+        if self._latest_timestamp is None or now > self._latest_timestamp:
+            self._latest_timestamp = now
+        else:
+            now = self._latest_timestamp
+
+        window_matches = self._state.get_window(group_key, now)
+        result = self._evaluate(window_matches, group_key, now)
         return result
 
     def _extract_group_key(self, match: SigmaMatch) -> tuple[Any, ...]:
@@ -146,6 +179,174 @@ class SigmaCorrelationRuleMatcher:
             return None
         return dict(zip(self.rule.group_by, group_key))
 
+    def _completeness(
+        self,
+        matches: list[SigmaMatch],
+        group_key: tuple[Any, ...],
+        now: datetime,
+    ) -> CompletenessAssessment:
+        window_start = now - timedelta(seconds=self._state.window_seconds)
+        return self.completeness.assess(window_start, now, matches, group_key)
+
+    def _bound_outcome(
+        self,
+        op: SigmaCorrelationConditionOperator,
+        lower_bound: int | float,
+        threshold: int | float,
+    ) -> tuple[bool, bool]:
+        """Return ``(possible, confirmed)`` when unknown events can only add matches."""
+        if op in (
+            SigmaCorrelationConditionOperator.GT,
+            SigmaCorrelationConditionOperator.GTE,
+        ):
+            return True, self._compare(op, lower_bound, threshold)
+        if op == SigmaCorrelationConditionOperator.LT:
+            return self._compare(op, lower_bound, threshold), False
+        if op == SigmaCorrelationConditionOperator.LTE:
+            return self._compare(op, lower_bound, threshold), False
+        if op == SigmaCorrelationConditionOperator.EQ:
+            return lower_bound <= threshold, False
+        if op == SigmaCorrelationConditionOperator.NEQ:
+            if lower_bound > threshold:
+                return True, True
+            return True, False
+        return False, False
+
+    def _assess_numeric(
+        self,
+        op: SigmaCorrelationConditionOperator,
+        observed: int | float,
+        threshold: int | float,
+        matches: list[SigmaMatch],
+        group_key: tuple[Any, ...],
+        now: datetime,
+    ) -> CorrelationAssessment:
+        completeness = self._completeness(matches, group_key, now)
+        if completeness.complete:
+            return CorrelationAssessment.complete_value(
+                observed, self._compare(op, observed, threshold)
+            )
+        possible, confirmed = self._bound_outcome(op, observed, threshold)
+        return CorrelationAssessment.uncertain_value(observed, possible, confirmed, completeness)
+
+    def _assess_aggregate(
+        self,
+        op: SigmaCorrelationConditionOperator,
+        threshold: int | float,
+        observed: int | float,
+        matches: list[SigmaMatch],
+        group_key: tuple[Any, ...],
+        now: datetime,
+        monotonic: bool = False,
+    ) -> CorrelationAssessment:
+        """Conservative assessment for aggregates whose sign/direction is unknown."""
+        completeness = self._completeness(matches, group_key, now)
+        if completeness.complete:
+            return CorrelationAssessment.complete_value(
+                observed, self._compare(op, observed, threshold)
+            )
+        if not monotonic:
+            return CorrelationAssessment.uncertain_value(observed, True, False, completeness)
+        possible, confirmed = self._bound_outcome(op, observed, threshold)
+        return CorrelationAssessment.uncertain_value(observed, possible, confirmed, completeness)
+
+    def _assess_presence(
+        self,
+        matches: list[SigmaMatch],
+        group_key: tuple[Any, ...],
+        now: datetime,
+        satisfied: bool,
+    ) -> CorrelationAssessment:
+        completeness = self._completeness(matches, group_key, now)
+        return CorrelationAssessment(
+            lower_bound=None,
+            upper_bound=None,
+            possible=satisfied or not completeness.complete,
+            confirmed=satisfied,
+            complete=completeness.complete,
+            unknown_intervals=completeness.unknown_intervals,
+            sources=completeness.sources,
+        )
+
+    def _merge_evidence(self, existing: list[Event], incoming: list[Event]) -> list[Event]:
+        events: list[Event] = []
+        seen: set[int] = set()
+        for event in sorted(existing + incoming, key=lambda item: item.timestamp):
+            marker = id(event)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            events.append(event)
+            if self.max_events_per_match is not None and len(events) >= self.max_events_per_match:
+                break
+        return events
+
+    def _alert_identity(
+        self,
+        rule_name: str,
+        group_token: tuple[str, ...],
+        anchor: datetime,
+    ) -> str:
+        material = "|".join((rule_name, repr(group_token), anchor.isoformat())).encode("utf-8")
+        return f"{rule_name}:{sha1(material).hexdigest()[:16]}"
+
+    def _emit(
+        self,
+        matches: list[SigmaMatch],
+        group_key: tuple[Any, ...],
+        now: datetime,
+        assessment: CorrelationAssessment,
+    ) -> list[SigmaMatch]:
+        """Emit a correlation match, reusing the alert identity for overlapping windows."""
+        if not assessment.possible:
+            return []
+
+        cutoff = now - timedelta(seconds=self._state.window_seconds)
+        for key, record in list(self._alerts.items()):
+            if record.window_end < cutoff:
+                del self._alerts[key]
+
+        rule_name = self.rule.name or self.rule.title or "correlation"
+        key = (rule_name, _group_token(group_key))
+        incoming = self._collect_events(matches)
+        record = self._alerts.get(key)
+        if record is not None and record.window_end >= cutoff:
+            record.events = self._merge_evidence(record.events, incoming)
+            if incoming:
+                first = min(event.timestamp for event in incoming)
+                if first < record.window_start:
+                    record.window_start = first
+            if now > record.window_end:
+                record.window_end = now
+            alert_id = record.alert_id
+            evidence = record.events
+        else:
+            evidence = self._merge_evidence([], incoming)
+            anchor = min((event.timestamp for event in incoming), default=now)
+            alert_id = self._alert_identity(rule_name, key[1], anchor)
+            self._alerts[key] = _AlertRecord(
+                alert_id=alert_id,
+                window_start=anchor,
+                window_end=now,
+                events=evidence,
+            )
+
+        return [
+            SigmaMatch(
+                rule=self.rule,
+                events=evidence,
+                timestamp=now,
+                group_values=self._make_group_values(group_key),
+                alert_id=alert_id,
+                lower_bound=assessment.lower_bound,
+                upper_bound=assessment.upper_bound,
+                possible=assessment.possible,
+                confirmed=assessment.confirmed,
+                complete=assessment.complete,
+                assessment=assessment,
+            )
+        ]
+
     def _eval_event_count(
         self,
         matches: list[SigmaMatch],
@@ -156,16 +357,10 @@ class SigmaCorrelationRuleMatcher:
         if not isinstance(condition, SigmaCorrelationCondition):
             return []
         count = len(matches)
-        if self._compare(condition.op, count, condition.count):
-            return [
-                SigmaMatch(
-                    rule=self.rule,
-                    events=self._collect_events(matches),
-                    timestamp=now,
-                    group_values=self._make_group_values(group_key),
-                )
-            ]
-        return []
+        assessment = self._assess_numeric(
+            condition.op, count, condition.count, matches, group_key, now
+        )
+        return self._emit(matches, group_key, now, assessment)
 
     def _eval_value_count(
         self,
@@ -186,16 +381,10 @@ class SigmaCorrelationRuleMatcher:
                 val = e.data.get(field_ref)  # type: ignore[arg-type]
                 if val is not None:
                     values.add(val)
-        if self._compare(condition.op, len(values), condition.count):
-            return [
-                SigmaMatch(
-                    rule=self.rule,
-                    events=self._collect_events(matches),
-                    timestamp=now,
-                    group_values=self._make_group_values(group_key),
-                )
-            ]
-        return []
+        assessment = self._assess_numeric(
+            condition.op, len(values), condition.count, matches, group_key, now
+        )
+        return self._emit(matches, group_key, now, assessment)
 
     def _eval_extended_expr(
         self, node: CorrelationConditionItem | SigmaRuleReference, fired_rules: set[str]
@@ -258,30 +447,24 @@ class SigmaCorrelationRuleMatcher:
             fired_rules: set[str] = {
                 name for m in matches if (name := getattr(m.rule, "name", None))
             }
-            if self._eval_extended_expr(self.rule.condition.parsed, fired_rules):
-                return [
-                    SigmaMatch(
-                        rule=self.rule,
-                        events=self._collect_events(matches),
-                        timestamp=now,
-                        group_values=self._make_group_values(group_key),
-                    )
-                ]
-            return []
+            satisfied = self._eval_extended_expr(self.rule.condition.parsed, fired_rules)
+            return self._emit(
+                matches,
+                group_key,
+                now,
+                self._assess_presence(matches, group_key, now, satisfied),
+            )
         matched_rules: set[str] = set()
         for m in matches:
             if hasattr(m.rule, "name") and m.rule.name:
                 matched_rules.add(m.rule.name)
-        if self._rule_names and self._rule_names.issubset(matched_rules):
-            return [
-                SigmaMatch(
-                    rule=self.rule,
-                    events=self._collect_events(matches),
-                    timestamp=now,
-                    group_values=self._make_group_values(group_key),
-                )
-            ]
-        return []
+        satisfied = bool(self._rule_names and self._rule_names.issubset(matched_rules))
+        return self._emit(
+            matches,
+            group_key,
+            now,
+            self._assess_presence(matches, group_key, now, satisfied),
+        )
 
     def _eval_temporal_ordered(
         self,
@@ -297,16 +480,12 @@ class SigmaCorrelationRuleMatcher:
                 if name and name not in rule_first_fire:
                     rule_first_fire[name] = m.timestamp
             ok, _ = self._eval_ordered_extended_expr(self.rule.condition.parsed, rule_first_fire)
-            if ok:
-                return [
-                    SigmaMatch(
-                        rule=self.rule,
-                        events=self._collect_events(matches),
-                        timestamp=now,
-                        group_values=self._make_group_values(group_key),
-                    )
-                ]
-            return []
+            return self._emit(
+                matches,
+                group_key,
+                now,
+                self._assess_presence(matches, group_key, now, ok),
+            )
         if not self.rule.rules:
             return []
         expected_order = [ref.reference for ref in self.rule.rules]
@@ -316,15 +495,18 @@ class SigmaCorrelationRuleMatcher:
             if hasattr(m.rule, "name") and m.rule.name == expected_order[seen_idx]:
                 seen_idx += 1
                 if seen_idx >= len(expected_order):
-                    return [
-                        SigmaMatch(
-                            rule=self.rule,
-                            events=self._collect_events(matches),
-                            timestamp=now,
-                            group_values=self._make_group_values(group_key),
-                        )
-                    ]
-        return []
+                    return self._emit(
+                        matches,
+                        group_key,
+                        now,
+                        self._assess_presence(matches, group_key, now, True),
+                    )
+        return self._emit(
+            matches,
+            group_key,
+            now,
+            self._assess_presence(matches, group_key, now, False),
+        )
 
     def _eval_value_aggregate(
         self,
@@ -368,13 +550,13 @@ class SigmaCorrelationRuleMatcher:
         else:
             return []
 
-        if self._compare(condition.op, result, condition.count):
-            return [
-                SigmaMatch(
-                    rule=self.rule,
-                    events=self._collect_events(matches),
-                    timestamp=now,
-                    group_values=self._make_group_values(group_key),
-                )
-            ]
-        return []
+        assessment = self._assess_aggregate(
+            condition.op,
+            condition.count,
+            result,
+            matches,
+            group_key,
+            now,
+            monotonic=agg_type == "sum",
+        )
+        return self._emit(matches, group_key, now, assessment)

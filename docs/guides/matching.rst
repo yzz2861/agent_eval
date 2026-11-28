@@ -243,3 +243,42 @@ Two constructor parameters control memory use for correlation state:
   correlation match to avoid unbounded memory growth on high-cardinality rules.
 * ``max_correlation_state`` (default ``None``, unlimited) — limits the total number of
   entries retained in the sliding window per group key.
+
+Source Completeness and Late Evidence
+-------------------------------------
+
+A collector can stop receiving data for one partition while other partitions keep
+reporting. A raw count from the surviving partitions is then only a lower bound, not
+proof that a threshold was not crossed. Register per-source watermarks and known
+interruption intervals so correlation rules can distinguish confirmed counts from
+possible ones:
+
+.. code-block:: python
+
+    matcher = SigmaMatcher(collection)
+
+    # Events at or before this watermark are known to be complete for p1.
+    matcher.set_watermark("collector-a", watermark, partition="p1")
+
+    # A half-open interval [start, end): an event at end may exist again.
+    matcher.mark_outage("collector-a", outage_start, outage_end, partition="p1")
+
+When a relevant source is incomplete, ``SigmaMatch.lower_bound`` is the number of
+matches that are definitely present and ``SigmaMatch.possible`` indicates whether the
+threshold could still be met. ``SigmaMatch.confirmed`` is only true when the lower bound
+already satisfies the condition. ``assessment.unknown_intervals`` records the clipped
+parts of the correlation window that may contain late events. Outages on unrelated
+partitions are ignored.
+
+The sliding window includes events exactly at ``now - timespan`` and excludes events
+just before that boundary. Events at the current edge are included. When missing events
+arrive after recovery, call :meth:`~sigma.matching.SigmaMatcher.mark_recovered` and feed
+them through the matcher normally: the same ``alert_id`` is reused and its ``events``
+list is extended with the recovered evidence instead of producing a duplicate alert.
+
+``mark_recovered`` closes ongoing outage intervals. Passing ``backfilled_until``
+advances the watermark to the point that has been replayed. Without it, the watermark
+is left unchanged and the historical interruption remains visible as unknown evidence
+until the caller advances the watermark. A watermark that already lies past the end of
+an outage means the interval has been replayed and no longer contributes unknown
+coverage.

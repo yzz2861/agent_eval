@@ -26,6 +26,8 @@ class Event:
     logsource: EventLogSource
     data: dict[str, Any]
     raw: str | None = None
+    source: Any = None
+    partition: Any = None
     _raw_cache: str | None = field(init=False, default=None, repr=False, compare=False)
 
     def get_raw(self) -> str:

@@ -19,21 +19,31 @@ class SlidingWindowState:
     def add(self, group_key: tuple[Any, ...], match: SigmaMatch) -> None:
         """Add a match to the state for the given group key."""
         entries = self._state[group_key]
-        entries.append((match.timestamp, match))
+        entry = (match.timestamp, match)
+        # Late/recovered events can arrive out of order. Keep the deque ordered so
+        # the oldest entry is always at the left, but never discard a newer event
+        # merely because a late one is appended.
+        index = len(entries)
+        while index > 0 and entries[index - 1][0] > match.timestamp:
+            index -= 1
+        entries.insert(index, entry)
         if self.max_entries is not None and len(entries) > self.max_entries:
             entries.popleft()
 
     def get_window(self, group_key: tuple[Any, ...], now: datetime) -> list[SigmaMatch]:
         """Get all matches within the time window for the given group key."""
         self._evict_group(group_key, now)
-        return [match for _, match in self._state[group_key]]
+        cutoff = now - timedelta(seconds=self.window_seconds)
+        return [match for timestamp, match in self._state[group_key] if cutoff <= timestamp <= now]
 
     def _evict_group(self, group_key: tuple[Any, ...], now: datetime) -> None:
         """Remove entries outside the time window."""
         entries = self._state[group_key]
         cutoff = now - timedelta(seconds=self.window_seconds)
-        while entries and entries[0][0] < cutoff:
-            entries.popleft()
+        kept = deque(
+            (timestamp, match) for timestamp, match in entries if cutoff <= timestamp <= now
+        )
+        self._state[group_key] = kept
 
     def evict(self) -> None:
         """Remove empty groups."""

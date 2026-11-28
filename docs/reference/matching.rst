@@ -57,6 +57,34 @@ SigmaCorrelationRuleMatcher
    :undoc-members:
    :show-inheritance:
 
+Source Completeness
+-------------------
+
+.. autoclass:: sigma.matching.SourceStatus
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.OutageInterval
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.CompletenessTracker
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.CompletenessAssessment
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.CorrelationAssessment
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 Internal Components
 -------------------
 

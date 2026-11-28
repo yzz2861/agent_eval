@@ -1443,3 +1443,232 @@ detection:
         assert len(self._match(yaml_str, {"field": "test\ndata"})) == 1  # dot matches newline
         assert len(self._match(yaml_str, {"field": "testXdata"})) == 1
         assert len(self._match(yaml_str, {"field": "no match"})) == 0
+
+
+class TestCorrelationCompleteness:
+    """Correlation counts must account for source watermarks and collector outages."""
+
+    _COLLECTION = """
+title: Base Rule
+name: base_rule
+status: test
+logsource:
+    category: test
+    product: test
+detection:
+    selection:
+        field: "trigger"
+    condition: selection
+---
+title: Count Correlation
+name: count_corr
+status: test
+correlation:
+    type: event_count
+    rules:
+        - base_rule
+    group-by:
+        - src_ip
+    timespan: 5m
+    condition:
+        gte: 3
+"""
+
+    _LOGSOURCE = EventLogSource(category="test", product="test")
+
+    def _matcher(self) -> SigmaMatcher:
+        return SigmaMatcher(SigmaCollection.from_yaml(self._COLLECTION))
+
+    def _event(
+        self,
+        timestamp: datetime,
+        partition: str = "p1",
+        source: str = "collector-a",
+        src_ip: str = "1.2.3.4",
+    ) -> Event:
+        return Event(
+            timestamp=timestamp,
+            logsource=self._LOGSOURCE,
+            data={"field": "trigger", "src_ip": src_ip, "partition": partition},
+            source=source,
+            partition=partition,
+        )
+
+    @staticmethod
+    def _correlation_matches(matches: list[SigmaMatch]) -> list[SigmaMatch]:
+        return [match for match in matches if match.rule.name == "count_corr"]
+
+    def test_relevant_partition_outage_emits_possible_alert_with_lower_bound(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            matcher.mark_outage(
+                "collector-a",
+                now - timedelta(minutes=4),
+                now - timedelta(minutes=1),
+                partition="p1",
+            )
+
+            matcher.match(self._event(now - timedelta(minutes=4, seconds=1)))
+            matches = matcher.match(self._event(now))
+
+            correlations = self._correlation_matches(matches)
+            assert len(correlations) == 1
+            correlation = correlations[0]
+            assert correlation.possible is True
+            assert correlation.confirmed is False
+            assert correlation.complete is False
+            assert correlation.lower_bound == 2
+            assert correlation.assessment is not None
+            assert correlation.assessment.unknown_intervals == (
+                (now - timedelta(minutes=4), now - timedelta(minutes=1)),
+            )
+
+    def test_unrelated_partition_outage_does_not_taint_complete_count(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            matcher.set_watermark("collector-b", now, partition="p2")
+            matcher.mark_outage(
+                "collector-b",
+                now - timedelta(minutes=4),
+                now - timedelta(minutes=1),
+                partition="p2",
+            )
+
+            for offset in (4, 2, 0):
+                matches = matcher.match(
+                    self._event(now - timedelta(minutes=offset), partition="p1")
+                )
+
+            correlations = self._correlation_matches(matches)
+            assert len(correlations) == 1
+            correlation = correlations[0]
+            assert correlation.possible is True
+            assert correlation.confirmed is True
+            assert correlation.complete is True
+            assert correlation.lower_bound == 3
+            assert correlation.assessment is not None
+            assert correlation.assessment.unknown_intervals == ()
+
+    def test_low_watermark_keeps_count_possible_without_outage(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            matcher.set_watermark(partition="p1", watermark=now - timedelta(minutes=2))
+
+            for offset in (timedelta(minutes=4), timedelta(minutes=1)):
+                matches = matcher.match(self._event(now - offset))
+
+            correlations = self._correlation_matches(matches)
+            assert len(correlations) == 1
+            assert correlations[0].complete is False
+            assert correlations[0].possible is True
+            assert correlations[0].confirmed is False
+            assert correlations[0].lower_bound == 2
+            assert correlations[0].assessment is not None
+            assert correlations[0].assessment.unknown_intervals == (
+                (now - timedelta(minutes=2), now - timedelta(minutes=1)),
+            )
+
+    def test_logsource_scoped_status_is_matched_by_containment(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            matcher.set_watermark(self._LOGSOURCE, now - timedelta(minutes=2))
+
+            for offset in (timedelta(minutes=4), timedelta(minutes=1)):
+                matches = matcher.match(self._event(now - offset, source="any"))
+
+            correlations = self._correlation_matches(matches)
+            assert len(correlations) == 1
+            assert correlations[0].complete is False
+            assert correlations[0].lower_bound == 2
+
+    def test_event_exactly_at_window_edge_is_included(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            for offset in (timedelta(minutes=5), timedelta(minutes=1), timedelta(0)):
+                matches = matcher.match(self._event(now - offset))
+
+            correlations = self._correlation_matches(matches)
+            assert len(correlations) == 1
+            assert correlations[0].confirmed is True
+            assert correlations[0].lower_bound == 3
+            assert len(correlations[0].events) == 3
+
+    def test_event_just_outside_window_edge_is_excluded(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            for offset in (
+                timedelta(minutes=5, microseconds=1),
+                timedelta(minutes=1),
+                timedelta(0),
+            ):
+                matches = matcher.match(self._event(now - offset))
+
+            assert self._correlation_matches(matches) == []
+
+    def test_recovery_supplements_evidence_under_same_alert_identity(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            matcher.mark_outage(
+                "collector-a",
+                now - timedelta(minutes=4),
+                partition="p1",
+            )
+
+            matcher.match(self._event(now - timedelta(minutes=4, seconds=1)))
+            first = self._correlation_matches(
+                matcher.match(self._event(now - timedelta(seconds=30)))
+            )
+            assert len(first) == 1
+            original_alert_id = first[0].alert_id
+            assert original_alert_id is not None
+            assert first[0].lower_bound == 2
+
+            matcher.mark_recovered("collector-a", now, partition="p1")
+            late_event = self._event(now - timedelta(minutes=3))
+            recovered = self._correlation_matches(matcher.match(late_event))
+
+            assert len(recovered) == 1
+            assert recovered[0].alert_id == original_alert_id
+            assert recovered[0].lower_bound == 3
+            assert recovered[0].confirmed is True
+            assert recovered[0].complete is False
+            assert late_event in recovered[0].events
+            assert len(recovered[0].events) == 3
+
+    def test_outage_ending_at_window_start_is_outside_the_window(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            matcher.mark_outage(
+                "collector-a",
+                now - timedelta(minutes=8),
+                now - timedelta(minutes=5),
+                partition="p1",
+            )
+
+            for offset in (timedelta(minutes=4), timedelta(minutes=2), timedelta(0)):
+                matches = matcher.match(self._event(now - offset))
+
+            correlations = self._correlation_matches(matches)
+            assert len(correlations) == 1
+            assert correlations[0].complete is True
+            assert correlations[0].confirmed is True
+
+    def test_watermark_past_outage_end_clears_uncertainty(self):
+        now = datetime.now(tz=timezone.utc)
+        with self._matcher() as matcher:
+            matcher.mark_outage(
+                "collector-a",
+                now - timedelta(minutes=4),
+                now - timedelta(minutes=1),
+                partition="p1",
+            )
+            matcher.set_watermark("collector-a", now, partition="p1")
+
+            for offset in (timedelta(minutes=4), timedelta(minutes=2), timedelta(0)):
+                matches = matcher.match(self._event(now - offset))
+
+            correlations = self._correlation_matches(matches)
+            assert len(correlations) == 1
+            assert correlations[0].complete is True
+            assert correlations[0].confirmed is True
+            assert correlations[0].unknown_intervals == ()

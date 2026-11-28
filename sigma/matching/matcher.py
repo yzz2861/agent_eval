@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Any, Iterable
-
-from typing_extensions import Self
+from datetime import datetime
+from typing import Any, Iterable, Self
 
 from sigma.collection import SigmaCollection
 from sigma.correlations import SigmaCorrelationRule, SigmaExtendedCorrelationCondition
 from sigma.matching.compiler import MatchCompiler
+from sigma.matching.completeness import CompletenessTracker, SourceStatus, OutageInterval
 from sigma.matching.correlation_matcher import SigmaCorrelationRuleMatcher
 from sigma.matching.event import Event, EventLogSource
 from sigma.matching.match import SigmaMatch
@@ -31,8 +31,10 @@ class SigmaMatcher:
         max_workers: int | None = None,
         max_events_per_match: int | None = 100,
         max_correlation_state: int | None = None,
+        completeness: CompletenessTracker | None = None,
     ) -> None:
         self._compiler = MatchCompiler()
+        self.completeness = completeness or CompletenessTracker()
 
         # Apply pipeline if provided
         if pipeline is not None:
@@ -63,6 +65,7 @@ class SigmaMatcher:
                     rule,
                     max_state=max_correlation_state,
                     max_events_per_match=max_events_per_match,
+                    completeness=self.completeness,
                 )
                 self._correlation_matchers.append(cm)
                 if rule.rules:
@@ -117,6 +120,102 @@ class SigmaMatcher:
             if event_ls in rule_ls:
                 result.extend(matchers)
         return result
+
+    # Source completeness API -------------------------------------------------
+
+    @property
+    def sources(self) -> dict[tuple[Any, Any], SourceStatus]:
+        """Registered source/partition statuses keyed by ``(source, partition)``."""
+        return self.completeness.statuses
+
+    @property
+    def source_statuses(self) -> dict[tuple[Any, Any], SourceStatus]:
+        return self.sources
+
+    def register_source(
+        self,
+        source: Any = None,
+        watermark: datetime | None = None,
+        *,
+        partition: Any = None,
+        logsource: EventLogSource | None = None,
+    ) -> SourceStatus:
+        return self.completeness.register(
+            source, watermark, partition=partition, logsource=logsource
+        )
+
+    def set_watermark(
+        self,
+        source: Any = None,
+        watermark: datetime | None = None,
+        *,
+        partition: Any = None,
+        logsource: EventLogSource | None = None,
+    ) -> SourceStatus:
+        """Set the timestamp up to which a source/partition is known complete."""
+        return self.completeness.set_watermark(
+            source, watermark, partition=partition, logsource=logsource
+        )
+
+    def set_source_watermark(
+        self,
+        source: Any = None,
+        watermark: datetime | None = None,
+        *,
+        partition: Any = None,
+        logsource: EventLogSource | None = None,
+    ) -> SourceStatus:
+        return self.set_watermark(source, watermark, partition=partition, logsource=logsource)
+
+    update_watermark = set_watermark
+
+    def mark_outage(
+        self,
+        source: Any = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        *,
+        partition: Any = None,
+        logsource: EventLogSource | None = None,
+        reason: str | None = None,
+    ) -> OutageInterval:
+        """Declare a known collector interruption as a half-open interval."""
+        return self.completeness.add_outage(
+            source,
+            start,
+            end,
+            partition=partition,
+            logsource=logsource,
+            reason=reason,
+        )
+
+    record_outage = mark_outage
+    declare_outage = mark_outage
+    mark_interruption = mark_outage
+
+    def mark_recovered(
+        self,
+        source: Any = None,
+        timestamp: datetime | None = None,
+        *,
+        partition: Any = None,
+        backfilled_until: datetime | None = None,
+    ) -> SourceStatus:
+        """Close ongoing interruptions and optionally advance the source watermark."""
+        return self.completeness.recover(
+            source,
+            timestamp,
+            partition=partition,
+            backfilled_until=backfilled_until,
+        )
+
+    recover_source = mark_recovered
+    mark_source_recovered = mark_recovered
+
+    def get_source_status(
+        self, source: Any = None, *, partition: Any = None
+    ) -> SourceStatus | None:
+        return self.completeness.get(source, partition)
 
     def close(self) -> None:
         """Clean up resources."""
