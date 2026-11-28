@@ -14,6 +14,7 @@ from django.utils.functional import SimpleLazyObject, empty
 
 from csp.constants import HEADER, HEADER_REPORT_ONLY
 from csp.exceptions import CSPNonceError
+from csp.reporting import apply_reporting_headers
 from csp.utils import DIRECTIVES_T, build_policy
 
 if TYPE_CHECKING:
@@ -102,6 +103,10 @@ class CSPMiddleware(MiddlewareMixin):
             is_not_excluded = not request.path_info.startswith(tuple(prefixes))
             if no_header and is_not_exempt and is_not_excluded:
                 response[HEADER_REPORT_ONLY] = csp_ro
+
+        # Reporting endpoint registrations are independent of the policy header. Emit both
+        # generations while configured so clients can migrate without a reporting gap.
+        apply_reporting_headers(response)
 
         # Once we've written the header, accessing the `request.csp_nonce` will no longer trigger
         # the nonce to be added to the header. Instead we throw an error here to catch this since

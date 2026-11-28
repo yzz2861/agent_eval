@@ -110,9 +110,9 @@ policy.
        on the same origin.
 
 ``REPORT_PERCENTAGE``
-    Percentage of requests that should see the ``report-uri`` directive.  Use this to throttle the
-    number of CSP violation reports made to your ``report-uri``. A **float** between 0.0 and 100.0
-    (0.0 = no reports at all, 100.0 = always report).  Ignored if ``report-uri`` isn't set.
+    Percentage of requests that should see the ``report-uri`` and ``report-to`` directives.  Use
+    this to throttle the number of CSP violation reports. A **float** between 0.0 and 100.0
+    (0.0 = no reports at all, 100.0 = always report).  Ignored if neither directive is set.
 
     .. note::
        To allow rate limiting, ``csp.contrib.rate_limiting.RateLimitedCSPMiddleware`` must be used

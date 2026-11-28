@@ -148,6 +148,9 @@ the separate `CONTENT_SECURITY_POLICY` and `CONTENT_SECURITY_POLICY_REPORT_ONLY`
 
 - Added comprehensive type hints. ([#228](https://github.com/mozilla/django-csp/pull/228))
 - Added `EXCLUDE_URL_PREFIXES` check not a string. ([#252](https://github.com/mozilla/django-csp/pull/252))
+- Added reporting-endpoint registration support and deployment checks for both the legacy
+  `Report-To` and current `Reporting-Endpoints` generations, including legacy `report-uri` fallback
+  coverage and a release-loss preview (`manage.py csp_reporting_plan`).
 - Added support for CSP configuration as sets. ([#251](https://github.com/mozilla/django-csp/pull/251))
 - Changed `REPORT_PERCENTAGE` to be a float between `0.0` and `100.0` and improved behavior for 100%
 report percentage to always send CSP reports.

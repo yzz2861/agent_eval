@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 class RateLimitedCSPMiddleware(CSPMiddleware):
     """A CSP middleware that rate-limits the number of violation reports sent
-    to report-uri by excluding it from some requests."""
+    to report-uri/report-to by excluding them from some requests."""
 
     def get_policy_parts(self, request: HttpRequest, response: HttpResponseBase, report_only: bool = False) -> PolicyParts:
         policy_parts = super().get_policy_parts(request, response, report_only)

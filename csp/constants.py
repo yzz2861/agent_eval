@@ -2,6 +2,8 @@ from typing import Any
 
 HEADER = "Content-Security-Policy"
 HEADER_REPORT_ONLY = "Content-Security-Policy-Report-Only"
+HEADER_REPORTING_ENDPOINTS = "Reporting-Endpoints"
+HEADER_REPORT_TO = "Report-To"
 
 NONE = "'none'"
 REPORT_SAMPLE = "'report-sample'"

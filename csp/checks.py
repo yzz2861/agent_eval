@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Any
 from django.conf import settings
 from django.core import checks
 from django.core.checks import Error, register
+from django.core.checks import Warning as CheckWarning
 
 from packaging.version import Version
 
 from csp.constants import NONCE
+from csp.reporting import GENERATIONS, audit_reporting
 
 if TYPE_CHECKING:
     from django.apps.config import AppConfig
@@ -127,3 +129,93 @@ def check_exclude_url_prefixes_is_not_string(app_configs: Sequence[AppConfig] | 
             )
 
     return errors
+
+
+@register(checks.Tags.security)
+def check_csp_reporting_endpoints(app_configs: Sequence[AppConfig] | None, **kwargs: Any) -> list[Error | CheckWarning]:
+    """Audit CSP reporting endpoint registrations and legacy fallback coverage."""
+    return [
+        *check_reporting_endpoint_references(app_configs, **kwargs),
+        *check_reporting_compatibility(app_configs, **kwargs),
+    ]
+
+
+def check_reporting_endpoint_references(app_configs: Sequence[AppConfig] | None, **kwargs: Any) -> list[Error | CheckWarning]:
+    """Validate each policy reference against both endpoint registration generations."""
+    plan = audit_reporting()
+    messages: list[Error | CheckWarning] = []
+
+    for issue in plan.issues:
+        messages.append(Error(issue, id="csp.E003"))
+
+    for policy in plan.policies:
+        for group in policy.report_to_groups:
+            registered_generations = {registration.generation for registration in plan.registrations if registration.group == group}
+            if not registered_generations:
+                messages.append(
+                    Error(
+                        f"The {policy.setting} setting references report-to group {group!r}, but no endpoint registration defines that group.",
+                        id="csp.E004",
+                    )
+                )
+            elif registered_generations != set(GENERATIONS):
+                missing = sorted(set(GENERATIONS) - registered_generations)
+                messages.append(
+                    CheckWarning(
+                        f"The {policy.setting} setting references report-to group {group!r}, which is not "
+                        f"registered for the {', '.join(missing)} endpoint generation.",
+                        id="csp.W001",
+                    )
+                )
+
+    return messages
+
+
+def check_reporting_compatibility(app_configs: Sequence[AppConfig] | None, **kwargs: Any) -> list[Error | CheckWarning]:
+    """Check legacy report destinations and preview the first release that can lose reports."""
+    plan = audit_reporting()
+    messages: list[Error | CheckWarning] = []
+
+    for policy in plan.policies:
+        if policy.has_reporting and not policy.report_uri and policy.compatibility_until is not None:
+            if policy.compatibility_until > plan.now:
+                messages.append(
+                    CheckWarning(
+                        f"The {policy.setting} setting has no report-uri fallback while legacy browser "
+                        f"support is configured until {policy.compatibility_until.isoformat()}.",
+                        id="csp.W002",
+                    )
+                )
+
+    loss = plan.first_loss_release
+    if loss is not None:
+        moment = loss.release_at or loss.at
+        messages.append(
+            CheckWarning(
+                "CSP reporting may start losing reports at the first release "
+                f"{loss.release!r} ({moment.isoformat() if moment else 'unknown time'}): "
+                f"policy {loss.policy!r}, client generation {loss.client_generation!r}, "
+                f"destination {loss.destination!r}; {loss.reason}.",
+                id="csp.W003",
+            )
+        )
+    elif plan.first_loss_at is not None:
+        messages.append(
+            CheckWarning(
+                f"CSP reporting may start losing reports at {plan.first_loss_at.isoformat()}; "
+                "configure CSP_REPORTING_RELEASES to preview the first affected release.",
+                id="csp.W003",
+            )
+        )
+
+    return messages
+
+
+# Descriptive aliases used by deployment tooling.
+check_reporting_endpoints = check_csp_reporting_endpoints
+check_reporting_plan = check_csp_reporting_endpoints
+check_reporting_endpoint_registry = check_reporting_endpoint_references
+check_report_to_endpoints = check_reporting_endpoint_references
+check_report_to_registrations = check_reporting_endpoint_references
+check_report_uri_fallback = check_reporting_compatibility
+check_report_sampling = check_reporting_compatibility
