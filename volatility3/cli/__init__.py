@@ -43,6 +43,7 @@ from volatility3.framework import (
     exceptions,
     interfaces,
     plugins,
+    session,
 )
 from volatility3.framework.automagic import stacker
 from volatility3.framework.configuration import requirements
@@ -204,6 +205,14 @@ class CommandLine:
         parser.add_argument(
             "--save-config",
             help="Save configuration JSON file to a file",
+            default=None,
+            type=str,
+        )
+        parser.add_argument(
+            "--analysis-receipt",
+            "--receipt",
+            dest="analysis_receipt",
+            help="Write a deterministic receipt of the layers, type sources and renderer used",
             default=None,
             type=str,
         )
@@ -479,6 +488,20 @@ class CommandLine:
             if args.quiet:
                 progress_callback = MuteProgress()
 
+            analysis_session = None
+            if args.analysis_receipt:
+                analysis_session = session.AnalysisSession(name=args.plugin)
+                analysis_session.bind_renderer(
+                    renderers[args.renderer],
+                    name=args.renderer,
+                    options={
+                        "filters": args.filters,
+                        "hide_columns": args.hide_columns,
+                    },
+                    filters=args.filters,
+                    column_hide_list=args.hide_columns,
+                )
+
             constructed = plugins.construct_plugin(
                 ctx,
                 automagics,
@@ -486,6 +509,7 @@ class CommandLine:
                 base_config_path,
                 progress_callback,
                 self.file_handler_class_factory(),
+                analysis_session=analysis_session,
             )
 
             if args.write_config:
@@ -521,10 +545,14 @@ class CommandLine:
                     f"Successfully constructed {args.plugin} {constructed.version}"
                 )
                 grid = constructed.run()
+                if analysis_session is not None:
+                    grid = analysis_session.guard_treegrid(grid)
                 renderer = renderers[args.renderer]()
                 renderer.filter = text_filter.CLIFilter(grid, args.filters)
                 renderer.column_hide_list = args.hide_columns
                 renderer.render(grid)
+                if analysis_session is not None and args.analysis_receipt:
+                    analysis_session.receipt.write(args.analysis_receipt)
         except exceptions.VolatilityException as excp:
             self.process_exceptions(excp)
 

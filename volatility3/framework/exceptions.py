@@ -133,6 +133,39 @@ class RenderException(VolatilityException):
     """Thrown if there is an error during rendering"""
 
 
+class SessionError(VolatilityException):
+    """Thrown when an analysis session cannot maintain a stable binding."""
+
+
+class BindingConflictError(SessionError):
+    """Thrown when a pinned resource is replaced by a different revision."""
+
+
+class MissingResourceError(SessionError):
+    """Thrown when a deferred resource cannot be bound."""
+
+    def __init__(self, kind: str, name: str, reason: Optional[str] = None) -> None:
+        message = f"Unable to bind {kind} {name}"
+        if reason:
+            message = f"{message}: {reason}"
+        super().__init__(message)
+        self.kind = kind
+        self.name = name
+        self.reason = reason
+
+
+class RowVersionError(SessionError):
+    """Thrown when an output row would span two receipt revisions."""
+
+
+class ReceiptMismatchError(SessionError):
+    """Thrown when a receipt cannot be recomputed from the same resources."""
+
+
+class SessionFrozenError(SessionError):
+    """Thrown when a fixed binding is changed after a session is frozen."""
+
+
 class LinuxPageCacheException(VolatilityException):
     """Thrown if there is an error during Linux Page Cache processing"""
 

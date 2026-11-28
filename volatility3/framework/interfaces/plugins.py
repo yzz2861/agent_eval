@@ -141,6 +141,7 @@ class PluginInterface(
                 self.config[requirement.name] = requirement.default
 
         self._file_handler: Type[FileHandlerInterface] = FileHandlerInterface
+        self._analysis_session = None
 
     @property
     def open(self):
@@ -152,6 +153,34 @@ class PluginInterface(
         if not issubclass(handler, FileHandlerInterface):
             raise ValueError("FileHandler must be a subclass of FileHandlerInterface")
         self._file_handler = handler
+
+    @property
+    def analysis_session(self):
+        """The analysis session bound to this plugin, if one is in use."""
+
+        return self._analysis_session
+
+    @property
+    def session(self):
+        """Alias for :attr:`analysis_session`."""
+
+        return self._analysis_session
+
+    def set_analysis_session(self, session) -> None:
+        """Associates an analysis session with this plugin instance."""
+
+        self._analysis_session = session
+
+    attach_session = set_analysis_session
+
+    def seal(self, rows, task=None, version=None, columns=None):
+        """Seals plugin output against the bound analysis receipt."""
+
+        if self._analysis_session is None:
+            raise exceptions.SessionError("No analysis session is bound to this plugin")
+        return self._analysis_session.seal(
+            rows, task=task, version=version, columns=columns
+        )
 
     @classmethod
     def get_requirements(cls) -> List[interfaces.configuration.RequirementInterface]:

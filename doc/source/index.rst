@@ -15,6 +15,7 @@ Below is the main documentation regarding volatility 3:
     basics
     development
     symbol-tables
+    analysis-session
     vol2to3
     volshell
     glossary
@@ -41,4 +42,3 @@ Indices and tables
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-

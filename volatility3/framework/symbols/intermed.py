@@ -3,8 +3,8 @@
 #
 
 import base64
-import codecs
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -113,8 +113,12 @@ class IntermediateSymbolTable(interfaces.symbols.SymbolTableInterface):
         # Open the file and test the version
         self._versions = dict((x.version, x) for x in class_subclasses(ISFormatTable))
         with resources.ResourceAccessor().open(isf_url) as fp:
-            reader = codecs.getreader("utf-8")
-            json_object = json.load(reader(fp))  # type: ignore
+            raw_data = fp.read()
+        if isinstance(raw_data, str):
+            raw_data = raw_data.encode("utf-8")
+        self._isf_digest = hashlib.sha256(raw_data).hexdigest()
+        self._isf_url = isf_url
+        json_object = json.loads(raw_data.decode("utf-8"))
 
         # Validation is expensive, but we cache to store the hashes of successfully validated json objects
         if validate and not schemas.validate(json_object):
@@ -157,6 +161,18 @@ class IntermediateSymbolTable(interfaces.symbols.SymbolTableInterface):
         # Since we've been created with parameters, ensure our config is populated likewise
         self.config["isf_url"] = isf_url
         self.config["symbol_mask"] = symbol_mask
+
+    @property
+    def source_digest(self) -> str:
+        """Returns the digest of the exact ISF bytes loaded by this table."""
+
+        return self._isf_digest
+
+    @property
+    def source_url(self) -> str:
+        """Returns the URL from which this table was loaded."""
+
+        return self._isf_url
 
     @staticmethod
     def _closest_version(

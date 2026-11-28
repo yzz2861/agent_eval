@@ -78,6 +78,23 @@ class ContextInterface(metaclass=ABCMeta):
         """
         self.layers.add_layer(layer)
 
+    @property
+    def analysis_session(self):
+        """Returns the optional analysis session bound to this context."""
+
+        return getattr(self, "_analysis_session", None)
+
+    @property
+    def session(self):
+        """Alias for :attr:`analysis_session`."""
+
+        return self.analysis_session
+
+    def bind_session(self, session) -> None:
+        """Binds an analysis session to this context."""
+
+        self._analysis_session = session
+
     # ## Object Factory Functions
 
     @abstractmethod

@@ -22,6 +22,7 @@ def construct_plugin(
     base_config_path: str,
     progress_callback: constants.ProgressCallback,
     open_method: Type[interfaces.plugins.FileHandlerInterface],
+    analysis_session=None,
 ) -> interfaces.plugins.PluginInterface:
     """Constructs a plugin object based on the parameters.
 
@@ -34,6 +35,7 @@ def construct_plugin(
         base_config_path: The path within the context's config containing the plugin's configuration
         progress_callback: Callback function to provide feedback for ongoing processes
         open_method: class to provide context manager for opening the file
+        analysis_session: optional session used to pin and receipt plugin resources
 
     Returns:
         The constructed plugin object
@@ -59,9 +61,15 @@ def construct_plugin(
             vollog.log(constants.LOGLEVEL_V, "".join(error.format(chain=True)))
         raise exceptions.UnsatisfiedException(unsatisfied)
 
+    if analysis_session is not None:
+        analysis_session.bind_plugin_entry(plugin, context, plugin_config_path)
+        context.bind_session(analysis_session)
+
     constructed = plugin(
         context, plugin_config_path, progress_callback=progress_callback
     )
+    if analysis_session is not None:
+        constructed.set_analysis_session(analysis_session)
     if open_method:
         constructed.set_open_method(open_method)
     return constructed

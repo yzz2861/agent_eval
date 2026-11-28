@@ -41,6 +41,7 @@ class Context(interfaces.context.ContextInterface):
         self._module_space = ModuleCollection()
         self._memory = interfaces.layers.LayerContainer()
         self._config = interfaces.configuration.HierarchicalDict()
+        self._analysis_session = None
 
     # ## Symbol Space Functions
 
@@ -73,6 +74,33 @@ class Context(interfaces.context.ContextInterface):
         layers currently available within the context."""
         return self._memory
 
+    @property
+    def analysis_session(self):
+        """The optional analysis session bound to this context."""
+
+        return self._analysis_session
+
+    @analysis_session.setter
+    def analysis_session(self, value) -> None:
+        self._analysis_session = value
+
+    @property
+    def session(self):
+        """Alias for :attr:`analysis_session`."""
+
+        return self._analysis_session
+
+    @session.setter
+    def session(self, value) -> None:
+        self._analysis_session = value
+
+    def bind_session(self, session) -> None:
+        """Binds an analysis session to this context."""
+
+        self._analysis_session = session
+
+    attach_session = bind_session
+
     # ## Translation Layer Functions
 
     def add_layer(self, layer: interfaces.layers.DataLayerInterface) -> None:
@@ -86,6 +114,8 @@ class Context(interfaces.context.ContextInterface):
                 unmet dependencies
         """
         self._memory.add_layer(layer)
+        if self._analysis_session is not None:
+            self._analysis_session.touch_layer(layer.name, self, check=False)
 
     # ## Object Factory Functions
 
@@ -112,6 +142,11 @@ class Context(interfaces.context.ContextInterface):
         Returns:
             A fully constructed object
         """
+        if self._analysis_session is not None:
+            self._analysis_session.touch_layer(layer_name, self)
+            if native_layer_name is not None and native_layer_name != layer_name:
+                self._analysis_session.touch_layer(native_layer_name, self)
+            self._analysis_session.touch_object_type(object_type, self)
         if not isinstance(object_type, interfaces.objects.Template):
             try:
                 object_template = self._symbol_space.get_type(object_type)
