@@ -1,0 +1,5 @@
+confidential_metadata:
+  privacy_fields:
+    - phone
+  public_interfaces:
+    - publish_summary

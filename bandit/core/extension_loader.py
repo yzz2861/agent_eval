@@ -10,6 +10,14 @@ from bandit.core import utils
 LOG = logging.getLogger(__name__)
 
 
+class _SourcePlugin:
+    """Minimal stevedore-compatible wrapper for a source-tree plugin."""
+
+    def __init__(self, name, plugin):
+        self.name = name
+        self.plugin = plugin
+
+
 class Manager:
     # These IDs are for bandit built in tests
     builtin = ["B001"]  # Built in blacklist test
@@ -52,6 +60,19 @@ class Manager:
             return True
 
         self.plugins = list(filter(test_has_id, list(self.plugins_mgr)))
+        is_default_namespace = plugins_namespace == "bandit.plugins"
+        has_plugin = "confidential_metadata" in {
+            plugin.name for plugin in self.plugins
+        }
+        if is_default_namespace and not has_plugin:
+            from bandit.plugins import confidential_metadata
+
+            self.plugins.append(
+                _SourcePlugin(
+                    "confidential_metadata",
+                    confidential_metadata.confidential_metadata,
+                )
+            )
         self.plugin_names = [plugin.name for plugin in self.plugins]
         self.plugins_by_id = {p.plugin._test_id: p for p in self.plugins}
         self.plugins_by_name = {p.name: p for p in self.plugins}
