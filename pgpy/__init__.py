@@ -14,3 +14,10 @@ __all__ = ['constants',
            'PGPMessage',
            'PGPSignature',
            'PGPUID', ]
+
+
+def __getattr__(name):
+    if name == 'signoff':
+        import importlib
+        return importlib.import_module('.signoff', __name__)
+    raise AttributeError('module {0!r} has no attribute {1!r}'.format(__name__, name))

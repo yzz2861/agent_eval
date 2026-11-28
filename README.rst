@@ -26,6 +26,15 @@ Currently, PGPy can load keys and signatures of all kinds in both ASCII armored 
 
 It can create and verify RSA, DSA, and ECDSA signatures, at the moment. It can also encrypt and decrypt messages using RSA and ECDH.
 
+Release sign-off receipts
+-------------------------
+
+The ``pgpy.signoff`` module parses detached OpenPGP material statically
+and evaluates it against per-artifact approval policies.  It reports which
+release sub-components still owe which signature purpose, and recomputes the
+receipt when a package is split or merged.  See ``docs/source/signoff.rst`` and
+run ``python -m pgpy.signoff evaluate release.json``.
+
 Installation
 ------------
 

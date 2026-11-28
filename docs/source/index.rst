@@ -14,6 +14,7 @@ Contents:
 
     installation
     examples
+    signoff
     API <api>
     progress
     changelog
