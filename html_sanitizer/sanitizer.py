@@ -5,6 +5,20 @@ from collections import deque
 import lxml.html
 import lxml.html.clean
 
+from .notices import (
+    PRIVATE_LINK_BINDING_ATTRIBUTE,
+    ExternalLinkNoticePolicy,
+    LinkNoticeContext,
+    LinkNoticeIssue,
+    LinkNoticeReport,
+    _adjacent_link,
+    _host_and_scheme,
+    _remove_preserving_tail,
+    next_binding,
+    normalize_binding,
+    render_notice_element,
+)
+
 
 __all__ = ("Sanitizer",)
 
@@ -157,6 +171,7 @@ DEFAULT_SETTINGS = {
     "add_nofollow": False,
     "autolink": False,
     "embedded_hosts": set(),
+    "external_link_notice": None,
     "sanitize_href": sanitize_href,
     "element_preprocessors": [
         # convert span elements into em/strong if a matching style rule
@@ -174,6 +189,70 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _external_link_notice_setting(settings):
+    """Extract the notice setting, including historical spellings."""
+
+    settings = settings or {}
+    keys = (
+        "external_link_notice",
+        "external_link_notices",
+        "link_notice",
+        "link_notices",
+        "outbound_link_notice",
+        "outbound_notice",
+    )
+    value = None
+    found = False
+    for key in keys:
+        if key in settings:
+            value = settings[key]
+            found = True
+            break
+
+    top_level = {}
+    if not found:
+        for old, new in (
+            ("external_link_notice_template", "template"),
+            ("link_notice_template", "template"),
+            ("external_link_notice_internal_hosts", "internal_hosts"),
+            ("external_link_notice_external_hosts", "external_hosts"),
+            ("external_link_notice_placement", "placement"),
+            ("external_link_notice_plugin", "plugin"),
+            ("link_notice_plugin", "plugin"),
+            ("external_link_notice_migrate_legacy", "migrate_legacy"),
+            ("external_link_notice_legacy_classes", "legacy_classes"),
+            ("external_link_notice_legacy_ids", "legacy_ids"),
+            ("external_link_notice_legacy_attributes", "legacy_attributes"),
+            ("external_link_notice_legacy_url_attributes", "legacy_url_attributes"),
+            ("external_link_notice_legacy_selectors", "legacy_selectors"),
+        ):
+            if old in settings:
+                top_level[new] = settings[old]
+
+    legacy = settings.get(
+        "legacy_external_link_notice", settings.get("external_link_notice_legacy")
+    )
+    if legacy is not None:
+        if isinstance(value, dict):
+            value = {**value, "legacy": legacy}
+        elif value is None:
+            if isinstance(legacy, dict):
+                value = {**legacy, "enabled": legacy.get("enabled", True)}
+            else:
+                value = True
+
+    if value is None:
+        if top_level:
+            value = top_level
+        elif found:
+            return value
+        else:
+            return None
+    elif isinstance(value, dict) and top_level:
+        value = {**top_level, **value}
+    return value
+
+
 def coerce_to_set(value):
     if isinstance(value, set):
         return value
@@ -186,6 +265,16 @@ class Sanitizer:
     def __init__(self, settings=None):
         self.__dict__.update(DEFAULT_SETTINGS)
         self.__dict__.update(settings or {})
+
+        notice_policy = ExternalLinkNoticePolicy.from_config(
+            _external_link_notice_setting(settings)
+        )
+        self.external_link_notice = notice_policy
+        # Friendly aliases for integrations which used another spelling
+        # before this setting became part of the public configuration.
+        self.external_link_notices = notice_policy
+        self.link_notice = notice_policy
+        self.notice_policy = notice_policy
 
         # Allow iterables of any kind, not just sets.
         self.tags = coerce_to_set(self.tags)
@@ -254,6 +343,261 @@ class Sanitizer:
             normalize_tail=not inside,
         )
 
+    def _get_notice_policy(self):
+        """Return the notice policy, coercing late assignments."""
+
+        raw = getattr(self, "external_link_notice", None)
+        if raw is None:
+            for alias in ("external_link_notices", "link_notice", "notice_policy"):
+                candidate = getattr(self, alias, None)
+                if candidate is not None:
+                    raw = candidate
+                    break
+        if raw is None:
+            return raw
+        if isinstance(raw, ExternalLinkNoticePolicy):
+            self.external_link_notice = raw
+            return raw
+        policy = ExternalLinkNoticePolicy.from_config(raw)
+        self.external_link_notice = policy
+        self.external_link_notices = policy
+        self.link_notice = policy
+        self.notice_policy = policy
+        return policy
+
+    def _prepare_external_link_notices(self, doc):
+        """Read old bindings and remove old notices before cleaning.
+
+        Removing notices here means the rest of the sanitizer never has to
+        trust their tag names, classes or text.  The configured template is
+        rendered from scratch later.
+        """
+
+        policy = self._get_notice_policy()
+        if policy is None:
+            return
+
+        links_by_binding = {}
+        for element in doc.iter():
+            element.attrib.pop(PRIVATE_LINK_BINDING_ATTRIBUTE, None)
+
+        for link in doc.iter("a"):
+            if policy.is_notice(link):
+                continue
+            binding = normalize_binding(policy.link_id(link))
+            if binding:
+                link.set(PRIVATE_LINK_BINDING_ATTRIBUTE, binding)
+                links_by_binding.setdefault(binding, []).append(link)
+            # These attributes are reserved for the notice layer.  Never
+            # carry values supplied by the input into the output.
+            link.attrib.pop(policy.link_attribute, None)
+            link.attrib.pop(policy.binding_attribute, None)
+
+        notices = [
+            element for element in doc.iterdescendants() if policy.is_notice(element)
+        ]
+        for notice in notices:
+            if notice.getparent() is None:
+                continue
+            binding = normalize_binding(policy.notice_id(notice))
+            target = None
+            if binding:
+                candidates = links_by_binding.get(binding)
+                if candidates:
+                    target = candidates[0]
+            if target is None and binding:
+                target = _adjacent_link(notice)
+                if target is not None and not target.get(
+                    PRIVATE_LINK_BINDING_ATTRIBUTE
+                ):
+                    target.set(PRIVATE_LINK_BINDING_ATTRIBUTE, binding)
+            _remove_preserving_tail(notice)
+
+    def _insert_external_link_notices(self, doc):
+        """Insert trusted notices after the regular cleaning pipeline."""
+
+        policy = self._get_notice_policy()
+        if policy is None:
+            return
+
+        records = []
+        used_bindings = set()
+        index = 0
+        for link in doc.iter("a"):
+            href = link.get("href")
+            if href is None or not policy.is_external_href(href, link):
+                link.attrib.pop(PRIVATE_LINK_BINDING_ATTRIBUTE, None)
+                continue
+            index += 1
+            raw_binding = normalize_binding(
+                link.attrib.pop(PRIVATE_LINK_BINDING_ATTRIBUTE, "")
+            )
+            records.append([link, href, raw_binding, index, ""])
+
+        for record in records:
+            binding = record[2]
+            if not binding or binding in used_bindings:
+                binding = next_binding(used_bindings)
+            used_bindings.add(binding)
+            record[4] = binding
+
+        for link, href, _raw_binding, position, binding in records:
+            host, scheme = _host_and_scheme(href)
+            context = LinkNoticeContext(
+                href=href,
+                text=link.text_content(),
+                host=host,
+                scheme=scheme,
+                link_id=binding,
+                index=position,
+                element=link,
+                policy=policy,
+            )
+            notice = render_notice_element(policy, context)
+            if notice is None:
+                continue
+            link.set(policy.link_attribute, binding)
+            if policy.placement == "before":
+                link.addprevious(notice)
+            elif policy.placement == "append":
+                link.append(notice)
+            elif policy.placement == "prepend":
+                link.insert(0, notice)
+            else:
+                tail = link.tail
+                link.tail = None
+                link.addnext(notice)
+                if tail:
+                    notice.tail = (notice.tail or "") + tail
+
+        for element in doc.iter():
+            element.attrib.pop(PRIVATE_LINK_BINDING_ATTRIBUTE, None)
+
+    def _discard_external_link_notices(self, doc):
+        """Remove notices produced by an old pre/postprocessor.
+
+        Legacy cleaning configs sometimes inserted a notice through an
+        element processor.  Those notices are replaced by the configured
+        trusted template, never kept alongside it.
+        """
+
+        policy = self._get_notice_policy()
+        if policy is None:
+            return
+        notices = [
+            element for element in doc.iterdescendants() if policy.is_notice(element)
+        ]
+        for notice in notices:
+            if notice.getparent() is not None:
+                _remove_preserving_tail(notice)
+
+    def _parse_for_diagnostics(self, html):
+        if self.keep_typographic_whitespace:
+            html = unicodedata.normalize("NFC", html)
+        else:
+            html = unicodedata.normalize("NFKC", html)
+        wrapped = "<div>%s</div>" % html
+        try:
+            return lxml.html.fromstring(wrapped)
+        except Exception:
+            from lxml.html import soupparser  # noqa: PLC0415
+
+            return soupparser.fromstring(wrapped)
+
+    def _link_notice_issues(self, html):
+        policy = self._get_notice_policy()
+        if policy is None:
+            return (), 0
+        doc = self._parse_for_diagnostics(html)
+
+        link_binding_counts = {}
+        link_href_counts = {}
+        for link in doc.iter("a"):
+            binding = normalize_binding(policy.link_id(link))
+            if binding:
+                link_binding_counts[binding] = link_binding_counts.get(binding, 0) + 1
+            href = link.get("href")
+            if href:
+                link_href_counts[href] = link_href_counts.get(href, 0) + 1
+
+        notice_bindings = set()
+        notice_urls = set()
+        adjacent_links = set()
+        for element in doc.iterdescendants():
+            if not policy.is_notice(element):
+                continue
+            binding = normalize_binding(policy.notice_id(element))
+            if binding:
+                notice_bindings.add(binding)
+            else:
+                url = policy.notice_url(element)
+                if url:
+                    notice_urls.add(url)
+                else:
+                    link = _adjacent_link(element)
+                    if link is not None:
+                        adjacent_links.add(link)
+
+        issues = []
+        checked = 0
+        index = 0
+        for link in doc.iter("a"):
+            href = link.get("href")
+            if href is None or not policy.is_external_href(
+                self.sanitize_href(href), link
+            ):
+                continue
+            checked += 1
+            index += 1
+            binding = normalize_binding(policy.link_id(link))
+            covered = bool(
+                binding
+                and binding in notice_bindings
+                and link_binding_counts.get(binding) == 1
+            )
+            if not covered:
+                covered = href in notice_urls and link_href_counts.get(href) == 1
+            if not covered:
+                covered = link in adjacent_links
+            if not covered:
+                issues.append(
+                    LinkNoticeIssue(
+                        href=href,
+                        text=link.text_content(),
+                        index=index,
+                    )
+                )
+        return tuple(issues), checked
+
+    def diagnose_link_notices(self, html, *, unique=False):
+        """Return only the external link sources which still need a notice.
+
+        A notice only counts when it is a structured notice with a binding
+        (or, for migration, a legacy notice adjacent to the link).  Text
+        which merely resembles the configured template never counts.
+        """
+
+        issues, _checked = self._link_notice_issues(html)
+        sources = [issue.href for issue in issues]
+        if unique:
+            sources = list(dict.fromkeys(sources))
+        return sources
+
+    def link_notice_report(self, html):
+        """Return a structured publish-time notice report."""
+
+        issues, checked = self._link_notice_issues(html)
+        return LinkNoticeReport(issues=issues, checked=checked)
+
+    # Compatibility entry points used by publishing plugins.  They all
+    # answer the same question: which link sources still need a notice?
+    external_link_notice_diagnostics = diagnose_link_notices
+    link_notice_diagnostics = diagnose_link_notices
+    publish_diagnostics = diagnose_link_notices
+    find_links_without_notice = diagnose_link_notices
+    links_needing_notice = diagnose_link_notices
+    diagnose = diagnose_link_notices
+
     def sanitize(self, html):  # noqa: C901 -- I know.
         """
         Clean HTML code from ugly copy-pasted CSS and empty elements
@@ -273,7 +617,7 @@ class Sanitizer:
         try:
             doc = lxml.html.fromstring(html)
             lxml.html.tostring(doc, encoding="utf-8")
-        except Exception:  # noqa: BLE001 -- we could and maybe should be more specific
+        except Exception:
             from lxml.html import soupparser  # noqa: PLC0415
 
             doc = soupparser.fromstring(html)
@@ -290,6 +634,9 @@ class Sanitizer:
             forms=False,
             host_whitelist=self.embedded_hosts,
         )(doc)
+
+        if self._get_notice_policy() is not None:
+            self._prepare_external_link_notices(doc)
 
         # walk the tree recursively, because we want to be able to remove
         # previously emptied elements completely
@@ -406,6 +753,9 @@ class Sanitizer:
             # remove all attributes which are not explicitly allowed
             allowed = self.attributes.get(element.tag, [])
             for key in element.keys():  # noqa: SIM118 (do not remove .keys())
+                if key == PRIVATE_LINK_BINDING_ATTRIBUTE:
+                    # Internal state used to migrate a pre-existing binding.
+                    continue
                 if key not in allowed:
                     del element.attrib[key]
                 elif not self.keep_typographic_whitespace:
@@ -417,6 +767,9 @@ class Sanitizer:
                 element.set("href", self.sanitize_href(href))
 
             element = self.normalize_whitespace(element)
+
+        if self._get_notice_policy() is not None:
+            self._discard_external_link_notices(doc)
 
         if self.autolink is True:
             lxml.html.clean.autolink(doc)
@@ -432,6 +785,9 @@ class Sanitizer:
             forms=False,
             host_whitelist=self.embedded_hosts,
         )(doc)
+
+        if self._get_notice_policy() is not None:
+            self._insert_external_link_notices(doc)
 
         html = lxml.html.tostring(doc, encoding="unicode")
 

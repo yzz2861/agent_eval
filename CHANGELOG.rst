@@ -7,6 +7,12 @@ Next version
 
 - Dropped support for Python < 3.10.
 - Added Python 3.14 and 3.15 to the CI matrix.
+- Added the ``external_link_notice`` setting.  External links can be
+  annotated with a trusted, policy-rendered notice.  Notices are bound to
+  link nodes (not URLs), so duplicate URLs and reordered links remain
+  correct.  Existing notices can be migrated from legacy classes and
+  markers, and ``Sanitizer.diagnose_link_notices`` reports only the link
+  sources which still need a notice.
 
 2.7 (2026-10-25)
 ================

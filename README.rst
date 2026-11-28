@@ -64,6 +64,7 @@ The default settings are::
         "add_nofollow": False,
         "autolink": False,
         "embedded_hosts": set(),
+        "external_link_notice": None,
         "sanitize_href": sanitize_href,
         "element_preprocessors": [
             # convert span elements into em/strong if a matching style rule
@@ -110,6 +111,8 @@ The keys' meaning is as follows:
   ``"tags": {..., "iframe"}``, ``"attributes": {"iframe": {"src", "width",
   "height", "allowfullscreen"}}``, ``"empty": {..., "iframe"}`` and
   ``"embedded_hosts": {"www.youtube.com", "www.youtube-nocookie.com"}``.
+- ``external_link_notice``: Insert a trusted notice after every external
+  link. Disabled by default. See `External link notices`_ below.
 - ``sanitize_href``: A callable that gets anchor's ``href`` value and
   returns a sanitized version. The default implementation checks whether
   links start with a few allowed prefixes, and if not, returns a single
@@ -172,6 +175,87 @@ configurations will lead to ``ImproperlyConfigured`` exceptions.
 
 The ``get_sanitizer`` function caches sanitizer instances, so feel free
 to call it as often as you want to.
+
+
+External link notices
+=====================
+
+Product descriptions often have to warn visitors before they leave the
+site.  Doing this by matching text is unsafe: ordinary content uploaded by
+an editor can accidentally (or deliberately) look exactly like the
+warning.  ``html_sanitizer`` therefore treats the notice as a *trusted
+template* which is rendered by the sanitizer and never as text which
+happens to be present in the input.
+
+Enable the feature and optionally configure the allowed hosts and the
+template::
+
+    >>> sanitizer = Sanitizer({
+    ...     "external_link_notice": {
+    ...         "internal_hosts": {"example.com"},
+    ...         "template": (
+    ...             '<span class="external-link-notice">'
+    ...             "Leaving this site for {host}</span>"
+    ...         ),
+    ...     },
+    ... })
+    >>> sanitizer.sanitize(
+    ...     '<a href="https://outside.test/">Outside</a>'
+    ... )
+    '<a href="https://outside.test/" data-external-link="ext-1">Outside</a><span class="external-link-notice" data-external-link-notice="ext-1" data-link-id="ext-1">Leaving this site for outside.test</span>'
+
+The configuration accepts the following keys:
+
+- ``template``: Trusted HTML.  It may be a string, an lxml element or a
+  callable receiving a ``LinkNoticeContext``.  Strings support ``{href}``
+  (``{url}``), ``{text}``, ``{host}``, ``{scheme}``, ``{id}``
+  (``{link_id}``) and ``{index}``.  Values taken from the document are
+  HTML escaped.
+- ``internal_hosts``: Hosts which are not external.  Exact hosts and
+  ``*.example.com`` patterns are supported.  Matching hosts also match
+  their subdomains.
+- ``external_hosts``: Optional allowlist of external hosts.  When set,
+  only these hosts receive notices.
+- ``is_external``: Optional callable overriding the host policy.  It is
+  called with a ``LinkNoticeContext`` or, for a single-argument callback,
+  with the href (depending on the parameter name).
+- ``placement``: ``"after"`` (default), ``"before"``, ``"append"`` or
+  ``"prepend"``.
+- ``migrate_legacy``, ``legacy_classes``, ``legacy_ids``,
+  ``legacy_attributes``, ``legacy_url_attributes`` and
+  ``legacy_selectors``: Control migration of notices from older cleaning
+  configurations.  Migrated notices keep their per-node binding but
+  their content is replaced by the trusted template.  URL-bound legacy
+  notices are recognised when the URL is unique (otherwise the notice
+  has to be adjacent to its link).  A selector may be ``tag``,
+  ``.class``, ``#id``, ``tag.class`` or ``[attribute=value]``.
+- ``plugin``: Optional compatibility hook.  An object may implement
+  ``should_notify(context)``, ``render(context)`` and other application
+  specific methods.  The old top-level keys
+  ``external_link_notice_template``, ``link_notice_template``,
+  ``external_link_notice_internal_hosts`` and
+  ``external_link_notice_external_hosts`` are also accepted.
+
+Every external link gets a unique ``data-external-link`` value and its
+notice carries the same value in ``data-external-link-notice`` (and
+``data-link-id``).  Binding is deliberately per link node, not per URL.
+The same URL may appear several times, and links together with their
+notices may be reordered or edited without the notice jumping to another
+link.  Cleaning an already cleaned fragment is idempotent: old notices
+are removed and rendered again from the trusted template.
+
+Publishing code can ask for exactly the link sources which still need a
+notice::
+
+    >>> sanitizer.diagnose_link_notices(html)
+    ['https://outside.test/']
+
+Only missing sources are returned.  The check understands trusted
+notices, legacy notices and per-node bindings; plain text which merely
+resembles a notice does not count.  ``link_notice_report(html)`` returns
+the same information with link text and position, and
+``diagnose_link_notices(html, unique=True)`` removes duplicate URLs from
+the result.
 
 
 Security issues
