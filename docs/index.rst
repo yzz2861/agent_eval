@@ -45,6 +45,7 @@ Contents:
 
    examples
    concepts
+   handoff
    jks
    bks
    exceptions

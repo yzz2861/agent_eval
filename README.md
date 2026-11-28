@@ -66,6 +66,24 @@ for alias, sk in ks.secret_keys.items():
 	print()
 ```
 
+Public-only certificate handoff (no private-key decryption):
+```python
+import jks
+
+source = jks.PublicProjection.from_file("source.jks")
+receiver = jks.PublicProjection.from_file("receiver.jks")
+
+plan = jks.HandoffPlan(source, "jks", alias_order=["server", "ca"])
+plan.approve("CHG-1/1", "alice")
+plan.approve("CHG-1/2", "bob")
+receipt = plan.issue_receipt()
+
+plan.verify_receiver(receiver, receipt=receipt)
+ledger = plan.ledger.dumps()          # public audit material
+audit = jks.audit_public_records(ledger)
+```
+See `docs/handoff.rst` for alias-dispute, source-change and audit semantics.
+
 
 Transforming an encrypted JKS/JCEKS file into an OpenSSL context:
 ```python

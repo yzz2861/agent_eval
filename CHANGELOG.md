@@ -8,6 +8,14 @@ submitted by active PyJKS users.
 
 PyJKS uses the [CalVer](https://calver.org) versioning scheme (`YY.MINOR.MICRO`).
 
+Unreleased
+----------
+
+* Add `jks.handoff`, a private-key-free public certificate handoff layer that
+  binds target format, certificate order and a two-party approval sequence to a
+  plan. Alias disputes void the plan; source changes stale old receipts; and the
+  append-only public ledger exposes repeated redemption of old approvals.
+
 v20.0.0
 -------
 *(April 18, 2020)*
