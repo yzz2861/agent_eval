@@ -26,3 +26,45 @@ class InvalidKeyError(DecryptionError):
     """Raised when the given password or key is incorrect or cannot be verified."""
 
     pass
+
+
+class ApprovalError(Exception):
+    """Raised when an offline approval check fails."""
+
+    pass
+
+
+class ApprovalSignatureError(ApprovalError):
+    """Raised when the approval signature does not verify."""
+
+    pass
+
+
+class ApprovalExpiredError(ApprovalError):
+    """Raised when the approval is past its expiry time."""
+
+    pass
+
+
+class ApprovalDigestMismatchError(ApprovalError):
+    """Raised when the file digest does not match the approved digest."""
+
+    pass
+
+
+class ApprovalFormatMismatchError(ApprovalError):
+    """Raised when the file format does not match the approved format."""
+
+    pass
+
+
+class ApprovalAlreadyDeliveredError(ApprovalError):
+    """Raised when a result is delivered twice under the same approval."""
+
+    pass
+
+
+class ReadGrantRevokedError(ApprovalError):
+    """Raised when a read grant was revoked before its result was delivered."""
+
+    pass
