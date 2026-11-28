@@ -12,12 +12,15 @@ from dissect.fat.exceptions import (
     LastEmptyDirectoryError,
     NotADirectoryError,
 )
-from dissect.fat.exfat import ExFAT
+from dissect.fat.exfat import ClusterClaim, ClusterLookupResult, ClusterOwnership, ExFAT, OwnershipConflict
 from dissect.fat.fat import FATFS
 
 __all__ = [
     "FATFS",
     "BadClusterError",
+    "ClusterClaim",
+    "ClusterLookupResult",
+    "ClusterOwnership",
     "EmptyDirectoryError",
     "Error",
     "ExFAT",
@@ -28,4 +31,5 @@ __all__ = [
     "InvalidHeaderMagic",
     "LastEmptyDirectoryError",
     "NotADirectoryError",
+    "OwnershipConflict",
 ]

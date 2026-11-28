@@ -3,10 +3,12 @@ from __future__ import annotations
 import logging
 import os
 import struct
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass
 from itertools import groupby
 from operator import itemgetter
-from typing import BinaryIO
+from types import MappingProxyType
+from typing import TYPE_CHECKING, BinaryIO
 
 from dissect.util.stream import RangeStream, RunlistStream
 
@@ -23,10 +25,327 @@ from dissect.fat.c_exfat import (
 )
 from dissect.fat.exceptions import InvalidHeaderMagic
 
-__all__ = ["ExFAT"]
+if TYPE_CHECKING:
+    from collections.abc import ItemsView, Iterator, KeysView, Mapping, ValuesView
+
+__all__ = [
+    "ClusterClaim",
+    "ClusterLookupResult",
+    "ClusterOwnership",
+    "ExFAT",
+    "OwnershipConflict",
+]
 
 log = logging.getLogger(__name__)
 log.setLevel(os.getenv("DISSECT_LOG_EXFAT", "CRITICAL"))
+
+
+@dataclass(frozen=True)
+class ClusterClaim:
+    """A directory or file system record that claims a cluster range.
+
+    A claim is evidence, not a conclusion. Multiple claims can be returned for the same cluster when records disagree.
+    """
+
+    kind: str
+    start_cluster: int
+    cluster_count: int
+    path: str | None = None
+    record_type: str | None = None
+    entry_type: int | None = None
+    in_use: bool = True
+    data_length: int | None = None
+    entry_offset: int | None = None
+    entry_byte_offset: int | None = None
+    stream_offset: int | None = None
+    stream_byte_offset: int | None = None
+    start_sector: int | None = None
+    chain_source: str | None = None
+    missing_clusters: tuple[int, ...] = ()
+    truncated: bool = False
+
+    @property
+    def end_cluster(self) -> int:
+        """Last cluster in this claim, inclusive."""
+        return self.start_cluster + self.cluster_count - 1
+
+    @property
+    def sector(self) -> int | None:
+        """Sector of the first claimed cluster."""
+        return self.start_sector
+
+    @property
+    def source(self) -> str:
+        """Human-readable source of the claim."""
+        return self.path or self.kind
+
+    @property
+    def source_id(self) -> str:
+        """Unambiguous source identifier, including the record kind."""
+        return f"{self.kind}:{self.path}" if self.path else self.kind
+
+    @property
+    def deleted(self) -> bool:
+        """Whether the source record is no longer in use."""
+        return not self.in_use
+
+    def contains(self, cluster: int) -> bool:
+        """Return whether this claim covers ``cluster``."""
+        return self.start_cluster <= cluster <= self.end_cluster
+
+
+@dataclass(frozen=True)
+class ClusterOwnership:
+    """All ownership evidence for a single cluster."""
+
+    cluster: int
+    bitmap_allocated: bool | None
+    claims: tuple[ClusterClaim, ...] = ()
+    missing: bool = False
+    bitmap_unknown: bool = False
+
+    @property
+    def allocated(self) -> bool | None:
+        """Allocation state from the allocation bitmap, or ``None`` when unavailable."""
+        return self.bitmap_allocated
+
+    @property
+    def owners(self) -> tuple[ClusterClaim, ...]:
+        """Records that claim ownership of this cluster."""
+        return self.claims
+
+    @property
+    def claim_count(self) -> int:
+        return len(self.claims)
+
+    @property
+    def sources(self) -> tuple[str, ...]:
+        """Unique, human-readable claim sources."""
+        return tuple(sorted({claim.source for claim in self.claims}))
+
+    @property
+    def source_ids(self) -> tuple[str, ...]:
+        """Unique, unambiguous claim source identifiers."""
+        return tuple(sorted({claim.source_id for claim in self.claims}))
+
+    @property
+    def is_conflict(self) -> bool:
+        """Whether more than one independent record claims this cluster."""
+        return len(self.claims) > 1
+
+    def __iter__(self) -> Iterator[ClusterClaim]:
+        return iter(self.claims)
+
+    def __len__(self) -> int:
+        return len(self.claims)
+
+    def __getitem__(self, index: int) -> ClusterClaim:
+        return self.claims[index]
+
+
+@dataclass(frozen=True)
+class OwnershipConflict:
+    """A contiguous range for which the same source set makes competing claims."""
+
+    start_cluster: int
+    end_cluster: int
+    claims: tuple[ClusterClaim, ...]
+
+    @property
+    def cluster_count(self) -> int:
+        return self.end_cluster - self.start_cluster + 1
+
+    @property
+    def sources(self) -> tuple[str, ...]:
+        return tuple(sorted({claim.source for claim in self.claims}))
+
+    @property
+    def source_ids(self) -> tuple[str, ...]:
+        return tuple(sorted({claim.source_id for claim in self.claims}))
+
+
+@dataclass(frozen=True)
+class ClusterLookupResult:
+    """Read-only result of a cluster reverse lookup.
+
+    ``complete`` is false when the query or a referenced range extends beyond the available evidence. Available
+    clusters and claims are still returned in that case.
+    """
+
+    start_cluster: int
+    end_cluster: int
+    by_cluster: Mapping[int, ClusterOwnership]
+    missing_clusters: tuple[int, ...]
+    conflicts: tuple[OwnershipConflict, ...]
+    bitmap_available: bool = True
+
+    @property
+    def clusters(self) -> Mapping[int, ClusterOwnership]:
+        """Cluster evidence, keyed by cluster number."""
+        return self.by_cluster
+
+    @property
+    def evidence(self) -> Mapping[int, ClusterOwnership]:
+        return self.by_cluster
+
+    @property
+    def owners(self) -> tuple[ClusterClaim, ...]:
+        """All unique claims intersecting the requested range."""
+        return self.claims
+
+    @property
+    def bitmap(self) -> Mapping[int, bool | None]:
+        """Allocation states for the queried clusters, keyed by cluster number."""
+        return MappingProxyType({cluster: ownership.allocated for cluster, ownership in self.by_cluster.items()})
+
+    @property
+    def missing(self) -> tuple[int, ...]:
+        return self.missing_clusters
+
+    @property
+    def complete(self) -> bool:
+        return (
+            self.bitmap_available
+            and not self.missing_clusters
+            and not self.incomplete_claims
+            and all(not ownership.bitmap_unknown for ownership in self.by_cluster.values())
+        )
+
+    @property
+    def partial(self) -> bool:
+        return not self.complete
+
+    @property
+    def claims(self) -> tuple[ClusterClaim, ...]:
+        """Unique claims intersecting the requested range."""
+        claims = {
+            (claim.source_id, claim.entry_offset, claim.start_cluster, claim.cluster_count): claim
+            for claim in self._iter_claims()
+        }
+        return tuple(claims[key] for key in sorted(claims))
+
+    @property
+    def claim_count(self) -> int:
+        return len(self.claims)
+
+    @property
+    def sources(self) -> tuple[str, ...]:
+        return tuple(sorted({claim.source for claim in self.claims}))
+
+    @property
+    def source_ids(self) -> tuple[str, ...]:
+        return tuple(sorted({claim.source_id for claim in self.claims}))
+
+    @property
+    def incomplete_claims(self) -> tuple[ClusterClaim, ...]:
+        """Claims with unresolved or missing referenced clusters."""
+        return tuple(claim for claim in self.claims if claim.truncated or claim.missing_clusters)
+
+    @property
+    def conflict_count(self) -> int:
+        return len(self.conflicts)
+
+    @property
+    def conflicting_clusters(self) -> tuple[int, ...]:
+        return tuple(cluster for cluster, ownership in self.by_cluster.items() if ownership.is_conflict)
+
+    def _iter_claims(self) -> Iterator[ClusterClaim]:
+        for ownership in self.by_cluster.values():
+            yield from ownership.claims
+
+    def for_cluster(self, cluster: int) -> ClusterOwnership:
+        """Return evidence for ``cluster``, including an empty record when it was not queried."""
+        return self.by_cluster.get(
+            cluster,
+            ClusterOwnership(cluster=cluster, bitmap_allocated=None, missing=True, bitmap_unknown=True),
+        )
+
+    def claims_for_cluster(self, cluster: int) -> tuple[ClusterClaim, ...]:
+        return self.for_cluster(cluster).claims
+
+    def sources_for_cluster(self, cluster: int) -> tuple[str, ...]:
+        return self.for_cluster(cluster).sources
+
+    def __getitem__(self, cluster: int) -> ClusterOwnership:
+        return self.by_cluster[cluster]
+
+    def __contains__(self, cluster: object) -> bool:
+        return cluster in self.by_cluster
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.by_cluster)
+
+    def __len__(self) -> int:
+        return len(self.by_cluster)
+
+    def keys(self) -> KeysView[int]:
+        return self.by_cluster.keys()
+
+    def values(self) -> ValuesView[ClusterOwnership]:
+        return self.by_cluster.values()
+
+    def items(self) -> ItemsView[int, ClusterOwnership]:
+        return self.by_cluster.items()
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-serialisable representation suitable for a report or follow-up acquisition query."""
+        return {
+            "range": [self.start_cluster, self.end_cluster],
+            "complete": self.complete,
+            "partial": self.partial,
+            "bitmap_available": self.bitmap_available,
+            "claim_count": self.claim_count,
+            "conflict_count": self.conflict_count,
+            "missing_clusters": list(self.missing_clusters),
+            "clusters": [
+                {
+                    "cluster": ownership.cluster,
+                    "allocated": ownership.allocated,
+                    "missing": ownership.missing,
+                    "bitmap_unknown": ownership.bitmap_unknown,
+                    "claim_count": ownership.claim_count,
+                    "claims": [claim.source_id for claim in ownership.claims],
+                }
+                for ownership in self.by_cluster.values()
+            ],
+            "claims": [
+                {
+                    "kind": claim.kind,
+                    "path": claim.path,
+                    "record_type": claim.record_type,
+                    "start_cluster": claim.start_cluster,
+                    "end_cluster": claim.end_cluster,
+                    "in_use": claim.in_use,
+                    "entry_offset": claim.entry_offset,
+                    "entry_byte_offset": claim.entry_byte_offset,
+                    "stream_offset": claim.stream_offset,
+                    "stream_byte_offset": claim.stream_byte_offset,
+                }
+                for claim in self.claims
+            ],
+            "sources": list(self.sources),
+            "conflicts": [
+                {
+                    "start_cluster": conflict.start_cluster,
+                    "end_cluster": conflict.end_cluster,
+                    "sources": list(conflict.sources),
+                    "claims": [
+                        {
+                            "source": claim.source_id,
+                            "kind": claim.kind,
+                            "path": claim.path,
+                            "in_use": claim.in_use,
+                            "entry_offset": claim.entry_offset,
+                            "entry_byte_offset": claim.entry_byte_offset,
+                            "stream_offset": claim.stream_offset,
+                            "stream_byte_offset": claim.stream_byte_offset,
+                        }
+                        for claim in conflict.claims
+                    ],
+                }
+                for conflict in self.conflicts
+            ],
+        }
 
 
 class ExFAT:
@@ -57,7 +376,16 @@ class ExFAT:
 
         self.alloc_bitmap = self.root_directory.bitmap_entry
         self.upcase_table = self.root_directory.upcase_entry
-        self.volume_label = self.root_directory.volume_entry.volume_label.strip("\x00")
+        self.volume_label = (
+            self.root_directory.volume_entry.volume_label.strip("\x00") if self.root_directory.volume_entry else ""
+        )
+
+        self._image_size = self._get_image_size(fh)
+        self._reverse_claims: tuple[ClusterClaim, ...] | None = None
+        self._ownership_index_cache: Mapping[int, tuple[ClusterClaim, ...]] | None = None
+        self._reverse_missing: frozenset[int] = frozenset()
+        self._bitmap_allocations: Mapping[int, bool] = MappingProxyType({})
+        self._bitmap_available = False
 
     def cluster_to_sector(self, cluster: int) -> int | None:
         """Returns the clusters' corresponding sector address.
@@ -99,6 +427,9 @@ class ExFAT:
         runlist = []
         sectors_per_cluster = 2**self.vbr.sectors_per_cluster_exp
 
+        if not cluster_chain:
+            return runlist
+
         # TODO Graceful way to construct a runlist of non-fragmented streams spanning multiple sectors
         if size:
             run = -(-size // self.cluster_size) * sectors_per_cluster
@@ -129,19 +460,587 @@ class ExFAT:
         Returns:
             list: Chain of clusters. Including starting_cluster
         """
-        next_ = 0x00000000
         chain = []
+        seen = set()
+        current = starting_cluster
 
-        if starting_cluster < 2:
+        if current < 2:
             return chain
 
-        while next_ != EOC:
-            self.fat.seek(starting_cluster * FAT_ENTRY_SIZE)
-            next_ = struct.unpack("<L", self.fat.read(FAT_ENTRY_SIZE))[0]
-            chain.append(starting_cluster)
-            starting_cluster = next_
+        while current != EOC and current >= 2 and current not in seen:
+            if len(chain) > self.cluster_count + 2:
+                break
+
+            seen.add(current)
+            self.fat.seek(current * FAT_ENTRY_SIZE)
+            value = self.fat.read(FAT_ENTRY_SIZE)
+            if len(value) != FAT_ENTRY_SIZE:
+                break
+
+            chain.append(current)
+            current = struct.unpack("<L", value)[0]
 
         return chain
+
+    @staticmethod
+    def _get_image_size(fh: BinaryIO) -> int | None:
+        try:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(0)
+        except (OSError, ValueError):
+            return None
+
+        return size
+
+    def _fat_chain_limited(self, starting_cluster: int, limit: int) -> list[int]:
+        chain = []
+        seen = set()
+        current = starting_cluster
+
+        while len(chain) < limit and current >= 2 and current != EOC and current not in seen:
+            if current >= self.cluster_count + 2:
+                break
+
+            seen.add(current)
+            chain.append(current)
+
+            try:
+                self.fat.seek(current * FAT_ENTRY_SIZE)
+                value = self.fat.read(FAT_ENTRY_SIZE)
+            except (OSError, ValueError):
+                break
+
+            if len(value) != FAT_ENTRY_SIZE:
+                break
+
+            current = struct.unpack("<L", value)[0]
+
+        return chain
+
+    def _cluster_available(self, cluster: int) -> bool:
+        if cluster < 2 or cluster >= self.cluster_count + 2:
+            return False
+
+        sector = self.cluster_to_sector(cluster)
+        if sector is None or sector < 0:
+            return False
+
+        return self._image_size is None or (sector + 1) * self.sector_size <= self._image_size
+
+    def _read_cluster(self, cluster: int) -> tuple[bytes, bool]:
+        if not self._cluster_available(cluster):
+            return b"", False
+
+        sector = self.cluster_to_sector(cluster)
+        offset = (sector or 0) * self.sector_size
+        try:
+            self.filesystem.seek(offset)
+            data = self.filesystem.read(self.cluster_size)
+        except (OSError, ValueError):
+            return b"", False
+
+        if len(data) != self.cluster_size:
+            return data.ljust(self.cluster_size, b"\x00"), False
+
+        return data, True
+
+    def _extent_clusters(self, start_cluster: int, length: int, fragmented: bool) -> tuple[list[int], bool]:
+        if length <= 0:
+            return [], False
+
+        cluster_count = -(-length // self.cluster_size)
+        truncated = False
+        if cluster_count > self.cluster_count + 2:
+            cluster_count = self.cluster_count + 2
+            truncated = True
+
+        if fragmented:
+            clusters = self._fat_chain_limited(start_cluster, cluster_count)
+            if len(clusters) < cluster_count:
+                truncated = True
+        else:
+            clusters = list(range(start_cluster, start_cluster + cluster_count))
+
+        return clusters, truncated
+
+    @staticmethod
+    def _group_clusters(clusters: list[int]) -> Iterator[tuple[int, int]]:
+        if not clusters:
+            return
+
+        run_start = clusters[0]
+        previous = clusters[0]
+        for cluster in clusters[1:]:
+            if cluster == previous + 1:
+                previous = cluster
+                continue
+
+            yield run_start, previous - run_start + 1
+            run_start = previous = cluster
+
+        yield run_start, previous - run_start + 1
+
+    def _extent_claims(
+        self,
+        start_cluster: int,
+        length: int,
+        *,
+        kind: str,
+        path: str | None,
+        record_type: str,
+        fragmented: bool = False,
+        entry_type: int | None = None,
+        in_use: bool = True,
+        entry_offset: int | None = None,
+        entry_byte_offset: int | None = None,
+        stream_offset: int | None = None,
+        stream_byte_offset: int | None = None,
+        missing: set[int],
+    ) -> list[ClusterClaim]:
+        clusters, truncated = self._extent_clusters(start_cluster, length, fragmented)
+        if not clusters:
+            return []
+
+        unavailable = {cluster for cluster in clusters if not self._cluster_available(cluster)}
+        missing.update(unavailable)
+
+        claims = []
+        for run_start, run_count in self._group_clusters(clusters):
+            run_clusters = range(run_start, run_start + run_count)
+            claims.append(
+                ClusterClaim(
+                    kind=kind,
+                    start_cluster=run_start,
+                    cluster_count=run_count,
+                    path=path,
+                    record_type=record_type,
+                    entry_type=entry_type,
+                    in_use=in_use,
+                    data_length=length,
+                    entry_offset=entry_offset,
+                    entry_byte_offset=entry_byte_offset,
+                    stream_offset=stream_offset,
+                    stream_byte_offset=stream_byte_offset,
+                    start_sector=self.cluster_to_sector(run_start) if run_start >= 2 else None,
+                    chain_source="fat" if fragmented else "contiguous",
+                    missing_clusters=tuple(cluster for cluster in run_clusters if cluster in unavailable),
+                    truncated=truncated,
+                )
+            )
+
+        return claims
+
+    def _read_extent(self, start_cluster: int, length: int, fragmented: bool = False) -> tuple[bytes, bool]:
+        clusters, truncated = self._extent_clusters(start_cluster, length, fragmented)
+        data = bytearray()
+        available = False
+
+        for cluster in clusters:
+            chunk, readable = self._read_cluster(cluster)
+            data.extend(chunk)
+            available = available or readable
+
+        return bytes(data[:length]), available and not truncated
+
+    def _directory_clusters(self, start_cluster: int, length: int, fragmented: bool) -> list[int]:
+        return self._extent_clusters(start_cluster, length, fragmented)[0]
+
+    def _read_directory(self, start_cluster: int, length: int, fragmented: bool) -> tuple[bytes, list[int], set[int]]:
+        clusters = self._directory_clusters(start_cluster, length, fragmented)
+        data = bytearray()
+        missing = set()
+
+        for cluster in clusters:
+            chunk, readable = self._read_cluster(cluster)
+            if not readable:
+                missing.add(cluster)
+            data.extend(chunk)
+
+        return bytes(data[:length]), clusters, missing
+
+    def _directory_byte_offset(self, clusters: list[int], offset: int) -> int | None:
+        if not clusters or offset < 0:
+            return None
+
+        cluster_index, in_cluster = divmod(offset, self.cluster_size)
+        if cluster_index >= len(clusters):
+            return None
+
+        cluster = clusters[cluster_index]
+        if not self._cluster_available(cluster):
+            return None
+
+        sector = self.cluster_to_sector(cluster)
+        if sector is None:
+            return None
+
+        return sector * self.sector_size + in_cluster
+
+    @staticmethod
+    def _find_system_entry(data: bytes, entry_type: int) -> int | None:
+        for offset in range(0, len(data) - DIR_ENTRY_SIZE + 1, DIR_ENTRY_SIZE):
+            if data[offset] == entry_type:
+                return offset
+
+        return None
+
+    @staticmethod
+    def _construct_evidence_filename(entries: list[bytes]) -> str:
+        if not entries:
+            return ""
+
+        parts = []
+        for raw in entries:
+            entry = c_exfat.FILENAME_DIRECTORY_ENTRY(raw)
+            parts.append(entry.filename)
+
+        return "".join(parts).split("\x00", 1)[0]
+
+    def _scan_directory(
+        self,
+        data: bytes,
+        clusters: list[int],
+        base_offset: int,
+        path: str,
+        visited: set[int],
+        claims: list[ClusterClaim],
+        missing: set[int],
+    ) -> None:
+        offset = 0
+        while offset + DIR_ENTRY_SIZE <= len(data):
+            entry_type = data[offset]
+            if entry_type == 0x00:
+                break
+
+            if entry_type not in (0x85, 0x05):
+                offset += DIR_ENTRY_SIZE
+                continue
+
+            subentry_count = data[offset + 1]
+            if not 2 <= subentry_count <= 32 or offset + (subentry_count + 1) * DIR_ENTRY_SIZE > len(data):
+                offset += DIR_ENTRY_SIZE
+                continue
+
+            metadata = c_exfat.FILE_DIRECTORY_ENTRY(data[offset : offset + DIR_ENTRY_SIZE])
+            secondary = [
+                data[offset + i * DIR_ENTRY_SIZE : offset + (i + 1) * DIR_ENTRY_SIZE]
+                for i in range(1, subentry_count + 1)
+            ]
+
+            stream_raw = next((raw for raw in secondary if raw[0] in (0xC0, 0x40)), None)
+            filename_raw = [raw for raw in secondary if raw[0] in (0xC1, 0x41)]
+            if stream_raw is None:
+                offset += (subentry_count + 1) * DIR_ENTRY_SIZE
+                continue
+
+            stream = c_exfat.STREAM_DIRECTORY_ENTRY(stream_raw)
+            in_use = bool(entry_type & 0x80)
+            name = self._construct_evidence_filename(filename_raw)
+            if not name:
+                name = f"<unnamed@{base_offset + offset}>"
+
+            child_path = f"/{name}" if path == "/" else f"{path}/{name}"
+            is_directory = bool(metadata.attributes.directory)
+            kind = "directory" if is_directory else "file"
+            entry_offset = base_offset + offset
+            entry_byte_offset = self._directory_byte_offset(clusters, entry_offset)
+            stream_offset = base_offset + offset + secondary.index(stream_raw) * DIR_ENTRY_SIZE + DIR_ENTRY_SIZE
+
+            claims.extend(
+                self._extent_claims(
+                    stream.location,
+                    stream.data_length,
+                    kind=kind,
+                    path=child_path,
+                    record_type="stream_directory_entry",
+                    fragmented=not stream.flags.not_fragmented,
+                    entry_type=entry_type,
+                    in_use=in_use,
+                    entry_offset=entry_offset,
+                    entry_byte_offset=entry_byte_offset,
+                    stream_offset=stream_offset,
+                    stream_byte_offset=self._directory_byte_offset(clusters, stream_offset),
+                    missing=missing,
+                )
+            )
+
+            if is_directory and in_use and stream.location not in visited and stream.data_length:
+                visited.add(stream.location)
+                child_data, child_clusters, child_missing = self._read_directory(
+                    stream.location,
+                    stream.data_length,
+                    not stream.flags.not_fragmented,
+                )
+                missing.update(child_missing)
+                self._scan_directory(
+                    child_data,
+                    child_clusters,
+                    0,
+                    child_path,
+                    visited,
+                    claims,
+                    missing,
+                )
+
+            offset += (subentry_count + 1) * DIR_ENTRY_SIZE
+
+    def _ensure_ownership_index(self) -> None:
+        if self._reverse_claims is not None:
+            return
+
+        claims: list[ClusterClaim] = []
+        missing: set[int] = set()
+
+        root_length = self.root_directory.size or self.cluster_size
+        root_clusters = self._directory_clusters(self.root_dir_cluster, root_length, True)
+        root_data, root_clusters, root_missing = self._read_directory(
+            self.root_dir_cluster,
+            root_length,
+            True,
+        )
+        missing.update(root_missing)
+
+        claims.extend(
+            self._extent_claims(
+                self.root_dir_cluster,
+                root_length,
+                kind="root_directory",
+                path="/",
+                record_type="root_directory",
+                fragmented=True,
+                missing=missing,
+            )
+        )
+
+        if self.alloc_bitmap and self.alloc_bitmap.bitmap_length:
+            bitmap_start = self.alloc_bitmap.bitmap_start_cluster
+            bitmap_length = self.alloc_bitmap.bitmap_length
+            bitmap_entry_offset = self._find_system_entry(root_data, BITMAP_ENTRY)
+            claims.extend(
+                self._extent_claims(
+                    bitmap_start,
+                    bitmap_length,
+                    kind="allocation_bitmap",
+                    path=None,
+                    record_type="allocation_bitmap_entry",
+                    entry_type=BITMAP_ENTRY,
+                    entry_offset=bitmap_entry_offset,
+                    entry_byte_offset=self._directory_byte_offset(root_clusters, bitmap_entry_offset)
+                    if bitmap_entry_offset is not None
+                    else None,
+                    missing=missing,
+                )
+            )
+
+            bitmap_data, complete = self._read_extent(bitmap_start, bitmap_length)
+            self._bitmap_available = bool(bitmap_data) and complete
+            allocations = {}
+            for cluster in range(2, self.cluster_count + 2):
+                bit_index = cluster - 2
+                byte_index, bit_offset = divmod(bit_index, 8)
+                if byte_index >= len(bitmap_data):
+                    break
+                allocations[cluster] = bool(bitmap_data[byte_index] & (1 << bit_offset))
+            self._bitmap_allocations = MappingProxyType(allocations)
+
+        if self.upcase_table and self.upcase_table.upcase_length:
+            upcase_entry_offset = self._find_system_entry(root_data, UPCASE_TABLE_ENTRY)
+            claims.extend(
+                self._extent_claims(
+                    self.upcase_table.upcase_start_cluster,
+                    self.upcase_table.upcase_length,
+                    kind="upcase_table",
+                    path=None,
+                    record_type="upcase_table_entry",
+                    entry_type=UPCASE_TABLE_ENTRY,
+                    entry_offset=upcase_entry_offset,
+                    entry_byte_offset=self._directory_byte_offset(root_clusters, upcase_entry_offset)
+                    if upcase_entry_offset is not None
+                    else None,
+                    missing=missing,
+                )
+            )
+
+        self._scan_directory(
+            root_data,
+            root_clusters,
+            0,
+            "/",
+            {self.root_dir_cluster},
+            claims,
+            missing,
+        )
+
+        index: dict[int, list[ClusterClaim]] = defaultdict(list)
+        for claim in claims:
+            first = max(2, claim.start_cluster)
+            last = claim.end_cluster
+            for cluster in range(first, last + 1):
+                index[cluster].append(claim)
+
+        deduplicated = {}
+        for cluster, cluster_claims in index.items():
+            unique = {
+                (
+                    claim.source_id,
+                    claim.entry_offset,
+                    claim.start_cluster,
+                    claim.cluster_count,
+                    claim.in_use,
+                ): claim
+                for claim in cluster_claims
+            }
+            deduplicated[cluster] = tuple(unique[key] for key in sorted(unique))
+
+        self._ownership_index_cache = MappingProxyType(deduplicated)
+        self._reverse_claims = tuple(claims)
+        self._reverse_missing = frozenset(missing)
+
+    @property
+    def ownership_index(self) -> Mapping[int, tuple[ClusterClaim, ...]]:
+        """Read-only cluster to ownership-claim index."""
+        self._ensure_ownership_index()
+        return self._ownership_index_cache or MappingProxyType({})
+
+    @property
+    def cluster_index(self) -> Mapping[int, tuple[ClusterClaim, ...]]:
+        return self.ownership_index
+
+    @property
+    def claim_index(self) -> Mapping[int, tuple[ClusterClaim, ...]]:
+        return self.ownership_index
+
+    def reverse_lookup(
+        self,
+        start_cluster: int | range | tuple[int, int],
+        end_cluster: int | None = None,
+    ) -> ClusterLookupResult:
+        """Return ownership evidence for a cluster or inclusive cluster range.
+
+        Missing bitmap or referenced data does not abort the query. Existing evidence is returned and the missing
+        clusters are listed on the result.
+        """
+        if isinstance(start_cluster, range):
+            if start_cluster.step != 1:
+                raise ValueError("Only contiguous cluster ranges are supported")
+            end_cluster = start_cluster.stop - 1
+            start_cluster = start_cluster.start
+        elif isinstance(start_cluster, tuple):
+            start_cluster, end_cluster = start_cluster
+
+        if end_cluster is None:
+            end_cluster = start_cluster
+        if start_cluster < 0 or end_cluster < start_cluster:
+            raise ValueError("Invalid cluster range")
+
+        self._ensure_ownership_index()
+        index = self._ownership_index_cache or {}
+        by_cluster = {}
+        missing = set()
+
+        for cluster in range(start_cluster, end_cluster + 1):
+            claims = index.get(cluster, ())
+            bitmap_allocated = self._bitmap_allocations.get(cluster)
+            bitmap_unknown = bitmap_allocated is None
+            cluster_missing = (
+                cluster < 2
+                or cluster >= self.cluster_count + 2
+                or cluster in self._reverse_missing
+                or not self._cluster_available(cluster)
+            )
+            if cluster_missing:
+                missing.add(cluster)
+
+            by_cluster[cluster] = ClusterOwnership(
+                cluster=cluster,
+                bitmap_allocated=bitmap_allocated,
+                claims=claims,
+                missing=cluster_missing,
+                bitmap_unknown=bitmap_unknown,
+            )
+
+        conflicts = self._find_conflicts(by_cluster)
+        return ClusterLookupResult(
+            start_cluster=start_cluster,
+            end_cluster=end_cluster,
+            by_cluster=MappingProxyType(by_cluster),
+            missing_clusters=tuple(sorted(missing)),
+            conflicts=conflicts,
+            bitmap_available=self._bitmap_available,
+        )
+
+    @staticmethod
+    def _find_conflicts(by_cluster: Mapping[int, ClusterOwnership]) -> tuple[OwnershipConflict, ...]:
+        conflicts = []
+        current_key = None
+        current_start = None
+        current_end = None
+        current_claims: tuple[ClusterClaim, ...] = ()
+
+        for cluster in sorted(by_cluster):
+            ownership = by_cluster[cluster]
+            if not ownership.is_conflict:
+                if current_key is not None:
+                    conflicts.append(OwnershipConflict(current_start, current_end, current_claims))
+                    current_key = None
+                continue
+
+            key = tuple(
+                (
+                    claim.source_id,
+                    claim.entry_offset,
+                    claim.start_cluster,
+                    claim.cluster_count,
+                    claim.in_use,
+                )
+                for claim in ownership.claims
+            )
+            if current_key == key and current_end is not None and cluster == current_end + 1:
+                current_end = cluster
+            else:
+                if current_key is not None:
+                    conflicts.append(OwnershipConflict(current_start, current_end, current_claims))
+                current_key = key
+                current_start = cluster
+                current_end = cluster
+                current_claims = ownership.claims
+
+        if current_key is not None:
+            conflicts.append(OwnershipConflict(current_start, current_end, current_claims))
+
+        return tuple(conflicts)
+
+    def lookup_clusters(
+        self,
+        start_cluster: int | range | tuple[int, int],
+        end_cluster: int | None = None,
+    ) -> ClusterLookupResult:
+        return self.reverse_lookup(start_cluster, end_cluster)
+
+    def lookup_range(self, start: int, end: int) -> ClusterLookupResult:
+        return self.reverse_lookup(start, end)
+
+    def lookup_cluster(self, cluster: int) -> ClusterOwnership:
+        return self.reverse_lookup(cluster).for_cluster(cluster)
+
+    def cluster_owners(self, cluster: int) -> tuple[ClusterClaim, ...]:
+        """Return records that claim ``cluster``."""
+        return self.lookup_cluster(cluster).claims
+
+    lookup = reverse_lookup
+    reverse_lookup_cluster = lookup_cluster
+    get_cluster_evidence = lookup_cluster
+    get_cluster_ownership = lookup_cluster
+    cluster_evidence = lookup_cluster
+    ownership_for_cluster = lookup_cluster
+    trace_cluster = lookup_cluster
+    get_cluster_owners = cluster_owners
+    get_cluster_claims = cluster_owners
+    owners_of = cluster_owners
+    owners_of_cluster = cluster_owners
+    claims_for_cluster = cluster_owners
+    cluster_claims = cluster_owners
 
     @staticmethod
     def _utc_timezone(timezone: int) -> dict[str, str | int]:
@@ -249,17 +1148,32 @@ class RootDirectory:
         entries = OrderedDict()
 
         while fh.tell() < fh.size:
-            entry = c_exfat.FILE_DIRECTORY_ENTRY(fh.read(DIR_ENTRY_SIZE))
+            raw = fh.read(DIR_ENTRY_SIZE)
+            if len(raw) != DIR_ENTRY_SIZE:
+                break
+
+            entry = c_exfat.FILE_DIRECTORY_ENTRY(raw)
 
             if entry.entry_type == FILE_ENTRY:  # Or entry.entry_type == 0x05:
                 # Entry is a file so we reuse it
                 metadata = entry
+                if not 2 <= metadata.subentry_count <= 32:
+                    continue
 
                 # -1 because the metadata entry includes the stream dir entry in its count
                 fnentry_count = metadata.subentry_count - 1
 
-                stream = c_exfat.STREAM_DIRECTORY_ENTRY(fh.read(DIR_ENTRY_SIZE))
-                fn_entries = [c_exfat.FILENAME_DIRECTORY_ENTRY(fh.read(DIR_ENTRY_SIZE)) for _ in range(fnentry_count)]
+                stream_raw = fh.read(DIR_ENTRY_SIZE)
+                if len(stream_raw) != DIR_ENTRY_SIZE:
+                    break
+                stream = c_exfat.STREAM_DIRECTORY_ENTRY(stream_raw)
+
+                fn_entries = []
+                for _ in range(fnentry_count):
+                    fn_raw = fh.read(DIR_ENTRY_SIZE)
+                    if len(fn_raw) != DIR_ENTRY_SIZE:
+                        break
+                    fn_entries.append(c_exfat.FILENAME_DIRECTORY_ENTRY(fn_raw))
 
                 file_ = c_exfat.FILE(metadata=metadata, stream=stream, fn_entries=fn_entries)
                 if file_.metadata.attributes.directory:
@@ -271,9 +1185,7 @@ class RootDirectory:
                     filename = self._construct_filename(file_.fn_entries)
                     entries[filename] = (file_, None)
             elif entry.entry_type == 0x00:
-                # We could break early on entry_type==0x00 (end-of-directory)
-                # since all following entries are expected to be 0x00 as well.
-                pass
+                break
             else:
                 self._non_file_entries(entry)
 
