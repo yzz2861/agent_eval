@@ -24,7 +24,10 @@
 
 # flake8: noqa
 
-from .confidence import scales
+from .confidence import ranges, scales
+from .confidence.ranges import (
+    ConfidenceRange, ConfidenceRangeMapping, common_confidence_range,
+)
 from .datastore import CompositeDataSource
 from .datastore.filesystem import (
     FileSystemSink, FileSystemSource, FileSystemStore,

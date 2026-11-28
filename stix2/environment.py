@@ -1,6 +1,9 @@
 """Python STIX2 Environment API."""
 import copy
 
+from .confidence.ranges import (
+    ConfidenceRange, ConfidenceRangeMapping, common_confidence_range,
+)
 from .datastore import CompositeDataSource, DataStoreMixin
 from .equivalence.graph import graph_equivalence, graph_similarity
 from .equivalence.object import object_equivalence, object_similarity
@@ -125,8 +128,15 @@ class Environment(DataStoreMixin):
 
     """
 
-    def __init__(self, factory=ObjectFactory(), store=None, source=None, sink=None):
+    def __init__(
+        self, factory=ObjectFactory(), store=None, source=None, sink=None,
+        confidence_range_mappings=None,
+    ):
         self.factory = factory
+        self.confidence_range_mappings = {}
+        if confidence_range_mappings:
+            for mapping in confidence_range_mappings:
+                self.add_confidence_range_mapping(mapping)
         self.source = CompositeDataSource()
         if store:
             self.source.add_data_source(store.source)
@@ -167,6 +177,40 @@ class Environment(DataStoreMixin):
     def parse(self, *args, **kwargs):
         return _parse(*args, **kwargs)
     parse.__doc__ = _parse.__doc__
+
+    def add_confidence_range_mapping(self, mapping):
+        """Add a team- and version-specific confidence range mapping."""
+        if not isinstance(mapping, ConfidenceRangeMapping):
+            raise TypeError(
+                "Expected ConfidenceRangeMapping, got %s" % type(mapping).__name__,
+            )
+
+        self.confidence_range_mappings[(mapping.team, mapping.version)] = mapping
+
+    def get_confidence_range_mapping(self, team, version):
+        """Return the configured confidence range mapping for a team and version."""
+        mapping = self.confidence_range_mappings.get((team, version))
+        if mapping is None:
+            raise KeyError(
+                "No confidence range mapping for team %r and version %r"
+                % (team, version),
+            )
+        return mapping
+
+    def convert_confidence_level(self, level, team, version):
+        """Convert a confidence level using this environment's mapping."""
+        mapping = self.confidence_range_mappings.get((team, version))
+        if mapping is None:
+            return ConfidenceRange(level, None, None, None, version)
+        return mapping.convert(level)
+
+    def common_confidence_range(
+        self, level1, team1, version1, level2, team2, version2,
+    ):
+        """Return the common public range for two confidence representations."""
+        range1 = self.convert_confidence_level(level1, team1, version1)
+        range2 = self.convert_confidence_level(level2, team2, version2)
+        return common_confidence_range(range1, range2)
 
     def creator_of(self, obj):
         """Retrieve the Identity refered to by the object's `created_by_ref`.
