@@ -1308,6 +1308,31 @@ class PdfDocCommon(ABC):
         return _VirtualList(self.get_num_pages, self.get_page)
 
     @property
+    def image_evidence(self) -> Any:
+        """Read-only multi-page evidence for actual image usages.
+
+        The report keeps each page placement separate, groups usages that share
+        the same original raster, and reports the intersection of their page
+        sets and any confirmed same-page overlap.
+        """
+        from ._image_evidence import build_document_image_evidence  # noqa: PLC0415
+
+        return build_document_image_evidence(self)
+
+    def get_image_evidence(self) -> Any:
+        """Return a fresh document-level image evidence report."""
+        return self.image_evidence
+
+    @property
+    def image_usage(self) -> Any:
+        """Alias of :attr:`image_evidence`."""
+        return self.image_evidence
+
+    def get_image_usage_report(self) -> Any:
+        """Alias of :meth:`get_image_evidence`."""
+        return self.image_evidence
+
+    @property
     def page_labels(self) -> list[str]:
         """
         A list of labels for the pages in this document.

@@ -30,11 +30,12 @@
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
     NoReturn,
@@ -85,6 +86,9 @@ from .generic import (
     is_null_or_none,
 )
 from .generic._font import Font
+
+if TYPE_CHECKING:
+    from ._image_evidence import ImageEvidenceReport, ImageOccurrence
 
 try:
     from PIL.Image import Image
@@ -431,6 +435,164 @@ class ImageFile:
     True if this image is displayed in the page content stream.
     """
 
+    page: "PageObject | None" = field(default=None, repr=False, compare=False)
+    """Page this image object was read from, when known."""
+
+    image_key: str | tuple[str, ...] | None = field(default=None, repr=False, compare=False)
+    """Key accepted by :attr:`PageObject.images` for this image."""
+
+    @property
+    def local_usages(self) -> tuple["ImageOccurrence", ...]:
+        """Every actual painting of this image on its own page."""
+        if self.page is None:
+            return ()
+        evidence = self.page.image_evidence
+        if self.image_key is not None:
+            found = evidence.for_image(self.image_key)
+            if found:
+                return found
+        if self.indirect_reference is not None:
+            found = tuple(
+                occurrence
+                for occurrence in evidence.occurrences
+                if occurrence.indirect_reference == self.indirect_reference
+            )
+            if found:
+                return found
+        return ()
+
+    @property
+    def page_usages(self) -> tuple["ImageOccurrence", ...]:
+        """Alias of :attr:`local_usages`."""
+        return self.local_usages
+
+    @property
+    def raster_id(self) -> str | None:
+        """Identifier of the original raster payload."""
+        usages = self.local_usages
+        if usages:
+            return usages[0].raster_identifier
+        if self.page is None or self.image_key is None:
+            return None
+        for resource in self.page.image_evidence.resources:
+            if resource.image_key == self.image_key:
+                return resource.raster_identifier
+        return None
+
+    @property
+    def all_usages(self) -> tuple["ImageOccurrence", ...]:
+        """Every usage of the same original raster across the document."""
+        raster_id = self.raster_id
+        if self.page is None or raster_id is None:
+            return self.local_usages
+        try:
+            return self.page.pdf.image_evidence.for_raster(raster_id).occurrences
+        except (AttributeError, KeyError):
+            return self.local_usages
+
+    @property
+    def usages(self) -> tuple["ImageOccurrence", ...]:
+        """Every usage of this original raster across the document."""
+        return self.all_usages
+
+    @property
+    def occurrences(self) -> tuple["ImageOccurrence", ...]:
+        """Alias of :attr:`usages`."""
+        return self.usages
+
+    @property
+    def document_usages(self) -> tuple["ImageOccurrence", ...]:
+        """Alias of :attr:`all_usages`."""
+        return self.all_usages
+
+    @property
+    def pages(self) -> tuple[int, ...]:
+        """Every zero-based page where this original raster is painted."""
+        return self.all_pages
+
+    @property
+    def local_pages(self) -> tuple[int, ...]:
+        """Zero-based page where this image object was read."""
+        return tuple(
+            sorted(
+                {
+                    occurrence.page_number
+                    for occurrence in self.local_usages
+                    if occurrence.page_number is not None
+                }
+            )
+        )
+
+    @property
+    def all_pages(self) -> tuple[int, ...]:
+        """Every zero-based page where the same original raster is painted."""
+        return tuple(
+            sorted(
+                {
+                    occurrence.page_number
+                    for occurrence in self.all_usages
+                    if occurrence.page_number is not None
+                }
+            )
+        )
+
+    @property
+    def document_pages(self) -> tuple[int, ...]:
+        """Alias of :attr:`all_pages`."""
+        return self.all_pages
+
+    @property
+    def bboxes(self) -> tuple[tuple[float, float, float, float], ...]:
+        """Visible regions for every actual usage in the document."""
+        return tuple(
+            occurrence.visible_bbox
+            for occurrence in self.usages
+            if occurrence.visible_bbox is not None
+        )
+
+    @property
+    def local_bboxes(self) -> tuple[tuple[float, float, float, float], ...]:
+        """Visible regions for usages on the owning page."""
+        return tuple(
+            occurrence.visible_bbox
+            for occurrence in self.local_usages
+            if occurrence.visible_bbox is not None
+        )
+
+    @property
+    def preservation_ratio(self) -> float | None:
+        """Average share of the placed image area that remains visible."""
+        ratios = [occurrence.preservation_ratio for occurrence in self.usages]
+        if not ratios or any(ratio is None for ratio in ratios):
+            return None
+        values = cast(list[float], ratios)
+        return sum(values) / len(values)
+
+    @property
+    def local_preservation_ratio(self) -> float | None:
+        """Average share visible for usages on the owning page."""
+        ratios = [occurrence.preservation_ratio for occurrence in self.local_usages]
+        if not ratios or any(ratio is None for ratio in ratios):
+            return None
+        values = cast(list[float], ratios)
+        return sum(values) / len(values)
+
+    @property
+    def physical_preservation_ratio(self) -> float | None:
+        """Sum of visible usage area divided by the used page area."""
+        if not self.usages:
+            return None
+        page_areas = {
+            id(occurrence.page): occurrence.page_area
+            for occurrence in self.usages
+            if occurrence.page is not None
+        }
+        page_area = sum(area for area in page_areas.values() if area is not None)
+        if page_area <= 0:
+            return None
+        visible_area = sum(occurrence.visible_area or 0.0 for occurrence in self.usages)
+        return max(0.0, min(1.0, visible_area / page_area))
+
     def replace(self, new_image: Image, **kwargs: Any) -> None:
         """
         Replace the image with a new PIL image.
@@ -506,9 +668,11 @@ class VirtualListImages(Sequence[ImageFile]):
         self,
         ids_function: Callable[[], list[str | list[str]]],
         get_function: Callable[[str | list[str] | tuple[str]], ImageFile],
+        page: "PageObject | None" = None,
     ) -> None:
         self.ids_function = ids_function
         self.get_function = get_function
+        self._page = page
         self.current = -1
 
     def __len__(self) -> int:
@@ -536,7 +700,7 @@ class VirtualListImages(Sequence[ImageFile]):
             indices = range(*index.indices(len(self)))
             lst = [lst[x] for x in indices]
             cls = type(self)
-            return cls((lambda: lst), self.get_function)
+            return cls((lambda: lst), self.get_function, self._page)
         if isinstance(index, (str, list, tuple)):
             return self.get_function(index)
         if not isinstance(index, int):
@@ -556,6 +720,23 @@ class VirtualListImages(Sequence[ImageFile]):
     def __str__(self) -> str:
         p = [f"Image_{i}={n}" for i, n in enumerate(self.ids_function())]
         return f"[{', '.join(p)}]"
+
+    @property
+    def evidence(self) -> "ImageEvidenceReport":
+        """Read-only evidence for every actual image usage on the page."""
+        if self._page is None:
+            raise ValueError("This image list is not attached to a page")
+        return self._page.image_evidence
+
+    @property
+    def occurrences(self) -> tuple["ImageOccurrence", ...]:
+        """Every distinct painting operation, including repeated usages."""
+        return self.evidence.occurrences
+
+    @property
+    def locations(self) -> tuple[tuple[int | None, tuple[float, float, float, float] | None], ...]:
+        """Page usage locations for the page's images."""
+        return self.evidence.usage_locations
 
 
 class PageObject(DictionaryObject):
@@ -740,6 +921,7 @@ class PageObject(DictionaryObject):
         self,
         image_id: str | list[str] | tuple[str],
         obj: DictionaryObject | None = None,
+        _image_key: str | tuple[str, ...] | None = None,
     ) -> ImageFile:
         if obj is None:
             obj = cast(DictionaryObject, self)
@@ -747,6 +929,8 @@ class PageObject(DictionaryObject):
             image_id = list(image_id)
         if isinstance(image_id, list) and len(image_id) == 1:
             image_id = image_id[0]
+        if _image_key is None:
+            _image_key = image_id if isinstance(image_id, str) else tuple(image_id)
         xobjs: DictionaryObject | None = None
         resources = obj.get(PG.RESOURCES, NullObject()).get_object()
         if isinstance(resources, DictionaryObject) and RES.XOBJECT in resources:
@@ -763,6 +947,8 @@ class PageObject(DictionaryObject):
                     raise KeyError(f"Image {image_id} not found")
                 image_file = self._content_stream_images[image_id]
                 assert image_file is not None
+                image_file.page = self
+                image_file.image_key = _image_key
                 return image_file
 
             # Do-referenced image name (non-inline string keys like /Im0)
@@ -773,8 +959,20 @@ class PageObject(DictionaryObject):
             if xobj.get(ImageAttributes.SUBTYPE, "") != "/Image":
                 raise KeyError(f"XObject {image_id} is not an image")
 
-            # Check if displayed (in content stream)
-            is_displayed = self._content_stream_images is not None and image_id in self._content_stream_images
+            # Check whether this exact resource path is actually painted.  The
+            # content-stream cache only knows top-level names, so nested form
+            # images need the resource-path aware evidence query.
+            resource_path = (_image_key,) if isinstance(_image_key, str) else _image_key
+            if resource_path is None:
+                is_displayed = False
+            else:
+                try:
+                    is_displayed = bool(self.image_evidence.for_resource(resource_path))
+                except Exception:
+                    is_displayed = (
+                        self._content_stream_images is not None
+                        and image_id in self._content_stream_images
+                    )
 
             from .generic._image_xobject import _xobj_to_image  # noqa: PLC0415
             extension, byte_stream, img = _xobj_to_image(xobj)
@@ -785,11 +983,13 @@ class PageObject(DictionaryObject):
                 indirect_reference=xobj.indirect_reference,
                 is_inline=False,
                 is_displayed=is_displayed,
+                page=self,
+                image_key=_image_key,
             )
         # in a subobject
         assert xobjs is not None
         ids = image_id[1:]
-        return self._get_image(ids, cast(DictionaryObject, xobjs[image_id[0]]))
+        return self._get_image(ids, cast(DictionaryObject, xobjs[image_id[0]]), _image_key)
 
     @property
     def images(self) -> VirtualListImages:
@@ -815,7 +1015,46 @@ class PageObject(DictionaryObject):
             >>> images = page.images
 
         """
-        return VirtualListImages(self._get_ids_image, self._get_image)
+        return VirtualListImages(self._get_ids_image, self._get_image, self)
+
+    @property
+    def image_evidence(self) -> "ImageEvidenceReport":
+        """
+        Read-only evidence for every image actually painted on this page.
+
+        Unlike :attr:`images`, this property keeps repeated placements separate.
+        Each occurrence records its page location, content stream, nested form
+        path, clipping result and preservation ratio. Unreferenced resources are
+        reported separately and are never treated as displayed images.
+        """
+        from ._image_evidence import build_image_evidence  # noqa: PLC0415
+
+        return build_image_evidence(self)
+
+    def get_image_evidence(self) -> "ImageEvidenceReport":
+        """Return a fresh read-only image evidence report for this page."""
+        return self.image_evidence
+
+    @property
+    def image_occurrences(self) -> tuple["ImageOccurrence", ...]:
+        """Every actual image painting operation on this page."""
+        return self.image_evidence.occurrences
+
+    @property
+    def image_usages(self) -> tuple["ImageOccurrence", ...]:
+        """Alias of :attr:`image_occurrences`."""
+        return self.image_occurrences
+
+    def get_image_usages(self) -> tuple["ImageOccurrence", ...]:
+        """Return every actual image usage on this page."""
+        return self.image_occurrences
+
+    @property
+    def image_usage_locations(
+        self,
+    ) -> tuple[tuple[int | None, tuple[float, float, float, float] | None], ...]:
+        """Page and visible region for every actual image usage."""
+        return self.image_evidence.usage_locations
 
     @property
     def inline_images(self) -> NoReturn:
@@ -947,6 +1186,8 @@ class PageObject(DictionaryObject):
                 indirect_reference=None,
                 is_inline=True,
                 is_displayed=True,
+                page=self,
+                image_key=f"~{num}~",
             )
 
         return files
