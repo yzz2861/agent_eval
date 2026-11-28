@@ -9,6 +9,7 @@ import inspect
 modules = ['pgpy.constants',
            'pgpy.decorators',
            'pgpy.errors',
+           'pgpy.forensics',
            'pgpy.pgp',
            'pgpy.symenc',
            'pgpy.types',
