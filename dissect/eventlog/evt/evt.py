@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 # Should be refactored to a NamedTuple, but this requires fix all typing in the project
-Record = namedtuple(  # noqa: PYI024
+_Record = namedtuple(  # noqa: PYI024
     "Record",
     [
         "RecordNumber",
@@ -38,6 +38,40 @@ Record = namedtuple(  # noqa: PYI024
         "record",
     ],
 )
+
+
+class Record(_Record):
+    """A parsed EVT record with lazy access to field-level provenance."""
+
+    __slots__ = ()
+
+    @property
+    def field_dependencies(self) -> dict[str, object]:
+        """Return the field dependency map for this record."""
+        from dissect.eventlog.provenance import evt_record_to_provenance
+
+        return evt_record_to_provenance(self).dependencies
+
+    @property
+    def provenance(self) -> dict[str, object]:
+        """Alias for :attr:`field_dependencies`."""
+        return self.field_dependencies
+
+    def evidence_for(self, field: str, expected: object = None, logical: bool = True) -> object:
+        """Resolve evidence for a field in this record."""
+        from dissect.eventlog.provenance import UNSET, ProvenanceEvent
+
+        expected = UNSET if expected is None else expected
+        return ProvenanceEvent(self.field_dependencies, values=self._asdict()).evidence_for(
+            field, expected=expected, logical=logical
+        )
+
+    def disclose(self, rule: object = None) -> object:
+        """Apply a disclosure rule to this record."""
+        from dissect.eventlog.provenance import ProvenanceEvent
+
+        return ProvenanceEvent(self.field_dependencies, values=self._asdict()).disclose(rule)
+
 
 BLOCK_SIZE = 4096
 DIRTY_NEEDLE = b"\x28\x00\x00\x00" + (b"\x11" * 4) + (b"\x22" * 4) + (b"\x33" * 4) + (b"\x44" * 4)
@@ -182,6 +216,27 @@ class Evt:
 
             last_pos = pos
             fh.seek(next_pos)
+
+    def provenance(self) -> Iterator[object]:
+        """Yield a provenance wrapper for every record."""
+        from dissect.eventlog.provenance import ProvenanceEvent
+
+        for index, record in enumerate(self):
+            yield ProvenanceEvent(
+                record.field_dependencies,
+                values=record._asdict(),
+                index=index,
+                source_format="evt",
+            )
+
+    records_with_provenance = provenance
+
+    def iter_field_dependencies(self) -> Iterator[object]:
+        """Yield the field dependency map for every record."""
+        for record in self:
+            yield record.field_dependencies
+
+    field_dependencies = iter_field_dependencies
 
 
 def find_needle(fh: BinaryIO, needle: bytes) -> Iterator[int]:

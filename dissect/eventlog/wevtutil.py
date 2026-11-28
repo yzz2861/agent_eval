@@ -1,16 +1,21 @@
 from __future__ import annotations
 
-import itertools
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from defusedxml import ElementTree as ET
 
+from dissect.eventlog.provenance import (
+    map_xml_element,
+    parse_xml_export,
+    xml_event_elements,
+    xml_event_to_collection,
+)
 from dissect.eventlog.utils import KeyValueCollection
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
     from xml.etree.ElementTree import Element
 
 CHAR_TRANSLATION = {num: 48 + num for num in range(10)}
@@ -63,24 +68,28 @@ class WevtutilWrapper:
     def fullmap(
         self, element: Element, path: list[Element], value_collection: KeyValueCollection
     ) -> KeyValueCollection:
-        for e in element.iter():
-            if e is element:
-                continue
-            self.fullmap(e, [*path, element], value_collection)
-
-        if element.text:
-            if element.tag == "Data" and "Name" in element.attrib:
-                value_collection[element.attrib["Name"]] = element.text
-            else:
-                pathstr = "_".join(itertools.chain((elem.tag for elem in path[2:]), [element.tag]))
-
-                value_collection[pathstr] = element.text
-
-        for key, value in element.attrib.items():
-            if element.tag == "Data" and key == "Name":
-                continue
-
-            pathstr = "_".join(itertools.chain((elem.tag for elem in path[2:]), [element.tag, key]))
-            value_collection[pathstr] = value
-
+        map_xml_element(element, path, value_collection, source=str(self.path))
         return value_collection
+
+    def parse_event(self, element: Element) -> KeyValueCollection:
+        """Parse one XML event element and attach field-level provenance."""
+        return xml_event_to_collection(element, source=str(self.path))
+
+    def field_dependencies(self, element: Element) -> dict[str, object]:
+        """Return field dependencies for one XML event element."""
+        return self.parse_event(element).field_dependencies
+
+    @classmethod
+    def parse_xml(cls, data: str | bytes) -> list[KeyValueCollection]:
+        """Parse one or more XML events from an offline export."""
+        return [xml_event_to_collection(element) for element in xml_event_elements(data)]
+
+    @classmethod
+    def from_export(cls, path: str | Path) -> list[KeyValueCollection]:
+        """Parse an XML export file produced by ``wevtutil qe /f:xml``."""
+        return [xml_event_to_collection(element, source=str(path)) for element in xml_event_elements(Path(path))]
+
+    @classmethod
+    def provenance(cls, data: str | bytes | Path) -> list[object]:
+        """Return provenance-aware event objects for an XML export."""
+        return list(parse_xml_export(data))

@@ -13,6 +13,7 @@ from dissect.util.ts import wintimestamp
 
 from dissect.eventlog.bxml.c_bxml import c_bxml
 from dissect.eventlog.exceptions import BxmlException
+from dissect.eventlog.provenance import FieldDependency, FieldKind, FieldSource
 from dissect.eventlog.utils import KeyValueCollection
 
 if TYPE_CHECKING:
@@ -240,16 +241,21 @@ class Template:
     def as_full_map(self) -> KeyValueCollection:
         key_value_pair = KeyValueCollection()
         self._get_map_recursive(self.element, [], key_value_pair)
+        self._add_mapping_provenance(key_value_pair)
         return key_value_pair
 
     def _get_map_recursive(
-        self, obj: Template | BxmlSub | BxmlTag | Any, path: list[BxmlTag | Any], collection: KeyValueCollection
+        self,
+        obj: Template | BxmlSub | BxmlTag | Any,
+        path: list[BxmlTag | Any],
+        collection: KeyValueCollection,
+        sub: BxmlSub | None = None,
     ) -> None:
         if isinstance(obj, Template):
             self._get_map_recursive(obj.element, path, collection)
 
         elif isinstance(obj, BxmlSub):
-            self._get_map_recursive(obj.get(), path, collection)
+            self._get_map_recursive(obj.get(), path, collection, sub=obj)
 
         elif isinstance(obj, BxmlTag):
             for child in obj.children:
@@ -262,18 +268,168 @@ class Template:
                 if obj.name == "Data" and key == "Name":
                     continue
 
-                collection[obj.name + "_" + key] = value
+                self._set_attribute(obj, path, key, value, collection)
         elif isinstance(path[-1], BxmlTag):
             previous_tag: BxmlTag = path[-1]
             path_str = "_".join([val.name for val in path[2:]])
             if previous_tag.name == "Data" and "Name" in previous_tag.attributes:
-                collection[previous_tag.attributes["Name"]] = obj
+                self._set_value(previous_tag, path, str(previous_tag.attributes["Name"]), obj, collection, sub)
                 return
 
-            collection[path_str] = obj
+            self._set_value(previous_tag, path, path_str, obj, collection, sub)
+
+    def _set_value(
+        self,
+        tag: BxmlTag,
+        path: list[BxmlTag | Any],
+        field_name: str,
+        value: Any,
+        collection: KeyValueCollection,
+        sub: BxmlSub | None,
+    ) -> None:
+        section = _section_name(path)
+        location = "/".join(item.name for item in path if isinstance(item, BxmlTag))
+        is_data_name = tag.name == "Data" and "Name" in tag.attributes
+        synthetic = field_name != tag.name and not is_data_name
+        derived = synthetic or isinstance(value, (list, tuple))
+        dependency = FieldDependency(
+            field=field_name,
+            logical_name=tag.name if field_name != tag.name else field_name,
+            derived=derived,
+            synthetic=synthetic,
+        )
+        dependency.add_source(FieldSource(FieldKind.TEMPLATE, location, route="template"))
+        if is_data_name:
+            dependency.add_source(FieldSource(FieldKind.TEMPLATE, f"{location}/@Name", route="template"))
+            dependency.logical_name = field_name
+
+        if section == "System":
+            dependency.add_source(FieldSource(FieldKind.HEADER, location, value=value, has_value=True, route="header"))
+        if sub is not None:
+            dependency.add_source(
+                FieldSource(
+                    FieldKind.SUBSTITUTION,
+                    f"substitution[{sub.sub_id}]",
+                    value=value,
+                    has_value=True,
+                    route="substitution",
+                    sub_id=sub.sub_id,
+                )
+            )
+        elif section in ("EventData", "UserData"):
+            dependency.add_source(
+                FieldSource(FieldKind.TEMPLATE, location, value=value, has_value=True, route="template")
+            )
+        if synthetic or derived:
+            dependency.add_source(FieldSource(FieldKind.DERIVED, f"derived:{location}", route="structure"))
+
+        collection.set_with_provenance(field_name, value, dependency)
+
+    def _set_attribute(
+        self, tag: BxmlTag, path: list[BxmlTag | Any], key: str, value: Any, collection: KeyValueCollection
+    ) -> None:
+        section = _section_name(path)
+        location = "/".join(item.name for item in [*path, tag] if isinstance(item, BxmlTag))
+        field_name = f"{tag.name}_{key}"
+        dependency = FieldDependency(field=field_name, logical_name=field_name, derived=True, synthetic=True)
+        dependency.add_source(FieldSource(FieldKind.TEMPLATE, f"{location}/@{key}", route="template"))
+        raw_value = value
+        value = value.get() if isinstance(value, BxmlSub) else value
+
+        if section == "System":
+            dependency.add_source(
+                FieldSource(FieldKind.HEADER, f"{location}/@{key}", value=value, has_value=True, route="header")
+            )
+            if not isinstance(raw_value, BxmlSub):
+                dependency.add_source(
+                    FieldSource(
+                        FieldKind.TEMPLATE,
+                        f"{location}/@{key}",
+                        value=value,
+                        has_value=True,
+                        route="template",
+                    )
+                )
+        if isinstance(raw_value, BxmlSub):
+            dependency.add_source(
+                FieldSource(
+                    FieldKind.SUBSTITUTION,
+                    f"substitution[{raw_value.sub_id}]",
+                    value=value,
+                    has_value=True,
+                    route="substitution",
+                    sub_id=raw_value.sub_id,
+                )
+            )
+        elif section != "System":
+            dependency.add_source(
+                FieldSource(FieldKind.TEMPLATE, f"{location}/@{key}", value=value, has_value=True, route="template")
+            )
+        dependency.add_source(FieldSource(FieldKind.DERIVED, f"joined:{location}/@{key}", route="structure"))
+        collection.set_with_provenance(field_name, raw_value, dependency)
+
+    def _add_mapping_provenance(self, collection: KeyValueCollection) -> None:
+        if not self.mapping:
+            return
+
+        subs = dict(self.subs)
+        if self.element is not None:
+            _collect_subs(self.element, subs)
+
+        for key, sub_id in self.mapping.items():
+            dependency = collection.field_dependencies.get(key)
+            if dependency is None:
+                continue
+            sub = subs.get(sub_id)
+            if sub is None:
+                continue
+            value = sub.get()
+            if any(
+                source.kind == FieldKind.SUBSTITUTION
+                and source.sub_id == sub_id
+                and source.has_value
+                and source.value == value
+                for source in dependency.sources
+            ):
+                continue
+            dependency.add_source(FieldSource(FieldKind.TEMPLATE, f"template_mapping[{key}]", route="mapping"))
+            dependency.add_source(
+                FieldSource(
+                    FieldKind.SUBSTITUTION,
+                    f"substitution[{sub_id}]",
+                    value=value,
+                    has_value=True,
+                    route="mapping",
+                    sub_id=sub_id,
+                )
+            )
+
+    def field_dependencies(self) -> dict[str, FieldDependency]:
+        """Return the field dependency map for this template."""
+        return self.as_full_map().field_dependencies
+
+    dependencies = field_dependencies
 
     def add_child_template(self, tpl: Template) -> None:
         self.child_templates.append(tpl)
+
+
+def _section_name(path: list[BxmlTag | Any]) -> str | None:
+    for item in path:
+        if isinstance(item, BxmlTag) and item.name in ("System", "EventData", "UserData"):
+            return item.name
+    return None
+
+
+def _collect_subs(tag: BxmlTag, subs: dict[int, BxmlSub]) -> None:
+    for child in tag.children:
+        if isinstance(child, BxmlSub):
+            subs.setdefault(child.sub_id, child)
+        elif isinstance(child, BxmlTag):
+            _collect_subs(child, subs)
+    for value in tag.attributes.values():
+        if isinstance(value, BxmlSub):
+            subs.setdefault(value.sub_id, value)
 
 
 class Bxml:
@@ -555,7 +711,15 @@ def parse_bxml(bxml: Bxml) -> KeyValueCollection:
 
         if isinstance(token, BxmlTag):
             key_collection = KeyValueCollection()
-            Template()._get_map_recursive(token, [], key_collection)
+            template = Template()
+            template.element = token
+            try:
+                template.create_map()
+                _collect_subs(token, template.subs)
+            except Exception:
+                pass
+            template._get_map_recursive(token, [], key_collection)
+            template._add_mapping_provenance(key_collection)
             return key_collection
         if bxml.read_token() != BxmlToken.BXML_END:
             pass

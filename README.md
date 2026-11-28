@@ -40,6 +40,40 @@ tox
 For a more elaborate explanation on how to build and test the project, please see [the
 documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
 
+## Field provenance and disclosure
+
+Offline exports can be parsed with field-level provenance. Each rendered field records whether it came from the event
+header, a template element or attribute, a substitution value, or from combining those parts (a derived field).
+
+```python
+from dissect.eventlog import DiagnosticReference, DisclosureRule, OfflineExport
+
+export = OfflineExport.from_file("events.xml")
+event = export[0]
+
+# Only these three fields may be shown to the reviewer.
+disclosure = event.disclose(DisclosureRule.reviewer_default())
+
+# Prove that a diagnostic citation used a disclosed field.
+proof = event.prove(DiagnosticReference("EventID", "1", statement="Event ID one"))
+assert proof.proven and proof.disclosed
+
+# A logical field can have more than one evidence route. Conflicting routes are
+# returned instead of silently selecting one.
+evidence = event.evidence_for("EventID")
+for conflict in evidence.conflicts:
+    print(conflict.values, conflict.sources)
+```
+
+Derived fields are subject to the same disclosure rule as every other field. Disclosing a derived field also discloses
+the fields it depends on, and the total number of visible fields is capped by `max_fields` (three by default).
+
+The module can also produce a JSON report from the command line:
+
+```bash
+python -m dissect.eventlog.provenance events.evtx --field EventID --field Computer --field Provider_Name
+```
+
 ## Contributing
 
 The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please

@@ -114,3 +114,25 @@ class Evtx:
                 continue
 
             chunk_offset += 0x10000
+
+    def provenance(self) -> Iterator[object]:
+        """Yield a provenance wrapper for every event record."""
+        from dissect.eventlog.provenance import ProvenanceEvent
+
+        for index, record in enumerate(self):
+            yield ProvenanceEvent(
+                record.field_dependencies,
+                values=record,
+                source=str(self.path) if self.path else None,
+                index=index,
+                source_format="evtx",
+            )
+
+    records_with_provenance = provenance
+
+    def iter_field_dependencies(self) -> Iterator[object]:
+        """Yield the field dependency map for every event record."""
+        for record in self:
+            yield record.field_dependencies
+
+    field_dependencies = iter_field_dependencies
