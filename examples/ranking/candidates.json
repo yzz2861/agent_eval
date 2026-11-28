@@ -1,0 +1,74 @@
+{
+  "candidates": [
+    {
+      "id": "F-01",
+      "title": "Auth bypass hotfix",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-02",
+      "title": "Parser memory corruption",
+      "vector": "CVSS:4.0/AV:N/AC:H/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-03",
+      "title": "TLS downgrade fix",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:P/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-04",
+      "title": "Sandbox escape fix",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-05",
+      "title": "Command injection fix",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:A/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-06",
+      "title": "Deserialization fix",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:P/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-07",
+      "title": "Privilege escalation fix",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-08",
+      "title": "Path traversal fix",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:A/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-09",
+      "title": "SSRF egress filter",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:P/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-10",
+      "title": "XXE parser hardening",
+      "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:H/UI:A/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-11",
+      "title": "Race condition fix",
+      "vector": "CVSS:4.0/AV:N/AC:H/AT:N/PR:N/UI:P/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-12",
+      "title": "Log injection fix",
+      "vector": "CVSS:4.0/AV:A/AC:L/AT:N/PR:L/UI:P/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-13",
+      "title": "Info leak cleanup",
+      "vector": "CVSS:4.0/AV:A/AC:H/AT:N/PR:L/UI:P/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    },
+    {
+      "id": "F-14",
+      "title": "Certificate pinning update",
+      "vector": "CVSS:4.0/AV:N/AC:H/AT:N/PR:L/UI:A/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    }
+  ]
+}

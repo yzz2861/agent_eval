@@ -1,0 +1,22 @@
+{
+  "scorer": "CVSS4",
+  "top_n": 10,
+  "disputed_metrics": [
+    {
+      "metric": "AC",
+      "allowed_values": ["L", "H"],
+      "applies_to": ["F-06", "F-08", "F-09", "F-10"]
+    }
+  ],
+  "manual_priority": [
+    "F-03",
+    "F-04",
+    "F-05",
+    "F-06",
+    "F-07",
+    "F-08",
+    "F-14",
+    "F-09"
+  ],
+  "max_scenarios": 64
+}
