@@ -1,0 +1,76 @@
+# Generated with zope.meta (https://zopemeta.readthedocs.io/) from:
+# https://github.com/zopefoundation/meta/tree/master/src/zope/meta/pure-python
+[meta]
+template = "pure-python"
+commit-id = "eceed68f"
+
+[python]
+with-windows = false
+with-pypy = true
+with-future-python = false
+with-docs = true
+with-sphinx-doctests = false
+with-macos = false
+with-free-threaded-python = false
+
+[tox]
+testenv-commands = [
+    "# Run unit tests first.",
+    "zope-testrunner -u --test-path=src -a 1000 {posargs:-vc}",
+    "# Only run functional tests if unit tests pass.",
+    "zope-testrunner -f --test-path=src -a 1000 {posargs:-vc}",
+    ]
+testenv-deps = [
+    "!zodbmaster: ZODB >= 4.2.0b1",
+    "zodbmaster: git+https://github.com/zopefoundation/ZODB.git@master\\#egg=ZODB",
+    "uvloop: uvloop",
+    ]
+testenv-setenv = [
+    "msgpack1: ZEO_MSGPACK=1",
+    ]
+
+[flake8]
+additional-config = [
+    "# E501 line too long",
+    "per-file-ignores =",
+    "    src/ZEO/tests/test_cache.py: E501",
+    "    src/ZEO/asyncio/compat.py: F401",
+    ]
+
+[coverage]
+fail-under = 53
+
+[manifest]
+additional-rules = [
+    "include *.py",
+    "include *.yaml",
+    "include COPYING",
+    "include log.ini",
+    "recursive-include src *.csr",
+    "recursive-include src *.pem",
+    "recursive-include src *.pyx",
+    "recursive-include src *.rst",
+    "recursive-include src *.test",
+    "recursive-include src *.txt",
+    "recursive-include src *.xml",
+    ]
+
+[github-actions]
+additional-config = [
+    "- [\"3.11\",  \"py311-msgpack1\"]",
+    "- [\"3.11\",  \"py311-uvloop\"]",
+    "- [\"3.12\",  \"py312-msgpack1\"]",
+    "- [\"3.12\",  \"py312-uvloop\"]",
+    "- [\"3.13\",  \"py313-msgpack1\"]",
+    "- [\"3.13\",  \"py313-uvloop\"]",
+    "- [\"3.14\",  \"py314-msgpack1\"]",
+    "- [\"3.14\",  \"py314-uvloop\"]",
+    "- [\"3.14\",  \"py314-zodbmaster\"]",
+    "- [\"3.15\",  \"py315-msgpack1\"]",
+    "- [\"3.15\",  \"py315-uvloop\"]",
+    "- [\"3.15\",  \"py315-zodbmaster\"]",
+    "- [\"pypy-3.11\", \"pypy3-msgpack1\"]",
+    ]
+
+[pypi]
+trusted-publishing = true
