@@ -7,6 +7,7 @@ import unittest
 
 import os, sys
 import io
+import struct
 from shutil import copy2
 
 # Insert the olefile package relative to this test dir in the sys.path
@@ -207,6 +208,175 @@ class TestOleFileIO(unittest.TestCase):
             # it should raise ValueError:
             with self.assertRaises(ValueError):
                 ole.write_sect(ole.nb_sect - 1, b"x" * size)
+
+
+class TestStreamRanges(unittest.TestCase):
+    """Tests for the forensic stream-to-physical-fragment mapping."""
+
+    def setUp(self):
+        self.ole_file = u"tests/images/test-ole-file.doc"
+        with open(self.ole_file, 'rb') as f:
+            self.raw = bytearray(f.read())
+        self.sector_size = 512
+        # the test file stores its single FAT sector in file sector 37
+        self.fat_offset = self.sector_size * 38
+        # the directory starts in file sector 38; entry SID 1 ('1Table')
+        # has a right-sibling pointer at byte 72 of its 128-byte slot,
+        # pointing to SID 5 ('\x01CompObj')
+        self.right_ptr_offset = self.sector_size * 39 + 128 + 72
+
+    def _fat_pointer_offset(self, sector):
+        return self.fat_offset + 4 * sector
+
+    def test_fat_stream_ranges_are_read_and_match_openstream(self):
+        with olefile.OleFileIO(io.BytesIO(bytes(self.raw))) as ole:
+            stream_range = ole.get_stream_range('worddocument')
+            self.assertTrue(stream_range.chain_complete)
+            self.assertEqual(stream_range.declared_size, 4096)
+            self.assertFalse(stream_range.is_minifat)
+            self.assertEqual(
+                stream_range.provenance_set(),
+                {olefile.PROVENANCE_READ})
+            self.assertEqual(stream_range.readable_size(), 4096)
+            # every fragment resolves to an absolute in-file range
+            for fragment in stream_range.fragments:
+                self.assertTrue(fragment.is_readable())
+                self.assertIsNotNone(fragment.file_offset)
+            # the mapped ranges reconstruct exactly the stream content
+            mapped = b''.join(
+                bytes(self.raw)[f.file_offset:f.file_end]
+                for f in stream_range.fragments)
+            self.assertEqual(mapped, ole.openstream('worddocument').read())
+
+    def test_minifat_stream_resolves_to_original_ranges(self):
+        # a small stream stored in the MiniFAT must still be resolved all the
+        # way to its absolute offsets inside the root mini stream
+        with olefile.OleFileIO(io.BytesIO(bytes(self.raw))) as ole:
+            stream_range = ole.get_stream_range('\x01compobj')
+            self.assertTrue(stream_range.is_minifat)
+            self.assertTrue(stream_range.chain_complete)
+            self.assertEqual(stream_range.declared_size, 114)
+            self.assertEqual(len(stream_range.fragments), 2)
+            self.assertEqual(
+                stream_range.provenance_set(),
+                {olefile.PROVENANCE_READ})
+            # both mini-sectors live in FAT sector 41 at file offset 21504
+            self.assertEqual(stream_range.fragments[0].file_offset, 21504)
+            self.assertEqual(stream_range.fragments[0].logical_size, 64)
+            self.assertEqual(stream_range.fragments[1].file_offset, 21568)
+            self.assertEqual(stream_range.fragments[1].logical_size, 50)
+            mapped = b''.join(
+                bytes(self.raw)[f.file_offset:f.file_end]
+                for f in stream_range.fragments)
+            self.assertEqual(mapped, ole.openstream('\x01compobj').read())
+
+    def test_broken_chain_mixes_read_and_declared_fragments(self):
+        # break the WordDocument chain after its first sector
+        corrupted = bytearray(self.raw)
+        corrupted[self._fat_pointer_offset(0):
+                  self._fat_pointer_offset(0) + 4] = \
+            struct.pack('<L', olefile.FREESECT)
+        with olefile.OleFileIO(io.BytesIO(bytes(corrupted))) as ole:
+            stream_range = ole.get_stream_range('worddocument')
+            self.assertFalse(stream_range.chain_complete)
+            # the first sector is still physically readable ...
+            self.assertEqual(stream_range.fragments[0].provenance,
+                             olefile.PROVENANCE_READ)
+            # ... while every further declared sector can only be inferred
+            for fragment in stream_range.fragments[1:]:
+                self.assertEqual(fragment.provenance,
+                                 olefile.PROVENANCE_DECLARED)
+                self.assertIsNone(fragment.file_offset)
+                self.assertIsNone(fragment.sector)
+            self.assertEqual(stream_range.readable_size(), self.sector_size)
+
+    def test_looping_chain_is_declared_and_terminates(self):
+        # make the WordDocument chain loop on its first sector
+        corrupted = bytearray(self.raw)
+        corrupted[self._fat_pointer_offset(0):
+                  self._fat_pointer_offset(0) + 4] = \
+            struct.pack('<L', 0)
+        with olefile.OleFileIO(io.BytesIO(bytes(corrupted))) as ole:
+            chain, complete, reason = ole._walk_sector_chain(
+                0, ole.fat, 8)
+            self.assertFalse(complete)
+            self.assertEqual(reason, 'loop')
+            stream_range = ole.get_stream_range('worddocument')
+            self.assertFalse(stream_range.chain_complete)
+            # only the first sector is physically readable, the rest is
+            # inferred from the directory declaration
+            self.assertEqual(stream_range.fragments[0].provenance,
+                             olefile.PROVENANCE_READ)
+            for fragment in stream_range.fragments[1:]:
+                self.assertEqual(fragment.provenance,
+                                 olefile.PROVENANCE_DECLARED)
+
+    def test_out_of_range_chain_is_declared(self):
+        # point the first WordDocument sector to an index outside the FAT
+        corrupted = bytearray(self.raw)
+        with olefile.OleFileIO(io.BytesIO(bytes(self.raw))) as reference:
+            fat_length = len(reference.fat)
+        corrupted[self._fat_pointer_offset(0):
+                  self._fat_pointer_offset(0) + 4] = \
+            struct.pack('<L', fat_length)
+        with olefile.OleFileIO(io.BytesIO(bytes(corrupted))) as ole:
+            chain, complete, reason = ole._walk_sector_chain(
+                0, ole.fat, 8)
+            self.assertFalse(complete)
+            self.assertEqual(reason, 'out_of_range')
+            stream_range = ole.get_stream_range('worddocument')
+            self.assertFalse(stream_range.chain_complete)
+            self.assertEqual(stream_range.fragments[0].provenance,
+                             olefile.PROVENANCE_READ)
+
+    def test_orphan_directory_entry_is_directory_lost(self):
+        # detach SID 5 from the red-black tree: the entry stays in the raw
+        # directory stream but is no longer reachable from the storage tree
+        corrupted = bytearray(self.raw)
+        corrupted[self.right_ptr_offset:self.right_ptr_offset + 4] = \
+            struct.pack('<L', olefile.NOSTREAM)
+        with olefile.OleFileIO(io.BytesIO(bytes(corrupted))) as ole:
+            self.assertFalse(ole.exists('\x01compobj'))
+            orphans = ole._find_orphan_direntries()
+            self.assertEqual([entry.sid for entry in orphans], [5])
+            ranges = ole.get_stream_ranges()
+            lost = [r for r in ranges if r.directory_lost]
+            self.assertEqual(len(lost), 1)
+            lost_range = lost[0]
+            self.assertEqual(lost_range.sid, 5)
+            self.assertIsNone(lost_range.stream_path)
+            self.assertEqual(lost_range.provenance_set(),
+                             {olefile.PROVENANCE_DIRECTORY_LOST})
+            # even though physical offsets can be computed, they cannot be
+            # trusted as reachable data because the directory entry is lost
+            for fragment in lost_range.fragments:
+                self.assertEqual(fragment.provenance,
+                                 olefile.PROVENANCE_DIRECTORY_LOST)
+            # orphan handling can be disabled
+            self.assertEqual(
+                [r for r in ole.get_stream_ranges(include_orphans=False)
+                 if r.directory_lost], [])
+            # reachable streams remain fully readable
+            reachable = [r for r in ranges if not r.directory_lost]
+            for stream_range in reachable:
+                self.assertEqual(stream_range.provenance_set(),
+                                 {olefile.PROVENANCE_READ})
+
+    def test_orphan_empty_slot_is_skipped(self):
+        # mark the detached SID 5 slot as an empty entry: orphan slots that are
+        # not real streams must not appear in the physical mapping
+        corrupted = bytearray(self.raw)
+        corrupted[self.right_ptr_offset:self.right_ptr_offset + 4] = \
+            struct.pack('<L', olefile.NOSTREAM)
+        # entry type is at byte 66 of each 128-byte directory slot
+        # SID 5 lives in the second directory sector (file sector 39), slot 1;
+        # its entry type is at byte 66 of the 128-byte slot
+        entry_type_offset = self.sector_size * 40 + 128 + 66
+        corrupted[entry_type_offset] = olefile.STGTY_EMPTY
+        with olefile.OleFileIO(io.BytesIO(bytes(corrupted))) as ole:
+            self.assertEqual(ole._find_orphan_direntries(), [])
+            self.assertEqual(
+                [r for r in ole.get_stream_ranges() if r.directory_lost], [])
 
 
 class FileHandleCloseTest(unittest.TestCase):

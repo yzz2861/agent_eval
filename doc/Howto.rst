@@ -262,6 +262,37 @@ The following example extracts the "Pictures" stream from a PPT file:
     pics = ole.openstream('Pictures')
     data = pics.read()
 
+Map a stream to its physical ranges (forensics)
+-----------------------------------------------
+
+For preservation or forensic purposes it is often necessary to prove which
+bytes of the container actually back a given stream. :py:meth:`olefile.OleFileIO.get_stream_range`
+maps one stream to a list of :py:class:`olefile.StreamFragment` objects, while
+:py:meth:`olefile.OleFileIO.get_stream_ranges` does the same for every stream
+at once. Each fragment carries its absolute ``file_offset``/``file_end`` range
+in the OLE file and a provenance explaining how the range was established:
+
+- :py:data:`olefile.PROVENANCE_READ`: the FAT/MiniFAT chain resolves to
+  sectors actually present in the container, so the range can be read and
+  preserved.
+- :py:data:`olefile.PROVENANCE_DECLARED`: only known from the directory entry
+  and allocation tables, because that fragment cannot resolve to readable
+  data (a truncated, looping, free/reserved or out-of-range sector).
+  ``StreamRange.chain_complete`` indicates whether the whole declared size is
+  backed by a valid chain.
+- :py:data:`olefile.PROVENANCE_DIRECTORY_LOST`: the directory entry exists in
+  the raw directory stream but is not reachable from the storage tree.
+
+Small streams stored in the MiniFAT are resolved all the way to their
+absolute offsets inside the root mini stream, so they still produce queryable
+original ranges:
+
+::
+
+    stream_range = ole.get_stream_range('\x01CompObj')
+    for fragment in stream_range.fragments:
+        print(fragment.file_offset, fragment.file_end, fragment.provenance)
+
 Get information about a stream/storage
 --------------------------------------
 
@@ -444,4 +475,3 @@ and ``-d`` to generate very verbose debugging information.
 
 You may also add the option ``-l debug`` to display debugging messages
 (very verbose).
-

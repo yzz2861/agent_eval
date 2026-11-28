@@ -98,7 +98,9 @@ __all__ = ['isOleFile', 'OleFileIO', 'OleMetadata', 'enable_logging',
            'DEFECT_FATAL', 'DEFAULT_PATH_ENCODING',
            'MAXREGSECT', 'DIFSECT', 'FATSECT', 'ENDOFCHAIN', 'FREESECT',
            'MAXREGSID', 'NOSTREAM', 'UNKNOWN_SIZE', 'WORD_CLSID',
-           'OleFileIONotClosed'
+           'OleFileIONotClosed',
+           'StreamFragment', 'StreamRange',
+           'PROVENANCE_READ', 'PROVENANCE_DECLARED', 'PROVENANCE_DIRECTORY_LOST'
 ]
 
 import io
@@ -266,6 +268,20 @@ DEFECT_FATAL =     40    # an error which cannot be ignored, parsing is
 # Minimal size of an empty OLE file, with 512-bytes sectors = 1536 bytes
 # (this is used in isOleFile and OleFileIO.open)
 MINIMAL_OLEFILE_SIZE = 1536
+
+# [forensics] provenance of a physical fragment mapped to a stream:
+# the fragment is backed by sectors that can actually be read from the
+# container (the FAT/MiniFAT chain resolves to sectors inside the file):
+PROVENANCE_READ = 'read'
+# the fragment is only known from the directory entry and the allocation
+# tables: the chain is declared but cannot fully resolve to readable data
+# (truncated chain, bad sector index, ...), so the range is inferred rather
+# than read:
+PROVENANCE_DECLARED = 'declared'
+# the directory entry itself is missing from the storage tree: the entry is
+# only known from an orphan slot in the raw directory stream, so its claimed
+# ranges cannot be trusted as reachable stream data:
+PROVENANCE_DIRECTORY_LOST = 'directory_lost'
 
 #=== FUNCTIONS ===============================================================
 
@@ -725,6 +741,206 @@ class OleStream(io.BytesIO):
         # when all data is read in memory, BytesIO constructor is called
         io.BytesIO.__init__(self, data)
         # Then the OleStream object can be used as a read-only file object.
+
+
+# --- Stream physical ranges (forensics) --------------------------------------
+
+class StreamFragment(object):
+    """
+    One contiguous physical fragment backing part of an OLE stream.
+
+    A stream may be fragmented into several sectors chained through the FAT
+    (normal streams) or the MiniFAT (small streams stored inside the root
+    mini stream). Each fragment describes one sector of that chain.
+
+    Attributes:
+
+    - stream_path: path of the owning stream, as a list of names, or None for
+      an orphan directory entry not reachable from the storage tree
+    - sid: index of the directory entry in the directory stream
+    - index: 0-based index of this fragment inside the logical stream
+    - is_minifat: True for a MiniFAT mini-sector, False for a FAT sector
+    - sector: FAT sector number or MiniFAT mini-sector number
+    - logical_offset: offset of this fragment in the stream, in bytes
+    - logical_size: usable size of the fragment in the stream, in bytes (the
+      last fragment may be smaller than a sector)
+    - container_offset: byte offset of the sector inside the data source that
+      holds it (the file for FAT sectors, the root mini stream for mini
+      sectors), or None when the sector cannot be resolved
+    - file_offset: absolute byte offset of the fragment in the OLE file, or
+      None when the sector cannot be resolved to readable data
+    - sector_size: size in bytes of one sector/mini-sector
+    - provenance: one of PROVENANCE_READ, PROVENANCE_DECLARED and
+      PROVENANCE_DIRECTORY_LOST, describing how the range was established
+    """
+
+    def __init__(self, stream_path, sid, index, is_minifat, sector,
+                 logical_offset, logical_size, sector_size,
+                 container_offset=None, file_offset=None, provenance=None):
+        self.stream_path = stream_path
+        self.sid = sid
+        self.index = index
+        self.is_minifat = is_minifat
+        self.sector = sector
+        self.logical_offset = logical_offset
+        self.logical_size = logical_size
+        self.sector_size = sector_size
+        self.container_offset = container_offset
+        self.file_offset = file_offset
+        self.provenance = provenance
+
+    @property
+    def logical_end(self):
+        """Exclusive end offset of the fragment in the logical stream."""
+        return self.logical_offset + self.logical_size
+
+    @property
+    def file_end(self):
+        """Exclusive absolute end offset in the OLE file, or None."""
+        if self.file_offset is None:
+            return None
+        return self.file_offset + self.logical_size
+
+    def is_readable(self):
+        """Return True when the fragment resolves to data actually readable
+        from the OLE container."""
+        return self.provenance == PROVENANCE_READ and self.file_offset is not None
+
+    def as_dict(self):
+        """Return a plain dictionary representation of the fragment."""
+        return {
+            'stream_path': self.stream_path,
+            'sid': self.sid,
+            'index': self.index,
+            'is_minifat': self.is_minifat,
+            'sector': self.sector,
+            'logical_offset': self.logical_offset,
+            'logical_size': self.logical_size,
+            'logical_end': self.logical_end,
+            'sector_size': self.sector_size,
+            'container_offset': self.container_offset,
+            'file_offset': self.file_offset,
+            'file_end': self.file_end,
+            'provenance': self.provenance,
+        }
+
+    def __repr__(self):
+        return ('StreamFragment(stream_path=%r, sid=%d, index=%d, '
+                'is_minifat=%r, sector=%r, logical_offset=%d, '
+                'logical_size=%d, file_offset=%r, provenance=%r)'
+                % (self.stream_path, self.sid, self.index, self.is_minifat,
+                   self.sector, self.logical_offset, self.logical_size,
+                   self.file_offset, self.provenance))
+
+    def __eq__(self, other):
+        if not isinstance(other, StreamFragment):
+            return NotImplemented
+        return self.as_dict() == other.as_dict()
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+
+class StreamRange(object):
+    """
+    Physical ranges backing one OLE stream, with forensic provenance.
+
+    Attributes:
+
+    - stream_path: path of the stream as a list of names, or None for an
+      orphan directory entry
+    - name: stream name (last path component), possibly synthetic for orphans
+    - sid: index of the directory entry in the directory stream
+    - is_minifat: True when the stream is (or should be) stored in the
+      MiniFAT / root mini stream
+    - declared_size: stream size in bytes as declared by the directory entry
+    - first_sector: first sector index declared by the directory entry
+    - fragments: list of StreamFragment objects, in logical order
+    - directory_lost: True when the directory entry is not reachable from the
+      storage tree and was only found in an orphan directory slot
+    - chain_complete: True when the declared allocation chain resolves to
+      enough sectors to cover the whole declared stream size
+    """
+
+    def __init__(self, stream_path, name, sid, is_minifat, declared_size,
+                 first_sector, fragments, directory_lost=False,
+                 chain_complete=False):
+        self.stream_path = stream_path
+        self.name = name
+        self.sid = sid
+        self.is_minifat = is_minifat
+        self.declared_size = declared_size
+        self.first_sector = first_sector
+        self.fragments = fragments
+        self.directory_lost = directory_lost
+        self.chain_complete = chain_complete
+
+    def readable_fragments(self):
+        """Return only the fragments backed by actually readable data."""
+        return [fragment for fragment in self.fragments
+                if fragment.provenance == PROVENANCE_READ]
+
+    def provenance_set(self):
+        """Return the set of distinct fragment provenance values."""
+        return set(fragment.provenance for fragment in self.fragments)
+
+    def readable_size(self):
+        """Total size in bytes covered by fragments actually readable."""
+        return sum(fragment.logical_size for fragment in self.readable_fragments())
+
+    def as_dict(self):
+        """Return a plain dictionary representation of the range."""
+        return {
+            'stream_path': self.stream_path,
+            'name': self.name,
+            'sid': self.sid,
+            'is_minifat': self.is_minifat,
+            'declared_size': self.declared_size,
+            'first_sector': self.first_sector,
+            'fragments': [fragment.as_dict() for fragment in self.fragments],
+            'directory_lost': self.directory_lost,
+            'chain_complete': self.chain_complete,
+        }
+
+    def __repr__(self):
+        return ('StreamRange(stream_path=%r, sid=%d, declared_size=%d, '
+                'fragments=%d, directory_lost=%r, chain_complete=%r)'
+                % (self.stream_path, self.sid, self.declared_size,
+                   len(self.fragments), self.directory_lost,
+                   self.chain_complete))
+
+    def __eq__(self, other):
+        if not isinstance(other, StreamRange):
+            return NotImplemented
+        return self.as_dict() == other.as_dict()
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+
+class _OrphanStreamEntry(object):
+    """
+    Minimal stream directory entry parsed from an orphan directory slot.
+
+    It only exposes the attributes used by OleFileIO._build_stream_range(),
+    so that orphan slots can be mapped without running the full
+    OleDirectoryEntry constructor (duplicate-stream checks, tree flags, ...).
+    """
+
+    def __init__(self, sid, name, entry_type, isect_start, size,
+                 is_minifat):
+        self.sid = sid
+        self.name = name
+        self.entry_type = entry_type
+        self.isectStart = isect_start
+        self.size = size
+        self.is_minifat = is_minifat
 
 
 # --- OleDirectoryEntry -------------------------------------------------------
@@ -1968,6 +2184,317 @@ class OleFileIO:
         if entry.entry_type != STGTY_STREAM:
             raise IOError("this file is not a stream")
         return self._open(entry.isectStart, entry.size)
+
+    # --- physical ranges / forensic mapping ---------------------------------
+
+    def _walk_sector_chain(self, first_sector, table, max_sectors):
+        """
+        Follow a FAT or MiniFAT chain without reading the sector data.
+
+        :param first_sector: first sector index of the chain
+        :param table: FAT or MiniFAT array of sector indexes
+        :param max_sectors: maximum number of sectors to walk (loop guard)
+        :returns: tuple (chain, complete, reason)
+
+            - chain: list of sector indexes walked before the chain stopped
+            - complete: True if the chain ended normally with ENDOFCHAIN
+            - reason: None when complete, otherwise a short string explaining
+              why the chain could not be fully resolved:
+              'endofchain' (chain shorter than declared), 'out_of_range',
+              'free_sector', 'reserved_sector' or 'loop'
+        """
+        chain = []
+        seen = set()
+        sector = first_sector
+        for dummy in iterrange(max_sectors):
+            if sector == ENDOFCHAIN:
+                return chain, True, None
+            if sector < 0 or sector >= len(table):
+                return chain, False, 'out_of_range'
+            marker = table[sector] & 0xFFFFFFFF
+            if marker == ENDOFCHAIN:
+                chain.append(sector)
+                return chain, True, None
+            if marker == FREESECT:
+                chain.append(sector)
+                return chain, False, 'free_sector'
+            if marker in (FATSECT, DIFSECT) or marker >= MAXREGSECT:
+                chain.append(sector)
+                return chain, False, 'reserved_sector'
+            if sector in seen:
+                return chain, False, 'loop'
+            seen.add(sector)
+            chain.append(sector)
+            sector = marker
+        return chain, False, 'loop'
+
+    def _get_ministream_fat_chain(self):
+        """
+        Resolve and cache the FAT chain holding the root mini stream.
+
+        :returns: list of FAT sector indexes used by the root mini stream
+        """
+        if getattr(self, '_ministream_fat_chain', None) is None:
+            max_sectors = (self.root.size + self.sectorsize - 1) \
+                // self.sectorsize
+            chain, complete, reason = self._walk_sector_chain(
+                self.root.isectStart, self.fat, max(max_sectors, 1))
+            self._ministream_fat_chain = chain
+            self._ministream_fat_chain_complete = complete
+            self._ministream_fat_chain_reason = reason
+        return self._ministream_fat_chain
+
+    def _mini_file_offset(self, mini_sector, mini_sector_size):
+        """
+        Translate a MiniFAT mini-sector number into an absolute byte offset in
+        the OLE file, by locating it inside the root mini stream (itself made
+        of FAT sectors).
+
+        :param mini_sector: MiniFAT mini-sector index
+        :param mini_sector_size: size of a mini-sector in bytes
+        :returns: absolute file offset, or None if not resolvable
+        """
+        root_chain = self._get_ministream_fat_chain()
+        # offset of the mini-sector inside the root mini stream:
+        mini_offset = mini_sector * mini_sector_size
+        fat_index = mini_offset // self.sectorsize
+        inside_offset = mini_offset % self.sectorsize
+        if fat_index >= len(root_chain):
+            return None
+        fat_sector = root_chain[fat_index]
+        if fat_sector < 0 or fat_sector >= self.nb_sect:
+            return None
+        return self.sectorsize * (fat_sector + 1) + inside_offset
+
+    def _build_stream_range(self, entry, stream_path, directory_lost=False):
+        """
+        Build the physical StreamRange for one stream directory entry.
+
+        Each resolved sector is checked against the actual container size:
+        sectors that resolve inside the file are PROVENANCE_READ, while sectors
+        only known from the directory/allocation tables are
+        PROVENANCE_DECLARED. Entries missing from the storage tree are flagged
+        PROVENANCE_DIRECTORY_LOST.
+
+        :param entry: OleDirectoryEntry describing the stream
+        :param stream_path: path of the stream as a list of names, or None for
+            an orphan entry
+        :param directory_lost: True when the entry is not reachable from the
+            storage tree
+        :returns: StreamRange
+        """
+        is_minifat = bool(entry.is_minifat)
+        declared_size = entry.size
+        first_sector = entry.isectStart
+        fragments = []
+        chain_complete = False
+
+        # an empty stream has no sector and nothing to preserve:
+        if entry.entry_type == STGTY_STREAM and declared_size == 0:
+            return StreamRange(stream_path, entry.name, entry.sid,
+                               is_minifat, declared_size, first_sector,
+                               fragments, directory_lost, True)
+
+        if is_minifat:
+            if not self.minifat:
+                self.loadminifat()
+            table = self.minifat
+            sector_size = self.minisectorsize
+        else:
+            table = self.fat
+            sector_size = self.sectorsize
+
+        expected_sectors = (declared_size + sector_size - 1) // sector_size
+        chain, chain_complete, dummy_reason = self._walk_sector_chain(
+            first_sector, table, max(expected_sectors, 1))
+
+        # the chain must provide every sector the declared size requires:
+        if len(chain) < expected_sectors:
+            chain_complete = False
+
+        filesize = self._filesize
+        for index, sector in enumerate(chain):
+            logical_offset = index * sector_size
+            logical_size = min(sector_size, declared_size - logical_offset)
+            if logical_size <= 0:
+                break
+            container_offset = None
+            file_offset = None
+            if is_minifat:
+                container_offset = sector * sector_size
+                file_offset = self._mini_file_offset(sector, sector_size)
+            else:
+                if 0 <= sector < self.nb_sect:
+                    container_offset = sector * sector_size
+                    file_offset = self.sectorsize * (sector + 1)
+            readable = (file_offset is not None
+                        and file_offset < filesize
+                        and file_offset + logical_size <= filesize)
+            if directory_lost:
+                provenance = PROVENANCE_DIRECTORY_LOST
+            elif readable:
+                provenance = PROVENANCE_READ
+            else:
+                provenance = PROVENANCE_DECLARED
+            fragments.append(StreamFragment(
+                stream_path, entry.sid, index, is_minifat, sector,
+                logical_offset, logical_size, sector_size,
+                container_offset, file_offset, provenance))
+
+        # sectors declared by the directory size but missing from the chain:
+        for index in iterrange(len(chain), expected_sectors):
+            logical_offset = index * sector_size
+            logical_size = min(sector_size, declared_size - logical_offset)
+            if logical_size <= 0:
+                break
+            provenance = (PROVENANCE_DIRECTORY_LOST if directory_lost
+                          else PROVENANCE_DECLARED)
+            fragments.append(StreamFragment(
+                stream_path, entry.sid, index, is_minifat, None,
+                logical_offset, logical_size, sector_size,
+                None, None, provenance))
+
+        return StreamRange(stream_path, entry.name, entry.sid, is_minifat,
+                           declared_size, first_sector, fragments,
+                           directory_lost, chain_complete)
+
+    def get_stream_ranges(self, include_orphans=True, include_root=False):
+        """
+        Map every stream to its physical fragments in the OLE file.
+
+        The mapping distinguishes three fragment provenances:
+
+        - PROVENANCE_READ: the allocation chain resolves to sectors actually
+          present in the container, so the range can be read and preserved
+        - PROVENANCE_DECLARED: only known from the directory entry and the
+          FAT/MiniFAT declarations, because that fragment cannot resolve to
+          readable data (truncated chain, bad/free/reserved sector, loop or
+          sector beyond the end of the file); StreamRange.chain_complete tells
+          whether the whole declared size is backed by a valid chain
+        - PROVENANCE_DIRECTORY_LOST: the directory entry exists in the raw
+          directory stream but is not reachable from the storage tree
+
+        Small streams stored through the MiniFAT are resolved all the way to
+        their absolute offsets inside the root mini stream in the file, so
+        they still produce queryable original ranges.
+
+        :param include_orphans: if True, also map directory entries present in
+            the directory stream but not reachable from the storage tree
+        :param include_root: if True, also map the root entry (which holds the
+            mini stream) as a regular FAT stream
+        :returns: list of StreamRange objects, ordered by directory SID
+        """
+        ranges = []
+        mapped_sids = set()
+        entries = [self.root]
+        entries.extend(entry for entry in self.direntries
+                       if entry is not None and entry is not self.root)
+        for entry in entries:
+            if entry is None or entry.sid in mapped_sids:
+                continue
+            if entry.entry_type != STGTY_STREAM:
+                if include_root and entry.entry_type == STGTY_ROOT:
+                    pass
+                else:
+                    continue
+            mapped_sids.add(entry.sid)
+            stream_path = None if entry is self.root else self._entry_path(entry)
+            ranges.append(self._build_stream_range(
+                entry, stream_path, directory_lost=False))
+        if include_orphans:
+            for orphan in self._find_orphan_direntries():
+                if orphan.sid in mapped_sids \
+                        or orphan.entry_type != STGTY_STREAM:
+                    continue
+                mapped_sids.add(orphan.sid)
+                ranges.append(self._build_stream_range(
+                    orphan, None, directory_lost=True))
+        ranges.sort(key=lambda stream_range: stream_range.sid)
+        return ranges
+
+    def get_stream_range(self, filename):
+        """
+        Return the physical StreamRange of one stream.
+
+        :param filename: path of the stream (same syntax as openstream)
+        :returns: StreamRange
+        :exception IOError: if filename not found, or if this is not a stream
+        """
+        sid = self._find(filename)
+        entry = self.direntries[sid]
+        if entry.entry_type != STGTY_STREAM:
+            raise IOError("this file is not a stream")
+        return self._build_stream_range(entry, self._entry_path(entry))
+
+    def _entry_path(self, target_entry):
+        """Return the storage-tree path of a directory entry as a name list."""
+        def walk(node, prefix):
+            if node is target_entry:
+                return prefix + [node.name]
+            for kid in node.kids:
+                found = walk(kid, prefix + [node.name])
+                if found is not None:
+                    return found
+            return None
+        path = walk(self.root, [])
+        if path is None:
+            return None
+        # the root entry name is not part of user-visible stream paths:
+        return path[1:]
+
+    def _find_orphan_direntries(self):
+        """
+        Find stream directory entries present in the raw directory stream but
+        not reachable from the red-black storage tree.
+
+        The raw directory stream is parsed slot by slot, so entries lost from
+        the tree (broken child/sibling pointers) can still be located.
+
+        :returns: list of _OrphanStreamEntry objects not attached to the tree
+        """
+        reachable_sids = set()
+        for entry in self.direntries:
+            if entry is not None:
+                reachable_sids.add(entry.sid)
+        max_entries = self.directory_fp.size // \
+            OleDirectoryEntry.DIRENTRY_SIZE
+        orphans = []
+        for sid in iterrange(max_entries):
+            if sid in reachable_sids:
+                continue
+            self.directory_fp.seek(sid * OleDirectoryEntry.DIRENTRY_SIZE)
+            raw_entry = self.directory_fp.read(
+                OleDirectoryEntry.DIRENTRY_SIZE)
+            if len(raw_entry) != OleDirectoryEntry.DIRENTRY_SIZE:
+                continue
+            # parse only the fields needed for the mapping, without running
+            # the full OleDirectoryEntry constructor (which performs duplicate
+            # stream checks and other side effects on the live OLE object):
+            try:
+                (name_raw, name_length, entry_type, dummy_color,
+                 dummy_left, dummy_right, dummy_child, dummy_clsid,
+                 dummy_flags, dummy_ctime, dummy_mtime, isect_start,
+                 size_low, size_high) = struct.unpack(
+                    OleDirectoryEntry.STRUCT_DIRENTRY, raw_entry)
+            except struct.error:
+                log.debug('orphan directory slot %d could not be parsed' % sid)
+                continue
+            if entry_type == STGTY_EMPTY or entry_type != STGTY_STREAM:
+                continue
+            if name_length >= 2:
+                name = self._decode_utf16_str(name_raw[:name_length - 2])
+            else:
+                name = u''
+            if self.sectorsize == 512:
+                declared_size = size_low
+            else:
+                declared_size = size_low + (long(size_high) << 32)
+            is_minifat = (declared_size > 0
+                          and declared_size < self.minisectorcutoff)
+            orphans.append(_OrphanStreamEntry(
+                sid, name, entry_type, isect_start, declared_size,
+                is_minifat))
+        return orphans
 
     def _write_mini_stream(self, entry, data_to_write):
         if not entry.sect_chain:

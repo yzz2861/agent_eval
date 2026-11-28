@@ -3,6 +3,13 @@ Detailed CHANGELOG
 
 olefile.py
 ----------
+* unreleased:
+    - added forensic stream-to-physical-range mapping: OleFileIO.get_stream_range()
+      and OleFileIO.get_stream_ranges() return StreamRange/StreamFragment objects with
+      absolute in-file offsets, distinguishing fragments actually read (PROVENANCE_READ),
+      only inferred from directory/FAT declarations (PROVENANCE_DECLARED) and entries
+      lost from the storage tree (PROVENANCE_DIRECTORY_LOST); MiniFAT streams are
+      resolved through the root mini stream to their original ranges
 * 2023-11-30 v0.47.dev6:
     - fixed issue #142: isOleFile has a new data parameter to handle files in memory properly
     - fixed issue #156: write_sect now correctly detects when data is larger than the sector size
