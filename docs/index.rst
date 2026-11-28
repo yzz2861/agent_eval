@@ -60,6 +60,7 @@ You can contribute to `pypdf on GitHub <https://github.com/py-pdf/pypdf>`_.
    modules/PageRange
    modules/PaperSize
    modules/RectangleObject
+   modules/RetentionPlanner
    modules/Transformation
    modules/XmpInformation
    modules/actions

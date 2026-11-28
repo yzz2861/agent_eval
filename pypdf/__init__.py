@@ -13,6 +13,7 @@ from ._doc_common import DocumentInformation
 from ._encryption import PasswordType
 from ._page import PageObject, Transformation
 from ._reader import PdfReader
+from ._retention import RetentionPlan, RetentionPlanner
 from ._text_extraction import mult
 from ._version import __version__
 from ._writer import ObjectDeletionFlag, PdfWriter
@@ -42,6 +43,8 @@ __all__ = [
     "PasswordType",
     "PdfReader",
     "PdfWriter",
+    "RetentionPlan",
+    "RetentionPlanner",
     "Transformation",
     "__version__",
     "_debug_versions",
