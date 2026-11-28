@@ -11,6 +11,9 @@ import six
 from six.moves.urllib import parse as urlparse
 
 from .. import MEDIA_TYPE_STIX_V20, MEDIA_TYPE_TAXII_V20
+from ..archive import (
+    OrderReview, receipt_time, ReceiptWindowEvidence, SealedPageAssembler
+)
 from ..common import (
     _filter_kwargs_to_query_params, _grab_total_items_from_resource,
     _TAXIIEndpoint
@@ -48,6 +51,52 @@ def as_pages(func, start=0, per_request=0, *args, **kwargs):
 
         total_in_request, total_available = _grab_total_items(resp)
         start += per_request
+
+
+def as_sealed_pages(func, start=0, per_request=0, *args, **kwargs):
+    """Yield sealed pages and preserve TAXII 2.0 ordering evidence."""
+    assembler = SealedPageAssembler()
+    page_start = start
+    requested_page_size = per_request
+    actual_page_size = per_request
+    parameters = _filter_kwargs_to_query_params(kwargs)
+    for page in as_pages(func, start, per_request, *args, **kwargs):
+        object_count = len(assembler.page_objects(page))
+        actual_page_size = object_count or actual_page_size
+        receipt_window = ReceiptWindowEvidence(
+            assembler.page_count + 1,
+            url=getattr(getattr(page, "request", None), "url", None),
+            headers=getattr(page, "headers", None),
+            pagination={
+                "start": page_start,
+                "per_request": requested_page_size,
+                "page_size": actual_page_size,
+                "object_count": object_count,
+            },
+            parameters=parameters,
+            received_at=receipt_time(page),
+        )
+        sealed_page = assembler.seal_page(page, receipt_window)
+        sealed_page.review = assembler.review_order()
+        yield sealed_page
+        page_start += actual_page_size
+
+
+def review_sealed_pages(func, start=0, per_request=0, *args, **kwargs):
+    """Seal all pages and return the pages with their order review."""
+    sealed_pages = []
+    for sealed_page in as_sealed_pages(
+        func, start, per_request, *args, **kwargs
+    ):
+        sealed_pages.append(sealed_page)
+    review = sealed_pages[-1].review if sealed_pages else OrderReview()
+    return sealed_pages, review
+
+
+def _sealed_object_count(sealed_page):
+    if not sealed_page.seal_order_evidence:
+        return 0
+    return sealed_page.seal_order_evidence[-1].object_count
 
 
 def _grab_total_items(resp):

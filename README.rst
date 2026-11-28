@@ -118,6 +118,21 @@ A ``Collection`` can also be instantiated directly:
     for manifest_resource in as_pages(collection.get_manifest, per_request=50):
         print(manifest_resource)
 
+    # Preserve page boundaries and separate source time, receipt window
+    # and seal order evidence. Use review_order() to distinguish backfilled
+    # records from objects that genuinely arrived on a later page.
+    from taxii2client.v20 import review_sealed_pages
+
+    sealed_pages, review = review_sealed_pages(
+        collection.get_objects, per_request=50
+    )
+    for sealed_page in sealed_pages:
+        print(sealed_page.source_time_evidence)
+        print(sealed_page.receipt_window_evidence)
+        print(sealed_page.seal_order_evidence)
+    print(review.backfilled)
+    print(review.late_objects)
+
     # ---------------------------------------------------------------- #
     # Performing TAXII 2.1 Requests
     from taxii2client.v21 import Collection, as_pages
@@ -136,6 +151,14 @@ A ``Collection`` can also be instantiated directly:
 
     for manifest_resource in as_pages(collection.get_manifest, per_request=50):
         print(manifest_resource)
+
+    # TAXII 2.1 sealed pages retain the same evidence groups and review.
+    from taxii2client.v21 import review_sealed_pages
+
+    sealed_pages, review = review_sealed_pages(
+        collection.get_objects, per_request=50
+    )
+    print(review.as_dict())
 
 In addition to the object-specific properties and methods, all classes have a
 ``refresh()`` method that reloads the URL corresponding to that resource, to

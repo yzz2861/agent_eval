@@ -16,6 +16,14 @@ Subpackages
 Submodules
 ----------
 
+taxii2client.archive module
+***************************
+
+.. automodule:: taxii2client.archive
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 taxii2client.common module
 **************************
 

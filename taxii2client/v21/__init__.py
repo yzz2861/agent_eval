@@ -9,6 +9,10 @@ import six
 from six.moves.urllib import parse as urlparse
 
 from .. import MEDIA_TYPE_TAXII_V21
+from ..archive import (
+    Mapping, OrderReview, receipt_time, ReceiptWindowEvidence,
+    SealedPageAssembler
+)
 from ..common import (
     _filter_kwargs_to_query_params, _grab_total_items_from_resource,
     _TAXIIEndpoint
@@ -41,6 +45,40 @@ def as_pages(func, per_request=0, *args, **kwargs):
     while envelope.get("more", False):
         envelope = func(limit=per_request, next=envelope.get("next", ""), *args, **kwargs)
         yield envelope
+
+
+def as_sealed_pages(func, per_request=0, *args, **kwargs):
+    """Yield sealed pages and preserve TAXII 2.1 ordering evidence."""
+    assembler = SealedPageAssembler()
+    parameters = _filter_kwargs_to_query_params(kwargs)
+    for page in as_pages(func, per_request, *args, **kwargs):
+        is_mapping = isinstance(page, Mapping)
+        object_count = len(assembler.page_objects(page))
+        receipt_window = ReceiptWindowEvidence(
+            assembler.page_count + 1,
+            url=getattr(getattr(page, "request", None), "url", None),
+            headers=getattr(page, "headers", None),
+            pagination={
+                "limit": per_request,
+                "more": page.get("more") if is_mapping else None,
+                "next": page.get("next") if is_mapping else None,
+                "object_count": object_count,
+            },
+            parameters=parameters,
+            received_at=receipt_time(page),
+        )
+        sealed_page = assembler.seal_page(page, receipt_window)
+        sealed_page.review = assembler.review_order()
+        yield sealed_page
+
+
+def review_sealed_pages(func, per_request=0, *args, **kwargs):
+    """Seal all pages and return the pages with their order review."""
+    sealed_pages = []
+    for sealed_page in as_sealed_pages(func, per_request, *args, **kwargs):
+        sealed_pages.append(sealed_page)
+    review = sealed_pages[-1].review if sealed_pages else OrderReview()
+    return sealed_pages, review
 
 
 class Status(_TAXIIEndpoint):
