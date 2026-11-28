@@ -113,3 +113,62 @@ class JsonFormatterTests(testtools.TestCase):
             self.assertIn("candidates", data["results"][0])
             self.assertIn("more_info", data["results"][0])
             self.assertIsNotNone(data["results"][0]["more_info"])
+
+    @mock.patch("bandit.core.manager.BanditManager.get_issue_list")
+    def test_report_includes_coverage_audit(self, get_issue_list):
+        get_issue_list.return_value = []
+        coverage_audit = {
+            "baseline_file_count": 2,
+            "current_scanned_file_count": 1,
+            "coverage_retained_file_count": 1,
+            "coverage_narrowed": True,
+            "regression_candidate_count": 1,
+            "regression_candidates": [
+                {
+                    "filename": "production/payment.py",
+                    "status": "excluded",
+                    "reason": "command line: --exclude: production/payment.py",
+                    "eligible_for_regression": True,
+                }
+            ],
+            "baseline_files": [],
+            "current_scope": {
+                "scanned": ["production/api.py"],
+                "excluded": ["production/payment.py"],
+                "skipped": [],
+            },
+        }
+        self.manager.build_coverage_audit = mock.Mock(
+            return_value=coverage_audit
+        )
+
+        with open(self.tmp_fname, "w") as tmp_file:
+            b_json.report(
+                self.manager,
+                tmp_file,
+                self.issue.severity,
+                self.issue.confidence,
+            )
+
+        with open(self.tmp_fname) as f:
+            data = json.load(f)
+        self.assertEqual(coverage_audit, data["coverage_audit"])
+
+    @mock.patch("bandit.core.manager.BanditManager.get_issue_list")
+    def test_report_without_coverage_audit_keeps_legacy_fields(
+        self, get_issue_list
+    ):
+        get_issue_list.return_value = []
+        self.manager.build_coverage_audit = mock.Mock(return_value=None)
+
+        with open(self.tmp_fname, "w") as tmp_file:
+            b_json.report(
+                self.manager,
+                tmp_file,
+                self.issue.severity,
+                self.issue.confidence,
+            )
+
+        with open(self.tmp_fname) as f:
+            data = json.load(f)
+        self.assertNotIn("coverage_audit", data)

@@ -39,6 +39,7 @@ import sys
 from bandit.core import constants
 from bandit.core import docs_utils
 from bandit.core import test_properties
+from bandit.formatters import utils
 
 IS_WIN_PLATFORM = sys.platform.startswith("win32")
 COLORAMA = False
@@ -231,6 +232,12 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
         skipped = manager.get_skipped()
         bits.append(header("Files skipped (%i):", len(skipped)))
         bits.extend(["\t%s (%s)" % skip for skip in skipped])
+        bits.extend(
+            utils.format_coverage_audit(
+                manager.build_coverage_audit(),
+                header("\nCoverage audit:"),
+            )
+        )
         do_print(bits)
 
     if fileobj.name != sys.stdout.name:

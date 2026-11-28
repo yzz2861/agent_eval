@@ -15,6 +15,7 @@ from bandit.core import issue
 from bandit.core import manager
 from bandit.core import metrics
 from bandit.formatters import json as b_json
+from bandit.formatters import yaml as b_yaml
 
 
 class YamlFormatterTests(testtools.TestCase):
@@ -101,3 +102,40 @@ class YamlFormatterTests(testtools.TestCase):
             self.assertIn("candidates", data["results"][0])
             self.assertIn("more_info", data["results"][0])
             self.assertIsNotNone(data["results"][0]["more_info"])
+
+    @mock.patch("bandit.core.manager.BanditManager.get_issue_list")
+    def test_report_includes_coverage_audit(self, get_issue_list):
+        get_issue_list.return_value = []
+        coverage_audit = {
+            "baseline_file_count": 1,
+            "current_scanned_file_count": 0,
+            "coverage_retained_file_count": 0,
+            "coverage_narrowed": True,
+            "regression_candidate_count": 1,
+            "regression_candidates": [],
+            "baseline_files": [],
+            "current_scope": {
+                "targets": ["production"],
+                "recursive": True,
+                "include_patterns": ["*.py"],
+                "exclusion_rules": [],
+                "scanned": [],
+                "excluded": [],
+                "skipped": [],
+            },
+        }
+        self.manager.build_coverage_audit = mock.Mock(
+            return_value=coverage_audit
+        )
+
+        with open(self.tmp_fname, "w") as tmp_file:
+            b_yaml.report(
+                self.manager,
+                tmp_file,
+                self.issue.severity,
+                self.issue.confidence,
+            )
+
+        with open(self.tmp_fname) as f:
+            data = yaml.load(f.read(), Loader=yaml.SafeLoader)
+        self.assertEqual(coverage_audit, data["coverage_audit"])

@@ -17,6 +17,8 @@ The currently supported arguments are:
   comma separated list of excluded paths -- *INI only*
 ``exclude_dirs``
   comma separated list of excluded paths (directories or files) -- *YAML and TOML only*
+``coverage-baseline``
+  path of a previous JSON report used to identify files no longer checked -- *INI only*
 ``skips``
   comma separated list of tests to skip
 ``tests``
@@ -69,6 +71,28 @@ the file's path explicitly with `--ini` option, e.g.
 .. code-block:: console
 
   bandit --ini tox.ini
+
+Coverage regression auditing
+----------------------------
+
+Path exclusions intentionally narrow a scan, but release evidence needs to show
+which previously scanned files are no longer in the current scope. Keep the
+JSON report from the previous scan and pass it as a coverage baseline:
+
+.. code-block:: console
+
+  bandit -r . --coverage-baseline previous-bandit.json -f json -o current-bandit.json
+
+When a coverage baseline is supplied, JSON and YAML reports include an optional
+``coverage_audit`` section, while text and screen reports append a human-readable
+``Coverage audit`` section. Reports without a coverage baseline keep their
+existing structure.
+
+The audit records the currently approved targets, include patterns, exclusion
+rules, scanned files, excluded files, and files that failed during scanning.
+Each baseline file is classified as ``scanned``, ``excluded``, ``skipped``, or
+``missing_from_targets``. The latter three statuses identify regression
+candidates and include the concrete skip rule or execution failure.
 
 If Bandit is used via `pre-commit`_ and a config file, you have to specify the config file
 and optional additional dependencies in the `pre-commit`_ configuration:

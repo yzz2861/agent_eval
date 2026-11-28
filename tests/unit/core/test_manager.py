@@ -2,6 +2,7 @@
 # Copyright 2015 Hewlett-Packard Development Company, L.P.
 #
 # SPDX-License-Identifier: Apache-2.0
+import json
 import os
 from unittest import mock
 
@@ -112,6 +113,176 @@ class ManagerTests(testtools.TestCase):
         self.assertFalse(d)
         self.assertFalse(e)
         self.assertTrue(f)
+
+    def test_discover_files_records_exclusion_reasons(self):
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        included_file = os.path.join(temp_directory, "included.py")
+        excluded_file = os.path.join(temp_directory, "excluded.py")
+        non_python_file = os.path.join(temp_directory, "README.txt")
+        for filename in (included_file, excluded_file, non_python_file):
+            with open(filename, "w") as fd:
+                fd.write("value = 1\n")
+
+        self.manager.discover_files(
+            [temp_directory], True, excluded_paths="*excluded.py"
+        )
+
+        self.assertIn(included_file, self.manager.files_list)
+        self.assertIn(excluded_file, self.manager.excluded_files)
+        self.assertIn(non_python_file, self.manager.excluded_files)
+        self.assertEqual(
+            "command line: --exclude: *excluded.py",
+            self.manager.exclusion_reasons[excluded_file],
+        )
+        self.assertIn(
+            "file does not match configured include patterns",
+            self.manager.exclusion_reasons[non_python_file],
+        )
+
+    def test_coverage_audit_identifies_narrowed_files_and_reasons(self):
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        scanned_file = os.path.join(temp_directory, "scanned.py")
+        excluded_file = os.path.join(temp_directory, "excluded.py")
+        skipped_file = os.path.join(temp_directory, "skipped.py")
+        missing_file = os.path.join(temp_directory, "missing.py")
+        for filename in (scanned_file, excluded_file, skipped_file):
+            with open(filename, "w") as fd:
+                fd.write("value = 1\n")
+        with open(skipped_file, "w") as fd:
+            fd.write("def broken(:\n")
+
+        baseline_report = {
+            "metrics": {
+                "_totals": {},
+                scanned_file: {},
+                excluded_file: {},
+                skipped_file: {},
+                missing_file: {},
+            }
+        }
+        self.manager.populate_coverage_baseline(json.dumps(baseline_report))
+        self.manager.discover_files(
+            [temp_directory], True, excluded_paths="*excluded.py"
+        )
+        self.manager.run_tests()
+
+        audit = self.manager.build_coverage_audit()
+        candidates = {
+            item["filename"]: item
+            for item in audit["regression_candidates"]
+        }
+
+        self.assertTrue(audit["coverage_narrowed"])
+        self.assertEqual(4, audit["baseline_file_count"])
+        self.assertEqual(1, audit["current_scanned_file_count"])
+        self.assertEqual(1, audit["coverage_retained_file_count"])
+        self.assertEqual(3, audit["regression_candidate_count"])
+        self.assertEqual("excluded", candidates[excluded_file]["status"])
+        self.assertIn("*excluded.py", candidates[excluded_file]["reason"])
+        self.assertEqual(
+            [temp_directory], audit["current_scope"]["targets"]
+        )
+        self.assertTrue(audit["current_scope"]["recursive"])
+        self.assertIn("*.py", audit["current_scope"]["include_patterns"])
+        self.assertEqual(
+            "*excluded.py",
+            audit["current_scope"]["exclusion_rules"][-1]["rule"],
+        )
+        self.assertEqual("skipped", candidates[skipped_file]["status"])
+        self.assertIn("syntax error", candidates[skipped_file]["reason"])
+        self.assertEqual(
+            "missing_from_targets", candidates[missing_file]["status"]
+        )
+
+    def test_coverage_audit_uses_embedded_scope_from_newer_report(self):
+        baseline_report = {
+            "coverage_audit": {
+                "current_scope": {
+                    "scanned": ["./service/api.py", "service/db.py"],
+                    "excluded": ["legacy.py"],
+                }
+            }
+        }
+
+        self.manager.populate_coverage_baseline(json.dumps(baseline_report))
+        self.manager.files_list = ["./service/api.py"]
+
+        audit = self.manager.build_coverage_audit()
+        candidates = {
+            item["filename"]: item
+            for item in audit["regression_candidates"]
+        }
+
+        self.assertEqual(2, audit["baseline_file_count"])
+        self.assertEqual(
+            "missing_from_targets", candidates["service/db.py"]["status"]
+        )
+
+    def test_coverage_audit_normalizes_relative_paths(self):
+        baseline_report = {
+            "metrics": {
+                "_totals": {},
+                "./production/api.py": {},
+                "production/payment.py": {},
+            }
+        }
+
+        self.manager.populate_coverage_baseline(json.dumps(baseline_report))
+        self.manager.files_list = [
+            os.path.join(".", "production", "api.py")
+        ]
+
+        audit = self.manager.build_coverage_audit()
+        statuses = {
+            item["filename"]: item["status"]
+            for item in audit["baseline_files"]
+        }
+
+        self.assertEqual("scanned", statuses["./production/api.py"])
+        self.assertEqual(
+            "missing_from_targets", statuses["production/payment.py"]
+        )
+
+    def test_coverage_audit_reports_non_recursive_targets(self):
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        nested_file = os.path.join(temp_directory, "production", "api.py")
+        baseline_report = {"metrics": {"_totals": {}, nested_file: {}}}
+
+        self.manager.populate_coverage_baseline(json.dumps(baseline_report))
+        self.manager.discover_files([temp_directory], recursive=False)
+
+        audit = self.manager.build_coverage_audit()
+        candidate = audit["regression_candidates"][0]
+
+        self.assertEqual("missing_from_targets", candidate["status"])
+        self.assertEqual(
+            "directory target was not scanned recursively",
+            candidate["reason"],
+        )
+
+    def test_invalid_coverage_baseline_keeps_audit_disabled(self):
+        self.manager.populate_coverage_baseline("{invalid")
+
+        self.assertEqual({}, self.manager.coverage_baseline)
+        self.assertIsNone(self.manager.build_coverage_audit())
+
+    def test_coverage_baseline_without_metrics_uses_result_files(self):
+        baseline_report = {
+            "results": [
+                {"filename": "production/api.py"},
+                {"filename": "production/api.py"},
+            ],
+            "errors": [
+                {"filename": "production/broken.py", "reason": "syntax error"}
+            ],
+        }
+
+        self.manager.populate_coverage_baseline(json.dumps(baseline_report))
+
+        self.assertEqual(
+            ["production/api.py"],
+            sorted(self.manager.coverage_baseline),
+        )
 
     @mock.patch("os.walk")
     def test_get_files_from_dir(self, os_walk):

@@ -80,6 +80,10 @@ their descriptions:
      - Path of a baseline report to compare against (only JSON-formatted files are accepted).
      - False
      - ``DEFAULT``
+   * - ``coverage-baseline``
+     - Path of a previous JSON report used to identify files no longer checked.
+     - False
+     - ``DEFAULT``
    * - ``ini``
      - Path to a ``.bandit`` file that supplies command-line arguments.
      - False

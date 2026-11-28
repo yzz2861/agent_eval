@@ -46,6 +46,17 @@ bandit_baseline_content = """{
 }
 """
 
+bandit_coverage_baseline_content = """{
+    "results": [],
+    "errors": [],
+    "metrics": {
+        "_totals": {},
+        "scanned.py": {},
+        "excluded.py": {}
+    }
+}
+"""
+
 
 class BanditCLIMainLoggerTests(testtools.TestCase):
     def setUp(self):
@@ -326,3 +337,45 @@ class BanditCLIMainTests(testtools.TestCase):
             mock_mgr_results_ct.return_value = 1
 
             self.assertRaisesRegex(SystemExit, "0", bandit.main)
+
+    @mock.patch(
+        "sys.argv",
+        [
+            "bandit",
+            "-c",
+            "bandit.yaml",
+            "--coverage-baseline",
+            "coverage.json",
+            "test",
+        ],
+    )
+    def test_main_loads_coverage_baseline(self):
+        temp_directory = self.useFixture(fixtures.TempDir()).path
+        os.chdir(temp_directory)
+        with open("bandit.yaml", "w") as fd:
+            fd.write(bandit_config_content)
+        with open("coverage.json", "w") as fd:
+            fd.write(bandit_coverage_baseline_content)
+        with mock.patch(
+            "bandit.core.manager.BanditManager.populate_coverage_baseline"
+        ) as mock_populate_coverage:
+            with mock.patch(
+                "bandit.core.manager.BanditManager.discover_files"
+            ):
+                with mock.patch(
+                    "bandit.core.manager.BanditManager.run_tests"
+                ):
+                    with mock.patch(
+                        "bandit.core.manager.BanditManager.output_results"
+                    ):
+                        with mock.patch(
+                            "bandit.core.manager.BanditManager.results_count",
+                            return_value=0,
+                        ):
+                            self.assertRaisesRegex(
+                                SystemExit, "0", bandit.main
+                            )
+
+        mock_populate_coverage.assert_called_once_with(
+            bandit_coverage_baseline_content
+        )

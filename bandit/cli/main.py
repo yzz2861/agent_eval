@@ -358,6 +358,14 @@ def main():
         "(only JSON-formatted files are accepted)",
     )
     parser.add_argument(
+        "--coverage-baseline",
+        dest="coverage_baseline",
+        action="store",
+        default=None,
+        help="path of a previous JSON report used to identify files no "
+        "longer checked after path configuration changes",
+    )
+    parser.add_argument(
         "--ini",
         dest="ini_path",
         action="store",
@@ -597,6 +605,13 @@ def main():
             "path of a baseline report",
         )
 
+        args.coverage_baseline = _log_option_source(
+            parser.get_default("coverage_baseline"),
+            args.coverage_baseline,
+            ini_options.get("coverage-baseline"),
+            "path of a coverage baseline report",
+        )
+
     try:
         b_conf = b_config.BanditConfig(config_file=args.config_file)
     except utils.ConfigError as e:
@@ -650,6 +665,17 @@ def main():
             LOG.warning(
                 "Baseline must be used with one of the following "
                 "formats: " + str(baseline_formatters)
+            )
+            sys.exit(2)
+
+    if args.coverage_baseline is not None:
+        try:
+            with open(args.coverage_baseline) as coverage_file:
+                b_mgr.populate_coverage_baseline(coverage_file.read())
+        except OSError:
+            LOG.warning(
+                "Could not open coverage baseline report: %s",
+                args.coverage_baseline,
             )
             sys.exit(2)
 

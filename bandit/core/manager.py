@@ -63,10 +63,16 @@ class BanditManager:
         self.b_conf = config
         self.files_list = []
         self.excluded_files = []
+        self.exclusion_reasons = {}
+        self.discovery_targets = []
+        self.recursive_discovery = False
+        self.included_globs = []
+        self.exclusion_rules = []
         self.b_ma = b_meta_ast.BanditMetaAst()
         self.skipped = []
         self.results = []
         self.baseline = []
+        self.coverage_baseline = {}
         self.agg_type = agg_type
         self.metrics = metrics.Metrics()
         self.b_ts = b_test_set.BanditTestSet(config, profile)
@@ -101,6 +107,101 @@ class BanditManager:
         except Exception as e:
             LOG.warning("Failed to load baseline data: %s", e)
         self.baseline = items
+
+    def populate_coverage_baseline(self, data):
+        """Populate scan coverage information from a previous JSON report."""
+        coverage = {}
+        try:
+            report = json.loads(data)
+            for filename in _coverage_baseline_files(report):
+                coverage[_normalize_scan_path(filename)] = {
+                    "filename": filename
+                }
+        except Exception as e:
+            LOG.warning("Failed to load coverage baseline data: %s", e)
+        self.coverage_baseline = coverage
+
+    def build_coverage_audit(self):
+        """Compare current scan coverage with a coverage baseline."""
+        if not self.coverage_baseline:
+            return None
+
+        current_files = {
+            _normalize_scan_path(filename): filename
+            for filename in self.files_list
+        }
+        excluded_files = {
+            _normalize_scan_path(filename): filename
+            for filename in self.excluded_files
+        }
+        skipped_entries = {
+            _normalize_scan_path(filename): (filename, reason)
+            for filename, reason in self.get_skipped()
+        }
+
+        baseline_files = []
+        regression_candidates = []
+        unchanged_files = []
+        for normalized, entry in sorted(self.coverage_baseline.items()):
+            filename = entry["filename"]
+            if normalized in current_files:
+                status = "scanned"
+                reason = "included in current scan scope"
+                unchanged_files.append(filename)
+            elif normalized in skipped_entries:
+                status = "skipped"
+                reason = skipped_entries[normalized][1]
+            elif normalized in excluded_files:
+                status = "excluded"
+                reason = self.exclusion_reasons.get(
+                    excluded_files[normalized],
+                    "excluded by current path configuration",
+                )
+            else:
+                status = "missing_from_targets"
+                if not self.recursive_discovery and any(
+                    _is_within_scan_target(filename, target)
+                    for target in self.discovery_targets
+                ):
+                    reason = (
+                        "directory target was not scanned recursively"
+                    )
+                else:
+                    reason = "not present in current scan targets"
+
+            item = {
+                "filename": filename,
+                "status": status,
+                "reason": reason,
+                "eligible_for_regression": status != "scanned",
+            }
+            baseline_files.append(item)
+            if item["eligible_for_regression"]:
+                regression_candidates.append(item)
+
+        return {
+            "baseline_file_count": len(self.coverage_baseline),
+            "current_scanned_file_count": len(self.files_list),
+            "coverage_retained_file_count": len(unchanged_files),
+            "coverage_narrowed": bool(regression_candidates),
+            "regression_candidate_count": len(regression_candidates),
+            "regression_candidates": regression_candidates,
+            "baseline_files": baseline_files,
+            "current_scope": {
+                "targets": list(self.discovery_targets),
+                "recursive": self.recursive_discovery,
+                "include_patterns": list(self.included_globs),
+                "exclusion_rules": [
+                    dict(rule) for rule in self.exclusion_rules
+                ],
+                "scanned": list(self.files_list),
+                "excluded": list(self.excluded_files),
+                "skipped": [
+                    {"filename": filename, "reason": reason}
+                    for filename, reason in self.get_skipped()
+                ],
+            },
+        }
 
     def filter_results(self, sev_filter, conf_filter):
         """Returns a list of results filtered by the baseline
@@ -208,9 +309,15 @@ class BanditManager:
         # been explicitly excluded
         files_list = set()
         excluded_files = set()
+        exclusion_reasons = {}
 
         excluded_path_globs = self.b_conf.get_option("exclude_dirs") or []
+        config_exclusion_rules = [
+            {"rule": path, "source": "config: exclude_dirs"}
+            for path in excluded_path_globs
+        ]
         included_globs = self.b_conf.get_option("include") or ["*.py"]
+        exclusion_rules = list(config_exclusion_rules)
 
         # if there are command line provided exclusions add them to the list
         if excluded_paths:
@@ -219,6 +326,9 @@ class BanditManager:
                     path = os.path.join(path, "*")
 
                 excluded_path_globs.append(path)
+                exclusion_rules.append(
+                    {"rule": path, "source": "command line: --exclude"}
+                )
 
         # build list of files we will analyze
         for fname in targets:
@@ -229,9 +339,19 @@ class BanditManager:
                         fname,
                         included_globs=included_globs,
                         excluded_path_strings=excluded_path_globs,
+                        exclusion_rules=exclusion_rules,
                     )
                     files_list.update(new_files)
                     excluded_files.update(newly_excluded)
+                    for excluded_file in newly_excluded:
+                        exclusion_reasons[excluded_file] = (
+                            _file_exclusion_reason(
+                                excluded_file,
+                                included_globs,
+                                excluded_path_globs,
+                                exclusion_rules,
+                            )
+                        )
                 else:
                     LOG.warning(
                         "Skipping directory (%s), use -r flag to "
@@ -249,14 +369,38 @@ class BanditManager:
                     excluded_path_globs,
                     enforce_glob=False,
                 ):
+                    inclusion_reason = {
+                        "included": True,
+                        "reason": "included",
+                    }
+                else:
+                    inclusion_reason = _file_inclusion_reason(
+                        fname,
+                        included_globs,
+                        excluded_path_globs,
+                        exclusion_rules,
+                        enforce_glob=False,
+                    )
+                    inclusion_reason["included"] = False
+                    if inclusion_reason["reason"] == "included":
+                        inclusion_reason["reason"] = (
+                            "excluded by current path configuration"
+                        )
+                if inclusion_reason["included"]:
                     if fname != "-":
                         fname = os.path.join(".", fname)
                     files_list.add(fname)
                 else:
                     excluded_files.add(fname)
+                    exclusion_reasons[fname] = inclusion_reason["reason"]
 
         self.files_list = sorted(files_list)
         self.excluded_files = sorted(excluded_files)
+        self.exclusion_reasons = exclusion_reasons
+        self.discovery_targets = list(targets)
+        self.recursive_discovery = recursive
+        self.included_globs = list(included_globs)
+        self.exclusion_rules = exclusion_rules
 
     def run_tests(self):
         """Runs through all files in the scope
@@ -368,12 +512,20 @@ class BanditManager:
 
 
 def _get_files_from_dir(
-    files_dir, included_globs=None, excluded_path_strings=None
+    files_dir,
+    included_globs=None,
+    excluded_path_strings=None,
+    exclusion_rules=None,
 ):
     if not included_globs:
         included_globs = ["*.py"]
     if not excluded_path_strings:
         excluded_path_strings = []
+    if exclusion_rules is None:
+        exclusion_rules = [
+            {"rule": rule, "source": "path exclusion"}
+            for rule in excluded_path_strings
+        ]
 
     files_list = set()
     excluded_files = set()
@@ -381,7 +533,13 @@ def _get_files_from_dir(
     for root, _, files in os.walk(files_dir):
         for filename in files:
             path = os.path.join(root, filename)
-            if _is_file_included(path, included_globs, excluded_path_strings):
+            inclusion_reason = _file_inclusion_reason(
+                path,
+                included_globs,
+                excluded_path_strings,
+                exclusion_rules,
+            )
+            if inclusion_reason["included"]:
                 files_list.add(path)
             else:
                 excluded_files.add(path)
@@ -405,17 +563,102 @@ def _is_file_included(
     :param enforce_glob: Can set to false to bypass extension check
     :return: Boolean indicating whether a file should be included
     """
-    return_value = False
+    return _file_inclusion_reason(
+        path,
+        included_globs,
+        excluded_path_strings,
+        enforce_glob=enforce_glob,
+    )["included"]
 
-    # if this is matches a glob of files we look at, and it isn't in an
-    # excluded path
-    if _matches_glob_list(path, included_globs) or not enforce_glob:
-        if not _matches_glob_list(path, excluded_path_strings) and not any(
-            x in path for x in excluded_path_strings
-        ):
-            return_value = True
 
-    return return_value
+def _file_inclusion_reason(
+    path,
+    included_globs,
+    excluded_path_strings,
+    exclusion_rules=None,
+    enforce_glob=True,
+):
+    if exclusion_rules is None:
+        exclusion_rules = [
+            {"rule": rule, "source": "path exclusion"}
+            for rule in excluded_path_strings
+        ]
+
+    if enforce_glob and not _matches_glob_list(path, included_globs):
+        return {
+            "included": False,
+            "reason": (
+                "file does not match configured include patterns: "
+                + ", ".join(included_globs)
+            ),
+        }
+
+    for index, excluded_path in enumerate(excluded_path_strings):
+        if fnmatch.fnmatch(path, excluded_path) or excluded_path in path:
+            if index < len(exclusion_rules):
+                rule = exclusion_rules[index]
+            else:
+                rule = {}
+            return {
+                "included": False,
+                "reason": (
+                    f"{rule.get('source', 'path exclusion')}: "
+                    f"{rule.get('rule', excluded_path)}"
+                ),
+            }
+
+    return {"included": True, "reason": "included"}
+
+
+def _file_exclusion_reason(
+    path, included_globs, excluded_path_strings, exclusion_rules
+):
+    return _file_inclusion_reason(
+        path, included_globs, excluded_path_strings, exclusion_rules
+    )["reason"]
+
+
+def _normalize_scan_path(path):
+    normalized = os.path.normpath(path).replace(os.sep, "/")
+    if normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _is_within_scan_target(path, target):
+    normalized_path = _normalize_scan_path(path)
+    normalized_target = _normalize_scan_path(target)
+    return (
+        normalized_path == normalized_target
+        or normalized_path.startswith(normalized_target + "/")
+    )
+
+
+def _coverage_baseline_files(report):
+    if not isinstance(report, dict):
+        return []
+
+    coverage = report.get("coverage_audit")
+    if isinstance(coverage, dict):
+        current_scope = coverage.get("current_scope") or {}
+        scanned = current_scope.get("scanned") or []
+        if scanned:
+            return scanned
+
+    metrics = report.get("metrics") or {}
+    if metrics:
+        filenames = {
+            filename
+            for filename in metrics
+            if filename != "_totals"
+        }
+    else:
+        filenames = {
+            result.get("filename")
+            for result in report.get("results", [])
+            if isinstance(result, dict) and result.get("filename")
+        }
+    return sorted(filenames)
 
 
 def _matches_glob_list(filename, glob_list):

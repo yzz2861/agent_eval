@@ -208,6 +208,38 @@ class TextFormatterTests(testtools.TestCase):
 
             output_str.assert_has_calls(calls, any_order=True)
 
+    @mock.patch("bandit.core.manager.BanditManager.get_issue_list")
+    def test_report_includes_coverage_audit(self, get_issue_list):
+        conf = config.BanditConfig()
+        self.manager = manager.BanditManager(conf, "file")
+        (tmp_fd, self.tmp_fname) = tempfile.mkstemp()
+        self.manager.out_file = self.tmp_fname
+        get_issue_list.return_value = []
+        self.manager.build_coverage_audit = mock.Mock(
+            return_value={
+                "baseline_file_count": 2,
+                "current_scanned_file_count": 1,
+                "coverage_retained_file_count": 1,
+                "regression_candidate_count": 1,
+                "regression_candidates": [
+                    {
+                        "filename": "production/payment.py",
+                        "status": "excluded",
+                        "reason": "command line: --exclude: production/*",
+                    }
+                ],
+            }
+        )
+
+        with open(self.tmp_fname, "w") as tmp_file:
+            b_text.report(self.manager, tmp_file, bandit.LOW, bandit.LOW)
+
+        with open(self.tmp_fname) as f:
+            data = f.read()
+        self.assertIn("Coverage audit:", data)
+        self.assertIn("production/payment.py [excluded]", data)
+        self.assertIn("command line: --exclude: production/*", data)
+
 
 def _get_issue_instance(
     severity=bandit.MEDIUM,

@@ -83,6 +83,7 @@ import sys
 
 from bandit.core import docs_utils
 from bandit.core import test_properties
+from bandit.formatters import utils
 
 LOG = logging.getLogger(__name__)
 
@@ -135,6 +136,9 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
         )
 
     machine_output["metrics"] = manager.metrics.data
+    coverage_audit = manager.build_coverage_audit()
+    if coverage_audit is not None:
+        machine_output["coverage_audit"] = coverage_audit
 
     # timezone agnostic format
     TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"

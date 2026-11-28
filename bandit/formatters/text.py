@@ -190,6 +190,12 @@ def report(manager, fileobj, sev_level, conf_level, lines=-1):
         bits.append(get_metrics(manager))
         bits.append(f"Files skipped ({len(skipped)}):")
         bits.extend(["\t%s (%s)" % skip for skip in skipped])
+        bits.extend(
+            utils.format_coverage_audit(
+                manager.build_coverage_audit(),
+                "\nCoverage audit:",
+            )
+        )
         result = "\n".join([bit for bit in bits]) + "\n"
 
         with fileobj:

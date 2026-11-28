@@ -120,6 +120,15 @@ This is useful for ignoring known vulnerabilities that you believe are non-issue
 
     bandit -f json -o PATH_TO_OUTPUT_FILE
 
+To audit whether path configuration changes reduced scan coverage, pass an
+earlier JSON report to ``--coverage-baseline``. This separate offline check
+lists previously scanned files that are now excluded, skipped during parsing,
+or absent from the approved targets, together with the responsible rule:
+
+.. code-block:: console
+
+   bandit -r . --coverage-baseline PATH_TO_PREVIOUS_REPORT -f json -o PATH_TO_CURRENT_REPORT
+
 Version control integration
 ---------------------------
 
