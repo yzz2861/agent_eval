@@ -37,6 +37,58 @@ See `annotated API reference`_.
 Examples
 --------
 
+Auditable processing rules
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Department rules can be merged around a recognized media type while
+preserving each department's purpose, owner, legal basis and complete sample.
+When a department withdraws its rule, the retained sample can be reviewed
+again without collecting the media again.
+
+.. code-block:: python
+
+    from filetype import (
+        ProcessingRule, RuleMerger, Sample,
+        DENY, RETAIN, TRANSIT,
+    )
+
+    rules = (
+        ProcessingRule(
+            media_types='image/jpeg',
+            actions=(RETAIN, TRANSIT),
+            effect=ALLOW,
+            purpose='evidence handling',
+            owner='evidence-owner',
+            department='investigations',
+            legal_basis='evidence policy',
+        ),
+        ProcessingRule(
+            media_types='image/jpeg',
+            actions=TRANSIT,
+            effect=DENY,
+            purpose='legal restriction',
+            owner='legal-owner',
+            department='compliance',
+            legal_basis='legal duty',
+        ),
+    )
+    sample = Sample('tests/fixtures/sample.jpg', complete=True)
+    review = RuleMerger(rules, (sample,)).review(
+        obj=sample,
+        actions=(RETAIN, TRANSIT),
+    )
+
+    # Independently approvable processing methods.
+    review.approvals
+
+    # Transit requests not authorized by the merged rules.
+    review.unauthorized_transits
+
+    # Re-review after one department withdraws its rules.
+    RuleMerger(rules, (sample,)) \
+        .withdraw_rule(department='investigations') \
+        .review(kind=review.merged_rule, actions=(RETAIN, TRANSIT))
+
 Simple file type checking
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
