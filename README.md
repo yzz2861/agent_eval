@@ -69,12 +69,36 @@ Features
 - Open streams as files
 - Parse and read property streams, containing metadata of the file
 - Portable, pure Python module, no dependency
+- Reconcile directory receipts against approved labels and merged manifests without collapsing duplicate names
 
 olefile can be used as an independent package or with PIL/Pillow.
 
 olefile is mostly meant for developers. If you are looking for tools to analyze OLE files or to extract data (especially
 for security purposes such as malware analysis and forensics), then please also check my
 [python-oletools](https://www.decalage.info/python/oletools), which are built upon olefile and provide a higher-level interface.
+
+
+Three-way receipt reconciliation
+--------------------------------
+
+Directory entries can be listed with stable SIDs, and reconciled against an
+approved label index and a merged receipt manifest for offline review:
+
+```python
+import olefile
+
+entries = olefile.directory_manifest('archive.ole')
+labels = {entry['sid']: 'approved-%d' % entry['sid'] for entry in entries}
+merged = {label: {'source_sid': sid} for sid, label in labels.items()}
+
+result = olefile.three_way_compare('archive.ole', labels, merged)
+print(result.status, result.summary)
+```
+
+If two directory entries produce the same displayed name, both remain in the
+manifest with separate SIDs. Ambiguous labels, merged-name collisions and
+unverifiable source-storage renames are retained in `result.quarantined`;
+they are never folded into a single matched item.
 
 
 Documentation

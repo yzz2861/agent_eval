@@ -1917,6 +1917,69 @@ class OleFileIO:
         self._list(files, [], self.root, streams, storages)
         return files
 
+    def listdir_entries(self, streams=True, storages=True):
+        """
+        Return collision-safe directory entries as dictionaries.
+
+        Unlike :meth:`listdir`, this method keeps the directory entry SID and
+        parent SID for every item.  Two entries may have the same displayed
+        path (for malformed OLE files), so callers must not use the path alone
+        as an identity.  ``sid_path`` is the stable path through the tree.
+
+        :param streams: bool, include streams if True
+        :param storages: bool, include non-root storages if True
+        :returns: list of dictionaries describing directory entries
+        """
+        entries = []
+
+        def walk(parent, prefix, sid_prefix, parent_sid):
+            for child in parent.kids:
+                if child.entry_type == STGTY_STORAGE:
+                    if storages:
+                        entries.append(self._directory_entry_info(
+                            child, prefix, sid_prefix, parent_sid))
+                    walk(child, prefix + [child.name],
+                         sid_prefix + [child.sid], child.sid)
+                elif child.entry_type == STGTY_STREAM:
+                    if streams:
+                        entries.append(self._directory_entry_info(
+                            child, prefix, sid_prefix, parent_sid))
+                else:
+                    self._raise_defect(
+                        DEFECT_INCORRECT,
+                        'The directory tree contains an entry which is not a stream nor a storage.')
+
+        walk(self.root, [], [], self.root.sid)
+        return entries
+
+    def _directory_entry_info(self, entry, prefix, sid_prefix, parent_sid):
+        path = tuple(prefix + [entry.name])
+        sid_path = tuple(sid_prefix + [entry.sid])
+        entry_type = entry.entry_type
+        if entry_type == STGTY_STREAM:
+            type_name = 'stream'
+        elif entry_type == STGTY_STORAGE:
+            type_name = 'storage'
+        else:
+            type_name = 'other'
+        return {
+            'sid': entry.sid,
+            'stable_key': 'sid:%d' % entry.sid,
+            'sid_path': sid_path,
+            'parent_sid': parent_sid,
+            'path': path,
+            'path_string': '/'.join(path),
+            'name': entry.name,
+            'display_name': entry.name,
+            'name_raw': entry.name_raw,
+            'entry_type': entry_type,
+            'type': type_name,
+        }
+
+    def get_directory_manifest(self, streams=True, storages=True):
+        """Alias for :meth:`listdir_entries`."""
+        return self.listdir_entries(streams=streams, storages=storages)
+
     def _find(self, filename):
         """
         Returns directory entry of given filename. (openstream helper)

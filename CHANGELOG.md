@@ -4,6 +4,7 @@ Detailed CHANGELOG
 olefile.py
 ----------
 * 2023-11-30 v0.47.dev6:
+    - added collision-safe directory manifests and three-way receipt reconciliation
     - fixed issue #142: isOleFile has a new data parameter to handle files in memory properly
     - fixed issue #156: write_sect now correctly detects when data is larger than the sector size
     - removed method get_document_variables, to be integrated in oletools (Word specific feature)

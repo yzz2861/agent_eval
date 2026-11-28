@@ -25,4 +25,16 @@ from .olefile import *
 # import metadata not covered by *:
 from .olefile import __version__, __author__, __date__, __all__
 
+# Three-way directory receipt reconciliation:
+from .reconcile import (
+    SignoffResult, directory_manifest, three_way_compare,
+    reconcile_signoff, compare_receipts, compare_signoff,
+    three_way_signoff, reconcile_three_way, build_signoff_comparison
+)
 
+__all__ = list(__all__) + [
+    'SignoffResult', 'directory_manifest', 'three_way_compare',
+    'reconcile_signoff', 'compare_receipts', 'compare_signoff',
+    'three_way_signoff', 'reconcile_three_way',
+    'build_signoff_comparison'
+]

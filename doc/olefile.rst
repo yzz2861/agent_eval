@@ -17,6 +17,9 @@ Summary
     olefile.OleFileIO
     olefile.OleMetadata
     olefile.enable_logging
+    olefile.directory_manifest
+    olefile.three_way_compare
+    olefile.SignoffResult
 
 
 olefile module
@@ -26,5 +29,4 @@ olefile module
     :members:
     :undoc-members:
     :show-inheritance:
-
 
