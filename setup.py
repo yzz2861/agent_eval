@@ -62,6 +62,7 @@ setup(
     entry_points={
         "console_scripts": [
             "cvss_calculator = cvss.cvss_calculator:main",
+            "cvss_source_chain = cvss.source_chain:main",
         ],
     },
     # to make Python 2 and Python 3 compatible wheel

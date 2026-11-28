@@ -71,6 +71,31 @@ Sample output:
    (9.9,)
    ('Critical',)
 
+Offline score ledger
+~~~~~~~~~~~~~~~~~~~~
+
+``cvss_source_chain`` deduplicates offline score entries by source chain.  It
+is intended for quarterly reporting where the same vendor advisory or risk
+summary is submitted by several agents.  The analyzer accepts CVSS v2, v3.0,
+v3.1 and v4.0 vectors, keeps original scores, relays and manual corrections
+distinct, and reports both the deduplicated count and sources that still have
+no owner.
+
+::
+
+    $ cvss_source_chain examples/offline-score-ledger.jsonl -f markdown
+    $ cvss_source_chain examples/offline-score-ledger.jsonl -f json -o report.json
+
+The ledger is JSON, JSONL or CSV.  Each record identifies its source with
+``source_id``, declares ``source_type`` as ``original``, ``relay`` or
+``correction``, and points at the upstream source with ``derived_from``.  A
+missing ``owner`` means the source is still unclaimed.  See
+``examples/README.md`` for the full schema and counting rules.
+
+The quarterly component count uses the highest unified risk band for each
+component.  Native severity is preserved in the report; cross-version
+comparisons use a unified band because CVSS v2 has no ``Critical`` label.
+
 Interactive calculator
 ~~~~~~~~~~~~~~~~~~~~~~
 

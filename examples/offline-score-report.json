@@ -1,0 +1,1682 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-11-28T20:39:39Z",
+  "summary": {
+    "submissions": 19,
+    "claims": 10,
+    "components": 6,
+    "duplicate_submissions": 6,
+    "chain_representatives": 13,
+    "repeated_source_submissions": 2,
+    "independent_sources": 12,
+    "multi_source_claims": 3,
+    "single_source_claims": 7,
+    "verified_independent_claims": 1,
+    "suspected_copy_claims": 1,
+    "conflicting_claims": 1,
+    "unverified_claims": 0,
+    "unscored_claims": 1,
+    "invalid_vectors": 1,
+    "missing_vectors": 0,
+    "unclaimed_sources": 11,
+    "unclaimed_root_sources": 7,
+    "unresolved_parents": 1,
+    "deduplication_rate": 0.3158,
+    "claims_by_independence": {
+      "single_source": 7,
+      "verified_independent": 0,
+      "verified_cross_version": 1,
+      "suspected_copy": 1,
+      "conflicting": 1,
+      "unverified": 0
+    },
+    "risk_counts": {
+      "None": 0,
+      "Low": 0,
+      "Medium": 0,
+      "High": 2,
+      "Critical": 3,
+      "Unscored": 1
+    },
+    "claim_risk_counts": {
+      "None": 0,
+      "Low": 0,
+      "Medium": 1,
+      "High": 5,
+      "Critical": 3,
+      "Unscored": 1
+    }
+  },
+  "quarterly": {
+    "risk_counts": {
+      "None": 0,
+      "Low": 0,
+      "Medium": 0,
+      "High": 2,
+      "Critical": 3,
+      "Unscored": 1
+    },
+    "claim_risk_counts": {
+      "None": 0,
+      "Low": 0,
+      "Medium": 1,
+      "High": 5,
+      "Critical": 3,
+      "Unscored": 1
+    },
+    "components": [
+      {
+        "component": "busybox",
+        "claims": 2,
+        "submissions": 2,
+        "duplicate_submissions": 0,
+        "independent_sources": 2,
+        "highest_score": 9.8,
+        "highest_native_severity": "Critical",
+        "highest_risk_band": "Critical",
+        "risk_band_counts": {
+          "Critical": 1,
+          "High": 1
+        },
+        "vector_versions": [
+          "3.1"
+        ],
+        "claim_labels": [
+          "CVE-2026-3001",
+          "CVE-2026-3002"
+        ]
+      },
+      {
+        "component": "glibc",
+        "claims": 2,
+        "submissions": 3,
+        "duplicate_submissions": 1,
+        "independent_sources": 2,
+        "highest_score": 9.8,
+        "highest_native_severity": "Critical",
+        "highest_risk_band": "Critical",
+        "risk_band_counts": {
+          "Critical": 1,
+          "High": 1
+        },
+        "vector_versions": [
+          "3.0",
+          "4.0"
+        ],
+        "claim_labels": [
+          "CVE-2026-2001",
+          "CVE-2026-2002"
+        ]
+      },
+      {
+        "component": "openssl",
+        "claims": 2,
+        "submissions": 8,
+        "duplicate_submissions": 5,
+        "independent_sources": 2,
+        "highest_score": 9.3,
+        "highest_native_severity": "Critical",
+        "highest_risk_band": "Critical",
+        "risk_band_counts": {
+          "Critical": 1,
+          "High": 1
+        },
+        "vector_versions": [
+          "2.0",
+          "3.1",
+          "4.0"
+        ],
+        "claim_labels": [
+          "CVE-2026-1001",
+          "CVE-2026-1002"
+        ]
+      },
+      {
+        "component": "curl",
+        "claims": 1,
+        "submissions": 2,
+        "duplicate_submissions": 0,
+        "independent_sources": 2,
+        "highest_score": 7.5,
+        "highest_native_severity": "High",
+        "highest_risk_band": "High",
+        "risk_band_counts": {
+          "High": 1
+        },
+        "vector_versions": [
+          "2.0",
+          "4.0"
+        ],
+        "claim_labels": [
+          "CVE-2026-5001"
+        ]
+      },
+      {
+        "component": "nginx",
+        "claims": 2,
+        "submissions": 3,
+        "duplicate_submissions": 0,
+        "independent_sources": 3,
+        "highest_score": 7.5,
+        "highest_native_severity": "High",
+        "highest_risk_band": "High",
+        "risk_band_counts": {
+          "High": 1,
+          "Medium": 1
+        },
+        "vector_versions": [
+          "3.1",
+          "4.0"
+        ],
+        "claim_labels": [
+          "CVE-2026-4001",
+          "CVE-2026-4002"
+        ]
+      },
+      {
+        "component": "zlib",
+        "claims": 1,
+        "submissions": 1,
+        "duplicate_submissions": 0,
+        "independent_sources": 1,
+        "highest_score": null,
+        "highest_native_severity": null,
+        "highest_risk_band": "Unscored",
+        "risk_band_counts": {
+          "Unscored": 1
+        },
+        "vector_versions": [],
+        "claim_labels": [
+          "CVE-2026-6001"
+        ]
+      }
+    ]
+  },
+  "claims": [
+    {
+      "claim_id": "CVE-2026-3001",
+      "claim_label": "CVE-2026-3001",
+      "component": "busybox",
+      "submissions": 1,
+      "chains": 1,
+      "duplicate_submissions": 0,
+      "independent_sources": 1,
+      "verified_independent_sources": 1,
+      "independence": "single_source",
+      "highest_score": 9.8,
+      "highest_native_severity": "Critical",
+      "highest_risk_band": "Critical",
+      "vector_versions": [
+        "3.1"
+      ],
+      "same_base_score": true,
+      "same_risk_band": true,
+      "score_spread": 0.0,
+      "valid_vector_chains": 1,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:ghost:advisory-99",
+          "root_resolved": false,
+          "root_owner": null,
+          "source_type": "relay",
+          "submissions": 1,
+          "selected_submission_id": "sub-011",
+          "selected_source_type": "relay",
+          "selected_observed_at": "2026-10-09T09:00:00Z",
+          "selected_chain_path": [
+            "agent:relay-46",
+            "vendor:ghost:advisory-99"
+          ],
+          "chain_depth": 1,
+          "summary": "Command injection in applet dispatch",
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+          "vector_version": "3.1",
+          "base_score": 9.8,
+          "native_severity": "Critical",
+          "risk_band": "Critical",
+          "source_types": {
+            "relay": 1
+          },
+          "source_ids": [
+            "agent:relay-46"
+          ],
+          "agents": [
+            "agent-h"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-3002",
+      "claim_label": "CVE-2026-3002",
+      "component": "busybox",
+      "submissions": 1,
+      "chains": 1,
+      "duplicate_submissions": 0,
+      "independent_sources": 1,
+      "verified_independent_sources": 1,
+      "independence": "single_source",
+      "highest_score": 7.3,
+      "highest_native_severity": "High",
+      "highest_risk_band": "High",
+      "vector_versions": [
+        "3.1"
+      ],
+      "same_base_score": true,
+      "same_risk_band": true,
+      "score_spread": 0.0,
+      "valid_vector_chains": 1,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:acme:advisory-21",
+          "root_resolved": true,
+          "root_owner": null,
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-012",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-10T09:00:00Z",
+          "selected_chain_path": [
+            "vendor:acme:advisory-21"
+          ],
+          "chain_depth": 0,
+          "summary": "Information leak in archive extraction",
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:L",
+          "vector_version": "3.1",
+          "base_score": 7.3,
+          "native_severity": "High",
+          "risk_band": "High",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:acme:advisory-21"
+          ],
+          "agents": [
+            "agent-a"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-5001",
+      "claim_label": "CVE-2026-5001",
+      "component": "curl",
+      "submissions": 2,
+      "chains": 2,
+      "duplicate_submissions": 0,
+      "independent_sources": 2,
+      "verified_independent_sources": 2,
+      "independence": "conflicting",
+      "highest_score": 7.5,
+      "highest_native_severity": "High",
+      "highest_risk_band": "High",
+      "vector_versions": [
+        "2.0",
+        "4.0"
+      ],
+      "same_base_score": false,
+      "same_risk_band": false,
+      "score_spread": 0.6,
+      "valid_vector_chains": 2,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:acme:advisory-33",
+          "root_resolved": true,
+          "root_owner": "client-team",
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-016",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-13T09:00:00Z",
+          "selected_chain_path": [
+            "vendor:acme:advisory-33"
+          ],
+          "chain_depth": 0,
+          "summary": "Protocol confusion in redirect handling",
+          "vector": "AV:N/AC:L/Au:N/C:P/I:P/A:P",
+          "vector_version": "2.0",
+          "base_score": 7.5,
+          "native_severity": "High",
+          "risk_band": "High",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:acme:advisory-33"
+          ],
+          "agents": [
+            "agent-a"
+          ]
+        },
+        {
+          "root_source_id": "vendor:globex:advisory-20",
+          "root_resolved": true,
+          "root_owner": null,
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-017",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-13T16:00:00Z",
+          "selected_chain_path": [
+            "vendor:globex:advisory-20"
+          ],
+          "chain_depth": 0,
+          "summary": "Lower independent rating for the same redirect issue",
+          "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:L/SC:N/SI:N/SA:N",
+          "vector_version": "4.0",
+          "base_score": 6.9,
+          "native_severity": "Medium",
+          "risk_band": "Medium",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:globex:advisory-20"
+          ],
+          "agents": [
+            "agent-e"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-2001",
+      "claim_label": "CVE-2026-2001",
+      "component": "glibc",
+      "submissions": 2,
+      "chains": 1,
+      "duplicate_submissions": 1,
+      "independent_sources": 1,
+      "verified_independent_sources": 1,
+      "independence": "single_source",
+      "highest_score": 9.8,
+      "highest_native_severity": "Critical",
+      "highest_risk_band": "Critical",
+      "vector_versions": [
+        "3.0"
+      ],
+      "same_base_score": true,
+      "same_risk_band": true,
+      "score_spread": 0.0,
+      "valid_vector_chains": 1,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:initech:advisory-9",
+          "root_resolved": true,
+          "root_owner": "platform-sec",
+          "source_type": "original",
+          "submissions": 2,
+          "selected_submission_id": "sub-008",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-06T09:00:00Z",
+          "selected_chain_path": [
+            "vendor:initech:advisory-9"
+          ],
+          "chain_depth": 0,
+          "summary": "Heap overflow in name resolution",
+          "vector": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+          "vector_version": "3.0",
+          "base_score": 9.8,
+          "native_severity": "Critical",
+          "risk_band": "Critical",
+          "source_types": {
+            "original": 1,
+            "relay": 1
+          },
+          "source_ids": [
+            "agent:relay-45",
+            "vendor:initech:advisory-9"
+          ],
+          "agents": [
+            "agent-f",
+            "agent-g"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-2002",
+      "claim_label": "CVE-2026-2002",
+      "component": "glibc",
+      "submissions": 1,
+      "chains": 1,
+      "duplicate_submissions": 0,
+      "independent_sources": 1,
+      "verified_independent_sources": 1,
+      "independence": "single_source",
+      "highest_score": 8.5,
+      "highest_native_severity": "High",
+      "highest_risk_band": "High",
+      "vector_versions": [
+        "4.0"
+      ],
+      "same_base_score": true,
+      "same_risk_band": true,
+      "score_spread": 0.0,
+      "valid_vector_chains": 1,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:globex:advisory-8",
+          "root_resolved": true,
+          "root_owner": null,
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-010",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-08T09:00:00Z",
+          "selected_chain_path": [
+            "vendor:globex:advisory-8"
+          ],
+          "chain_depth": 0,
+          "summary": "NULL pointer dereference in locale handling",
+          "vector": "CVSS:4.0/AV:L/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+          "vector_version": "4.0",
+          "base_score": 8.5,
+          "native_severity": "High",
+          "risk_band": "High",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:globex:advisory-8"
+          ],
+          "agents": [
+            "agent-e"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-4001",
+      "claim_label": "CVE-2026-4001",
+      "component": "nginx",
+      "submissions": 2,
+      "chains": 2,
+      "duplicate_submissions": 0,
+      "independent_sources": 2,
+      "verified_independent_sources": 1,
+      "independence": "suspected_copy",
+      "highest_score": 7.5,
+      "highest_native_severity": "High",
+      "highest_risk_band": "High",
+      "vector_versions": [
+        "3.1"
+      ],
+      "same_base_score": true,
+      "same_risk_band": true,
+      "score_spread": 0.0,
+      "valid_vector_chains": 2,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [
+        {
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+          "roots": [
+            "vendor:acme:advisory-30",
+            "vendor:globex:advisory-12"
+          ]
+        }
+      ],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:acme:advisory-30",
+          "root_resolved": true,
+          "root_owner": "edge-team",
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-013",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-11T09:00:00Z",
+          "selected_chain_path": [
+            "vendor:acme:advisory-30"
+          ],
+          "chain_depth": 0,
+          "summary": "HTTP/2 denial of service",
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+          "vector_version": "3.1",
+          "base_score": 7.5,
+          "native_severity": "High",
+          "risk_band": "High",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:acme:advisory-30"
+          ],
+          "agents": [
+            "agent-a"
+          ]
+        },
+        {
+          "root_source_id": "vendor:globex:advisory-12",
+          "root_resolved": true,
+          "root_owner": null,
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-014",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-11T15:00:00Z",
+          "selected_chain_path": [
+            "vendor:globex:advisory-12"
+          ],
+          "chain_depth": 0,
+          "summary": "Same HTTP/2 denial of service, independently submitted",
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+          "vector_version": "3.1",
+          "base_score": 7.5,
+          "native_severity": "High",
+          "risk_band": "High",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:globex:advisory-12"
+          ],
+          "agents": [
+            "agent-e"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-4002",
+      "claim_label": "CVE-2026-4002",
+      "component": "nginx",
+      "submissions": 1,
+      "chains": 1,
+      "duplicate_submissions": 0,
+      "independent_sources": 1,
+      "verified_independent_sources": 1,
+      "independence": "single_source",
+      "highest_score": 6.9,
+      "highest_native_severity": "Medium",
+      "highest_risk_band": "Medium",
+      "vector_versions": [
+        "4.0"
+      ],
+      "same_base_score": true,
+      "same_risk_band": true,
+      "score_spread": 0.0,
+      "valid_vector_chains": 1,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:initech:advisory-15",
+          "root_resolved": true,
+          "root_owner": "edge-team",
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-015",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-12T09:00:00Z",
+          "selected_chain_path": [
+            "vendor:initech:advisory-15"
+          ],
+          "chain_depth": 0,
+          "summary": "Request smuggling in HTTP parser",
+          "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:L/SC:N/SI:N/SA:N",
+          "vector_version": "4.0",
+          "base_score": 6.9,
+          "native_severity": "Medium",
+          "risk_band": "Medium",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:initech:advisory-15"
+          ],
+          "agents": [
+            "agent-f"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-1001",
+      "claim_label": "CVE-2026-1001",
+      "component": "openssl",
+      "submissions": 6,
+      "chains": 2,
+      "duplicate_submissions": 4,
+      "independent_sources": 2,
+      "verified_independent_sources": 2,
+      "independence": "verified_cross_version",
+      "highest_score": 9.3,
+      "highest_native_severity": "Critical",
+      "highest_risk_band": "Critical",
+      "vector_versions": [
+        "3.1",
+        "4.0"
+      ],
+      "same_base_score": false,
+      "same_risk_band": true,
+      "score_spread": 0.2,
+      "valid_vector_chains": 2,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:acme:advisory-17",
+          "root_resolved": true,
+          "root_owner": "sec-intake",
+          "source_type": "correction",
+          "submissions": 5,
+          "selected_submission_id": "sub-004",
+          "selected_source_type": "correction",
+          "selected_observed_at": "2026-10-05T08:30:00Z",
+          "selected_chain_path": [
+            "human:qas-7",
+            "vendor:acme:advisory-17"
+          ],
+          "chain_depth": 1,
+          "summary": "Manual correction after exploitability review",
+          "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+          "vector_version": "3.1",
+          "base_score": 9.1,
+          "native_severity": "Critical",
+          "risk_band": "Critical",
+          "source_types": {
+            "original": 2,
+            "relay": 2,
+            "correction": 1
+          },
+          "source_ids": [
+            "agent:relay-42",
+            "agent:relay-43",
+            "human:qas-7",
+            "vendor:acme:advisory-17"
+          ],
+          "agents": [
+            "agent-a",
+            "agent-b",
+            "agent-c",
+            "agent-i",
+            "analyst-d"
+          ]
+        },
+        {
+          "root_source_id": "vendor:globex:advisory-3",
+          "root_resolved": true,
+          "root_owner": null,
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-005",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-03T12:00:00Z",
+          "selected_chain_path": [
+            "vendor:globex:advisory-3"
+          ],
+          "chain_depth": 0,
+          "summary": "Independent vendor assessment of the same TLS issue",
+          "vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+          "vector_version": "4.0",
+          "base_score": 9.3,
+          "native_severity": "Critical",
+          "risk_band": "Critical",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:globex:advisory-3"
+          ],
+          "agents": [
+            "agent-e"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-1002",
+      "claim_label": "CVE-2026-1002",
+      "component": "openssl",
+      "submissions": 2,
+      "chains": 1,
+      "duplicate_submissions": 1,
+      "independent_sources": 1,
+      "verified_independent_sources": 1,
+      "independence": "single_source",
+      "highest_score": 7.8,
+      "highest_native_severity": "High",
+      "highest_risk_band": "High",
+      "vector_versions": [
+        "2.0"
+      ],
+      "same_base_score": true,
+      "same_risk_band": true,
+      "score_spread": 0.0,
+      "valid_vector_chains": 1,
+      "roots_without_valid_vector": 0,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:acme:advisory-17",
+          "root_resolved": true,
+          "root_owner": "sec-intake",
+          "source_type": "original",
+          "submissions": 2,
+          "selected_submission_id": "sub-006",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-02T09:05:00Z",
+          "selected_chain_path": [
+            "vendor:acme:advisory-17"
+          ],
+          "chain_depth": 0,
+          "summary": "Certificate parsing denial of service",
+          "vector": "AV:N/AC:L/Au:N/C:N/I:N/A:C",
+          "vector_version": "2.0",
+          "base_score": 7.8,
+          "native_severity": "High",
+          "risk_band": "High",
+          "source_types": {
+            "original": 1,
+            "relay": 1
+          },
+          "source_ids": [
+            "agent:relay-44",
+            "vendor:acme:advisory-17"
+          ],
+          "agents": [
+            "agent-a",
+            "agent-b"
+          ]
+        }
+      ]
+    },
+    {
+      "claim_id": "CVE-2026-6001",
+      "claim_label": "CVE-2026-6001",
+      "component": "zlib",
+      "submissions": 1,
+      "chains": 1,
+      "duplicate_submissions": 0,
+      "independent_sources": 1,
+      "verified_independent_sources": 1,
+      "independence": "single_source",
+      "highest_score": null,
+      "highest_native_severity": null,
+      "highest_risk_band": "Unscored",
+      "vector_versions": [],
+      "same_base_score": null,
+      "same_risk_band": null,
+      "score_spread": null,
+      "valid_vector_chains": 0,
+      "roots_without_valid_vector": 1,
+      "duplicate_vector_groups": [],
+      "duplicate_summary_groups": [],
+      "source_chains": [
+        {
+          "root_source_id": "vendor:acme:advisory-40",
+          "root_resolved": true,
+          "root_owner": null,
+          "source_type": "original",
+          "submissions": 1,
+          "selected_submission_id": "sub-018",
+          "selected_source_type": "original",
+          "selected_observed_at": "2026-10-14T09:00:00Z",
+          "selected_chain_path": [
+            "vendor:acme:advisory-40"
+          ],
+          "chain_depth": 0,
+          "summary": "Incomplete vector saved during offline entry",
+          "vector": null,
+          "vector_version": null,
+          "base_score": null,
+          "native_severity": null,
+          "risk_band": "Unscored",
+          "source_types": {
+            "original": 1
+          },
+          "source_ids": [
+            "vendor:acme:advisory-40"
+          ],
+          "agents": [
+            "agent-a"
+          ]
+        }
+      ]
+    }
+  ],
+  "submissions": [
+    {
+      "submission_id": "sub-001",
+      "record_number": 1,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1001",
+      "claim_label": "CVE-2026-1001",
+      "source_id": "vendor:acme:advisory-17",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-a",
+      "observed_at": "2026-10-02T09:00:00Z",
+      "chain_root": "vendor:acme:advisory-17",
+      "chain_path": [
+        "vendor:acme:advisory-17"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 5,
+      "selected": false,
+      "selected_submission_id": "sub-004",
+      "collapsed": true,
+      "repeat_source": true,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "base_score": 9.8,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-002",
+      "record_number": 2,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1001",
+      "claim_label": "CVE-2026-1001",
+      "source_id": "agent:relay-42",
+      "source_type": "relay",
+      "derived_from": "vendor:acme:advisory-17",
+      "agent_id": "agent-b",
+      "observed_at": "2026-10-03T10:00:00Z",
+      "chain_root": "vendor:acme:advisory-17",
+      "chain_path": [
+        "agent:relay-42",
+        "vendor:acme:advisory-17"
+      ],
+      "chain_depth": 1,
+      "root_resolved": true,
+      "chain_size": 5,
+      "selected": false,
+      "selected_submission_id": "sub-004",
+      "collapsed": true,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "base_score": 9.8,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-003",
+      "record_number": 3,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1001",
+      "claim_label": "CVE-2026-1001",
+      "source_id": "agent:relay-43",
+      "source_type": "relay",
+      "derived_from": "agent:relay-42",
+      "agent_id": "agent-c",
+      "observed_at": "2026-10-04T11:00:00Z",
+      "chain_root": "vendor:acme:advisory-17",
+      "chain_path": [
+        "agent:relay-43",
+        "agent:relay-42",
+        "vendor:acme:advisory-17"
+      ],
+      "chain_depth": 2,
+      "root_resolved": true,
+      "chain_size": 5,
+      "selected": false,
+      "selected_submission_id": "sub-004",
+      "collapsed": true,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "base_score": 9.8,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-004",
+      "record_number": 4,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1001",
+      "claim_label": "CVE-2026-1001",
+      "source_id": "human:qas-7",
+      "source_type": "correction",
+      "derived_from": "vendor:acme:advisory-17",
+      "agent_id": "analyst-d",
+      "observed_at": "2026-10-05T08:30:00Z",
+      "chain_root": "vendor:acme:advisory-17",
+      "chain_path": [
+        "human:qas-7",
+        "vendor:acme:advisory-17"
+      ],
+      "chain_depth": 1,
+      "root_resolved": true,
+      "chain_size": 5,
+      "selected": true,
+      "selected_submission_id": "sub-004",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+      "base_score": 9.1,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-005",
+      "record_number": 5,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1001",
+      "claim_label": "CVE-2026-1001",
+      "source_id": "vendor:globex:advisory-3",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-e",
+      "observed_at": "2026-10-03T12:00:00Z",
+      "chain_root": "vendor:globex:advisory-3",
+      "chain_path": [
+        "vendor:globex:advisory-3"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-005",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "4.0",
+      "clean_vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+      "base_score": 9.3,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-006",
+      "record_number": 6,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1002",
+      "claim_label": "CVE-2026-1002",
+      "source_id": "vendor:acme:advisory-17",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-a",
+      "observed_at": "2026-10-02T09:05:00Z",
+      "chain_root": "vendor:acme:advisory-17",
+      "chain_path": [
+        "vendor:acme:advisory-17"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 2,
+      "selected": true,
+      "selected_submission_id": "sub-006",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "2.0",
+      "clean_vector": "AV:N/AC:L/Au:N/C:N/I:N/A:C",
+      "base_score": 7.8,
+      "native_severity": "High",
+      "risk_band": "High",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-007",
+      "record_number": 7,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1002",
+      "claim_label": "CVE-2026-1002",
+      "source_id": "agent:relay-44",
+      "source_type": "relay",
+      "derived_from": "vendor:acme:advisory-17",
+      "agent_id": "agent-b",
+      "observed_at": "2026-10-03T10:05:00Z",
+      "chain_root": "vendor:acme:advisory-17",
+      "chain_path": [
+        "agent:relay-44",
+        "vendor:acme:advisory-17"
+      ],
+      "chain_depth": 1,
+      "root_resolved": true,
+      "chain_size": 2,
+      "selected": false,
+      "selected_submission_id": "sub-006",
+      "collapsed": true,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "2.0",
+      "clean_vector": "AV:N/AC:L/Au:N/C:N/I:N/A:C",
+      "base_score": 7.8,
+      "native_severity": "High",
+      "risk_band": "High",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-008",
+      "record_number": 8,
+      "component": "glibc",
+      "claim_id": "CVE-2026-2001",
+      "claim_label": "CVE-2026-2001",
+      "source_id": "vendor:initech:advisory-9",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-f",
+      "observed_at": "2026-10-06T09:00:00Z",
+      "chain_root": "vendor:initech:advisory-9",
+      "chain_path": [
+        "vendor:initech:advisory-9"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 2,
+      "selected": true,
+      "selected_submission_id": "sub-008",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.0",
+      "clean_vector": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "base_score": 9.8,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-009",
+      "record_number": 9,
+      "component": "glibc",
+      "claim_id": "CVE-2026-2001",
+      "claim_label": "CVE-2026-2001",
+      "source_id": "agent:relay-45",
+      "source_type": "relay",
+      "derived_from": "vendor:initech:advisory-9",
+      "agent_id": "agent-g",
+      "observed_at": "2026-10-07T09:00:00Z",
+      "chain_root": "vendor:initech:advisory-9",
+      "chain_path": [
+        "agent:relay-45",
+        "vendor:initech:advisory-9"
+      ],
+      "chain_depth": 1,
+      "root_resolved": true,
+      "chain_size": 2,
+      "selected": false,
+      "selected_submission_id": "sub-008",
+      "collapsed": true,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.0",
+      "clean_vector": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "base_score": 9.8,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-010",
+      "record_number": 10,
+      "component": "glibc",
+      "claim_id": "CVE-2026-2002",
+      "claim_label": "CVE-2026-2002",
+      "source_id": "vendor:globex:advisory-8",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-e",
+      "observed_at": "2026-10-08T09:00:00Z",
+      "chain_root": "vendor:globex:advisory-8",
+      "chain_path": [
+        "vendor:globex:advisory-8"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-010",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "4.0",
+      "clean_vector": "CVSS:4.0/AV:L/AC:L/AT:N/PR:L/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+      "base_score": 8.5,
+      "native_severity": "High",
+      "risk_band": "High",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-011",
+      "record_number": 11,
+      "component": "busybox",
+      "claim_id": "CVE-2026-3001",
+      "claim_label": "CVE-2026-3001",
+      "source_id": "agent:relay-46",
+      "source_type": "relay",
+      "derived_from": "vendor:ghost:advisory-99",
+      "agent_id": "agent-h",
+      "observed_at": "2026-10-09T09:00:00Z",
+      "chain_root": "vendor:ghost:advisory-99",
+      "chain_path": [
+        "agent:relay-46",
+        "vendor:ghost:advisory-99"
+      ],
+      "chain_depth": 1,
+      "root_resolved": false,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-011",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "base_score": 9.8,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-012",
+      "record_number": 12,
+      "component": "busybox",
+      "claim_id": "CVE-2026-3002",
+      "claim_label": "CVE-2026-3002",
+      "source_id": "vendor:acme:advisory-21",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-a",
+      "observed_at": "2026-10-10T09:00:00Z",
+      "chain_root": "vendor:acme:advisory-21",
+      "chain_path": [
+        "vendor:acme:advisory-21"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-012",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:L",
+      "base_score": 7.3,
+      "native_severity": "High",
+      "risk_band": "High",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-013",
+      "record_number": 13,
+      "component": "nginx",
+      "claim_id": "CVE-2026-4001",
+      "claim_label": "CVE-2026-4001",
+      "source_id": "vendor:acme:advisory-30",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-a",
+      "observed_at": "2026-10-11T09:00:00Z",
+      "chain_root": "vendor:acme:advisory-30",
+      "chain_path": [
+        "vendor:acme:advisory-30"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-013",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "base_score": 7.5,
+      "native_severity": "High",
+      "risk_band": "High",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-014",
+      "record_number": 14,
+      "component": "nginx",
+      "claim_id": "CVE-2026-4001",
+      "claim_label": "CVE-2026-4001",
+      "source_id": "vendor:globex:advisory-12",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-e",
+      "observed_at": "2026-10-11T15:00:00Z",
+      "chain_root": "vendor:globex:advisory-12",
+      "chain_path": [
+        "vendor:globex:advisory-12"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-014",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "base_score": 7.5,
+      "native_severity": "High",
+      "risk_band": "High",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-015",
+      "record_number": 15,
+      "component": "nginx",
+      "claim_id": "CVE-2026-4002",
+      "claim_label": "CVE-2026-4002",
+      "source_id": "vendor:initech:advisory-15",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-f",
+      "observed_at": "2026-10-12T09:00:00Z",
+      "chain_root": "vendor:initech:advisory-15",
+      "chain_path": [
+        "vendor:initech:advisory-15"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-015",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "4.0",
+      "clean_vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:L/SC:N/SI:N/SA:N",
+      "base_score": 6.9,
+      "native_severity": "Medium",
+      "risk_band": "Medium",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-016",
+      "record_number": 16,
+      "component": "curl",
+      "claim_id": "CVE-2026-5001",
+      "claim_label": "CVE-2026-5001",
+      "source_id": "vendor:acme:advisory-33",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-a",
+      "observed_at": "2026-10-13T09:00:00Z",
+      "chain_root": "vendor:acme:advisory-33",
+      "chain_path": [
+        "vendor:acme:advisory-33"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-016",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "2.0",
+      "clean_vector": "AV:N/AC:L/Au:N/C:P/I:P/A:P",
+      "base_score": 7.5,
+      "native_severity": "High",
+      "risk_band": "High",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-017",
+      "record_number": 17,
+      "component": "curl",
+      "claim_id": "CVE-2026-5001",
+      "claim_label": "CVE-2026-5001",
+      "source_id": "vendor:globex:advisory-20",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-e",
+      "observed_at": "2026-10-13T16:00:00Z",
+      "chain_root": "vendor:globex:advisory-20",
+      "chain_path": [
+        "vendor:globex:advisory-20"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-017",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "valid",
+      "vector_version": "4.0",
+      "clean_vector": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:L/VI:L/VA:L/SC:N/SI:N/SA:N",
+      "base_score": 6.9,
+      "native_severity": "Medium",
+      "risk_band": "Medium",
+      "vector_error": null
+    },
+    {
+      "submission_id": "sub-018",
+      "record_number": 18,
+      "component": "zlib",
+      "claim_id": "CVE-2026-6001",
+      "claim_label": "CVE-2026-6001",
+      "source_id": "vendor:acme:advisory-40",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-a",
+      "observed_at": "2026-10-14T09:00:00Z",
+      "chain_root": "vendor:acme:advisory-40",
+      "chain_path": [
+        "vendor:acme:advisory-40"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 1,
+      "selected": true,
+      "selected_submission_id": "sub-018",
+      "collapsed": false,
+      "repeat_source": false,
+      "vector_status": "invalid",
+      "vector_version": null,
+      "clean_vector": null,
+      "base_score": null,
+      "native_severity": null,
+      "risk_band": "Unscored",
+      "vector_error": "CVSS3MandatoryError: Missing mandatory metrics \"A\""
+    },
+    {
+      "submission_id": "sub-019",
+      "record_number": 19,
+      "component": "openssl",
+      "claim_id": "CVE-2026-1001",
+      "claim_label": "CVE-2026-1001",
+      "source_id": "vendor:acme:advisory-17",
+      "source_type": "original",
+      "derived_from": null,
+      "agent_id": "agent-i",
+      "observed_at": "2026-10-02T09:10:00Z",
+      "chain_root": "vendor:acme:advisory-17",
+      "chain_path": [
+        "vendor:acme:advisory-17"
+      ],
+      "chain_depth": 0,
+      "root_resolved": true,
+      "chain_size": 5,
+      "selected": false,
+      "selected_submission_id": "sub-004",
+      "collapsed": true,
+      "repeat_source": true,
+      "vector_status": "valid",
+      "vector_version": "3.1",
+      "clean_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "base_score": 9.8,
+      "native_severity": "Critical",
+      "risk_band": "Critical",
+      "vector_error": null
+    }
+  ],
+  "unclaimed_sources": [
+    {
+      "source_id": "vendor:ghost:advisory-99",
+      "reason": "missing_parent",
+      "resolved": false,
+      "source_type": "unknown",
+      "derived_from": null,
+      "is_root": true,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-h"
+      ],
+      "components": [
+        "busybox"
+      ],
+      "claims": [
+        "CVE-2026-3001"
+      ]
+    },
+    {
+      "source_id": "vendor:acme:advisory-21",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "original",
+      "derived_from": null,
+      "is_root": true,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-a"
+      ],
+      "components": [
+        "busybox"
+      ],
+      "claims": [
+        "CVE-2026-3002"
+      ]
+    },
+    {
+      "source_id": "vendor:acme:advisory-40",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "original",
+      "derived_from": null,
+      "is_root": true,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-a"
+      ],
+      "components": [
+        "zlib"
+      ],
+      "claims": [
+        "CVE-2026-6001"
+      ]
+    },
+    {
+      "source_id": "vendor:globex:advisory-12",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "original",
+      "derived_from": null,
+      "is_root": true,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-e"
+      ],
+      "components": [
+        "nginx"
+      ],
+      "claims": [
+        "CVE-2026-4001"
+      ]
+    },
+    {
+      "source_id": "vendor:globex:advisory-20",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "original",
+      "derived_from": null,
+      "is_root": true,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-e"
+      ],
+      "components": [
+        "curl"
+      ],
+      "claims": [
+        "CVE-2026-5001"
+      ]
+    },
+    {
+      "source_id": "vendor:globex:advisory-3",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "original",
+      "derived_from": null,
+      "is_root": true,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-e"
+      ],
+      "components": [
+        "openssl"
+      ],
+      "claims": [
+        "CVE-2026-1001"
+      ]
+    },
+    {
+      "source_id": "vendor:globex:advisory-8",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "original",
+      "derived_from": null,
+      "is_root": true,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-e"
+      ],
+      "components": [
+        "glibc"
+      ],
+      "claims": [
+        "CVE-2026-2002"
+      ]
+    },
+    {
+      "source_id": "agent:relay-42",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "relay",
+      "derived_from": "vendor:acme:advisory-17",
+      "is_root": false,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-b"
+      ],
+      "components": [
+        "openssl"
+      ],
+      "claims": [
+        "CVE-2026-1001"
+      ]
+    },
+    {
+      "source_id": "agent:relay-44",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "relay",
+      "derived_from": "vendor:acme:advisory-17",
+      "is_root": false,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-b"
+      ],
+      "components": [
+        "openssl"
+      ],
+      "claims": [
+        "CVE-2026-1002"
+      ]
+    },
+    {
+      "source_id": "agent:relay-45",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "relay",
+      "derived_from": "vendor:initech:advisory-9",
+      "is_root": false,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-g"
+      ],
+      "components": [
+        "glibc"
+      ],
+      "claims": [
+        "CVE-2026-2001"
+      ]
+    },
+    {
+      "source_id": "agent:relay-46",
+      "reason": "no_owner",
+      "resolved": true,
+      "source_type": "relay",
+      "derived_from": "vendor:ghost:advisory-99",
+      "is_root": false,
+      "owner": null,
+      "submissions": 1,
+      "agents": [
+        "agent-h"
+      ],
+      "components": [
+        "busybox"
+      ],
+      "claims": [
+        "CVE-2026-3001"
+      ]
+    }
+  ],
+  "unresolved_parents": [
+    {
+      "source_id": "vendor:ghost:advisory-99",
+      "referenced_by": [
+        "agent:relay-46"
+      ],
+      "submissions": 1,
+      "components": [
+        "busybox"
+      ],
+      "claims": [
+        "CVE-2026-3001"
+      ]
+    }
+  ],
+  "issues": [
+    {
+      "severity": "warning",
+      "code": "invalid_vector",
+      "message": "submission sub-018 has an invalid vector: CVSS3MandatoryError: Missing mandatory metrics \"A\"",
+      "submission_id": "sub-018",
+      "source_id": "vendor:acme:advisory-40",
+      "claim_label": "CVE-2026-6001"
+    },
+    {
+      "severity": "warning",
+      "code": "unresolved_parent",
+      "message": "source agent:relay-46 references missing parent vendor:ghost:advisory-99",
+      "submission_id": "sub-011",
+      "source_id": "agent:relay-46",
+      "claim_label": "CVE-2026-3001"
+    }
+  ]
+}
