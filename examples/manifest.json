@@ -1,0 +1,66 @@
+{
+  "release_id": "REL-2026-11-NETIO",
+  "release_date": "2026-11-01",
+  "artifact": {
+    "package_id": "drv-netio-10.0.22631",
+    "sha256": "9f2c4a7b1d3e5f608192a4b5c6d7e8f90123456789abcdef0123456789abcdef",
+    "signer_thumbprint": "THUMB-SIGNER-01",
+    "signer_chain": ["THUMB-SIGNER-01", "THUMB-INT-CA", "THUMB-ROOT-CA"],
+    "signed_at": "2026-10-28"
+  },
+  "file_declarations": [
+    {
+      "file_name": "netio.sys",
+      "file_version": "10.0.22631.1",
+      "product_version": "10.0.22631.0",
+      "claimed_flags": ["long_term_servicing"]
+    },
+    {
+      "file_name": "netio.inf",
+      "file_version": "10.0.22631.1",
+      "product_version": "10.0.22631.0"
+    }
+  ],
+  "licenses": [
+    {
+      "license_id": "LIC-GUAR-NORTH-001",
+      "kind": "guarantee",
+      "region_id": "region-north",
+      "issuer_thumbprint": "THUMB-LIC-AUTH",
+      "not_before": "2026-01-01",
+      "not_after": "2031-12-31"
+    },
+    {
+      "license_id": "LIC-TRIAL-ISLAND-001",
+      "kind": "trial",
+      "region_id": "region-island",
+      "issuer_thumbprint": "THUMB-LIC-AUTH",
+      "not_before": "2026-11-01",
+      "not_after": "2026-12-31"
+    }
+  ],
+  "guarantees": [],
+  "regions": [
+    {
+      "region_id": "region-north",
+      "name": "北区（长期保障验收）",
+      "acceptance_level": "long_term_guarantee",
+      "min_guarantee_days": 1825
+    },
+    {
+      "region_id": "region-island",
+      "name": "离岛区（仅短期试用）",
+      "acceptance_level": "short_term_trial"
+    }
+  ],
+  "trust_store": {
+    "trusted_signers": ["THUMB-SIGNER-01"],
+    "trusted_roots": ["THUMB-ROOT-CA"],
+    "trusted_license_issuers": ["THUMB-LIC-AUTH"],
+    "trusted_guarantee_issuers": ["THUMB-GUAR-AUTH"],
+    "known_digests": {
+      "drv-netio-10.0.22631": "9f2c4a7b1d3e5f608192a4b5c6d7e8f90123456789abcdef0123456789abcdef"
+    }
+  }
+}
+
