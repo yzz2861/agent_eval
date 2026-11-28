@@ -14,6 +14,7 @@
    patterns
    properties
    serialization
+   split
    utils
    v20
    v21
@@ -56,6 +57,11 @@ from .patterns import (
     WithinQualifier,
 )
 from .registry import _collect_stix2_mappings
+from .split import (
+    AttributionDecision, AttributionLedger, AttributionState, SplitResult,
+    attribution_history, build_assertions, post_split_report,
+    pre_split_report, render_report, split_offline,
+)
 from .v21 import *  # This import will always be the latest STIX 2.X version
 from .version import DEFAULT_VERSION, __version__
 from .versioning import new_version, revoke

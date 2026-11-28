@@ -287,3 +287,8 @@ class DuplicateRegistrationError(STIXError):
     def __str__(self):
         msg = "A(n) {0} with type '{1}' already exists and cannot be registered again"
         return msg.format(self.obj_type, self.reg_obj_type)
+
+
+class SplitError(STIXError):
+    """An offline split of a merged STIX object could not be performed."""
+    pass
