@@ -24,6 +24,7 @@ from .bad_marshal_use import BadMarshalUseLinter
 from .bad_onelogin_kwarg_use import BadOneLoginKwargUseLinter
 from .bad_onelogin_module_attribute_use import BadOneLoginModuleAttributeUseLinter
 from .bad_os_use import BadOSUseLinter
+from .bad_output_sanitizer_registration_use import BadOutputSanitizerRegistrationUseLinter
 from .bad_popen2_use import BadPopen2UseLinter
 from .bad_random_generator_use import BadRandomGeneratorUseLinter
 from .bad_re_catastrophic_use import BadReCatastrophicUseLinter
@@ -65,6 +66,7 @@ ALL = (
     BadOneLoginKwargUseLinter,
     BadOneLoginModuleAttributeUseLinter,
     BadOSUseLinter,
+    BadOutputSanitizerRegistrationUseLinter,
     BadPopen2UseLinter,
     BadRandomGeneratorUseLinter,
     BadReCatastrophicUseLinter,
