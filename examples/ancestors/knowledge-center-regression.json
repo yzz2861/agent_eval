@@ -1,0 +1,113 @@
+{
+  "losses": [
+    {
+      "page": "/articles",
+      "entry": "kb-admin",
+      "before": "allowed",
+      "after": "denied",
+      "changed_layers": [
+        "view"
+      ],
+      "detail": "denied by view: view allowlist does not include https://kb-admin.knowledge.internal for kb-admin",
+      "before_layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-admin"
+        }
+      },
+      "after_layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        },
+        "view": {
+          "decision": "denied",
+          "basis": "allowlist-miss",
+          "detail": "view allowlist does not include https://kb-admin.knowledge.internal for kb-admin"
+        }
+      }
+    },
+    {
+      "page": "/search",
+      "entry": "kb-admin",
+      "before": "allowed",
+      "after": "denied",
+      "changed_layers": [
+        "view"
+      ],
+      "detail": "denied by view: view allowlist does not include https://kb-admin.knowledge.internal for kb-admin",
+      "before_layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-admin"
+        }
+      },
+      "after_layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        },
+        "view": {
+          "decision": "denied",
+          "basis": "allowlist-miss",
+          "detail": "view allowlist does not include https://kb-admin.knowledge.internal for kb-admin"
+        }
+      }
+    }
+  ],
+  "gains": [],
+  "weakened": [],
+  "hardened": [],
+  "unchanged_allowed": [
+    [
+      "/",
+      "kb-shell"
+    ],
+    [
+      "/",
+      "kb-admin"
+    ],
+    [
+      "/articles",
+      "kb-shell"
+    ],
+    [
+      "/search",
+      "kb-shell"
+    ],
+    [
+      "/status",
+      "kb-shell"
+    ],
+    [
+      "/status",
+      "kb-admin"
+    ]
+  ],
+  "unchanged_denied": [
+    [
+      "/admin",
+      "kb-shell"
+    ],
+    [
+      "/admin",
+      "kb-admin"
+    ]
+  ],
+  "added_pages": [],
+  "removed_pages": []
+}

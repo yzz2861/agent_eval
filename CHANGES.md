@@ -1,6 +1,14 @@
 CHANGES
 =======
 
+Unreleased
+==========
+
+- Added a pre-deployment ancestor permission matrix and baseline/candidate regression report for
+  `frame-ancestors`. The evaluator distinguishes undeclared layers from explicit `'none'`
+  denials, does not inherit from `default-src`, resolves named entries and aliases, and
+  intersects multiple declarations.
+
 4.0
 ===
 

@@ -1,0 +1,238 @@
+{
+  "entries": [
+    {
+      "name": "kb-shell",
+      "aliases": [
+        "shell"
+      ],
+      "origins": [
+        "https://kb-shell.knowledge.internal"
+      ]
+    },
+    {
+      "name": "kb-admin",
+      "aliases": [
+        "admin"
+      ],
+      "origins": [
+        "https://kb-admin.knowledge.internal"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "path": "/",
+      "origin": "https://knowledge.internal",
+      "layers": [
+        "site"
+      ]
+    },
+    {
+      "path": "/articles",
+      "origin": "https://knowledge.internal",
+      "layers": [
+        "site",
+        "view"
+      ]
+    },
+    {
+      "path": "/search",
+      "origin": "https://knowledge.internal",
+      "layers": [
+        "site",
+        "view"
+      ]
+    },
+    {
+      "path": "/admin",
+      "origin": "https://knowledge.internal",
+      "layers": [
+        "site",
+        "view"
+      ]
+    },
+    {
+      "path": "/status",
+      "origin": "https://knowledge.internal",
+      "layers": [
+        "site",
+        "view"
+      ]
+    }
+  ],
+  "cells": [
+    {
+      "page": "/",
+      "entry": "kb-shell",
+      "decision": "allowed",
+      "detail": "allowed by site",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-shell"
+        }
+      }
+    },
+    {
+      "page": "/",
+      "entry": "kb-admin",
+      "decision": "allowed",
+      "detail": "allowed by site",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        }
+      }
+    },
+    {
+      "page": "/articles",
+      "entry": "kb-shell",
+      "decision": "allowed",
+      "detail": "allowed by site, view",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-shell"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-shell"
+        }
+      }
+    },
+    {
+      "page": "/articles",
+      "entry": "kb-admin",
+      "decision": "allowed",
+      "detail": "allowed by site, view",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-admin"
+        }
+      }
+    },
+    {
+      "page": "/search",
+      "entry": "kb-shell",
+      "decision": "allowed",
+      "detail": "allowed by site, view",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-shell"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-shell"
+        }
+      }
+    },
+    {
+      "page": "/search",
+      "entry": "kb-admin",
+      "decision": "allowed",
+      "detail": "allowed by site, view",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-admin"
+        }
+      }
+    },
+    {
+      "page": "/admin",
+      "entry": "kb-shell",
+      "decision": "denied",
+      "detail": "denied by view: view explicitly denies every ancestor with 'none'",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-shell"
+        },
+        "view": {
+          "decision": "denied",
+          "basis": "explicit-none",
+          "detail": "view explicitly denies every ancestor with 'none'"
+        }
+      }
+    },
+    {
+      "page": "/admin",
+      "entry": "kb-admin",
+      "decision": "denied",
+      "detail": "denied by view: view explicitly denies every ancestor with 'none'",
+      "layers": {
+        "site": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "site allowlist includes every origin for kb-admin"
+        },
+        "view": {
+          "decision": "denied",
+          "basis": "explicit-none",
+          "detail": "view explicitly denies every ancestor with 'none'"
+        }
+      }
+    },
+    {
+      "page": "/status",
+      "entry": "kb-shell",
+      "decision": "allowed",
+      "detail": "allowed by view; no constraint from site",
+      "layers": {
+        "site": {
+          "decision": "undeclared",
+          "basis": "no-declaration",
+          "detail": "site has no frame-ancestors declaration; default-src is not inherited"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-shell"
+        }
+      }
+    },
+    {
+      "page": "/status",
+      "entry": "kb-admin",
+      "decision": "allowed",
+      "detail": "allowed by view; no constraint from site",
+      "layers": {
+        "site": {
+          "decision": "undeclared",
+          "basis": "no-declaration",
+          "detail": "site has no frame-ancestors declaration; default-src is not inherited"
+        },
+        "view": {
+          "decision": "allowed",
+          "basis": "allowlist-match",
+          "detail": "view allowlist includes every origin for kb-admin"
+        }
+      }
+    }
+  ],
+  "warnings": [
+    "page '/status' layer 'site' policy 'default-only' sets default-src but no frame-ancestors; default-src is not inherited"
+  ]
+}

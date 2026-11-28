@@ -1,0 +1,67 @@
+{
+  "description": "Baseline: the knowledge center permits exactly the kb-shell and kb-admin internal entries.",
+  "default_origin": "https://knowledge.internal",
+  "entries": {
+    "kb-shell": {
+      "origins": ["https://kb-shell.knowledge.internal"],
+      "aliases": ["shell"]
+    },
+    "kb-admin": {
+      "origins": ["https://kb-admin.knowledge.internal"],
+      "aliases": ["admin"]
+    }
+  },
+  "policies": {
+    "site-full": {
+      "frame-ancestors": ["'self'", "@shell", "@admin"]
+    },
+    "view-full": {
+      "frame-ancestors": ["'self'", "@kb-shell", "@kb-admin"]
+    },
+    "view-shell": {
+      "frame-ancestors": ["'self'", "@shell"]
+    },
+    "deny-all": {
+      "frame-ancestors": ["'none'"]
+    },
+    "default-only": {
+      "default-src": ["'self'"]
+    }
+  },
+  "pages": [
+    {
+      "path": "/",
+      "layers": {
+        "site": "site-full"
+      }
+    },
+    {
+      "path": "/articles",
+      "layers": {
+        "site": "site-full",
+        "view": "view-full"
+      }
+    },
+    {
+      "path": "/search",
+      "layers": {
+        "site": "site-full",
+        "view": "view-full"
+      }
+    },
+    {
+      "path": "/admin",
+      "layers": {
+        "site": "site-full",
+        "view": "deny-all"
+      }
+    },
+    {
+      "path": "/status",
+      "layers": {
+        "site": "default-only",
+        "view": "view-full"
+      }
+    }
+  ]
+}

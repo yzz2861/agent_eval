@@ -71,6 +71,9 @@ urls.Documentation = "http://django-csp.readthedocs.org/"
 urls.Homepage = "http://github.com/mozilla/django-csp"
 urls."Source Code" = "https://github.com/mozilla/django-csp"
 
+[project.scripts]
+csp-ancestors = "csp.ancestors:main"
+
 [tool.setuptools]
 zip-safe = false
 include-package-data = true
