@@ -51,6 +51,42 @@ Some of the tasks that pefile makes possible are:
 * Packer detection with [PEiD’s signatures](https://github.com/erocarrera/pefile/blob/wiki/PEiDSignatures.md)
 * [PEiD signature](https://github.com/erocarrera/pefile/blob/wiki/PEiDSignatures.md) generation
 
+## Forensic interval reporting
+
+`PE.get_forensic_intervals()` separates the file view from the load view when
+an evidence report needs a defensible artifact boundary.  It returns a
+JSON-friendly report with three groups:
+
+* `physical`: file offsets occupied by the PE headers, raw sections, the
+  certificate table, and any data-directory range outside declared sections.
+* `mapped`: RVAs in the declared load span (`SizeOfImage`), including
+  zero-filled BSS and `SectionAlignment` padding that may have no file bytes.
+* `trailing`: file bytes after the last physical PE interval.  These are not
+  part of the loaded image and are sealed separately.
+
+Every group, interval, warning, and recommendation has a `source` string that
+names the PE fields and arithmetic used to derive it.  This makes it possible
+to audit each preservation action without using a loader value as a file size.
+
+```python
+import pefile
+
+pe = pefile.PE("sample.exe")
+report = pe.get_forensic_intervals()
+
+print(report.physical.start, report.physical.end)
+print(report.mapped.start, report.mapped.end)
+print(report.trailing.start, report.trailing.end)
+print(pe.get_forensic_report())
+```
+
+For example, a small valid PE can have a 0x1800-byte file, a physical PE region
+ending at 0x1400, `SizeOfImage` / mapped end 0x3000, and a 0x400-byte trailing
+segment.  Using 0x3000 as an on-disk size would preserve 0x1C00 bytes that are
+not part of the file; the report instead keeps the physical and load spans
+separate.  The self-contained fixture in `tests/forensic_intervals_test.py`
+exercises both views and checks the source of every recommendation.
+
 Please, refer to [Usage Examples](https://github.com/erocarrera/pefile/blob/wiki/UsageExamples.md#introduction) for some code snippets that demonstrate how to use _pefile_.
 
 Here are a few examples of what a dump produced with _pefile_ looks like for different types of files:

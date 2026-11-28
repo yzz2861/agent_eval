@@ -1540,6 +1540,65 @@ class DataContainer:
             bare_setattr(key, value)
 
 
+class _ForensicRecord(dict):
+    """A JSON-friendly record whose keys are also readable as attributes."""
+
+    _ALIASES = {}
+
+    def __getattr__(self, name):
+        key = self._ALIASES.get(name, name)
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._ALIASES.get(key, key))
+
+    def get(self, key, default=None):
+        return super().get(self._ALIASES.get(key, key), default)
+
+    def __contains__(self, key):
+        return super().__contains__(self._ALIASES.get(key, key))
+
+
+class ForensicInterval(_ForensicRecord):
+    """One interval in a file or load view, together with its provenance."""
+
+    _ALIASES = {"offset": "start", "length": "size", "stop": "end"}
+
+
+class ForensicIntervalGroup(_ForensicRecord):
+    """A named group of intervals in a single view."""
+
+    _ALIASES = {"offset": "start", "length": "size", "stop": "end"}
+
+
+class ForensicRecommendation(_ForensicRecord):
+    """A preservation action with the PE fields that justify it."""
+
+    _ALIASES = {"advice": "action", "detail": "reason"}
+
+
+class ForensicWarning(_ForensicRecord):
+    """A cross-view inconsistency and the fields that produced it."""
+
+
+class ForensicIntervalReport(_ForensicRecord):
+    """The grouped result returned by :meth:`PE.get_forensic_intervals`."""
+
+    _ALIASES = {
+        "physical_region": "physical",
+        "mapped_region": "mapped",
+        "mapping": "mapped",
+        "trailing_region": "trailing",
+        "tail": "trailing",
+        "overlay": "trailing",
+        "preservation": "recommendations",
+        "preservation_advice": "recommendations",
+    }
+
+
 class ImportDescData(DataContainer):
     """Holds import descriptor information.
 
@@ -7927,6 +7986,672 @@ class PE:
             return self.__data__[:overlay_data_offset]
 
         return self.__data__[:]
+
+    def get_forensic_intervals(self):
+        """Return grouped forensic intervals for the file and load views.
+
+        The result separates three things that are easy to conflate when an
+        evidence report uses a loader-oriented value (``SizeOfImage`` or the
+        driver load interval) as if it were a file size:
+
+        * ``physical``: file offsets occupied by the PE structures.  This is
+          the region that can be preserved as the original file artifact.
+        * ``mapped``: RVAs covered when the PE is loaded.  It can contain
+          zero-filled BSS and SectionAlignment padding for which there are no
+          bytes in the file.
+        * ``trailing``: file bytes after the last physical PE interval.  They
+          are not part of the loaded image and must be sealed separately.
+
+        Every group, interval, warning and recommendation carries a ``source``
+        string naming the PE fields and the arithmetic that produced it.  The
+        value is a JSON-friendly ``ForensicIntervalReport`` (a ``dict`` subclass
+        whose keys are also available as attributes).
+
+        No part of the file is treated as the original merely because the
+        loader maps that address range.  In particular, ``SizeOfImage`` is
+        reported as the load span, never as the physical file extent.
+        """
+
+        file_size = len(self.__data__)
+        section_alignment = int(
+            getattr(self.OPTIONAL_HEADER, "SectionAlignment", 0) or 0
+        )
+        file_alignment = int(
+            getattr(self.OPTIONAL_HEADER, "FileAlignment", 0) or 0
+        )
+        declared_header_end = int(
+            getattr(self.OPTIONAL_HEADER, "SizeOfHeaders", 0) or 0
+        )
+        header_table_end = (
+            int(getattr(self.DOS_HEADER, "e_lfanew", 0) or 0)
+            + 4
+            + int(getattr(self.FILE_HEADER, "SizeOfOptionalHeader", 0) or 0)
+            + 40 * int(getattr(self.FILE_HEADER, "NumberOfSections", 0) or 0)
+        )
+        header_end = min(max(declared_header_end, header_table_end, 0), file_size)
+
+        def make_interval(
+            name, kind, group, view, start, end, source, description, **extra
+        ):
+            start = int(start)
+            end = max(start, int(end))
+            record = ForensicInterval(
+                name=name,
+                kind=kind,
+                group=group,
+                view=view,
+                start=start,
+                end=end,
+                size=end - start,
+                source=source,
+                description=description,
+            )
+            record.update(extra)
+            return record
+
+        def section_label(section, index):
+            try:
+                label = section.get_name().decode("utf-8", "backslashreplace")
+            except Exception:
+                label = ""
+            return label or "section[{}]".format(index)
+
+        physical_segments = [
+            make_interval(
+                "headers",
+                "headers",
+                "physical",
+                "file",
+                0,
+                header_end,
+                "OPTIONAL_HEADER.SizeOfHeaders, with DOS_HEADER.e_lfanew + 4 + "
+                "FILE_HEADER.SizeOfOptionalHeader + 40 * "
+                "FILE_HEADER.NumberOfSections as a lower bound",
+                "PE headers and section table occupy file offsets 0x0..0x{:X}.".format(
+                    header_end
+                ),
+                file_start=0,
+                file_end=header_end,
+                mapped_start=0,
+                mapped_end=header_end,
+                zero_filled=0,
+                file_padding=0,
+                truncated=header_table_end > file_size,
+            )
+        ]
+        mapped_segments = [
+            make_interval(
+                "headers",
+                "headers",
+                "mapped",
+                "rva",
+                0,
+                header_end,
+                "OPTIONAL_HEADER.SizeOfHeaders",
+                "PE headers are mapped at RVAs 0x0..0x{:X}.".format(header_end),
+                file_start=0,
+                file_end=header_end,
+                zero_filled=0,
+                file_padding=0,
+                truncated=header_table_end > file_size,
+            )
+        ]
+
+        section_details = []
+        for index, section in enumerate(self.sections):
+            pointer_to_raw_data = int(
+                getattr(section, "PointerToRawData", 0) or 0
+            )
+            size_of_raw_data = int(getattr(section, "SizeOfRawData", 0) or 0)
+            virtual_size = int(getattr(section, "Misc_VirtualSize", 0) or 0)
+            virtual_address = int(getattr(section, "VirtualAddress", 0) or 0)
+            mapped_address = int(
+                self.adjust_SectionAlignment(
+                    virtual_address, section_alignment, file_alignment
+                )
+            )
+            mapped_size = virtual_size if virtual_size else size_of_raw_data
+            raw_start = pointer_to_raw_data
+            raw_end = pointer_to_raw_data + size_of_raw_data
+            raw_loaded = min(
+                size_of_raw_data,
+                max(0, file_size - pointer_to_raw_data),
+            )
+            zero_filled = max(0, mapped_size - raw_loaded)
+            file_padding = max(0, size_of_raw_data - mapped_size)
+            truncation = raw_end > file_size
+
+            detail = {
+                "index": index,
+                "name": section_label(section, index),
+                "PointerToRawData": pointer_to_raw_data,
+                "SizeOfRawData": size_of_raw_data,
+                "Misc_VirtualSize": virtual_size,
+                "VirtualAddress": virtual_address,
+                "mapped_address": mapped_address,
+                "mapped_size": mapped_size,
+                "mapped_end": mapped_address + mapped_size,
+                "raw_end": raw_end,
+                "raw_loaded": raw_loaded,
+                "zero_filled": zero_filled,
+                "file_padding": file_padding,
+                "truncated": truncation,
+            }
+            section_details.append(detail)
+
+            if size_of_raw_data and pointer_to_raw_data < file_size:
+                clipped_end = min(raw_end, file_size)
+                if clipped_end > pointer_to_raw_data:
+                    physical_segments.append(
+                        make_interval(
+                            detail["name"],
+                            "section",
+                            "physical",
+                            "file",
+                            pointer_to_raw_data,
+                            clipped_end,
+                            "sections[{}].PointerToRawData + "
+                            "sections[{}].SizeOfRawData".format(index, index),
+                            "Raw bytes for section {} occupy file offsets "
+                            "0x{:X}..0x{:X}; 0x{:X} of those bytes are not "
+                            "mapped because SizeOfRawData exceeds "
+                            "Misc_VirtualSize.".format(
+                                detail["name"],
+                                pointer_to_raw_data,
+                                clipped_end,
+                                file_padding,
+                            ),
+                            file_start=pointer_to_raw_data,
+                            file_end=raw_end,
+                            mapped_start=mapped_address,
+                            mapped_end=mapped_address + mapped_size,
+                            zero_filled=zero_filled,
+                            file_padding=file_padding,
+                            truncated=truncation,
+                            fields=detail,
+                        )
+                    )
+
+            if mapped_size:
+                mapped_segments.append(
+                    make_interval(
+                        detail["name"],
+                        "section",
+                        "mapped",
+                        "rva",
+                        detail["mapped_address"],
+                        detail["mapped_end"],
+                        "sections[{}].VirtualAddress + "
+                        "(sections[{}].Misc_VirtualSize if non-zero else "
+                        "sections[{}].SizeOfRawData)".format(index, index, index),
+                        "Section {} is mapped at RVAs 0x{:X}..0x{:X}; "
+                        "0x{:X} bytes are zero-filled BSS and 0x{:X} raw "
+                        "file bytes are file-alignment padding.".format(
+                            detail["name"],
+                            detail["mapped_address"],
+                            detail["mapped_end"],
+                            zero_filled,
+                            file_padding,
+                        ),
+                        file_start=pointer_to_raw_data,
+                        file_end=raw_end,
+                        mapped_start=detail["mapped_address"],
+                        mapped_end=detail["mapped_end"],
+                        zero_filled=zero_filled,
+                        file_padding=file_padding,
+                        truncated=truncation,
+                        fields=detail,
+                    )
+                )
+
+        data_directories = getattr(self.OPTIONAL_HEADER, "DATA_DIRECTORY", None) or []
+
+        if len(data_directories) > 4:
+            certificate = data_directories[4]
+            certificate_size = int(getattr(certificate, "Size", 0) or 0)
+            certificate_offset = int(
+                getattr(certificate, "VirtualAddress", 0) or 0
+            )
+            if certificate_size and certificate_offset < file_size:
+                clipped_end = min(certificate_offset + certificate_size, file_size)
+                if clipped_end > certificate_offset:
+                    physical_segments.append(
+                        make_interval(
+                            "certificate-table",
+                            "security",
+                            "physical",
+                            "file",
+                            certificate_offset,
+                            clipped_end,
+                            "OPTIONAL_HEADER.DATA_DIRECTORY[4].VirtualAddress "
+                            "(file offset) + "
+                            "OPTIONAL_HEADER.DATA_DIRECTORY[4].Size",
+                            "The Authenticode certificate table is a file-offset "
+                            "range, not an RVA range, and is part of the "
+                            "physical PE artifact.",
+                            file_start=certificate_offset,
+                            file_end=certificate_offset + certificate_size,
+                            truncated=certificate_offset + certificate_size
+                            > file_size,
+                        )
+                    )
+
+        for index, directory in enumerate(data_directories):
+            if index == 4:
+                continue
+            directory_size = int(getattr(directory, "Size", 0) or 0)
+            directory_rva = int(getattr(directory, "VirtualAddress", 0) or 0)
+            if not directory_size or not directory_rva:
+                continue
+            try:
+                directory_offset = self.get_offset_from_rva(directory_rva)
+            except PEFormatError:
+                continue
+            if directory_offset is None or directory_offset >= file_size:
+                continue
+            clipped_end = min(directory_offset + directory_size, file_size)
+            if clipped_end <= directory_offset:
+                continue
+            covered = any(
+                segment["start"] <= directory_offset
+                and clipped_end <= segment["end"]
+                for segment in physical_segments
+                if segment["kind"] in ("headers", "section")
+            )
+            if covered:
+                continue
+            physical_segments.append(
+                make_interval(
+                    "data-directory[{}]".format(index),
+                    "directory",
+                    "physical",
+                    "file",
+                    directory_offset,
+                    clipped_end,
+                    "OPTIONAL_HEADER.DATA_DIRECTORY[{}].VirtualAddress mapped "
+                    "through sections[] plus OPTIONAL_HEADER.DATA_DIRECTORY[{}]"
+                    ".Size".format(index, index),
+                    "A data directory points outside the declared header and "
+                    "section raw ranges, so its file bytes are included in the "
+                    "physical region.",
+                    file_start=directory_offset,
+                    file_end=directory_offset + directory_size,
+                    truncated=directory_offset + directory_size > file_size,
+                )
+            )
+
+        physical_segments.sort(key=lambda item: (item["start"], item["end"]))
+        physical_end = min(
+            max([segment["end"] for segment in physical_segments] + [0]),
+            file_size,
+        )
+        mapped_segments.sort(key=lambda item: (item["start"], item["end"]))
+
+        declared_image_size = int(
+            getattr(self.OPTIONAL_HEADER, "SizeOfImage", 0) or 0
+        )
+        image_base = int(getattr(self.OPTIONAL_HEADER, "ImageBase", 0) or 0)
+        mapped_content_end = max(
+            [segment["end"] for segment in mapped_segments] + [header_end, 0]
+        )
+        if section_alignment > 0:
+            aligned_content_end = (
+                (mapped_content_end + section_alignment - 1) // section_alignment
+            ) * section_alignment
+        else:
+            aligned_content_end = mapped_content_end
+        mapped_end = max(declared_image_size, mapped_content_end, aligned_content_end)
+
+        def find_gaps(segments, start, end, view, group, source, description):
+            gaps = []
+            cursor = start
+            for segment in segments:
+                segment_start = max(start, segment["start"])
+                segment_end = min(end, segment["end"])
+                if segment_end <= segment_start:
+                    continue
+                if segment_start > cursor:
+                    gaps.append(
+                        make_interval(
+                            "gap",
+                            "gap",
+                            group,
+                            view,
+                            cursor,
+                            segment_start,
+                            source,
+                            description,
+                        )
+                    )
+                cursor = max(cursor, segment_end)
+            if cursor < end:
+                gaps.append(
+                    make_interval(
+                        "gap",
+                        "gap",
+                        group,
+                        view,
+                        cursor,
+                        end,
+                        source,
+                        description,
+                    )
+                )
+            return gaps
+
+        physical_gaps = find_gaps(
+            physical_segments,
+            0,
+            physical_end,
+            "file",
+            "physical",
+            "Bytes between declared physical intervals; not referenced by "
+            "OPTIONAL_HEADER.SizeOfHeaders, sections[].PointerToRawData, "
+            "sections[].SizeOfRawData, or DATA_DIRECTORY offsets",
+            "Unreferenced bytes inside the physical PE region; they remain part "
+            "of the contiguous file artifact.",
+        )
+        mapped_gaps = find_gaps(
+            mapped_segments,
+            0,
+            mapped_end,
+            "rva",
+            "mapped",
+            "SectionAlignment padding or SizeOfImage rounding; these RVAs "
+            "have no corresponding file bytes or are zero-filled by the loader",
+            "Gap in the load span; it is a memory-view interval, not file data.",
+        )
+
+        physical_group = ForensicIntervalGroup(
+            name="physical",
+            view="file",
+            start=0,
+            end=physical_end,
+            size=physical_end,
+            segments=physical_segments,
+            gaps=physical_gaps,
+            source="max end over OPTIONAL_HEADER.SizeOfHeaders, "
+            "sections[].PointerToRawData + sections[].SizeOfRawData, "
+            "OPTIONAL_HEADER.DATA_DIRECTORY[4].VirtualAddress + Size, and "
+            "data directories that resolve outside headers and sections",
+            description="Contiguous file bytes belonging to the PE structures. "
+            "Preserve this range from the file view.",
+        )
+        mapped_group = ForensicIntervalGroup(
+            name="mapped",
+            view="rva",
+            start=0,
+            end=mapped_end,
+            size=mapped_end,
+            segments=mapped_segments,
+            gaps=mapped_gaps,
+            content_end=mapped_content_end,
+            size_of_image=declared_image_size,
+            alignment=section_alignment,
+            image_base=image_base,
+            virtual_start=image_base,
+            virtual_end=image_base + mapped_end,
+            source="OPTIONAL_HEADER.SizeOfImage as the declared load span, with "
+            "content from OPTIONAL_HEADER.SizeOfHeaders and "
+            "sections[].VirtualAddress + Misc_VirtualSize when non-zero, "
+            "otherwise sections[].VirtualAddress + SizeOfRawData",
+            description="RVAs covered by the loaded image. BSS and alignment "
+            "padding can extend past the physical file and must not be used as "
+            "a file extent.",
+        )
+
+        tail_start = min(physical_end, file_size)
+        tail_size = file_size - tail_start
+        tail_segments = []
+        if tail_size:
+            tail_segments.append(
+                make_interval(
+                    "trailing",
+                    "tail",
+                    "trailing",
+                    "file",
+                    tail_start,
+                    file_size,
+                    "len(PE.__data__) - physical.end; physical.end is derived "
+                    "from OPTIONAL_HEADER.SizeOfHeaders, section raw ranges, "
+                    "and data-directory file ranges",
+                    "File bytes after the last physical PE interval. They are "
+                    "not described by the loader and are not part of the loaded "
+                    "image.",
+                    file_start=tail_start,
+                    file_end=file_size,
+                )
+            )
+        trailing_group = ForensicIntervalGroup(
+            name="trailing",
+            view="file",
+            start=tail_start,
+            end=file_size,
+            size=tail_size,
+            segments=tail_segments,
+            gaps=[],
+            has_data=bool(tail_size),
+            source="len(PE.__data__) - physical.end",
+            description=(
+                "Bytes appended after the physical PE region; seal them "
+                "separately from the original artifact."
+                if tail_size
+                else "The file ends at the last physical PE interval; there is "
+                "no trailing segment."
+            ),
+        )
+
+        warnings = []
+        if declared_image_size and declared_image_size < mapped_content_end:
+            warnings.append(
+                ForensicWarning(
+                    code="SizeOfImageSmallerThanSections",
+                    message="OPTIONAL_HEADER.SizeOfImage is smaller than the "
+                    "section extents in the load view.",
+                    source="OPTIONAL_HEADER.SizeOfImage vs "
+                    "sections[].VirtualAddress + Misc_VirtualSize",
+                )
+            )
+        if declared_image_size > file_size:
+            warnings.append(
+                ForensicWarning(
+                    code="LoadSpanExceedsFile",
+                    message="OPTIONAL_HEADER.SizeOfImage extends 0x{:X} bytes "
+                    "past the end of the file. That interval is BSS, alignment "
+                    "padding, or truncation; it is not appended file data.".format(
+                        declared_image_size - file_size
+                    ),
+                    source="OPTIONAL_HEADER.SizeOfImage - len(PE.__data__)",
+                )
+            )
+        for detail in section_details:
+            if detail["truncated"]:
+                warnings.append(
+                    ForensicWarning(
+                        code="SectionRawDataTruncated",
+                        message="Section {} declares raw data through file "
+                        "offset 0x{:X}, past EOF; only 0x{:X} of 0x{:X} bytes "
+                        "are present.".format(
+                            detail["name"],
+                            detail["raw_end"],
+                            detail["raw_loaded"],
+                            detail["SizeOfRawData"],
+                        ),
+                        source="sections[{}].PointerToRawData + "
+                        "sections[{}].SizeOfRawData vs len(PE.__data__)".format(
+                            detail["index"], detail["index"]
+                        ),
+                    )
+                )
+        if tail_size:
+            warnings.append(
+                ForensicWarning(
+                    code="TrailingBytesPresent",
+                    message="0x{:X} file bytes follow the physical PE region "
+                    "and must not be counted as part of the loaded image.".format(
+                        tail_size
+                    ),
+                    source="len(PE.__data__) - physical.end",
+                )
+            )
+
+        recommendations = [
+            ForensicRecommendation(
+                id="preserve-physical-file-region",
+                action="Preserve file bytes [0x0, 0x{:X}) as the physical PE "
+                "artifact.".format(physical_end),
+                group="physical",
+                start=0,
+                end=physical_end,
+                source=physical_group["source"],
+                sources=[segment["source"] for segment in physical_segments]
+                + [gap["source"] for gap in physical_gaps],
+                reason="This range is bounded by declared header and section "
+                "file offsets plus security/data-directory file ranges. It "
+                "does not depend on SizeOfImage.",
+            ),
+            ForensicRecommendation(
+                id="report-load-span-separately",
+                action="Report RVAs [0x0, 0x{:X}) as the load span only and do "
+                "not use it to size the file.".format(mapped_end),
+                group="mapped",
+                start=0,
+                end=mapped_end,
+                source="OPTIONAL_HEADER.SizeOfImage (0x{:X}); "
+                "mapped.content_end = 0x{:X}".format(
+                    declared_image_size, mapped_content_end
+                ),
+                reason="The load span includes zero-filled BSS and "
+                "SectionAlignment padding. It can exceed the file or describe "
+                "bytes that do not exist in the file.",
+            ),
+        ]
+        if tail_size:
+            recommendations.append(
+                ForensicRecommendation(
+                    id="seal-trailing-bytes-separately",
+                    action="Seal file bytes [0x{:X}, 0x{:X}) as a separate "
+                    "trailing segment, not as part of the original PE.".format(
+                        tail_start, file_size
+                    ),
+                    group="trailing",
+                    start=tail_start,
+                    end=file_size,
+                    source=trailing_group["source"],
+                    reason="These bytes begin after the last physical PE "
+                    "interval and have no file-to-RVA mapping in the loaded "
+                    "image.",
+                )
+            )
+        else:
+            recommendations.append(
+                ForensicRecommendation(
+                    id="no-trailing-bytes",
+                    action="Do not create a trailing-material segment; the file "
+                    "ends at 0x{:X}.".format(file_size),
+                    group="trailing",
+                    start=file_size,
+                    end=file_size,
+                    source="len(PE.__data__) == physical.end",
+                    reason="No file bytes follow the last physical PE interval.",
+                )
+            )
+
+        return ForensicIntervalReport(
+            file_size=file_size,
+            header_end=header_end,
+            physical=physical_group,
+            mapped=mapped_group,
+            trailing=trailing_group,
+            recommendations=recommendations,
+            warnings=warnings,
+            physical_end=physical_end,
+            mapped_end=mapped_end,
+            mapped_content_end=mapped_content_end,
+            size_of_image=declared_image_size,
+            image_base=image_base,
+            tail_start=tail_start,
+            sources={
+                "file_size": "len(PE.__data__)",
+                "header_end": "OPTIONAL_HEADER.SizeOfHeaders with the header "
+                "table end as a lower bound",
+                "physical_end": "max end of physical segments",
+                "mapped_end": "max(OPTIONAL_HEADER.SizeOfImage, mapped "
+                "content end, SectionAlignment-rounded content end)",
+                "mapped_content_end": "max end of mapped segments",
+                "tail_start": "physical.end",
+            },
+        )
+
+    def get_forensic_report(self):
+        """Return a human-readable summary of :meth:`get_forensic_intervals`."""
+
+        intervals = self.get_forensic_intervals()
+        lines = [
+            "PE forensic intervals",
+            "File size: 0x{:X} ({} bytes)".format(
+                intervals["file_size"], intervals["file_size"]
+            ),
+            "",
+        ]
+
+        for key in ("physical", "mapped", "trailing"):
+            group = intervals[key]
+            lines.append(
+                "{} region ({} view): 0x{:X}..0x{:X} ({} bytes)".format(
+                    key.capitalize(),
+                    group["view"],
+                    group["start"],
+                    group["end"],
+                    group["size"],
+                )
+            )
+            lines.append("  source: {}".format(group["source"]))
+            for segment in group["segments"]:
+                lines.append(
+                    "  - {} ({}): 0x{:X}..0x{:X} ({} bytes)".format(
+                        segment["name"],
+                        segment["kind"],
+                        segment["start"],
+                        segment["end"],
+                        segment["size"],
+                    )
+                )
+                lines.append("    source: {}".format(segment["source"]))
+            for gap in group["gaps"]:
+                lines.append(
+                    "  - gap: 0x{:X}..0x{:X} ({} bytes)".format(
+                        gap["start"], gap["end"], gap["size"]
+                    )
+                )
+                lines.append("    source: {}".format(gap["source"]))
+            lines.append("")
+
+        lines.append("Preservation recommendations:")
+        for recommendation in intervals["recommendations"]:
+            lines.append("  - {}".format(recommendation["action"]))
+            lines.append("    source: {}".format(recommendation["source"]))
+            lines.append("    reason: {}".format(recommendation["reason"]))
+
+        if intervals["warnings"]:
+            lines.append("")
+            lines.append("Cross-view warnings:")
+            for warning in intervals["warnings"]:
+                lines.append("  - [{}] {}".format(warning["code"], warning["message"]))
+                lines.append("    source: {}".format(warning["source"]))
+
+        return "\n".join(lines)
+
+    @property
+    def forensic_intervals(self):
+        """Grouped forensic interval report for this PE."""
+
+        return self.get_forensic_intervals()
+
+    def get_forensic_regions(self):
+        """Alias for :meth:`get_forensic_intervals`."""
+
+        return self.get_forensic_intervals()
 
     def adjust_PointerToRawData(self, val):
         # The alignment factor (in bytes) that is used to align the raw data of sections in
