@@ -20,6 +20,14 @@ dfdatetime.cocoa\_time module
    :show-inheritance:
    :undoc-members:
 
+dfdatetime.clock\_calibration module
+------------------------------------
+
+.. automodule:: dfdatetime.clock_calibration
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 dfdatetime.decorators module
 ----------------------------
 
@@ -168,6 +176,14 @@ dfdatetime.systemtime module
 ----------------------------
 
 .. automodule:: dfdatetime.systemtime
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
+dfdatetime.time\_calibration module
+-----------------------------------
+
+.. automodule:: dfdatetime.time_calibration
    :members:
    :show-inheritance:
    :undoc-members:

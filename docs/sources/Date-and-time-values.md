@@ -415,6 +415,62 @@ An empty (or unset) SYSTEMTIME can be represented by 16x 0-byte values.
 
 * [MSDN: SYSTEMTIME](https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-systemtime)
 
+## Bounded clock calibration
+
+Exported timelines sometimes contain a long run of source clock readings that
+look regular but have only a small number of independently witnessed anchors.
+The `dfdatetime.time_calibration` module keeps that distinction explicit.
+
+The source clock model is affine and bounded:
+
+```text
+true_time = offset + rate * source_time
+```
+
+`SourceClockModel` bounds the offset and rate. Anchors add independently observed
+true times with an uncertainty, and each source record is reported as a closed
+interval of feasible true times. Intervals account for source-reading uncertainty
+and record-level true-time uncertainty.
+
+```python
+from dfdatetime import time_calibration as calibration
+
+model = calibration.SourceClockModel.FromPartsPerMillion(
+    rate=1, ppm=50, offset=0, offset_tolerance=2
+)
+result = calibration.BoundedClockCalibration(
+    clock_model=model,
+    records=[calibration.Record(source_time=500, identifier="record-500")],
+    anchors=[
+        calibration.Anchor(0, 100, identifier="anchor-0"),
+        calibration.Anchor(1000, 1100, identifier="anchor-1000"),
+    ],
+)
+
+intervals = result.GetFeasibleIntervals()
+evaluation = result.AddAnchor(
+    calibration.Anchor(2000, 2500, identifier="anchor-2000")
+)
+if not evaluation:
+    print(evaluation.conflict.record_group)
+
+report = result.CreateReport()
+print(report.ToText())
+report.Write("calibration-report.json", as_json=True)
+```
+
+When a new anchor is rejected, conflict detection finds a minimum-cardinality set
+of records whose observations cannot be made consistent with the prior model. The
+search considers accepted anchors and any source records that carry an independent
+`true_time` while being marked `is_anchor=False`. The search is exhaustive and is
+deliberately limited to toy-sized data sets; the limit
+is configurable with `max_conflict_records`. The report includes per-record feasible
+intervals, the rejected anchor, minimum conflicting groups, and typed evidence
+recommendations such as anchor provenance, anchor precision, an additional
+bracketing anchor, clock drift specification, or source record integrity. These
+recommendations are intended to help legal reviewers choose which time evidence to
+request, not to assert that any record is false.
+
 ## Time element strings
 
 ### ISO 8601 / RFC 3339

@@ -4,8 +4,9 @@ dfDateTime, or Digital Forensics date and time, provides date and time objects t
 preserve accuracy and precision.
 """
 
-# Imports for date time values factory.
+# Imports for date time values factory and calibration APIs.
 from dfdatetime import apfs_time
+from dfdatetime import clock_calibration
 from dfdatetime import cocoa_time
 from dfdatetime import delphi_date_time
 from dfdatetime import dotnet_datetime
@@ -19,6 +20,7 @@ from dfdatetime import posix_time
 from dfdatetime import rfc2579_date_time
 from dfdatetime import semantic_time
 from dfdatetime import systemtime
+from dfdatetime import time_calibration
 from dfdatetime import time_elements
 from dfdatetime import uuid_time
 from dfdatetime import webkit_time
