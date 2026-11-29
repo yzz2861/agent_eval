@@ -2,7 +2,7 @@
 
 from __future__ import absolute_import
 
-from .match import match
+from .match import match, match_all
 from .types import TYPES, Type
 
 # Expose supported matchers types
@@ -26,6 +26,25 @@ def guess(obj):
         TypeError: if obj is not a supported type.
     """
     return match(obj) if obj else None
+
+
+def guess_all(obj):
+    """
+    Infers every type matching the given input.
+
+    Unlike :func:`guess`, this does not stop at the first matcher, so callers
+    can see an ambiguous multi-hit instead of silently accepting list order.
+
+    Args:
+        obj: path to file, bytes or bytearray.
+
+    Returns:
+        Tuple of every matched type instance, possibly empty.
+
+    Raises:
+        TypeError: if obj is not a supported type.
+    """
+    return match_all(obj) if obj else ()
 
 
 def guess_mime(obj):

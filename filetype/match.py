@@ -36,6 +36,27 @@ def match(obj, matchers=TYPES):
     return None
 
 
+def match_all(obj, matchers=TYPES):
+    """
+    Matches the given input against every available matcher.
+
+    Unlike :func:`match`, this never short-circuits on the first hit, so the
+    result is an order-independent collection of every matching type.
+
+    Args:
+        obj: path to file, bytes or bytearray.
+
+    Returns:
+        Tuple of every matching Type instance, possibly empty.
+
+    Raises:
+        TypeError: if obj is not a supported type.
+    """
+    buf = get_bytes(obj)
+
+    return tuple(matcher for matcher in matchers if matcher.match(buf))
+
+
 def image_match(obj):
     """
     Matches the given input against the available

@@ -34,6 +34,80 @@ API
 
 See `annotated API reference`_.
 
+Declarative rule analysis
+-------------------------
+
+``filetype.analysis`` answers ambiguity questions before a real upload is
+inspected.  Rules are a finite union of branches.  Each branch combines
+fixed-offset byte assertions (with optional masks) and a length interval.
+There is no substring search and no arbitrary Python in a rule.
+
+.. code-block:: python
+
+    from filetype.analysis import analyze_pair, audit, route
+    from filetype.types import archive
+
+    pair = analyze_pair(archive.Zip(), archive.Epub())
+    pair.status             # 'intersects'
+    pair.witness            # shortest common byte string
+    pair.witness_length
+    pair.overlap_offsets    # offsets constrained by both rules
+    pair.b_subset_a         # every Epub match is also a Zip match
+    pair.verification       # witness fed through the real matchers
+
+``status`` is one of ``intersects``, ``disjoint`` or ``unprovable``.  A
+``disjoint`` result is a proof; ``unprovable`` is not a safe replacement for
+manual review.  ``witness`` is the shortest byte string found across every
+pair of alternatives.  When matcher objects are available, the witness is
+also executed through them and the result is kept in ``verification``.
+``a_subset_b`` and ``b_subset_a`` are proof flags: ``True`` is proven while
+``False`` means the opposite was not proven by this analysis.
+
+Custom declarative rule packs use the same subset:
+
+.. code-block:: python
+
+    from filetype.declarative import branch, byte, rule
+    from filetype.rules import register_rule
+
+    rule_pack = rule('custom', [branch(
+        byte(0, 0x99),
+        byte(1, 0x01, mask=0x0F),
+        min_length=4,
+        max_length=32,
+    )])
+    register_rule(CustomMatcher, rule_pack)
+
+``audit()`` returns all pairs, proven overlaps, proven disjoint pairs,
+unprovable pairs and the matchers that need human review.  ``Router`` uses the
+same analysis results for uploads.  It evaluates every matcher and never
+chooses ``TYPES[0]`` to hide a multi-hit: an ambiguous upload has
+``selected is None`` and keeps every hit in ``matches``.
+
+.. code-block:: python
+
+    from filetype.analysis import Router
+
+    router = Router(precompute=True)  # build the ambiguity matrix up front
+    report = router.audit()
+    result = router.route(upload_bytes)
+    if result.ambiguous:
+        handle_all(result.matches)  # ordering cannot resolve this
+
+Symbolic claims can be checked against a small exhaustive universe:
+
+.. code-block:: python
+
+    from filetype.analysis import exhaustive_verify
+    result = exhaustive_verify(rule_a, rule_b, max_length=3, bit_width=2)
+    result.ok, result.errors, result.common_witness
+
+Matchers that still require manual review are reported explicitly by
+``manual_review_rules()``.  They use adaptive parsing or unbounded search:
+APNG chunk walking; HEIC, AVIF, MP4 and MOV ISO-BMFF brand/length parsing;
+MKV and WebM DocType search; DOC, XLS and PPT OLE substring search; DOCX,
+XLSX and PPTX ZIP entry routing; and recursive Zstandard skippable frames.
+
 Examples
 --------
 
