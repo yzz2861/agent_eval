@@ -894,6 +894,7 @@ class ClrMetaDataTable(Generic[RowType]):
             self.rows.truncate(idx)
             return None
 
+        row._table = self
         row.setup_lazy_load(self._full_loader)
         offset = self.row_size * idx
         if len(self._table_data) < offset + self.row_size:
@@ -966,6 +967,10 @@ class ClrMetaDataTable(Generic[RowType]):
         for i, row in enumerate(self.rows):
             if row is None or getattr(row, "_data", b"") == b"":
                 continue
+
+            # Keep a back-reference so row-level, read-only views can find the
+            # owning metadata/PE without changing the table's public layout.
+            row._table = self
 
             next_row = None
             for candidate in self.rows[i + 1:]:

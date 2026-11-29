@@ -49,6 +49,7 @@ Everything is an object, and raw structure values are stored in an object's "str
 attribute.  The CLR directory entry object is accessible from the "net"
 attribute of a dnPE object.
 
+
 .. code-block:: python
 
     import dnfile
@@ -91,6 +92,45 @@ attribute of a dnPE object.
                 if entry.data:
                     # hash it and add the hash to the set
                     res_hash.add(hashlib.sha256(entry.data).hexdigest())
+
+
+Read-only CIL control flow
+--------------------------
+
+``dnfile`` can inspect method bodies without loading an assembly or executing
+IL.  Each MethodDef retains its raw body interval, even when that body fails
+integrity validation.  A malformed method is isolated from the others.
+
+.. code-block:: python
+
+    import dnfile
+
+    pe = dnfile.dnPE(FILEPATH)
+    for record in pe.net.iter_method_records():
+        if record.view is None:
+            continue
+        print(record.method_rid, record.byte_range, record.view.integrity_proven)
+        for violation in record.view.violations:
+            print(violation.kind, violation.edge, violation.raw_source_offset)
+
+Synthetic method body bytes can be parsed directly, which is useful for
+security tooling and tests:
+
+.. code-block:: python
+
+    view = dnfile.cil.parse_method_body(method_body_bytes, file_offset=0x400)
+    view.header.code_size
+    view.instructions[0].offset, view.instructions[0].raw_offset
+    view.branch_edges
+    view.exception_regions
+    view.integrity_proven
+
+The view decodes tiny and fat method headers, instruction boundaries, branch
+and switch targets, and small/fat exception handling clauses.  It validates
+branch targets, filter and finally terminators, and nesting of protected,
+handler, and filter intervals.  Unsupported instructions and malformed ranges
+make ``integrity_proven`` false while retaining partial instructions, the
+minimal reported violation edge, and raw file offsets for evidence.
 
 
 TODO

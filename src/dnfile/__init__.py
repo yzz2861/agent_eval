@@ -25,7 +25,7 @@ from typing import Dict, List, Optional
 from pefile import PE as _PE
 from pefile import DIRECTORY_ENTRY, MAX_SYMBOL_EXPORT_COUNT, Dump, Structure, DataContainer, PEFormatError
 
-from . import base, enums, errors, stream, resource
+from . import base, cil, enums, errors, stream, resource
 
 logger = logging.getLogger(__name__)
 CLR_METADATA_SIGNATURE = 0x424A5342
@@ -491,6 +491,10 @@ class ClrData(DataContainer):
         Given dnPE object, .NET header RVA and header size.
         Raises dnFormatError if problems parsing.
         """
+        # Keep the owning PE available for read-only views that are created on
+        # demand (for example CIL method bodies).  This does not retain or load
+        # the assembly itself.
+        self._pe = pe
         data = pe.get_data(rva, size)
 
         try:
@@ -548,6 +552,9 @@ class ClrData(DataContainer):
             elif isinstance(s, stream.MetaDataTables):
                 self.mdtables: stream.MetaDataTables = s
 
+        if self.mdtables is not None:
+            self.mdtables._clr_data = self
+
         if not lazy_load:
             self._init_resources(pe)
         else:
@@ -603,6 +610,46 @@ class ClrData(DataContainer):
                         pe.add_warning("CLR resource parse error for '{}' at 0x{:02x}: {}".format(rsrc.name, rsrc.rva, str(e)))
                     else:
                         pe.add_warning("CLR resource parse error for '{}': {}".format(rsrc.name, str(e)))
+
+    def iter_method_bodies(self, *, only_valid: bool = False):
+        """Yield read-only CIL views for this metadata's MethodDef rows."""
+        return cil.iter_method_bodies(self, only_valid=only_valid)
+
+    def iter_method_records(self, *, include_without_body: bool = True):
+        """Yield MethodDef-to-byte-range records, including failed methods."""
+        return cil.iter_method_records(self, include_without_body=include_without_body)
+
+    def get_method_body(self, method=None, *, rid: Optional[int] = None, strict: bool = False):
+        """Return a read-only CIL view for a MethodDefRow or row id."""
+        return cil.read_method_body(self, method, rid=rid, strict=strict)
+
+    @property
+    def method_bodies(self):
+        return tuple(self.iter_method_bodies())
+
+    @property
+    def method_body_records(self):
+        return tuple(self.iter_method_records())
+
+    @property
+    def method_body_extents(self):
+        return cil.method_extent_map(self)
+
+    @property
+    def method_body_map(self):
+        return cil.method_body_map(self)
+
+    @property
+    def method_extent_map(self):
+        return cil.method_extent_map(self)
+
+    @property
+    def method_body_by_token(self):
+        return cil.method_body_token_map(self)
+
+    @property
+    def method_extent_by_token(self):
+        return cil.method_extent_token_map(self)
 
 
 class ClrStreamFactory(object):
@@ -666,3 +713,26 @@ class ClrStreamFactory(object):
             return None
         else:
             return s
+
+
+# CIL inspection is intentionally read-only and can also be used on synthetic
+# method body bytes without constructing a PE object.
+CilControlFlowView = cil.CilControlFlowView
+CilEdge = cil.CilEdge
+CilExceptionRegion = cil.CilExceptionRegion
+CilInstruction = cil.CilInstruction
+CilMethodBody = cil.CilMethodBody
+CilMethodExtent = cil.CilMethodExtent
+CilMethodHeader = cil.CilMethodHeader
+CilMethodRecord = cil.CilMethodRecord
+CilViolation = cil.CilViolation
+CilIntegrityError = cil.CilIntegrityError
+BranchEdge = cil.BranchEdge
+ExceptionRegion = cil.ExceptionRegion
+Instruction = cil.Instruction
+MethodBody = cil.MethodBody
+MethodBodyExtent = cil.MethodBodyExtent
+MethodBodyView = cil.MethodBodyView
+parse_method_body = cil.parse_method_body
+read_method_body = cil.read_method_body
+validate_method_body = cil.validate_method_body

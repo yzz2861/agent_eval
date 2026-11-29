@@ -366,6 +366,28 @@ class MethodDefRow(MDTableRow):
         "ParamList_Index": ("ParamList", "Param"),
     }
 
+    def get_cil_body(self, *, strict: bool = False):
+        """Return a read-only CIL control-flow view for this method."""
+        from . import cil
+
+        table = getattr(self, "_table", None)
+        clr_data = getattr(table, "_clr_data", None)
+        if clr_data is None:
+            raise errors.dnFormatError("MethodDef row is not attached to parsed CLR data")
+        return cil.read_method_body(clr_data, self, strict=strict)
+
+    @property
+    def cil_body(self):
+        return self.get_cil_body()
+
+    @property
+    def control_flow(self):
+        return self.get_cil_body()
+
+    @property
+    def cil_extent(self):
+        return self.get_cil_body().extent
+
     def _compute_format(self):
         str_ind_size = checked_offset_format(self._str_offsz)
         blob_ind_size = checked_offset_format(self._blob_offsz)
