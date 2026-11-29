@@ -112,7 +112,7 @@ _OID_RE = re.compile(r'^\d+(\.\d+)*$')
 _SETUP_CLASSES = {}
 
 
-def load(encoded_data, strict=False):
+def load(encoded_data, strict=False, context=None):
     """
     Loads a BER/DER-encoded byte string and construct a universal object based
     on the tag value:
@@ -153,26 +153,211 @@ def load(encoded_data, strict=False):
         A boolean indicating if trailing data should be forbidden - if so, a
         ValueError will be raised when trailing data exists
 
+    :param context:
+        None or an InterpretationContext object that explicitly defines how
+        open-type fields (those controlled by an ObjectIdentifier) are to be
+        interpreted. The context is carried by the resulting object, all of
+        its lazily-parsed child objects and any copies of it.
+
     :raises:
         ValueError - when strict is True and trailing data is present
         ValueError - when the encoded value tag a tag other than listed above
         ValueError - when the ASN.1 header length is longer than the data
         TypeError - when encoded_data is not a byte string
+        TypeError - when context is not an InterpretationContext object
 
     :return:
         An instance of the one of the universal classes
     """
 
-    return Asn1Value.load(encoded_data, strict=strict)
+    return Asn1Value.load(encoded_data, strict=strict, context=context)
 
 
-def unpickle_helper(asn1crypto_cls, der_bytes):
+def unpickle_helper(asn1crypto_cls, der_bytes, context=None):
     """
     Helper function to integrate with pickle.
 
     Note that this must be an importable top-level function.
     """
-    return asn1crypto_cls.load(der_bytes)
+    return asn1crypto_cls.load(der_bytes, context=context)
+
+
+class UnknownOidError(ValueError):
+    """
+    Raised when an InterpretationContext does not contain a mapping for an
+    OID that controls an open-type field. This prevents unknown OIDs from
+    silently being interpreted as a default "safe" type such as Any.
+    """
+
+    pass
+
+
+class InterpretationContext(object):
+    """
+    An explicit, read-only interpretation context for open-type fields (those
+    declared via _oid_pair on a Sequence). The same encoded data may be
+    interpreted differently depending on the OID mapping in effect, so a
+    context freezes one mapping for one purpose and is carried by every
+    object it is applied to - including lazily-parsed child objects and copy
+    views - ensuring a reused object cache can never silently apply the
+    mapping from a previous case.
+
+    Once constructed, a context can not be modified. When a context is
+    applied, OIDs not present in its mapping raise UnknownOidError instead of
+    falling back to a default type. The original encoding is never altered.
+    """
+
+    # Class-level flag flipped to True per-instance at the end of __init__()
+    _frozen = False
+
+    def __init__(self, oid_specs, name=None):
+        """
+        :param oid_specs:
+            A dict mapping unicode string OID values (dotted integers) to
+            Asn1Value classes to use for decoding open-type fields. The dict
+            is copied and frozen - later changes to the dict passed in have
+            no effect on the context.
+
+        :param name:
+            None or a unicode string identifying the purpose of this mapping
+            (e.g. the case or profile it belongs to). Included in the
+            context identity and in error messages.
+
+        :raises:
+            TypeError - when oid_specs is not a dict, a value is not an
+                        Asn1Value subclass, or name is not a unicode string
+            ValueError - when an OID key is not a valid dotted integer string
+        """
+
+        if name is not None and not isinstance(name, str_cls):
+            raise TypeError(unwrap(
+                '''
+                name must be a unicode string, not %s
+                ''',
+                type_name(name)
+            ))
+
+        if not isinstance(oid_specs, dict):
+            raise TypeError(unwrap(
+                '''
+                oid_specs must be a dict, not %s
+                ''',
+                type_name(oid_specs)
+            ))
+
+        frozen_specs = {}
+        for oid, spec in oid_specs.items():
+            if not isinstance(oid, str_cls) or not _OID_RE.match(oid):
+                raise ValueError(unwrap(
+                    '''
+                    oid_specs keys must be unicode strings of dotted integers,
+                    not %s
+                    ''',
+                    repr(oid)
+                ))
+            if not isinstance(spec, type) or not issubclass(spec, Asn1Value):
+                raise TypeError(unwrap(
+                    '''
+                    oid_specs values must be Asn1Value classes, not %s
+                    ''',
+                    type_name(spec)
+                ))
+            frozen_specs[oid] = spec
+
+        self._name = name
+        self._oid_specs = frozen_specs
+        self._identity = (name, tuple(sorted(
+            (oid, '%s.%s' % (spec.__module__, spec.__name__))
+            for oid, spec in frozen_specs.items()
+        )))
+        self._frozen = True
+
+    def __setattr__(self, name, value):
+        if self._frozen:
+            raise AttributeError('InterpretationContext objects are read-only')
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name):
+        if self._frozen:
+            raise AttributeError('InterpretationContext objects are read-only')
+        object.__delattr__(self, name)
+
+    @property
+    def name(self):
+        """
+        The unicode string purpose label the context was created with, or None
+        """
+
+        return self._name
+
+    @property
+    def oid_specs(self):
+        """
+        A copy of the frozen dict mapping OID unicode strings to Asn1Value
+        classes. Mutating the returned dict does not affect the context.
+        """
+
+        return dict(self._oid_specs)
+
+    @property
+    def identity(self):
+        """
+        A hashable tuple uniquely identifying this mapping - the purpose name
+        plus a canonicalized form of the OID to spec mapping. Lazily-parsed
+        child objects and copy views all carry this same identity.
+        """
+
+        return self._identity
+
+    def __eq__(self, other):
+        if not isinstance(other, InterpretationContext):
+            return NotImplemented
+        return self._identity == other._identity
+
+    def __ne__(self, other):
+        equals = self.__eq__(other)
+        if equals is NotImplemented:
+            return equals
+        return not equals
+
+    def __hash__(self):
+        return hash(self._identity)
+
+    def __contains__(self, oid):
+        return oid in self._oid_specs
+
+    def __repr__(self):
+        return '<InterpretationContext name=%r oids=%s>' % (
+            self._name,
+            sorted(self._oid_specs.keys())
+        )
+
+    def spec_for(self, oid):
+        """
+        Returns the spec mapped to an OID, refusing to fall back to a default
+        "safe" type for unknown OIDs
+
+        :param oid:
+            A unicode string of the OID in dotted integer form
+
+        :raises:
+            UnknownOidError - when the OID is not defined in this context
+
+        :return:
+            The Asn1Value class the OID is mapped to
+        """
+
+        try:
+            return self._oid_specs[oid]
+        except KeyError:
+            raise UnknownOidError(unwrap(
+                '''
+                The OID %s is not defined in the interpretation context "%s"
+                and will not be interpreted using a default type
+                ''',
+                oid,
+                self._name if self._name is not None else '(unnamed)'
+            ))
 
 
 class Asn1Value(object):
@@ -213,8 +398,12 @@ class Asn1Value(object):
     # some classes since they utilize _bytes or _unicode
     _native = None
 
+    # None or an InterpretationContext object explicitly defining how
+    # open-type fields of this value are interpreted
+    _context = None
+
     @classmethod
-    def load(cls, encoded_data, strict=False, **kwargs):
+    def load(cls, encoded_data, strict=False, context=None, **kwargs):
         """
         Loads a BER/DER-encoded byte string using the current class as the spec
 
@@ -225,6 +414,17 @@ class Asn1Value(object):
             A boolean indicating if trailing data should be forbidden - if so, a
             ValueError will be raised when trailing data exists
 
+        :param context:
+            None or an InterpretationContext object that explicitly defines
+            how open-type fields (those controlled by an ObjectIdentifier)
+            are to be interpreted. The context is carried by the resulting
+            object, all of its lazily-parsed child objects and any copies
+            of it.
+
+        :raises:
+            TypeError - when encoded_data is not a byte string or context is
+                        not an InterpretationContext object
+
         :return:
             An instance of the current class
         """
@@ -232,12 +432,26 @@ class Asn1Value(object):
         if not isinstance(encoded_data, byte_cls):
             raise TypeError('encoded_data must be a byte string, not %s' % type_name(encoded_data))
 
+        if context is not None and not isinstance(context, InterpretationContext):
+            raise TypeError('context must be an InterpretationContext object, not %s' % type_name(context))
+
         spec = None
         if cls.tag is not None:
             spec = cls
 
         value, _ = _parse_build(encoded_data, spec=spec, spec_params=kwargs, strict=strict)
+        value._context = context
         return value
+
+    @property
+    def context(self):
+        """
+        The InterpretationContext this value is interpreted under, or None if
+        no explicit interpretation context has been applied. Useful to
+        determine which OID mapping a parsed object belongs to.
+        """
+
+        return self._context
 
     def __init__(self, explicit=None, implicit=None, no_explicit=False, tag_type=None, class_=None, tag=None,
                  optional=None, default=None, contents=None, method=None):
@@ -494,7 +708,7 @@ class Asn1Value(object):
         """
         Permits pickling Asn1Value objects using their DER representation.
         """
-        return unpickle_helper, (self.__class__, self.dump())
+        return unpickle_helper, (self.__class__, self.dump(), self._context)
 
     def _new_instance(self):
         """
@@ -606,6 +820,7 @@ class Asn1Value(object):
 
         self.contents = other.contents
         self._native = copy_func(other._native)
+        self._context = other._context
 
     def debug(self, nest_level=1):
         """
@@ -972,6 +1187,8 @@ class Any(Asn1Value):
                     spec=spec,
                     spec_params=passed_params
                 )
+                if self._context is not None:
+                    parsed_value._context = self._context
                 self._parsed = (parsed_value, spec, spec_params)
 
                 # Once we've parsed the Any value, clear any attributes from this object
@@ -1058,7 +1275,7 @@ class Choice(Asn1Value):
     _name_map = None
 
     @classmethod
-    def load(cls, encoded_data, strict=False, **kwargs):
+    def load(cls, encoded_data, strict=False, context=None, **kwargs):
         """
         Loads a BER/DER-encoded byte string using the current class as the spec
 
@@ -1069,6 +1286,11 @@ class Choice(Asn1Value):
             A boolean indicating if trailing data should be forbidden - if so, a
             ValueError will be raised when trailing data exists
 
+        :param context:
+            None or an InterpretationContext object that explicitly defines
+            how open-type fields (those controlled by an ObjectIdentifier)
+            are to be interpreted
+
         :return:
             A instance of the current class
         """
@@ -1076,7 +1298,11 @@ class Choice(Asn1Value):
         if not isinstance(encoded_data, byte_cls):
             raise TypeError('encoded_data must be a byte string, not %s' % type_name(encoded_data))
 
+        if context is not None and not isinstance(context, InterpretationContext):
+            raise TypeError('context must be an InterpretationContext object, not %s' % type_name(context))
+
         value, _ = _parse_build(encoded_data, spec=cls, spec_params=kwargs, strict=strict)
+        value._context = context
         return value
 
     def _setup(self):
@@ -2805,6 +3031,8 @@ class ParsableOctetString(Constructable, Castable, Primitive):
 
         if self._parsed is None or self._parsed[1:3] != (spec, spec_params):
             parsed_value, _ = _parse_build(self.__bytes__(), spec=spec, spec_params=spec_params)
+            if self._context is not None:
+                parsed_value._context = self._context
             self._parsed = (parsed_value, spec, spec_params)
         return self._parsed[0]
 
@@ -3379,6 +3607,11 @@ class Sequence(Asn1Value):
     # Predetermined field specs to optimize away calls to _determine_spec()
     _precomputed_specs = None
 
+    # A dict mapping a field index to a unicode string error message, used to
+    # cache interpretation failures from an InterpretationContext so that
+    # repeated access to the same field fails consistently
+    _spec_failures = None
+
     def __init__(self, value=None, default=None, **kwargs):
         """
         Allows setting field values before passing everything else along to
@@ -3502,6 +3735,8 @@ class Sequence(Asn1Value):
         child = self.children[index]
         if child.__class__ == tuple:
             child = self.children[index] = _build(*child)
+        if self._context is not None and child is not VOID and isinstance(child, Asn1Value):
+            child._context = self._context
         return child
 
     def __len__(self):
@@ -3776,7 +4011,21 @@ class Sequence(Asn1Value):
 
         elif self._oid_nums is not None and self._oid_nums[1] == index:
             oid = self._lazy_child(self._oid_nums[0]).native
-            if oid in self._oid_specs:
+            if self._context is not None:
+                # An explicit interpretation context is authoritative - its
+                # frozen mapping decides the spec, and unknown OIDs raise
+                # UnknownOidError instead of falling back to a default type
+                if self._spec_failures is not None and index in self._spec_failures:
+                    raise UnknownOidError(self._spec_failures[index])
+                try:
+                    spec_override = self._context.spec_for(oid)
+                except UnknownOidError as e:
+                    if self._spec_failures is None:
+                        self._spec_failures = {}
+                    self._spec_failures[index] = e.args[0]
+                    raise
+                value_spec = spec_override
+            elif oid in self._oid_specs:
                 spec_override = self._oid_specs[oid]
                 value_spec = spec_override
 
@@ -3985,6 +4234,8 @@ class Sequence(Asn1Value):
 
                 if recurse:
                     child = _build(*child)
+                    if self._context is not None and isinstance(child, Asn1Value):
+                        child._context = self._context
                     if isinstance(child, (Sequence, SequenceOf)):
                         child._parse_children(recurse=True)
 
@@ -4074,6 +4325,8 @@ class Sequence(Asn1Value):
                 for index, child in enumerate(self.children):
                     if child.__class__ == tuple:
                         child = _build(*child)
+                        if self._context is not None and isinstance(child, Asn1Value):
+                            child._context = self._context
                         self.children[index] = child
                     try:
                         name = self._fields[index][0]
@@ -4100,6 +4353,7 @@ class Sequence(Asn1Value):
         """
 
         super(Sequence, self)._copy(other, copy_func)
+        self._spec_failures = copy_func(other._spec_failures)
         if self.children is not None:
             self.children = []
             for child in other.children:
@@ -4278,6 +4532,8 @@ class SequenceOf(Asn1Value):
         if child.__class__ == tuple:
             child = _build(*child)
             self.children[index] = child
+        if self._context is not None and isinstance(child, Asn1Value):
+            child._context = self._context
         return child
 
     def _make_value(self, value):
@@ -4723,6 +4979,8 @@ class Set(Sequence):
 
                 if recurse:
                     child = _build(*child)
+                    if self._context is not None and isinstance(child, Asn1Value):
+                        child._context = self._context
                     if isinstance(child, (Sequence, SequenceOf)):
                         child._parse_children(recurse=True)
 
