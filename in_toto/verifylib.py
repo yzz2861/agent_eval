@@ -27,12 +27,18 @@
 
 import datetime
 import fnmatch
+import hashlib
 import logging
 import os
 
 import iso8601
 import securesystemslib.exceptions
 import securesystemslib.formats
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_pem_public_key,
+)
 from dateutil import tz
 from securesystemslib._gpg.exceptions import KeyExpirationError
 
@@ -399,13 +405,125 @@ def verify_metadata_signatures(metadata, keys_dict):
         metadata.verify_signature(verify_key)
 
 
-def verify_link_signature_thresholds(layout, steps_metadata):  # noqa: C901, PLR0912
+def _canonical_public_bytes(key):
+    """
+    <Purpose>
+      Extract the public key material of a verification key dictionary in a
+      canonical byte representation.
+
+      Legitimate encoding differences for the same key material are
+      normalized:
+      - hex-encoded material (e.g. ed25519) is decoded case-insensitively,
+      - PEM-encoded material (e.g. rsa, ecdsa) is parsed and re-serialized as
+        canonical DER (SubjectPublicKeyInfo), tolerating differences in line
+        wrapping, whitespace and armor (e.g. PKCS#1 vs. SPKI),
+      - material that can be parsed neither as hex nor as PEM (e.g. GPG key
+        material) is normalized by stripping all whitespace and lowercasing.
+
+    <Arguments>
+      key:
+              A public key dictionary, as found in a layout's key store.
+
+    <Returns>
+      Canonical bytes uniquely identifying the public key material.
+
+    """
+    public = (key.get("keyval") or {}).get("public") or ""
+
+    # Hex-encoded raw key material (e.g. ed25519)
+    try:
+        return bytes.fromhex(public)
+    except ValueError:
+        pass
+
+    # PEM-encoded key material (e.g. rsa, ecdsa)
+    try:
+        crypto_key = load_pem_public_key(public.encode("utf-8"))
+        return crypto_key.public_bytes(
+            Encoding.DER, PublicFormat.SubjectPublicKeyInfo
+        )
+    except ValueError:
+        pass
+
+    # Fallback for key material we cannot parse (e.g. GPG)
+    return "".join(public.split()).lower().encode("utf-8")
+
+
+def get_canonical_key_id(key):
+    """
+    <Purpose>
+      Compute a canonical identity for a verification key, derived from the
+      actual public key material rather than any registered keyid.
+
+      Two key dictionaries that carry the same public key material -- even
+      under different keyids or with legitimate encoding differences -- map
+      to the same canonical identity.
+
+    <Arguments>
+      key:
+              A public key dictionary, as found in a layout's key store.
+
+    <Returns>
+      A string that canonically identifies the public key material, of
+      the form '<keytype>:<sha256 of canonical key material>'.
+
+    """
+    keytype = key.get("keytype") or ""
+    digest = hashlib.sha256(_canonical_public_bytes(key)).hexdigest()
+    return keytype + ":" + digest
+
+
+def get_key_principal(key, keyid_principals=None):
+    """
+    <Purpose>
+      Resolve the authorization principal for a verification key.
+
+      An explicit, caller-provided principal mapping (`keyid_principals`)
+      takes precedence over the canonical public key material identity.
+      Principal identities are never derived from display names or other
+      unauthenticated key attributes.
+
+    <Arguments>
+      key:
+              A public key dictionary, as found in a layout's key store.
+
+      keyid_principals (optional):
+              A dictionary mapping keyids to caller-defined principal
+              identifiers, to explicitly express which registered keys belong
+              to the same (or different) authorization principals.
+
+    <Returns>
+      A string identifying the authorization principal of the key.
+
+    """
+    keyid = key.get("keyid")
+    if keyid_principals and keyid in keyid_principals:
+        return "explicit:" + str(keyid_principals[keyid])
+    return "key:" + get_canonical_key_id(key)
+
+
+def verify_link_signature_thresholds(  # noqa: C901, PLR0912
+    layout, steps_metadata, keyid_principals=None
+):
     """
     <Purpose>
       Verify that for each step of the layout there are at least `threshold`
-      links metadata, signed by different authorized functionaries and return the
-      verified link metadata dictionary containing only authorized links metadata
-      whose signatures were successfully verified.
+      links metadata, signed by independent authorized functionaries and
+      return the verified link metadata dictionary containing only
+      authorized links metadata whose signatures were successfully verified.
+
+      Functionary independence is assessed by authorization principal, not
+      by keyid: multiple registrations of the same public key material
+      under different keyids resolve to the same principal (see
+      `get_canonical_key_id`) and hence count only once towards the
+      threshold. Callers may pass `keyid_principals` to explicitly override
+      which registered keys belong to the same (or different) principals.
+
+      For reporting, three counts are tracked separately per step:
+      - the number of valid cryptographic signatures,
+      - the number of distinct registered key identities (keyids),
+      - the number of independent authorization principals.
+      Only the last one is compared against the step threshold.
 
       NOTE: If the layout's key store (`layout.keys`) lists a (master) key `K`,
       with a subkey `K'`, then `K'` is authorized implicitly, to sign any link
@@ -427,11 +545,19 @@ def verify_link_signature_thresholds(layout, steps_metadata):  # noqa: C901, PLR
                 }, ...
               }
 
+      keyid_principals (optional):
+              A dictionary mapping keyids to caller-defined principal
+              identifiers, to explicitly express which registered keys
+              belong to the same (or different) authorization principals.
+              Keys absent from the mapping are identified by their
+              canonical public key material.
+
     <Exceptions>
       ThresholdVerificationError
               If any of the steps of the passed layout does not have enough
-              (`step.threshold`) links signed by different authorized
-              functionaries.
+              (`step.threshold`) links signed by independent authorized
+              functionaries. The error report retains the provenance of
+              each keyid and the unmet independence requirement.
 
     <Returns>
       A steps_metadata containing only links with valid signatures created by
@@ -465,6 +591,11 @@ def verify_link_signature_thresholds(layout, steps_metadata):  # noqa: C901, PLR
         verified_key_link_dict = {}
         # List of used keyids
         used_main_keyids = []
+        # Number of valid cryptographic signatures on links of this step
+        valid_signature_cnt = 0
+        # Provenance of each validly signing keyid, for rejection reports:
+        # (link keyid, registered keyid, authorization principal)
+        keyid_provenance = []
 
         # Do per step link threshold verification
         for link_keyid, link in steps_metadata.get(step.name, {}).items():
@@ -531,23 +662,57 @@ def verify_link_signature_thresholds(layout, steps_metadata):  # noqa: C901, PLR
                 )
 
             used_main_keyids.append(verification_key["keyid"])
+            valid_signature_cnt += 1
+            keyid_provenance.append(
+                (
+                    link_keyid,
+                    verification_key["keyid"],
+                    get_key_principal(verification_key, keyid_principals),
+                )
+            )
 
             # Keep only links with valid and authorized signature
             verified_key_link_dict[link_keyid] = link
 
-        # For each step, verify that we have enough validly signed links from
-        # distinct authorized functionaries. Links signed by different subkeys of
-        # the same main key are counted only once towards the threshold.
-        valid_authorized_links_cnt = len(set(used_main_keyids))
-        # TODO: To guarantee that links are signed by different functionaries
-        # we rely on the layout to not carry duplicate verification keys under
-        # different dictionary keys, e.g. {keyid1: KEY1, keyid2: KEY1}
-        # Maybe we should add such a check to the layout validation? Or here?
-        if valid_authorized_links_cnt < step.threshold:
+        # For each step, verify that we have enough validly signed links
+        # from independent authorized functionaries. Links signed by
+        # different subkeys of the same main key, or by keys whose public
+        # key material is registered multiple times under different keyids,
+        # belong to the same authorization principal and are counted only
+        # once towards the threshold.
+        registered_keyid_cnt = len(set(used_main_keyids))
+        independent_principals = {
+            principal for _, _, principal in keyid_provenance
+        }
+        independent_principal_cnt = len(independent_principals)
+
+        LOG.info(
+            "Step '%s' has '%s' validly signed link(s) from '%s'"
+            " registered key(s) and '%s' independent authorization"
+            " principal(s) (threshold: '%s').",
+            step.name,
+            valid_signature_cnt,
+            registered_keyid_cnt,
+            independent_principal_cnt,
+            step.threshold,
+        )
+
+        if independent_principal_cnt < step.threshold:
+            provenance_report = "; ".join(
+                f"keyid '{link_keyid}' (registered key '{registered_keyid}',"
+                f" principal '{principal}')"
+                for link_keyid, registered_keyid, principal
+                in keyid_provenance
+            )
             raise ThresholdVerificationError(
-                f"Step '{step.name}' requires at least '{step.threshold}' links"
-                " validly signed by different authorized functionaries. Only"
-                f" found '{valid_authorized_links_cnt}'"
+                f"Step '{step.name}' requires at least '{step.threshold}'"
+                " links validly signed by independent authorized"
+                f" functionaries. Found '{valid_signature_cnt}' valid"
+                f" signature(s) from '{registered_keyid_cnt}' registered"
+                f" key(s), but only '{independent_principal_cnt}'"
+                " independent authorization principal(s), which does not"
+                " meet the independence requirement. Provenance of validly"
+                f" signing keyids: {provenance_report or 'none'}"
             )
 
         # Add all good links of this step to the dictionary of links of all steps
@@ -1324,7 +1489,11 @@ def reduce_chain_links(chain_link_dict):
 
 
 def verify_sublayouts(
-    layout, steps_metadata, superlayout_link_dir_path, inspect_timeout
+    layout,
+    steps_metadata,
+    superlayout_link_dir_path,
+    inspect_timeout,
+    keyid_principals=None,
 ):
     """
     <Purpose>
@@ -1357,6 +1526,10 @@ def verify_sublayouts(
       inspect_timeout:
               Integer value that is the number of seconds to pass to the run
               command to timeout the subprocess within.
+
+      keyid_principals (optional):
+              A dictionary mapping keyids to caller-defined principal
+              identifiers, passed on to recursive sublayout verification.
 
     <Exceptions>
       raises an Exception if verification of the delegated step fails.
@@ -1413,6 +1586,7 @@ def verify_sublayouts(
                     link_dir_path=sublayout_link_dir_path,
                     step_name=step_name,
                     inspect_timeout=inspect_timeout,
+                    keyid_principals=keyid_principals,
                 )
 
                 # Replace the layout object with the link object returned
@@ -1489,6 +1663,7 @@ def in_toto_verify(  # noqa: PLR0913, PLR0917, RUF100
     step_name="",
     persist_inspection_links=True,
     inspect_timeout=in_toto.settings.LINK_CMD_EXEC_TIMEOUT,
+    keyid_principals=None,
 ):
     """Performs complete in-toto supply chain verification for a final product.
 
@@ -1547,6 +1722,13 @@ def in_toto_verify(  # noqa: PLR0913, PLR0917, RUF100
           in_toto.settings.LINK_CMD_EXEC_TIMEOUT in seconds which ends up timing
           out the run command subprocess if it runs over.
 
+      keyid_principals (optional): A dictionary mapping keyids to
+          caller-defined principal identifiers, to explicitly express which
+          registered keys belong to the same (or different) authorization
+          principals when aggregating step signature thresholds. Keys absent
+          from the mapping are identified by their canonical public key
+          material.
+
     Raises:
       securesystemslib.exceptions.FormatError: Passed parameters are malformed.
 
@@ -1601,11 +1783,17 @@ def in_toto_verify(  # noqa: PLR0913, PLR0917, RUF100
     steps_metadata = load_links_for_layout(layout, link_dir_path)
 
     LOG.info("Verifying link metadata signatures...")
-    steps_metadata = verify_link_signature_thresholds(layout, steps_metadata)
+    steps_metadata = verify_link_signature_thresholds(
+        layout, steps_metadata, keyid_principals
+    )
 
     LOG.info("Verifying sublayouts...")
     chain_link_dict = verify_sublayouts(
-        layout, steps_metadata, link_dir_path, inspect_timeout
+        layout,
+        steps_metadata,
+        link_dir_path,
+        inspect_timeout,
+        keyid_principals=keyid_principals,
     )
 
     LOG.info("Verifying alignment of reported commands...")

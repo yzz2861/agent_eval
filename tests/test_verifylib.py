@@ -25,6 +25,7 @@ import os
 import shlex
 import shutil
 import tempfile
+import textwrap
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -55,6 +56,8 @@ from in_toto.models.metadata import Metablock
 from in_toto.rulelib import unpack_rule
 from in_toto.verifylib import (
     _raise_on_bad_retval,
+    get_canonical_key_id,
+    get_key_principal,
     get_summary_link,
     in_toto_verify,
     load_links_for_layout,
@@ -1344,6 +1347,307 @@ class TestInTotoVerifyThresholds(unittest.TestCase):
         }
 
         verify_threshold_constraints(layout, chain_link_dict)
+
+
+class TestVerifyLinkSignatureThresholdsPrincipals(unittest.TestCase):
+    """Test principal-based threshold aggregation in
+    verifylib.verify_link_signature_thresholds.
+
+    The same public key material registered under multiple keyids must
+    count as a single independent authorization principal.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        """Load test keys from demo files."""
+        cls.alice = SignerStore.rsa
+        cls.alice_pubkey = SignerStore.rsa_pub
+        cls.alice_keyid = cls.alice_pubkey["keyid"]
+
+        cls.bob = SignerStore.ecdsa
+        cls.bob_pubkey = SignerStore.ecdsa_pub
+        cls.bob_keyid = cls.bob_pubkey["keyid"]
+
+        cls.name = "test"
+        # A second keyid under which alice's public key is registered again
+        cls.alice_dup_keyid = "a" * 64
+
+    @staticmethod
+    def _duplicate_key(key, keyid):
+        """Return a copy of the passed key dict under a different keyid."""
+        duplicate = copy.deepcopy(key)
+        duplicate["keyid"] = keyid
+        return duplicate
+
+    def _signed_metadata(self, signer, signature_keyid, payload=None):
+        """Return metadata signed by signer, with the signature keyid
+        rewritten to the passed (registered) keyid."""
+        metadata = Metablock(signed=payload or Link(name=self.name))
+        metadata.create_signature(signer)
+        for signature in metadata.signatures:
+            signature["keyid"] = signature_keyid
+        return metadata
+
+    def _duplicate_registration_layout(self, duplicate_pubkey=None):
+        """Return a layout that registers alice's public key twice, under
+        two different keyids, with a step threshold of 2."""
+        if duplicate_pubkey is None:
+            duplicate_pubkey = self._duplicate_key(
+                self.alice_pubkey, self.alice_dup_keyid
+            )
+        return Layout(
+            keys={
+                self.alice_keyid: self.alice_pubkey,
+                self.alice_dup_keyid: duplicate_pubkey,
+            },
+            steps=[
+                Step(
+                    name=self.name,
+                    pubkeys=[self.alice_keyid, self.alice_dup_keyid],
+                    threshold=2,
+                )
+            ],
+        )
+
+    def _duplicate_registration_links(self, payload=None):
+        """Return links for both registrations of alice's key, each
+        validly signed with alice's (single) private key."""
+        return {
+            self.name: {
+                self.alice_keyid: self._signed_metadata(
+                    self.alice, self.alice_keyid, payload
+                ),
+                self.alice_dup_keyid: self._signed_metadata(
+                    self.alice, self.alice_dup_keyid, payload
+                ),
+            }
+        }
+
+    def test_canonical_key_id_normalizes_encoding(self):
+        """Same key material maps to the same canonical identity despite
+        legitimate encoding differences."""
+        # PEM re-wrapped at a different line length
+        pem_lines = self.alice_pubkey["keyval"]["public"].splitlines()
+        rewrapped_pem = (
+            pem_lines[0]
+            + "\n"
+            + "\n".join(textwrap.wrap("".join(pem_lines[1:-1]), 40))
+            + "\n"
+            + pem_lines[-1]
+            + "\n"
+        )
+        rewrapped_key = self._duplicate_key(
+            self.alice_pubkey, self.alice_dup_keyid
+        )
+        rewrapped_key["keyval"]["public"] = rewrapped_pem
+        self.assertEqual(
+            get_canonical_key_id(self.alice_pubkey),
+            get_canonical_key_id(rewrapped_key),
+        )
+
+        # Hex-encoded key material with different case
+        ed25519_key = SignerStore.ed25519_pub
+        uppercased_key = self._duplicate_key(ed25519_key, "b" * 64)
+        uppercased_key["keyval"]["public"] = uppercased_key["keyval"][
+            "public"
+        ].upper()
+        self.assertEqual(
+            get_canonical_key_id(ed25519_key),
+            get_canonical_key_id(uppercased_key),
+        )
+
+        # Different key material maps to different canonical identities
+        self.assertNotEqual(
+            get_canonical_key_id(self.alice_pubkey),
+            get_canonical_key_id(self.bob_pubkey),
+        )
+
+    def test_get_key_principal_explicit_mapping(self):
+        """Explicit caller-provided principal mapping takes precedence
+        over the canonical key material identity."""
+        self.assertEqual(
+            get_key_principal(
+                self.alice_pubkey, {self.alice_keyid: "alice"}
+            ),
+            "explicit:alice",
+        )
+        self.assertEqual(
+            get_key_principal(self.alice_pubkey),
+            "key:" + get_canonical_key_id(self.alice_pubkey),
+        )
+
+    def test_thresholds_fail_with_duplicate_key_registration(self):
+        """The same public key registered under two keyids does not
+        satisfy a threshold of 2 independent functionaries."""
+        layout = self._duplicate_registration_layout()
+        chain_link_dict = self._duplicate_registration_links()
+
+        with self.assertRaises(ThresholdVerificationError) as ctx:
+            verify_link_signature_thresholds(layout, chain_link_dict)
+
+        message = str(ctx.exception)
+        # The report separates cryptographic signatures, registered
+        # identities and independent authorization principals ...
+        self.assertIn("'2' valid signature(s)", message)
+        self.assertIn("'2' registered key(s)", message)
+        self.assertIn("'1' independent authorization principal(s)", message)
+        # ... and retains the provenance of each keyid
+        self.assertIn(self.alice_keyid, message)
+        self.assertIn(self.alice_dup_keyid, message)
+
+    def test_thresholds_fail_with_rewrapped_duplicate_key(self):
+        """A duplicate registration with a re-encoded (but equal) public
+        key is still a single principal."""
+        pem_lines = self.alice_pubkey["keyval"]["public"].splitlines()
+        rewrapped_pem = (
+            pem_lines[0]
+            + "\n"
+            + "\n".join(textwrap.wrap("".join(pem_lines[1:-1]), 40))
+            + "\n"
+            + pem_lines[-1]
+            + "\n"
+        )
+        duplicate_pubkey = self._duplicate_key(
+            self.alice_pubkey, self.alice_dup_keyid
+        )
+        duplicate_pubkey["keyval"]["public"] = rewrapped_pem
+
+        layout = self._duplicate_registration_layout(duplicate_pubkey)
+        chain_link_dict = self._duplicate_registration_links()
+
+        with self.assertRaises(ThresholdVerificationError):
+            verify_link_signature_thresholds(layout, chain_link_dict)
+
+    def test_thresholds_pass_with_distinct_signers(self):
+        """Genuinely different signers satisfy the threshold."""
+        layout = Layout(
+            keys={
+                self.alice_keyid: self.alice_pubkey,
+                self.bob_keyid: self.bob_pubkey,
+            },
+            steps=[
+                Step(
+                    name=self.name,
+                    pubkeys=[self.alice_keyid, self.bob_keyid],
+                    threshold=2,
+                )
+            ],
+        )
+        chain_link_dict = {
+            self.name: {
+                self.alice_keyid: self._signed_metadata(
+                    self.alice, self.alice_keyid
+                ),
+                self.bob_keyid: self._signed_metadata(
+                    self.bob, self.bob_keyid
+                ),
+            }
+        }
+
+        returned = verify_link_signature_thresholds(layout, chain_link_dict)
+        self.assertDictEqual(returned, chain_link_dict)
+
+    def test_thresholds_explicit_principal_mapping_merges_keys(self):
+        """Caller-provided principal relationships may declare two
+        distinct keys as the same principal."""
+        layout = Layout(
+            keys={
+                self.alice_keyid: self.alice_pubkey,
+                self.bob_keyid: self.bob_pubkey,
+            },
+            steps=[
+                Step(
+                    name=self.name,
+                    pubkeys=[self.alice_keyid, self.bob_keyid],
+                    threshold=2,
+                )
+            ],
+        )
+        chain_link_dict = {
+            self.name: {
+                self.alice_keyid: self._signed_metadata(
+                    self.alice, self.alice_keyid
+                ),
+                self.bob_keyid: self._signed_metadata(
+                    self.bob, self.bob_keyid
+                ),
+            }
+        }
+        keyid_principals = {
+            self.alice_keyid: "release-manager",
+            self.bob_keyid: "release-manager",
+        }
+
+        with self.assertRaises(ThresholdVerificationError) as ctx:
+            verify_link_signature_thresholds(
+                layout, chain_link_dict, keyid_principals
+            )
+        self.assertIn(
+            "'1' independent authorization principal(s)",
+            str(ctx.exception),
+        )
+
+    def test_thresholds_explicit_principal_mapping_overrides_material(self):
+        """Caller-provided principal relationships may declare duplicate
+        registrations of the same key as distinct principals."""
+        layout = self._duplicate_registration_layout()
+        chain_link_dict = self._duplicate_registration_links()
+        keyid_principals = {
+            self.alice_keyid: "alice-primary",
+            self.alice_dup_keyid: "alice-backup",
+        }
+
+        returned = verify_link_signature_thresholds(
+            layout, chain_link_dict, keyid_principals
+        )
+        self.assertDictEqual(returned, chain_link_dict)
+
+    def test_thresholds_fail_with_duplicate_key_registration_sublayout(self):
+        """Duplicate key registration does not satisfy the threshold for
+        a reused sublayout either."""
+        layout = self._duplicate_registration_layout()
+        sublayout_payload = Layout(steps=[Step(name="sub-step")])
+        chain_link_dict = self._duplicate_registration_links(
+            payload=sublayout_payload
+        )
+
+        with self.assertRaises(ThresholdVerificationError) as ctx:
+            verify_link_signature_thresholds(layout, chain_link_dict)
+        self.assertIn(
+            "'1' independent authorization principal(s)",
+            str(ctx.exception),
+        )
+
+    def test_thresholds_pass_with_distinct_signers_sublayout(self):
+        """A reused sublayout signed by genuinely different signers
+        satisfies the threshold."""
+        layout = Layout(
+            keys={
+                self.alice_keyid: self.alice_pubkey,
+                self.bob_keyid: self.bob_pubkey,
+            },
+            steps=[
+                Step(
+                    name=self.name,
+                    pubkeys=[self.alice_keyid, self.bob_keyid],
+                    threshold=2,
+                )
+            ],
+        )
+        sublayout_payload = Layout(steps=[Step(name="sub-step")])
+        chain_link_dict = {
+            self.name: {
+                self.alice_keyid: self._signed_metadata(
+                    self.alice, self.alice_keyid, sublayout_payload
+                ),
+                self.bob_keyid: self._signed_metadata(
+                    self.bob, self.bob_keyid, sublayout_payload
+                ),
+            }
+        }
+
+        returned = verify_link_signature_thresholds(layout, chain_link_dict)
+        self.assertDictEqual(returned, chain_link_dict)
 
 
 @unittest.skipIf(not have_gpg(), "gpg not found")
