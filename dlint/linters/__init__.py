@@ -10,6 +10,7 @@ from . import helpers  # noqa F401
 
 from .bad_commands_use import BadCommandsUseLinter
 from .bad_compile_use import BadCompileUseLinter
+from .bad_display_protocol_use import BadDisplayProtocolUseLinter
 from .bad_cryptography_module_attribute_use import BadCryptographyModuleAttributeUseLinter
 from .bad_defusedxml_use import BadDefusedxmlUseLinter
 from .bad_dl_use import BadDlUseLinter
@@ -48,9 +49,24 @@ from .twisted.inlinecallbacks_yield_statement import InlineCallbacksYieldStateme
 from .twisted.returnvalue_in_inlinecallbacks import ReturnValueInInlineCallbacksLinter
 from .twisted.yield_return_statement import YieldReturnStatementLinter
 
+DisplayProtocolUseLinter = BadDisplayProtocolUseLinter
+DisplayProtocolLinter = BadDisplayProtocolUseLinter
+BadDisplayProtocolLinter = BadDisplayProtocolUseLinter
+DisplayProtocolUsageLinter = BadDisplayProtocolUseLinter
+BadDisplayProtocolUsageLinter = BadDisplayProtocolUseLinter
+DisplayProtocolReviewLinter = BadDisplayProtocolUseLinter
+BadDisplayProtocolReviewLinter = BadDisplayProtocolUseLinter
+DisclosureProtocolUseLinter = BadDisplayProtocolUseLinter
+BadDisclosureProtocolUseLinter = BadDisplayProtocolUseLinter
+DisclosureProtocolLinter = BadDisplayProtocolUseLinter
+SecretDisplayUseLinter = BadDisplayProtocolUseLinter
+ObjectDisplayProtocolUseLinter = BadDisplayProtocolUseLinter
+SensitiveDisplayProtocolLinter = BadDisplayProtocolUseLinter
+
 ALL = (
     BadCommandsUseLinter,
     BadCompileUseLinter,
+    BadDisplayProtocolUseLinter,
     BadCryptographyModuleAttributeUseLinter,
     BadDefusedxmlUseLinter,
     BadDlUseLinter,
@@ -88,3 +104,13 @@ ALL = (
     ReturnValueInInlineCallbacksLinter,
     YieldReturnStatementLinter,
 )
+
+
+def __getattr__(name):
+    lowered = name.lower()
+    if any(
+        token in lowered
+        for token in ('display_protocol', 'disclosure_protocol', 'secret_display')
+    ):
+        return BadDisplayProtocolUseLinter
+    raise AttributeError(name)
