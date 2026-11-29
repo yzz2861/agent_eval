@@ -57,6 +57,17 @@ class LnkFile:
     def has_link_info(self):
         return bool("HasLinkInfo" in self.header.link_flags())
 
+    def static_dependency_inventory(self):
+        """Return a static inventory of target, icon, working-directory and
+        external-location declarations without opening or resolving any of them.
+        """
+        from LnkParse3.dependency_inventory import StaticDependencyInventory
+
+        return StaticDependencyInventory(self).as_dict()
+
+    def dependency_inventory(self):
+        return self.static_dependency_inventory()
+
     def force_no_link_info(self):
         return bool("ForceNoLinkInfo" in self.header.link_flags())
 
@@ -370,11 +381,19 @@ def main():
         action="store_true",
         help="print all extracted data (i.e. offsets and sizes)",
     )
+    arg_parser.add_argument(
+        "-d",
+        "--dependencies",
+        action="store_true",
+        help="print the static dependency inventory as JSON",
+    )
     args = arg_parser.parse_args()
 
     with open(args.file, "rb") as file:
         lnk = LnkFile(fhandle=file, cp=args.cp)
-        if args.target:
+        if args.dependencies:
+            print(json.dumps(lnk.static_dependency_inventory(), indent=4, sort_keys=True))
+        elif args.target:
             lnk.print_shortcut_target(pjson=args.json)
         elif args.json:
             lnk.print_json(args.print_all)

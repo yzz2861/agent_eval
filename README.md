@@ -52,6 +52,7 @@ optional arguments:
   -j, --json            print output in JSON
   -c CP, --codepage CP  set codepage of ASCII strings
   -a, --all             print all extracted data (i.e. offsets and sizes)
+  -d, --dependencies    print the static dependency inventory as JSON
 ```
 
 ## CLI tool
@@ -110,6 +111,43 @@ Windows Shortcut Information:
     },
 	...more data...
 }
+```
+
+### Static dependency inventory
+
+Shortcut previews and target execution are separate risk surfaces. Explorer can
+load an icon from an external location even when the shortcut target is a local
+file. The static dependency inventory keeps every supported location field
+separate and does not open the shortcut, fetch an icon, expand environment
+variables, probe the filesystem, or resolve a network path.
+
+```python
+report = lnk.static_dependency_inventory()
+report["target"]["candidates"]
+report["icon"]["candidates"]
+report["working_directory"]["candidates"]
+report["external_locations"]["candidates"]
+report["risk_evidence"]["preview"]
+report["risk_evidence"]["execution"]
+```
+
+Each candidate retains the decoded `raw` text, its `encoding`, the field's
+`presence_condition`, and its `interpretation_conditions`. `reference` contains
+only syntactic classification (`explicit`, `possible`, or `none`); it never
+contains a resolved path. Conflicting icon sources are all retained under
+`icon.candidates`, and `icon.contradictory` is set without choosing a winner.
+
+`risk_evidence.preview` is computed only from icon candidates. Therefore a local
+target plus `https://...` icon location reports local execution evidence but
+explicit external preview evidence. `risk_evidence.execution` is computed from
+target and working-directory candidates; icon findings are not reused as
+execution proof. An environment placeholder is reported as `possible_external`
+and remains unexpanded.
+
+The same static report is available from the CLI:
+
+```console
+$ lnkparse --dependencies tests/samples/microsoft_example
 ```
 
 # Extracted data
