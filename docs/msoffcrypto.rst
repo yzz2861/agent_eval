@@ -9,6 +9,7 @@ Subpackages
 
    msoffcrypto.exceptions
    msoffcrypto.format
+   msoffcrypto.material
    msoffcrypto.method
 
 Module contents

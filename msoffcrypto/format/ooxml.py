@@ -10,6 +10,7 @@ import olefile
 from msoffcrypto import exceptions
 from msoffcrypto.format import base
 from msoffcrypto.format.common import _parse_encryptionheader, _parse_encryptionverifier
+from msoffcrypto.material import make_provider
 from msoffcrypto.method.ecma376_agile import ECMA376Agile
 from msoffcrypto.method.ecma376_standard import ECMA376Standard
 
@@ -298,25 +299,51 @@ class OOXMLFile(base.BaseOfficeFile):
                 "The file could not be decrypted with this password"
             )
 
-    def encrypt(self, password, outfile):
+    def encrypt(
+        self,
+        password,
+        outfile,
+        *,
+        material_provider=None,
+        ledger=None,
+        ledger_path=None,
+        operation_id=None,
+        random_source=None,
+        spin_count=100000,
+    ):
         """
         >>> from msoffcrypto.format.ooxml import OOXMLFile
         >>> from io import BytesIO; outfile = BytesIO()
         >>> with open("tests/outputs/example.docx", "rb") as f:
         ...     officefile = OOXMLFile(f)
         ...     officefile.encrypt("1234", outfile)
+
+        An injectable material provider and a persistent ledger may be used to
+        make retries auditable.  Material is committed only after the encrypted
+        buffer has been written successfully.  If anything fails, the whole
+        attempt is abandoned and a retry obtains new salts and keys.
         """
         if self.is_encrypted():
             raise exceptions.EncryptionError("File is already encrypted")
 
         self.file.seek(0)
 
-        buf = ECMA376Agile.encrypt(password, self.file)
+        provider = make_provider(
+            material_provider,
+            ledger=ledger,
+            ledger_path=ledger_path,
+            random_source=random_source,
+        )
 
-        if not olefile.isOleFile(buf):
-            raise exceptions.EncryptionError("Unable to encrypt this file")
+        with provider.operation(operation_id) as material:
+            buf = ECMA376Agile.encrypt(
+                password, self.file, spin_count=spin_count, material=material
+            )
 
-        outfile.write(buf)
+            if not olefile.isOleFile(buf):
+                raise exceptions.EncryptionError("Unable to encrypt this file")
+
+            outfile.write(buf)
 
     def is_encrypted(self):
         """

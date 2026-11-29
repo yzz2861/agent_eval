@@ -493,9 +493,10 @@ class ECMA376Encrypted:
 
         self._dirs[DSPos.iRoot].StartingSectorLocation = layout.miniFatDataPos
         self._dirs[DSPos.iRoot].Content = b"\0" * (64 * layout.miniFatNum)
-        self._dirs[
-            DSPos.iEncryptionPackage
-        ].StartingSectorLocation = layout.encryptionPackagePos
+        if len(self._dirs[DSPos.iEncryptionPackage].Content) > 4096:
+            self._dirs[
+                DSPos.iEncryptionPackage
+            ].StartingSectorLocation = layout.encryptionPackagePos
 
         for i in range(min(layout.fatSectorNum, Header.FIRSTNUMDIFAT)):
             self._header.difat.append(layout.fatPos + i)
@@ -537,7 +538,10 @@ class ECMA376Encrypted:
             size = len(d.Content)
 
             if size:
-                if size <= 4096:  # Small content goes in the minifat section
+                if d.Type == DirectoryEntryType.ROOT_STORAGE:
+                    obuf.seek(layout.offsetData(d.StartingSectorLocation))
+                    obuf.write(d.Content)
+                elif size <= 4096:  # Small content goes in the minifat section
                     obuf.seek(layout.offsetMiniData(d.StartingSectorLocation))
                     obuf.write(d.Content)
                 else:
@@ -655,10 +659,12 @@ class ECMA376Encrypted:
 
     def _set_sector_locations_of_streams(self, layout: ECMA376EncryptedLayout):
         # Use all streams, except the encrypted package which is special (and the main reason why we're doing all this!)
+        encrypted_package = self._dirs[DSPos.iEncryptionPackage]
+        package_is_mini = len(encrypted_package.Content) <= 4096
         streamsOfInterest = list(
             filter(
                 lambda d: d.Type == DirectoryEntryType.STREAM
-                and d.Name != "EncryptedPackage",
+                and (d is not encrypted_package or package_is_mini),
                 self._dirs,
             )
         )
@@ -689,8 +695,12 @@ class ECMA376Encrypted:
         layout.miniFatSectors = miniFatSectors
 
         layout.directoryEntrySectorNum = self._get_block_num(len(self._dirs), 4)
-        layout.encryptionPackageSectorNum = self._get_block_num(
-            len(self._dirs[DSPos.iEncryptionPackage].Content), layout.sectorSize
+        layout.encryptionPackageSectorNum = (
+            0
+            if package_is_mini
+            else self._get_block_num(
+                len(encrypted_package.Content), layout.sectorSize
+            )
         )
 
     def _get_MiniFAT_sector_number(self, size):

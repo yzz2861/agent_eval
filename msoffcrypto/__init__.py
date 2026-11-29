@@ -3,6 +3,15 @@ import zipfile
 import olefile
 
 from msoffcrypto import exceptions
+from msoffcrypto.material import (
+    MaterialLedger,
+    MaterialOperation,
+    MaterialProvider,
+    MaterialPurpose,
+    MaterialState,
+    RandomMaterialProvider,
+    SecretsMaterialSource,
+)
 
 
 def OfficeFile(file):

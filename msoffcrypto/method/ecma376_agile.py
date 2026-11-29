@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from msoffcrypto import exceptions
+from msoffcrypto.material import MaterialPurpose, make_provider
 from msoffcrypto.method.container.ecma376_encrypted import ECMA376Encrypted
 
 logger = logging.getLogger(__name__)
@@ -88,7 +89,19 @@ def _encrypt_aes_cbc_padded(data, key, iv, blockSize):
     return _encrypt_aes_cbc(buf, key, iv)
 
 
-def _get_salt(salt_value=None, salt_size=16):
+def _request_material(material, purpose, length):
+    if material is None:
+        return _random_buffer(length)
+    return material.request(purpose, length)
+
+
+def _get_salt(
+    salt_value=None,
+    salt_size=16,
+    *,
+    material=None,
+    purpose=MaterialPurpose.PASSWORD_SALT,
+):
     if salt_value is not None:
         if len(salt_value) != salt_size:
             raise exceptions.EncryptionError(
@@ -97,7 +110,7 @@ def _get_salt(salt_value=None, salt_size=16):
 
         return salt_value
 
-    return _random_buffer(salt_size)
+    return _request_material(material, purpose, salt_size)
 
 
 # Hardcoded to AES256 + SHA512 for OOXML.
@@ -243,23 +256,58 @@ class ECMA376Agile:
         return obuf.getvalue()  # return obuf.getbuffer()
 
     @staticmethod
-    def encrypt(key, ibuf, salt_value=None, spin_count=100000):
+    def encrypt(
+        key,
+        ibuf,
+        salt_value=None,
+        spin_count=100000,
+        *,
+        material=None,
+        material_provider=None,
+        ledger=None,
+        ledger_path=None,
+        operation_id=None,
+        random_source=None,
+    ):
         """
         Return an OLE compound file buffer (complete with headers) which contains ibuf encrypted into a single stream.
 
         When salt_value is not specified (the default), we generate a random one.
+
+        Random salts and keys can be supplied through an injectable
+        :class:`~msoffcrypto.material.RandomMaterialProvider`.  When a provider
+        is used, a failed attempt abandons all of its material and any retry
+        requests fresh values.
         """
 
         # Encryption ported from C++ (https://github.com/herumi/msoffice, BSD-3)
 
+        if material is not None:
+            return ECMA376Agile._encrypt_with_material(
+                key, ibuf, salt_value, spin_count, material
+            )
+
+        provider = make_provider(
+            material_provider,
+            ledger=ledger,
+            ledger_path=ledger_path,
+            random_source=random_source,
+        )
+        with provider.operation(operation_id) as material:
+            return ECMA376Agile._encrypt_with_material(
+                key, ibuf, salt_value, spin_count, material
+            )
+
+    @staticmethod
+    def _encrypt_with_material(key, ibuf, salt_value, spin_count, material):
         info, secret_key = ECMA376Agile.generate_encryption_parameters(
-            key, salt_value, spin_count
+            key, salt_value, spin_count, material=material
         )
         encrypted_data = ECMA376Agile.encrypt_payload(
             ibuf, info.encryptedKey, secret_key, info.keyData.saltValue
         )
         encryption_info = ECMA376Agile.get_encryption_information(
-            info, encrypted_data, secret_key
+            info, encrypted_data, secret_key, material=material
         )
 
         obuf = io.BytesIO()
@@ -269,7 +317,7 @@ class ECMA376Agile:
 
     @staticmethod
     def get_encryption_information(
-        info: ECMA376AgileEncryptionInfo, encrypted_data, secretKey
+        info: ECMA376AgileEncryptionInfo, encrypted_data, secretKey, *, material=None
     ):
         """
         Return the content of an EncryptionInfo Stream, including the short header, per the specifications at
@@ -277,7 +325,11 @@ class ECMA376Agile:
         https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-offcrypto/87020a34-e73f-4139-99bc-bbdf6cf6fa55
         """
         hmacKey, hmacValue = ECMA376Agile.generate_integrity_parameter(
-            encrypted_data, info.keyData, secretKey, info.keyData.saltValue
+            encrypted_data,
+            info.keyData,
+            secretKey,
+            info.keyData.saltValue,
+            material=material,
         )
 
         info.encryptedHmacKey = hmacKey
@@ -289,7 +341,9 @@ class ECMA376Agile:
         return header_descriptor + xml_descriptor
 
     @staticmethod
-    def generate_encryption_parameters(key, salt_value=None, spin_count=100000):
+    def generate_encryption_parameters(
+        key, salt_value=None, spin_count=100000, *, material=None
+    ):
         """
         Generates encryption parameters used to encrypt a payload.
 
@@ -298,7 +352,12 @@ class ECMA376Agile:
         info = ECMA376AgileEncryptionInfo()
         info.spinCount = spin_count
 
-        info.encryptedKey.saltValue = _get_salt(salt_value, info.encryptedKey.saltSize)
+        info.encryptedKey.saltValue = _get_salt(
+            salt_value,
+            info.encryptedKey.saltSize,
+            material=material,
+            purpose=MaterialPurpose.PASSWORD_SALT,
+        )
 
         h = ECMA376Agile._derive_iterated_hash_from_password(
             key, info.encryptedKey.saltValue, info.encryptedKey.hashName, info.spinCount
@@ -323,7 +382,11 @@ class ECMA376Agile:
             info.encryptedKey.keyBits,
         )
 
-        verifierHashInput = _random_buffer(info.encryptedKey.saltSize)
+        verifierHashInput = _request_material(
+            material,
+            MaterialPurpose.VERIFIER_HASH_INPUT,
+            info.encryptedKey.saltSize,
+        )
         verifierHashInput = _resize_buffer(
             verifierHashInput,
             _round_up(len(verifierHashInput), info.encryptedKey.blockSize),
@@ -344,14 +407,20 @@ class ECMA376Agile:
             hashedVerifier, key2, info.encryptedKey.saltValue
         )
 
-        secret_key = _random_buffer(info.encryptedKey.saltSize)
+        secret_key = _request_material(
+            material, MaterialPurpose.SECRET_KEY, info.encryptedKey.saltSize
+        )
         secret_key = _normalize_key(secret_key, info.encryptedKey.keyBits // 8)
 
         info.encryptedKeyValue = _encrypt_aes_cbc(
             secret_key, key3, info.encryptedKey.saltValue
         )
 
-        info.keyData.saltValue = _get_salt(salt_size=info.keyData.saltSize)
+        info.keyData.saltValue = _get_salt(
+            salt_size=info.keyData.saltSize,
+            material=material,
+            purpose=MaterialPurpose.KEY_DATA_SALT,
+        )
 
         return info, secret_key
 
@@ -400,12 +469,19 @@ class ECMA376Agile:
 
     @staticmethod
     def generate_integrity_parameter(
-        encrypted_data, params: ECMA376AgileCipherParams, secret_key, salt_value
+        encrypted_data,
+        params: ECMA376AgileCipherParams,
+        secret_key,
+        salt_value,
+        *,
+        material=None,
     ):
         """
         Returns the encrypted HmacKey and HmacValue.
         """
-        salt = _random_buffer(params.hashSize)
+        salt = _request_material(
+            material, MaterialPurpose.INTEGRITY_SALT, params.hashSize
+        )
 
         iv1 = _generate_iv(params, blkKey_dataIntegrity1, salt_value)
         iv2 = _generate_iv(params, blkKey_dataIntegrity2, salt_value)

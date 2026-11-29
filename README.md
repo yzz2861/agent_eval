@@ -166,6 +166,37 @@ with open("plain.xlsx", "rb") as f:
 ...
 ```
 
+#### Auditable random material and retries
+
+Agile encryption consumes several one-shot random values: the password salt,
+verifier input, intermediate secret key, key-data salt and integrity salt. When
+an attempt fails, those values must be abandoned; a retry must request new ones.
+Inject a provider and, optionally, a persistent standard-library SQLite ledger:
+
+```python
+from msoffcrypto.format.ooxml import OOXMLFile
+from msoffcrypto.material import MaterialLedger, RandomMaterialProvider
+
+ledger = MaterialLedger("encryption-material.sqlite3")
+provider = RandomMaterialProvider(ledger=ledger)
+
+with open("plain.docx", "rb") as source, open("encrypted.docx", "wb") as target:
+    OOXMLFile(source).encrypt(
+        "Passw0rd",
+        target,
+        material_provider=provider,
+        operation_id="document-42",
+    )
+```
+
+Reusing an `operation_id` after a failure creates a new attempt. The failed
+attempt and all of its material are marked `abandoned`; the retry gets a fresh
+set of values. The ledger stores only SHA-256 fingerprints, never passwords,
+keys or complete random values, and a unique index prevents the same value from
+being committed twice for the same purpose. `MaterialLedger.recover_stale()`
+marks material reserved by a process that disappeared as abandoned, so a crash
+can never turn into an implicit reuse after restart.
+
 ## Supported encryption methods
 
 ### MS-OFFCRYPTO specs

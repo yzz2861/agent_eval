@@ -54,6 +54,18 @@ group.add_argument("-p", "--password", nargs="?", const="", dest="password", hel
 group.add_argument("-t", "--test", dest="test_encrypted", action="store_true", help="test if the file is encrypted")
 parser.add_argument("-e", dest="encrypt", action="store_true", help="encryption mode (default is false)")
 parser.add_argument("-v", dest="verbose", action="store_true", help="print verbose information")
+parser.add_argument(
+    "--material-ledger",
+    dest="material_ledger",
+    metavar="PATH",
+    help="SQLite ledger used to audit one-shot encryption material",
+)
+parser.add_argument(
+    "--operation-id",
+    dest="operation_id",
+    metavar="ID",
+    help="logical wrapping operation id used with --material-ledger",
+)
 parser.add_argument("infile", nargs="?", type=argparse.FileType("rb"), help="input file")
 parser.add_argument("outfile", nargs="?", type=argparse.FileType("wb"), help="output file (if blank, stdout is used)")
 
@@ -94,7 +106,12 @@ def main():
         # OOXML is the only format we support for encryption
         file = OOXMLFile(args.infile)
 
-        file.encrypt(password, args.outfile)
+        material_options = {}
+        if args.material_ledger:
+            material_options["ledger_path"] = args.material_ledger
+        if args.operation_id:
+            material_options["operation_id"] = args.operation_id
+        file.encrypt(password, args.outfile, **material_options)
     else:
         if not olefile.isOleFile(args.infile):
             raise exceptions.FileFormatError("Not an OLE file")
