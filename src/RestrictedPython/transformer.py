@@ -1257,17 +1257,40 @@ class RestrictingNodeTransformer(ast.NodeTransformer):
         """Check the name of a class definition."""
         self.check_name(node, node.name)
         node = self.node_contents_visit(node)
-        if any(keyword.arg == 'metaclass' for keyword in node.keywords):
-            self.error(
-                node, 'The keyword argument "metaclass" is not allowed.')
+        for keyword in node.keywords:
+            if keyword.arg == 'metaclass':
+                self.error(
+                    node, 'The keyword argument "metaclass" is not allowed.')
+            elif keyword.arg is None:
+                self.error(
+                    node,
+                    'Class keyword arguments using "**" are not allowed.')
+            else:
+                self.error(
+                    node,
+                    f'The keyword argument "{keyword.arg}" is not allowed.')
+
+        guarded_bases = []
+        for base in node.bases:
+            if isinstance(base, ast.Starred):
+                self.error(node, 'Starred base classes are not allowed.')
+            guarded_base = ast.Call(
+                func=ast.Name(id='__class_base__', ctx=ast.Load()),
+                args=[base],
+                keywords=[])
+            copy_locations(guarded_base, base)
+            guarded_bases.append(guarded_base)
+
         CLASS_DEF = textwrap.dedent('''\
-            class {0.name}(metaclass=__metaclass__):
+            class {0.name}(metaclass=__class_metaclass__(__metaclass__)):
                 pass
         '''.format(node))
         new_class_node = typing.cast(
             ast.ClassDef, ast.parse(CLASS_DEF).body[0])
-        new_class_node.body = node.body
-        new_class_node.bases = node.bases
+        namespace_guard = ast.parse('__class_namespace_guard__()').body[0]
+        copy_locations(namespace_guard, node)
+        new_class_node.body = [*node.body, namespace_guard]
+        new_class_node.bases = guarded_bases
         new_class_node.decorator_list = node.decorator_list
         return new_class_node
 

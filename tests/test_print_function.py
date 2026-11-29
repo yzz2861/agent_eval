@@ -1,4 +1,5 @@
 import RestrictedPython
+from RestrictedPython.Guards import safe_builtins
 from RestrictedPython.PrintCollector import PrintCollector
 
 
@@ -304,6 +305,8 @@ def test_print_function_no_new_scope():
     glb = {
         '_print_': PrintCollector,
         '__metaclass__': type,
+        '__name__': 'print_scope',
+        '__builtins__': {**safe_builtins, '__import__': __import__},
         '_getattr_': None,
         '_getiter_': lambda ob: ob
     }

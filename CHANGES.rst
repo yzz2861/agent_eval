@@ -4,7 +4,12 @@ Changes
 9.1 (unreleased)
 ----------------
 
-- Nothing changed yet.
+- Add an explicit class construction contract for restricted class
+  definitions. Bases, metaclasses and descriptor sources are checked before
+  Python runs initialization callbacks such as ``__prepare__``,
+  ``__init_subclass__`` and ``__set_name__``. Hosts allow additional
+  construction capabilities with ``ClassConstructionContract``. Unknown class
+  keywords and starred bases are rejected by the compiler.
 
 
 9.0 (2026-11-04)

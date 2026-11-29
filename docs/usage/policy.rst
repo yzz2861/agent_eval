@@ -36,6 +36,8 @@ RestrictedPython predefines several guarded access and manipulation methods:
 * ``guarded_delattr``
 * ``guarded_iter_unpack_sequence``
 * ``guarded_unpack_sequence``
+* ``ClassConstructionContract``, which allow-lists base classes, metaclasses
+  and descriptor sources for restricted class definitions
 
 Those and additional methods rely on a helper construct ``full_write_guard``, which is intended to help implement immutable and semi mutable objects and attributes.
 

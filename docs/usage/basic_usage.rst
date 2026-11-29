@@ -157,10 +157,40 @@ Necessary setup
 properly.
 
 To use classes in Python 3
-    * ``__metaclass__`` must be set. Set it to ``type`` to use no custom metaclass.
+    * ``__metaclass__`` must be set. Set it to ``type`` to use no custom
+      metaclass. A different metaclass must also be allowed by the class
+      construction contract described below.
     * ``__name__`` must be set. As classes need a namespace to be defined in.
       It is the name of the module the class is defined in. You might set it to
       an arbitrary string.
+    * ``__builtins__`` must contain the class construction guards from
+      :data:`RestrictedPython.Guards.safe_builtins`.
+
+Class construction contract
+    Restricted class definitions check their bases, metaclass and descriptor
+    sources before Python can run host callbacks such as ``__prepare__``,
+    ``__init_subclass__`` or ``__set_name__``. By default only ``type``, the
+    class types in ``safe_builtins``, classes already built under the same
+    contract, and descriptors without an initializer callback are accepted.
+
+    Applications which deliberately expose other construction capabilities
+    provide an explicit contract in the execution globals::
+
+        from RestrictedPython import ClassConstructionContract
+
+        restricted_globals['__class_contract__'] = ClassConstructionContract(
+            allowed_bases=(ApprovedBase,),
+            allowed_metaclasses=(ApprovedMeta,),
+            allowed_descriptor_sources=(ApprovedDescriptor,),
+        )
+
+    ``allowed_bases`` must contain class objects. Classes successfully built
+    under the same contract become valid bases automatically. Metaclasses are
+    matched by identity and are trusted to run their own initialization
+    callbacks. Descriptor sources may be classes (including their subclasses)
+    or exact descriptor objects. Unknown class keyword arguments other than
+    the compiler-supplied metaclass, starred bases and non-class bases are
+    rejected.
 
 To use ``for`` statements and comprehensions:
     * ``_getiter_`` must point to an ``iter`` implementation. As an unguarded variant you might use

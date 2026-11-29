@@ -17,6 +17,8 @@
 
 import builtins
 import string
+import sys
+import threading
 
 from RestrictedPython.transformer import INSPECT_ATTRIBUTES
 
@@ -108,6 +110,250 @@ for name in _safe_names:
 
 for name in _safe_exceptions:
     safe_builtins[name] = getattr(builtins, name)
+
+
+class ClassConstructionError(TypeError):
+    """A class definition does not satisfy the construction contract."""
+
+
+_TYPE_MRO = type.__dict__['__mro__']
+_TYPE_DICT = type.__dict__['__dict__']
+
+
+def _type_mro(cls):
+    return _TYPE_MRO.__get__(cls, type)
+
+
+def _type_dict(cls):
+    return _TYPE_DICT.__get__(cls, type)
+
+
+def _identity_contains(values, candidate):
+    return any(value is candidate for value in values)
+
+
+def _default_allowed_bases():
+    return (object,) + tuple(
+        value for value in safe_builtins.values()
+        if isinstance(value, type))
+
+
+def _as_allowlist(value):
+    if isinstance(value, (type, str, bytes)):
+        return (value,)
+    try:
+        return tuple(value)
+    except TypeError:
+        return (value,)
+
+
+class ClassConstructionContract:
+    """Explicit policy for classes declared by restricted code.
+
+    ``allowed_bases`` contains class objects which may be used as a base.
+    Classes built under this contract are approved as bases automatically.
+
+    ``allowed_metaclasses`` contains the exact metaclass or callable objects
+    which may be passed to ``__build_class__``.  An allow-listed metaclass is
+    trusted to run its own ``__prepare__``/construction callbacks.
+
+    ``allowed_descriptor_sources`` contains classes whose instances may
+    implement ``__set_name__``.  Exact descriptor objects may also be listed.
+    A subclass of an allowed source is accepted as well.
+    """
+
+    def __init__(
+            self,
+            allowed_bases=None,
+            allowed_metaclasses=None,
+            allowed_descriptor_sources=None,
+            **aliases):
+        if allowed_bases is None:
+            allowed_bases = aliases.pop('bases', None)
+        if allowed_bases is None:
+            allowed_bases = aliases.pop('base_classes', None)
+        if allowed_metaclasses is None:
+            allowed_metaclasses = aliases.pop('metaclasses', None)
+        if allowed_descriptor_sources is None:
+            allowed_descriptor_sources = aliases.pop(
+                'descriptor_sources', None)
+        if allowed_descriptor_sources is None:
+            allowed_descriptor_sources = aliases.pop(
+                'allowed_descriptor_types', None)
+        if allowed_descriptor_sources is None:
+            allowed_descriptor_sources = aliases.pop(
+                'allowed_descriptors', None)
+        if allowed_descriptor_sources is None:
+            allowed_descriptor_sources = aliases.pop('descriptor_types', None)
+        if aliases:
+            raise TypeError(
+                'Unknown class construction contract option(s): '
+                + ', '.join(sorted(aliases)))
+
+        if allowed_bases is None:
+            allowed_bases = _default_allowed_bases()
+        if allowed_metaclasses is None:
+            allowed_metaclasses = (type,)
+        if allowed_descriptor_sources is None:
+            allowed_descriptor_sources = ()
+
+        self.allowed_bases = _as_allowlist(allowed_bases)
+        for base in self.allowed_bases:
+            if not isinstance(base, type):
+                raise ClassConstructionError(
+                    'Allowed base classes must be class objects.')
+
+        self.allowed_metaclasses = _as_allowlist(allowed_metaclasses)
+        self.allowed_descriptor_sources = _as_allowlist(
+            allowed_descriptor_sources)
+
+        self._built_classes = []
+        self._lock = threading.RLock()
+
+    def _is_built_class(self, candidate):
+        with self._lock:
+            return _identity_contains(self._built_classes, candidate)
+
+    def approve_class(self, cls):
+        """Remember a class successfully built under this contract."""
+        if not isinstance(cls, type):
+            return
+        with self._lock:
+            if not _identity_contains(self._built_classes, cls):
+                self._built_classes.append(cls)
+
+    def is_base_allowed(self, base):
+        if not isinstance(base, type):
+            return False
+        if _identity_contains(self.allowed_bases, base):
+            return True
+        return self._is_built_class(base)
+
+    def is_metaclass_allowed(self, metaclass):
+        return _identity_contains(self.allowed_metaclasses, metaclass)
+
+    def is_descriptor_source_allowed(self, descriptor):
+        descriptor_type = type(descriptor)
+        for source in self.allowed_descriptor_sources:
+            if source is descriptor:
+                return True
+            if isinstance(source, type):
+                if descriptor_type is source:
+                    return True
+                if _identity_contains(_type_mro(descriptor_type), source):
+                    return True
+        return False
+
+    @staticmethod
+    def has_set_name(descriptor):
+        """Return whether CPython would consider the value a descriptor."""
+        descriptor_type = type(descriptor)
+        for cls in _type_mro(descriptor_type):
+            if '__set_name__' in _type_dict(cls):
+                return _type_dict(cls)['__set_name__'] is not None
+        return False
+
+    def require_base(self, base):
+        if not self.is_base_allowed(base):
+            raise ClassConstructionError(
+                'Base class is not allowed by the class construction '
+                'contract.')
+        return base
+
+    def require_metaclass(self, metaclass):
+        if not self.is_metaclass_allowed(metaclass):
+            raise ClassConstructionError(
+                'Metaclass is not allowed by the class construction contract.')
+        return metaclass
+
+    def require_descriptor_source(self, descriptor):
+        if not self.is_descriptor_source_allowed(descriptor):
+            raise ClassConstructionError(
+                'Descriptor source is not allowed by the class construction '
+                'contract.')
+        return descriptor
+
+
+# Names kept for applications which prefer to describe this as a policy.
+ClassConstructionPolicy = ClassConstructionContract
+ClassBuildPolicy = ClassConstructionContract
+
+
+_CLASS_CONTRACT_NAMES = (
+    '__class_contract__',
+    '_class_contract_',
+    '__class_construction_contract__',
+)
+
+
+def _coerce_contract(value):
+    if isinstance(value, ClassConstructionContract):
+        return value
+    if isinstance(value, dict):
+        return ClassConstructionContract(**value)
+    raise ClassConstructionError(
+        'Invalid class construction contract supplied by the host.')
+
+
+def _contract_for_globals(globals_):
+    for name in _CLASS_CONTRACT_NAMES:
+        value = globals_.get(name)
+        if value is not None:
+            contract = _coerce_contract(value)
+            globals_['__class_contract__'] = contract
+            return contract
+    contract = ClassConstructionContract()
+    globals_['__class_contract__'] = contract
+    return contract
+
+
+def guarded_class_base(base):
+    """Compiler hook validating a base before class creation starts."""
+    contract = _contract_for_globals(sys._getframe(1).f_globals)
+    return contract.require_base(base)
+
+
+def guarded_class_metaclass(metaclass):
+    """Compiler hook validating the host metaclass before ``__prepare__``."""
+    contract = _contract_for_globals(sys._getframe(1).f_globals)
+    return contract.require_metaclass(metaclass)
+
+
+def guarded_class_namespace():
+    """Compiler hook checking descriptors before the metaclass is called."""
+    frame = sys._getframe(1)
+    contract = _contract_for_globals(frame.f_globals)
+    namespace = frame.f_locals
+    for name in tuple(namespace):
+        descriptor = namespace[name]
+        if contract.has_set_name(descriptor):
+            contract.require_descriptor_source(descriptor)
+
+
+_original_build_class = builtins.__build_class__
+
+
+def guarded_build_class(func, name, /, *bases, metaclass=None, **kwds):
+    """``__build_class__`` replacement enforcing the class contract."""
+    if kwds:
+        raise ClassConstructionError(
+            'Class keyword arguments are not allowed by the class '
+            'construction contract.')
+    globals_ = getattr(func, '__globals__', None)
+    if globals_ is None:
+        raise ClassConstructionError(
+            'Class body has no globals for the class construction contract.')
+    contract = _contract_for_globals(globals_)
+    if metaclass is None:
+        raise ClassConstructionError(
+            'A metaclass must be supplied for restricted class definitions.')
+    contract.require_metaclass(metaclass)
+    for base in bases:
+        contract.require_base(base)
+    cls = _original_build_class(
+        func, name, *bases, metaclass=metaclass, **kwds)
+    contract.approve_class(cls)
+    return cls
 
 
 # Wrappers provided by this module:
@@ -280,6 +526,10 @@ def safer_getattr(object, name, default=None, getattr=getattr):
 
 
 safe_builtins['_getattr_'] = safer_getattr
+safe_builtins['__build_class__'] = guarded_build_class
+safe_builtins['__class_base__'] = guarded_class_base
+safe_builtins['__class_metaclass__'] = guarded_class_metaclass
+safe_builtins['__class_namespace_guard__'] = guarded_class_namespace
 
 
 def safer_getattr_raise(object, name, default=raise_):

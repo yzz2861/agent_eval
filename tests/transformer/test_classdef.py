@@ -1,4 +1,5 @@
 from RestrictedPython import compile_restricted_exec
+from RestrictedPython.Guards import ClassConstructionContract
 from RestrictedPython.Guards import safe_builtins
 from tests.helper import restricted_exec
 
@@ -48,6 +49,8 @@ def test_RestrictingNodeTransformer__visit_ClassDef__3():
 
     restricted_globals = dict(
         __metaclass__=_metaclass,
+        __class_contract__=ClassConstructionContract(
+            allowed_metaclasses=(_metaclass,)),
         __name__='implicit_metaclass',
         b=None,
         _getattr_=getattr)

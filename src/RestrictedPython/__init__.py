@@ -26,6 +26,10 @@ from RestrictedPython.compile import compile_restricted_function  # isort:skip
 from RestrictedPython.compile import compile_restricted_single  # isort:skip
 
 # predefined builtins
+from RestrictedPython.Guards import ClassConstructionContract  # isort:skip
+from RestrictedPython.Guards import ClassConstructionError  # isort:skip
+from RestrictedPython.Guards import ClassConstructionPolicy  # isort:skip
+from RestrictedPython.Guards import guarded_build_class  # isort:skip
 from RestrictedPython.Guards import safe_builtins  # isort:skip
 from RestrictedPython.Guards import safe_globals  # isort:skip
 from RestrictedPython.Limits import limited_builtins  # isort:skip
