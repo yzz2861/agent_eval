@@ -1,6 +1,14 @@
 News
 ====
 
+Unreleased
+----------
+
+* Add fact retraction review with per-CPE support and counter-evidence.
+* Preserve revision history and independently supported advisories.
+* Check coverage promises when evaluating negated branches.
+* Compare incremental evaluation with full recomputation.
+
 1.3.1
 -----
 
