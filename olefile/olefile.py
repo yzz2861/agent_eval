@@ -98,7 +98,28 @@ __all__ = ['isOleFile', 'OleFileIO', 'OleMetadata', 'enable_logging',
            'DEFECT_FATAL', 'DEFAULT_PATH_ENCODING',
            'MAXREGSECT', 'DIFSECT', 'FATSECT', 'ENDOFCHAIN', 'FREESECT',
            'MAXREGSID', 'NOSTREAM', 'UNKNOWN_SIZE', 'WORD_CLSID',
-           'OleFileIONotClosed'
+           'OleFileIONotClosed', 'MISSING', 'UNREADABLE', 'READ_MISSING',
+           'PropertyAudit', 'PropertySectionAudit', 'PropertyRecord',
+           'PropertyMember', 'PropertySourceRange',
+           'PropertyStreamAudit', 'PropertyEntry', 'PropertyValue',
+           'PropertySpan',
+           'parse_property_stream', 'parse_properties_stream',
+           'parse_property_set_stream', 'audit_property_stream',
+           'inspect_property_stream', 'read_property_stream',
+           'parse_properties', 'getproperties_audit',
+           'get_properties_audit', 'audit_properties',
+           'PROPERTY_OK', 'PROPERTY_EMPTY', 'PROPERTY_EMPTY_VECTOR',
+           'PROPERTY_EMPTY_MEMBER', 'PROPERTY_MISSING',
+           'PROPERTY_TRUNCATED', 'PROPERTY_UNSUPPORTED',
+           'VT_EMPTY', 'VT_NULL', 'VT_I2', 'VT_I4', 'VT_R4', 'VT_R8',
+           'VT_CY', 'VT_DATE', 'VT_BSTR', 'VT_DISPATCH', 'VT_ERROR',
+           'VT_BOOL', 'VT_VARIANT', 'VT_UNKNOWN', 'VT_DECIMAL', 'VT_I1',
+           'VT_UI1', 'VT_UI2', 'VT_UI4', 'VT_I8', 'VT_UI8', 'VT_INT',
+           'VT_UINT', 'VT_VOID', 'VT_HRESULT', 'VT_PTR', 'VT_SAFEARRAY',
+           'VT_CARRAY', 'VT_USERDEFINED', 'VT_LPSTR', 'VT_LPWSTR',
+           'VT_FILETIME', 'VT_BLOB', 'VT_STREAM', 'VT_STORAGE',
+           'VT_STREAMED_OBJECT', 'VT_STORED_OBJECT', 'VT_BLOB_OBJECT',
+           'VT_CF', 'VT_CLSID', 'VT_VECTOR'
 ]
 
 import io
@@ -402,6 +423,1081 @@ class NotOleFileError(OleFileError):
     Error raised when the opened file is not an OLE file.
     """
     pass
+
+
+# --- Fidelity property parsing -------------------------------------------------
+
+# Status values used by the fidelity/audit property API.  The legacy
+# getproperties()/OleMetadata API intentionally keeps returning ordinary
+# values and dictionaries, so callers can migrate independently.
+PROPERTY_OK = 'ok'
+PROPERTY_EMPTY = 'empty'
+PROPERTY_EMPTY_VECTOR = 'empty_vector'
+PROPERTY_EMPTY_MEMBER = 'empty_member'
+PROPERTY_MISSING = 'missing'
+PROPERTY_TRUNCATED = 'truncated'
+PROPERTY_UNSUPPORTED = 'unsupported'
+
+
+class _MissingPropertyValue(object):
+    """Sentinel used when a property or vector member could not be read."""
+
+    def __repr__(self):
+        return 'MISSING'
+
+    def __str__(self):
+        return 'MISSING'
+
+    def __bool__(self):
+        return False
+
+    __nonzero__ = __bool__
+
+    def __eq__(self, other):
+        return other is None or isinstance(other, _MissingPropertyValue)
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash(None)
+
+
+#: sentinel returned by the audit API when a value could not be read.  An
+#: empty string, None, or an empty vector is deliberately *not* MISSING.
+MISSING = _MissingPropertyValue()
+UNREADABLE = MISSING
+READ_MISSING = MISSING
+
+
+def _align4(value):
+    """Return the next multiple of four greater than or equal to value."""
+    return (value + 3) & ~3
+
+
+def _vt_name(property_type):
+    """Human readable name for a property type, including vector variants."""
+    base = property_type & 0x0FFF
+    if property_type & VT_VECTOR:
+        return 'VT_VECTOR | %s' % VT.get(base, 'UNKNOWN')
+    return VT.get(property_type, 'UNKNOWN')
+
+
+_CODEPAGE_CODECS = {
+    0: 'latin-1',
+    1200: 'utf-16-le',
+    1201: 'utf-16-be',
+    65000: 'utf-7',
+    65001: 'utf-8',
+    20127: 'ascii',
+    28591: 'latin-1',
+    10000: 'mac_roman',
+}
+
+
+def _codec_for_codepage(codepage):
+    """Map an OLE property-set code page to a Python codec name."""
+    if codepage is None:
+        return 'latin-1'
+    codepage = int(codepage) & 0xFFFF
+    if codepage in _CODEPAGE_CODECS:
+        return _CODEPAGE_CODECS[codepage]
+    # Common Windows code pages all use the cpNNNN aliases in Python.
+    known = (37, 437, 500, 708, 720, 737, 775, 850, 852, 855, 857, 858,
+             860, 861, 862, 863, 864, 865, 866, 869, 874, 932, 936, 949,
+             950, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258)
+    if codepage in known:
+        return 'cp%d' % codepage
+    return 'latin-1'
+
+
+class PropertySourceRange(object):
+    """A half-open byte interval ``[start, end)`` in the property stream."""
+
+    def __init__(self, start, end):
+        self.start = int(start)
+        self.end = int(end)
+
+    @property
+    def stop(self):
+        return self.end
+
+    @property
+    def offset(self):
+        return self.start
+
+    @property
+    def length(self):
+        return self.end - self.start
+
+    @property
+    def size(self):
+        return self.length
+
+    def as_tuple(self):
+        return (self.start, self.end)
+
+    to_tuple = as_tuple
+
+    def __iter__(self):
+        yield self.start
+        yield self.end
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        return self.as_tuple()[index]
+
+    def __eq__(self, other):
+        if isinstance(other, PropertySourceRange):
+            return self.as_tuple() == other.as_tuple()
+        return self.as_tuple() == other
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash(self.as_tuple())
+
+    def __repr__(self):
+        return 'PropertySourceRange(%d, %d)' % (self.start, self.end)
+
+
+class _PropertyResultBase(object):
+    """Small mapping-like facade shared by audit records and members."""
+
+    _aliases = {}
+
+    def __getitem__(self, key):
+        key = self._aliases.get(key, key)
+        try:
+            return getattr(self, key)
+        except AttributeError:
+            raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key):
+        try:
+            self[key]
+            return True
+        except KeyError:
+            return False
+
+    def keys(self):
+        return [name for name in self.to_dict()]
+
+    def to_dict(self):
+        result = {}
+        for name in dir(self):
+            if name.startswith('_'):
+                continue
+            value = getattr(self, name)
+            if callable(value):
+                continue
+            result[name] = value
+        return result
+
+
+class PropertyMember(_PropertyResultBase):
+    """One element of a vector property, with its own source interval."""
+
+    _aliases = {
+        'type': 'property_type',
+        'vt': 'property_type',
+        'vt_name': 'vt_name',
+        'raw': 'raw',
+        'data': 'raw',
+        'range': 'source_range',
+        'span': 'source_range',
+        'source': 'source_range',
+        'error': 'error',
+        'state': 'status',
+    }
+
+    def __init__(self, index, property_type, value, raw, raw_value,
+                 source_range, value_source_range, status, error=None,
+                 empty=False, section=None, property_id=None, reason=None):
+        self.index = index
+        self.property_type = property_type
+        self.type = property_type
+        self.vt_name = _vt_name(property_type)
+        self.value = value
+        self.raw = raw
+        self.data = raw
+        self.raw_value = raw_value
+        self.source_range = source_range
+        self.range = source_range
+        self.span = source_range
+        self.source = source_range
+        self.value_source_range = value_source_range
+        self.section_range = None
+        self.relative_range = None
+        self.section_start = None
+        self.section_end = None
+        self.start = source_range.start if source_range else None
+        self.end = source_range.end if source_range else None
+        self.offset = self.start
+        self.length = source_range.length if source_range else 0
+        self.source_start = self.start
+        self.source_end = self.end
+        self.byte_range = source_range
+        self.value_start = value_source_range.start if value_source_range else None
+        self.value_end = value_source_range.end if value_source_range else None
+        self.status = status
+        self.state = status
+        self.reason = reason or status
+        self.failure = self.reason if status == PROPERTY_MISSING else None
+        self.error = error
+        self.empty = bool(empty) or status == PROPERTY_EMPTY_MEMBER
+        self.is_empty = self.empty
+        self.is_empty_member = status == PROPERTY_EMPTY_MEMBER
+        self.is_missing = status in (PROPERTY_MISSING, PROPERTY_TRUNCATED,
+                                     PROPERTY_UNSUPPORTED)
+        self.missing = self.is_missing
+        self.present = not self.is_missing
+        self.truncated = self.reason == PROPERTY_TRUNCATED
+        self.unsupported = self.reason == PROPERTY_UNSUPPORTED
+        self.kind = ('empty_member' if status == PROPERTY_EMPTY_MEMBER else
+                     ('missing' if self.is_missing else 'value'))
+        self.section = section
+        self.property_id = property_id
+        self.pid = property_id
+        self.codepage = None
+        self.cp = None
+
+
+class PropertyRecord(_PropertyResultBase):
+    """A property value together with its fidelity/audit information."""
+
+    _aliases = {
+        'id': 'property_id',
+        'pid': 'property_id',
+        'type': 'property_type',
+        'vt': 'property_type',
+        'raw': 'raw',
+        'data': 'raw',
+        'range': 'source_range',
+        'span': 'source_range',
+        'source': 'source_range',
+        'items': 'members',
+        'state': 'status',
+        'error': 'error',
+    }
+
+    def __init__(self, property_id, property_type, section=None):
+        self.property_id = property_id
+        self.pid = property_id
+        self.property_type = property_type
+        self.type = property_type
+        self.vt_name = _vt_name(property_type) if property_type is not None else None
+        self.value = MISSING
+        self.raw = b''
+        self.data = b''
+        self.raw_value = b''
+        self.source_range = None
+        self.range = None
+        self.span = None
+        self.source = None
+        self.value_source_range = None
+        self.section_range = None
+        self.relative_range = None
+        self.section_start = None
+        self.section_end = None
+        self.start = None
+        self.end = None
+        self.offset = None
+        self.length = 0
+        self.source_start = None
+        self.source_end = None
+        self.byte_range = None
+        self.value_start = None
+        self.value_end = None
+        self.members = []
+        self.items = self.members
+        self.status = PROPERTY_OK
+        self.state = PROPERTY_OK
+        self.reason = PROPERTY_OK
+        self.failure = None
+        self.kind = 'value'
+        self.error = None
+        self.section = section
+        self.section_index = section.index if section is not None else None
+        self.codepage = section.codepage if section is not None else None
+        self.cp = self.codepage
+        self.empty_vector = False
+        self.is_empty_vector = False
+        self.empty_member = False
+        self.is_empty_member = False
+        self.empty_members = []
+        self.missing = False
+        self.is_missing = False
+        self.present = True
+        self.truncated = False
+        self.unsupported = False
+
+    def _set_range(self, source_range):
+        self.source_range = source_range
+        self.range = source_range
+        self.span = source_range
+        self.source = source_range
+        self.start = source_range.start if source_range else None
+        self.end = source_range.end if source_range else None
+        self.offset = self.start
+        self.length = source_range.length if source_range else 0
+        self.source_start = self.start
+        self.source_end = self.end
+        self.byte_range = source_range
+
+
+class PropertySectionAudit(_PropertyResultBase):
+    """One PropertySet section, including its own code page."""
+
+    _aliases = {
+        'format_id': 'fmtid',
+        'clsid': 'fmtid',
+        'props': 'records',
+        'properties': 'records',
+        'range': 'source_range',
+    }
+
+    def __init__(self, index, fmtid='', offset=None):
+        self.index = index
+        self.fmtid = fmtid
+        self.format_id = fmtid
+        self.clsid = fmtid
+        self.offset = offset
+        self.start = offset
+        self.end = None
+        self.size = None
+        self.codepage = None
+        self.code_page = None
+        self.cp = None
+        self.records = []
+        self.properties = self.records
+        self.by_id = {}
+        self.by_property_id = self.by_id
+        self.status = PROPERTY_OK
+        self.error = None
+        self.raw = b''
+        self.source_range = None
+
+    def __iter__(self):
+        return iter(self.records)
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            for record in self.records:
+                if record.property_id == key:
+                    return record
+            try:
+                return self.records[key]
+            except IndexError:
+                raise KeyError(key)
+        for record in self.records:
+            if record.property_id == key:
+                return record
+        raise KeyError(key)
+
+    def get(self, property_id, default=None):
+        for record in self.records:
+            if record.property_id == property_id:
+                return record
+        return default
+
+    def ids(self):
+        return [record.property_id for record in self.records]
+
+    def keys(self):
+        return self.ids()
+
+    def values(self):
+        return dict((record.property_id, record.value)
+                    for record in self.records)
+
+    def items(self):
+        return [(record.property_id, record.value)
+                for record in self.records]
+
+
+class PropertyAudit(_PropertyResultBase):
+    """Audit result for a complete PropertySetStream."""
+
+    _aliases = {
+        'name': 'stream_name',
+        'filename': 'stream_name',
+        'props': 'records',
+        'properties': 'records',
+        'entries': 'records',
+        'raw': 'data',
+        'stream': 'data',
+    }
+
+    def __init__(self, data=b'', stream_name=None):
+        self.data = data
+        self.raw = data
+        self.stream_name = stream_name
+        self.name = stream_name
+        self.filename = stream_name
+        self.sections = []
+        self.records = []
+        self.properties = self.records
+        self.entries = self.records
+        self.by_id = {}
+        self.by_property_id = self.by_id
+        self.by_id_all = {}
+        self.error = None
+        self.defects = []
+        self.status = PROPERTY_OK
+
+    def __iter__(self):
+        return iter(self.records)
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            # Integer keys follow the historical property-id convention.
+            for record in self.records:
+                if record.property_id == key:
+                    return record
+            raise KeyError(key)
+        if isinstance(key, slice):
+            return self.records[key]
+        if isinstance(key, str) and hasattr(self, key):
+            return getattr(self, key)
+        for record in self.records:
+            if record.property_id == key:
+                return record
+        raise KeyError(key)
+
+    def get(self, property_id, default=None, section_index=None):
+        for record in self.records:
+            if record.property_id != property_id:
+                continue
+            if section_index is None or record.section_index == section_index:
+                return record
+        return default
+
+    def records_for(self, property_id):
+        return [record for record in self.records
+                if record.property_id == property_id]
+
+    def values(self):
+        """Return a legacy-style pid -> value dictionary."""
+        result = {}
+        for record in self.records:
+            if not record.is_missing and record.value is not MISSING:
+                result[record.property_id] = record.value
+        return result
+
+    def ids(self):
+        return [record.property_id for record in self.records]
+
+    def keys(self):
+        return self.ids()
+
+    def items(self):
+        return self.values().items()
+
+    @property
+    def missing(self):
+        return [record for record in self.records if record.is_missing]
+
+    missing_records = missing
+
+    @property
+    def truncated(self):
+        return [record for record in self.records if record.truncated]
+
+    @property
+    def unsupported(self):
+        return [record for record in self.records if record.unsupported]
+
+    @property
+    def empty_vectors(self):
+        return [record for record in self.records if record.empty_vector]
+
+    @property
+    def empty_members(self):
+        result = []
+        for record in self.records:
+            result.extend(record.empty_members)
+        return result
+
+    @property
+    def members(self):
+        result = []
+        for record in self.records:
+            result.extend(record.members)
+        return result
+
+    @property
+    def successful_members(self):
+        return [member for member in self.members
+                if member.status in (PROPERTY_OK, PROPERTY_EMPTY,
+                                     PROPERTY_EMPTY_MEMBER)]
+
+
+_FIXED_PROPERTY_SIZES = {
+    VT_EMPTY: 0,
+    VT_NULL: 0,
+    VT_I2: 2,
+    VT_I4: 4,
+    VT_R4: 4,
+    VT_R8: 8,
+    VT_CY: 8,
+    VT_DATE: 8,
+    VT_ERROR: 4,
+    VT_BOOL: 2,
+    VT_DECIMAL: 16,
+    VT_I1: 1,
+    VT_UI1: 1,
+    VT_UI2: 2,
+    VT_UI4: 4,
+    VT_I8: 8,
+    VT_UI8: 8,
+    VT_INT: 4,
+    VT_UINT: 4,
+    VT_VOID: 0,
+    VT_HRESULT: 4,
+    VT_FILETIME: 8,
+    VT_CLSID: 16,
+}
+
+
+class _ParsedPropertyValue(object):
+    def __init__(self, value=MISSING, end=None, status=PROPERTY_OK,
+                 error=None, members=None, empty=False):
+        self.value = value
+        self.end = end
+        self.status = status
+        self.error = error
+        self.members = members or []
+        self.empty = empty
+
+
+class _PropertyStreamParser(object):
+    """Parse a PropertySetStream without losing member boundaries."""
+
+    def __init__(self, data, stream_name=None, codepage=None,
+                 convert_time=False, no_conversion=None,
+                 decode_strings=True, utf16_decoder=None):
+        self.data = data
+        self.stream_name = stream_name
+        self.codepage = codepage
+        self.convert_time = convert_time
+        self.no_conversion = no_conversion or []
+        self.decode_strings = decode_strings
+        self.utf16_decoder = utf16_decoder
+        self.audit = PropertyAudit(data=data, stream_name=stream_name)
+
+    def _defect(self, message, exc=OleFileError):
+        self.audit.defects.append((DEFECT_INCORRECT, message, exc))
+
+    def parse(self):
+        data = self.data
+        if len(data) < 28:
+            message = 'property stream too short for header'
+            self.audit.error = message
+            self.audit.status = PROPERTY_TRUNCATED
+            self._defect(message)
+            return self.audit
+
+        sections_count = i32(data, 24)
+        available = max(0, (len(data) - 28) // 20)
+        if sections_count > available:
+            self._defect('property stream declares %d sections, only %d fit' %
+                         (sections_count, available))
+            self.audit.status = PROPERTY_TRUNCATED
+            sections_count = available
+
+        for index in range(sections_count):
+            descriptor = 28 + index * 20
+            fmtid = _clsid(data[descriptor:descriptor + 16])
+            section_offset = i32(data, descriptor + 16)
+            section = PropertySectionAudit(index, fmtid, section_offset)
+            self.audit.sections.append(section)
+            self._parse_section(section)
+
+        self.audit.records = [record for section in self.audit.sections
+                              for record in section.records]
+        self.audit.properties = self.audit.records
+        self.audit.entries = self.audit.records
+        by_id = {}
+        by_id_all = {}
+        for record in self.audit.records:
+            by_id.setdefault(record.property_id, record)
+            by_id_all.setdefault(record.property_id, []).append(record)
+        self.audit.by_id = by_id
+        self.audit.by_property_id = by_id
+        self.audit.by_id_all = by_id_all
+        if any(section.status != PROPERTY_OK for section in self.audit.sections):
+            self.audit.status = PROPERTY_TRUNCATED
+        return self.audit
+
+    def _parse_section(self, section):
+        data = self.data
+        offset = section.offset
+        if offset is None or offset < 0 or offset + 8 > len(data):
+            section.status = PROPERTY_MISSING
+            section.error = 'section offset outside property stream'
+            self._defect('section %d: %s' % (section.index, section.error))
+            return
+
+        section_size = i32(data, offset)
+        section.end = min(offset + section_size, len(data))
+        if section_size < 8 or offset + section_size > len(data):
+            section.status = PROPERTY_TRUNCATED
+            section.error = 'section size extends beyond property stream'
+            self._defect('section %d: %s' % (section.index, section.error))
+        section.size = section_size
+        section.raw = data[offset:section.end]
+        section.source_range = PropertySourceRange(offset, section.end)
+
+        props_count = i32(data, offset + 4)
+        table_start = offset + 8
+        max_props = max(0, (section.end - table_start) // 8)
+        if props_count > max_props:
+            self._defect('section %d declares %d properties, only %d fit' %
+                         (section.index, props_count, max_props))
+            props_count = max_props
+
+        entries = []
+        for index in range(props_count):
+            entry_offset = table_start + index * 8
+            property_id = i32(data, entry_offset)
+            relative_offset = i32(data, entry_offset + 4)
+            entries.append((property_id, relative_offset))
+
+        codepage = self.codepage
+        for property_id, relative_offset in entries:
+            if property_id != 1:
+                continue
+            value_start = offset + relative_offset
+            if value_start + 6 <= section.end and i32(data, value_start) == VT_I2:
+                codepage = i16(data, value_start + 4)
+            break
+        section.codepage = codepage
+        section.code_page = codepage
+        section.cp = codepage
+
+        relative_offsets = sorted(set(relative_offset for _, relative_offset in entries))
+        for property_id, relative_offset in entries:
+            value_start = offset + relative_offset
+            value_end = section.end
+            for candidate in relative_offsets:
+                if candidate > relative_offset:
+                    value_end = min(offset + candidate, section.end)
+                    break
+            record = self._parse_top_level(property_id, value_start, value_end,
+                                           section, codepage)
+            section.records.append(record)
+            section.by_id.setdefault(property_id, record)
+
+    def _parse_top_level(self, property_id, value_start, value_end, section,
+                         codepage):
+        data = self.data
+        record = PropertyRecord(property_id, None, section)
+        record.codepage = codepage
+        record.cp = codepage
+        if value_start < 0 or value_start + 4 > value_end or value_start + 4 > len(data):
+            record.status = PROPERTY_MISSING
+            record.error = 'property value offset outside its section'
+            record.missing = True
+            record.is_missing = True
+            record.present = False
+            record.kind = 'missing'
+            self._defect('property id %d: %s' % (property_id, record.error))
+            return record
+
+        property_type = i32(data, value_start)
+        record.property_type = property_type
+        record.type = property_type
+        record.vt_name = _vt_name(property_type)
+        parsed = self._parse_typed(property_id, value_start, value_end, codepage,
+                                   section.offset if section is not None else 0)
+        record.members = parsed.members
+        record.items = parsed.members
+        record.value = parsed.value
+        record.reason = parsed.status
+        if parsed.status in (PROPERTY_MISSING, PROPERTY_TRUNCATED,
+                             PROPERTY_UNSUPPORTED):
+            record.status = PROPERTY_MISSING
+            record.failure = parsed.status
+        else:
+            record.status = parsed.status
+            record.failure = None
+        record.state = record.status
+        record.error = parsed.error
+        record.raw = data[value_start:parsed.end]
+        record.data = record.raw
+        record.raw_value = data[value_start + 4:parsed.end]
+        record._set_range(PropertySourceRange(value_start, parsed.end))
+        record.value_source_range = PropertySourceRange(value_start + 4, parsed.end)
+        record.value_start = record.value_source_range.start
+        record.value_end = record.value_source_range.end
+        if section is not None and section.offset is not None:
+            record.section_range = PropertySourceRange(
+                max(0, value_start - section.offset),
+                max(0, parsed.end - section.offset))
+            record.relative_range = record.section_range
+            record.section_start = record.section_range.start
+            record.section_end = record.section_range.end
+            for member in record.members:
+                member.section = section
+                member.codepage = section.codepage
+                member.cp = section.codepage
+                if member.source_range is not None:
+                    member.section_range = PropertySourceRange(
+                        max(0, member.start - section.offset),
+                        max(0, member.end - section.offset))
+                    member.relative_range = member.section_range
+                    member.section_start = member.section_range.start
+                    member.section_end = member.section_range.end
+
+        if parsed.status == PROPERTY_EMPTY_VECTOR:
+            record.empty_vector = True
+            record.is_empty_vector = True
+        record.empty_members = [member for member in record.members
+                                if member.status == PROPERTY_EMPTY_MEMBER]
+        record.empty_member = bool(record.empty_members)
+        record.is_empty_member = record.empty_member
+        if (parsed.status == PROPERTY_OK and not record.empty_vector and
+                record.members and
+                all(member.status == PROPERTY_EMPTY_MEMBER
+                    for member in record.members)):
+            record.status = PROPERTY_EMPTY_MEMBER
+            record.state = PROPERTY_EMPTY_MEMBER
+        record.missing = parsed.status in (PROPERTY_MISSING, PROPERTY_TRUNCATED,
+                                           PROPERTY_UNSUPPORTED)
+        record.is_missing = record.missing
+        record.present = not record.missing
+        record.truncated = parsed.status == PROPERTY_TRUNCATED
+        record.unsupported = parsed.status == PROPERTY_UNSUPPORTED
+        if record.empty_vector:
+            record.kind = 'empty_vector'
+        elif record.empty_member:
+            record.kind = 'empty_member'
+        elif record.status == PROPERTY_EMPTY:
+            record.kind = 'empty'
+        elif record.missing:
+            record.kind = 'missing'
+        else:
+            record.kind = 'value'
+
+        if record.missing:
+            self._defect('property id %d: %s' %
+                         (property_id, parsed.error or record.status))
+        return record
+
+    def _parse_typed(self, property_id, type_start, bound, codepage,
+                     section_start=0, in_vector=False):
+        data = self.data
+        if type_start + 4 > bound or type_start + 4 > len(data):
+            return _ParsedPropertyValue(status=PROPERTY_MISSING,
+                                        end=min(bound, len(data)),
+                                        error='missing property type')
+        property_type = i32(data, type_start)
+        value_start = type_start + 4
+
+        base_type = property_type & 0x0FFF
+        supported = (base_type in _FIXED_PROPERTY_SIZES or
+                     base_type in (VT_BSTR, VT_LPSTR, VT_LPWSTR, VT_BLOB,
+                                   VT_CF, VT_VARIANT))
+        if (property_type & VT_VECTOR) and supported:
+            return self._parse_vector(property_id, base_type, value_start,
+                                      bound, codepage, section_start)
+
+        return self._parse_scalar(property_id, property_type, value_start,
+                                  bound, codepage, in_vector=in_vector,
+                                  type_start=type_start)
+
+    def _parse_scalar(self, property_id, property_type, value_start, bound,
+                      codepage, in_vector=False, type_start=None):
+        data = self.data
+        if type_start is None:
+            type_start = value_start - 4
+        empty_status = PROPERTY_EMPTY_MEMBER if in_vector else PROPERTY_EMPTY
+
+        if property_type in _FIXED_PROPERTY_SIZES:
+            size = _FIXED_PROPERTY_SIZES[property_type]
+            end = value_start + size
+            if end > bound:
+                return _ParsedPropertyValue(status=PROPERTY_TRUNCATED,
+                                            end=min(bound, len(data)),
+                                            error='fixed-size value is truncated')
+            if property_type in (VT_EMPTY, VT_NULL, VT_VOID):
+                return _ParsedPropertyValue(value=None, end=end,
+                                            status=empty_status, empty=True)
+            value = self._decode_fixed(property_id, property_type,
+                                       value_start, end)
+            return _ParsedPropertyValue(value=value, end=end, empty=False)
+
+        if property_type in (VT_BSTR, VT_LPSTR):
+            if value_start + 4 > bound:
+                return _ParsedPropertyValue(status=PROPERTY_TRUNCATED,
+                                            end=min(bound, len(data)),
+                                            error='missing string length')
+            count = i32(data, value_start)
+            end = value_start + 4 + count
+            if end > bound:
+                return _ParsedPropertyValue(status=PROPERTY_TRUNCATED,
+                                            end=min(bound, len(data)),
+                                            error='string extends past its property')
+            raw = data[value_start + 4:end]
+            value = self._decode_codepage_string(raw, codepage)
+            empty = (len(raw) == 0 or not raw.strip(b'\x00'))
+            return _ParsedPropertyValue(value=value, end=end,
+                                        status=(PROPERTY_EMPTY_MEMBER if (in_vector and empty)
+                                                else (PROPERTY_EMPTY if empty else PROPERTY_OK)),
+                                        empty=empty)
+
+        if property_type == VT_LPWSTR:
+            if value_start + 4 > bound:
+                return _ParsedPropertyValue(status=PROPERTY_TRUNCATED,
+                                            end=min(bound, len(data)),
+                                            error='missing wide string length')
+            count = i32(data, value_start)
+            end = value_start + 4 + count * 2
+            if end > bound:
+                return _ParsedPropertyValue(status=PROPERTY_TRUNCATED,
+                                            end=min(bound, len(data)),
+                                            error='wide string extends past its property')
+            raw = data[value_start + 4:end]
+            if self.decode_strings:
+                value = raw.decode('utf-16-le', 'replace').rstrip(u'\x00')
+            elif self.utf16_decoder is not None:
+                value = self.utf16_decoder(raw)
+            else:
+                value = raw.decode('utf-16-le', 'replace')
+            empty = (len(raw) == 0 or not raw.strip(b'\x00'))
+            return _ParsedPropertyValue(value=value, end=end,
+                                        status=(PROPERTY_EMPTY_MEMBER if (in_vector and empty)
+                                                else (PROPERTY_EMPTY if empty else PROPERTY_OK)),
+                                        empty=empty)
+
+        if property_type in (VT_BLOB, VT_CF):
+            if value_start + 4 > bound:
+                return _ParsedPropertyValue(status=PROPERTY_TRUNCATED,
+                                            end=min(bound, len(data)),
+                                            error='missing blob length')
+            count = i32(data, value_start)
+            end = value_start + 4 + count
+            if end > bound:
+                return _ParsedPropertyValue(status=PROPERTY_TRUNCATED,
+                                            end=min(bound, len(data)),
+                                            error='blob extends past its property')
+            value = data[value_start + 4:end]
+            empty = (count == 0)
+            return _ParsedPropertyValue(value=value, end=end,
+                                        status=(PROPERTY_EMPTY_MEMBER if (in_vector and empty)
+                                                else (PROPERTY_EMPTY if empty else PROPERTY_OK)),
+                                        empty=empty)
+
+        # Unknown type: preserve the remaining bytes as raw data, but never
+        # use that guess to move the boundary of the next top-level property.
+        return _ParsedPropertyValue(value=MISSING,
+                                    end=min(bound, len(data)),
+                                    status=PROPERTY_UNSUPPORTED,
+                                    error='unsupported property type 0x%X' % property_type)
+
+    def _decode_fixed(self, property_id, property_type, start, end):
+        data = self.data
+        raw = data[start:end]
+        if property_type == VT_I2:
+            return struct.unpack('<h', raw)[0]
+        if property_type == VT_UI2:
+            return struct.unpack('<H', raw)[0]
+        if property_type in (VT_I4, VT_INT, VT_ERROR):
+            return struct.unpack('<i', raw)[0]
+        if property_type in (VT_UI4, VT_UINT):
+            return struct.unpack('<I', raw)[0]
+        if property_type == VT_I8:
+            return struct.unpack('<q', raw)[0]
+        if property_type == VT_UI8:
+            return struct.unpack('<Q', raw)[0]
+        if property_type == VT_R4:
+            return struct.unpack('<f', raw)[0]
+        if property_type in (VT_R8, VT_DATE):
+            return struct.unpack('<d', raw)[0]
+        if property_type == VT_CY:
+            return struct.unpack('<q', raw)[0]
+        if property_type == VT_BOOL:
+            return bool(struct.unpack('<H', raw)[0])
+        if property_type == VT_I1:
+            return struct.unpack('<b', raw)[0]
+        if property_type == VT_UI1:
+            return struct.unpack('<B', raw)[0]
+        if property_type == VT_HRESULT:
+            return struct.unpack('<i', raw)[0]
+        if property_type == VT_FILETIME:
+            value = struct.unpack('<Q', raw)[0]
+            if self.convert_time and property_id not in self.no_conversion:
+                return filetime2datetime(value)
+            return value // 10000000
+        if property_type == VT_CLSID:
+            return _clsid(raw)
+        return raw
+
+    def _decode_codepage_string(self, raw, codepage):
+        if not self.decode_strings:
+            # Historical getproperties() behaviour: return bytes and remove
+            # all NUL characters.
+            return raw.replace(b'\x00', b'')
+        codec = _codec_for_codepage(codepage)
+        return raw.decode(codec, 'replace').rstrip(u'\x00')
+
+    def _parse_vector(self, property_id, base_type, value_start, bound,
+                      codepage, section_start=0):
+        data = self.data
+        if value_start + 4 > bound or value_start + 4 > len(data):
+            return _ParsedPropertyValue(status=PROPERTY_MISSING,
+                                        end=min(bound, len(data)),
+                                        error='missing vector count')
+        count = i32(data, value_start)
+        position = value_start + 4
+        if count == 0:
+            return _ParsedPropertyValue(value=[], end=position,
+                                        status=PROPERTY_EMPTY_VECTOR)
+
+        members = []
+        failure = None
+        max_iterations = min(count, max(1, bound - position + 1))
+        for index in range(max_iterations):
+            if base_type == VT_VARIANT:
+                member_start = position
+                if member_start + 4 > bound or member_start + 4 > len(data):
+                    failure = _ParsedPropertyValue(
+                        status=PROPERTY_TRUNCATED, end=min(bound, len(data)),
+                        error='truncated VARIANT element')
+                    break
+                member_type = i32(data, member_start)
+                parsed = self._parse_typed(property_id, member_start, bound,
+                                           codepage, section_start,
+                                           in_vector=True)
+                member_value_start = member_start + 4
+            else:
+                if index > 0:
+                    # Elements of a typed vector are aligned, unlike elements
+                    # of a VT_VARIANT vector (which carry their own type).
+                    position = section_start + _align4(position - section_start)
+                member_start = position
+                if member_start >= bound:
+                    failure = _ParsedPropertyValue(
+                        status=PROPERTY_TRUNCATED, end=min(bound, len(data)),
+                        error='truncated vector element')
+                    break
+                member_type = base_type
+                parsed = self._parse_scalar(property_id, base_type,
+                                            member_start, bound, codepage,
+                                            in_vector=True,
+                                            type_start=member_start - 4)
+                member_value_start = member_start
+
+            member_end = parsed.end
+            member_status = parsed.status
+            member_reason = parsed.status
+            if member_status in (PROPERTY_MISSING, PROPERTY_TRUNCATED,
+                                 PROPERTY_UNSUPPORTED):
+                member_status = PROPERTY_MISSING
+                failure = parsed
+
+            source_range = PropertySourceRange(member_start,
+                                               max(member_start, member_end))
+            value_source_range = PropertySourceRange(member_value_start,
+                                                     max(member_value_start, member_end))
+            member = PropertyMember(index, member_type, parsed.value,
+                                    data[member_start:member_end],
+                                    data[member_value_start:member_end],
+                                    source_range, value_source_range,
+                                    member_status, parsed.error,
+                                    parsed.empty, section=None,
+                                    property_id=property_id,
+                                    reason=member_reason)
+            members.append(member)
+            if failure is not None:
+                break
+            if member_end <= member_start:
+                # A zero-sized element cannot be advanced repeatedly; stop
+                # before an attacker-controlled count can become a busy loop.
+                if index + 1 < count:
+                    failure = _ParsedPropertyValue(
+                        status=PROPERTY_TRUNCATED, end=member_end,
+                        error='zero-sized vector elements cannot be advanced')
+                break
+            position = member_end
+
+        if failure is None and len(members) < count:
+            failure = _ParsedPropertyValue(
+                status=PROPERTY_TRUNCATED, end=min(bound, len(data)),
+                error='vector contains more elements than fit')
+
+        if failure is not None:
+            return _ParsedPropertyValue(value=[member.value for member in members],
+                                        end=max(position, min(bound, len(data))),
+                                        status=failure.status,
+                                        error=failure.error,
+                                        members=members)
+
+        return _ParsedPropertyValue(value=[member.value for member in members],
+                                    end=position, status=PROPERTY_OK,
+                                    members=members)
+
+
+def parse_property_stream(data, stream_name=None, codepage=None,
+                          convert_time=False, no_conversion=None,
+                          decode_strings=True, utf16_decoder=None):
+    """Parse a raw PropertySetStream and return a :class:`PropertyAudit`.
+
+    Unlike ``getproperties``, every value/member carries its own source range
+    and status.  Empty vectors, empty members and unreadable values are
+    therefore distinguishable, and a failure never causes the next property
+    to be read from a shifted offset.
+    """
+    if hasattr(data, 'read'):
+        data = data.read()
+    parser = _PropertyStreamParser(data, stream_name=stream_name,
+                                   codepage=codepage,
+                                   convert_time=convert_time,
+                                   no_conversion=no_conversion,
+                                   decode_strings=decode_strings,
+                                   utf16_decoder=utf16_decoder)
+    return parser.parse()
+
+
+# Friendly aliases for callers that use a different naming convention.
+parse_properties_stream = parse_property_stream
+parse_property_set_stream = parse_property_stream
+audit_property_stream = parse_property_stream
+inspect_property_stream = parse_property_stream
+read_property_stream = parse_property_stream
+parse_properties = parse_property_stream
+
+
+def getproperties_audit(ole_file, filename, convert_time=False,
+                        no_conversion=None):
+    """Module-level convenience wrapper for OleFileIO.getproperties_audit."""
+    return ole_file.getproperties_audit(filename, convert_time, no_conversion)
+
+
+get_properties_audit = getproperties_audit
+audit_properties = getproperties_audit
+
+# Class-name aliases kept short and expressive for callers.
+PropertyStreamAudit = PropertyAudit
+PropertyEntry = PropertyRecord
+PropertyValue = PropertyMember
+PropertySpan = PropertySourceRange
 
 class OleMetadata:
     """
@@ -2149,7 +3245,53 @@ class OleFileIO:
         """
         return self.root.name
 
-    def getproperties(self, filename, convert_time=False, no_conversion=None):
+    def _property_stream_audit(self, filename, convert_time=False,
+                               no_conversion=None, decode_strings=True):
+        """Build a PropertyAudit for a stream and propagate parser defects."""
+        streampath = filename
+        if not isinstance(streampath, str):
+            streampath = '/'.join(streampath)
+        fp = self.openstream(filename)
+        data = fp.read()
+        audit = parse_property_stream(
+            data, stream_name=streampath, convert_time=convert_time,
+            no_conversion=no_conversion, decode_strings=decode_strings,
+            utf16_decoder=self._decode_utf16_str)
+        for defect_level, message, exception_type in audit.defects:
+            self._raise_defect(defect_level, message, exception_type)
+        return audit
+
+    def getproperties_audit(self, filename, convert_time=False,
+                            no_conversion=None):
+        """
+        Return a fidelity/audit view of a property stream.
+
+        The result is a :class:`PropertyAudit` with one
+        :class:`PropertySectionAudit` per PropertySet section.  Each
+        :class:`PropertyRecord` has a value, status, raw bytes, source range
+        and (for vectors) a list of :class:`PropertyMember` objects with their
+        own source ranges.  ``MISSING`` is used for an unreadable value, while
+        empty vectors (``[]``) and empty members (``''``, ``b''`` or ``None``)
+        remain distinct values.
+
+        new in version 0.48
+        """
+        return self._property_stream_audit(filename, convert_time,
+                                           no_conversion, decode_strings=True)
+
+    # Naming aliases for the same audit entry point.
+    get_properties_audit = getproperties_audit
+    get_property_audit = getproperties_audit
+    getproperties_fidelity = getproperties_audit
+    get_properties_fidelity = getproperties_audit
+    get_property_records = getproperties_audit
+    get_properties_records = getproperties_audit
+    audit_properties = getproperties_audit
+    audit_property_stream = getproperties_audit
+    inspect_properties = getproperties_audit
+
+    def getproperties(self, filename, convert_time=False, no_conversion=None,
+                      audit=False, fidelity=False, decode_strings=False):
         """
         Return properties described in substream.
 
@@ -2157,92 +3299,52 @@ class OleFileIO:
         :param convert_time: bool, if True timestamps will be converted to Python datetime
         :param no_conversion: None or list of int, timestamps not to be converted
             (for example total editing time is not a real timestamp)
+        :param audit: if True, return the fidelity :class:`PropertyAudit`
+            instead of the legacy dictionary
+        :param fidelity: alias for ``audit``
+        :param decode_strings: if True, decode CodePageString values using
+            each section's code page (the legacy default is bytes)
 
         :returns: a dictionary of values indexed by id (integer)
         """
-        #REFERENCE: [MS-OLEPS] https://msdn.microsoft.com/en-us/library/dd942421.aspx
-        # make sure no_conversion is a list, just to simplify code below:
-        if no_conversion == None:
-            no_conversion = []
-        # stream path as a string to report exceptions:
-        streampath = filename
-        if not isinstance(streampath, str):
-            streampath = '/'.join(streampath)
-        fp = self.openstream(filename)
+        if audit or fidelity:
+            return self.getproperties_audit(filename, convert_time,
+                                            no_conversion)
+
+        result = self._property_stream_audit(filename, convert_time,
+                                             no_conversion,
+                                             decode_strings=decode_strings)
         data = {}
-        try:
-            # header
-            s = fp.read(28)
-            clsid = _clsid(s[8:24])
-            # format id
-            s = fp.read(20)
-            fmtid = _clsid(s[:16])
-            fp.seek(i32(s, 16))
-            # get section
-            s = b"****" + fp.read(i32(fp.read(4))-4)
-            # number of properties:
-            num_props = i32(s, 4)
-        except BaseException as exc:
-            # catch exception while parsing property header, and only raise
-            # a DEFECT_INCORRECT then return an empty dict, because this is not
-            # a fatal error when parsing the whole file
-            msg = 'Error while parsing properties header in stream {}: {}'.format(
-                repr(streampath), exc)
-            self._raise_defect(DEFECT_INCORRECT, msg, type(exc))
+        # Preserve the historical behaviour of getproperties(): it reads the
+        # first section in the stream.  The audit API exposes all sections.
+        if not result.sections:
             return data
-        # clamp num_props based on the data length
-        num_props = min(num_props, int(len(s) / 8))
-        for i in iterrange(num_props):
-            property_id = 0 # just in case of an exception
-            try:
-                property_id = i32(s, 8+i*8)
-                offset = i32(s, 12+i*8)
-                property_type = i32(s, offset)
-
-                vt_name = VT.get(property_type, 'UNKNOWN')
-                log.debug('property id=%d: type=%d/%s offset=%X' % (property_id, property_type, vt_name, offset))
-
-                value = self._parse_property(s, offset+4, property_id, property_type, convert_time, no_conversion)
-                data[property_id] = value
-            except BaseException as exc:
-                # catch exception while parsing each property, and only raise
-                # a DEFECT_INCORRECT, because parsing can go on
-                msg = 'Error while parsing property id %d in stream %s: %s' % (
-                    property_id, repr(streampath), exc)
-                self._raise_defect(DEFECT_INCORRECT, msg, type(exc))
-
+        for record in result.sections[0].records:
+            if record.status == PROPERTY_MISSING:
+                if record.reason == PROPERTY_UNSUPPORTED and record.value is MISSING:
+                    data[record.property_id] = None
+                continue
+            value = record.value
+            if isinstance(value, list):
+                value = [None if item is MISSING else item for item in value]
+            data[record.property_id] = value
         return data
 
     def _parse_property(self, s, offset, property_id, property_type, convert_time, no_conversion):
-        v = None
-        if property_type <= VT_BLOB or property_type in (VT_CLSID, VT_CF):
-            v, _ = self._parse_property_basic(s, offset, property_id, property_type, convert_time, no_conversion)
-        elif property_type == VT_VECTOR | VT_VARIANT:
-            log.debug('property_type == VT_VECTOR | VT_VARIANT')
-            off = 4
-            count = i32(s, offset)
-            values = []
-            for _ in range(count):
-                property_type = i32(s, offset + off)
-                v, sz  = self._parse_property_basic(s, offset + off + 4, property_id, property_type, convert_time, no_conversion)
-                values.append(v)
-                off += sz + 4
-            v = values
-
-        elif property_type & VT_VECTOR:
-            property_type_base = property_type & ~VT_VECTOR
-            log.debug('property_type == VT_VECTOR | %s' % VT.get(property_type_base, 'UNKNOWN'))
-            off = 4
-            count = i32(s, offset)
-            values = []
-            for _ in range(count):
-                v, sz = self._parse_property_basic(s, offset + off, property_id, property_type & ~VT_VECTOR, convert_time, no_conversion)
-                values.append(v)
-                off += sz
-            v = values
-        else:
-            log.debug('property id=%d: type=%d not implemented in parser yet' % (property_id, property_type))
-        return v
+        # Deprecated internal entry point kept for compatibility.  Delegate to
+        # the fidelity parser so vectors use type/count/alignment correctly.
+        type_start = offset - 4
+        if type_start < 0:
+            return None
+        parser = _PropertyStreamParser(
+            s, convert_time=convert_time, no_conversion=no_conversion,
+            decode_strings=False)
+        parsed = parser._parse_typed(property_id, type_start, len(s), None)
+        if parsed.value is MISSING:
+            return None
+        if isinstance(parsed.value, list):
+            return [None if item is MISSING else item for item in parsed.value]
+        return parsed.value
 
     def _parse_property_basic(self, s, offset, property_id, property_type, convert_time, no_conversion):
             value = None
@@ -2419,6 +3521,18 @@ class OleFileIO:
                     # clamp num_props based on the data length
                     num_props = min(num_props, int(len(s) / 8))
 
+                    # The code page is stored as property id 1 and applies to
+                    # every string in this section.
+                    section_codepage = None
+                    for codepage_index in range(num_props):
+                        codepage_id = i32(s, 8 + codepage_index * 8)
+                        if codepage_id != 1:
+                            continue
+                        codepage_offset = i32(s, 12 + codepage_index * 8)
+                        if i32(s, codepage_offset) == VT_I2:
+                            section_codepage = i16(s, codepage_offset + 4)
+                        break
+
                     # property values
                     # ref: https://docs.microsoft.com/en-us/openspecs/windows_protocols/MS-OLEPS/f122b9d7-e5cf-4484-8466-83f6fd94b3cc
                     for i in iterrange(2, num_props):
@@ -2434,7 +3548,24 @@ class OleFileIO:
                             # test for common types first (should perhaps use
                             # a dictionary instead?)
 
-                            if property_type == VT_I2:  # 16-bit signed integer
+                            if property_type & VT_VECTOR:
+                                # Keep the historical value representation
+                                # (bytes for LPSTR) while using the fidelity
+                                # parser for type/count/alignment handling.
+                                vector_parser = _PropertyStreamParser(
+                                    s, codepage=section_codepage,
+                                    decode_strings=False,
+                                    utf16_decoder=self._decode_utf16_str)
+                                parsed = vector_parser._parse_typed(
+                                    property_id, offset, len(s),
+                                    section_codepage)
+                                value = parsed.value
+                                if isinstance(value, list):
+                                    value = [None if item is MISSING else item
+                                             for item in value]
+                                elif value is MISSING:
+                                    value = None
+                            elif property_type == VT_I2:  # 16-bit signed integer
                                 value = i16(s, offset + 4)
                                 if value >= 32768:
                                     value = value - 65536

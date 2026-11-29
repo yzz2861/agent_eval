@@ -400,6 +400,24 @@ of indexes can be passed as no\_conversion (new in v0.25):
 
     p = ole.getproperties('specialprops', convert_time=True, no_conversion=[10])
 
+For defensive parsing, :py:meth:`olefile.OleFileIO.getproperties_audit`
+returns a :py:class:`olefile.PropertyAudit` instead. Each section is parsed
+with its own code page, and every property/member has a status, raw bytes and
+an independent ``[start, end)`` source range. This makes an empty vector, an
+empty vector member and an unreadable value distinguishable (``MISSING`` is
+used for the latter). A malformed member is bounded by its containing property,
+so it cannot shift the start of the next property. ``getproperties`` and
+``get_metadata`` keep their legacy return types.
+
+::
+
+    audit = ole.getproperties_audit('specialprops')
+    for section in audit.sections:
+        for record in section.records:
+            print(record.property_id, record.status, record.source_range)
+            for member in record.members:
+                print('  ', member.value, member.source_range, member.status)
+
 :py:meth:`olefile.OleFileIO.get_userdefined_properties` can be used to parse streams
 containing user-defined properties.
 (new in v0.47)
@@ -444,4 +462,3 @@ and ``-d`` to generate very verbose debugging information.
 
 You may also add the option ``-l debug`` to display debugging messages
 (very verbose).
-

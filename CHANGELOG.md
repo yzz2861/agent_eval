@@ -6,6 +6,9 @@ olefile.py
 * 2023-11-30 v0.47.dev6:
     - fixed issue #142: isOleFile has a new data parameter to handle files in memory properly
     - fixed issue #156: write_sect now correctly detects when data is larger than the sector size
+    - added fidelity property parsing with per-section code pages, typed vector
+      alignment, member source ranges and a getproperties_audit entry point;
+      legacy getproperties/get_metadata return types are unchanged
     - removed method get_document_variables, to be integrated in oletools (Word specific feature)
     - use GitHub actions for testing and Codecov for coverage, added python 3.8 to 3.12 (PR #157 by @hugovk)
 * 2020-10-07 v0.47.dev4:
