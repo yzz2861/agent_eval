@@ -1043,6 +1043,33 @@ class DateTimeValues:
 
         return int(normalized_timestamp)
 
+    def GetTimeDifference(self, other, **kwargs):
+        """Retrieves time difference evidence against other date time values.
+
+        Args:
+          other (DateTimeValues): date time values to compare against.
+          kwargs (dict): arguments for TimeDifferenceEvidence.
+
+        Returns:
+          TimeDifferenceEvidence: time difference evidence.
+        """
+        # pylint: disable=import-outside-toplevel
+        from dfdatetime import time_difference
+
+        return time_difference.TimeDifferenceEvidence(self, other, **kwargs)
+
+    def GetTimeDifferenceEvidence(self, other, **kwargs):
+        """Retrieves time difference evidence against other date time values.
+
+        Args:
+          other (DateTimeValues): date time values to compare against.
+          kwargs (dict): arguments for TimeDifferenceEvidence.
+
+        Returns:
+          TimeDifferenceEvidence: time difference evidence.
+        """
+        return self.GetTimeDifference(other, **kwargs)
+
     def GetTimeOfDay(self):
         """Retrieves the time of day represented by the date and time values.
 

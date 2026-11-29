@@ -140,6 +140,14 @@ dfdatetime.precisions module
    :show-inheritance:
    :undoc-members:
 
+dfdatetime.time\_difference module
+----------------------------------
+
+.. automodule:: dfdatetime.time_difference
+   :members:
+   :show-inheritance:
+   :undoc-members:
+
 dfdatetime.rfc2579\_date\_time module
 -------------------------------------
 

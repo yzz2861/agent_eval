@@ -72,6 +72,27 @@ occurred during that specific hour.
 * [File Times](https://learn.microsoft.com/en-us/windows/win32/sysinfo/file-times)
 * [Precision and accuracy of DateTime](https://learn.microsoft.com/en-us/archive/blogs/ericlippert/precision-and-accuracy-of-datetime), by Eric Lippert, April 8, 2010
 
+## Time difference evidence
+
+The `dfdatetime.time_difference` module combines the normalized timestamp of a
+date and time value with its encoding precision, an independent error bound and
+an optional shared clock error group. The feasible difference of two values is
+defined as `second - first` and is calculated with exact rational arithmetic.
+
+Values that belong to the same shared clock error group have the same clock
+bias. That bias cancels in the difference and is only counted once. Values in
+different groups have independent biases, so both shared error bounds widen the
+resulting difference range.
+
+The default `centered` precision mode maps an encoding resolution `q` to
+`[-q/2, +q/2]`. The `bucket` mode maps it to `[0, q]` for formats that store the
+start of a precision bucket. Unknown, not set and never semantics propagate as
+unknown, not set and infinite ranges respectively.
+
+`TimeDifferenceEvidence.GetExtremeAssignments` returns the concrete encoding,
+independent-error and shared-clock offsets that realize the lower and upper
+bounds, so the result can be audited without floating-point arithmetic.
+
 ## .NET DateTime
 ### Characteristics
 
