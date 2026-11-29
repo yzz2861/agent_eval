@@ -119,6 +119,18 @@ class UnknownHashTypeException(CycloneDxModelException):
     pass  # TODO research deprecation of this...
 
 
+class ContradictoryDigestClaimException(CycloneDxModelException):
+    """
+    Exception raised when multiple claims of the same digest algorithm
+    declare mutually contradictory digest values for the same component.
+
+    Contradictions are represented on the verification result by default.
+    This exception is only raised when the verifier is explicitly asked to
+    reject contradictions eagerly via ``raise_on_contradiction=True``.
+    """
+    pass
+
+
 class LicenseExpressionAlongWithOthersException(CycloneDxModelException):
     """
     Exception raised when a LicenseExpression was detected along with other licenses.
