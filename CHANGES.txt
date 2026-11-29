@@ -6,6 +6,8 @@ defusedxml 0.8.0
 
 *Release date: 2023*
 
+- Add ``defusedxml.xinclude.controlled_xinclude()`` for in-memory, budgeted
+  XInclude expansion without file or network access
 - Fix testing without lxml
 - Test on 3.13-dev and PyPy 3.9
 

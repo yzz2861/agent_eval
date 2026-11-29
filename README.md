@@ -544,6 +544,15 @@ are processed. Some Python XML libraries and libxml2 support XInclude
 but don't have an option to sandbox inclusion and limit it to allowed
 directories.
 
+`defusedxml.xinclude.controlled_xinclude()` provides an explicit,
+sandboxed expansion path. Resources are never fetched from a URI or opened
+from a path; each `href`, base URI and `parse` mode must match a material
+previously registered in an `InMemoryMaterialTable`. Relative references
+are resolved as strings inside that table, while `file:`, FTP and HTTP(S)
+URIs are rejected. An `XIncludeBudget` limits recursive inclusions,
+`fallback` is only used for missing-material errors, and expansion works on
+a deep copy so an error never leaves a partially replaced input tree.
+
 ### XMLSchema location
 
 A validating XML parser may download schema files from the information

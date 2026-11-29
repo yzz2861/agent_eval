@@ -21,6 +21,14 @@ from defusedxml import (
     ExternalReferenceForbidden,
     NotSupportedError,
 )
+from defusedxml.xinclude import (
+    MATERIAL_IDENTITY_ATTRIBUTE,
+    InMemoryMaterialTable,
+    MaterialNotFound,
+    XIncludeBudget,
+    XIncludeCycle,
+    controlled_xinclude,
+)
 
 from xml.etree.ElementTree import Element as ElementAfterImport
 
@@ -489,6 +497,238 @@ class XmlRpcTarget(object):
         self._data.append("</%s>" % tag)
 
 
+class TestControlledXInclude(DefusedTestCase):
+    base_uri = "mem://root/document.xml"
+
+    def test_relative_reference_preserves_material_identity(self):
+        table = InMemoryMaterialTable()
+        table.register(
+            "shared/item.xml",
+            "<shared id='item' xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='nested/leaf.xml'/></shared>".encode("ascii"),
+            base_uri=self.base_uri,
+            material_id="item",
+        )
+        table.register(
+            "nested/leaf.xml",
+            b"<leaf>nested content</leaf>",
+            base_uri="mem://root/shared/item.xml",
+            material_id="leaf",
+        )
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='shared/item.xml'/></root>",
+            forbid_dtd=True,
+        )
+
+        with mock.patch("builtins.open") as open_file, mock.patch(
+            "urllib.request.urlopen"
+        ) as urlopen, mock.patch("urllib.request.urlretrieve") as urlretrieve, mock.patch(
+            "xml.etree.ElementTree.parse"
+        ) as et_parse, mock.patch(
+            "xml.etree.ElementTree.iterparse"
+        ) as et_iterparse:
+            expanded = controlled_xinclude(root, table, base_uri=self.base_uri, budget=10)
+
+        open_file.assert_not_called()
+        urlopen.assert_not_called()
+        urlretrieve.assert_not_called()
+        et_parse.assert_not_called()
+        et_iterparse.assert_not_called()
+        self.assertEqual(expanded.tag, "root")
+        self.assertEqual(expanded[0].get(MATERIAL_IDENTITY_ATTRIBUTE), "item")
+        self.assertEqual(expanded.find(".//leaf").get(MATERIAL_IDENTITY_ATTRIBUTE), "leaf")
+        self.assertEqual(expanded.find(".//shared").get(MATERIAL_IDENTITY_ATTRIBUTE), "item")
+        self.assertEqual(expanded.findtext(".//leaf"), "nested content")
+        self.assertEqual(len(root), 1)
+        self.assertEqual(root[0].tag, "{http://www.w3.org/2001/XInclude}include")
+
+    def test_lookup_binds_uri_base_and_parse_mode(self):
+        table = InMemoryMaterialTable()
+        table.register("note.txt", "text material", parse_mode="text", base_uri=self.base_uri)
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='note.txt' parse='xml'/></root>",
+            forbid_dtd=True,
+        )
+
+        with self.assertRaises(MaterialNotFound):
+            controlled_xinclude(root, table, base_uri=self.base_uri, budget=1)
+
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='note.txt' parse='text'/></root>",
+            forbid_dtd=True,
+        )
+        expanded = controlled_xinclude(root, table, base_uri=self.base_uri, budget=1)
+        self.assertEqual(expanded.text, "text material")
+
+    def test_include_xml_base_binds_relative_reference(self):
+        table = InMemoryMaterialTable()
+        table.register(
+            "based/item.xml",
+            b"<based-item/>",
+            base_uri="mem://other/",
+            material_id="based",
+        )
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include xml:base='mem://other/' href='based/item.xml'/>"
+            "</root>",
+            forbid_dtd=True,
+        )
+
+        expanded = controlled_xinclude(root, table, base_uri=self.base_uri, budget=1)
+        self.assertEqual(expanded[0].get(MATERIAL_IDENTITY_ATTRIBUTE), "based")
+
+    def test_cycle_uses_fallback_only_for_agreed_failure(self):
+        table = InMemoryMaterialTable()
+        table.register(
+            "cycle.xml",
+            b"<cycle xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            b"<xi:include href='mem://root/cycle.xml'>"
+            b"<xi:fallback>must not be used</xi:fallback></xi:include></cycle>",
+            base_uri="mem://root",
+            material_id="cycle",
+        )
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='mem://root/cycle.xml'/></root>",
+            forbid_dtd=True,
+        )
+        original = ElementTree.tostring(root)
+
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            with self.assertRaises(XIncludeCycle):
+                controlled_xinclude(root, table, base_uri=self.base_uri, budget=10)
+
+        urlopen.assert_not_called()
+        self.assertEqual(ElementTree.tostring(root), original)
+
+    def test_legal_fallback_for_missing_material(self):
+        table = InMemoryMaterialTable()
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<before/><xi:include href='missing.xml'>"
+            "<xi:fallback><safe>fallback</safe></xi:fallback>"
+            "</xi:include><after/></root>",
+            forbid_dtd=True,
+        )
+
+        with mock.patch("urllib.request.urlopen") as urlopen, mock.patch(
+            "urllib.request.urlretrieve"
+        ) as urlretrieve:
+            expanded = controlled_xinclude(
+                root, table, base_uri=self.base_uri, budget=XIncludeBudget(1)
+            )
+
+        urlopen.assert_not_called()
+        urlretrieve.assert_not_called()
+        self.assertEqual([child.tag for child in expanded], ["before", "safe", "after"])
+        self.assertEqual(expanded.findtext("safe"), "fallback")
+
+    def test_fallback_is_not_used_for_invalid_material(self):
+        table = InMemoryMaterialTable()
+        table.register("broken.xml", b"<unclosed>", base_uri=self.base_uri)
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='broken.xml'>"
+            "<xi:fallback>must not be used</xi:fallback>"
+            "</xi:include></root>",
+            forbid_dtd=True,
+        )
+        original = ElementTree.tostring(root)
+
+        with self.assertRaises(ElementTree.ParseError):
+            controlled_xinclude(root, table, base_uri=self.base_uri, budget=1)
+
+        self.assertEqual(ElementTree.tostring(root), original)
+
+    def test_external_schemes_are_rejected_without_loader(self):
+        table = InMemoryMaterialTable()
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='file:///etc/passwd'/></root>",
+            forbid_dtd=True,
+        )
+
+        with mock.patch("builtins.open") as open_file, mock.patch(
+            "urllib.request.urlopen"
+        ) as urlopen:
+            with self.assertRaises(ExternalReferenceForbidden):
+                controlled_xinclude(root, table, budget=1)
+
+        open_file.assert_not_called()
+        urlopen.assert_not_called()
+
+    def test_material_registration_rejects_external_schemes(self):
+        table = InMemoryMaterialTable()
+        with self.assertRaises(ExternalReferenceForbidden):
+            table.register("http://example.invalid/material.xml", b"<x/>")
+        with self.assertRaises(ExternalReferenceForbidden):
+            table.register("material.xml", b"<x/>", base_uri="file:///tmp/materials")
+
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='https://example.invalid/material.xml'/></root>",
+            forbid_dtd=True,
+        )
+        with mock.patch("builtins.open") as open_file, mock.patch(
+            "urllib.request.urlopen"
+        ) as urlopen, mock.patch("urllib.request.urlretrieve") as urlretrieve:
+            with self.assertRaises(ExternalReferenceForbidden):
+                controlled_xinclude(root, table, budget=1)
+
+        open_file.assert_not_called()
+        urlopen.assert_not_called()
+        urlretrieve.assert_not_called()
+
+    def test_failure_does_not_leave_partial_replacement(self):
+        table = InMemoryMaterialTable()
+        table.register("good.xml", b"<good>ok</good>", base_uri=self.base_uri, material_id="good")
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='good.xml'/>"
+            "<xi:include href='missing.xml'/></root>",
+            forbid_dtd=True,
+        )
+        original = ElementTree.tostring(root)
+
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            with self.assertRaises(MaterialNotFound):
+                controlled_xinclude(root, table, base_uri=self.base_uri, budget=10)
+
+        urlopen.assert_not_called()
+        self.assertEqual(ElementTree.tostring(root), original)
+
+    def test_recursive_budget_is_shared_by_nested_expansion(self):
+        table = InMemoryMaterialTable()
+        table.register(
+            "outer.xml",
+            b"<outer xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            b"<xi:include href='inner.xml'/></outer>",
+            base_uri=self.base_uri,
+            material_id="outer",
+        )
+        table.register(
+            "inner.xml", b"<inner/>", base_uri="mem://root/outer.xml", material_id="inner"
+        )
+        root = ElementTree.fromstring(
+            "<root xmlns:xi='http://www.w3.org/2001/XInclude'>"
+            "<xi:include href='outer.xml'/></root>",
+            forbid_dtd=True,
+        )
+        original = ElementTree.tostring(root)
+
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            with self.assertRaises(Exception) as context:
+                controlled_xinclude(root, table, base_uri=self.base_uri, budget=XIncludeBudget(1))
+
+        urlopen.assert_not_called()
+        self.assertEqual(context.exception.__class__.__name__, "XIncludeBudgetExceeded")
+        self.assertEqual(ElementTree.tostring(root), original)
+
+
 class TestXmlRpc(DefusedTestCase):
     module = xmlrpc
 
@@ -588,6 +828,7 @@ def test_main():
         TestDefusedMinidomWithParser,
         TestDefusedPulldom,
         TestDefusedSax,
+        TestControlledXInclude,
         TestDefusedLxml,
         TestXmlRpc,
         TestDefusedGzip,
