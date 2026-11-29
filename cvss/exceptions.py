@@ -136,3 +136,28 @@ class CVSS4RHMalformedError(CVSS4Error):
     """
 
     pass
+
+
+class CVSS4CertificateError(CVSS4Error):
+    """
+    General CVSS4 calculation-certificate exception.
+    """
+
+    pass
+
+
+class CVSS4CertificateInvalid(CVSS4CertificateError):
+    """
+    Exception raised when a CVSS4 calculation certificate does not validate.
+
+    The structured validation report is available as ``report``.
+    """
+
+    def __init__(self, report):
+        self.report = report
+        errors = report.get("errors", []) if isinstance(report, dict) else []
+        if errors:
+            detail = errors[0].get("message", "certificate is invalid")
+        else:
+            detail = "certificate is invalid"
+        super(CVSS4CertificateInvalid, self).__init__(detail)

@@ -71,6 +71,37 @@ Sample output:
    (9.9,)
    ('Critical',)
 
+CVSS4 calculation certificates
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The CVSS4 score API is unchanged.  A calculation certificate is opt-in and
+records the macro-vector classification, lookup-table rows, severity
+distances, interpolation inputs and final rounding used to produce the score.
+
+.. code-block:: python
+
+    from cvss import CVSS4, validate_certificate
+
+    vector = 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:N'
+    cvss = CVSS4(vector)
+    certificate = cvss.certificate()
+
+    report = validate_certificate(certificate, vector)
+    print(report['valid'])          # True
+    print(report['errors'])         # [] on success
+
+``validate_certificate()`` consumes only the certificate and the original
+vector.  It independently recomputes every step and does not call
+``CVSS4.compute_base_score()`` or ``CVSS4.macroVector()``.  Each failure is
+located by a certificate path such as ``macro_vector.eq1``,
+``lookup_table.next_lower.eq3eq6.value`` or ``rounding.rounded_score``.  Pass
+``raise_on_error=True`` to raise ``CVSS4CertificateInvalid`` with the same
+report attached as ``exception.report``.
+
+Certificates carry a schema name, certificate version, CVSS version and
+algorithm identity, so a verifier can reject an incompatible proof before
+checking its intermediate values.
+
 Interactive calculator
 ~~~~~~~~~~~~~~~~~~~~~~
 

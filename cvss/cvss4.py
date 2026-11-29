@@ -35,9 +35,19 @@ The library is compatible with both Python 2 and Python 3.
 from __future__ import unicode_literals
 
 import copy
+import math
 from decimal import ROUND_HALF_UP
 from decimal import Decimal as D
 
+from .certificate4 import (
+    CERTIFICATE_ALGORITHM,
+    CERTIFICATE_METRICS,
+    CERTIFICATE_SCHEMA,
+    CERTIFICATE_VERSION,
+    CVSS4_VERSION,
+    validate_certificate,
+    verify_certificate,
+)
 from .constants4 import (
     CVSS_LOOKUP_GLOBAL,
     EPSILON,
@@ -72,16 +82,42 @@ def final_rounding(x):
     return float(D(x + EPSILON).quantize(D("0.1"), rounding=ROUND_HALF_UP))
 
 
+def _number_or_none(value):
+    if isinstance(value, float) and math.isnan(value):
+        return None
+    return value
+
+
+def _certificate_lookup_entry(key):
+    if key in CVSS_LOOKUP_GLOBAL:
+        return OrderedDict([("key", key), ("present", True), ("value", CVSS_LOOKUP_GLOBAL[key])])
+    return OrderedDict([("key", key), ("present", False), ("value", None)])
+
+
+def _severity_for_score(score):
+    if score == 0.0:
+        return "None"
+    if score <= 3.9:
+        return "Low"
+    if score <= 6.9:
+        return "Medium"
+    if score <= 8.9:
+        return "High"
+    return "Critical"
+
+
 class CVSS4(object):
     """
     Class to hold CVSS4 vector, parsed values, and all scores.
     """
 
-    def __init__(self, vector):
+    def __init__(self, vector, certificate=False):
         """
         Args:
             vector (str): string specifying CVSS4 vector, fields may be out of order, fields which
                           are not mandatory may be missing
+            certificate (bool): also attach a calculation certificate, available through
+                                ``certificate()``.  The default preserves the original API.
         """
         self.vector = vector
         self.metrics = {}
@@ -89,12 +125,17 @@ class CVSS4(object):
 
         self.base_score = None
         self.severity = None
+        self._certificate = None
+        self._collect_certificate = bool(certificate)
 
         self.parse_vector()
         self.check_mandatory()
         self.add_missing_optional()
         self.compute_base_score()
         self.compute_severity()
+        self._collect_certificate = False
+        if self._certificate is not None:
+            self._certificate["severity"] = self.severity
 
     @classmethod
     def from_rh_vector(cls, vector):
@@ -360,12 +401,79 @@ class CVSS4(object):
 
         # E_levels = {"U": 0.2, "P": 0.1, "A": 0}
 
+        collect_certificate = self._collect_certificate
+        certificate = None
+        if not collect_certificate:
+            self._certificate = None
         macroVector = self.macroVector()
+        zero_impact = all(
+            [self.m(metric) == "N" for metric in ["VC", "VI", "VA", "SC", "SI", "SA"]]
+        )
 
-        if all([self.m(metric) == "N" for metric in ["VC", "VI", "VA", "SC", "SI", "SA"]]):
+        if collect_certificate:
+            effective_metrics = OrderedDict(
+                (metric, self.m(metric)) for metric in CERTIFICATE_METRICS
+            )
+            certificate = OrderedDict()
+            certificate["schema"] = CERTIFICATE_SCHEMA
+            certificate["version"] = CERTIFICATE_VERSION
+            certificate["cvss_version"] = CVSS4_VERSION
+            certificate["algorithm"] = CERTIFICATE_ALGORITHM
+            certificate["vector"] = self.vector
+            certificate["effective_metrics"] = effective_metrics
+            certificate["macro_vector"] = OrderedDict(
+                [
+                    ("eq1", macroVector[0]),
+                    ("eq2", macroVector[1]),
+                    ("eq3", macroVector[2]),
+                    ("eq4", macroVector[3]),
+                    ("eq5", macroVector[4]),
+                    ("eq6", macroVector[5]),
+                    ("value", macroVector),
+                ]
+            )
+            certificate["zero_impact"] = zero_impact
+
+        if zero_impact:
             self.base_score = 0.0
+            if collect_certificate:
+                certificate["early_exit"] = OrderedDict(
+                    [
+                        ("reason", "all_impact_metrics_none"),
+                        ("metrics", ["VC", "VI", "VA", "SC", "SI", "SA"]),
+                    ]
+                )
+                certificate["lookup_table"] = None
+                certificate["distance"] = None
+                certificate["interpolation"] = None
+                certificate["rounding"] = OrderedDict(
+                    [
+                        ("method", "early_exit"),
+                        ("value_before_clamp", 0.0),
+                        ("value_after_clamp", 0.0),
+                        ("epsilon", None),
+                        ("rounded_score", 0.0),
+                        ("base_score", 0.0),
+                    ]
+                )
+                certificate["base_score"] = 0.0
+                certificate["severity"] = "None"
+                self._certificate = certificate
             return
+        if collect_certificate:
+            certificate["early_exit"] = None
         value = CVSS_LOOKUP_GLOBAL[macroVector]
+
+        if collect_certificate:
+            certificate["lookup_table"] = OrderedDict(
+                [
+                    (
+                        "current",
+                        OrderedDict([("key", macroVector), ("value", value)]),
+                    ),
+                    ("next_lower", None),
+                ]
+            )
 
         eq1_val = int(macroVector[0])
         eq2_val = int(macroVector[1])
@@ -405,6 +513,17 @@ class CVSS4(object):
                 str(val) for val in [eq1_val, eq2_val, eq3_val + 1, eq4_val, eq5_val, eq6_val + 1]
             )
 
+        if collect_certificate:
+            if eq3_val == 0 and eq6_val == 0:
+                eq3eq6_certificate_branches = [
+                    _certificate_lookup_entry(eq3eq6_next_lower_macro_left),
+                    _certificate_lookup_entry(eq3eq6_next_lower_macro_right),
+                ]
+            else:
+                eq3eq6_certificate_branches = [
+                    _certificate_lookup_entry(eq3eq6_next_lower_macro)
+                ]
+
         eq4_next_lower_macro = "".join(
             str(val) for val in [eq1_val, eq2_val, eq3_val, eq4_val + 1, eq5_val, eq6_val]
         )
@@ -434,11 +553,45 @@ class CVSS4(object):
         score_eq4_next_lower_macro = CVSS_LOOKUP_GLOBAL.get(eq4_next_lower_macro, float("nan"))
         score_eq5_next_lower_macro = CVSS_LOOKUP_GLOBAL.get(eq5_next_lower_macro, float("nan"))
 
+        if collect_certificate:
+            certificate["lookup_table"]["next_lower"] = OrderedDict(
+                [
+                    ("eq1", _certificate_lookup_entry(eq1_next_lower_macro)),
+                    ("eq2", _certificate_lookup_entry(eq2_next_lower_macro)),
+                    (
+                        "eq3eq6",
+                        OrderedDict(
+                            [
+                                ("branches", eq3eq6_certificate_branches),
+                                ("value", _number_or_none(score_eq3eq6_next_lower_macro)),
+                            ]
+                        ),
+                    ),
+                    ("eq4", _certificate_lookup_entry(eq4_next_lower_macro)),
+                    ("eq5", _certificate_lookup_entry(eq5_next_lower_macro)),
+                ]
+            )
+
         eq1_maxes = self.get_eq_maxes(macroVector, 1)
         eq2_maxes = self.get_eq_maxes(macroVector, 2)
         eq3_eq6_maxes = self.get_eq_maxes(macroVector, 3)[macroVector[5]]
         eq4_maxes = self.get_eq_maxes(macroVector, 4)
         eq5_maxes = self.get_eq_maxes(macroVector, 5)
+
+        if collect_certificate:
+            certificate_max_composed = OrderedDict(
+                [
+                    ("eq1", list(eq1_maxes)),
+                    ("eq2", list(eq2_maxes)),
+                    ("eq3eq6", list(eq3_eq6_maxes)),
+                    ("eq4", list(eq4_maxes)),
+                    ("eq5", list(eq5_maxes)),
+                ]
+            )
+            certificate_evaluations = []
+            certificate_selected_index = None
+            certificate_selected_vector = None
+            certificate_selected_distances = None
 
         max_vectors = []
         for eq1_max in eq1_maxes:
@@ -448,7 +601,7 @@ class CVSS4(object):
                         for eq5max in eq5_maxes:
                             max_vectors.append(eq1_max + eq2_max + eq3_eq6_max + eq4_max + eq5max)
 
-        for max_vector in max_vectors:
+        for max_vector_index, max_vector in enumerate(max_vectors):
             severity_distance_AV = (
                 AV_levels[self.m("AV")] - AV_levels[self.extract_value_metric("AV", max_vector)]
             )
@@ -492,28 +645,62 @@ class CVSS4(object):
                 AR_levels[self.m("AR")] - AR_levels[self.extract_value_metric("AR", max_vector)]
             )
 
-            if any(
-                [
-                    met < 0
-                    for met in [
-                        severity_distance_AV,
-                        severity_distance_PR,
-                        severity_distance_UI,
-                        severity_distance_AC,
-                        severity_distance_AT,
-                        severity_distance_VC,
-                        severity_distance_VI,
-                        severity_distance_VA,
-                        severity_distance_SC,
-                        severity_distance_SI,
-                        severity_distance_SA,
-                        severity_distance_CR,
-                        severity_distance_IR,
-                        severity_distance_AR,
-                    ]
+            negative_metrics = [
+                metric
+                for metric, value_distance in [
+                    ("AV", severity_distance_AV),
+                    ("PR", severity_distance_PR),
+                    ("UI", severity_distance_UI),
+                    ("AC", severity_distance_AC),
+                    ("AT", severity_distance_AT),
+                    ("VC", severity_distance_VC),
+                    ("VI", severity_distance_VI),
+                    ("VA", severity_distance_VA),
+                    ("SC", severity_distance_SC),
+                    ("SI", severity_distance_SI),
+                    ("SA", severity_distance_SA),
+                    ("CR", severity_distance_CR),
+                    ("IR", severity_distance_IR),
+                    ("AR", severity_distance_AR),
                 ]
-            ):
+                if value_distance < 0
+            ]
+            if collect_certificate:
+                certificate_distances = OrderedDict(
+                    [
+                        ("AV", severity_distance_AV),
+                        ("PR", severity_distance_PR),
+                        ("UI", severity_distance_UI),
+                        ("AC", severity_distance_AC),
+                        ("AT", severity_distance_AT),
+                        ("VC", severity_distance_VC),
+                        ("VI", severity_distance_VI),
+                        ("VA", severity_distance_VA),
+                        ("SC", severity_distance_SC),
+                        ("SI", severity_distance_SI),
+                        ("SA", severity_distance_SA),
+                        ("CR", severity_distance_CR),
+                        ("IR", severity_distance_IR),
+                        ("AR", severity_distance_AR),
+                    ]
+                )
+                certificate_evaluations.append(
+                    OrderedDict(
+                        [
+                            ("index", max_vector_index),
+                            ("vector", max_vector),
+                            ("distances", certificate_distances),
+                            ("negative_metrics", negative_metrics),
+                            ("selected", not negative_metrics),
+                        ]
+                    )
+                )
+            if negative_metrics:
                 continue
+            if collect_certificate:
+                certificate_selected_index = max_vector_index
+                certificate_selected_vector = max_vector
+                certificate_selected_distances = certificate_distances
             break
 
         current_severity_distance_eq1 = (
@@ -600,10 +787,187 @@ class CVSS4(object):
         )
 
         value -= mean_distance
+        value_before_clamp = value
         value = max(0.0, value)
         value = min(10.0, value)
+        value_after_clamp = value
 
-        self.base_score = final_rounding(value)
+        rounded_score = final_rounding(value)
+        self.base_score = rounded_score
+
+        if collect_certificate:
+            if certificate_selected_index is None:
+                certificate_fallback = True
+                certificate_selected_index = len(max_vectors) - 1
+                certificate_selected_vector = max_vectors[-1]
+                certificate_selected_distances = certificate_evaluations[-1]["distances"]
+            else:
+                certificate_fallback = False
+
+            certificate["distance"] = OrderedDict(
+                [
+                    ("max_composed", certificate_max_composed),
+                    ("max_vectors", list(max_vectors)),
+                    ("evaluations", certificate_evaluations),
+                    (
+                        "selected",
+                        OrderedDict(
+                            [
+                                ("index", certificate_selected_index),
+                                ("vector", certificate_selected_vector),
+                                ("distances", certificate_selected_distances),
+                                ("fallback", certificate_fallback),
+                            ]
+                        ),
+                    ),
+                    (
+                        "severity",
+                        OrderedDict(
+                            [
+                                ("eq1", current_severity_distance_eq1),
+                                ("eq2", current_severity_distance_eq2),
+                                ("eq3eq6", current_severity_distance_eq3eq6),
+                                ("eq4", current_severity_distance_eq4),
+                            ]
+                        ),
+                    ),
+                ]
+            )
+
+            max_severity_table = OrderedDict(
+                [
+                    ("eq1", MAX_SEVERITY["eq1"][eq1_val]),
+                    ("eq2", MAX_SEVERITY["eq2"][eq2_val]),
+                    ("eq3eq6", MAX_SEVERITY["eq3eq6"][eq3_val][eq6_val]),
+                    ("eq4", MAX_SEVERITY["eq4"][eq4_val]),
+                    ("eq5", MAX_SEVERITY["eq5"][eq5_val]),
+                ]
+            )
+
+            available_distances = OrderedDict(
+                [
+                    ("eq1", available_distance_eq1),
+                    ("eq2", available_distance_eq2),
+                    ("eq3eq6", available_distance_eq3eq6),
+                    ("eq4", available_distance_eq4),
+                    ("eq5", available_distance_eq5),
+                ]
+            )
+            percentages = OrderedDict(
+                [
+                    (
+                        "eq1",
+                        percent_to_next_eq1_severity
+                        if type(available_distance_eq1) in (float, int)
+                        and available_distance_eq1 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq2",
+                        percent_to_next_eq2_severity
+                        if type(available_distance_eq2) in (float, int)
+                        and available_distance_eq2 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq3eq6",
+                        percent_to_next_eq3eq6_severity
+                        if type(available_distance_eq3eq6) in (float, int)
+                        and available_distance_eq3eq6 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq4",
+                        percent_to_next_eq4_severity
+                        if type(available_distance_eq4) in (float, int)
+                        and available_distance_eq4 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq5",
+                        percent_to_next_eq5_severity
+                        if type(available_distance_eq5) in (float, int)
+                        and available_distance_eq5 >= 0
+                        else None,
+                    ),
+                ]
+            )
+            normalized_severities = OrderedDict(
+                [
+                    (
+                        "eq1",
+                        normalized_severity_eq1
+                        if type(available_distance_eq1) in (float, int)
+                        and available_distance_eq1 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq2",
+                        normalized_severity_eq2
+                        if type(available_distance_eq2) in (float, int)
+                        and available_distance_eq2 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq3eq6",
+                        normalized_severity_eq3eq6
+                        if type(available_distance_eq3eq6) in (float, int)
+                        and available_distance_eq3eq6 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq4",
+                        normalized_severity_eq4
+                        if type(available_distance_eq4) in (float, int)
+                        and available_distance_eq4 >= 0
+                        else None,
+                    ),
+                    (
+                        "eq5",
+                        normalized_severity_eq5
+                        if type(available_distance_eq5) in (float, int)
+                        and available_distance_eq5 >= 0
+                        else None,
+                    ),
+                ]
+            )
+
+            certificate["interpolation"] = OrderedDict(
+                [
+                    ("step", step),
+                    ("max_severity_table", max_severity_table),
+                    (
+                        "max_severity",
+                        OrderedDict(
+                            (name, count * step) for name, count in max_severity_table.items()
+                        ),
+                    ),
+                    (
+                        "available_distance",
+                        OrderedDict(
+                            (name, _number_or_none(distance))
+                            for name, distance in available_distances.items()
+                        ),
+                    ),
+                    ("percent_to_next", percentages),
+                    ("normalized_severity", normalized_severities),
+                    ("n_existing_lower", n_existing_lower),
+                    ("mean_distance", mean_distance),
+                ]
+            )
+            certificate["rounding"] = OrderedDict(
+                [
+                    ("method", "round_half_up_0.1"),
+                    ("value_before_clamp", value_before_clamp),
+                    ("value_after_clamp", value_after_clamp),
+                    ("epsilon", EPSILON),
+                    ("rounded_score", rounded_score),
+                    ("base_score", rounded_score),
+                ]
+            )
+            certificate["base_score"] = rounded_score
+            certificate["severity"] = _severity_for_score(rounded_score)
+            self._certificate = certificate
 
     def clean_vector(self, output_prefix=True):
         """
@@ -656,6 +1020,36 @@ class CVSS4(object):
             self.severity = "High"
         else:
             self.severity = "Critical"
+
+    def certificate(self):
+        """
+        Returns a JSON-serialisable calculation certificate for this vector.
+
+        The certificate records the macro-vector classification, the lookup
+        table rows that were used, severity distances, interpolation values and
+        the final rounding.  It can be checked independently with
+        ``cvss.certificate4.validate_certificate(certificate, vector)``.
+
+        Returns:
+            (dict): calculation certificate
+        """
+        if self._certificate is None:
+            self._collect_certificate = True
+            try:
+                self.compute_base_score()
+                self.compute_severity()
+            finally:
+                self._collect_certificate = False
+            self._certificate["severity"] = self.severity
+        return copy.deepcopy(self._certificate)
+
+    def calculation_certificate(self):
+        """Alias for :meth:`certificate`."""
+        return self.certificate()
+
+    def get_certificate(self):
+        """Alias for :meth:`certificate`."""
+        return self.certificate()
 
     def scores(self):
         """
