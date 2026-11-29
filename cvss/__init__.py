@@ -5,6 +5,13 @@
 from .cvss2 import CVSS2
 from .cvss3 import CVSS3
 from .cvss4 import CVSS4
+from .contributions import (
+    Control,
+    cvss_score_function,
+    enumerate_permutation_distribution,
+    exhaustive_marginal_contributions,
+    marginal_contributions,
+)
 from .exceptions import CVSS2Error, CVSS3Error, CVSS4Error, CVSSError
 from .interactive import ask_interactively
 

@@ -52,6 +52,55 @@ Library
     print(c.scores())
     print(c.severities())
 
+Control contributions
+~~~~~~~~~~~~~~~~~~~~~
+
+The contribution analyzer treats the complete CVSS scoring implementation as a black-box oracle.
+Each control assigns one or more metrics, and the CVSS object is rebuilt and rescored after every
+application. No metric weights or linear approximations are used.
+
+.. code-block:: python
+
+    from cvss import (
+        CVSS3, Control, cvss_score_function,
+        enumerate_permutation_distribution, marginal_contributions,
+    )
+
+    vector = (
+        'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/'
+        'E:H/RL:U/RC:C/CR:H/IR:H/AR:H/'
+        'MAV:N/MAC:L/MPR:N/MUI:N/MS:U/MC:H/MI:H/MA:H'
+    )
+    metrics = dict(part.split(':') for part in vector.split('/')[1:])
+    controls = (
+        Control('reduce-confidentiality', 'red', {'MC': 'L'}),
+        Control('remove-integrity', 'green', {'MI': 'N'}),
+        Control(
+            'dependent-control', 'blue', {'MA': 'N'},
+            prerequisites=('remove-integrity',),
+            exclusive_with=('reduce-confidentiality',),
+        ),
+    )
+
+    # The caller supplies the distribution over candidate execution sequences. Constraint
+    # failures are retained in sequence_results rather than removed from the distribution.
+    distribution = enumerate_permutation_distribution(controls)
+    environmental_score = cvss_score_function(
+        CVSS3, score_index=2, prefix='CVSS:3.1/'
+    )
+    analysis = marginal_contributions(
+        metrics, controls, distribution, environmental_score
+    )
+    print(analysis.team_contributions)
+    print(analysis.total_contribution)
+
+Controls also support prerequisites and mutual exclusions through ``prerequisites`` and
+``exclusive_with``. Negative marginal contributions are preserved, and applications rejected by a
+prerequisite, exclusion, or the CVSS parser remain present with an explanatory ``reason``. The
+weighted team contributions sum to the weighted total risk change. For a small control set,
+``exhaustive_marginal_contributions`` provides a non-cached brute-force oracle that can be
+compared with the memoized result.
+
 Sample output:
 
 ::
