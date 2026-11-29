@@ -31,6 +31,7 @@ import ctypes
 import hashlib
 import javaobj
 import time
+import threading
 from pyasn1.codec.ber import encoder, decoder
 from pyasn1_modules import rfc5208
 from pyasn1_modules.rfc2459 import AlgorithmIdentifier
@@ -761,3 +762,479 @@ class KeyStore(AbstractKeystore):
         """
         args = [ctypes.c_ubyte(sb).value for sb in java_byte_list]
         return struct.pack("%dB" % len(java_byte_list), *args)
+
+
+# --------------------------------------------------------------------------
+# Request-scoped views
+#
+# A KeyStore owns ciphertext and public metadata. A KeyStoreView owns only
+# detached per-request copies of entries. Unsealing always happens on a private
+# staged copy; the fully decrypted staged copy is published to the view entry
+# only after decryption succeeds and the view is still open. The original
+# entries are never mutated by view operations.
+
+def _clone_entry(entry):
+    """Return a shallow entry clone with an independent cert-chain list.
+
+    Ciphertext byte strings and public certificate byte strings are immutable,
+    so sharing those values is safe. Mutable containers owned by the entry are
+    copied so a view can never modify the source entry's public metadata.
+    """
+    # Do not use copy.copy(): entry.__getattr__ raises for not-yet-decrypted
+    # keys, including copy's internal hasattr(obj, '__setstate__') probe.
+    clone = object.__new__(type(entry))
+    data = dict(getattr(entry, '__dict__', {}))
+    clone.__dict__.update(data)
+    if isinstance(data.get('cert_chain'), list):
+        clone.cert_chain = list(data['cert_chain'])
+    return clone
+
+
+class _ScopedEntry(object):
+    """Base proxy for an entry that belongs to one KeyStoreView.
+
+    The proxy keeps the view's private entry clone in ``_target``. All reads
+    and writes are refused once the owning view is closed or cancelled.
+    """
+
+    def __init__(self, view, alias, target):
+        object.__setattr__(self, '_view', view)
+        object.__setattr__(self, '_alias', alias)
+        object.__setattr__(self, '_target', target)
+        object.__setattr__(self, '_lock', threading.RLock())
+
+    def _ensure_open(self):
+        view = object.__getattribute__(self, '_view')
+        view._ensure_open()
+        return view
+
+    def _current(self):
+        target = object.__getattribute__(self, '_target')
+        if target is None:
+            # Closing always marks the view first. Calling _ensure_open here
+            # produces the most specific closed/cancelled exception.
+            self._ensure_open()
+            raise ViewClosedException("View entry '%s' has been released" %
+                                      object.__getattribute__(self, '_alias'))
+        return target
+
+    def is_decrypted(self):
+        self._ensure_open()
+        return self._current().is_decrypted()
+
+    def decrypt(self, key_password):
+        """Unseal this entry inside its view, atomically.
+
+        Decryption is performed on a staged clone. Nothing is published if
+        the password is wrong or the view is cancelled/closed while decryption
+        is in progress. Repeating a successful decrypt is a no-op.
+        """
+        self._ensure_open()
+        with object.__getattribute__(self, '_lock'):
+            self._ensure_open()
+            target = self._current()
+            if target.is_decrypted():
+                return
+
+            staged = _clone_entry(target)
+            # May raise DecryptionFailureException / UnexpectedAlgorithmException.
+            staged.decrypt(key_password)
+
+            # Cancellation may have raced with the (potentially slow) decrypt.
+            self._ensure_open()
+            object.__setattr__(self, '_target', staged)
+            try:
+                self._ensure_open()
+            except Exception:
+                object.__setattr__(self, '_target', None)
+                raise
+
+    def encrypt(self, key_password):
+        self._ensure_open()
+        with object.__getattribute__(self, '_lock'):
+            self._ensure_open()
+            return self._current().encrypt(key_password)
+
+    def _invalidate(self):
+        # Do not acquire _lock: close/cancel must not block behind a decrypt
+        # that is waiting on external I/O. The decrypt path re-checks the view
+        # state before publishing its staged copy.
+        object.__setattr__(self, '_target', None)
+
+    def __getattr__(self, name):
+        if name.startswith('__') and name.endswith('__'):
+            raise AttributeError(name)
+        view = object.__getattribute__(self, '_view')
+        view._ensure_open()
+        target = object.__getattribute__(self, '_target')
+        if target is None:
+            self._current()  # raises the correct closed-view exception
+
+        try:
+            return getattr(target, name)
+        except NotYetDecryptedException:
+            # Lazy mode: a view opened with a default password can unseal on
+            # first access to protected material.
+            password = view._password_for(object.__getattribute__(self, '_alias'))
+            if password is None:
+                raise
+            self.decrypt(password)
+            return getattr(object.__getattribute__(self, '_target'), name)
+
+    def __setattr__(self, name, value):
+        if name in ('_view', '_alias', '_target', '_lock'):
+            object.__setattr__(self, name, value)
+            return
+        self._ensure_open()
+        setattr(self._current(), name, value)
+
+    def __delattr__(self, name):
+        if name in ('_view', '_alias', '_target', '_lock'):
+            object.__delattr__(self, name)
+            return
+        self._ensure_open()
+        delattr(self._current(), name)
+
+    def __dir__(self):
+        try:
+            values = set(dir(self._current()))
+        except Exception:
+            values = set()
+        values.update(dir(type(self)))
+        return sorted(values)
+
+    def __repr__(self):
+        alias = object.__getattribute__(self, '_alias')
+        target = object.__getattribute__(self, '_target')
+        view = object.__getattribute__(self, '_view')
+        state = 'closed' if view.closed else type(target).__name__
+        return '<%s alias=%r state=%s>' % (type(self).__name__, alias, state)
+
+
+class ScopedEntry(_ScopedEntry):
+    """Generic request-scoped entry proxy."""
+    pass
+
+
+class ScopedPrivateKeyEntry(_ScopedEntry, PrivateKeyEntry):
+    """Request-scoped view of a :class:`PrivateKeyEntry`."""
+    pass
+
+
+class ScopedSecretKeyEntry(_ScopedEntry, SecretKeyEntry):
+    """Request-scoped view of a :class:`SecretKeyEntry`."""
+    pass
+
+
+class ScopedTrustedCertEntry(_ScopedEntry, TrustedCertEntry):
+    """Request-scoped view of a :class:`TrustedCertEntry`."""
+    pass
+
+
+# Common alternative names for the entry proxy types.
+PrivateKeyEntryView = ScopedPrivateKeyEntry
+SecretKeyEntryView = ScopedSecretKeyEntry
+TrustedCertEntryView = ScopedTrustedCertEntry
+PrivateKeyView = ScopedPrivateKeyEntry
+SecretKeyView = ScopedSecretKeyEntry
+TrustedCertView = ScopedTrustedCertEntry
+ScopedPrivateKey = ScopedPrivateKeyEntry
+ScopedSecretKey = ScopedSecretKeyEntry
+ScopedKeystoreEntry = ScopedEntry
+
+_SCOPED_CLASS_CACHE = {}
+
+
+def _scoped_class_for(source):
+    source_type = type(source)
+    if source_type is PrivateKeyEntry:
+        return ScopedPrivateKeyEntry
+    if source_type is SecretKeyEntry:
+        return ScopedSecretKeyEntry
+    if source_type is TrustedCertEntry:
+        return ScopedTrustedCertEntry
+
+    cls = _SCOPED_CLASS_CACHE.get(source_type)
+    if cls is None:
+        # Preserve isinstance() for BKS/UBER and third-party entry subclasses.
+        cls = type('Scoped' + source_type.__name__,
+                   (ScopedEntry, source_type),
+                   {'__module__': __name__})
+        _SCOPED_CLASS_CACHE[source_type] = cls
+    return cls
+
+
+class KeyStoreView(object):
+    """A request-scoped, lazy, non-destructive view over a keystore.
+
+    Opening a view clones each entry's ciphertext and public metadata. The
+    source keystore is never decrypted or modified. An entry's plaintext is
+    created by ``decrypt()`` (or lazily via a view password) and then remains
+    owned exclusively by that view.
+
+    Views are context managers::
+
+        with store.open_view() as view:
+            key = view.private_keys['mykey']
+            key.decrypt('entry-password')
+            use(key.pkey)
+
+    After ``close()`` or ``cancel()``, every view access raises
+    :class:`~jks.util.ViewClosedException` (or its
+    :class:`~jks.util.ViewCancelledException` subclass). The original store
+    remains unchanged and can be used directly or through a fresh view.
+    """
+
+    def __init__(self, store, password=None):
+        self._store = store
+        self._password = password
+        self._closed = False
+        self._cancelled = False
+        self._entries = {}
+        for alias, entry in store.entries.items():
+            cls = _scoped_class_for(entry)
+            self._entries[alias] = cls(self, alias, _clone_entry(entry))
+
+    def _ensure_open(self):
+        if self._cancelled:
+            raise ViewCancelledException("Keystore view has been cancelled")
+        if self._closed:
+            raise ViewClosedException("Keystore view has been closed")
+
+    def _password_for(self, alias):
+        password = self._password
+        if password is None:
+            return None
+        if callable(password):
+            return password(alias)
+        if isinstance(password, dict):
+            return password.get(alias)
+        return password
+
+    @property
+    def store(self):
+        self._ensure_open()
+        return self._store
+
+    @property
+    def source(self):
+        self._ensure_open()
+        return self._store
+
+    @property
+    def store_type(self):
+        self._ensure_open()
+        return self._store.store_type
+
+    @property
+    def entries(self):
+        """A copy of the alias-to-scoped-entry mapping owned by this view."""
+        self._ensure_open()
+        return dict(self._entries)
+
+    def __getitem__(self, alias):
+        return self.entry(alias)
+
+    def entry(self, alias, key_password=None):
+        """Return the scoped entry for ``alias``, optionally unsealing it."""
+        self._ensure_open()
+        try:
+            entry = self._entries[alias]
+        except KeyError:
+            raise KeyError("No keystore entry with alias '%s'" % alias)
+        if key_password is not None:
+            entry.decrypt(key_password)
+        return entry
+
+    open_entry = entry
+    get_entry = entry
+
+    def get(self, alias, default=None):
+        self._ensure_open()
+        return self._entries.get(alias, default)
+
+    def decrypt(self, alias, key_password):
+        """Unseal one entry in this view and return its scoped entry."""
+        return self.entry(alias, key_password)
+
+    # Explicitly named alias for callers that prefer unsealing terminology.
+    unseal = decrypt
+    decrypt_entry = decrypt
+    decrypt_alias = decrypt
+    unseal_entry = decrypt
+
+    def decrypt_all(self, key_password, aliases=None):
+        """Unseal encrypted entries in this view. Failures propagate."""
+        self._ensure_open()
+        if aliases is None:
+            aliases = list(self._entries)
+        result = []
+        for alias in aliases:
+            entry = self.entry(alias)
+            if not entry.is_decrypted():
+                entry.decrypt(key_password)
+            result.append(entry)
+        return result
+
+    @property
+    def certs(self):
+        self._ensure_open()
+        return dict((a, e) for a, e in self._entries.items()
+                    if isinstance(e, TrustedCertEntry))
+
+    @property
+    def private_keys(self):
+        self._ensure_open()
+        return dict((a, e) for a, e in self._entries.items()
+                    if isinstance(e, PrivateKeyEntry))
+
+    @property
+    def secret_keys(self):
+        self._ensure_open()
+        return dict((a, e) for a, e in self._entries.items()
+                    if isinstance(e, SecretKeyEntry))
+
+    @property
+    def sealed_keys(self):
+        self._ensure_open()
+        return dict((a, e) for a, e in self._entries.items()
+                    if _entry_has_base(e, 'BksSealedKeyEntry'))
+
+    @property
+    def plain_keys(self):
+        self._ensure_open()
+        return dict((a, e) for a, e in self._entries.items()
+                    if _entry_has_base(e, 'BksKeyEntry'))
+
+    def __contains__(self, alias):
+        self._ensure_open()
+        return alias in self._entries
+
+    def __iter__(self):
+        self._ensure_open()
+        return iter(self._entries)
+
+    def __len__(self):
+        self._ensure_open()
+        return len(self._entries)
+
+    def keys(self):
+        self._ensure_open()
+        return self._entries.keys()
+
+    def values(self):
+        self._ensure_open()
+        return self._entries.values()
+
+    def items(self):
+        self._ensure_open()
+        return self._entries.items()
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def is_closed(self):
+        return self._closed
+
+    @property
+    def cancelled(self):
+        return self._cancelled
+
+    def is_cancelled(self):
+        return self._cancelled
+
+    def is_open(self):
+        return not self._closed
+
+    def _release(self):
+        # Mark closed before dropping references so racing decrypts cannot
+        # publish a staged plaintext object into a still-open view.
+        self._closed = True
+        entries = self._entries
+        self._entries = {}
+        for entry in entries.values():
+            entry._invalidate()
+
+    def close(self):
+        """Invalidate the view and release all view-owned plaintext."""
+        if not self._closed:
+            self._release()
+
+    def cancel(self):
+        """Cancel the view, invalidating it like ``close()``."""
+        if not self._closed:
+            self._cancelled = True
+            self._release()
+
+    # Alternative names for releasing a request-scoped resource.
+    abort = cancel
+    invalidate = cancel
+    release = close
+    dispose = close
+    shutdown = close
+
+    def __enter__(self):
+        self._ensure_open()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+    def __repr__(self):
+        state = 'cancelled' if self._cancelled else ('closed' if self._closed else 'open')
+        return '<KeyStoreView store_type=%r entries=%d state=%s>' % (
+            getattr(self._store, 'store_type', None), len(self._entries), state)
+
+
+def _entry_has_base(entry, class_name):
+    return any(cls.__name__ == class_name for cls in type(entry).__mro__)
+
+
+class ScopedKeyStore(KeyStoreView):
+    """Alias for :class:`KeyStoreView`."""
+    pass
+
+
+class RequestScopedKeyStore(KeyStoreView):
+    """Alias for :class:`KeyStoreView`."""
+    pass
+
+
+class LazyKeyStoreView(KeyStoreView):
+    """Alias for :class:`KeyStoreView`."""
+    pass
+
+
+class KeyStoreLease(KeyStoreView):
+    """Alias for :class:`KeyStoreView`."""
+    pass
+
+
+class ScopedKeyStoreView(KeyStoreView):
+    """Alias for :class:`KeyStoreView`."""
+    pass
+
+
+class KeyStoreScope(KeyStoreView):
+    """Alias for :class:`KeyStoreView`."""
+    pass
+
+
+class LazyUnsealingView(KeyStoreView):
+    """Alias for :class:`KeyStoreView`."""
+    pass
+
+
+# Compatibility spelling and module-level factory.
+KeystoreView = KeyStoreView
+
+
+def request_scoped_view(store, password=None):
+    """Open a request-scoped view over ``store``."""
+    return KeyStoreView(store, password=password)
+
+
+open_view = request_scoped_view
+scoped_view = request_scoped_view

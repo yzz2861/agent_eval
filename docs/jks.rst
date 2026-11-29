@@ -35,6 +35,14 @@ Store types
 
         A string indicating the type of keystore that was loaded. Can be one of ``jks``, ``jceks``.
 
+.. autoclass:: KeyStoreView
+    :members:
+    :show-inheritance:
+    :member-order: groupwise
+
+    A request-scoped, lazy view over a keystore. See :ref:`request-scoped-views`
+    for the ownership contract.
+
 Entry types
 -----------
 

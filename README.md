@@ -66,6 +66,21 @@ for alias, sk in ks.secret_keys.items():
 	print()
 ```
 
+Using a shared keystore safely from concurrent requests:
+```python
+ks = jks.KeyStore.load("keystore.jks", store_password, try_decrypt_keys=False)
+
+# Each request gets its own lazy view. The shared store is never decrypted.
+with ks.open_view() as view:
+    key = view.private_keys["mykey"]
+    cert = key.cert_chain[0][1]      # public data: readable while sealed
+    key.decrypt(entry_password)      # plaintext belongs to this view only
+    use(key.pkey_pkcs8)
+
+# After close, view handles raise ViewClosedException. The original store and
+# the direct entry.decrypt(password) API remain usable.
+```
+
 
 Transforming an encrypted JKS/JCEKS file into an OpenSSL context:
 ```python

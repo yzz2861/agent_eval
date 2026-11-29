@@ -43,3 +43,51 @@ UBER:
     - Key protection algorithm: PBEWithSHAAnd3KeyTripleDESCBC (1.2.840.113549.1.12.1.3)
     - Store signature algorithm: SHA-1 hash
     - Store encryption algorithm: PBEWithSHAAndTwofishCBC (unknown OID, proprietary?)
+
+
+.. _request-scoped-views:
+
+Request-scoped views and ownership
+----------------------------------
+
+A single :class:`~jks.jks.KeyStore` may be shared by many requests, but its entry
+objects must not be used as per-request state. Calling ``entry.decrypt()`` on a
+shared entry replaces that entry's ciphertext with plaintext for every caller.
+Instead, open one view per request::
+
+    store = jks.KeyStore.load('keystore.jks', store_password,
+                              try_decrypt_keys=False)
+
+    with store.open_view() as view:
+        key = view.private_keys['mykey']
+        # Public data is available without unsealing.
+        cert = key.cert_chain[0][1]
+        # Plaintext is created only in this view.
+        key.decrypt(entry_password)
+        use(key.pkey_pkcs8)
+
+``open_view()`` is lazy: it copies ciphertext and public metadata but does not
+decrypt anything. ``decrypt()`` unseals a private staged clone and publishes it
+to the view entry only after the complete decrypt succeeds and the view is still
+open. A failed password, an unexpected algorithm, or a concurrent ``cancel()``
+therefore leaves no partially decrypted object behind. Repeating a successful
+``decrypt()`` is a no-op. Passing ``open_view(password=...)`` enables lazy
+unsealing when protected attributes are first read.
+
+Ownership rules:
+
+* The original ``KeyStore`` owns its entries, their ciphertext and their public
+  metadata. View operations never mutate those objects.
+* A ``KeyStoreView`` owns one detached entry proxy per alias, the cloned public
+  metadata, and any plaintext successfully unsealed through that view.
+* The caller owns the view and must call ``close()`` (or ``cancel()``) when the
+  request ends. Closing invalidates every entry handle obtained from the view
+  and drops the view's plaintext references. Access afterwards raises
+  :class:`~jks.util.ViewClosedException`; cancellation raises its
+  :class:`~jks.util.ViewCancelledException` subclass.
+* Views should not be shared between requests. Within one view, concurrent
+  unsealing of the same entry is serialized, while reads of public metadata do
+  not take the unsealing lock.
+* The original store and the existing direct ``entry.decrypt(password)`` API
+  remain fully usable after a view closes. The original bytes can also be loaded
+  again independently with the original store password.

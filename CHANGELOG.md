@@ -8,6 +8,14 @@ submitted by active PyJKS users.
 
 PyJKS uses the [CalVer](https://calver.org) versioning scheme (`YY.MINOR.MICRO`).
 
+Unreleased
+----------
+
+* Add request-scoped, lazy `KeyStoreView` objects via `KeyStore.open_view()`
+  (and the `view()` alias). A view clones ciphertext/public metadata, unseals
+  into request-private staged entries, and invalidates all handles on close or
+  cancel. The source store and the existing direct decrypt API remain unchanged.
+
 v20.0.0
 -------
 *(April 18, 2020)*

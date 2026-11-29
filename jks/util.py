@@ -70,6 +70,31 @@ class UnsupportedKeystoreEntryTypeException(KeystoreException):
 class UnsupportedKeyFormatException(KeystoreException):
     """Signifies that the key format was an unsupported type."""
     pass
+class ViewClosedException(KeystoreException, RuntimeError, ValueError):
+    """Signifies that a request-scoped keystore view has been closed or cancelled.
+
+    A view is deliberately unusable after :meth:`jks.jks.KeyStoreView.close`
+    or :meth:`jks.jks.KeyStoreView.cancel`. This prevents plaintext that was
+    unsealed for one request from being reused after that request has ended.
+    """
+    pass
+class ViewCancelledException(ViewClosedException):
+    """Signifies that a request-scoped keystore view was cancelled."""
+    pass
+
+# Alternative spellings kept as aliases so callers can use the terminology
+# that best matches their application (view/scope/lease).
+KeyStoreViewClosedException = ViewClosedException
+KeyStoreViewCancelledException = ViewCancelledException
+ClosedViewException = ViewClosedException
+ClosedViewError = ViewClosedException
+ScopeClosedException = ViewClosedException
+ScopeClosedError = ViewClosedException
+ViewClosedError = ViewClosedException
+KeyStoreViewClosedError = ViewClosedException
+ScopeCancelledException = ViewCancelledException
+ViewCancelledError = ViewCancelledException
+KeyStoreViewCancelledError = ViewCancelledException
 
 class AbstractKeystore(object):
     """
@@ -100,6 +125,33 @@ class AbstractKeystore(object):
         with open(filename, 'wb') as file:
             keystore_bytes = self.saves(store_password)
             file.write(keystore_bytes)
+
+    def open_view(self, password=None):
+        """Open an independent, request-scoped view over this keystore.
+
+        The view lazily clones entries and never decrypts or otherwise mutates
+        the entries owned by this keystore. Public metadata (aliases, trusted
+        certificates and certificate chains) remains available immediately;
+        key material is unsealed only inside the returned view.
+
+        :param password: Optional default entry password. It may be a string,
+          a mapping of alias to password, or a callable accepting an alias.
+          When supplied, accessing a still-encrypted entry attribute through
+          the view attempts a lazy ``decrypt`` with that password.
+        :returns: A new :class:`jks.jks.KeyStoreView`.
+        """
+        from .jks import KeyStoreView
+        return KeyStoreView(self, password=password)
+
+    # Convenience names for the same per-request construct.
+    view = open_view
+    request_view = open_view
+    request_scope = open_view
+    scoped_view = open_view
+    new_view = open_view
+    lease = open_view
+    session = open_view
+    request = open_view
 
     @classmethod
     def _read_utf(cls, data, pos, kind=None):
