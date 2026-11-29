@@ -31,3 +31,11 @@ class ExpressionParserError(Error):
 
 class UnknownIdentifierError(ExpressionParserError):
     pass
+
+
+class ValidationError(Error):
+    pass
+
+
+class ValidationCycleError(ValidationError):
+    pass
