@@ -1,6 +1,14 @@
 Release history
 ===============
 
+Unreleased
+----------
+
+* Add ``macholib.macho_ledger`` for structural, non-authenticating interval
+  accounting of FAT and thin Mach-O files.  The ledger keeps exclusive byte
+  ownership, CodeDirectory page coverage, and overlap evidence as separate
+  layers and marks truncated structures as incomplete.
+
 macholib 1.16.4
 ---------------
 
