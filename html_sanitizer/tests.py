@@ -1,5 +1,9 @@
+import logging
+import uuid
 from unittest import TestCase
 
+from .diagnostics import DiagnosticCollector
+from .diagnostics import ProcessorError
 from .sanitizer import Sanitizer
 
 
@@ -830,3 +834,186 @@ git commit
             ],
             sanitizer=sanitizer,
         )
+
+
+def random_secret():
+    return "SECRET-" + uuid.uuid4().hex
+
+
+class DiagnosticsTestCase(TestCase):
+    def assert_no_secret(self, secret, *texts):
+        for text in texts:
+            self.assertNotIn(secret, text)
+
+    def capture_logs(self):
+        return self.assertLogs("html_sanitizer.diagnostics", level="DEBUG")
+
+    def test_nested_deletion_public_layer(self):
+        secret = random_secret()
+        collector = DiagnosticCollector()
+        sanitizer = Sanitizer(
+            {"drop_disallowed_contents": True, "diagnostics": collector}
+        )
+        html = (
+            '<p data-x="%s">ok</p><div><span title="%s">%s</span></div>'
+            % (secret, secret, secret)
+        )
+        with self.capture_logs() as logs:
+            result = sanitizer.sanitize(html)
+
+        self.assertEqual(result, "<p>ok</p>")
+        self.assert_no_secret(secret, result)
+
+        # The public layer reports rules, roles and tokens only.
+        rules = [event.rule for event in collector.events]
+        self.assertIn("disallowed_content_dropped", rules)
+        self.assertIn("attribute_removed", rules)
+        self.assertTrue(all(event.token for event in collector.events))
+        self.assertIsNone(collector.vault)
+        self.assert_no_secret(
+            secret,
+            str(collector.report()),
+            repr(collector.events),
+            "\n".join(logs.output),
+        )
+
+    def test_nested_deletion_private_layer(self):
+        secret = random_secret()
+        collector = DiagnosticCollector(keep_private=True)
+        sanitizer = Sanitizer(
+            {"drop_disallowed_contents": True, "diagnostics": collector}
+        )
+        html = '<div><span title="%s">%s</span></div>' % (secret, secret)
+        with self.capture_logs() as logs:
+            result = sanitizer.sanitize(html)
+
+        self.assertEqual(result, "")
+
+        # The authorized caller holds the vault and can map tokens back
+        # to original values...
+        revealed = [
+            collector.vault.reveal(event.token) for event in collector.events
+        ]
+        self.assertTrue(
+            any(value is not None and secret in value for value in revealed)
+        )
+        # ...but the vault never discloses values on its own...
+        self.assert_no_secret(secret, repr(collector.vault))
+        # ...and the public layers stay clean.
+        self.assert_no_secret(
+            secret,
+            str(collector.report()),
+            repr(collector.events),
+            "\n".join(logs.output),
+        )
+
+    def test_merged_and_replaced_nodes_keep_reasons(self):
+        secret = random_secret()
+        collector = DiagnosticCollector()
+        sanitizer = Sanitizer({"diagnostics": collector})
+        html = '<b>Hel</b><b title="%s">lo</b>' % secret
+        with self.capture_logs() as logs:
+            result = sanitizer.sanitize(html)
+
+        self.assertEqual(result, "<strong>Hello</strong>")
+
+        rules = [event.rule for event in collector.events]
+        # Tag replacement and merging are reported...
+        self.assertIn("tag_replaced", rules)
+        self.assertIn("elements_merged", rules)
+        # ...and the attribute removed from the merged-away node is still
+        # attributable, to the surviving node's role.
+        attribute_events = [
+            event for event in collector.events if event.rule == "attribute_removed"
+        ]
+        self.assertEqual([event.role for event in attribute_events], ["strong@title"])
+        self.assert_no_secret(
+            secret,
+            result,
+            str(collector.report()),
+            "\n".join(logs.output),
+        )
+
+    def test_processor_error_boundary(self):
+        secret = random_secret()
+
+        def broken_processor(element):
+            raise ValueError("boom")
+
+        collector = DiagnosticCollector(keep_private=True)
+        sanitizer = Sanitizer(
+            {
+                "element_preprocessors": [broken_processor],
+                "diagnostics": collector,
+            }
+        )
+        html = '<p title="%s">text</p>' % secret
+        with self.capture_logs() as logs:
+            with self.assertRaises(ProcessorError) as ctx:
+                sanitizer.sanitize(html)
+
+        # The exception obeys the disclosure boundary...
+        self.assertIsInstance(ctx.exception.__cause__, ValueError)
+        self.assert_no_secret(secret, str(ctx.exception), repr(ctx.exception))
+        # ...the failure is still attributable through the public layer...
+        [event] = [
+            event for event in collector.events if event.rule == "processor_error"
+        ]
+        self.assertEqual(event.role, "p")
+        self.assertEqual(event.detail["processor"], "broken_processor")
+        # ...and only the authorized vault holds the failing node.
+        self.assertIn(secret, collector.vault.reveal(event.token))
+        self.assert_no_secret(
+            secret,
+            str(collector.report()),
+            "\n".join(logs.output),
+        )
+
+        # The collector is sealed even when the run raises.
+        with self.assertRaises(RuntimeError):
+            collector.record("late", "p")
+
+    def test_repeated_sanitization(self):
+        secret = random_secret()
+        collector = DiagnosticCollector(keep_private=True)
+        sanitizer = Sanitizer({"diagnostics": collector})
+        html = '<a href="javascript:%s" data-x="%s">x</a>' % (secret, secret)
+
+        with self.capture_logs() as logs:
+            first = sanitizer.sanitize(html)
+            second = sanitizer.sanitize(first)
+
+        self.assertEqual(first, '<a href="#">x</a>')
+        self.assertEqual(second, first)
+        self.assert_no_secret(secret, first, second)
+
+        rules = [event.rule for event in collector.events]
+        self.assertIn("href_rewritten", rules)
+        self.assertIn("attribute_removed", rules)
+        # Tokens are unique per run and cannot be correlated across runs.
+        tokens = [event.token for event in collector.events]
+        self.assertEqual(len(tokens), len(set(tokens)))
+        # Both runs' reasons remain resolvable through the vault.
+        href_events = [
+            event for event in collector.events if event.rule == "href_rewritten"
+        ]
+        self.assertEqual(len(href_events), 1)
+        self.assertIn(secret, collector.vault.reveal(href_events[0].token))
+        self.assert_no_secret(
+            secret,
+            str(collector.report()),
+            repr(collector.events),
+            "\n".join(logs.output),
+        )
+
+    def test_diagnostics_do_not_change_output(self):
+        html = (
+            '<p>abc <span>def <em>ghi</em> jkl</span> mno</p>'
+            '<h2 style="font-weight:bold">bla</h2>'
+            '<a href="javascript:alert()" cookies="yes">foo</a>'
+        )
+        plain = Sanitizer().sanitize(html)
+        audited = Sanitizer(
+            {"diagnostics": DiagnosticCollector(keep_private=True)}
+        ).sanitize(html)
+        self.assertEqual(audited, plain)

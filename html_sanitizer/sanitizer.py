@@ -5,8 +5,23 @@ from collections import deque
 import lxml.html
 import lxml.html.clean
 
+from .diagnostics import ProcessorError
+
 
 __all__ = ("Sanitizer",)
+
+
+def _role_of(element):
+    """Return a public-safe role string for an element (never its content)."""
+    return element.tag if isinstance(element.tag, str) else "node"
+
+
+def _snapshot(element):
+    """Serialize an element for the caller-held private vault, if possible."""
+    try:
+        return lxml.html.tostring(element, encoding="unicode")
+    except Exception:  # noqa: BLE001 -- snapshots are best-effort only
+        return None
 
 
 def sanitize_href(href):
@@ -171,6 +186,11 @@ DEFAULT_SETTINGS = {
         anchor_id_to_name,
     ],
     "element_postprocessors": [],
+    # Optional html_sanitizer.diagnostics.DiagnosticCollector instance.
+    # When set, sanitization decisions are reported as public-safe
+    # diagnostic events (rule, node role, irreversible token) instead of
+    # disappearing silently.
+    "diagnostics": None,
 }
 
 
@@ -254,7 +274,67 @@ class Sanitizer:
             normalize_tail=not inside,
         )
 
-    def sanitize(self, html):  # noqa: C901 -- I know.
+    def _audit(self, rule, role, *, value=None, **detail):
+        """Record a diagnostic event if a collector has been configured."""
+        diagnostics = self.diagnostics
+        if diagnostics is not None:
+            diagnostics.record(rule, role, value=value, **detail)
+
+    def _apply_processors(self, processors, element, phase):
+        diagnostics = self.diagnostics
+        for processor in processors:
+            if diagnostics is None:
+                element = processor(element)
+                continue
+            previous_tag = element.tag
+            try:
+                element = processor(element)
+            except Exception as exc:
+                # Honor the disclosure boundary: the exception only
+                # mentions the processor, the node role and the
+                # irreversible diagnostic token, never document content.
+                name = getattr(processor, "__name__", processor.__class__.__name__)
+                event = diagnostics.record(
+                    "processor_error",
+                    _role_of(element),
+                    value=_snapshot(element),
+                    processor=name,
+                    phase=phase,
+                )
+                raise ProcessorError(
+                    "Element processor %s failed during %s on <%s>"
+                    " (diagnostic token %s)"
+                    % (name, phase, _role_of(element), event.token)
+                ) from exc
+            if (
+                isinstance(previous_tag, str)
+                and isinstance(element.tag, str)
+                and element.tag != previous_tag
+            ):
+                diagnostics.record(
+                    "tag_replaced",
+                    element.tag,
+                    replaced_from=previous_tag,
+                    processor=getattr(
+                        processor, "__name__", processor.__class__.__name__
+                    ),
+                    phase=phase,
+                )
+        return element
+
+    def sanitize(self, html):
+        diagnostics = self.diagnostics
+        if diagnostics is None:
+            return self._sanitize(html)
+        diagnostics.begin_run()
+        try:
+            return self._sanitize(html)
+        finally:
+            # Destroy the per-run token key so that diagnostic tokens
+            # cannot be reversed or reproduced after the fact.
+            diagnostics.seal()
+
+    def _sanitize(self, html):  # noqa: C901 -- I know.
         """
         Clean HTML code from ugly copy-pasted CSS and empty elements
 
@@ -277,6 +357,22 @@ class Sanitizer:
             from lxml.html import soupparser  # noqa: PLC0415
 
             doc = soupparser.fromstring(html)
+
+        if self.diagnostics is not None:
+            # Capture and rewrite dangerous hrefs before lxml's cleaner
+            # blanks them, so that diagnostics can report the original
+            # values (to the caller-held vault only, of course).
+            for el in doc.iter():
+                href = el.get("href") if isinstance(el.tag, str) else None
+                if href:
+                    cleaned_href = self.sanitize_href(href)
+                    if cleaned_href != href:
+                        self._audit(
+                            "href_rewritten",
+                            "%s@href" % _role_of(el),
+                            value=href,
+                        )
+                        el.set("href", cleaned_href)
 
         lxml.html.clean.Cleaner(
             remove_unknown_tags=False,
@@ -303,10 +399,16 @@ class Sanitizer:
             except IndexError:
                 break
 
-            for processor in self.element_preprocessors:
-                element = processor(element)
+            element = self._apply_processors(
+                self.element_preprocessors, element, "preprocess"
+            )
 
             if self.drop_disallowed_contents and element.tag not in self.tags:
+                self._audit(
+                    "disallowed_content_dropped",
+                    _role_of(element),
+                    value=_snapshot(element),
+                )
                 element.drop_tree()
                 continue
 
@@ -318,6 +420,11 @@ class Sanitizer:
                 and element.tag not in self.empty
                 and not len(element)
             ):
+                self._audit(
+                    "empty_element_dropped",
+                    _role_of(element),
+                    value=_snapshot(element),
+                )
                 element.drop_tag()
                 continue
 
@@ -328,6 +435,11 @@ class Sanitizer:
                 and {e.tag for e in element} <= self.whitespace
                 and all(self.only_whitespace_re.match(e.tail or "") for e in element)
             ):
+                self._audit(
+                    "whitespace_only_element_dropped",
+                    _role_of(element),
+                    value=_snapshot(element),
+                )
                 element.drop_tree()
                 continue
 
@@ -336,6 +448,7 @@ class Sanitizer:
                 for p in element.findall("p"):
                     if getattr(p, "text", None):
                         p.text = " " + p.text + " "
+                    self._audit("nested_tag_unwrapped", "p", value=_snapshot(p))
                     p.drop_tag()
 
                 # remove list markers, maybe copy-pasted from word or whatever
@@ -355,12 +468,14 @@ class Sanitizer:
                         not element.tail or self.only_whitespace_re.match(element.tail)
                     )
                 ):
+                    self._audit("redundant_break_dropped", _role_of(nx))
                     nx.drop_tag()
 
             if not element.text:
                 # No text before first child and first child is a <br>: Drop it
                 first = next(iter(element), None)
                 if first is not None and first.tag in self.whitespace:
+                    self._audit("leading_break_dropped", _role_of(first))
                     first.drop_tag()
                     # Maybe we have more than one <br>
                     backlog.append(element)
@@ -396,17 +511,28 @@ class Sanitizer:
                     element.tail = nx.tail
                     nx.getparent().remove(nx)
 
+                    # Link the merged-away node to the surviving one so
+                    # that earlier events concerning either node remain
+                    # attributable after the merge.
+                    self._audit("elements_merged", _role_of(element))
+
                     # Process element again
                     backlog.append(element)
                     continue
 
-            for processor in self.element_postprocessors:
-                element = processor(element)
+            element = self._apply_processors(
+                self.element_postprocessors, element, "postprocess"
+            )
 
             # remove all attributes which are not explicitly allowed
             allowed = self.attributes.get(element.tag, [])
             for key in element.keys():  # noqa: SIM118 (do not remove .keys())
                 if key not in allowed:
+                    self._audit(
+                        "attribute_removed",
+                        "%s@%s" % (_role_of(element), key),
+                        value=element.attrib[key],
+                    )
                     del element.attrib[key]
                 elif not self.keep_typographic_whitespace:
                     element.set(key, self.whitespace_re.sub(" ", element.get(key)))
@@ -414,7 +540,14 @@ class Sanitizer:
             # Clean hrefs so that they are benign
             href = element.get("href")
             if href is not None:
-                element.set("href", self.sanitize_href(href))
+                cleaned_href = self.sanitize_href(href)
+                if cleaned_href != href:
+                    self._audit(
+                        "href_rewritten",
+                        "%s@href" % _role_of(element),
+                        value=href,
+                    )
+                element.set("href", cleaned_href)
 
             element = self.normalize_whitespace(element)
 

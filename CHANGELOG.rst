@@ -7,6 +7,14 @@ Next version
 
 - Dropped support for Python < 3.10.
 - Added Python 3.14 and 3.15 to the CI matrix.
+- Added an optional layered diagnostics interface
+  (``html_sanitizer.diagnostics``): a ``DiagnosticCollector`` passed via
+  the new ``diagnostics`` setting records why content was removed as
+  public-safe events (rule, node role, irreversible token). Original
+  values are only retained in a caller-held ``PrivateVault`` when
+  explicitly authorized with ``keep_private=True``. Processor exceptions
+  are wrapped in ``ProcessorError`` which honors the same disclosure
+  boundary.
 
 2.7 (2026-10-25)
 ================

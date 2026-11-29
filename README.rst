@@ -124,6 +124,10 @@ The keys' meaning is as follows:
   merged by default. This callable can be used to prevent merging of
   adjacent elements e.g. when their classes do not match
   (``lambda e1, e2: e1.get('class') == e2.get('class')``)
+- ``diagnostics``: An optional
+  ``html_sanitizer.diagnostics.DiagnosticCollector`` instance which
+  receives a layered report of sanitization decisions. See the
+  diagnostics_ section below.
 
 Settings can be specified partially when initializing a sanitizer
 instance, but are still checked for consistency. For example, it is not
@@ -145,6 +149,45 @@ An example for an even more restricted configuration might be::
 The rationale for such a restricted set of allowed tags (e.g. no
 images) is documented in the `design decisions`_ section of
 django-content-editor_'s documentation.
+
+.. _diagnostics:
+
+Diagnostics
+===========
+
+Audit logs often need to explain *why* rich text was removed without
+repeating the removed content itself. The optional diagnostics
+interface is layered to support exactly that:
+
+- The **public layer** (``collector.events`` and ``collector.report()``)
+  only contains the rule which fired (e.g. ``attribute_removed``), the
+  node role (e.g. ``a@href`` or ``strong``) and an irreversible token.
+  Tokens are HMAC digests keyed with a random per-run key which is
+  destroyed when the run ends, so public reports cannot be used to
+  reconstruct original values. Reasons stay attributable even when
+  nodes are merged (``elements_merged``) or replaced (``tag_replaced``).
+- The **private layer** is an authorized mapping held separately by the
+  caller. It only exists when the collector is created with
+  ``keep_private=True``; the original values behind tokens can then be
+  looked up explicitly via ``collector.vault.reveal(token)``.
+
+Usage::
+
+    >>> from html_sanitizer import Sanitizer
+    >>> from html_sanitizer.diagnostics import DiagnosticCollector
+    >>> collector = DiagnosticCollector()  # public layer only
+    >>> sanitizer = Sanitizer({"diagnostics": collector})
+    >>> sanitizer.sanitize('<p data-x="secret">ok</p>')
+    '<p>ok</p>'
+    >>> collector.report()
+    [{'sequence': 1, 'rule': 'attribute_removed', 'role': 'p@data-x', 'token': '...'}]
+
+When an element processor raises an exception while diagnostics are
+active, the sanitizer raises
+``html_sanitizer.diagnostics.ProcessorError`` whose message only
+contains the processor name, the node role and the diagnostic token --
+the failing node's content is only available through an authorized
+vault, never through the exception itself.
 
 Django
 ======
