@@ -23,7 +23,9 @@ from sigma.rule.base import check_alias_expansion
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from sigma.processing.pipeline import ProcessingPipeline
     from sigma.policy import SigmaPolicy
+    from sigma.retirement import RetirementPlan, RuleDependencyIndex
 
 NestedDict = dict[str, "str | int | float | bool | None | NestedDict"]
 
@@ -388,6 +390,39 @@ class SigmaCollection:
     def get_unreferenced_rules(self: Self) -> Iterable[SigmaRuleBase]:
         """Returns an iterator across all rules that are not referenced by any other rule"""
         return (rule for rule in self.rules if not rule._backreferences)
+
+    def build_dependency_index(
+        self: Self,
+        *,
+        pipelines: Iterable[ProcessingPipeline] = (),
+        associations: Iterable[Any] = (),
+        reference_attributes: Iterable[str] | None = None,
+    ) -> RuleDependencyIndex:
+        """Build an explicit dependency index for this collection."""
+        from sigma.retirement import RuleDependencyIndex
+
+        return RuleDependencyIndex.from_collection(
+            self,
+            pipelines=pipelines,
+            associations=associations,
+            reference_attributes=reference_attributes,
+        )
+
+    def plan_retirement(
+        self: Self,
+        retire: Any,
+        *,
+        pipelines: Iterable[ProcessingPipeline] = (),
+        associations: Iterable[Any] = (),
+        reference_attributes: Iterable[str] | None = None,
+        **kwargs: Any,
+    ) -> RetirementPlan:
+        """Build a dependency index and validate a rule retirement plan."""
+        return self.build_dependency_index(
+            pipelines=pipelines,
+            associations=associations,
+            reference_attributes=reference_attributes,
+        ).plan_retirement(retire, **kwargs)
 
     def __iter__(self: Self) -> Iterator[SigmaRuleBase]:
         return iter(self.rules)
