@@ -63,6 +63,40 @@ Find a key and print all string values
         print "%s: %s" % (value.name(), value.value())
 
 
+Offline environment expansion
+-----------------------------
+
+`RegExpandSZ` values are stored with Windows-style `%VARIABLE%`
+references. python-registry does not expand these values when reading
+the hive. The `Registry.EnvironmentExpansion` module provides a pure
+offline expander that accepts only the system, user, and process
+environment observations supplied by the caller. It never reads the
+host process environment.
+
+
+    from Registry.EnvironmentExpansion import OfflineEnvironment
+
+    environment = OfflineEnvironment(
+        system={"SystemRoot": r"C:\Windows"},
+        user={"TEMP": r"%SystemRoot%\Temp"},
+        process={"TEMP": r"E:\Captured\Temp"},
+        max_expansions=128,
+    )
+    result = environment.expand(r"%TEMP%\startup.log")
+
+The default precedence is process, then user, then system. Case-insensitive
+variable aliases use the selected value while retaining every observation.
+Undefined variables and cycles remain visible in the result, and the explicit
+expansion budget prevents unbounded recursion. The result is a configuration
+interpretation and is not evidence that the referenced program executed.
+
+The `Registry.Startup` module can combine a hive view, or a dictionary test
+double, with that environment to report the original Run-key value, selected
+variable sources, expansion details, non-execution notice, and fully supported
+path candidates. Paths containing unresolved variables are not emitted as
+concrete path candidates.
+
+
 Advanced users who wish to study the structure of the Windows
 Registry may find the `Registry.RegistryParse` module useful.
 This module implements all known structures of the Windows Registry.
