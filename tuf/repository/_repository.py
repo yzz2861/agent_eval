@@ -48,7 +48,44 @@ class Repository(ABC):
 
     A few operations (snapshot and timestamp) are already implemented
     in this base class.
+
+    Transactional implementations can expose explicit draft transactions with
+    draft(). A draft freezes the read set and only publishes after the read set
+    has been validated. The default implementation requires an implementation
+    that exposes a ``store`` attribute compatible with
+    :class:`tuf.repository.MetadataStore`; concrete
+    :class:`tuf.repository.StoreRepository` subclasses provide this out of the
+    box.
     """
+
+    def draft(self, **kwargs: object) -> object:
+        """Create an explicit optimistic draft transaction.
+
+        Implementations backed by a
+        :class:`tuf.repository.MetadataStore` return a
+        :class:`tuf.repository.MetadataDraft`. Implementations that have no
+        transactional storage must override this method or continue using the
+        legacy open()/close()/edit() API.
+        """
+        store = getattr(self, "store", None)
+        if store is None:
+            raise NotImplementedError(
+                "this Repository implementation has no transactional store"
+            )
+
+        # Local import avoids a module import cycle: StoreRepository inherits
+        # from this class.
+        from tuf.repository._draft import MetadataDraft  # noqa: PLC0415
+
+        signer_for = getattr(self, "signer_for", None)
+        expiry_period = getattr(self, "expiry_period", None)
+        clock = getattr(self, "_clock", None)
+        options = dict(kwargs)
+        if expiry_period is not None:
+            options.setdefault("expiry_period", expiry_period)
+        if clock is not None:
+            options.setdefault("clock", clock)
+        return MetadataDraft(store, signer_for, **options)  # type: ignore[arg-type]
 
     @abstractmethod
     def open(self, role: str) -> Metadata:
