@@ -3,7 +3,7 @@ from __future__ import unicode_literals, division, absolute_import, print_functi
 
 import socket
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 import binascii
 
 from asn1crypto import crl, ocsp
@@ -102,7 +102,8 @@ class ValidationContext():
     def __init__(self, trust_roots=None, extra_trust_roots=None, other_certs=None,
                  whitelisted_certs=None, moment=None, allow_fetching=False, crls=None,
                  crl_fetch_params=None, ocsps=None, ocsp_fetch_params=None,
-                 revocation_mode="soft-fail", weak_hash_algos=None):
+                 revocation_mode="soft-fail", weak_hash_algos=None,
+                 allowed_time_difference=None):
         """
         :param trust_roots:
             If the operating system's trust list should not be used, instead
@@ -139,6 +140,11 @@ class ValidationContext():
             value. If this parameter is specified, then the only way to check
             OCSP and CRL responses is to pass them via the crls and ocsps
             parameters. Can not be combined with allow_fetching=True.
+
+        :param allowed_time_difference:
+            None or a datetime.timedelta of clock difference accepted when
+            checking OCSP producedAt and the upper bound of OCSP/CRL validity
+            intervals. Missing times are never accepted as indefinite validity.
 
         :param crls:
             None or a list/tuple of asn1crypto.crl.CertificateList objects of
@@ -279,6 +285,19 @@ class ValidationContext():
                     '''
                 ))
 
+        if allowed_time_difference is None:
+            allowed_time_difference = timedelta(0)
+        elif not isinstance(allowed_time_difference, timedelta):
+            raise TypeError(pretty_message(
+                '''
+                allowed_time_difference must be a datetime.timedelta object,
+                not %s
+                ''',
+                type_name(allowed_time_difference)
+            ))
+        elif allowed_time_difference < timedelta(0):
+            raise ValueError('allowed_time_difference can not be negative')
+
         if revocation_mode not in set(['soft-fail', 'hard-fail', 'require']):
             raise ValueError(pretty_message(
                 '''
@@ -336,6 +355,7 @@ class ValidationContext():
         )
 
         self.moment = moment
+        self.allowed_time_difference = allowed_time_difference
 
         self._validate_map = {}
         self._crl_issuer_map = {}

@@ -6,6 +6,14 @@ from asn1crypto.x509 import Certificate
 
 from .context import ValidationContext
 from .errors import ValidationError, PathBuildingError, InvalidCertificateError
+from .revocation import (
+    RevocationEvidence,
+    RevocationEvaluation,
+    RevocationEvidenceResult,
+    evaluate_revocation_evidence,
+    revocation_evidence_from_crl,
+    revocation_evidence_from_ocsp,
+)
 from .validate import validate_path, validate_tls_hostname, validate_usage
 from .version import __version__, __version_info__
 from ._errors import pretty_message
@@ -17,6 +25,12 @@ __all__ = [
     '__version_info__',
     'CertificateValidator',
     'ValidationContext',
+    'RevocationEvidence',
+    'RevocationEvaluation',
+    'RevocationEvidenceResult',
+    'evaluate_revocation_evidence',
+    'revocation_evidence_from_crl',
+    'revocation_evidence_from_ocsp',
 ]
 
 
