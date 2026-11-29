@@ -86,6 +86,24 @@ class pcap_savefile(object):
     def __length__(self):
         return len(self.packets)
 
+    def interpret_time(self, window=None, wrap=None, order=None,
+                       anchors=None, **kwargs):
+        """Optionally interpret wrapped timestamps without changing raw data.
+
+        The raw ``timestamp`` and ``timestamp_us`` fields on each packet are
+        left untouched.  This method returns a
+        :class:`pcapfile.timeinterpret.InterpretationResult` containing all
+        feasible interpretations under the caller supplied window, wrap model,
+        packet order, and anchors.
+        """
+        from pcapfile import timeinterpret
+        return timeinterpret.interpret_savefile(
+            self, window=window, wrap=wrap, order=order, anchors=anchors,
+            **kwargs)
+
+    interpret_timestamps = interpret_time
+    interpret = interpret_time
+
 
 def _load_savefile_header(file_h):
     """
@@ -120,7 +138,9 @@ def _load_savefile_header(file_h):
         return header
 
 
-def load_savefile(input_file, layers=0, verbose=False, lazy=False):
+def load_savefile(input_file, layers=0, verbose=False, lazy=False,
+                  interpret=False, window=None, wrap=None, order=None,
+                  anchors=None):
     """
     Parse a savefile as a pcap_savefile instance. Returns the savefile
     on success and None on failure. Verbose mode prints additional information
@@ -133,6 +153,9 @@ def load_savefile(input_file, layers=0, verbose=False, lazy=False):
 
     __TRACE__('[+] attempting to load {:s}', (input_file.name,))
 
+    if interpret and lazy:
+        lazy = False
+
     header = _load_savefile_header(input_file)
     if __validate_header__(header):
         __TRACE__('[+] found valid header')
@@ -143,6 +166,19 @@ def load_savefile(input_file, layers=0, verbose=False, lazy=False):
             packets = _load_packets(input_file, header, layers)
             __TRACE__('[+] loaded {:d} packets', (len(packets),))
         sfile = pcap_savefile(header, packets)
+        if interpret:
+            options = dict(interpret) if isinstance(interpret, dict) else {}
+            if window is not None:
+                options['window'] = window
+            if wrap is not None:
+                options['wrap'] = wrap
+            if order is not None:
+                options['order'] = order
+            if anchors is not None:
+                options['anchors'] = anchors
+            sfile.time_interpretation = sfile.interpret_time(**options)
+            sfile.interpretations = sfile.time_interpretation.interpretations
+            sfile.time_conflicts = sfile.time_interpretation.conflicts
         __TRACE__('[+] finished loading savefile.')
     else:
         __TRACE__('[!] invalid savefile')
@@ -237,3 +273,48 @@ def _read_a_packet(file_h, hdrp, layers=0):
     packet = pcap_packet(hdrp, timestamp, timestamp_us, capture_len,
                          packet_len, raw_packet)
     return packet
+
+
+class Reader(object):
+    """Small compatibility facade around :func:`load_savefile`.
+
+    ``Reader`` behaves like the normal savefile reader: ``header`` and
+    ``packets`` expose the raw values exactly as they appear in the file.  The
+    optional :meth:`interpret_time` method adds wrapped-timestamp
+    interpretations without mutating those raw values.
+    """
+
+    def __init__(self, input_file, layers=0, verbose=False, lazy=False,
+                 **kwargs):
+        if ('interpret' not in kwargs and
+                ('window' in kwargs or 'wrap' in kwargs)):
+            kwargs['interpret'] = True
+        if isinstance(input_file, (str, bytes)):
+            with open(input_file, 'rb') as handle:
+                self.savefile = load_savefile(handle, layers=layers,
+                                              verbose=verbose, **kwargs)
+        else:
+            self.savefile = load_savefile(input_file, layers=layers,
+                                          verbose=verbose, lazy=lazy,
+                                          **kwargs)
+        self.header = self.savefile.header
+        self.packets = self.savefile.packets
+        self.valid = self.savefile.valid
+
+    def __length__(self):
+        return len(self.packets)
+
+    def __len__(self):
+        return len(self.packets)
+
+    def interpret_time(self, window=None, wrap=None, order=None,
+                       anchors=None, **kwargs):
+        return self.savefile.interpret_time(window=window, wrap=wrap,
+                                            order=order, anchors=anchors,
+                                            **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.savefile, name)
+
+    def __repr__(self):
+        return repr(self.savefile)

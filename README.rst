@@ -154,6 +154,51 @@ and lastly:
 
 The interface is still a bit messy.
 
+Wrapped timestamps
+------------------
+
+Classic pcap record headers store the second counter in 32 bits.  A capture
+that crosses the counter's wrap boundary is not monotonic if the raw seconds
+are sorted directly.  The normal reader keeps the raw values unchanged;
+``pcapfile.timeinterpret`` is an optional layer that interprets them using
+constraints supplied by the caller.
+
+The caller provides all of the information needed to place the capture in
+time:
+
+- a :class:`pcapfile.timeinterpret.WrapModel` (bit width / modulus, maximum
+  wraps, and a forward or backward counter);
+- a capture window in absolute seconds (or ``datetime`` objects);
+- the packet order (the file order by default);
+- optional absolute anchors for individual packets.
+
+The interpreter does not consult the current date.  Every feasible assignment
+is retained, so a range that is genuinely ambiguous returns multiple
+interpretations::
+
+    from pcapfile import savefile
+    from pcapfile.timeinterpret import WrapModel
+
+    cap = savefile.load_savefile(open('wrapped.pcap', 'rb'))
+    result = cap.interpret_time(
+        window=(4294967000, 4294970000),
+        wrap=WrapModel(bits=32, max_wraps=1))
+
+    for interpretation in result:
+        print(interpretation.wraps)         # wrap offset per packet
+        print(interpretation.total_wraps)   # latest absolute wrap offset
+        print(interpretation.wrap_events)   # boundaries crossed in-capture
+
+Each interpretation reports the raw bit width, byte order, resolution
+(microseconds or nanoseconds), raw fractions, absolute seconds, and wrap
+offsets.  ``result.to_dict()`` gives the same information as plain data.
+
+If the window, order, model, and anchors cannot all hold, ``result`` contains
+no interpretations and ``result.conflicts`` contains a minimal set of
+constraints that cannot hold simultaneously.  ``conflict.constraints`` is the
+irreducible core; each entry names its kind (``window``, ``order``, ``anchor``,
+or ``wrap_limit``) and, for anchors, the packet index.
+
 Run Unit Tests
 --------------
 * ``cd /path/pypcapfile``
