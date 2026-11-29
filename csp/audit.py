@@ -1,0 +1,63 @@
+"""Compatibility import surface for :mod:`csp.preaudit`."""
+
+from csp.preaudit import (
+    DYNAMIC,
+    ERROR,
+    INFO,
+    PARSER,
+    TRUSTED,
+    UNKNOWN,
+    UNTRUSTED,
+    WARNING,
+    BrowserCapabilities,
+    CSPPolicy,
+    CSPPreaudit,
+    Finding,
+    NodeResult,
+    NonceUsage,
+    PreauditReport,
+    ResourceGraph,
+    ScriptDependency,
+    ScriptResource,
+    TemplateScan,
+    audit,
+    audit_csp,
+    audit_from_dict,
+    main,
+    preaudit,
+    preaudit_csp,
+    scan_template,
+)
+
+__all__ = [
+    "DYNAMIC",
+    "ERROR",
+    "INFO",
+    "PARSER",
+    "TRUSTED",
+    "UNKNOWN",
+    "UNTRUSTED",
+    "WARNING",
+    "BrowserCapabilities",
+    "CSPPolicy",
+    "CSPPreaudit",
+    "Finding",
+    "NodeResult",
+    "NonceUsage",
+    "PreauditReport",
+    "ResourceGraph",
+    "ScriptDependency",
+    "ScriptResource",
+    "TemplateScan",
+    "audit",
+    "audit_csp",
+    "audit_from_dict",
+    "main",
+    "preaudit",
+    "preaudit_csp",
+    "scan_template",
+]
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
