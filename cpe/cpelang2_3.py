@@ -327,6 +327,41 @@ class CPELanguage2_3(CPELanguage):
         else:
             return False
 
+    def explain_matches(self, cpeset=None, cpel_dom=None, limits=None,
+                        condition_values=None, roles=None, verify=True):
+        """Return bounded, irreducible explanations for a language match.
+
+        Unlike :meth:`language_match`, this method evaluates all platform and
+        logical branches.  Each returned explanation is a sufficient
+        conjunction of product/environment conditions; the complete result
+        contains every irreducible alternative.  Conditions whose values were
+        not collected remain three-valued and are never treated as false.
+
+        :param CPESet cpeset: known CPE Names for the asset.
+        :param cpel_dom: optional DOM document or element to evaluate.
+        :param limits: :class:`cpe.cpelang_explanation.ExplainLimits`, a limit
+            mapping, or ``None`` for defaults.
+        :param condition_values: optional truth-value overrides keyed by
+            occurrence id, expression path, CPE name, or condition id.
+        :param roles: optional condition roles using the same keys.
+        :param bool verify: run finite-domain coverage/irreducibility checks.
+        :returns: :class:`cpe.cpelang_explanation.ExplanationResult`.
+        """
+
+        from .cpelang_explanation import explain_document
+
+        if cpel_dom is None:
+            cpel_dom = self.document
+        return explain_document(
+            cpel_dom, cpeset=cpeset, condition_values=condition_values,
+            roles=roles, limits=limits, verify=verify)
+
+    def explain_language_match(self, cpeset=None, cpel_dom=None, **kwargs):
+        """Alias for :meth:`explain_matches`."""
+
+        return self.explain_matches(
+            cpeset=cpeset, cpel_dom=cpel_dom, **kwargs)
+
 if __name__ == "__main__":
     import doctest
     doctest.testmod()

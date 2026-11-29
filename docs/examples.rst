@@ -152,3 +152,57 @@ In the following example, an expression of CPE Language of version 2.2 is create
     >>> X = CPELanguage2_2(document)
     >>> X.language_match(K)
     True
+
+Irreducible match explanations
+------------------------------
+
+The 2.3 evaluator also exposes ``explain_matches``.  Unlike
+``language_match``, it evaluates every platform branch and returns all
+irreducible alternatives rather than the first successful branch.  Each
+explanation is a conjunction of condition literals grouped into product and
+environment roles.  A literal keeps its polarity, so ``NOT(condition)`` remains
+an explicit negative condition.
+
+::
+
+    >>> from cpe.cpe2_3 import CPE2_3
+    >>> from cpe.cpeset2_3 import CPESet2_3
+    >>> from cpe.cpelang2_3 import CPELanguage2_3
+    >>> expression23 = '<cpe:platform-specification xmlns:cpe="http://cpe.mitre.org/language/2.0"><cpe:platform><cpe:logical-test operator="AND" negate="FALSE"><cpe:fact-ref name="cpe:2.3:o:acme:linux:2.0:*:*:*:*:*:*:*"/><cpe:fact-ref name="cpe:2.3:a:acme:agent:1.0:*:*:*:*:*:*:*"/></cpe:logical-test></cpe:platform></cpe:platform-specification>'
+    >>> known = CPESet2_3()
+    >>> known.append(CPE2_3('cpe:2.3:o:acme:linux:2.0:*:*:*:*:*:*:*'))
+    >>> known.append(CPE2_3('cpe:2.3:a:acme:agent:1.0:*:*:*:*:*:*:*'))
+    >>> result = CPELanguage2_3(expression23).explain_matches(known)
+    >>> result.matched
+    True
+    >>> result.status
+    'complete'
+    >>> bool(result.explanations[0].product_conditions)
+    True
+    >>> bool(result.explanations[0].environment_conditions)
+    True
+
+``result.condition_map`` maps every source ``fact-ref`` occurrence, including
+its XML path, to the explanations in which it is used.  This preserves the
+link between the original expression and the simplified reasons.
+
+Conditions whose values were not collected are three-valued.  They are shown
+as ``unknown`` in the condition map, are never used as negative literals, and
+are never removed by treating them as false.  Values and roles can be supplied
+explicitly for partial inventories::
+
+    >>> from cpe.cpelang_explanation import (
+    ...     ExplainLimits, UNKNOWN, explain_cpe_language)
+    >>> result = explain_cpe_language(
+    ...     expression23,
+    ...     condition_values={"cpe:2.3:o:acme:linux:2.0:*:*:*:*:*:*:*": UNKNOWN},
+    ...     limits=ExplainLimits(max_explanations=32))
+
+By default the result is checked by finite-domain enumeration.  Coverage is
+checked over all values consistent with the collected inventory.  Irreducibility
+varies each cited literal over true/false/unknown while every unmentioned
+condition remains unknown, which is the least-informative completion and hence
+covers all completions under strong Kleene semantics.  If an explanation, term,
+work, or assignment bound is exceeded, the result has
+``status == "incomplete"`` and an ``incomplete`` record naming the bound; a
+truncated list is never presented as exhaustive.
