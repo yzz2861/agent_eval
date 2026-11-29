@@ -25,6 +25,7 @@ import unfurl.parsers
 
 from pymispwarninglists import WarningLists
 from unfurl import utils
+from unfurl.disclosure import DisclosurePolicy
 
 log = logging.getLogger(__name__)
 
@@ -669,6 +670,22 @@ class Unfurl:
         while not self.queue.empty() and self.total_nodes < self.node_limit:
             self.parse(self.queue.get())
 
+    def project(self, policy=None):
+        """Project this graph into its public form plus a private lookup map.
+
+        The graph as parsed shows everything to every reader: the userinfo in
+        an authority, signature parameters, and every value derived from them.
+        This applies a role-based disclosure policy (see unfurl.disclosure) and
+        returns (public_unfurl, private_mapping) -- a graph with the same
+        structure but restricted values withheld, and a separately-held map
+        from node id to the original contents.
+
+        Only the retained graph is read, so re-projecting with a tightened
+        policy does not re-parse the original input.
+        """
+        from unfurl import disclosure
+        return disclosure.project(self, policy)
+
     def reset_graph_state(self):
         self.graph = networkx.DiGraph()
         self.nodes = {}
@@ -884,7 +901,8 @@ class Unfurl:
         return text_output
 
 
-def run(url, data_type='url', return_type='json', remote_lookups=None, extra_options=None):
+def run(url, data_type='url', return_type='json', remote_lookups=None, extra_options=None,
+        disclosure=None):
     u = Unfurl(remote_lookups=remote_lookups)
     u.add_to_queue(
         data_type=data_type,
@@ -893,6 +911,14 @@ def run(url, data_type='url', return_type='json', remote_lookups=None, extra_opt
         extra_options=extra_options
     )
     u.parse_queue()
+
+    if disclosure:
+        # Any truthy value asks for the public projection; a DisclosurePolicy
+        # is honored as the policy, anything else gets the default one. The
+        # private lookup map is deliberately dropped here -- callers that may
+        # hold it use Unfurl.project() directly.
+        policy = disclosure if isinstance(disclosure, DisclosurePolicy) else None
+        u, _private_mapping = u.project(policy)
 
     if return_type == 'text':
         return_object = u.generate_text_tree()

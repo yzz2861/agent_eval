@@ -16,6 +16,7 @@
 
 import argparse
 import csv
+import json
 import os
 import sys
 from unfurl import core
@@ -72,6 +73,15 @@ def command_line_interface():
         help='file to save output (as CSV) to. if omitted, output is sent to '
              'stdout (typically this means displayed in the console).')
     parser.add_argument(
+        '-p', '--public',
+        help='withhold restricted values (credentials and business identifiers) from the '
+             'output, producing a shareable public projection. the original values are '
+             'kept only in the private lookup map (see --private-map).',
+        action='store_true')
+    parser.add_argument(
+        '--private-map',
+        help='file to save the private lookup map (JSON) to. only used with --public.')
+    parser.add_argument(
         '-t', '--type', help='Type of output to produce', choices=['tree', 'json'], default='tree'
     )
     parser.add_argument(
@@ -88,6 +98,8 @@ def command_line_interface():
     else:
         items_to_unfurl.append(args.what_to_unfurl)
 
+    private_maps = {}
+
     if args.output:
         with open(args.output, 'w', newline='', encoding='utf-8') as csv_file:
             csv_writer = csv.writer(csv_file, quoting=csv.QUOTE_ALL)
@@ -99,6 +111,12 @@ def command_line_interface():
                     data_type='url', key=None,
                     value=item)
                 unfurl_instance.parse_queue()
+                if args.public:
+                    unfurl_instance, private_map = unfurl_instance.project()
+                    private_maps[item] = private_map
+                    # The raw input carries the same secrets the projection
+                    # withholds, so the public row can't quote it verbatim.
+                    item = unfurl_instance.nodes[1].label
                 if args.type == 'json':
                     csv_writer.writerow(
                         [item, unfurl_instance.generate_full_json()])
@@ -117,6 +135,10 @@ def command_line_interface():
                 value=item)
             unfurl_instance.parse_queue()
 
+            if args.public:
+                unfurl_instance, private_map = unfurl_instance.project()
+                private_maps[item] = private_map
+
             if args.type == 'json':
                 print(unfurl_instance.generate_full_json())
             else:
@@ -124,6 +146,10 @@ def command_line_interface():
                     detailed=args.detailed, output_filter=args.filter))
             print()
             unfurl_instance.reset_graph_state()
+
+    if args.private_map:
+        with open(args.private_map, 'w', encoding='utf-8') as map_file:
+            json.dump(private_maps, map_file, indent=2)
 
 
 if __name__ == '__main__':

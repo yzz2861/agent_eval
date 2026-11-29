@@ -92,7 +92,10 @@ class JsonVisJS(Resource):
             unfurl_this,
             return_type='json',
             remote_lookups=app.config['remote_lookups'],
-            extra_options={'widthConstraint': {'maximum': 1200}})
+            extra_options={'widthConstraint': {'maximum': 1200}},
+            # ?disclosure=public withholds credentials and identifiers from the
+            # graph, for sharing an analysis without sharing its secrets.
+            disclosure=request.args.get('disclosure'))
 
 
 def web_app(host='localhost', port='5000', debug='True', remote_lookups=None):

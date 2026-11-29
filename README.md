@@ -139,6 +139,27 @@ decides where some requests go. Two limits apply to those:
 
 A link that is skipped for either reason says so in its hover text.
 
+### Sharing an analysis without its secrets
+
+The full graph expands everything it finds — the userinfo in an authority, signature
+parameters, and every value decoded from them — which makes the raw output awkward to
+share. Unfurl can instead produce a **public projection**: the same graph structure
+(nodes, edges, keys, data types), but with restricted values withheld and scrubbed —
+along with encodings that directly recover them, like their base64 or hex forms — from
+every remaining label. Fields are classified by role: credentials (passwords, tokens,
+signatures) and business identifiers (user names, account ids) are withheld; ordinary
+parameters stay visible. Values derived from a restricted field (a percent-decoding, a
+base64 decode) inherit its restriction, and unrecognized parser output inherits the
+strictest restriction of its ancestors.
+
+    unfurl --public --private-map map.json 'https://user:pass@example.com/?sig=abc123'
+
+The original values are kept only in the private lookup map (`map.json`, keyed by node
+id), which should be stored with the same care as the input itself. The web API accepts
+the same switch as `?disclosure=public`. From Python, `Unfurl.project()` returns the
+public graph and the private map; projecting an already-parsed instance with a tightened
+`DisclosurePolicy` re-projects without re-parsing the input.
+
 ### Setting your own values
 
 `unfurl.ini` is tracked in git as a template, so it ships with empty API keys. Rather
