@@ -30,6 +30,14 @@ from ctypes import c_uint32
 from enum import Enum
 from collections import namedtuple
 from Registry import SettingsParse
+from Registry import RegMultiSZ as _RegMultiSZ
+
+
+RegMultiSZView = _RegMultiSZ.RegMultiSZView
+MultiSZView = _RegMultiSZ.MultiSZView
+MultiSZMember = _RegMultiSZ.MultiSZMember
+CodeUnit = _RegMultiSZ.CodeUnit
+RawDataSlice = _RegMultiSZ.RawDataSlice
 
 # Constants
 RegSZ = 0x0001
@@ -1031,10 +1039,215 @@ class VKRecord(Record):
         else:
             return self.abs_offset_from_hbin_offset(self.unpack_dword(0x8))
 
-    def raw_data(self, overrun=0):
+    def _cell_payload_capacity(self, cell):
+        """Return the number of payload bytes actually available in a cell.
+
+        A malformed or truncated hive must not make a value read spill into
+        the following cell.  Any bytes that do not fit are reported as missing
+        by ``raw_data_slice`` instead.
+        """
+        try:
+            size = cell.size()
+        except Exception:
+            return 0
+        if size <= 4:
+            return 0
+        start = cell.data_offset()
+        if start >= len(self._buf):
+            return 0
+        return min(size - 4, len(self._buf) - start)
+
+    def _inline_extents(self):
+        start = self.absolute_offset(0x8)
+        capacity = max(0, min(4, len(self._buf) - start))
+        data = self._buf[start:start + capacity]
+        return [_RegMultiSZ.DataExtent(0, capacity, start, data)]
+
+    def _large_data_extents(self, cell, declared_length):
+        """Enumerate the cells that back a ``db`` large-data record."""
+        extents = []
+        try:
+            db = DBRecord(self._buf, cell.data_offset(), cell)
+            indirect_offset = db.abs_offset_from_hbin_offset(db.unpack_dword(0x4))
+            indirect_cell = HBINCell(self._buf, indirect_offset, db)
+            dbi = DBIndirectBlock(self._buf, indirect_cell.data_offset(), indirect_cell)
+
+            logical = 0
+            count = 0
+            while logical < declared_length and count < 0x10000:
+                absolute = dbi.abs_offset_from_hbin_offset(
+                    dbi.unpack_dword(4 * count))
+                chunk = HBINCell(self._buf, absolute, dbi)
+                capacity = min(0x3FD8, self._cell_payload_capacity(chunk))
+                if capacity <= 0:
+                    break
+                start = chunk.data_offset()
+                extents.append(_RegMultiSZ.DataExtent(
+                    logical, logical + capacity, start,
+                    self._buf[start:start + capacity]))
+                logical += capacity
+                count += 1
+        except Exception:
+            # Keep whatever extents could be resolved.  The remaining bytes
+            # will be represented as missing rather than guessed.
+            pass
+        return extents
+
+    def _data_storage(self, extra=0):
+        """Describe where a value's bytes reside and how many are present."""
+        raw_length = self.raw_data_length()
+        declared = self.data_length()
+
+        if raw_length >= 0x80000000 or raw_length < 5:
+            return {
+                "storage": "inline",
+                "declared_length": declared,
+                "extents": self._inline_extents(),
+            }
+
+        cell_offset = self.abs_offset_from_hbin_offset(self.unpack_dword(0x8))
+        cell = HBINCell(self._buf, cell_offset, self)
+        if raw_length > 0x3FD8 and cell.data_id() == b"db":
+            return {
+                "storage": "large",
+                "declared_length": declared,
+                "extents": self._large_data_extents(
+                    cell, declared + max(0, extra)),
+            }
+
+        capacity = self._cell_payload_capacity(cell)
+        start = cell.data_offset()
+        return {
+            "storage": "cell",
+            "declared_length": declared,
+            "extents": [_RegMultiSZ.DataExtent(
+                0, capacity, start, self._buf[start:start + capacity])],
+        }
+
+    def raw_data_slice(self, offset=0, length=None, overrun=0):
+        """Read a byte range of value data without hiding missing bytes.
+
+        The historical ``raw_data`` returns a byte string.  This method
+        returns a :class:`RawDataSlice`, which additionally records the
+        requested range and any bytes that were not present in the hive.
+        """
+        if offset < 0:
+            raise ValueError("offset must not be negative")
+        if length is not None and length < 0:
+            raise ValueError("length must not be negative")
+
+        declared_hint = self.data_length()
+        if length is None:
+            needed_end = declared_hint + max(0, overrun)
+        else:
+            needed_end = offset + length
+        storage = self._data_storage(extra=max(0, needed_end - declared_hint))
+        declared = storage["declared_length"]
+        extents = storage["extents"]
+        available = sum(e.length for e in extents)
+
+        if length is None:
+            requested_end = declared + max(0, overrun)
+            if requested_end < offset:
+                requested_end = offset
+            length = requested_end - offset
+        else:
+            requested_end = offset + length
+
+        # Merge the overlapping extents into one byte string and collect the
+        # gaps.  Extents are normally contiguous, but broken DB chains can
+        # leave a hole that must be reported explicitly.
+        data = bytearray()
+        missing = []
+        slice_extents = []
+        cursor = offset
+        base_offset = None
+        logical = 0
+        for extent in extents:
+            extent_start = logical
+            extent_end = logical + extent.length
+            logical = extent_end
+            overlap_start = max(offset, extent_start)
+            overlap_end = min(requested_end, extent_end)
+            if overlap_start < overlap_end:
+                if cursor < overlap_start:
+                    missing.append((cursor, overlap_start))
+                chunk_start = overlap_start - extent_start
+                chunk_end = overlap_end - extent_start
+                chunk_data = extent.data[chunk_start:chunk_end]
+                slice_extents.append(_RegMultiSZ.DataExtent(
+                    overlap_start - offset,
+                    overlap_end - offset,
+                    extent.absolute_offset + chunk_start,
+                    chunk_data))
+                if base_offset is None and overlap_start == offset:
+                    base_offset = extent.absolute_offset + chunk_start
+                data.extend(chunk_data)
+                cursor = overlap_end
+        if cursor < requested_end:
+            missing.append((cursor, requested_end))
+
+        if base_offset is None and offset < available and extents:
+            # The requested range starts inside an extent that was clipped by
+            # the loop above; find it (normally the first extent).
+            logical = 0
+            for extent in extents:
+                if logical <= offset < logical + extent.length:
+                    base_offset = extent.absolute_offset + (offset - logical)
+                    break
+                logical += extent.length
+
+        if storage["storage"] == "large" and len(slice_extents) > 1:
+            # A large value is fragmented across cells; a single base offset
+            # cannot describe every member.  Let the extents carry provenance.
+            base_offset = None
+
+        return _RegMultiSZ.RawDataSlice(
+            bytes(data),
+            requested_offset=offset,
+            requested_length=length,
+            declared_length=declared,
+            available_length=max(0, min(requested_end, available) - offset),
+            missing_ranges=missing,
+            extents=slice_extents,
+            base_offset=base_offset,
+            storage=storage["storage"],
+            overrun=max(0, requested_end - declared))
+
+    def multi_sz_view(self, overrun=0, offset=0, length=None):
+        """Return a lossless view of this value's REG_MULTI_SZ bytes."""
+        if self.data_type() != RegMultiSZ:
+            raise UnknownTypeException(
+                "VK Record type 0x%x is not RegMultiSZ" % self.data_type())
+        raw_slice = self.raw_data_slice(offset=offset, length=length,
+                                        overrun=overrun)
+        return _RegMultiSZ.RegMultiSZView.from_raw_slice(raw_slice)
+
+    read_raw = raw_data_slice
+    read_data = raw_data_slice
+
+    # Common spelling variants, kept as thin aliases.
+    multi_string_view = multi_sz_view
+    multi_sz = multi_sz_view
+    multi_sz_fidelity = multi_sz_view
+    get_multi_sz = multi_sz_view
+    get_multi_sz_view = multi_sz_view
+    fidelity_view = multi_sz_view
+
+    def raw_data(self, overrun=0, offset=0, length=None):
         """
         Get the unparsed raw data.
+
+        ``overrun`` retains the historical behaviour of reading that many
+        bytes past the declared value length.  ``offset`` and ``length`` are
+        optional byte-range arguments; when supplied, the requested range is
+        returned and bytes outside the available storage are simply absent
+        (use :meth:`raw_data_slice` when the distinction matters).
         """
+        if offset != 0 or length is not None:
+            return self.raw_data_slice(offset=offset, length=length,
+                                       overrun=overrun).data
+
         data_type = self.data_type()
         data_length = self.raw_data_length()
         data_offset = self.data_offset()
@@ -1080,18 +1293,11 @@ class VKRecord(Record):
         elif data_type == RegDWord:
             ret = self.unpack_binary(0x8, 0x4)
         elif data_type == RegMultiSZ:
-            if data_length >= 0x80000000:
-                # this means data_length < 5, so it must be 4, and
-                # be composed of completely \x00, so the strings are empty
-                ret = b""
-            elif 0x3fd8 < data_length < 0x80000000:
-                d = HBINCell(self._buf, data_offset, self)
-                if d.data_id() == b"db":
-                    ret = d.child().large_data(data_length + overrun)
-                else:
-                    ret = d.raw_data()[:data_length + overrun]
-            else:
-                ret = self._buf[data_offset + 4:data_offset + 4 + data_length + overrun]
+            # Keep the exact resident bytes, including a short/odd tail.  The
+            # old implementation returned b"" for resident multi-strings,
+            # which made a real empty string indistinguishable from a value
+            # whose bytes could not be read.
+            ret = self.raw_data_slice(overrun=overrun).data
         elif data_type == RegQWord:
             d = HBINCell(self._buf, data_offset, self)
             data_offset = d.data_offset()
@@ -1137,7 +1343,7 @@ class VKRecord(Record):
                 ret = self._buf[data_offset + 4:data_offset + 4 + data_length]
         return ret
 
-    def data(self, overrun=0):
+    def data(self, overrun=0, fidelity=False):
         """
         Get the parsed data.
         This method will return various types based on the data type.
@@ -1171,6 +1377,9 @@ class VKRecord(Record):
         RegFileTime:
           Return a datetime.datetime object
         """
+        if fidelity:
+            return self.multi_sz_view(overrun=overrun)
+
         data_type = self.data_type()
         data_length = self.raw_data_length()
         d = self.raw_data(overrun=overrun)
@@ -1187,6 +1396,10 @@ class VKRecord(Record):
         elif data_type == RegDWord:
             return struct.unpack_from(str("<I"), d, 0)[0]
         elif data_type == RegMultiSZ:
+            # Preserve the historical list result for resident values.  The
+            # actual bytes are available through multi_sz_view()/raw_data().
+            if self.raw_data_length() >= 0x80000000:
+                d = b""
             s = d.decode("utf16")
             return s.split("\x00")
         elif data_type == RegQWord:

@@ -75,7 +75,9 @@ def reg_format_value_bin(value):
     """
     ret = []
 
-    s = ",".join(["%02x" % (ord(c)) for c in value.value()])
+    # Use the exact stored bytes.  This also works on Python 3, where
+    # iterating a bytes object yields integers rather than one-byte strings.
+    s = ",".join(["%02x" % (byte) for byte in bytearray(value.raw_data())])
 
     if value.value_type() == Registry.RegBin:
         s = "hex:" + s
@@ -100,12 +102,24 @@ def reg_format_value_bin(value):
     return "\r\n".join(ret)
 
 
+def reg_format_value_multi_sz(value):
+    """Export a REG_MULTI_SZ as raw hex.
+
+    A normal .reg multi-string line cannot represent an embedded empty member,
+    the double terminator, and trailing bytes at the same time.  Emitting the
+    exact UTF-16LE bytes as ``hex(7)`` keeps the original layout so importing
+    the file writes back the same value data.
+    """
+    return reg_format_value_bin(value)
+
+
 def reg_format_value(value):
     return {
         Registry.RegSZ: reg_format_value_sz,
         Registry.RegExpandSZ: reg_format_value_bin,
         Registry.RegBin: reg_format_value_bin,
         Registry.RegDWord: reg_format_value_dword,
+        Registry.RegMultiSZ: reg_format_value_multi_sz,
     }[value.value_type()](value)
 
 
@@ -115,7 +129,7 @@ def reg_format_key_values(registry, prefix, key, values):
     """
     ret = []
     path = key.path().partition("\\")[2]  # remove root key name ("$$$PROTO_HIV")
-    ret.append(u"[{prefix}\{path}]".format(prefix=prefix, path=path))
+    ret.append(u"[{prefix}\\{path}]".format(prefix=prefix, path=path))
     for value in values:
         ret.append("\"{name}\"={value}".format(name=value.name(),
                                                value=reg_format_value(value)))
@@ -159,4 +173,3 @@ if __name__ == '__main__':
         sys.exit(-1)
 
     main(*sys.argv[1:])
-

@@ -27,6 +27,21 @@ the tuple (name, datatype, value) associated with a `RegistryKey`.
 python-registry supports all major datatypes, such as `RegSZ`,
 `RegDWord`, and `RegBin`.
 
+`REG_MULTI_SZ` values keep their historical list result, but a lossless view
+is available when the exact on-disk layout matters:
+
+    for value in key.values():
+        if value.value_type() == Registry.RegMultiSZ:
+            view = value.multi_sz_view()
+            print(view.members)          # includes empty members
+            print(view.terminator)       # double/single NUL end marker
+            print(view.trailing_bytes)   # bytes after the end marker
+            print(view.missing_bytes)    # declared bytes not present
+
+`view.to_dict()` / `Registry.RegMultiSZView.from_dict()` preserve the raw
+units, member boundaries, terminator, trailing bytes, and absolute source
+offsets for each member.
+
 To open a Windows Registry file, its this easy:
 
 

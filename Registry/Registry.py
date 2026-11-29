@@ -23,6 +23,14 @@ import ntpath
 from enum import Enum
 
 from . import RegistryParse
+from . import RegMultiSZ as _RegMultiSZ
+
+
+RegMultiSZView = _RegMultiSZ.RegMultiSZView
+MultiSZView = _RegMultiSZ.MultiSZView
+MultiSZMember = _RegMultiSZ.MultiSZMember
+CodeUnit = _RegMultiSZ.CodeUnit
+RawDataSlice = _RegMultiSZ.RawDataSlice
 
 RegSZ = 0x0001
 RegExpandSZ = 0x0002
@@ -97,6 +105,21 @@ class RegistryValueNotFoundException(RegistryParse.RegistryStructureDoesNotExist
 
     def __str__(self):
         return "Registry value not found: %s" % (self._value)
+
+
+class RegistryValueDecodeException(RegistryParse.RegistryException):
+    """Raised when a value exists but its content cannot be decoded.
+
+    This is intentionally not a subclass of ``RegistryValueNotFoundException``:
+    a malformed value is still present and must remain addressable for forensic
+    review.
+    """
+    def __str__(self):
+        return "Registry value could not be decoded: %s" % (self._value)
+
+
+RegistryValueDecodeError = RegistryValueDecodeException
+
 
 class RegistryValue(object):
     """
@@ -222,11 +245,40 @@ class RegistryValue(object):
         """
         return self._vkrecord.data_type_str()
 
-    def value(self, overrun=0):
+    def value(self, overrun=0, fidelity=False):
+        if fidelity:
+            return self.multi_sz_view(overrun=overrun)
         return self._vkrecord.data(overrun)
 
-    def raw_data(self, overrun=0):
-        return self._vkrecord.raw_data(overrun)
+    def raw_data(self, overrun=0, offset=0, length=None):
+        return self._vkrecord.raw_data(overrun, offset=offset, length=length)
+
+    def raw_data_slice(self, offset=0, length=None, overrun=0):
+        """Read value bytes while retaining missing-byte information."""
+        return self._vkrecord.raw_data_slice(offset=offset, length=length,
+                                             overrun=overrun)
+
+    read_raw = raw_data_slice
+    read_data = raw_data_slice
+    slice_raw = raw_data_slice
+
+    def multi_sz_view(self, overrun=0, offset=0, length=None):
+        """Return a lossless REG_MULTI_SZ view, without changing value()."""
+        return self._vkrecord.multi_sz_view(overrun=overrun, offset=offset,
+                                            length=length)
+
+    multi_string_view = multi_sz_view
+    multi_sz = multi_sz_view
+    multi_sz_fidelity = multi_sz_view
+    fidelity_view = multi_sz_view
+    get_multi_sz = multi_sz_view
+    get_multi_sz_view = multi_sz_view
+    view = multi_sz_view
+    as_fidelity = multi_sz_view
+
+    @property
+    def fidelity(self):
+        return self.multi_sz_view()
 
     def timestamp(self):
         """
@@ -352,6 +404,32 @@ class RegistryKey(object):
         except RegistryParse.RegistryStructureDoesNotExist:
             raise RegistryValueNotFoundException(self.path() + " : " + name)
         raise RegistryValueNotFoundException(self.path() + " : " + name)
+
+    def value_fidelity(self, name, overrun=0, offset=0, length=None):
+        """Look up a value and return its lossless multi-string view.
+
+        Only a failed *name lookup* becomes RegistryValueNotFoundException.
+        A present value with malformed or non-multi-string content raises a
+        type/decode error instead, so callers never mistake corruption for a
+        missing value.
+        """
+        value = self.value(name)
+        return value.multi_sz_view(overrun=overrun, offset=offset,
+                                   length=length)
+
+    value_view = value_fidelity
+    multi_sz_value = value_fidelity
+    multi_sz = value_fidelity
+    get_multi_sz = value_fidelity
+    get_value_fidelity = value_fidelity
+
+    def values_fidelity(self, overrun=0):
+        """Return (RegistryValue, fidelity view) pairs for multi-strings."""
+        result = []
+        for value in self.values():
+            if value.value_type() == RegMultiSZ:
+                result.append((value, value.multi_sz_view(overrun=overrun)))
+        return result
 
     def find_key(self, path):
         """

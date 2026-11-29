@@ -17,9 +17,18 @@
 
 _version_ = '1.3.1'
 
+from .RegMultiSZ import (RegMultiSZView, MultiSZView, MultiSZMember,
+                         CodeUnit, RawDataSlice)
+
 __all__ = [
     'Registry',
     'RegistryParse',
     'RegistryLog',
-    'SettingsParse'
+    'SettingsParse',
+    'RegMultiSZ',
+    'RegMultiSZView',
+    'MultiSZView',
+    'MultiSZMember',
+    'CodeUnit',
+    'RawDataSlice',
 ]
