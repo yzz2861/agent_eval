@@ -58,13 +58,30 @@ class SignatureConfiguration:
     the top level element (i.e. enveloped at the top level). If your signature is enveloping (i.e. the ``ds:Signature``
     tag is itself the top level tag), it is recommended that you set this to ``./``. If your signature is nested
     elsewhere in the document, you can reference the full path as ``./{ns}Tag1/{ns}Tag2/{ns}Tag3/``. If you wish to
-    search for the signature anywhere in the document, you can set this to ``.//``.
+    search for the signature anywhere in the document, you can set this to ``.//``. The location may also be a full
+    XPath expression selecting the ``ds:Signature`` element itself (e.g. ``./ds:Signature[2]``), which is useful
+    to distinguish multiple signatures stored under the same parent element.
     """
 
     expect_references: int | bool = 1
     """
     Number of references to expect in the signature. If this is not 1, an array of VerifyResults is returned.
     If set to a non-integer, any number of references is accepted (otherwise a mismatch raises an error).
+    """
+
+    expect_reference_uris: frozenset[str] | None = None
+    """
+    If set, the collection of ``URI`` attribute values of the references in the signature must match this set
+    exactly. Use this to bind each signature to an explicit expected set of covered nodes; a mismatch raises an error.
+    """
+
+    id_lookup_scope: str | None = None
+    """
+    XPath expression, evaluated from the document root, selecting the element or elements within which
+    same-document reference URIs (those starting with "#") are resolved for this signature. When set, ID lookups
+    are confined to the selected subtrees: IDs outside the scope are invisible to this signature, and duplicate
+    IDs are only reported as ambiguous when they collide within the scope. When unset (the default), IDs are
+    resolved against the entire document.
     """
 
     signature_methods: frozenset[SignatureMethod] = frozenset(sm for sm in SignatureMethod if "SHA1" not in sm.name)
@@ -133,6 +150,57 @@ class VerifyResult:
     "The cryptographic key that was used to verify the signature, in PEM format (for asymmetric keys) or raw secret bytes (for HMAC keys)"
 
 
+@dataclass(frozen=True)
+class SignatureVerificationOutcome:
+    """
+    This is a dataclass representing the per-signature result returned by
+    :func:`signxml.XMLVerifier.verify_multiple`. Each outcome binds one signature (identified by its position in
+    the input configuration sequence) to either its verification results or the error that made it fail, so a
+    failure of one signature can never be reported as, or mask, the success of another.
+    """
+
+    index: int
+    "Position of the signature's configuration in the sequence passed to verify_multiple"
+
+    config: SignatureConfiguration
+    "The configuration that was bound to this signature for verification"
+
+    results: tuple[VerifyResult, ...]
+    """
+    Per-reference verification results for this signature (empty if verification failed). The
+    :attr:`VerifyResult.signed_xml` member of each entry is the exact node covered by the corresponding
+    reference, canonicalized and reparsed so no unsigned data is exposed.
+    """
+
+    error: Exception | None
+    "The exception raised while verifying this signature, or None if this signature verified successfully"
+
+    @property
+    def verified(self) -> bool:
+        "True if and only if this individual signature verified successfully"
+        return self.error is None
+
+    @property
+    def signature_xml(self) -> etree._Element | None:
+        "The signature element that was verified, or None if verification failed"
+        if not self.results:
+            return None
+        return self.results[0].signature_xml
+
+    @property
+    def covered_uris(self) -> tuple[str | None, ...]:
+        "The reference URIs covered by this signature, in document order (empty if verification failed)"
+        signature_xml = self.signature_xml
+        if signature_xml is None:
+            return ()
+        signed_info = signature_xml.find("ds:SignedInfo", namespaces=namespaces)
+        if signed_info is None:
+            return ()
+        return tuple(
+            reference.get("URI") for reference in signed_info.findall("ds:Reference", namespaces=namespaces)
+        )
+
+
 class XMLVerifier(XMLSignatureProcessor):
     """
     Create a new XML Signature Verifier object, which can be used to verify multiple pieces of data.
@@ -141,8 +209,17 @@ class XMLVerifier(XMLSignatureProcessor):
     def _get_signature(self, root):
         if root.tag == ds_tag("Signature"):
             return root
-        else:
-            return self._find(root, "Signature", xpath=self.config.location)
+        signature = self._find(root, "Signature", require=False, xpath=self.config.location)
+        if signature is not None:
+            return signature
+        # The location may also be a full XPath expression selecting the Signature element itself.
+        try:
+            candidate = root.find(self.config.location, namespaces=namespaces)
+        except SyntaxError:
+            candidate = None
+        if candidate is not None and candidate.tag == ds_tag("Signature"):
+            return candidate
+        return self._find(root, "Signature", xpath=self.config.location)
 
     def _verify_signature_with_pubkey(
         self,
@@ -669,11 +746,100 @@ class XMLVerifier(XMLSignatureProcessor):
             msg = "Expected to find {} references, but found {}"
             raise InvalidSignature(msg.format(self.config.expect_references, len(verify_results)))
 
+        if self.config.expect_reference_uris is not None:
+            actual_uris = frozenset(reference.get("URI") for reference in references)
+            expected_uris = frozenset(self.config.expect_reference_uris)
+            if actual_uris != expected_uris:
+                msg = "Expected reference URIs {}, but found {}"
+                raise InvalidSignature(
+                    msg.format(sorted(map(str, expected_uris)), sorted(map(str, actual_uris)))
+                )
+
         return (
             verify_results[0]
             if type(self.config.expect_references) is int and self.config.expect_references == 1
             else verify_results
         )
+
+    def verify_multiple(
+        self,
+        data,
+        *,
+        expect_configs: Iterable[SignatureConfiguration],
+        parser=None,
+        validate_schema: bool = True,
+        uri_resolver: Callable | None = None,
+        id_attribute: str | None = None,
+        **verify_kwargs,
+    ) -> list[SignatureVerificationOutcome]:
+        """
+        Verify multiple signatures in a single XML document, each under its own
+        :class:`SignatureConfiguration`, and return one :class:`SignatureVerificationOutcome` per signature.
+        Unlike calling :func:`verify` in a loop with a reused configuration, every signature is bound to its
+        own location, allowed algorithms, ID lookup scope, and expected reference set, and each signature is
+        verified against an independent mutable copy of the document. The only state shared across signatures
+        is the immutable parsed node index of the input, which is never modified; transforms that alter the
+        tree while verifying one signature (e.g. enveloped-signature excision or comment stripping) cannot
+        leak into the verification of another.
+
+        Verification failures are reported per signature: one signature failing never raises out of this
+        method and never affects the outcomes of the others. Inspect each outcome's ``verified`` property
+        (or ``error`` member) instead of relying on a single overall result.
+
+        :param data: XML data containing the signatures to verify (same input types as :func:`verify`).
+        :param expect_configs:
+            One :class:`SignatureConfiguration` per signature to verify. Each configuration is applied to
+            exactly one signature, selected via its ``location`` setting. Use ``id_lookup_scope`` and
+            ``expect_reference_uris`` on each configuration to bind the signature's ID resolution domain
+            and expected coverage.
+        :param validate_schema: Whether to validate each signature against the XML Signature schema.
+        :param parser: Custom XML parser instance to use when parsing **data**.
+        :param uri_resolver:
+            Function to use to resolve reference URIs that are not empty and don't start with "#"; see
+            :func:`verify` for details.
+        :param id_attribute: Name of the attribute whose value ``URI`` refers to.
+        :param verify_kwargs:
+            Additional keyword arguments to pass to :func:`verify` (e.g. ``x509_cert``, ``hmac_key``,
+            ``ca_pem_file``, ``cert_subject_name``, ``cert_resolver``, ``ee_policy``, ``ca_policy``).
+            These are applied uniformly to every signature.
+
+        :returns:
+            A list of :class:`SignatureVerificationOutcome`, one per entry in **expect_configs**, in the
+            same order. Each outcome carries either the per-reference :class:`VerifyResult` entries
+            (whose ``signed_xml`` members are the exact covered nodes) or the error that made that
+            signature fail.
+        """
+        # The immutable raw node index: parsed once, shared read-only across all signature verifications.
+        index_root = self.get_root(data)
+        self._reject_manifests(index_root)
+
+        outcomes: list[SignatureVerificationOutcome] = []
+        for index, expect_config in enumerate(expect_configs):
+            # Each signature gets an independent mutable copy of the shared index.
+            working_root = self._fromstring(self._tostring(index_root))
+            try:
+                results = self.verify(
+                    working_root,
+                    expect_config=expect_config,
+                    parser=parser,
+                    validate_schema=validate_schema,
+                    uri_resolver=uri_resolver,
+                    id_attribute=id_attribute,
+                    **verify_kwargs,
+                )
+            except Exception as exc:
+                outcomes.append(
+                    SignatureVerificationOutcome(index=index, config=expect_config, results=(), error=exc)
+                )
+            else:
+                if not isinstance(results, list):
+                    results = [results]
+                outcomes.append(
+                    SignatureVerificationOutcome(
+                        index=index, config=expect_config, results=tuple(results), error=None
+                    )
+                )
+        return outcomes
 
     def _verify_reference(
         self,
@@ -689,7 +855,9 @@ class XMLVerifier(XMLSignatureProcessor):
         transforms = self._find(reference, "Transforms", require=False)
         digest_method_alg_name = self._find(reference, "DigestMethod").get("Algorithm")
         digest_value = self._find(reference, "DigestValue")
-        payload = self._resolve_reference(root, reference, uri_resolver=uri_resolver)
+        payload = self._resolve_reference(
+            root, reference, uri_resolver=uri_resolver, id_scope=self.config.id_lookup_scope
+        )
         if isinstance(payload, etree._Element):
             self._reject_manifests(payload)
         if reference.get("URI") == "" or reference.get("URI").startswith("#"):

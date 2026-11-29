@@ -161,7 +161,7 @@ class XMLSignatureProcessor(XMLProcessor):
         logger.debug("Canonicalized string (exclusive=%s, with_comments=%s): %s", exclusive, with_comments, c14n)
         return c14n
 
-    def _resolve_reference(self, doc_root, reference, uri_resolver=None):
+    def _resolve_reference(self, doc_root, reference, uri_resolver=None, id_scope=None):
         uri = reference.get("URI")
         if uri is None:
             raise InvalidInput("References without URIs are not supported")
@@ -171,14 +171,28 @@ class XMLSignatureProcessor(XMLProcessor):
             raise InvalidInput("XPointer references are not supported")
             # doc_root.xpath(uri.lstrip("#"))[0]
         elif uri.startswith("#"):
+            if id_scope is None:
+                search_roots = [doc_root]
+                scope_description = ""
+            else:
+                search_roots = [
+                    node for node in doc_root.xpath(id_scope, namespaces=namespaces) if isinstance(node, etree._Element)
+                ]
+                if len(search_roots) == 0:
+                    raise InvalidInput(f"ID lookup scope '{id_scope}' matched no elements")
+                scope_description = f" within ID lookup scope '{id_scope}'"
             for id_attribute in self.id_attributes:
-                xpath_query = f"//*[@*[local-name() = '{id_attribute}']=$uri]"
-                results = doc_root.xpath(xpath_query, uri=uri.lstrip("#"))
+                results = []
+                for search_root in search_roots:
+                    xpath_query = f"descendant-or-self::*[@*[local-name() = '{id_attribute}']=$uri]"
+                    results.extend(search_root.xpath(xpath_query, uri=uri.lstrip("#")))
                 if len(results) > 1:
-                    raise InvalidInput(f"Ambiguous reference URI {uri} resolved to {len(results)} nodes")
+                    raise InvalidInput(
+                        f"Ambiguous reference URI {uri} resolved to {len(results)} nodes{scope_description}"
+                    )
                 elif len(results) == 1:
                     return results[0]
-            raise InvalidInput(f"Unable to resolve reference URI: {uri}")
+            raise InvalidInput(f"Unable to resolve reference URI: {uri}{scope_description}")
         else:
             if uri_resolver is None:
                 raise InvalidInput(f"External URI dereferencing is not configured: {uri}")

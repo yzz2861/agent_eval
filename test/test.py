@@ -427,6 +427,171 @@ class TestVerifyXML(unittest.TestCase, LoadExampleKeys):
         self.assertTrue(all(result is results[0] for result in results))
 
 
+class TestVerifyMultipleSignatures(unittest.TestCase, LoadExampleKeys):
+    """
+    Tests for XMLVerifier.verify_multiple: each signature in a document is verified under its own
+    configuration (location, allowed algorithms, ID lookup scope, expected reference set), with
+    honest per-signature results.
+    """
+
+    ds_ns = "http://www.w3.org/2000/09/xmldsig#"
+
+    def setUp(self):
+        self.crt, self.key = self.load_example_keys()
+        self.base_config = example_cert_config
+
+    def placeholder(self):
+        return etree.fromstring(f'<ds:Signature xmlns:ds="{self.ds_ns}" Id="placeholder"/>')
+
+    def sign(self, data, reference_uri):
+        return XMLSigner().sign(data, key=self.key, cert=self.crt, reference_uri=reference_uri)
+
+    def make_parallel_doc(self):
+        data = etree.fromstring(
+            "<Root><Business><Data Id='biz-data'>business</Data></Business>"
+            "<Archive><Data Id='arch-data'>archive</Data></Archive></Root>"
+        )
+        data.find("Business").append(self.placeholder())
+        signed = self.sign(data, "#biz-data")
+        signed.find("Archive").append(self.placeholder())
+        return self.sign(signed, "#arch-data")
+
+    def test_parallel_signatures(self):
+        signed = self.make_parallel_doc()
+        biz_config = replace(
+            self.base_config, location="./Business/", expect_reference_uris=frozenset({"#biz-data"})
+        )
+        arch_config = replace(
+            self.base_config, location="./Archive/", expect_reference_uris=frozenset({"#arch-data"})
+        )
+        outcomes = XMLVerifier().verify_multiple(signed, expect_configs=[biz_config, arch_config], x509_cert=self.crt)
+
+        self.assertEqual(len(outcomes), 2)
+        self.assertTrue(all(outcome.verified for outcome in outcomes))
+        biz, arch = outcomes
+        self.assertEqual(biz.index, 0)
+        self.assertIs(biz.config, biz_config)
+        self.assertIsNone(biz.error)
+        self.assertEqual(biz.covered_uris, ("#biz-data",))
+        self.assertEqual(biz.results[0].signed_xml.tag, "Data")
+        self.assertEqual(biz.results[0].signed_xml.text, "business")
+        self.assertEqual(arch.covered_uris, ("#arch-data",))
+        self.assertEqual(arch.results[0].signed_xml.text, "archive")
+        # The shared input must not be mutated by per-signature transforms.
+        self.assertEqual(len(signed.findall(".//ds:Signature", namespaces=namespaces)), 2)
+
+    def test_parallel_signatures_same_parent(self):
+        data = etree.fromstring("<Root><Data Id='d1'>one</Data><Data Id='d2'>two</Data></Root>")
+        data.append(self.placeholder())
+        signed = self.sign(data, "#d1")
+        signed.append(self.placeholder())
+        signed = self.sign(signed, "#d2")
+        configs = [
+            replace(self.base_config, location="./ds:Signature[1]", expect_reference_uris=frozenset({"#d1"})),
+            replace(self.base_config, location="./ds:Signature[2]", expect_reference_uris=frozenset({"#d2"})),
+        ]
+        outcomes = XMLVerifier().verify_multiple(signed, expect_configs=configs, x509_cert=self.crt)
+
+        self.assertTrue(all(outcome.verified for outcome in outcomes))
+        self.assertEqual([outcome.results[0].signed_xml.text for outcome in outcomes], ["one", "two"])
+
+    def test_nested_signatures(self):
+        data = etree.fromstring(
+            "<Root><BusinessUnit Id='biz-unit'><Data Id='biz-data'>business</Data></BusinessUnit>"
+            "<ArchiveUnit/></Root>"
+        )
+        data.find("BusinessUnit").append(self.placeholder())
+        signed = self.sign(data, "#biz-data")
+        signed.find("ArchiveUnit").append(self.placeholder())
+        signed = self.sign(signed, "#biz-unit")
+        configs = [
+            replace(self.base_config, location="./BusinessUnit/", expect_reference_uris=frozenset({"#biz-data"})),
+            replace(self.base_config, location="./ArchiveUnit/", expect_reference_uris=frozenset({"#biz-unit"})),
+        ]
+        outcomes = XMLVerifier().verify_multiple(signed, expect_configs=configs, x509_cert=self.crt)
+
+        self.assertTrue(all(outcome.verified for outcome in outcomes))
+        archive_coverage = outcomes[1].results[0].signed_xml
+        # The archive signature covers the exact business unit node, including the business signature.
+        self.assertEqual(archive_coverage.tag, "BusinessUnit")
+        self.assertIsNotNone(archive_coverage.find(".//ds:Signature", namespaces=namespaces))
+        self.assertEqual(len(signed.findall(".//ds:Signature", namespaces=namespaces)), 2)
+
+    def test_scoped_id_lookup_with_duplicate_ids(self):
+        business = etree.fromstring("<Business><Data Id='doc'>business</Data></Business>")
+        business.append(self.placeholder())
+        signed_business = self.sign(business, "#doc")
+        archive = etree.fromstring("<Archive><Data Id='doc'>archive</Data></Archive>")
+        archive.append(self.placeholder())
+        signed_archive = self.sign(archive, "#doc")
+        root = etree.fromstring("<Root/>")
+        root.append(signed_business)
+        root.append(signed_archive)
+        configs = [
+            replace(
+                self.base_config,
+                location="./Business/",
+                id_lookup_scope="/Root/Business",
+                expect_reference_uris=frozenset({"#doc"}),
+            ),
+            replace(
+                self.base_config,
+                location="./Archive/",
+                id_lookup_scope="/Root/Archive",
+                expect_reference_uris=frozenset({"#doc"}),
+            ),
+            replace(self.base_config, location="./Archive/", id_lookup_scope="/Root"),
+            replace(self.base_config, location="./Business/", id_lookup_scope="/Root/NoSuchElement"),
+        ]
+        outcomes = XMLVerifier().verify_multiple(root, expect_configs=configs, x509_cert=self.crt)
+
+        self.assertTrue(outcomes[0].verified)
+        self.assertTrue(outcomes[1].verified)
+        self.assertEqual(outcomes[0].results[0].signed_xml.text, "business")
+        self.assertEqual(outcomes[1].results[0].signed_xml.text, "archive")
+
+        # The duplicate ID is reported within the scope where it actually collides.
+        self.assertFalse(outcomes[2].verified)
+        self.assertIsInstance(outcomes[2].error, InvalidInput)
+        self.assertIn("Ambiguous reference URI #doc", str(outcomes[2].error))
+        self.assertIn("/Root", str(outcomes[2].error))
+
+        self.assertFalse(outcomes[3].verified)
+        self.assertIsInstance(outcomes[3].error, InvalidInput)
+        self.assertIn("/Root/NoSuchElement", str(outcomes[3].error))
+
+    def test_failure_of_one_signature_does_not_taint_others(self):
+        signed = self.make_parallel_doc()
+        signed.find("Archive/Data").text = "tampered"
+        configs = [
+            replace(self.base_config, location="./Business/", expect_reference_uris=frozenset({"#biz-data"})),
+            replace(self.base_config, location="./Archive/", expect_reference_uris=frozenset({"#arch-data"})),
+            replace(self.base_config, location="./Business/", expect_reference_uris=frozenset({"#wrong"})),
+            replace(
+                self.base_config,
+                location="./Business/",
+                signature_methods=frozenset({SignatureMethod.RSA_SHA512}),
+            ),
+        ]
+        outcomes = XMLVerifier().verify_multiple(signed, expect_configs=configs, x509_cert=self.crt)
+
+        self.assertTrue(outcomes[0].verified)
+        self.assertEqual(outcomes[0].results[0].signed_xml.text, "business")
+
+        self.assertFalse(outcomes[1].verified)
+        self.assertIsInstance(outcomes[1].error, InvalidDigest)
+        self.assertEqual(outcomes[1].results, ())
+        self.assertEqual(outcomes[1].covered_uris, ())
+
+        self.assertFalse(outcomes[2].verified)
+        self.assertIsInstance(outcomes[2].error, InvalidSignature)
+        self.assertIn("Expected reference URIs", str(outcomes[2].error))
+
+        self.assertFalse(outcomes[3].verified)
+        self.assertIsInstance(outcomes[3].error, InvalidInput)
+        self.assertIn("forbidden by configuration", str(outcomes[3].error))
+
+
 class TestDSASignatureEncoding(unittest.TestCase):
     def test_dsa_sha1_matches_phaos_signature_width(self):
         # Phaos XML Toolkit supplies a signed document and its private key.
