@@ -7,6 +7,8 @@ from __future__ import (
 
 from . import base  # noqa F401
 from . import helpers  # noqa F401
+from .. import subprocess_analysis  # noqa F401
+from .. import subprocess_contracts  # noqa F401
 
 from .bad_commands_use import BadCommandsUseLinter
 from .bad_compile_use import BadCompileUseLinter
@@ -30,6 +32,20 @@ from .bad_re_catastrophic_use import BadReCatastrophicUseLinter
 from .bad_requests_use import BadRequestsUseLinter
 from .bad_shelve_use import BadShelveUseLinter
 from .bad_subprocess_use import BadSubprocessUseLinter
+from .bad_subprocess_argument_use import (
+    BadSubprocessArgInjectionLinter,
+    BadSubprocessArgvUseLinter,
+    BadSubprocessArgsUseLinter,
+    BadSubprocessArgumentInjectionLinter,
+    BadSubprocessArgumentInjectionUseLinter,
+    BadSubprocessArgumentUseLinter,
+    BadSubprocessArgumentsUseLinter,
+    BadSubprocessCommandLineUseLinter,
+    BadSubprocessInjectionLinter,
+    BadSubprocessOptionInjectionLinter,
+    BadSubprocessOptionInjectionUseLinter,
+    BadSubprocessOptionUseLinter,
+)
 from .bad_ssl_module_attribute_use import BadSSLModuleAttributeUseLinter
 from .bad_sys_use import BadSysUseLinter
 from .bad_tarfile_use import BadTarfileUseLinter
@@ -73,6 +89,7 @@ ALL = (
     BadSSLModuleAttributeUseLinter,
     BadSysUseLinter,
     BadSubprocessUseLinter,
+    BadSubprocessArgumentUseLinter,
     BadTempfileUseLinter,
     BadTarfileUseLinter,
     BadUrllib3ModuleAttributeUseLinter,
@@ -88,3 +105,21 @@ ALL = (
     ReturnValueInInlineCallbacksLinter,
     YieldReturnStatementLinter,
 )
+
+ALIASES = (
+    BadSubprocessArgInjectionLinter,
+    BadSubprocessArgumentInjectionLinter,
+    BadSubprocessArgumentInjectionUseLinter,
+    BadSubprocessArgsUseLinter,
+    BadSubprocessArgumentsUseLinter,
+    BadSubprocessCommandLineUseLinter,
+    BadSubprocessInjectionLinter,
+    BadSubprocessOptionInjectionLinter,
+    BadSubprocessOptionInjectionUseLinter,
+    BadSubprocessOptionUseLinter,
+    BadSubprocessArgvUseLinter,
+)
+
+PROGRAM_CONTRACTS = subprocess_contracts.PROGRAM_CONTRACTS
+OptionSpec = subprocess_contracts.OptionSpec
+ProgramContract = subprocess_contracts.ProgramContract

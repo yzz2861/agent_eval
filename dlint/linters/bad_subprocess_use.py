@@ -57,3 +57,15 @@ class BadSubprocessUseLinter(bad_kwarg_use.BadKwargUseLinter):
                 "predicate": tree.kwarg_present,
             }
         ]
+
+
+# The argument-list rule lives in its own module, but keep these names here as
+# well for callers that group all subprocess checks under this module.
+from .bad_subprocess_argument_use import (  # noqa: E402,F401
+    BadSubprocessArgvUseLinter,
+    BadSubprocessArgsUseLinter,
+    BadSubprocessArgumentInjectionLinter,
+    BadSubprocessArgumentUseLinter,
+    BadSubprocessOptionInjectionLinter,
+    BadSubprocessOptionUseLinter,
+)
