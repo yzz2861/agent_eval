@@ -5,6 +5,7 @@ History
 0.18.0 (2026)
 -------------
 
+* FEATURE: verify File table hashes for explicitly supplied metadata and resource evidence
 * BUGFIX: sanity check value of mdtable num_rows value; do not process if larger than stream size
 * FEATURE: UserString objects, add ability to set string decode error option
 * add py 3.10 and 3.11 to supported versions list

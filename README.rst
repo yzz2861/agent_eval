@@ -22,6 +22,7 @@ Features
 
 * Parse as much as we can, even if the file is partially malformed.
 * Easy to use.  Developed with IDE autocompletion in mind.
+* Verify File table hashes using only caller-supplied module and resource evidence.
 
 
 Quick Start
@@ -51,10 +52,29 @@ attribute of a dnPE object.
 
 .. code-block:: python
 
+    from pathlib import Path
+
     import dnfile
     import hashlib
 
     pe = dnfile.dnPE(FILEPATH)
+
+File table verification uses the assembly's declared hash algorithm and does not
+search the filesystem. Each logical File table name must be explicitly mapped to
+bytes, a path, or ``FileEvidence``.
+
+.. code-block:: python
+
+    report = dnfile.verify_file_evidence(pe, {
+        "Dependency.netmodule": Path("evidence/Dependency.netmodule"),
+        "payload.bin": dnfile.FileEvidence(
+            data=b"caller supplied resource bytes",
+            artifact_id="caller-supplied-resource",
+        ),
+    })
+
+    for result in report.results:
+        print(result.logical_name, result.file_kind, result.status, result.artifact_id)
 
     # access the directory entry raw structure values
     pe.net.struct

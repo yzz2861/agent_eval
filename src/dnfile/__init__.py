@@ -25,10 +25,21 @@ from typing import Dict, List, Optional
 from pefile import PE as _PE
 from pefile import DIRECTORY_ENTRY, MAX_SYMBOL_EXPORT_COUNT, Dump, Structure, DataContainer, PEFormatError
 
-from . import base, enums, errors, stream, resource
+from . import base, enums, errors, fileevidence, stream, resource
 
 logger = logging.getLogger(__name__)
 CLR_METADATA_SIGNATURE = 0x424A5342
+
+FileEvidence = fileevidence.FileEvidence
+FileEvidenceReport = fileevidence.FileEvidenceReport
+FileEvidenceResult = fileevidence.FileEvidenceResult
+FileEvidenceStatus = fileevidence.FileEvidenceStatus
+FileTableEvidence = fileevidence.FileTableEvidence
+FileTableEvidenceReport = fileevidence.FileTableEvidenceReport
+FileTableEvidenceResult = fileevidence.FileTableEvidenceResult
+FileKind = fileevidence.FileKind
+verify_file_evidence = fileevidence.verify_file_evidence
+verify_file_table = fileevidence.verify_file_table
 
 
 def _recover_stream_entry_rva(pe: "dnPE", candidate_rva: int, metadata_end_rva: int):
