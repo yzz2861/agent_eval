@@ -56,6 +56,46 @@ Simple file type checking
     if __name__ == '__main__':
         main()
 
+Safe classification with completeness evidence
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The legacy ``guess()`` API stops at the first matching plugin and returns
+``None`` when nothing matches. If a plugin raises, its format responsibility
+is silently skipped, so ``None`` cannot distinguish a definite negative from
+an unchecked plugin.
+
+Use the explicit safe entry point ``guess_safe()`` (or ``filetype.safe_match``)
+to run a frozen snapshot of the plugin manifest and get a ``MatchReport``
+with one evidence entry per format responsibility:
+
+-  ``NO_MATCH`` - the plugin was checked and did not match.
+-  ``MATCHED`` - the plugin was checked and matched.
+-  ``UNCHECKED`` - the plugin raised; its responsibility is unknown, not
+   negative. The captured, length-capped error is attached as evidence.
+
+The report status is ``matched``, ``no_match`` (every responsibility
+checked) or ``inconclusive`` (at least one unchecked). The release policy is
+exposed as ``can_release()`` and only returns ``True`` for a fully checked,
+definite match, so a missing responsibility is never treated as a negative:
+
+.. code-block:: python
+
+    import filetype
+
+    report = filetype.guess_safe(b'not a real file header')
+    if not report.complete:
+        raise RuntimeError('%d plugins could not be checked'
+                           % len(report.unchecked))
+    if not report.can_release():
+        reject(report)  # definite no-match: safe to reject
+
+    kind = report.match
+
+The manifest is frozen per call via ``filetype.plugin_manifest()``; a plugin
+failure is recorded as local evidence and never aborts later plugins or
+pollutes subsequent calls. Legacy ``guess()``, ``guess_mime()`` and
+``guess_extension()`` keep their original behavior unchanged.
+
 Supported types
 ---------------
 

@@ -10,6 +10,15 @@ from .types import FONT as font_matchers
 from .types import IMAGE as image_matchers
 from .types import VIDEO as video_matchers
 from .types import TYPES
+from .classify import (
+    MATCHED,
+    NO_MATCH,
+    UNCHECKED,
+    MatchReport,
+    PluginCheck,
+    plugin_manifest,
+    safe_match,
+)
 from .utils import get_bytes
 
 
@@ -34,6 +43,41 @@ def match(obj, matchers=TYPES):
             return matcher
 
     return None
+
+
+def safe_image_match(obj):
+    """Safe classification against the frozen image plugin manifest."""
+    return safe_match(obj, image_matchers)
+
+
+def safe_font_match(obj):
+    """Safe classification against the frozen font plugin manifest."""
+    return safe_match(obj, font_matchers)
+
+
+def safe_video_match(obj):
+    """Safe classification against the frozen video plugin manifest."""
+    return safe_match(obj, video_matchers)
+
+
+def safe_audio_match(obj):
+    """Safe classification against the frozen audio plugin manifest."""
+    return safe_match(obj, audio_matchers)
+
+
+def safe_archive_match(obj):
+    """Safe classification against the frozen archive plugin manifest."""
+    return safe_match(obj, archive_matchers)
+
+
+def safe_application_match(obj):
+    """Safe classification against the frozen application plugin manifest."""
+    return safe_match(obj, application_matchers)
+
+
+def safe_document_match(obj):
+    """Safe classification against the frozen document plugin manifest."""
+    return safe_match(obj, document_matchers)
 
 
 def image_match(obj):

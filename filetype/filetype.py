@@ -2,6 +2,17 @@
 
 from __future__ import absolute_import
 
+from .classify import (
+    INCONCLUSIVE,
+    MATCHED,
+    NO_MATCH,
+    UNCHECKED,
+    MatchReport,
+    PluginCheck,
+    plugin_manifest,
+    safe_guess,
+    safe_match,
+)
 from .match import match
 from .types import TYPES, Type
 
@@ -26,6 +37,17 @@ def guess(obj):
         TypeError: if obj is not a supported type.
     """
     return match(obj) if obj else None
+
+
+def guess_safe(obj):
+    """
+    Explicit safe replacement for guess().
+
+    Runs the frozen plugin manifest and returns a MatchReport whose
+    can_release() only permits release when every format responsibility
+    was checked and a definite match was found.
+    """
+    return safe_guess(obj)
 
 
 def guess_mime(obj):
