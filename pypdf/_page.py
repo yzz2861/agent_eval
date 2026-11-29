@@ -1001,6 +1001,27 @@ class PageObject(DictionaryObject):
                     )
                 )
 
+    def verify_crop_safety(self, sensitive: Any = None, **kwargs: Any) -> Any:
+        """Statically audit whether content is visible, clipped or unknown.
+
+        This does not render the page and does not perform OCR. Clipped
+        content is still present in the file, so a sensitive item that is only
+        hidden by the page box is reported as unsafe for external release.
+        See pypdf.verify_page_crop_safety for the accepted selectors and
+        keyword arguments.
+        """
+        from ._crop_safety import verify_page_crop_safety  # noqa: PLC0415
+
+        return verify_page_crop_safety(self, sensitive, **kwargs)
+
+    def audit_crop(self, sensitive: Any = None, **kwargs: Any) -> Any:
+        """Alias for verify_crop_safety."""
+        return self.verify_crop_safety(sensitive, **kwargs)
+
+    def check_crop_safety(self, sensitive: Any = None, **kwargs: Any) -> Any:
+        """Alias for verify_crop_safety."""
+        return self.verify_crop_safety(sensitive, **kwargs)
+
     def rotate(self, angle: int) -> "PageObject":
         """
         Rotate a page clockwise by increments of 90 degrees.

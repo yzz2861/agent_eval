@@ -384,6 +384,21 @@ class PdfDocCommon(ABC):
         assert self.flattened_pages is not None
         return len(self.flattened_pages)
 
+    def verify_crop_safety(self, sensitive: Any = None, **kwargs: Any) -> Any:
+        """Statically audit every page for retained content and crop visibility.
+
+        See pypdf.verify_crop_safety for the accepted selectors and keyword
+        arguments. Clipped content is still stored in the file, so this audit
+        does not treat cropping as deletion.
+        """
+        from ._crop_safety import verify_crop_safety  # noqa: PLC0415
+
+        return verify_crop_safety(self, sensitive, **kwargs)
+
+    def audit_crop(self, sensitive: Any = None, **kwargs: Any) -> Any:
+        """Alias for verify_crop_safety."""
+        return self.verify_crop_safety(sensitive, **kwargs)
+
     def get_page(self, page_number: int) -> PageObject:
         """
         Retrieve a page by number from this PDF file.

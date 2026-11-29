@@ -261,6 +261,69 @@ writer.write("out-nup-dest1.pdf")
 
 There is still some work to do, for instance, to insert margins between and around cards, but this is left as an exercise for the reader…
 
+## Verifying whether cropped content was removed
+
+Changing a page box never removes content from the PDF. To check what is still
+inside the file, use the static crop audit. It walks the page content streams
+and nested form XObjects, combines the inherited page boxes, page rotation,
+graphics state transformations and form matrices, and reports a conservative
+bounding box for every extractable content item:
+
+```python
+from pypdf import PdfReader
+
+reader = PdfReader("input.pdf")
+page = reader.pages[0]
+report = page.verify_crop_safety(sensitive_text=["CONFIDENTIAL"])
+
+for item in report.items:
+    print(item.kind, item.status, item.object_path, item.bounds)
+
+print(report.safe_for_external_release)
+print(report.release_reasons)
+```
+
+The status of an item is one of:
+
+* `visible`: the conservative bounds are completely inside the visible area.
+* `partially_visible`: the bounds intersect the visible area.
+* `clipped`: the bounds are outside the visible area. The item is still in the
+  file, so this is not a deletion.
+* `unknown`: the shape, font metrics or transform could not be resolved. Such
+  items are treated as potentially visible and therefore unsafe.
+
+`bounds` is expressed in the page's default user space. `display_bounds` also
+applies the page rotation and moves the visible box to the origin. Both are
+axis-aligned conservative bounds, not a pixel-perfect rendering.
+
+Items from form XObjects use paths such as
+`page[0]/Contents[0]/Do[4]/XObject[Fm0]/Contents/Tj[1]`. Shared form objects
+invoked more than once are audited once per invocation, with the invocation's
+own transform and resource path. Object selectors can be used as well:
+
+```python
+report = page.verify_crop_safety(sensitive_objects=["/Fm0"])
+```
+
+The audit does not perform OCR. Text embedded in images cannot be matched by
+text selectors, so an image is reported as opaque to text when text selectors
+are present. Callers which need image-text guarantees must inspect or remove
+those images separately.
+
+The audit covers page content streams and their nested form XObjects. It does
+not inspect annotations, metadata, attachments or rendered pixels; those parts
+of a release workflow need a separate check.
+
+Any matched sensitive item makes `safe_for_external_release` false, whether it
+is visible, partially visible or only clipped. Unknown items also block a
+safety claim. To actually remove sensitive content, redact or remove the
+underlying content objects; do not rely on `/CropBox`, `/MediaBox` or a viewer's
+display clipping.
+
+Without any selector the audit only blocks on unknown content. Pass
+`sensitive_text`, `sensitive_objects`, `sensitive_paths`, a callable or
+`check_all=True` to make the release decision about specific material.
+
 ## Possible issues
 
 Especially when combining {func}`~pypdf._page.PageObject.merge_page` with transformations, you might end up with a cropped PDF file.
