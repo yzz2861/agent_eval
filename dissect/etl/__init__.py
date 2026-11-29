@@ -11,6 +11,12 @@ from dissect.etl.exceptions import (
     InvalidRecordError,
     ManifestNotFoundError,
 )
+from dissect.etl.headers.event import (
+    build_extension_view,
+    export_extension_view,
+    read_extension_view,
+    verify_extension_view_bytes,
+)
 
 __all__ = [
     "ETL",
@@ -23,4 +29,8 @@ __all__ = [
     "InvalidMarkerError",
     "InvalidRecordError",
     "ManifestNotFoundError",
+    "build_extension_view",
+    "export_extension_view",
+    "read_extension_view",
+    "verify_extension_view_bytes",
 ]
