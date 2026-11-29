@@ -16,6 +16,7 @@ import pycountry
 import re
 import urllib.parse
 
+from unfurl import provenance
 from unfurl import utils
 from unfurl.file_types import lookup_extension
 from unfurl.parsers.parse_initial_node import will_be_cleaned
@@ -51,23 +52,60 @@ def try_url_unquote(unfurl_instance, node, plus_is_space=False) -> bool:
     separator inside a Gmail compose token, a character in base64, part of a UTC offset.
     Decoding it as a space outside a query string quietly corrupts the value and presents
     the result as a decoding, so callers opt in to that behaviour rather than inheriting it.
+
+    The decoding is done by unfurl.provenance, which records which original
+    characters each decoded character came from (raw bytes, escape units, and
+    UTF-8 characters are distinct unit kinds) and keeps undecodable sequences
+    as written, with the reason. The map is attached to the new node's
+    extra_options, so a value decoded again further down the graph composes
+    onto this chain rather than silently decoding twice, and a report can
+    point at the minimal original fragment behind any derived character.
     """
+    parent = provenance_parent_for(node)
+    decoded = provenance.percent_decode(node.value, plus_is_space=plus_is_space, parent=parent)
+    unquoted = decoded.text
+
     if plus_is_space:
-        unquoted = urllib.parse.unquote_plus(node.value)
         hover = ('Unquoted URL (replaced %xx escapes with their single-character '
                  'equivalent, and "+" with a space)')
     else:
-        unquoted = urllib.parse.unquote(node.value)
         hover = 'Unquoted URL (replaced %xx escapes with their single-character equivalent)'
 
     # The regex is to avoid erroneously unquoting a timestamp string (ending with +00:00)
     if unquoted != node.value and not re.match(r'.*\+\d\d:\d\d$', node.value):
+        error_units = [unit for unit in decoded.units if unit.kind == provenance.ERROR]
+        if error_units:
+            kept = ', '.join(f'"{unit.text}" ({unit.reason})' for unit in error_units)
+            hover += (f'<br><br>{len(error_units)} sequence(s) could not be decoded and '
+                      f'were kept as written: {kept}.')
+
         unfurl_instance.add_to_queue(
             data_type='string', key=None, value=unquoted,
             hover=hover,
-            parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+            parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+            extra_options={'provenance': decoded.to_dict()})
         return True
     return False
+
+
+def provenance_parent_for(node):
+    """The decoding chain recorded on this node, if it explains the node's value.
+
+    A node created by an earlier unquote edge carries that decoding's provenance
+    in its extra_options; decoding its value again composes onto that chain. If
+    anything in between changed the value (a split, a different parser), the
+    recorded chain no longer describes it and a fresh chain starts instead.
+    """
+    recorded = (getattr(node, 'extra_options', None) or {}).get('provenance')
+    if not recorded:
+        return None
+
+    try:
+        candidate = provenance.DecodedString.from_dict(recorded)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    return candidate if candidate.text == node.value else None
 
 
 def try_url_parse(unfurl_instance, node) -> bool:

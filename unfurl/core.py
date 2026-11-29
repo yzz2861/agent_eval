@@ -608,10 +608,12 @@ class Unfurl:
         if parent_id:
             new_item['parent_id'] = parent_id
 
-        if not extra_options:
-            max_row_length = len(str(value)) * 2.2
-            new_item['extra_options'] = \
-                {'widthConstraint': {'maximum': max(max_row_length, 200)}}
+        # Callers passing extra_options (a decoding's provenance, say) still get
+        # the default width constraint; their keys win on conflict.
+        max_row_length = len(str(value)) * 2.2
+        new_item['extra_options'] = \
+            {'widthConstraint': {'maximum': max(max_row_length, 200)},
+             **(extra_options or {})}
 
         log.info(f'Added to queue: {new_item}')
         self.queue.put(new_item)
