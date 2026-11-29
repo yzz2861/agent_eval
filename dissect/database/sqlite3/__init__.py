@@ -8,10 +8,24 @@ from dissect.database.sqlite3.exception import (
     NoCellData,
     NoWriteAheadLog,
 )
+from dissect.database.sqlite3.payload import (
+    CellRef,
+    PayloadCandidate,
+    PayloadEdge,
+    PayloadIssue,
+    PayloadLimits,
+    PayloadProof,
+    PayloadSegment,
+    build_payload_proof,
+    collect_overflow_ownership,
+    payload_proof,
+    trace_payload,
+)
 from dissect.database.sqlite3.sqlite3 import WAL, Column, Row, SQLite3, Table
 
 __all__ = [
     "WAL",
+    "CellRef",
     "Column",
     "InvalidDatabase",
     "InvalidPageNumber",
@@ -19,7 +33,17 @@ __all__ = [
     "InvalidSQL",
     "NoCellData",
     "NoWriteAheadLog",
+    "PayloadCandidate",
+    "PayloadEdge",
+    "PayloadIssue",
+    "PayloadLimits",
+    "PayloadProof",
+    "PayloadSegment",
     "Row",
     "SQLite3",
     "Table",
+    "build_payload_proof",
+    "collect_overflow_ownership",
+    "payload_proof",
+    "trace_payload",
 ]

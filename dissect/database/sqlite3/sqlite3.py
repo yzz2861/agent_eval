@@ -14,6 +14,12 @@ from dissect.database.sqlite3.exception import (
     InvalidPageType,
     NoCellData,
 )
+from dissect.database.sqlite3.payload import (
+    PayloadLimits,
+    build_payload_proof,
+    collect_overflow_ownership,
+    trace_payload,
+)
 from dissect.database.sqlite3.util import parse_table_columns_constraints
 from dissect.database.sqlite3.wal import WAL
 
@@ -23,6 +29,7 @@ if TYPE_CHECKING:
 
     from typing_extensions import Self
 
+    from dissect.database.sqlite3.payload import CellRef, PayloadProof
     from dissect.database.sqlite3.wal import Checkpoint
 
 ENCODING = {
@@ -135,6 +142,8 @@ class SQLite3:
         # Determine the highest page count we have encountered while parsing the SQLite3 header and optionally WAL.
         self.page_count = max(self.header.page_count, self.wal.highest_page_num) if self.wal else self.header.page_count
 
+        self._payload_ownership_cache: dict[tuple[int, int, int, int], dict[int, tuple[CellRef, ...]]] = {}
+
         self.page = lru_cache(256)(self.page)
 
     def __repr__(self) -> str:
@@ -239,6 +248,177 @@ class SQLite3:
 
     def page(self, num: int) -> Page:
         return Page(self, num)
+
+    def _payload_cells(self, limits: PayloadLimits) -> Iterator[Cell]:
+        """Yield candidate payload cells using a bounded physical page scan."""
+        page_count = min(self.page_count, limits.max_scan_pages)
+        max_cells = max(1, self.usable_page_size // 4)
+        payload_page_types = (
+            c_sqlite3.PAGE_TYPE_LEAF_TABLE,
+            c_sqlite3.PAGE_TYPE_LEAF_INDEX,
+            c_sqlite3.PAGE_TYPE_INTERIOR_INDEX,
+        )
+
+        for num in range(1, page_count + 1):
+            try:
+                page = self.page(num)
+            except Exception:
+                continue
+
+            if page.header.flags not in payload_page_types:
+                continue
+            if page.header.cell_count < 1 or page.header.cell_count > max_cells:
+                continue
+
+            for index in range(page.header.cell_count):
+                try:
+                    cell = page.cell(index)
+                except Exception:
+                    continue
+
+                if cell.size is None or cell._offset < 0 or cell._offset >= len(page.data):
+                    continue
+                yield cell
+
+    def overflow_ownership(
+        self,
+        cells: Iterator[Cell] | list[Cell] | None = None,
+        *,
+        limits: PayloadLimits | None = None,
+        refresh: bool = False,
+    ) -> dict[int, tuple[CellRef, ...]]:
+        """Return overflow page owners without modifying database contents."""
+        limits = limits or PayloadLimits()
+        key = (
+            limits.max_overflow_pages,
+            limits.max_payload_bytes,
+            limits.max_scan_pages,
+            limits.tail_probe_pages,
+        )
+
+        if cells is None and not refresh and key in self._payload_ownership_cache:
+            return self._payload_ownership_cache[key]
+
+        cell_list = list(cells) if cells is not None else list(self._payload_cells(limits))
+        ownership = collect_overflow_ownership(cell_list, limits)
+        if cells is None:
+            self._payload_ownership_cache[key] = ownership
+        return ownership
+
+    def overflow_owners(
+        self,
+        cells: Iterator[Cell] | list[Cell] | None = None,
+        *,
+        limits: PayloadLimits | None = None,
+        refresh: bool = False,
+    ) -> dict[int, tuple[CellRef, ...]]:
+        """Alias for :meth:`overflow_ownership`."""
+        return self.overflow_ownership(cells, limits=limits, refresh=refresh)
+
+    def payload_proof(
+        self,
+        cell: Cell | Row | tuple[int, int],
+        cell_index: int | None = None,
+        *,
+        ownership: dict[int, tuple[CellRef, ...]] | None = None,
+        check_ownership: bool = True,
+        refresh: bool = False,
+        limits: PayloadLimits | None = None,
+        max_overflow_pages: int | None = None,
+        max_payload_bytes: int | None = None,
+        max_scan_pages: int | None = None,
+        tail_probe_pages: int | None = None,
+        max_pages: int | None = None,
+        max_bytes: int | None = None,
+    ) -> PayloadProof:
+        """Build a read-only payload proof for a cell, row or ``(page, cell)`` tuple."""
+        base = limits or PayloadLimits()
+        limits = PayloadLimits(
+            max_overflow_pages=(
+                max_overflow_pages
+                if max_overflow_pages is not None
+                else max_pages
+                if max_pages is not None
+                else base.max_overflow_pages
+            ),
+            max_payload_bytes=(
+                max_payload_bytes
+                if max_payload_bytes is not None
+                else max_bytes
+                if max_bytes is not None
+                else base.max_payload_bytes
+            ),
+            max_scan_pages=max_scan_pages if max_scan_pages is not None else base.max_scan_pages,
+            tail_probe_pages=tail_probe_pages if tail_probe_pages is not None else base.tail_probe_pages,
+        )
+
+        if cell_index is not None:
+            if not isinstance(cell, int):
+                raise TypeError("cell_index requires a page number")
+            cell = (cell, cell_index)
+
+        if isinstance(cell, tuple):
+            page_num, cell_index = cell
+            cell = self.page(page_num).cell(cell_index)
+        elif isinstance(cell, Row):
+            cell = cell._cell
+
+        if ownership is None and check_ownership:
+            ownership = self.overflow_ownership(limits=limits, refresh=refresh)
+
+        return build_payload_proof(cell, ownership=ownership, limits=limits)
+
+    def payload_proofs(
+        self,
+        cells: Iterator[Cell | Row] | list[Cell | Row] | None = None,
+        *,
+        refresh: bool = False,
+        limits: PayloadLimits | None = None,
+    ) -> list[PayloadProof]:
+        """Build payload proofs for all candidate cells, sharing one ownership map."""
+        limits = limits or PayloadLimits()
+        if cells is None:
+            cell_list = list(self._payload_cells(limits))
+            ownership = self.overflow_ownership(cells=cell_list, limits=limits, refresh=refresh)
+        else:
+            cell_list = [cell._cell if isinstance(cell, Row) else cell for cell in cells]
+            ownership = dict(self.overflow_ownership(limits=limits, refresh=refresh))
+            for page, owners in collect_overflow_ownership(cell_list, limits).items():
+                existing = list(ownership.get(page, ()))
+                for owner in owners:
+                    if owner not in existing:
+                        existing.append(owner)
+                ownership[page] = tuple(existing)
+
+        return [build_payload_proof(cell, ownership=ownership, limits=limits) for cell in cell_list]
+
+    def audit_payloads(
+        self,
+        cells: Iterator[Cell | Row] | list[Cell | Row] | None = None,
+        *,
+        refresh: bool = False,
+        limits: PayloadLimits | None = None,
+    ) -> list[PayloadProof]:
+        """Alias for :meth:`payload_proofs`."""
+        return self.payload_proofs(cells, refresh=refresh, limits=limits)
+
+    def payload_provenance(
+        self,
+        cell: Cell | Row | tuple[int, int],
+        cell_index: int | None = None,
+        **kwargs: Any,
+    ) -> PayloadProof:
+        """Alias for :meth:`payload_proof`."""
+        return self.payload_proof(cell, cell_index, **kwargs)
+
+    def prove_payload(
+        self,
+        cell: Cell | Row | tuple[int, int],
+        cell_index: int | None = None,
+        **kwargs: Any,
+    ) -> PayloadProof:
+        """Alias for :meth:`payload_proof`."""
+        return self.payload_proof(cell, cell_index, **kwargs)
 
     def pages(self) -> Iterator[Page]:
         for i in range(self.page_count):
@@ -350,9 +530,22 @@ class Table:
     def row(self, idx: int) -> Row:
         return list(self.rows())[idx]
 
+    def cells(self) -> Iterator[Cell]:
+        """Yield the cells in this table without decoding their row values."""
+        yield from walk_tree(self.sqlite, self.sqlite.page(self.page))
+
     def rows(self) -> Iterator[Row]:
-        for cell in walk_tree(self.sqlite, self.sqlite.page(self.page)):
+        for cell in self.cells():
             yield Row(self, cell)
+
+    def payload_proofs(self, **kwargs: Any) -> list[PayloadProof]:
+        """Return payload proofs for all cells in this table."""
+        cells = list(walk_tree(self.sqlite, self.sqlite.page(self.page)))
+        return self.sqlite.payload_proofs(cells, **kwargs)
+
+    def proofs(self, **kwargs: Any) -> list[PayloadProof]:
+        """Alias for :meth:`payload_proofs`."""
+        return self.payload_proofs(**kwargs)
 
 
 class Index:
@@ -367,12 +560,34 @@ class Index:
     def __repr__(self) -> str:
         return f"<Index name={self.name} page={self.page}>"
 
+    def cells(self) -> Iterator[Cell]:
+        """Yield the cells in this index without decoding their values."""
+        yield from walk_tree(self.sqlite, self.sqlite.page(self.page))
+
+    def payload_proofs(self, **kwargs: Any) -> list[PayloadProof]:
+        """Return payload proofs for all cells in this index."""
+        return self.sqlite.payload_proofs(list(self.cells()), **kwargs)
+
 
 class Row:
     def __init__(self, table: Table, cell: Cell):
         self._table = table
         self._cell = cell
-        self._values, self._unknowns = self._match_columns_to_values(table.columns, cell.values)
+        self._payload_error: Exception | None = None
+
+        try:
+            values = cell.values
+        except Exception as e:
+            self._values = {}
+            self._unknowns = []
+            self._payload_error = e
+        else:
+            self._values, self._unknowns = self._match_columns_to_values(table.columns, values)
+            cell_data = cell.data if isinstance(cell.size, int) else None
+            if isinstance(cell_data, (bytes, bytearray, memoryview)) and len(cell_data) < cell.size:
+                self._payload_error = ValueError(
+                    f"payload prefix is {len(cell_data)} bytes, declared length is {cell.size}"
+                )
 
         # If there is no primary key or the primary key is a compound key,
         # primary_key will be None, but then all (primary key) columns will
@@ -418,6 +633,39 @@ class Row:
 
     def get(self, key: str, default: Any = None) -> Any:
         return self._values.get(key, default)
+
+    @property
+    def cell(self) -> Cell:
+        return self._cell
+
+    @property
+    def error(self) -> Exception | None:
+        """Return the structural payload error that prevented value decoding, if any."""
+        return self._payload_error
+
+    @property
+    def issues(self) -> tuple[Any, ...]:
+        return self.payload_proof.issues
+
+    @property
+    def payload_prefix(self) -> bytes:
+        return self.payload_proof.prefix
+
+    @property
+    def payload_proof(self) -> PayloadProof:
+        return self._cell.page.sqlite.payload_proof(self._cell)
+
+    @property
+    def provenance(self) -> PayloadProof:
+        return self.payload_proof
+
+    @property
+    def proof(self) -> PayloadProof:
+        return self.payload_proof
+
+    @property
+    def trusted(self) -> bool:
+        return self.payload_proof.trusted
 
 
 class Empty:
@@ -512,54 +760,48 @@ class Cell:
         return f"<Cell page={self.page.num} offset=0x{self.offset:x}>"
 
     @property
+    def payload_proof(self) -> PayloadProof:
+        """Return a read-only provenance proof for this payload."""
+        return self.page.sqlite.payload_proof(self)
+
+    @property
+    def payload_provenance(self) -> PayloadProof:
+        return self.payload_proof
+
+    @property
+    def provenance(self) -> PayloadProof:
+        return self.payload_proof
+
+    @property
+    def proof(self) -> PayloadProof:
+        return self.payload_proof
+
+    @property
+    def payload_segments(self) -> tuple[Any, ...]:
+        return self.payload_proof.segments
+
+    @property
+    def payload_issues(self) -> tuple[Any, ...]:
+        return self.payload_proof.issues
+
+    def prove_payload(self, **kwargs: Any) -> PayloadProof:
+        return self.page.sqlite.payload_proof(self, **kwargs)
+
+    @property
     def data(self) -> bytes:
         if self.size is None:
             raise NoCellData("Cell has no data")
 
-        if not self._data:
+        if self._data is None:
             offset = self._offset + self._record_offset
             page_data = self.page.data
 
             if self.size <= self.max_payload_size:
                 size = max(self.size, 4)
 
-                buf = page_data[offset : offset + size]
+                self._data = bytes(page_data[offset : offset + size])
             else:
-                # If the data does not fit in a single page, there is an
-                # overflow. The last 4 bytes of the first page will contain the
-                # next (overflow) page number. Each subsequent overflow page
-                # will have the next overflow page in the first 4 bytes (which
-                # are 0 if there is no next overflow page), followed by the
-                # page data.
-                result = []
-
-                min_local = self.min_payload_size
-                max_local = self.max_payload_size
-                surplus = min_local + (self.size - min_local) % (self.page.sqlite.usable_page_size - 4)
-
-                local_size = surplus if surplus <= max_local else min_local
-
-                local_buf = page_data[offset : offset + local_size + 4]
-                result.append(local_buf[:-4])
-
-                overflow_page = c_sqlite3.uint32(local_buf[-4:])
-                overflow_size = self.size - local_size
-
-                while overflow_page:
-                    # page_size is the total page size, including the 4 bytes
-                    # for the next overflow page in front of the page data.
-                    # overflow_size is the size of the page data without the
-                    # extra 4 bytes for the next overflow page, so it needs to
-                    # be added.
-                    data_size = min(overflow_size + 4, self.page.sqlite.usable_page_size)
-                    page_buf = self.page.sqlite.raw_page(overflow_page)[:data_size]
-
-                    overflow_page = c_sqlite3.uint32(page_buf[:4])
-                    result.append(page_buf[4:])
-
-                buf = b"".join(result)
-
-            self._data = buf
+                self._data = trace_payload(self).prefix
 
         return self._data
 
