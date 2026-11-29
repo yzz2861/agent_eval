@@ -5,6 +5,7 @@
 #
 import io
 from minidump.common_structs import *
+from minidump.codeview import CodeViewRecord, parse_codeview, parse_codeview_from_location, aparse_codeview_from_location, CodeViewGUID, CV_SIGNATURE_RSDS, CV_SIGNATURE_NB10, CV_SIGNATURE_NB09
 
 class MinidumpModule:
 	def __init__(self):
@@ -16,6 +17,9 @@ class MinidumpModule:
 		self.versioninfo = None
 		self.checksum = None
 		self.timestamp = None
+		self.cv_record = None
+		self.codeview = None
+		self.codeview_record = None
 
 	@staticmethod
 	def parse(mod, buff):
@@ -31,6 +35,9 @@ class MinidumpModule:
 		mm.name = MINIDUMP_STRING.get_from_rva(mod.ModuleNameRva, buff)
 		mm.versioninfo = mod.VersionInfo
 		mm.endaddress = mm.baseaddress + mm.size
+		mm.cv_record = parse_codeview_from_location(mod.CvRecord, buff)
+		mm.codeview = mm.cv_record
+		mm.codeview_record = mm.cv_record
 		return mm
 
 	@staticmethod
@@ -47,6 +54,9 @@ class MinidumpModule:
 		mm.name = await MINIDUMP_STRING.aget_from_rva(mod.ModuleNameRva, buff)
 		mm.versioninfo = mod.VersionInfo
 		mm.endaddress = mm.baseaddress + mm.size
+		mm.cv_record = await aparse_codeview_from_location(mod.CvRecord, buff)
+		mm.codeview = mm.cv_record
+		mm.codeview_record = mm.cv_record
 		return mm
 
 	def inrange(self, memory_loc):
