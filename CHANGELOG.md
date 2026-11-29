@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Sign-extend signed bit fields from the field width in both the interpreted (`BitBuffer`) and compiled read paths, instead of returning the unsigned bit pattern.
+- Mask bit field values to their width and convert raw storage-unit patterns to their signed value when writing, so negative bit field values round-trip correctly.
+
 ### Added
 
 - Declarative syntax for structures and unions in `dissect.cstruct.declarative`, using classes with type annotations.

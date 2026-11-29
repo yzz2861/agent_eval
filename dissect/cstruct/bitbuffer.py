@@ -44,6 +44,10 @@ class BitBuffer:
             v >>= self._remaining - bits
             self._remaining -= bits
 
+        if getattr(field_type, "signed", False) and v & (1 << (bits - 1)):
+            # Sign-extend from the field width, never from the storage unit width
+            v -= 1 << bits
+
         return v
 
     def write(self, field_type: type[BaseType], data: int, bits: int) -> None:
@@ -60,6 +64,10 @@ class BitBuffer:
         if self._type is None or self._type.__size__ is None:
             raise ValueError("Invalid state")
 
+        # Keep only the bits that fit the field; negative (signed) values are
+        # stored as their two's-complement bit pattern
+        data &= (1 << bits) - 1
+
         if self.endian == "<":
             self._buffer |= data << (self._type.__size__ * 8 - self._remaining)
         else:
@@ -71,7 +79,14 @@ class BitBuffer:
 
     def flush(self) -> None:
         if self._type is not None:
-            self._type._write(self.stream, self._buffer, endian=self.endian)
+            value = self._buffer
+            if getattr(self._type, "signed", False) and self._type.__size__ is not None:
+                # The buffer holds the raw bit pattern of the storage unit; convert it
+                # to the signed value with the same pattern before writing
+                unit_bits = self._type.__size__ * 8
+                if value & (1 << (unit_bits - 1)):
+                    value -= 1 << unit_bits
+            self._type._write(self.stream, value, endian=self.endian)
         self._type = None
         self._remaining = 0
         self._buffer = 0

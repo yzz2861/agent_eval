@@ -282,6 +282,7 @@ def test_generate_bits_read(cs: cstruct, TestEnum: type[Enum]) -> None:
     _bit_buffer = _type0._read(stream, endian=endian)
     if endian == "<": _bit_value = _bit_buffer & 3; _bit_buffer >>= 2
     else: _bit_value = (_bit_buffer >> 6) & 3
+    if _bit_value & 2: _bit_value -= 4
     _value0 = _type_call(_type0, _bit_value)
     """
 
@@ -315,6 +316,7 @@ def test_generate_fields_dynamic_after_bitfield(cs: cstruct, TestEnum: Enum, oth
     output = "\n".join(read_generator(cs, fields)._generate_fields_source())
 
     shift = _type.__size__ * 8 - 4
+    sign = "    if _bit_value & 8: _bit_value -= 16\n" if getattr(_type, "signed", False) else ""
     expected = f"""
     buf = stream.read(2)
     if len(buf) != 2: raise EOFError(f"Read {{len(buf)}} bytes, but expected 2")
@@ -332,7 +334,7 @@ def test_generate_fields_dynamic_after_bitfield(cs: cstruct, TestEnum: Enum, oth
     _bit_buffer = _type3._read(stream, endian=endian)
     if endian == "<": _bit_value = _bit_buffer & 15; _bit_buffer >>= 4
     else: _bit_value = (_bit_buffer >> {shift}) & 15
-    _value2 = _type_call(_type3, _bit_value)
+{sign}    _value2 = _type_call(_type3, _bit_value)
 
     stream.seek(start + 3)
 
@@ -360,6 +362,7 @@ def test_generate_fields_dynamic_before_bitfield(cs: cstruct, TestEnum: Enum, ot
     output = "\n".join(read_generator(cs, fields)._generate_fields_source())
 
     shift = _type.__size__ * 8 - 4
+    sign = "    if _bit_value & 8: _bit_value -= 16\n" if getattr(_type, "signed", False) else ""
     expected = f"""
     buf = stream.read(2)
     if len(buf) != 2: raise EOFError(f"Read {{len(buf)}} bytes, but expected 2")
@@ -370,7 +373,7 @@ def test_generate_fields_dynamic_before_bitfield(cs: cstruct, TestEnum: Enum, ot
     _bit_buffer = _type1._read(stream, endian=endian)
     if endian == "<": _bit_value = _bit_buffer & 15; _bit_buffer >>= 4
     else: _bit_value = (_bit_buffer >> {shift}) & 15
-    _value1 = _type_call(_type1, _bit_value)
+{sign}    _value1 = _type_call(_type1, _bit_value)
 
 
     _bit_buffer = _type2._read(stream, endian=endian)
@@ -784,7 +787,7 @@ def test_generate_bits_write(cs: cstruct, TestEnum: type[Enum]) -> None:
     expected = """
     if (_value0 := data.a) is None: _value0 = _type0.__default__()
     if (_value1 := data.b) is None: _value1 = _type1.__default__()
-    stream.write(_pack0[endian]((_value0 << 0 | _value1._value_ << 2 if endian == '<' else _value0 << 6 | _value1._value_ << 0)))
+    stream.write(_pack0[endian](((_value0 & 3) << 0 | (_value1._value_ & 63) << 2 if endian == '<' else (_value0 & 3) << 6 | (_value1._value_ & 63) << 0)))
     """  # noqa: E501
 
     assert code == dedent(expected)
@@ -833,7 +836,7 @@ def test_generate_structure_write(cs: cstruct) -> None:
 
         if (_value2 := data.f) is None: _value2 = _type5.__default__()
         if (_value3 := data.g) is None: _value3 = _type5.__default__()
-        stream.write(_pack1[endian]((_value2 << 0 | _value3 << 4 if endian == '<' else _value2 << 12 | _value3 << 0)))
+        stream.write(_pack1[endian](((_value2 & 15) << 0 | (_value3 & 4095) << 4 if endian == '<' else (_value2 & 15) << 12 | (_value3 & 4095) << 0)))
 
         return stream.tell() - start
     """  # noqa: E501

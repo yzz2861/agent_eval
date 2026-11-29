@@ -582,6 +582,10 @@ class _ReadSourceGenerator(_SourceGenerator):
         lines.append(f'if endian == "<": _bit_value = _bit_buffer & {mask}; _bit_buffer >>= {field.bits}')
         lines.append(f"else: _bit_value = (_bit_buffer >> {remaining - field.bits}) & {mask}")
 
+        if getattr(read_type, "signed", False):
+            # Sign-extend from the field width, never from the storage unit width
+            lines.append(f"if _bit_value & {1 << (field.bits - 1)}: _bit_value -= {1 << field.bits}")
+
         # Character bit fields are returned as the integer type they're read as
         type_ = self._type_symbol(read_type if issubclass(field.type, Char) else field.type)
 
@@ -952,12 +956,21 @@ class _WriteSourceGenerator(_SourceGenerator):
             if issubclass(field.type, (Enum, Flag)):
                 value += "._value_"
 
+            # Keep only the bits that fit the field; negative (signed) values are
+            # stored as their two's-complement bit pattern
+            mask = (1 << field.bits) - 1
             remaining -= field.bits
-            little.append(f"{value} << {type_.__size__ * 8 - remaining - field.bits}")
-            other.append(f"{value} << {remaining}")
+            little.append(f"({value} & {mask}) << {type_.__size__ * 8 - remaining - field.bits}")
+            other.append(f"({value} & {mask}) << {remaining}")
 
         # The bit buffer only writes the least significant bits first for explicit little endian
-        self._pack_number(type_, f"({' | '.join(little)} if endian == '<' else {' | '.join(other)})", pack)
+        unit_value = f"({' | '.join(little)} if endian == '<' else {' | '.join(other)})"
+        if getattr(type_, "signed", False):
+            # The composed value is the raw bit pattern of the storage unit; convert it
+            # to the signed value with the same pattern before packing
+            unit_bits = type_.__size__ * 8
+            unit_value = f"({unit_value} - {1 << unit_bits} if {unit_value} & {1 << (unit_bits - 1)} else {unit_value})"
+        self._pack_number(type_, unit_value, pack)
 
         yield self._generate_pack_source(pack)
 
