@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import datetime
 import struct
+from dataclasses import dataclass
+from enum import Enum
 from functools import lru_cache, reduce
 from operator import itemgetter
 from typing import TYPE_CHECKING, BinaryIO
@@ -21,6 +23,10 @@ from dissect.fat.c_fat import (
     END_OF_CLUSTER_MIN,
     FAT12_EOC,
     FREE_CLUSTER,
+    FSINFO_LEAD_SIGNATURE,
+    FSINFO_STRUCT_SIGNATURE,
+    FSINFO_TRAILING_SIGNATURE,
+    FSINFO_UNKNOWN_VALUE,
     VALID_BPB_MEDIA,
     Fattype,
     c_fat,
@@ -38,6 +44,48 @@ from dissect.fat.exceptions import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+
+class FSInfoReadState(Enum):
+    MISSING = "missing"
+    PARTIAL = "partial"
+    FULL = "full"
+
+
+@dataclass(frozen=True)
+class FSInfoVerification:
+    sector: int
+    read_state: FSInfoReadState
+    lead_signature: int | None
+    structure_signature: int | None
+    trailing_signature: int | None
+    signature_valid: bool
+    free_count_hint: int | None
+    free_count_hint_unknown: bool
+    next_free_cluster_hint: int | None
+    next_free_cluster_hint_unknown: bool
+
+
+@dataclass(frozen=True)
+class FreeClusterVerification:
+    """Read-only FAT32 free-cluster verification result."""
+
+    fsinfo: FSInfoVerification
+    cluster_count: int
+    readable_fat_entries: int
+    reserved_cluster_count: int
+    unreadable_reserved_clusters: int
+    confirmed_free_clusters: int
+    allocated_clusters: int
+    bad_clusters: int
+    unreadable_fat_entries: int
+    unknown_free_clusters: int
+    unreadable_fat_ranges: tuple[tuple[int, int], ...]
+    confirmed_free_bytes: int
+    maximum_free_clusters: int
+    maximum_free_bytes: int
+    free_count_hint_consistent: bool | None
+    evidence_note: str
 
 
 class FATFS:
@@ -82,6 +130,7 @@ class FATFS:
             fh,
             self.bpb.BPB_RsvdSecCnt * self.sector_size,
             self.fat_size * self.sector_size,
+            align=self.sector_size,
         )
         self.fat = FAT(fat_stream, self.type)
         self.data_stream = RangeStream(fh, self.first_data_sector * self.sector_size, data_sec * self.sector_size)
@@ -94,8 +143,182 @@ class FATFS:
 
         self.root = RootDirectory(self)
 
+    def verify_free_clusters(self) -> FreeClusterVerification:
+        """Verify FAT32 free-cluster information without treating acquisition gaps as empty."""
+        if self.type != Fattype.FAT32:
+            raise TypeError("Free cluster verification is only available for FAT32")
+
+        fsinfo = self._verify_fsinfo()
+        cluster_count = self.data_stream.size // self.cluster_size
+        entries_per_sector = self.sector_size // 4
+        fat_sector_count = (cluster_count + DATA_CLUSTER_MIN + entries_per_sector - 1) // entries_per_sector
+
+        readable_fat_entries = 0
+        reserved_cluster_count = 0
+        unreadable_reserved_clusters = 0
+        confirmed_free_clusters = 0
+        allocated_clusters = 0
+        bad_clusters = 0
+        unreadable_fat_entries = 0
+        unknown_free_clusters = 0
+        unreadable_ranges: list[tuple[int, int]] = []
+
+        for fat_sector in range(fat_sector_count):
+            first_entry = fat_sector * entries_per_sector
+            last_entry = min(cluster_count + DATA_CLUSTER_MIN, first_entry + entries_per_sector)
+
+            try:
+                self.fat.fh.seek(fat_sector * self.sector_size)
+                sector_data = self.fat.fh.read(self.sector_size)
+            except OSError:
+                sector_data = b""
+
+            readable_entries = min(len(sector_data) // 4, last_entry - first_entry)
+            for entry_index in range(readable_entries):
+                cluster = first_entry + entry_index
+                value = struct.unpack_from("<I", sector_data, entry_index * 4)[0] & 0x0FFFFFFF
+                readable_fat_entries += 1
+
+                if cluster < DATA_CLUSTER_MIN:
+                    reserved_cluster_count += 1
+                elif value == FREE_CLUSTER:
+                    confirmed_free_clusters += 1
+                elif value == BAD_CLUSTER:
+                    bad_clusters += 1
+                else:
+                    allocated_clusters += 1
+
+            unread_start = first_entry + readable_entries
+            if unread_start < last_entry:
+                unreadable_fat_entries += last_entry - unread_start
+                if unread_start < DATA_CLUSTER_MIN:
+                    unreadable_reserved_clusters += min(last_entry, DATA_CLUSTER_MIN) - unread_start
+                if last_entry > DATA_CLUSTER_MIN:
+                    unknown_free_clusters += last_entry - max(unread_start, DATA_CLUSTER_MIN)
+                if unreadable_ranges and unreadable_ranges[-1][1] == unread_start:
+                    range_start, _ = unreadable_ranges[-1]
+                    unreadable_ranges[-1] = (range_start, last_entry)
+                else:
+                    unreadable_ranges.append((unread_start, last_entry))
+
+        maximum_free_clusters = confirmed_free_clusters + unknown_free_clusters
+        free_count_hint_consistent: bool | None = None
+        if (
+            fsinfo.read_state == FSInfoReadState.FULL
+            and fsinfo.free_count_hint is not None
+            and not fsinfo.free_count_hint_unknown
+        ):
+            free_count_hint_consistent = confirmed_free_clusters <= fsinfo.free_count_hint <= maximum_free_clusters
+
+        evidence_note = self._free_cluster_evidence_note(
+            fsinfo,
+            unreadable_fat_entries,
+            unknown_free_clusters,
+            free_count_hint_consistent,
+        )
+
+        return FreeClusterVerification(
+            fsinfo=fsinfo,
+            cluster_count=cluster_count,
+            readable_fat_entries=readable_fat_entries,
+            reserved_cluster_count=reserved_cluster_count,
+            unreadable_reserved_clusters=unreadable_reserved_clusters,
+            confirmed_free_clusters=confirmed_free_clusters,
+            allocated_clusters=allocated_clusters,
+            bad_clusters=bad_clusters,
+            unreadable_fat_entries=unreadable_fat_entries,
+            unknown_free_clusters=unknown_free_clusters,
+            unreadable_fat_ranges=tuple(unreadable_ranges),
+            confirmed_free_bytes=confirmed_free_clusters * self.cluster_size,
+            maximum_free_clusters=maximum_free_clusters,
+            maximum_free_bytes=maximum_free_clusters * self.cluster_size,
+            free_count_hint_consistent=free_count_hint_consistent,
+            evidence_note=evidence_note,
+        )
+
+    def _verify_fsinfo(self) -> FSInfoVerification:
+        """Read and validate the FSInfo sector and preserve raw hint values."""
+        sector = self.bpb_ext.BPB_FSInfo
+
+        try:
+            self.fh.seek(sector * self.sector_size)
+            sector_data = self.fh.read(self.sector_size)
+        except OSError:
+            sector_data = b""
+
+        def uint32(offset: int) -> int | None:
+            if len(sector_data) < offset + 4:
+                return None
+            return struct.unpack_from("<I", sector_data, offset)[0]
+
+        lead_signature = uint32(0)
+        structure_signature = uint32(488)
+        trailing_signature = None
+        if len(sector_data) >= 512:
+            trailing_signature = struct.unpack_from("<H", sector_data, 510)[0]
+        free_count_hint = uint32(492)
+        next_free_cluster_hint = uint32(496)
+        signature_valid = (
+            lead_signature == FSINFO_LEAD_SIGNATURE
+            and structure_signature == FSINFO_STRUCT_SIGNATURE
+            and trailing_signature == FSINFO_TRAILING_SIGNATURE
+        )
+
+        return FSInfoVerification(
+            sector=sector,
+            read_state=(
+                FSInfoReadState.MISSING
+                if not sector_data
+                else FSInfoReadState.FULL
+                if len(sector_data) >= 512
+                else FSInfoReadState.PARTIAL
+            ),
+            lead_signature=lead_signature,
+            structure_signature=structure_signature,
+            trailing_signature=trailing_signature,
+            signature_valid=signature_valid,
+            free_count_hint=free_count_hint,
+            free_count_hint_unknown=free_count_hint == FSINFO_UNKNOWN_VALUE,
+            next_free_cluster_hint=next_free_cluster_hint,
+            next_free_cluster_hint_unknown=next_free_cluster_hint == FSINFO_UNKNOWN_VALUE,
+        )
+
+    @staticmethod
+    def _free_cluster_evidence_note(
+        fsinfo: FSInfoVerification,
+        unreadable_fat_entries: int,
+        unknown_free_clusters: int,
+        free_count_hint_consistent: bool | None,
+    ) -> str:
+        reasons = []
+        if fsinfo.read_state == FSInfoReadState.MISSING:
+            reasons.append("the FSInfo sector was not acquired")
+        elif fsinfo.read_state == FSInfoReadState.PARTIAL:
+            reasons.append("the FSInfo sector was only partially acquired")
+        elif not fsinfo.signature_valid:
+            reasons.append("the FSInfo signature is invalid")
+
+        if fsinfo.free_count_hint_unknown:
+            reasons.append("the FSInfo free-cluster count is explicitly unknown")
+        elif free_count_hint_consistent is False:
+            reasons.append("the FSInfo free-cluster hint is outside the verified bounds")
+
+        if unreadable_fat_entries:
+            reasons.append(
+                f"{unreadable_fat_entries} FAT entries ({unknown_free_clusters} data clusters) were not acquired"
+            )
+
+        if not reasons:
+            return "All FAT entries were read and the FSInfo free-cluster hint is verified."
+
+        return (
+            "; ".join(reasons)
+            + "; unreadable FAT entries cannot be presumed empty, so their clusters remain in the upper bound and "
+            + "must not be skipped during residual evidence search."
+        )
+
     def get(self, path: str, dirent: DirectoryEntry | RootDirectory | None = None) -> DirectoryEntry | RootDirectory:
-        dirent = dirent if dirent else self.root
+        dirent = dirent or self.root
 
         # Programmatically we will often use the `/` separator, so replace it with the native path separator of FAT
         # `/` is an illegal character in FAT filenames, so it's safe to replace
