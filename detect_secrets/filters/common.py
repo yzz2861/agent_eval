@@ -2,13 +2,14 @@ import os
 from functools import lru_cache
 from typing import cast
 
-import requests
+import requests  # noqa: F401  (kept as a patchable transport seam)
 
 from ..constants import VerifiedResult
+from ..core.capabilities import verify_with_gate
 from ..core.plugins import Plugin
 from ..settings import get_settings
 from ..util.code_snippet import CodeSnippet
-from ..util.inject import call_function_with_arguments
+from ..util.inject import call_function_with_arguments  # noqa: F401
 from .util import get_caller_path
 
 
@@ -40,14 +41,11 @@ def is_ignored_due_to_verification_policies(
     There's no such thing as "only verified false", because if you're going to verify
     something, and it's verified false, why are you still including it as a valid secret?
     """
-    try:
-        verify_result = call_function_with_arguments(
-            plugin.verify,
-            secret=secret,
-            context=context,
-        )
-    except requests.exceptions.RequestException:
-        verify_result = VerifiedResult.UNVERIFIED
+    verify_result = verify_with_gate(
+        plugin,
+        secret=secret,
+        context=context,
+    )
 
     if not verify_result:
         return False

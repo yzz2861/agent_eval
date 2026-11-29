@@ -91,6 +91,10 @@ This `path` value specifies the import path for the filter function to be used. 
 any additional values that are needed for filter configuration (e.g. `min_level` in
 `is_ignored_due_to_verification_policies`), they will also be listed within the same dictionary.
 
+Outbound verification via `common.is_ignored_due_to_verification_policies` is also subject to
+the plugin capability gate and to `--offline`. When either denies verification, the filter sees
+`UNVERIFIED` rather than making a network call.
+
 There are also a set of **default filters** that are added to every scan.
 These can be found in
 [`detect_secrets.settings.Settings.DEFAULT_FILTERS`](../detect_secrets/settings.py)

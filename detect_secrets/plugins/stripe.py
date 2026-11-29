@@ -4,12 +4,14 @@ from base64 import b64encode
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from .base import RegexBasedDetector
 
 
 class StripeDetector(RegexBasedDetector):
     """Scans for Stripe keys."""
     secret_type = 'Stripe Access Key'
+    capabilities = LOCAL_AND_OUTBOUND
 
     denylist = (
         # Stripe standard keys begin with sk_live and restricted with rk_live

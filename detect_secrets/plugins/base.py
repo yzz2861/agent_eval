@@ -11,21 +11,44 @@ from abc import abstractmethod
 from abc import abstractproperty
 from typing import Any
 from typing import Dict
+from typing import FrozenSet
 from typing import Generator
 from typing import Iterable
 from typing import Pattern
 from typing import Set
 
-import requests
+import requests  # noqa: F401  (kept as a patchable transport seam)
 
 from ..constants import VerifiedResult
+from ..core.capabilities import PluginCapability
+from ..core.capabilities import declared_capabilities
+from ..core.capabilities import is_offline_mode
+from ..core.capabilities import verify_with_gate
 from ..core.potential_secret import PotentialSecret
 from ..settings import get_settings
 from detect_secrets.util.code_snippet import CodeSnippet
-from detect_secrets.util.inject import call_function_with_arguments
+from detect_secrets.util.inject import call_function_with_arguments  # noqa: F401
+
+
+LOCAL_ANALYSIS = PluginCapability.LOCAL_ANALYSIS
+OUTBOUND_VERIFICATION = PluginCapability.OUTBOUND_VERIFICATION
+PluginCapabilities = PluginCapability
+LOCAL_ANALYSIS_ONLY = frozenset({LOCAL_ANALYSIS})
+LOCAL_AND_OUTBOUND = frozenset({LOCAL_ANALYSIS, OUTBOUND_VERIFICATION})
 
 
 class BasePlugin(metaclass=ABCMeta):
+    # Plugins must opt in to every capability they use.  The empty default is
+    # intentional: an undeclared plugin is never invoked by the automatic scan
+    # scheduler.
+    capabilities: FrozenSet[PluginCapability] = frozenset()
+
+    def get_capabilities(self) -> FrozenSet[PluginCapability]:
+        return declared_capabilities(self)
+
+    def supports_capability(self, capability: PluginCapability) -> bool:
+        return capability in declared_capabilities(self)
+
     @abstractproperty
     def secret_type(self) -> str:
         """
@@ -61,15 +84,12 @@ class BasePlugin(metaclass=ABCMeta):
                 'detect_secrets.filters.common.is_ignored_due_to_verification_policies'
                 in get_settings().filters
             ):
-                try:
-                    verified_result = call_function_with_arguments(
-                        self.verify,
-                        secret=match,
-                        context=context,
-                    )
-                    is_verified = True if verified_result == VerifiedResult.VERIFIED_TRUE else False
-                except requests.exceptions.RequestException:
-                    is_verified = False
+                verified_result = verify_with_gate(
+                    self,
+                    secret=match,
+                    context=context,
+                )
+                is_verified = True if verified_result == VerifiedResult.VERIFIED_TRUE else False
 
             output.add(
                 PotentialSecret(
@@ -92,6 +112,9 @@ class BasePlugin(metaclass=ABCMeta):
         }
 
     def format_scan_result(self, secret: PotentialSecret) -> str:
+        if is_offline_mode():
+            secret.is_verified = False
+
         try:
             verification_level = VerifiedResult(
                 get_settings().filters[
@@ -103,7 +126,7 @@ class BasePlugin(metaclass=ABCMeta):
 
         if verification_level == VerifiedResult.VERIFIED_FALSE:
             # This is a secret, but we can't verify it. So this is the best we can do.
-            return 'True'
+            return 'True  (unverified)' if is_offline_mode() else 'True'
 
         if not secret.secret_value and not secret.is_verified:
             # If the secret isn't verified, but we don't know the true secret value, this
@@ -111,16 +134,12 @@ class BasePlugin(metaclass=ABCMeta):
             return 'True  (unverified)'
 
         if not secret.is_verified:
-            try:
-                # NOTE: There is no context here, since in this frame, we're only aware of the
-                # secret itself.
-                verified_result = self.verify(secret.secret_value)      # type: ignore
-            except (requests.exceptions.RequestException, TypeError):
-                # NOTE: A TypeError is raised when the function expects a `context` to be supplied.
-                # However, if this function is run through a context-less situation (e.g. adhoc
-                # string scanning), we don't have that context to provide. As such, the secret is
-                # UNVERIFIED.
-                verified_result = VerifiedResult.UNVERIFIED
+            # NOTE: There is no context here, since in this frame, we're only aware of the
+            # secret itself.  The gate ensures offline/local-only plugins never call out.
+            verified_result = verify_with_gate(
+                self,
+                secret=secret.secret_value,     # type: ignore[arg-type]
+            )
         else:
             # It's not going to be VERIFIED_FALSE, otherwise, we won't have the secret object
             # to format.
@@ -162,6 +181,8 @@ class RegexBasedDetector(BasePlugin, metaclass=ABCMeta):
     @abstractproperty
     def denylist(self) -> Iterable[Pattern]:
         raise NotImplementedError
+
+    capabilities = frozenset({LOCAL_ANALYSIS})
 
     def analyze_string(self, string: str) -> Generator[str, None, None]:
         for regex in self.denylist:

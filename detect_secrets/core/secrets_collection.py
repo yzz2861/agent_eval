@@ -49,8 +49,16 @@ class SecretsCollection:
     def files(self) -> Set[str]:
         return set(self.data.keys())
 
-    def scan_files(self, *filenames: str, num_processors: Optional[int] = None) -> None:
+    def scan_files(
+        self,
+        *filenames: str,
+        num_processors: Optional[int] = None,
+        offline: bool = False,
+    ) -> None:
         """Just like scan_file, but optimized through parallel processing."""
+        if offline:
+            get_settings().enable_offline_mode()
+
         if len(filenames) == 1:
             self.scan_file(filenames[0])
             return
@@ -72,16 +80,19 @@ class SecretsCollection:
                 for secret in secrets:
                     self[os.path.relpath(secret.filename, self.root)].add(secret)
 
-    def scan_file(self, filename: str) -> None:
-        for secret in scan.scan_file(os.path.join(self.root, convert_local_os_path(filename))):
+    def scan_file(self, filename: str, offline: bool = False) -> None:
+        for secret in scan.scan_file(
+            os.path.join(self.root, convert_local_os_path(filename)),
+            offline=offline,
+        ):
             self[convert_local_os_path(filename)].add(secret)
 
-    def scan_diff(self, diff: str) -> None:
+    def scan_diff(self, diff: str, offline: bool = False) -> None:
         """
         :raises: UnidiffParseError
         """
         try:
-            for secret in scan.scan_diff(diff):
+            for secret in scan.scan_diff(diff, offline=offline):
                 self[secret.filename].add(secret)
         except ImportError:     # pragma: no cover
             raise NotImplementedError(
@@ -117,8 +128,10 @@ class SecretsCollection:
                 if mapping[old_secret].is_secret is None:
                     mapping[old_secret].is_secret = old_secret.is_secret
 
-                # If the old value is false, it won't make a difference.
-                if not mapping[old_secret].is_verified:
+                # If the old value is false, it won't make a difference.  In
+                # offline mode we never carry a verified result forward: this
+                # scan did not (and could not) perform that verification.
+                if not get_settings().offline and not mapping[old_secret].is_verified:
                     mapping[old_secret].is_verified = old_secret.is_verified
 
     def trim(

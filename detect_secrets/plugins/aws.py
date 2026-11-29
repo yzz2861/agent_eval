@@ -14,6 +14,7 @@ from typing import Union
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from ..util.code_snippet import CodeSnippet
 from .base import RegexBasedDetector
 
@@ -21,6 +22,7 @@ from .base import RegexBasedDetector
 class AWSKeyDetector(RegexBasedDetector):
     """Scans for AWS keys."""
     secret_type = 'AWS Access Key'
+    capabilities = LOCAL_AND_OUTBOUND
 
     secret_keyword = r'(?:key|pwd|pw|password|pass|token)'
 

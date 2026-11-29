@@ -24,8 +24,12 @@ def create(
     should_scan_all_files: bool = False,
     root: str = '',
     num_processors: Optional[int] = None,
+    offline: bool = False,
 ) -> SecretsCollection:
     """Scans all the files recursively in path to initialize a baseline."""
+    if offline:
+        get_settings().enable_offline_mode()
+
     kwargs = {}
     if num_processors:
         kwargs['num_processors'] = num_processors
@@ -65,6 +69,12 @@ def load_from_file(filename: str) -> Dict[str, Any]:
 
 
 def format_for_output(secrets: SecretsCollection, is_slim_mode: bool = False) -> Dict[str, Any]:
+    if get_settings().offline:
+        # Offline results are unverified by definition, even if a collection was
+        # constructed by hand or merged from another baseline.
+        for _, secret in secrets:
+            secret.is_verified = False
+
     output = {
         'version': VERSION,
 

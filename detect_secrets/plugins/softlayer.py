@@ -4,6 +4,7 @@ from typing import List
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from ..util.code_snippet import CodeSnippet
 from .base import RegexBasedDetector
 
@@ -12,6 +13,7 @@ class SoftlayerDetector(RegexBasedDetector):
     """Scans for Softlayer credentials."""
 
     secret_type = 'SoftLayer Credentials'
+    capabilities = LOCAL_AND_OUTBOUND
 
     # opt means optional
     sl = r'(?:softlayer|sl)(?:_|-|)(?:api|)'

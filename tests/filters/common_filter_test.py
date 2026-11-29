@@ -6,6 +6,7 @@ import requests
 
 from detect_secrets import main as main_module
 from detect_secrets.constants import VerifiedResult
+from detect_secrets.core.capabilities import LOCAL_AND_OUTBOUND
 from detect_secrets.plugins.base import RegexBasedDetector
 from testing.mocks import mock_printer
 from testing.plugins import register_plugin
@@ -64,6 +65,7 @@ class MockPlugin(RegexBasedDetector):
         re.compile('deadbeef'),
     )
     secret_type = 'mock plugin'
+    capabilities = LOCAL_AND_OUTBOUND
 
     def __init__(self, should_verify=True, verified_result=VerifiedResult.UNVERIFIED):
         self.should_verify = should_verify

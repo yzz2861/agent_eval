@@ -4,6 +4,7 @@ import pytest
 import requests
 
 from detect_secrets.constants import VerifiedResult
+from detect_secrets.core.capabilities import LOCAL_AND_OUTBOUND
 from detect_secrets.core.plugins.util import get_mapping_from_secret_type_to_class
 from detect_secrets.plugins.base import BasePlugin
 from detect_secrets.settings import get_settings
@@ -21,6 +22,7 @@ def test_ensure_all_plugins_have_unique_secret_types():
 
 class MockPlugin(BasePlugin):
     secret_type = 'MockPlugin'
+    capabilities = LOCAL_AND_OUTBOUND
 
     def __init__(self, verify_result: VerifiedResult):
         self.verify_result = verify_result
@@ -36,6 +38,7 @@ class MockPlugin(BasePlugin):
 
 class MockExceptionRaisingPlugin(BasePlugin):
     secret_type = 'MockExceptionRaisingPlugin'
+    capabilities = LOCAL_AND_OUTBOUND
 
     def analyze_string(self, string: str) -> Generator[str, None, None]:
         yield string

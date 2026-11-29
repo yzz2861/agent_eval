@@ -29,6 +29,7 @@ from ..core.potential_secret import PotentialSecret
 from ..core.secrets_collection import SecretsCollection
 from ..exceptions import NoLineNumberError
 from ..exceptions import SecretNotFoundOnSpecifiedLineError
+from ..settings import get_settings
 from ..settings import transient_settings
 from ..types import SecretContext
 from ..util.code_snippet import get_code_snippet
@@ -39,7 +40,14 @@ from .common import open_file
 from .iterator import BidirectionalIterator
 
 
-def compare_baselines(old_baseline_filename: str, new_baseline_filename: str) -> None:
+def compare_baselines(
+    old_baseline_filename: str,
+    new_baseline_filename: str,
+    offline: bool = False,
+) -> None:
+    if offline:
+        get_settings().enable_offline_mode()
+
     if old_baseline_filename == new_baseline_filename:
         io.print_error('This is the same file!')
         return

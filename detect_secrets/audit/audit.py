@@ -6,6 +6,7 @@ from . import io
 from ..core import baseline
 from ..exceptions import NoLineNumberError
 from ..exceptions import SecretNotFoundOnSpecifiedLineError
+from ..settings import get_settings
 from ..types import SecretContext
 from ..util.code_snippet import get_code_snippet
 from .common import get_baseline_from_file
@@ -15,10 +16,13 @@ from .iterator import BidirectionalIterator
 from .iterator import get_secret_iterator
 
 
-def audit_baseline(filename: str) -> None:
+def audit_baseline(filename: str, offline: bool = False) -> None:
     """
     :raises: InvalidBaselineError
     """
+    if offline:
+        get_settings().enable_offline_mode()
+
     secrets = get_baseline_from_file(filename)
 
     secrets.trim()

@@ -10,6 +10,8 @@ from typing import Optional
 from . import io
 from ..core import baseline
 from ..core import plugins
+from ..core.capabilities import LOCAL_ANALYSIS
+from ..core.capabilities import may_execute
 from ..core.potential_secret import PotentialSecret
 from ..core.secrets_collection import SecretsCollection
 from ..exceptions import InvalidBaselineError
@@ -77,6 +79,9 @@ def get_raw_secrets_from_file(
     :raises: NoLineNumberError
     """
     plugin = cast(BasePlugin, plugins.initialize.from_secret_type(secret.type))
+    if not may_execute(plugin, LOCAL_ANALYSIS):
+        return []
+
     line_getter = line_getter_factory(secret.filename)
     is_first_time_opening_file = not line_getter.has_cached_lines
     all_secrets = []

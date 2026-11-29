@@ -7,12 +7,14 @@ from base64 import b64encode
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from .base import RegexBasedDetector
 
 
 class MailchimpDetector(RegexBasedDetector):
     """Scans for Mailchimp keys."""
     secret_type = 'Mailchimp Access Key'
+    capabilities = LOCAL_AND_OUTBOUND
 
     denylist = (
         re.compile(r'[0-9a-z]{32}-us[0-9]{1,2}'),

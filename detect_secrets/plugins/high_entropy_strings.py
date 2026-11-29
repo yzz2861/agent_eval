@@ -9,6 +9,7 @@ from typing import Dict
 from typing import Generator
 from typing import Set
 
+from ..core.capabilities import LOCAL_ANALYSIS
 from ..core.potential_secret import PotentialSecret
 from .base import BasePlugin
 from detect_secrets.util.code_snippet import CodeSnippet
@@ -16,6 +17,8 @@ from detect_secrets.util.code_snippet import CodeSnippet
 
 class HighEntropyStringsPlugin(BasePlugin, metaclass=ABCMeta):
     """Base class for string pattern matching."""
+
+    capabilities = frozenset({LOCAL_ANALYSIS})
 
     def __init__(self, charset: str, limit: float) -> None:
         if limit < 0 or limit > 8:

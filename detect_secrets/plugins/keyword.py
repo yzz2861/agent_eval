@@ -32,6 +32,7 @@ from typing import Optional
 from typing import Pattern
 from typing import Set
 
+from ..core.capabilities import LOCAL_ANALYSIS
 from ..core.potential_secret import PotentialSecret
 from ..util.filetype import determine_file_type
 from ..util.filetype import FileType
@@ -267,6 +268,7 @@ class KeywordDetector(BasePlugin):
     This checks if denylisted keywords are present in the analyzed string.
     """
     secret_type = 'Secret Keyword'
+    capabilities = frozenset({LOCAL_ANALYSIS})
 
     def __init__(self, keyword_exclude: Optional[str] = None) -> None:
         self.keyword_exclude = None

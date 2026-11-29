@@ -6,6 +6,7 @@ from typing import List
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from ..util.code_snippet import CodeSnippet
 from .base import RegexBasedDetector
 
@@ -19,6 +20,7 @@ class IbmCosHmacDetector(RegexBasedDetector):
     #   host, defaults to 's3.us.cloud-object-storage.appdomain.cloud'
 
     secret_type = 'IBM COS HMAC Credentials'
+    capabilities = LOCAL_AND_OUTBOUND
 
     token_prefix = r'(?:(?:ibm)?[-_]?cos[-_]?(?:hmac)?|)'
     password_keyword = r'(?:secret[-_]?(?:access)?[-_]?key)'

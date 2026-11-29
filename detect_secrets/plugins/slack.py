@@ -9,12 +9,14 @@ from typing import Dict
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from .base import RegexBasedDetector
 
 
 class SlackDetector(RegexBasedDetector):
     """Scans for Slack tokens."""
     secret_type = 'Slack Token'
+    capabilities = LOCAL_AND_OUTBOUND
 
     denylist = (
         # Slack Token

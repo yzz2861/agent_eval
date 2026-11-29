@@ -3,6 +3,7 @@ from typing import Union
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from .base import RegexBasedDetector
 
 
@@ -10,6 +11,7 @@ class IbmCloudIamDetector(RegexBasedDetector):
     """Scans for IBM Cloud IAM Key."""
 
     secret_type = 'IBM Cloud IAM Key'
+    capabilities = LOCAL_AND_OUTBOUND
 
     # opt means optional
     opt_ibm_cloud_iam = r'(?:ibm(?:_|-|)cloud(?:_|-|)iam|cloud(?:_|-|)iam|' + \

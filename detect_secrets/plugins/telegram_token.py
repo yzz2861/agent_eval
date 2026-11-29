@@ -6,12 +6,14 @@ import re
 import requests
 
 from ..constants import VerifiedResult
+from ..core.capabilities import LOCAL_AND_OUTBOUND
 from detect_secrets.plugins.base import RegexBasedDetector
 
 
 class TelegramBotTokenDetector(RegexBasedDetector):
     """Scans for Telegram bot tokens."""
     secret_type = 'Telegram Bot Token'
+    capabilities = LOCAL_AND_OUTBOUND
 
     denylist = [
         # refs https://core.telegram.org/bots/api#authorizing-your-bot

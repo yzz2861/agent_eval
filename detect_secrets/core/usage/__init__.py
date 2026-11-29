@@ -1,5 +1,6 @@
 import argparse
 import sys
+from typing import Any
 from typing import Callable
 from typing import List
 from typing import Optional
@@ -36,6 +37,7 @@ class ParserBuilder:
             version=VERSION,
             help='Display version information.',
         )
+        self._add_offline_option(self._parser)
         self._parser.add_argument(
             '-C',
             metavar='<path>',
@@ -66,6 +68,7 @@ class ParserBuilder:
         self._post_processors = [_assert_action_is_specified, *self._post_processors]
 
         parser = scan.add_scan_action(subparser)
+        self._add_offline_option(parser, default=argparse.SUPPRESS)
 
         # NOTE: This ordering is important.
         #   1. Baselines will be handled accordingly, and the global settings object will
@@ -81,7 +84,8 @@ class ParserBuilder:
         # NOTE: scan allows a baseline, but we need to override the first post_processor
         self._post_processors[1] = baseline.parse_args
 
-        audit.add_audit_action(subparser)
+        audit_parser = audit.add_audit_action(subparser)
+        self._add_offline_option(audit_parser, default=argparse.SUPPRESS)
         self._post_processors.append(audit.parse_args)
         return self
 
@@ -105,6 +109,22 @@ class ParserBuilder:
         self.add_filter_options()
 
         return self
+
+    @staticmethod
+    def _add_offline_option(
+        parser: argparse.ArgumentParser,
+        default: Any = False,
+    ) -> None:
+        parser.add_argument(
+            '--offline',
+            action='store_true',
+            default=default,
+            help=(
+                'Run without any outbound verification. Secrets detected by local analysis '
+                'remain unverified, and plugins that do not declare local-analysis support '
+                'are not executed automatically.'
+            ),
+        )
 
     def add_baseline_options(self, help: str = '') -> 'ParserBuilder':
         baseline.add_baseline_option(self._parser, help=help)
@@ -165,6 +185,11 @@ class ParserBuilder:
             sys.exit(1)
 
         args.custom_root = args.custom_root[0]
+        if getattr(args, 'offline', False):
+            # Apply the explicit CLI policy after any baseline has loaded its own
+            # settings, so --offline cannot be undone by a stored filter chain.
+            get_settings().enable_offline_mode()
+
         if args.custom_root:
             # This filter assumes current working directory, which will fail if we're running
             # from a different directory.

@@ -6,6 +6,7 @@ from typing import List
 from typing import Tuple
 
 from ..constants import VerifiedResult
+from ..settings import get_settings
 from .common import get_baseline_from_file
 from .common import get_raw_secrets_from_file
 from .common import LineGetter
@@ -28,7 +29,10 @@ def generate_report(
     baseline_file: str,
     class_to_print: SecretClassToPrint = None,
     line_getter_factory: Callable[[str], 'LineGetter'] = open_file,
+    offline: bool = False,
 ) -> Dict[str, List[Dict[str, Any]]]:
+    if offline:
+        get_settings().enable_offline_mode()
 
     secrets: Dict[Tuple[str, str], Any] = {}
     for filename, secret in get_baseline_from_file(baseline_file):

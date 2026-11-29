@@ -27,6 +27,13 @@ def configure_settings_from_baseline(baseline: Dict[str, Any], filename: str = '
     """
     settings = get_settings()
 
+    # An offline baseline is sticky: loading it keeps later scans/audits offline,
+    # even if a verification filter was persisted in the baseline.
+    if baseline.get('offline') is True or baseline.get('offline_mode') is True:
+        settings.enable_offline_mode()
+    elif baseline.get('scan_mode') == 'offline':
+        settings.enable_offline_mode()
+
     if 'plugins_used' in baseline:
         settings.configure_plugins(baseline['plugins_used'])
 
@@ -60,6 +67,23 @@ def configure_settings_from_baseline(baseline: Dict[str, Any], filename: str = '
     return settings
 
 
+def enable_offline_mode() -> 'Settings':
+    return get_settings().enable_offline_mode()
+
+
+def disable_offline_mode() -> 'Settings':
+    return get_settings().disable_offline_mode()
+
+
+def is_offline_mode() -> bool:
+    return get_settings().offline
+
+
+def get_scannable_plugins() -> List:
+    from .core.capabilities import get_plugins_for_local_analysis
+    return get_plugins_for_local_analysis()
+
+
 @contextmanager
 def default_settings() -> Generator['Settings', None, None]:
     """Convenience function to enable all plugins and default filters."""
@@ -77,14 +101,27 @@ def default_settings() -> Generator['Settings', None, None]:
 @contextmanager
 def transient_settings(config: Dict[str, Any]) -> Generator['Settings', None, None]:
     """Allows the customizability of non-global settings per invocation."""
+    original_offline = get_settings().offline
     original_settings = get_settings().json()
 
     cache_bust()
     try:
-        yield configure_settings_from_baseline(config)
+        settings = configure_settings_from_baseline(config)
+        if 'offline' in config:
+            settings.offline = bool(config['offline'])
+        elif 'offline_mode' in config:
+            settings.offline = bool(config['offline_mode'])
+        elif config.get('scan_mode') == 'offline':
+            settings.enable_offline_mode()
+        elif config.get('scan_mode') == 'online':
+            settings.disable_offline_mode()
+        else:
+            settings.offline = original_offline
+        yield settings
     finally:
         cache_bust()
-        configure_settings_from_baseline(original_settings)
+        settings = configure_settings_from_baseline(original_settings)
+        settings.offline = original_offline
 
 
 def cache_bust() -> None:
@@ -133,6 +170,10 @@ class Settings:
         self.clear()
 
     def clear(self) -> None:
+        # Runtime policy.  This is intentionally not a filter: filters can be
+        # replaced by a baseline, while offline mode must survive any reload.
+        self.offline = False
+
         # mapping of class names to initialization variables
         self.plugins: Dict[str, Dict[str, Any]] = {}
 
@@ -155,8 +196,38 @@ class Settings:
         }
 
     def set(self, other: 'Settings') -> None:
+        self.offline = other.offline
         self.plugins = other.plugins
         self.filters = other.filters
+
+    @property
+    def offline_mode(self) -> bool:
+        return self.offline
+
+    @offline_mode.setter
+    def offline_mode(self, value: bool) -> None:
+        self.offline = value
+
+    def enable_offline_mode(self) -> 'Settings':
+        self.offline = True
+        return self
+
+    def enable_offline(self) -> 'Settings':
+        return self.enable_offline_mode()
+
+    def disable_offline_mode(self) -> 'Settings':
+        self.offline = False
+        return self
+
+    def disable_offline(self) -> 'Settings':
+        return self.disable_offline_mode()
+
+    def is_offline(self) -> bool:
+        return self.offline
+
+    @property
+    def offline_enabled(self) -> bool:
+        return self.offline
 
     def configure_plugins(self, config: List[Dict[str, Any]]) -> 'Settings':
         """
@@ -239,7 +310,7 @@ class Settings:
                 **serialized_plugin,
             })
 
-        return {
+        output: Dict[str, Any] = {
             'plugins_used': sorted(
                 plugins_used,
                 key=lambda x: str(x['name'].lower()),
@@ -256,6 +327,13 @@ class Settings:
                 key=lambda x: str(x['path'].lower()),
             ),
         }
+
+        # Only persist the positive state, so regular baselines remain
+        # byte-for-byte compatible with earlier versions.
+        if self.offline:
+            output['offline'] = True
+
+        return output
 
 
 @lru_cache(maxsize=1)

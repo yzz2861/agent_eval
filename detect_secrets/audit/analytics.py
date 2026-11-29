@@ -9,16 +9,21 @@ from typing import Dict
 
 from ..core.plugins.util import get_mapping_from_secret_type_to_class
 from ..core.potential_secret import PotentialSecret
+from ..settings import get_settings
 from .common import get_baseline_from_file
 
 
 def calculate_statistics_for_baseline(
     filename: str,
+    offline: bool = False,
     **kwargs: Any,
 ) -> 'StatisticsAggregator':
     """
     :raises: InvalidBaselineError
     """
+    if offline:
+        get_settings().enable_offline_mode()
+
     secrets = get_baseline_from_file(filename)
 
     aggregator = StatisticsAggregator()

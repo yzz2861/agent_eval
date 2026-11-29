@@ -11,7 +11,6 @@ from typing import Union
 
 from ..filters.allowlist import is_line_allowlisted
 from ..settings import get_filters
-from ..settings import get_plugins
 from ..settings import get_settings
 from ..transformers import get_transformed_file
 from ..types import NamedIO
@@ -21,6 +20,10 @@ from ..util.code_snippet import CodeSnippet
 from ..util.code_snippet import get_code_snippet
 from ..util.inject import call_function_with_arguments
 from ..util.path import get_relative_path
+from .capabilities import LOCAL_ANALYSIS
+from .capabilities import get_gate_stats
+from .capabilities import get_plugins_for_local_analysis
+from .capabilities import may_execute
 from .log import log
 from .plugins import Plugin
 from .potential_secret import PotentialSecret
@@ -106,8 +109,14 @@ def get_files_to_scan(
                     yield relative_path
 
 
-def scan_line(line: str) -> Generator[PotentialSecret, None, None]:
+def scan_line(
+    line: str,
+    offline: bool = False,
+) -> Generator[PotentialSecret, None, None]:
     """Used for adhoc string scanning."""
+    if offline:
+        get_settings().enable_offline_mode()
+
     # Disable this, since it doesn't make sense to run this for adhoc usage.
     get_settings().disable_filters(
         'detect_secrets.filters.common.is_invalid_file',
@@ -117,7 +126,7 @@ def scan_line(line: str) -> Generator[PotentialSecret, None, None]:
 
     yield from (
         secret
-        for plugin in get_plugins()
+        for plugin in get_plugins_for_local_analysis()
         for secret in _scan_line(
             plugin=plugin,
             filename='adhoc-string-scan',
@@ -137,9 +146,15 @@ def scan_line(line: str) -> Generator[PotentialSecret, None, None]:
     )
 
 
-def scan_file(filename: str) -> Generator[PotentialSecret, None, None]:
+def scan_file(
+    filename: str,
+    offline: bool = False,
+) -> Generator[PotentialSecret, None, None]:
+    if offline:
+        get_settings().enable_offline_mode()
+
     try:
-        if not get_plugins():   # pragma: no cover
+        if not get_plugins_for_local_analysis():   # pragma: no cover
             log.error('No plugins to scan with!')
             return
     except FileNotFoundError:
@@ -166,11 +181,17 @@ def scan_file(filename: str) -> Generator[PotentialSecret, None, None]:
         return
 
 
-def scan_diff(diff: str) -> Generator[PotentialSecret, None, None]:
+def scan_diff(
+    diff: str,
+    offline: bool = False,
+) -> Generator[PotentialSecret, None, None]:
     """
     :raises: ImportError
     """
-    if not get_plugins():   # pragma: no cover
+    if offline:
+        get_settings().enable_offline_mode()
+
+    if not get_plugins_for_local_analysis():   # pragma: no cover
         log.error('No plugins to scan with!')
         return
 
@@ -178,7 +199,10 @@ def scan_diff(diff: str) -> Generator[PotentialSecret, None, None]:
         yield from _process_line_based_plugins(lines, filename=filename)
 
 
-def scan_for_allowlisted_secrets_in_file(filename: str) -> Generator[PotentialSecret, None, None]:
+def scan_for_allowlisted_secrets_in_file(
+    filename: str,
+    offline: bool = False,
+) -> Generator[PotentialSecret, None, None]:
     """
     Developers are able to add individual lines to the allowlist using
     `detect_secrets.filters.allowlist.is_line_allowlisted`. However, there are
@@ -187,7 +211,10 @@ def scan_for_allowlisted_secrets_in_file(filename: str) -> Generator[PotentialSe
 
     This scans specifically for these lines, and ignores everything else.
     """
-    if not get_plugins():   # pragma: no cover
+    if offline:
+        get_settings().enable_offline_mode()
+
+    if not get_plugins_for_local_analysis():   # pragma: no cover
         log.error('No plugins to scan with!')
         return
 
@@ -208,8 +235,14 @@ def scan_for_allowlisted_secrets_in_file(filename: str) -> Generator[PotentialSe
         return
 
 
-def scan_for_allowlisted_secrets_in_diff(diff: str) -> Generator[PotentialSecret, None, None]:
-    if not get_plugins():   # pragma: no cover
+def scan_for_allowlisted_secrets_in_diff(
+    diff: str,
+    offline: bool = False,
+) -> Generator[PotentialSecret, None, None]:
+    if offline:
+        get_settings().enable_offline_mode()
+
+    if not get_plugins_for_local_analysis():   # pragma: no cover
         log.error('No plugins to scan with!')
         return
 
@@ -240,7 +273,7 @@ def _scan_for_allowlisted_secrets_in_lines(
         if _is_filtered_out(required_filter_parameters=['line'], filename=filename, line=line):
             continue
 
-        for plugin in get_plugins():
+        for plugin in get_plugins_for_local_analysis():
             yield from _scan_line(
                 plugin=plugin,
                 filename=filename,
@@ -333,7 +366,7 @@ def _process_line_based_plugins(
 
         yield from (
             secret
-            for plugin in get_plugins()
+            for plugin in get_plugins_for_local_analysis()
             for secret in _scan_line(
                 plugin=plugin,
                 filename=filename,
@@ -360,6 +393,11 @@ def _scan_line(
     context: CodeSnippet,
     **kwargs: Any,
 ) -> Generator[PotentialSecret, None, None]:
+    if not may_execute(plugin, LOCAL_ANALYSIS):
+        return
+
+    get_gate_stats().record_local_execution()
+
     # NOTE: We don't apply filter functions here yet, because we don't have any filters
     # that operate on (filename, line, plugin) without `secret`
     secrets = call_function_with_arguments(

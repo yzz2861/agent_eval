@@ -176,6 +176,28 @@ within five lines of context, before and after a secret.
 
 For more information on how to verify secrets, check out: https://github.com/streaak/keyhacks.
 
+### Offline Mode and Plugin Capabilities
+
+Use `--offline` when a scan or audit must never contact an external service (for example, when
+scanning simulated secrets in a drill). Offline mode is an explicit policy; it does not rely on
+the host being disconnected from the network. It is persisted in the baseline as `offline: true`,
+so reloading that baseline for an audit keeps outbound verification disabled. Results produced
+while offline remain unverified.
+
+Plugins opt in to execution by declaring capabilities on the class:
+
+```python
+from detect_secrets.core.capabilities import LOCAL_AND_OUTBOUND
+
+class ExampleDetector(RegexBasedDetector):
+    capabilities = LOCAL_AND_OUTBOUND
+```
+
+`LOCAL_ANALYSIS` allows the plugin to be scheduled for local candidate analysis.
+`OUTBOUND_VERIFICATION` additionally allows its `verify` method to be invoked when offline mode
+is not active. A plugin that declares neither capability is not executed automatically. The same
+gate is used by scanning, the verification filter chain, and baseline/audit reloads.
+
 ### Tips
 
 - There should be a total of three modified files in a minimal new plugin: the
