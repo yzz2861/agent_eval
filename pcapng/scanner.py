@@ -1,4 +1,5 @@
 import pcapng.blocks as blocks
+from pcapng._compat import namedtuple
 from pcapng.constants.block_types import BLK_RESERVED, BLK_RESERVED_CORRUPTED
 from pcapng.exceptions import CorruptedFile, StreamEmpty
 from pcapng.structs import (
@@ -6,6 +7,16 @@ from pcapng.structs import (
     read_block_data,
     read_int,
     read_section_header,
+)
+
+BlockPosition = namedtuple(
+    "BlockPosition",
+    (
+        "file_offset",
+        "block_index",
+        "section_index",
+        "section_block_index",
+    ),
 )
 
 
@@ -33,12 +44,22 @@ class FileScanner(object):
         just wrap it in a :py:class:`io.BytesIO` object.
     """
 
-    __slots__ = ["stream", "current_section", "endianness"]
+    __slots__ = [
+        "stream",
+        "current_section",
+        "endianness",
+        "_block_index",
+        "_section_index",
+        "_section_block_index",
+    ]
 
     def __init__(self, stream):
         self.stream = stream
         self.current_section = None
         self.endianness = "="
+        self._block_index = 0
+        self._section_index = -1
+        self._section_block_index = 0
 
     def __iter__(self):
         while True:
@@ -48,20 +69,41 @@ class FileScanner(object):
                 return
 
     def _read_next_block(self):
+        file_offset = self.stream.tell()
         block_type = self._read_int(32, False)
 
         if block_type == SECTION_HEADER_MAGIC:
             block = self._read_section_header()
+            self._section_index += 1
+            self._section_block_index = 0
             self.current_section = block
             self.endianness = block.endianness
+            self._attach_position(
+                block, file_offset, self._section_index, self._section_block_index
+            )
+            self._block_index += 1
+            self._section_block_index += 1
             return block
 
         if self.current_section is None:
             raise ValueError("File not starting with a proper section header")
 
         block = self._read_block(block_type)
+        self._attach_position(
+            block, file_offset, self._section_index, self._section_block_index
+        )
+        self._block_index += 1
+        self._section_block_index += 1
 
         return block
+
+    def _attach_position(self, block, file_offset, section_index, section_block_index):
+        block.position = BlockPosition(
+            file_offset=file_offset,
+            block_index=self._block_index,
+            section_index=section_index,
+            section_block_index=section_block_index,
+        )
 
     def _read_section_header(self):
         """

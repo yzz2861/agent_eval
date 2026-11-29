@@ -373,8 +373,12 @@ class OptionsField(StructField):
         self.options_schema = options_schema
 
     def load(self, stream, endianness, seen=None):
-        options = read_options(stream, endianness)
-        return Options(schema=self.options_schema, data=options, endianness=endianness)
+        options, option_offsets = read_options_with_offsets(stream, endianness)
+        parsed = Options(
+            schema=self.options_schema, data=options, endianness=endianness
+        )
+        parsed._option_offsets = option_offsets
+        return parsed
 
     def encode(self, options, stream, endianness):
         write_options(stream, options)
@@ -570,6 +574,23 @@ def read_options(stream, endianness):
     return list(_iter_read_options(stream, endianness))
 
 
+def read_options_with_offsets(stream, endianness):
+    options = []
+    offsets = []
+    while True:
+        try:
+            option_offset = stream.tell()
+            option_code = read_int(stream, 16, False, endianness)
+            option_length = read_int(stream, 16, False, endianness)
+            if option_code == 0:
+                return options, offsets
+            payload = read_bytes_padded(stream, option_length)
+            options.append((option_code, payload))
+            offsets.append((option_code, option_offset))
+        except StreamEmpty:
+            return options, offsets
+
+
 def write_options(stream, options):
     """
     Each option is composed by:
@@ -703,6 +724,7 @@ class Options(Mapping):
         "_field_names",
         "data",
         "endianness",
+        "_option_offsets",
     ]
 
     def __init__(self, schema, data, endianness):
@@ -710,6 +732,7 @@ class Options(Mapping):
         self._field_names = {}  # Map names to codes
         self.data = defaultdict(list)  # option data, with numeric option IDs as keys
         self.endianness = endianness  # one of '<>!='
+        self._option_offsets = []
 
         # This is the default schema, common to all objects
         for item in [

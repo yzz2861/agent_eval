@@ -9,7 +9,6 @@ They can optionally expose some other properties, used eg. to provide
 better access to decoded information, ...
 """
 
-
 import io
 import itertools
 
@@ -42,9 +41,11 @@ class Block(object):
         # These are in addition to the above two properties
         "magic_number",
         "_decoded",
+        "position",
     ]
 
     def __init__(self, **kwargs):
+        self.position = None
         if "raw" in kwargs:
             self._decoded = struct_decode(
                 self.schema, io.BytesIO(kwargs["raw"]), kwargs["endianness"]
@@ -670,6 +671,7 @@ class UnknownBlock(Block):
     __slots__ = ["block_type", "data"]
 
     def __init__(self, block_type, data):
+        self.position = None
         self.block_type = block_type
         self.data = data
 
