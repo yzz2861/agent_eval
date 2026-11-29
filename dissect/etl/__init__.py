@@ -11,6 +11,12 @@ from dissect.etl.exceptions import (
     InvalidRecordError,
     ManifestNotFoundError,
 )
+from dissect.etl.stack_references import (
+    StackRundownStatus,
+    StackReferenceLayout,
+    StackReferenceStatus,
+    StackReferenceVerifier,
+)
 
 __all__ = [
     "ETL",
@@ -23,4 +29,8 @@ __all__ = [
     "InvalidMarkerError",
     "InvalidRecordError",
     "ManifestNotFoundError",
+    "StackRundownStatus",
+    "StackReferenceLayout",
+    "StackReferenceStatus",
+    "StackReferenceVerifier",
 ]
