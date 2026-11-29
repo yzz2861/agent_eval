@@ -7,6 +7,7 @@ from dissect.util.stream import RangeStream, RunlistStream
 from dissect.util.ts import wintimestamp
 
 from dissect.ntfs.c_ntfs import ATTRIBUTE_TYPE_CODE, IO_REPARSE_TAG, c_ntfs
+from dissect.ntfs.efs import EfsMetadata, attach_source
 from dissect.ntfs.exceptions import MftNotAvailableError, VolumeNotAvailableError
 from dissect.ntfs.util import ensure_volume, get_full_path, segment_reference, ts_to_ns, varint
 
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from datetime import datetime
 
+    from dissect.ntfs.efs import EfsContainer, EfsIdentifier
     from dissect.ntfs.mft import MftRecord
 
 
@@ -38,6 +40,14 @@ class Attribute:
             # The attribute may be non-resident when we have no volume
             try:
                 self.attribute = AttributeRecord.from_fh(header.open(), header.type, record)
+            except VolumeNotAvailableError:
+                pass
+        elif header.type == ATTRIBUTE_TYPE_CODE.LOGGED_UTILITY_STREAM and header.name.lower() == "$efs":
+            # EFS metadata is only defined for the $EFS logged utility stream. Other
+            # logged utility streams keep using the generic attribute representation.
+            try:
+                self.attribute = EFS.from_fh(header.open(), record)
+                attach_source(self.attribute.metadata, header)
             except VolumeNotAvailableError:
                 pass
 
@@ -81,6 +91,21 @@ class Attribute:
     def name(self) -> str:
         """Return the name of this attribute."""
         return self.header.name
+
+    @property
+    def encrypted(self) -> bool:
+        """Return whether this attribute declares the encrypted attribute flag."""
+        return bool(self.header.flags & 0x4000)
+
+    @property
+    def is_efs(self) -> bool:
+        """Return whether this attribute is the ``$EFS`` logged utility stream."""
+        return self.type == ATTRIBUTE_TYPE_CODE.LOGGED_UTILITY_STREAM and self.name.lower() == "$efs"
+
+    @property
+    def efs(self) -> EfsMetadata | None:
+        """Return parsed EFS metadata when this attribute is ``$EFS``."""
+        return self.attribute.metadata if isinstance(self.attribute, EFS) else None
 
     def dataruns(self) -> list[tuple[int, int]]:
         """Return the dataruns of this attribute, if non-resident.
@@ -591,6 +616,34 @@ class ReparsePoint(AttributeRecord):
             return False
 
         return self.tag_header.Flags == c_ntfs.SYMLINK_FLAG.RELATIVE
+
+
+class EFS(AttributeRecord):
+    """Specific :class:`AttributeRecord` parser for the ``$EFS`` logged utility stream."""
+
+    __slots__ = ("metadata",)
+
+    def __init__(self, fh: BinaryIO, record: MftRecord | None = None):
+        super().__init__(fh, record)
+        self.metadata = EfsMetadata.from_bytes(fh.read())
+
+    def __repr__(self) -> str:
+        return "<$EFS>"
+
+    @property
+    def version(self) -> int | None:
+        """Return the EFS metadata version."""
+        return self.metadata.version
+
+    @property
+    def containers(self) -> tuple[EfsContainer, ...]:
+        """Return the parsed EFS containers."""
+        return tuple(self.metadata.containers)
+
+    @property
+    def identifiers(self) -> tuple[EfsIdentifier, ...]:
+        """Return all public identifiers in this EFS metadata."""
+        return self.metadata.identifiers
 
 
 ATTRIBUTE_CLASS_MAP = {

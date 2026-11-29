@@ -17,6 +17,14 @@ from dissect.ntfs.c_ntfs import (
     IO_REPARSE_TAG,
     c_ntfs,
 )
+from dissect.ntfs.efs import (
+    EfsMetadata,
+    EfsMetadataCollection,
+    EfsRange,
+    FileProtection,
+    attach_source,
+    collect_stream_protections,
+)
 from dissect.ntfs.exceptions import (
     BrokenMftError,
     Error,
@@ -31,6 +39,7 @@ from dissect.ntfs.util import AttributeMap, apply_fixup, segment_reference
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from dissect.ntfs.efs import StreamProtection
     from dissect.ntfs.index import IndexEntry
     from dissect.ntfs.ntfs import NTFS
     from dissect.ntfs.util import AttributeCollection
@@ -389,6 +398,99 @@ class MftRecord:
             IO_REPARSE_TAG.CLOUD_E,
             IO_REPARSE_TAG.CLOUD_F,
         )
+
+    @property
+    def efs_attributes(self) -> list[Attribute]:
+        """Return all ``$EFS`` logged utility stream attributes on this record."""
+        return list(self.attributes.find("$EFS", ATTRIBUTE_TYPE_CODE.LOGGED_UTILITY_STREAM))
+
+    @cached_property
+    def efs_metadata(self) -> EfsMetadataCollection:
+        """Return parsed EFS metadata objects, including explicitly unreadable ones."""
+        result = EfsMetadataCollection()
+        for attr in self.efs_attributes:
+            if attr.efs is not None:
+                result.append(attr.efs)
+                continue
+
+            metadata = EfsMetadata.unavailable(f"$EFS attribute at record offset {attr.header.offset} is unreadable")
+            attach_source(metadata, attr.header)
+            result.append(metadata)
+
+        return result
+
+    @property
+    def efs(self) -> EfsMetadata | None:
+        """Return the first parsed ``$EFS`` metadata object, if any."""
+        return self.efs_metadata[0] if self.efs_metadata else None
+
+    @property
+    def has_efs(self) -> bool:
+        """Return whether this record has a ``$EFS`` attribute."""
+        return bool(self.efs_attributes)
+
+    def is_encrypted(self) -> bool:
+        """Return whether any file-record metadata declares the encrypted attribute."""
+        for attr in self.attributes[ATTRIBUTE_TYPE_CODE.STANDARD_INFORMATION]:
+            if getattr(attr.attribute, "file_attributes", 0) & c_ntfs.FILE_ATTRIBUTE.ENCRYPTED:
+                return True
+
+        for attr in self.attributes[ATTRIBUTE_TYPE_CODE.FILE_NAME]:
+            if getattr(attr.attribute, "file_attributes", 0) & c_ntfs.FILE_ATTRIBUTE.ENCRYPTED:
+                return True
+
+        return False
+
+    @property
+    def encrypted(self) -> bool:
+        """Return whether this file record declares encryption."""
+        return self.is_encrypted()
+
+    @property
+    def data_streams(self) -> dict[str, list[Attribute]]:
+        """Return all ``$DATA`` attributes grouped by stream name."""
+        result: dict[str, list[Attribute]] = {}
+        for attr in self.attributes[ATTRIBUTE_TYPE_CODE.DATA]:
+            result.setdefault(attr.header.name, []).append(attr)
+        return result
+
+    @cached_property
+    def stream_protection(self) -> dict[str, StreamProtection]:
+        """Return per-stream protection declarations, separate from record-level EFS metadata."""
+        return collect_stream_protections(
+            self.data_streams,
+            tuple(self.efs_metadata),
+            bool(self.efs_attributes),
+        )
+
+    @cached_property
+    def protection(self) -> FileProtection:
+        """Return the record-level protection view."""
+        record_flags = []
+        record_ranges = []
+        for attr_type in (ATTRIBUTE_TYPE_CODE.STANDARD_INFORMATION, ATTRIBUTE_TYPE_CODE.FILE_NAME):
+            for attr in self.attributes[attr_type]:
+                record_flags.append(getattr(attr.attribute, "file_attributes", 0))
+                record_ranges.append(EfsRange(attr.header.offset, attr.header.record_length))
+
+        return FileProtection(
+            declared_encrypted=self.is_encrypted(),
+            efs_present=bool(self.efs_attributes),
+            efs_metadata=tuple(self.efs_metadata),
+            streams=self.stream_protection,
+            record_attribute_flags=tuple(record_flags),
+            record_attribute_ranges=tuple(record_ranges),
+        )
+
+    @property
+    def efs_protection(self) -> FileProtection:
+        """Alias for :attr:`protection`."""
+        return self.protection
+
+    @property
+    def encrypted_streams(self) -> list[str]:
+        """Return the names of data streams that independently declare encryption."""
+        return list(self.protection.encrypted_streams)
 
     @cached_property
     def reparse_point_name(self) -> str:

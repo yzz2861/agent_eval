@@ -458,6 +458,62 @@ class _c_ntfs(__cs__.cstruct):
         @overload
         def __init__(self, fh: bytes | memoryview | bytearray | BinaryIO, /): ...
 
+    class EFS_CONTAINER_TYPE(__cs__.Enum):
+        USER = ...
+        RECOVERY = ...
+
+    class _EFS_CERTIFICATE_HASH(__cs__.Structure):
+        CertificateHashLength: _c_ntfs.uint32
+        CertificateHash: __cs__.Array[_c_ntfs.uint8]
+        @overload
+        def __init__(
+            self,
+            CertificateHashLength: _c_ntfs.uint32 | None = ...,
+            CertificateHash: __cs__.Array[_c_ntfs.uint8] | None = ...,
+        ): ...
+        @overload
+        def __init__(self, fh: bytes | memoryview | bytearray | BinaryIO, /): ...
+
+    EFS_CERTIFICATE_HASH: TypeAlias = _EFS_CERTIFICATE_HASH
+    class _EFS_HEADER(__cs__.Structure):
+        ContainerType: _c_ntfs.EFS_CONTAINER_TYPE
+        ContainerEncryptionVersion: _c_ntfs.uint32
+        ContainerLength: _c_ntfs.uint32
+        ContainerDataLength: _c_ntfs.uint32
+        ContainerData: __cs__.Array[_c_ntfs.uint8]
+        @overload
+        def __init__(
+            self,
+            ContainerType: _c_ntfs.EFS_CONTAINER_TYPE | None = ...,
+            ContainerEncryptionVersion: _c_ntfs.uint32 | None = ...,
+            ContainerLength: _c_ntfs.uint32 | None = ...,
+            ContainerDataLength: _c_ntfs.uint32 | None = ...,
+            ContainerData: __cs__.Array[_c_ntfs.uint8] | None = ...,
+        ): ...
+        @overload
+        def __init__(self, fh: bytes | memoryview | bytearray | BinaryIO, /): ...
+
+    EFS_HEADER: TypeAlias = _EFS_HEADER
+    class _EFS_ATTRIBUTE(__cs__.Structure):
+        EfsVersion: _c_ntfs.uint32
+        FileKeyLength: _c_ntfs.uint32
+        FileKey: __cs__.Array[_c_ntfs.uint8]
+        ContainerCount: _c_ntfs.uint32
+        Containers: __cs__.Array[_c_ntfs._EFS_HEADER]
+        @overload
+        def __init__(
+            self,
+            EfsVersion: _c_ntfs.uint32 | None = ...,
+            FileKeyLength: _c_ntfs.uint32 | None = ...,
+            FileKey: __cs__.Array[_c_ntfs.uint8] | None = ...,
+            ContainerCount: _c_ntfs.uint32 | None = ...,
+            Containers: __cs__.Array[_c_ntfs._EFS_HEADER] | None = ...,
+        ): ...
+        @overload
+        def __init__(self, fh: bytes | memoryview | bytearray | BinaryIO, /): ...
+
+    EFS_ATTRIBUTE: TypeAlias = _EFS_ATTRIBUTE
+
     class COLLATION(__cs__.Enum):
         BINARY = ...
         FILE_NAME = ...
@@ -876,6 +932,7 @@ class _c_ntfs(__cs__.cstruct):
 c_ntfs: TypeAlias = _c_ntfs
 
 ATTRIBUTE_TYPE_CODE: TypeAlias = c_ntfs.ATTRIBUTE_TYPE_CODE
+EFS_CONTAINER_TYPE: TypeAlias = c_ntfs.EFS_CONTAINER_TYPE
 IO_REPARSE_TAG: TypeAlias = c_ntfs.IO_REPARSE_TAG
 ACCESS_MASK: TypeAlias = c_ntfs.ACCESS_MASK
 ACE_TYPE: TypeAlias = c_ntfs.ACE_TYPE

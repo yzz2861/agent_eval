@@ -284,6 +284,34 @@ typedef struct _CLOUD_FILTER_REPARSE_BUFFER {
     // WCHAR    Name[NameLength];
 } _CLOUD_FILTER_REPARSE_BUFFER;
 
+/* ================ Encrypting File System ================ */
+
+enum EFS_CONTAINER_TYPE : ULONG {
+    USER                    = 0x00000001,
+    RECOVERY                = 0x00000002,
+};
+
+typedef struct _EFS_CERTIFICATE_HASH {
+    ULONG       CertificateHashLength;
+    UCHAR       CertificateHash[CertificateHashLength];
+} EFS_CERTIFICATE_HASH;
+
+typedef struct _EFS_HEADER {
+    EFS_CONTAINER_TYPE  ContainerType;
+    ULONG       ContainerEncryptionVersion;
+    ULONG       ContainerLength;
+    ULONG       ContainerDataLength;
+    UCHAR       ContainerData[ContainerDataLength];
+} EFS_HEADER;
+
+typedef struct _EFS_ATTRIBUTE {
+    ULONG       EfsVersion;
+    ULONG       FileKeyLength;
+    UCHAR       FileKey[FileKeyLength];
+    ULONG       ContainerCount;
+    EFS_HEADER  Containers[ContainerCount];
+} EFS_ATTRIBUTE;
+
 /* ================ Index ================ */
 
 enum COLLATION : ULONG {
@@ -566,6 +594,7 @@ c_ntfs = cstruct().load(ntfs_def)
 
 # Useful enums and flags
 ATTRIBUTE_TYPE_CODE = c_ntfs.ATTRIBUTE_TYPE_CODE
+EFS_CONTAINER_TYPE = c_ntfs.EFS_CONTAINER_TYPE
 IO_REPARSE_TAG = c_ntfs.IO_REPARSE_TAG
 ACCESS_MASK = c_ntfs.ACCESS_MASK
 ACE_TYPE = c_ntfs.ACE_TYPE
