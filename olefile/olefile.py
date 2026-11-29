@@ -2149,6 +2149,22 @@ class OleFileIO:
         """
         return self.root.name
 
+    def inspect_links(self):
+        """Inspect this compound file for OLE2Link external dependencies.
+
+        This is an offline stream parser: it does not resolve monikers, load
+        COM objects, open target files, or make network requests.  Unparseable
+        link streams are returned as incomplete audit results.
+
+        :returns: :class:`olefile.links.LinkAudit`
+        """
+        from .links import inspect_links
+        return inspect_links(self)
+
+    def audit_links(self):
+        """Alias for :meth:`inspect_links`."""
+        return self.inspect_links()
+
     def getproperties(self, filename, convert_time=False, no_conversion=None):
         """
         Return properties described in substream.

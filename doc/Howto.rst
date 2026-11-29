@@ -412,6 +412,40 @@ containing user-defined properties.
             print('\t{} {}: {}'.format(index, variable['property_name'],variable['value']))
 
 
+Inspect external OLE links
+--------------------------
+
+:py:meth:`olefile.OleFileIO.inspect_links` (also available as
+:py:func:`olefile.inspect_links` and :py:func:`olefile.audit_links`) reads
+standard ``\x01Ole`` streams and parses OLE2Link records plus FileMoniker,
+URLMoniker and CompositeMoniker chains. It is an offline, static review: it
+does not load COM objects, resolve monikers, open the target, or access the
+network.
+
+::
+
+    audit = ole.inspect_links()
+    for dependency in audit.links:
+        print(dependency.kind, dependency.target)
+        print(dependency.source.stream_path, dependency.source.offset)
+    if not audit.complete:
+        for issue in audit.issues:
+            print(issue.code, issue.source.stream_path, issue.offset)
+
+Each parsed dependency has ``kind`` set to ``file``, ``network`` or ``unknown``.
+``object_path`` is the best decoded target, ``storage_path`` and
+``stream_paths`` identify its containing OLE object, and ``raw_target`` keeps
+the exact serialized target bytes. Composite components stay in wire order in
+``monikers`` / ``components``; ``relative_base`` is populated when a composite
+contains an absolute base and relative components. Unsupported moniker CLSIDs
+are returned as ``unknown`` dependencies with a warning, not discarded.
+
+Any truncated or inconsistent structure produces an issue and makes
+``audit.complete`` false. Unknown moniker classes are similarly retained but
+leave the audit incomplete. An incomplete audit must not be interpreted as a
+document without links. For a JSON-friendly form, use ``audit.to_dict()``.
+
+
 Close the OLE file
 ------------------
 
@@ -444,4 +478,3 @@ and ``-d`` to generate very verbose debugging information.
 
 You may also add the option ``-l debug`` to display debugging messages
 (very verbose).
-

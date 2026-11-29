@@ -24,5 +24,12 @@ See source code and LICENSE.txt for information on usage and redistribution.
 from .olefile import *
 # import metadata not covered by *:
 from .olefile import __version__, __author__, __date__, __all__
+from .links import (inspect_links, audit_links, inspect_link_stream,
+                    parse_link_stream, LinkAudit, LinkStreamReport,
+                    ExternalLink, Moniker, LinkIssue, SourceSpan)
 
-
+__all__ = __all__ + [
+    'inspect_links', 'audit_links', 'inspect_link_stream',
+    'parse_link_stream', 'LinkAudit', 'LinkStreamReport', 'ExternalLink',
+    'Moniker', 'LinkIssue', 'SourceSpan',
+]
