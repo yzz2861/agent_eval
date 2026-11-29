@@ -22,6 +22,43 @@ class PcapngDumpError(PcapngException):
     pass
 
 
+class PcapngExportError(PcapngException):
+    """Indicate an error while applying an outbound export policy"""
+
+    pass
+
+
+class RestrictedBlockError(PcapngExportError):
+    """A secret or unreviewed block was rejected by the export policy"""
+
+    pass
+
+
+class UnapprovedBlockError(RestrictedBlockError):
+    """An unknown/custom block was not explicitly approved for copying"""
+
+    pass
+
+
+class RestrictedOutputError(PcapngExportError):
+    """The independently re-scanned output still contains restricted blocks"""
+
+    pass
+
+
+class UnsafeDestinationError(PcapngExportError):
+    """The destination would overwrite the read-only source or is unsafe"""
+
+    pass
+
+
+# Friendly aliases for callers using slightly different terminology.
+SecretBlockError = RestrictedBlockError
+UnknownBlockError = UnapprovedBlockError
+OutputVerificationError = RestrictedOutputError
+UnsafeExportError = UnsafeDestinationError
+
+
 class PcapngStrictnessError(PcapngException):
     """Indicate a condition about poorly formed pcapng files"""
 

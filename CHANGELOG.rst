@@ -1,6 +1,15 @@
 History
 #######
 
+Unreleased
+==========
+
+- Add explicit Decryption Secrets Block (DSB) support and classification.
+- Add policy-driven, verified outbound export with cleanup/reject/preserve
+  dispositions, option allowlisting, quarantine support, and atomic publish.
+- Treat unknown/custom blocks as review-required and redact payloads from
+  reprs/audits.
+
 2.1.1
 =====
 

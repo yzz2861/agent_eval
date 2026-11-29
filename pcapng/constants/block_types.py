@@ -17,6 +17,14 @@ BLK_IRIG_TIMESTAMP = 0x00000007
 # CACE Technologies LLC)
 BLK_ARINC429 = 0x00000008
 
+# Decryption Secrets Block (DSB). Its payload contains key material (for
+# example a TLS key log) and therefore must never be treated as ordinary
+# capture data by an outbound/export pipeline.
+BLK_DECRYPTION_SECRETS = 0x0000000A
+BLK_DSB = BLK_DECRYPTION_SECRETS
+BLK_DECRYPTION_SECRET_BLOCK = BLK_DECRYPTION_SECRETS
+BLK_DECRYPTION_SECRETS_BLOCK = BLK_DECRYPTION_SECRETS
+
 BLK_SECTION_HEADER = 0x0A0D0D0A  # Section Header Block
 
 # Ranges of reserved blocks used to indicate corrupted file.

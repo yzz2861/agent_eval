@@ -181,6 +181,54 @@ Circumstances that will result in strictness warnings include:
     * Writing EPB/SPB/PB/ISB before writing any IDBs
 
 
+Secure outbound export
+======================
+
+Captures can contain a Decryption Secrets Block (DSB, block type
+``0x0000000A``) holding TLS key-log or similar key material.  Do not build an
+outbound copy by merely stripping comments.  Use the policy-aware exporter,
+which classifies blocks explicitly, keeps only known/allowed options, opens the
+source read-only, and re-scans the written file before atomically publishing
+it::
+
+    from pcapng import ExportMode, export_capture
+
+    result = export_capture(
+        "capture.pcapng",
+        "capture-public.pcapng",
+        mode=ExportMode.CLEANUP,   # or "reject" / "preserve"
+    )
+    print(result.audit.to_json())  # no secret payload bytes
+
+The three dispositions are:
+
+* ``cleanup``: omit secret and unreviewed unknown blocks from the public
+  output.  The output is published only after an independent read-back finds
+  no restricted blocks.
+* ``reject``: abort if any secret or unapproved unknown block is present;
+  nothing is published.
+* ``preserve``: keep restricted blocks in a separate quarantine artifact
+  (``<destination>.quarantine`` by default) while the public output remains
+  clean.
+
+Unknown/custom block types are review-required by default.  Copy one to a
+public output only after an explicit review decision::
+
+    from pcapng import ExportPolicy, export_capture
+
+    policy = ExportPolicy(
+        mode="cleanup",
+        approved_block_types={0x00000BAD},
+        include_comments=False,
+    )
+    result = export_capture(source, destination, policy=policy)
+
+Comments and custom options are not copied by default.  Secret block reprs,
+exception messages and audit records never contain secret payload bytes; audit
+records include only type/length metadata and a SHA-256 fingerprint for
+cross-referencing.
+
+
 Creating a release
 ==================
 

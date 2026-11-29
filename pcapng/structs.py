@@ -587,9 +587,14 @@ def write_options(stream, options):
         return
 
     for key in options:
-        code = options._field_names[key]
+        if isinstance(key, int):
+            code = key
+        else:
+            code = options._field_names[key]
         values = options.get_all_raw(key)
-        if len(values) > 1 and not options.schema[code].multiple:
+        option_schema = options.schema.get(code)
+        multiple = option_schema.multiple if option_schema is not None else True
+        if len(values) > 1 and not multiple:
             strictness.problem(
                 "writing repeated option {} '{}' not permitted by pcapng spec".format(
                     code, options._get_name_alias(code)
@@ -778,12 +783,16 @@ class Options(Mapping):
     def get_raw(self, name):
         """Get raw value for the given option"""
         code = self._resolve_name(name)
-        return self._encode_value(self.data[code][0], self.schema[code].ftype)
+        option_schema = self.schema.get(code)
+        ftype = option_schema.ftype if option_schema is not None else TYPE_BYTES
+        return self._encode_value(self.data[code][0], ftype)
 
     def get_all_raw(self, name):
         """Get all raw values for the given option"""
         code = self._resolve_name(name)
-        return [self._encode_value(x, self.schema[code].ftype) for x in self.data[code]]
+        option_schema = self.schema.get(code)
+        ftype = option_schema.ftype if option_schema is not None else TYPE_BYTES
+        return [self._encode_value(x, ftype) for x in self.data[code]]
 
     def iter_all_items(self):
         """
@@ -812,9 +821,11 @@ class Options(Mapping):
 
         for code, value in data:
             self.data[code].append(self._decode(code, value))
-            if len(self.data[code]) > 1 and not self.schema[code].multiple:
+            option_schema = self.schema.get(code)
+            multiple = option_schema.multiple if option_schema is not None else True
+            if len(self.data[code]) > 1 and not multiple:
                 try:
-                    name = "{} '{}'".format(code, self.schema[code].name)
+                    name = "{} '{}'".format(code, option_schema.name)
                 except KeyError:
                     name = "{} (unknown)".format(code)
                 # This code gets called when reading a file. We don't want
@@ -825,7 +836,9 @@ class Options(Mapping):
 
     def _check_multiples(self, code):
         """Check if a non-repeatable option is repeated"""
-        if len(self.data[code]) > 1 and not self.schema[code].multiple:
+        option_schema = self.schema.get(code)
+        multiple = option_schema.multiple if option_schema is not None else True
+        if len(self.data[code]) > 1 and not multiple:
             strictness.problem(
                 "repeated option {} '{}' not permitted by pcapng spec".format(
                     code, self._get_name_alias(code)

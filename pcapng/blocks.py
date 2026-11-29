@@ -10,11 +10,13 @@ better access to decoded information, ...
 """
 
 
+import hashlib
 import io
 import itertools
 
 from pcapng import strictness as strictness
 from pcapng.constants import link_types
+from pcapng.constants.block_types import BLK_DECRYPTION_SECRETS
 from pcapng.structs import (
     IntField,
     ListField,
@@ -38,6 +40,11 @@ class Block(object):
 
     schema = []
     readonly_fields = set()
+    # Export/security classification. ``safe`` blocks may be copied by the
+    # outbound policy; ``secret`` blocks are quarantined by default. Unknown
+    # block classes are treated as review-required by the exporter.
+    security_classification = "safe"
+    export_action = "copy"
     __slots__ = [
         # These are in addition to the above two properties
         "magic_number",
@@ -137,6 +144,14 @@ class Block(object):
                 value = "<{0} (repr failed)>".format(type(value).__name__)
             args.append("{0}={1}".format(name, value))
         return "<{0} {1}>".format(self.__class__.__name__, " ".join(args))
+
+    @property
+    def is_secret(self):
+        return self.security_classification == "secret"
+
+    @property
+    def is_restricted(self):
+        return self.security_classification != "safe"
 
 
 class SectionMemberBlock(Block):
@@ -659,6 +674,93 @@ class InterfaceStatistics(
     ]
 
 
+@register_block
+class DecryptionSecrets(SectionMemberBlock):
+    """
+    Decryption Secrets Block (DSB), block type ``0x0000000A``.
+
+    A DSB carries opaque key material, such as a TLS key log. The secrets are
+    deliberately kept opaque: the library exposes them as bytes so callers can
+    quarantine or process them, but no ``repr()``/audit representation ever
+    includes the secret payload.
+    """
+
+    magic_number = BLK_DECRYPTION_SECRETS
+    security_classification = "secret"
+    export_action = "quarantine"
+    __slots__ = []
+    schema = [
+        ("secrets_type", IntField(32, False), 0),
+        ("secrets_length", IntField(32, False), 0),
+        ("secrets_data", PacketBytes("secrets_length"), b""),
+        ("options", OptionsField([]), None),
+    ]
+
+    def __init__(self, section, **kwargs):
+        # Keep the length field consistent when constructing a block from
+        # Python; files always contain the length explicitly.
+        if "secret_data" in kwargs and "secrets_data" not in kwargs:
+            kwargs["secrets_data"] = kwargs.pop("secret_data")
+        if "secret_type" in kwargs and "secrets_type" not in kwargs:
+            kwargs["secrets_type"] = kwargs.pop("secret_type")
+        if "raw" not in kwargs and "secrets_data" in kwargs:
+            kwargs.setdefault("secrets_length", len(kwargs["secrets_data"]))
+        super(DecryptionSecrets, self).__init__(section, **kwargs)
+
+    @property
+    def secret_type(self):
+        """Alias for ``secrets_type`` used by several pcapng tools."""
+        return self.secrets_type
+
+    @property
+    def secret_data(self):
+        """Alias for ``secrets_data`` used by several pcapng tools."""
+        return self.secrets_data
+
+    @property
+    def data(self):
+        return self.secrets_data
+
+    @property
+    def secret_length(self):
+        return self.secrets_length
+
+    @property
+    def secrets_type_name(self):
+        return SECRET_TYPE_NAMES.get(self.secrets_type, "unknown")
+
+    @property
+    def is_secret(self):
+        return True
+
+    def __repr__(self):
+        # Never include secrets_data in a repr: reprs commonly end up in
+        # logs and public audit output.
+        return (
+            "<{name} secrets_type=0x{stype:08X} ({sname}) "
+            "secrets_length={length} option_names={options}>"
+        ).format(
+            name=self.__class__.__name__,
+            stype=self.secrets_type,
+            sname=self.secrets_type_name,
+            length=self.secrets_length,
+            options=sorted(str(name) for name in self.options),
+        )
+
+
+# Common name variants used by other pcapng implementations / tools.
+DecryptionSecretsBlock = DecryptionSecrets
+DSB = DecryptionSecrets
+
+
+# Known DSB secret types (pcapng registry / common producers). Names are public
+# metadata; no key contents are stored here.
+SECRET_TYPE_NAMES = {
+    0x544C534B: "TLS Key Log",  # "TLSK"
+    0x5747494B: "WireGuard Key Log",  # "WGIK"
+}
+
+
 class UnknownBlock(Block):
     """
     Class used to represent an unknown block.
@@ -667,11 +769,25 @@ class UnknownBlock(Block):
     processing.
     """
 
-    __slots__ = ["block_type", "data"]
+    security_classification = "unknown"
+    export_action = "review"
+    __slots__ = ["block_type", "data", "section", "endianness"]
 
-    def __init__(self, block_type, data):
+    def __init__(self, block_type, data, section=None, endianness="="):
+        self._decoded = {}
         self.block_type = block_type
         self.data = data
+        self.section = section
+        self.endianness = endianness
+
+    @property
+    def is_restricted(self):
+        return True
 
     def __repr__(self):
-        return "UnknownBlock(0x{0:08X}, {1!r})".format(self.block_type, self.data)
+        # Unknown blocks may themselves carry key material. Do not put their
+        # payload into logs/audit reprs; expose a length/fingerprint instead.
+        fingerprint = hashlib.sha256(bytes(self.data)).hexdigest()
+        return "UnknownBlock(0x{0:08X}, length={1}, sha256={2})".format(
+            self.block_type, len(self.data), fingerprint
+        )
