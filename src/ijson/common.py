@@ -7,6 +7,17 @@ import io
 import warnings
 
 from ijson import compat, utils, utils35
+from ijson.paths import (
+    Index,
+    Key,
+    LocationEvidence,
+    Member,
+    Path,
+    StructuredParser,
+    coerce_path,
+    display_prefix,
+    matches,
+)
 
 
 class JSONError(Exception):
@@ -89,6 +100,62 @@ def parse_basecoro(target):
         else: # any scalar value
             prefix = '.'.join(path)
         target.send((prefix, event, value))
+
+
+def _emit_evidence(sink, record):
+    if sink is None:
+        return
+    if callable(sink):
+        sink(record)
+    elif hasattr(sink, 'append'):
+        sink.append(record)
+    elif hasattr(sink, 'send'):
+        sink.send(record)
+    else:
+        raise TypeError('evidence sink must be callable or appendable')
+
+
+def _safe_match(path, current, allow_display):
+    if allow_display and not path.is_structured:
+        return current.display_prefix == path.display_prefix
+    return matches(path, current)
+
+
+@utils.coroutine
+def structured_parse_basecoro(target, evidence=None):
+    '''
+    A coroutine dispatching ``(path, event, value)`` tuples where ``path`` is
+    a :class:`ijson.paths.Path` rather than a display-prefix string.
+
+    Unlike display prefixes, structured paths keep map keys, array indices and
+    members distinct, so a key containing ``.`` or named ``item`` cannot be
+    confused with nesting or an array element.
+    '''
+    parser = StructuredParser()
+    while True:
+        event, value = (yield)
+        path, event, value = parser.process(event, value)
+        if evidence is not None:
+            _emit_evidence(evidence, LocationEvidence(
+                path, path.display_prefix, event, value, None
+            ))
+        target.send((path, event, value))
+
+
+@utils.coroutine
+def located_parse_basecoro(target, evidence=None):
+    '''Like :func:`structured_parse_basecoro`, but also keeps the display
+    prefix for compatibility.  Events are ``(prefix, path, event, value)``
+    tuples; only ``path`` is suitable for authorization decisions.'''
+    parser = StructuredParser()
+    while True:
+        event, value = (yield)
+        path, event, value = parser.process(event, value)
+        if evidence is not None:
+            _emit_evidence(evidence, LocationEvidence(
+                path, path.display_prefix, event, value, None
+            ))
+        target.send((path.display_prefix, path, event, value))
 
 
 class ObjectBuilder:
@@ -199,6 +266,87 @@ def kvitems_basecoro(target, prefix, map_type=None):
             target.send((key, builder.value))
 
 
+@utils.coroutine
+def items_safe_basecoro(target, path, map_type=None, evidence=None,
+                        allow_display=False):
+    '''
+    Like :func:`items_basecoro`, but selects using a structured
+    :class:`~ijson.paths.Path` instead of a display prefix.
+
+    Only events whose concrete structured location matches ``path`` exactly
+    (or through an explicitly supplied member wildcard) are projected.
+    '''
+    path = coerce_path(path, allow_display=allow_display,
+                       what='authorization path')
+    while True:
+        current, event, value = (yield)
+        matched = _safe_match(path, current, allow_display)
+        _emit_evidence(evidence, LocationEvidence(
+            current, current.display_prefix, event, value, matched
+        ))
+        if matched:
+            if event in ('start_map', 'start_array'):
+                object_depth = 1
+                builder = ObjectBuilder(map_type=map_type)
+                while object_depth:
+                    builder.event(event, value)
+                    current, event, value = (yield)
+                    if event in ('start_map', 'start_array'):
+                        object_depth += 1
+                    elif event in ('end_map', 'end_array'):
+                        object_depth -= 1
+                    _emit_evidence(evidence, LocationEvidence(
+                        current, current.display_prefix, event, value,
+                        _safe_match(path, current, allow_display)
+                    ))
+                target.send(builder.value)
+            else:
+                target.send(value)
+
+
+@utils.coroutine
+def kvitems_safe_basecoro(target, path, map_type=None, evidence=None,
+                          allow_display=False):
+    '''
+    Like :func:`kvitems_basecoro`, but uses the same structured-location
+    matching rule as :func:`items_safe_basecoro`.
+    '''
+    path = coerce_path(path, allow_display=allow_display,
+                       what='authorization path')
+    while True:
+        current, event, value = (yield)
+        matched = _safe_match(path, current, allow_display)
+        _emit_evidence(evidence, LocationEvidence(
+            current, current.display_prefix, event, value, matched
+        ))
+        while matched and event == 'map_key':
+            object_depth = 0
+            key = value
+            builder = ObjectBuilder(map_type=map_type)
+            current, event, value = (yield)
+            if event == 'start_map':
+                object_depth += 1
+            _emit_evidence(evidence, LocationEvidence(
+                current, current.display_prefix, event, value,
+                _safe_match(path, current, allow_display)
+            ))
+            while (
+                (event != 'map_key' or object_depth != 0) and
+                (event != 'end_map' or object_depth != -1)):
+                builder.event(event, value)
+                current, event, value = (yield)
+                if event == 'start_map':
+                    object_depth += 1
+                elif event == 'end_map':
+                    object_depth -= 1
+                _emit_evidence(evidence, LocationEvidence(
+                    current, current.display_prefix, event, value,
+                    _safe_match(path, current, allow_display)
+                ))
+            target.send((key, builder.value))
+            matched = _safe_match(path, current, allow_display)
+
+
 def integer_or_decimal(str_value):
     '''
     Converts string with a numeric value into an int or a Decimal.
@@ -244,6 +392,20 @@ def _parse_pipeline(backend, config):
     )
 
 
+def _structured_parse_pipeline(backend, config, evidence=None):
+    return (
+        (backend['structured_parse_basecoro'], (), {'evidence': evidence}),
+        (backend['basic_parse_basecoro'], [], config)
+    )
+
+
+def _located_parse_pipeline(backend, config, evidence=None):
+    return (
+        (backend['located_parse_basecoro'], (), {'evidence': evidence}),
+        (backend['basic_parse_basecoro'], [], config)
+    )
+
+
 def _items_pipeline(backend, prefix, map_type, config):
     return (
         (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
@@ -260,6 +422,32 @@ def _kvitems_pipeline(backend, prefix, map_type, config):
     )
 
 
+def _items_safe_pipeline(backend, path, map_type, config, evidence=None,
+                         allow_display=False):
+    return (
+        (backend['items_safe_basecoro'], (path,), {
+            'map_type': map_type,
+            'evidence': evidence,
+            'allow_display': allow_display,
+        }),
+        (backend['structured_parse_basecoro'], (), {}),
+        (backend['basic_parse_basecoro'], [], config)
+    )
+
+
+def _kvitems_safe_pipeline(backend, path, map_type, config, evidence=None,
+                           allow_display=False):
+    return (
+        (backend['kvitems_safe_basecoro'], (path,), {
+            'map_type': map_type,
+            'evidence': evidence,
+            'allow_display': allow_display,
+        }),
+        (backend['structured_parse_basecoro'], (), {}),
+        (backend['basic_parse_basecoro'], [], config)
+    )
+
+
 def _make_basic_parse_coro(backend):
     def basic_parse_coro(target, **config):
         return utils.chain(
@@ -270,12 +458,35 @@ def _make_basic_parse_coro(backend):
 
 
 def _make_parse_coro(backend):
-    def parse_coro(target, **config):
+    def parse_coro(target, structured=False, evidence=None, **config):
+        if structured:
+            return utils.chain(
+                target,
+                *_structured_parse_pipeline(backend, config, evidence)
+            )
         return utils.chain(
             target,
             *_parse_pipeline(backend, config)
         )
     return parse_coro
+
+
+def _make_structured_parse_coro(backend):
+    def structured_parse_coro(target, evidence=None, **config):
+        return utils.chain(
+            target,
+            *_structured_parse_pipeline(backend, config, evidence)
+        )
+    return structured_parse_coro
+
+
+def _make_located_parse_coro(backend):
+    def located_parse_coro(target, evidence=None, **config):
+        return utils.chain(
+            target,
+            *_located_parse_pipeline(backend, config, evidence)
+        )
+    return located_parse_coro
 
 
 def _make_items_coro(backend):
@@ -294,6 +505,30 @@ def _make_kvitems_coro(backend):
             *_kvitems_pipeline(backend, prefix, map_type, config)
         )
     return kvitems_coro
+
+
+def _make_items_safe_coro(backend):
+    def items_safe_coro(target, path, map_type=None, evidence=None,
+                        allow_display=False, **config):
+        return utils.chain(
+            target,
+            *_items_safe_pipeline(
+                backend, path, map_type, config, evidence, allow_display
+            )
+        )
+    return items_safe_coro
+
+
+def _make_kvitems_safe_coro(backend):
+    def kvitems_safe_coro(target, path, map_type=None, evidence=None,
+                          allow_display=False, **config):
+        return utils.chain(
+            target,
+            *_kvitems_safe_pipeline(
+                backend, path, map_type, config, evidence, allow_display
+            )
+        )
+    return kvitems_safe_coro
 
 
 def is_awaitablefunction(func):
@@ -330,6 +565,20 @@ def _get_source(source):
     return source
 
 
+_PATH_ALIASES = (
+    'safe_path', 'authorized_path', 'allowed_path', 'structured_path',
+)
+
+
+def _path_alias(path, config):
+    if path is None:
+        for alias in _PATH_ALIASES:
+            if alias in config:
+                path = config.pop(alias)
+                break
+    return path
+
+
 def _make_basic_parse_gen(backend):
     def basic_parse_gen(file_obj, buf_size=64*1024, **config):
         return utils.coros2gen(
@@ -340,12 +589,38 @@ def _make_basic_parse_gen(backend):
 
 
 def _make_parse_gen(backend):
-    def parse_gen(file_obj, buf_size=64*1024, **config):
+    def parse_gen(file_obj, buf_size=64*1024, structured=False,
+                  evidence=None, **config):
+        if structured:
+            return utils.coros2gen(
+                file_source(file_obj, buf_size=buf_size),
+                *_structured_parse_pipeline(backend, config, evidence)
+            )
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_parse_pipeline(backend, config)
         )
     return parse_gen
+
+
+def _make_structured_parse_gen(backend):
+    def structured_parse_gen(file_obj, buf_size=64*1024, evidence=None,
+                             **config):
+        return utils.coros2gen(
+            file_source(file_obj, buf_size=buf_size),
+            *_structured_parse_pipeline(backend, config, evidence)
+        )
+    return structured_parse_gen
+
+
+def _make_located_parse_gen(backend):
+    def located_parse_gen(file_obj, buf_size=64*1024, evidence=None,
+                          **config):
+        return utils.coros2gen(
+            file_source(file_obj, buf_size=buf_size),
+            *_located_parse_pipeline(backend, config, evidence)
+        )
+    return located_parse_gen
 
 
 def _make_items_gen(backend):
@@ -366,6 +641,30 @@ def _make_kvitems_gen(backend):
     return kvitems_gen
 
 
+def _make_items_safe_gen(backend):
+    def items_safe_gen(file_obj, path, map_type=None, buf_size=64*1024,
+                       evidence=None, allow_display=False, **config):
+        return utils.coros2gen(
+            file_source(file_obj, buf_size=buf_size),
+            *_items_safe_pipeline(
+                backend, path, map_type, config, evidence, allow_display
+            )
+        )
+    return items_safe_gen
+
+
+def _make_kvitems_safe_gen(backend):
+    def kvitems_safe_gen(file_obj, path, map_type=None, buf_size=64*1024,
+                         evidence=None, allow_display=False, **config):
+        return utils.coros2gen(
+            file_source(file_obj, buf_size=buf_size),
+            *_kvitems_safe_pipeline(
+                backend, path, map_type, config, evidence, allow_display
+            )
+        )
+    return kvitems_safe_gen
+
+
 def _make_basic_parse(backend):
     def basic_parse(source, buf_size=64*1024, **config):
         source = _get_source(source)
@@ -382,8 +681,24 @@ def _make_basic_parse(backend):
 
 
 def _make_parse(backend):
-    def parse(source, buf_size=64*1024, **config):
+    def parse(source, buf_size=64*1024, structured=False, evidence=None,
+              **config):
         source = _get_source(source)
+        if structured:
+            if is_async_file(source):
+                return backend['structured_parse_async'](
+                    source, buf_size=buf_size, evidence=evidence, **config
+                )
+            elif is_file(source):
+                return backend['structured_parse_gen'](
+                    source, buf_size=buf_size, evidence=evidence, **config
+                )
+            elif is_iterable(source):
+                return utils.coros2gen(source,
+                    (backend['structured_parse_basecoro'], (),
+                     {'evidence': evidence})
+                )
+            raise ValueError("Unknown source type: %r" % type(source))
         if is_async_file(source):
             return backend['parse_async'](
                 source, buf_size=buf_size, **config
@@ -401,7 +716,23 @@ def _make_parse(backend):
 
 
 def _make_items(backend):
-    def items(source, prefix, map_type=None, buf_size=64*1024, **config):
+    def items(source, prefix=None, map_type=None, buf_size=64*1024, *,
+              path=None, safe=False, evidence=None, allow_display=False,
+              **config):
+        path = _path_alias(path, config)
+        structured_prefix = isinstance(prefix, (Key, Index, Member, Path))
+        if path is not None or safe or (
+            prefix is not None and
+            (structured_prefix or not isinstance(prefix, str))
+        ):
+            if path is None:
+                path = prefix
+            return backend['items_safe'](
+                source, path, map_type=map_type, buf_size=buf_size,
+                evidence=evidence, allow_display=allow_display, **config
+            )
+        if prefix is None:
+            prefix = ''
         source = _get_source(source)
         if is_async_file(source):
             return backend['items_async'](
@@ -420,7 +751,23 @@ def _make_items(backend):
 
 
 def _make_kvitems(backend):
-    def kvitems(source, prefix, map_type=None, buf_size=64*1024, **config):
+    def kvitems(source, prefix=None, map_type=None, buf_size=64*1024, *,
+                path=None, safe=False, evidence=None, allow_display=False,
+                **config):
+        path = _path_alias(path, config)
+        structured_prefix = isinstance(prefix, (Key, Index, Member, Path))
+        if path is not None or safe or (
+            prefix is not None and
+            (structured_prefix or not isinstance(prefix, str))
+        ):
+            if path is None:
+                path = prefix
+            return backend['kvitems_safe'](
+                source, path, map_type=map_type, buf_size=buf_size,
+                evidence=evidence, allow_display=allow_display, **config
+            )
+        if prefix is None:
+            prefix = ''
         source = _get_source(source)
         if is_async_file(source):
             return backend['kvitems_async'](
@@ -436,6 +783,120 @@ def _make_kvitems(backend):
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return kvitems
+
+
+def _structured_events(source):
+    '''Normalize basic or structured parse events into structured events.'''
+    parser = StructuredParser()
+    for item in source:
+        if len(item) == 2:
+            event, value = item
+            path, event, value = parser.process(event, value)
+            yield path, event, value
+        elif len(item) == 3:
+            path, event, value = item
+            if not isinstance(path, Path):
+                raise ValueError(
+                    'safe selectors need structured paths or basic parse '
+                    'events, not display-prefix events'
+                )
+            yield path, event, value
+        else:
+            raise ValueError('parse events must have 2 or 3 elements')
+
+
+def _make_structured_parse(backend):
+    def structured_parse(source, buf_size=64*1024, evidence=None, **config):
+        source = _get_source(source)
+        if is_async_file(source):
+            return backend['structured_parse_async'](
+                source, buf_size=buf_size, evidence=evidence, **config
+            )
+        elif is_file(source):
+            return backend['structured_parse_gen'](
+                source, buf_size=buf_size, evidence=evidence, **config
+            )
+        elif is_iterable(source):
+            return utils.coros2gen(source,
+                (backend['structured_parse_basecoro'], (),
+                 {'evidence': evidence})
+            )
+        raise ValueError("Unknown source type: %r" % type(source))
+    return structured_parse
+
+
+def _make_located_parse(backend):
+    def located_parse(source, buf_size=64*1024, evidence=None, **config):
+        source = _get_source(source)
+        if is_async_file(source):
+            return backend['located_parse_async'](
+                source, buf_size=buf_size, evidence=evidence, **config
+            )
+        elif is_file(source):
+            return backend['located_parse_gen'](
+                source, buf_size=buf_size, evidence=evidence, **config
+            )
+        elif is_iterable(source):
+            return utils.coros2gen(source,
+                (backend['located_parse_basecoro'], (),
+                 {'evidence': evidence})
+            )
+        raise ValueError("Unknown source type: %r" % type(source))
+    return located_parse
+
+
+def _make_items_safe(backend):
+    def items_safe(source, path=None, map_type=None, buf_size=64*1024,
+                   evidence=None, allow_display=False, **config):
+        path = _path_alias(path, config)
+        source = _get_source(source)
+        if is_async_file(source):
+            return backend['items_safe_async'](
+                source, path, map_type=map_type, buf_size=buf_size,
+                evidence=evidence, allow_display=allow_display, **config
+            )
+        elif is_file(source):
+            return backend['items_safe_gen'](
+                source, path, map_type=map_type, buf_size=buf_size,
+                evidence=evidence, allow_display=allow_display, **config
+            )
+        elif is_iterable(source):
+            return utils.coros2gen(_structured_events(source),
+                (backend['items_safe_basecoro'], (path,), {
+                    'map_type': map_type,
+                    'evidence': evidence,
+                    'allow_display': allow_display,
+                })
+            )
+        raise ValueError("Unknown source type: %r" % type(source))
+    return items_safe
+
+
+def _make_kvitems_safe(backend):
+    def kvitems_safe(source, path=None, map_type=None, buf_size=64*1024,
+                     evidence=None, allow_display=False, **config):
+        path = _path_alias(path, config)
+        source = _get_source(source)
+        if is_async_file(source):
+            return backend['kvitems_safe_async'](
+                source, path, map_type=map_type, buf_size=buf_size,
+                evidence=evidence, allow_display=allow_display, **config
+            )
+        elif is_file(source):
+            return backend['kvitems_safe_gen'](
+                source, path, map_type=map_type, buf_size=buf_size,
+                evidence=evidence, allow_display=allow_display, **config
+            )
+        elif is_iterable(source):
+            return utils.coros2gen(_structured_events(source),
+                (backend['kvitems_safe_basecoro'], (path,), {
+                    'map_type': map_type,
+                    'evidence': evidence,
+                    'allow_display': allow_display,
+                })
+            )
+        raise ValueError("Unknown source type: %r" % type(source))
+    return kvitems_safe
 
 
 _common_functions_warn = '''
@@ -503,7 +964,11 @@ def enrich_backend(backend, **capabilities_overrides):
     backend['capabilities'] = capabilities
     backend['backend'] = backend['__name__'].split('.')[-1]
     backend['backend_name'] = backend['backend']
-    for name in ('basic_parse', 'parse', 'items', 'kvitems'):
+    for name in (
+        'basic_parse', 'parse', 'items', 'kvitems',
+        'structured_parse', 'items_safe', 'kvitems_safe',
+        'located_parse',
+    ):
         basecoro_name = name + '_basecoro'
         if basecoro_name not in backend:
             backend[basecoro_name] = globals()[basecoro_name]
@@ -521,3 +986,23 @@ def enrich_backend(backend, **capabilities_overrides):
             backend[async_name] = factory(backend)
         factory = globals()['_make_' + name]
         backend[name] = factory(backend)
+
+    aliases = {
+        'parse_structured': 'structured_parse',
+        'parse_paths': 'structured_parse',
+        'parse_with_paths': 'structured_parse',
+        'parse_located': 'located_parse',
+        'parse_with_locations': 'located_parse',
+        'parse_locations': 'located_parse',
+        'safe_items': 'items_safe',
+        'safe_kvitems': 'kvitems_safe',
+        'items_structured': 'items_safe',
+        'kvitems_structured': 'kvitems_safe',
+    }
+    suffixes = ('', '_coro', '_gen', '_async')
+    for alias, target in aliases.items():
+        for suffix in suffixes:
+            alias_name = alias + suffix
+            target_name = target + suffix
+            if alias_name not in backend and target_name in backend:
+                backend[alias_name] = backend[target_name]

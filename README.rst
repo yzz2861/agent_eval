@@ -458,6 +458,55 @@ the prefix works as the selection
 for which objects should be automatically built and returned by ijson.
 
 
+Structured paths and safe selection
+===================================
+
+Display prefixes are intentionally human-readable and are therefore lossy.
+For example, both ``{"a.b": 1}`` and ``{"a": {"b": 1}}`` produce the
+prefix ``a.b``, and a member literally called ``item`` is indistinguishable
+from an array index.  Use structured paths whenever a location must be
+selected unambiguously (in particular, never use a display prefix as an
+authorization decision).
+
+A structured path is a sequence of three kinds of component:
+
+- ``Key(name)`` selects an exact object member name (dots and empty names
+  included).
+- ``Index(number)`` selects an exact zero-based array index.
+- ``Member()`` (also available as ``MEMBER`` or ``'*'`` in a path) matches any
+  one object member; it never matches an array index.
+
+Paths can be built with explicit components or the helpers on ``Path``::
+
+  from ijson import Path
+
+  path = Path.key('a.b').index(0).key('')
+  path = Path(('key', 'a.b'), ('index', 0), ('key', ''))
+  path = Path('a.b', 0, '')
+
+``ijson.structured_parse`` yields ``(path, event, value)`` tuples whose first
+element is such a ``Path``.  The existing ``ijson.parse`` still yields the
+legacy display prefix; ``ijson.parse(source, structured=True)`` is an alias
+for ``structured_parse``.
+
+``ijson.items_safe`` and ``ijson.kvitems_safe`` select using the same
+structured matching rule, including member wildcards.  They also have the
+same ``*_coro``, ``*_gen`` and ``*_async`` variants as the regular entry
+points.  Strings and display-derived ``Path.from_display(...)`` objects are
+rejected by safe selectors::
+
+  list(ijson.items_safe(data, Path.key('a.b').key('secret')))
+  list(ijson.kvitems_safe(data, Path.key('a').key('b')))
+
+Pass an appendable/callable ``evidence`` sink to retain a location record for
+*every* parsed event.  Each record is a mapping with ``path`` (a ``Path``),
+``display_prefix``, ``event``, ``value`` and ``matched`` fields::
+
+  evidence = []
+  list(ijson.items_safe(data, path, evidence=evidence))
+  assert all(record['path'] for record in evidence)
+
+
 Backends
 ========
 

@@ -71,11 +71,32 @@ def _make_basic_parse_async(backend):
     return basic_parse_async
 
 def _make_parse_async(backend):
-    def parse_async(f, buf_size=64*1024, **config):
+    def parse_async(f, buf_size=64*1024, structured=False, evidence=None,
+                    **config):
+        if structured:
+            return async_iterable(f, buf_size,
+                *common._structured_parse_pipeline(backend, config, evidence)
+            )
         return async_iterable(f, buf_size,
             *common._parse_pipeline(backend, config)
         )
     return parse_async
+
+
+def _make_structured_parse_async(backend):
+    def structured_parse_async(f, buf_size=64*1024, evidence=None, **config):
+        return async_iterable(f, buf_size,
+            *common._structured_parse_pipeline(backend, config, evidence)
+        )
+    return structured_parse_async
+
+
+def _make_located_parse_async(backend):
+    def located_parse_async(f, buf_size=64*1024, evidence=None, **config):
+        return async_iterable(f, buf_size,
+            *common._located_parse_pipeline(backend, config, evidence)
+        )
+    return located_parse_async
 
 def _make_items_async(backend):
     def items_async(f, prefix, map_type=None, buf_size=64*1024, **config):
@@ -90,3 +111,25 @@ def _make_kvitems_async(backend):
             *common._kvitems_pipeline(backend, prefix, map_type, config)
         )
     return kvitems_async
+
+
+def _make_items_safe_async(backend):
+    def items_safe_async(f, path, map_type=None, buf_size=64*1024,
+                         evidence=None, allow_display=False, **config):
+        return async_iterable(f, buf_size,
+            *common._items_safe_pipeline(
+                backend, path, map_type, config, evidence, allow_display
+            )
+        )
+    return items_safe_async
+
+
+def _make_kvitems_safe_async(backend):
+    def kvitems_safe_async(f, path, map_type=None, buf_size=64*1024,
+                           evidence=None, allow_display=False, **config):
+        return async_iterable(f, buf_size,
+            *common._kvitems_safe_pipeline(
+                backend, path, map_type, config, evidence, allow_display
+            )
+        )
+    return kvitems_safe_async

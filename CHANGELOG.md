@@ -2,6 +2,14 @@
 
 ## Development
 
+* Added structured paths (`ijson.Path`, `Key`, `Index`, `Member`) and the
+  `structured_parse`/`located_parse` entry points.  These distinguish map keys
+  containing dots, keys named `item`, empty keys and array indices without
+  relying on the lossy display prefix.
+* Added `items_safe` and `kvitems_safe` (including coroutine, generator and
+  async variants).  They use one structured-location matching rule, reject
+  display prefixes for authorization, support member wildcards, and can keep a
+  per-event location-evidence log.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).
