@@ -94,6 +94,8 @@ class SQLite3:
         self.wal = None
         self.checkpoint = None
 
+        # Rewind before reading the header, the file-like object may be shared with another instance
+        self.fh.seek(0)
         self.header = c_sqlite3.header(self.fh)
         if self.header.magic != SQLITE3_HEADER_MAGIC:
             raise InvalidDatabase("Invalid header magic")

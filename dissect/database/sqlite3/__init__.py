@@ -8,6 +8,11 @@ from dissect.database.sqlite3.exception import (
     NoCellData,
     NoWriteAheadLog,
 )
+from dissect.database.sqlite3.reachability import (
+    ReachabilityReport,
+    analyze_reachability,
+    analyze_snapshots,
+)
 from dissect.database.sqlite3.sqlite3 import WAL, Column, Row, SQLite3, Table
 
 __all__ = [
@@ -19,7 +24,10 @@ __all__ = [
     "InvalidSQL",
     "NoCellData",
     "NoWriteAheadLog",
+    "ReachabilityReport",
     "Row",
     "SQLite3",
     "Table",
+    "analyze_reachability",
+    "analyze_snapshots",
 ]
