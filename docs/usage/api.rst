@@ -122,6 +122,15 @@ helper modules
 ++++++++++++++
 
   * ``PrintCollector``
+  * ``ResultBoundary``
+
+result boundary
++++++++++++++++
+
+``ResultBoundary`` optionally tracks lazy results returned by restricted code.
+It records the exact result type and the consumption phase which owns the
+result.  See :ref:`result_boundary` for a lifecycle example and the rules for
+closing, partial consumption and host switching.
 
 
 RestrictingNodeTransformer

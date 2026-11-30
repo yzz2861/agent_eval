@@ -19,6 +19,8 @@ import typing
 
 from RestrictedPython._types import cast_not_none
 from RestrictedPython.compile import compile_restricted_eval
+from RestrictedPython.Results import ConsumptionPhase
+from RestrictedPython.Results import ResultBoundary
 
 
 nltosp = str.maketrans('\r\n', '  ')
@@ -59,17 +61,26 @@ class RestrictionCapableEval:
     # Names used by the expression
     used: tuple[str, ...] | None = None
 
-    def __init__(self, expr: str):
+    # Optional boundary applied to results of :meth:`eval`.
+    result_boundary: ResultBoundary | None = None
+
+    def __init__(
+            self,
+            expr: str,
+            result_boundary: ResultBoundary | None = None):
         """Create a restricted expression
 
         where:
 
           expr -- a string containing the expression to be evaluated.
+          result_boundary -- an optional :class:`ResultBoundary` used to
+              register lazily consumable results.
         """
         expr = expr.strip()
         self.__name__ = expr
         expr = expr.translate(nltosp)
         self.expr = expr
+        self.result_boundary = result_boundary
         # Catch syntax errors.
         self.prepUnrestrictedCode()
 
@@ -103,8 +114,9 @@ class RestrictionCapableEval:
             self.ucode = co
 
     def eval(self,
-             mapping: collections.abc.Mapping[str,
-                                              typing.Any]) -> typing.Any:
+             mapping: collections.abc.Mapping[str, typing.Any],
+             result_boundary: ResultBoundary | None = None,
+             result_scope: ConsumptionPhase | None = None) -> typing.Any:
         # This default implementation is probably not very useful. :-(
         # This is meant to be overridden.
         self.prepRestrictedCode()
@@ -121,7 +133,22 @@ class RestrictionCapableEval:
             if (name not in global_scope) and (name in mapping):
                 global_scope[name] = mapping[name]
 
-        return eval(cast_not_none(self.rcode), global_scope)
+        result = eval(cast_not_none(self.rcode), global_scope)
+        boundary = result_boundary
+        if boundary is None:
+            boundary = self.result_boundary
+        if boundary is None:
+            return result
+        return boundary.register_result(result, scope=result_scope)
 
-    def __call__(self, **kw: typing.Any) -> typing.Any:
-        return self.eval(kw)
+    def __call__(
+            self,
+            *,
+            result_boundary: ResultBoundary | None = None,
+            result_scope: ConsumptionPhase | None = None,
+            **kw: typing.Any) -> typing.Any:
+        if result_boundary is None and result_scope is None:
+            return self.eval(kw)
+        return self.eval(kw,
+                         result_boundary=result_boundary,
+                         result_scope=result_scope)

@@ -35,6 +35,19 @@ from RestrictedPython.Utilities import utility_builtins  # isort:skip
 from RestrictedPython.PrintCollector import PrintCollector  # isort:skip
 from RestrictedPython.compile import CompileResult  # isort:skip
 
+# Optional boundary for lazily consumed results
+from RestrictedPython.Results import AuthorizationScope  # isort:skip
+from RestrictedPython.Results import ConsumptionPhase  # isort:skip
+from RestrictedPython.Results import ConsumptionPhaseError  # isort:skip
+from RestrictedPython.Results import HostMismatchError  # isort:skip
+from RestrictedPython.Results import LazyResult  # isort:skip
+from RestrictedPython.Results import Phase  # isort:skip
+from RestrictedPython.Results import ResultBoundary  # isort:skip
+from RestrictedPython.Results import ResultBoundaryClosed  # isort:skip
+from RestrictedPython.Results import ResultBoundaryError  # isort:skip
+from RestrictedPython.Results import ResultHandle  # isort:skip
+from RestrictedPython.Results import UnsupportedResultType  # isort:skip
+
 # Policy
 from RestrictedPython.transformer import RestrictingNodeTransformer  # isort:skip
 

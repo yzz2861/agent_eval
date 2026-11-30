@@ -1,6 +1,9 @@
 import pytest
 
 from RestrictedPython.Eval import RestrictionCapableEval
+from RestrictedPython.Results import HostMismatchError
+from RestrictedPython.Results import LazyResult
+from RestrictedPython.Results import ResultBoundary
 
 
 exp = """
@@ -102,3 +105,60 @@ def test_Eval__RestictionCapableEval__eval__2():
     ob = RestrictionCapableEval("[item for item in (1, 2)]")
     result = ob.eval({})
     assert result == [1, 2]
+
+
+def test_eval_with_result_boundary_returns_lazy_handle():
+    calls = []
+    ob = RestrictionCapableEval("(mark(item) for item in values)")
+    boundary = ResultBoundary()
+
+    result = ob.eval(
+        {'values': [1, 2], 'mark': lambda item: calls.append(item) or item},
+        result_boundary=boundary,
+    )
+
+    assert isinstance(result, LazyResult)
+    assert calls == []
+    assert boundary.next(result) == 1
+    assert calls == [1]
+    assert boundary.next(result) == 2
+    assert calls == [1, 2]
+    with pytest.raises(StopIteration):
+        boundary.next(result)
+
+
+def test_eval_non_lazy_result_passes_through_boundary():
+    ob = RestrictionCapableEval('1 + 1')
+    boundary = ResultBoundary()
+
+    assert ob.eval({}, result_boundary=boundary) == 2
+
+
+def test_eval_uses_configured_result_boundary():
+    boundary = ResultBoundary()
+    ob = RestrictionCapableEval(
+        '(item for item in values)', result_boundary=boundary)
+
+    result = ob.eval({'values': [1, 2]})
+    assert isinstance(result, LazyResult)
+    assert ob(result_boundary=boundary, values=[3]).next() == 3
+
+
+def test_eval_result_boundary_respects_host_switch():
+    boundary = ResultBoundary('first-host')
+    ob = RestrictionCapableEval(
+        '(item for item in values)', result_boundary=boundary)
+    result = ob.eval({'values': [1, 2]})
+
+    boundary.switch_host('second-host')
+    with pytest.raises(HostMismatchError):
+        boundary.next(result)
+
+
+def test_call_keeps_legacy_eval_override_compatible():
+    class LegacyEval(RestrictionCapableEval):
+        def eval(self, mapping):
+            return mapping['value']
+
+    ob = LegacyEval('1')
+    assert ob(value=3) == 3

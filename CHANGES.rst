@@ -4,7 +4,12 @@ Changes
 9.1 (unreleased)
 ----------------
 
-- Nothing changed yet.
+- Add an optional result boundary for host integrations.  A host can register
+  lazily consumable results, tie them to an authorization/consumption phase and
+  advance them only while that phase still owns the result.  Closing, partial
+  consumption and host switching are explicit operations.  Registration uses
+  exact result types, so unregistered objects do not have their iterator or
+  await protocols executed.
 
 
 9.0 (2026-11-04)
