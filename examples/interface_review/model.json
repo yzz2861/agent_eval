@@ -1,0 +1,16 @@
+{
+  "aliases": {
+    "GEN_READ": "read"
+  },
+  "functions": {
+    "read": {
+      "return": "int",
+      "params": [
+        {"name": "in", "type": "const unsigned char *"},
+        {"name": "in_count", "type": "size_t", "length": true, "unit": "elements"},
+        {"name": "out", "type": "unsigned char *"},
+        {"name": "out_count", "type": "size_t", "length": true, "unit": "elements"}
+      ]
+    }
+  }
+}
