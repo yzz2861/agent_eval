@@ -15,6 +15,7 @@ Features
 -  File discovery by extension or MIME type
 -  File discovery by kind (image, video, audio…)
 -  `Pluggable`_: add new custom type matchers
+-  Offline delivery proofs binding type, policy revision and content identity
 -  `Fast`_, even processing large files
 -  Only first 261 bytes representing the max file header is required, so
    you can just `pass a list of bytes`_
@@ -55,6 +56,80 @@ Simple file type checking
 
     if __name__ == '__main__':
         main()
+
+Offline delivery proofs
+^^^^^^^^^^^^^^^^^^^^^^^
+
+An upload service often checks a format in memory before writing it, then
+hands only the storage path to a backend worker.  ``filetype`` can issue a
+JSON-compatible proof that both sides can check offline.  It contains:
+
+- the detected input (MIME type, extension and matcher);
+- the inspected header and full input digests;
+- the detection-policy revision (matcher table, package version and header
+  length);
+- the final content identity that the persisted object must have.
+
+.. code-block:: python
+
+    import filetype
+
+    # Upload stage: decide the format from the in-memory buffer.
+    proof = filetype.issue_proof(upload_bytes)
+    proof.save('proof.json')
+
+    # Persist the same bytes and pass the path to the backend stage.
+    with open(storage_path, 'wb') as fp:
+        fp.write(upload_bytes)
+
+    # Backend stage: re-read the stored object and check all three parts.
+    result = filetype.verify_proof('proof.json', storage_path)
+    if not result:
+        # Any mismatch means the object must be reviewed again.
+        raise filetype.ReviewRequiredError(result)
+
+Backends that process the object themselves should use
+``filetype.read_verified_bytes(proof, path)`` or
+``filetype.open_verified(proof, path)``.  They verify the exact bytes or open
+handle that is returned, avoiding a race between verification and processing.
+
+Type equality is not sufficient by itself.  A proof that only says
+``image/png`` is rejected as ``insufficient`` even when the stored object is a
+PNG.  If the object's bytes are replaced, the full content digest no longer
+matches and verification returns ``content_replaced`` with
+``review_required=True``; the same happens after a matcher-policy revision
+changes (``policy_changed``).
+
+For an acceptance check, create two small samples of the same format::
+
+    proof = filetype.issue_proof(sample_a)
+    assert filetype.verify_proof(proof, sample_a_path)
+    assert not filetype.verify_proof(proof, sample_b_path)
+
+Both samples are correctly detected as the same type, but only sample A has
+the content identity authorized by the proof.  A successful review produces a
+fresh proof and records the invalidated one:
+
+.. code-block:: python
+
+    new_proof = filetype.reaudit(sample_b, previous=proof)
+    assert new_proof['supersedes'] == proof.proof_id
+
+The same flow is available from the command line, without network access::
+
+    python -m filetype.proof issue sample-a.png -o proof.json
+    python -m filetype.proof verify proof.json sample-a.png
+    python -m filetype.proof verify proof.json sample-b.png
+
+``verify`` exits with status 0 only when the type, policy revision and final
+content identity all match.  Pass ``--json`` for a machine-readable report and
+``--key`` to use an optional HMAC-SHA256 shared secret.
+
+By default the proof records the built-in matcher-policy revision and the
+verifier compares it with the currently installed policy.  If an application
+pins its own upload-policy label, pass the same ``policy_revision`` value to
+both ``issue_proof`` and ``verify_proof``; the CLI exposes it as
+``--policy-revision``.
 
 Supported types
 ---------------
