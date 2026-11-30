@@ -1,0 +1,10 @@
+{
+  "LEGACY_AUTH_OK": {
+    "replacement": "1",
+    "origin": "config/team_a.h:14"
+  },
+  "RETRY_LIMIT": {
+    "replacement": "3",
+    "origin": "config/limits_a.h:9"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "LEGACY_AUTH_OK": {
+    "replacement": "1",
+    "origin": "cli:-DLEGACY_AUTH_OK=1"
+  },
+  "RETRY_LIMIT": {
+    "replacement": "3",
+    "origin": "build/limits.mk:3"
+  }
+}
