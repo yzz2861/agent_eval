@@ -118,6 +118,7 @@ IMAGE_TE_SIGNATURE = 0x5A56  # Terse Executables have a 'VZ' signature
 IMAGE_NUMBEROF_DIRECTORY_ENTRIES = 16
 IMAGE_ORDINAL_FLAG = 0x80000000
 IMAGE_ORDINAL_FLAG64 = 0x8000000000000000
+IMAGE_DELAY_IMPORT_ATTRIBUTE_RVA = 0x1
 OPTIONAL_HEADER_MAGIC_PE = 0x10B
 OPTIONAL_HEADER_MAGIC_PE_PLUS = 0x20B
 
@@ -1543,9 +1544,20 @@ class DataContainer:
 class ImportDescData(DataContainer):
     """Holds import descriptor information.
 
-    dll:        name of the imported DLL
-    imports:    list of imported symbols (ImportData instances)
-    struct:     IMAGE_IMPORT_DESCRIPTOR structure
+    dll:                 name of the imported DLL
+    imports:             list of imported symbols (ImportData instances)
+    struct:              IMAGE_IMPORT_DESCRIPTOR structure as declared in the file
+    declared_struct:     alias for struct, kept explicit for VA descriptors
+    effective_struct:    descriptor with addresses normalized to RVAs (delay
+                         imports may declare virtual addresses instead)
+    address_form:        "RVA" or "VA", the form used by the descriptor
+    legacy_address_form: True when the descriptor uses the legacy VA fields
+    load_kind:           "import" for the load-time import table or
+                         "delay-import" for the delay-load table
+    loaded_at_startup:   True only for load-time imports; a delay import is a
+                         declaration that may be resolved later, not proof that
+                         loading already happened
+    descriptor_rva:      RVA of the descriptor itself
     """
 
 
@@ -5725,27 +5737,32 @@ class PE:
             # If the structure is all zeros, we reached the end of the list
             if not import_desc or import_desc.all_zeroes():
                 break
-            contains_addresses = False
+            descriptor_rva = rva
 
-            # Handle old import descriptor that has Virtual Addresses instead of RVAs
-            # This version of import descriptor is created by old Visual Studio versions
-            # (pre 6.0)
-            # Can only be present in 32-bit binaries (no 64-bit compiler existed at the
-            # time)
-            # Sample: e8d3bff0c1a9a6955993f7a441121a2692261421e82fdfadaaded45d3bea9980
-            if (
-                import_desc.grAttrs == 0
-                and self.FILE_HEADER.Machine == MACHINE_TYPE["IMAGE_FILE_MACHINE_I386"]
-            ):
-                import_desc.pBoundIAT = self.normalize_import_va(import_desc.pBoundIAT)
-                import_desc.pIAT = self.normalize_import_va(import_desc.pIAT)
-                import_desc.pINT = self.normalize_import_va(import_desc.pINT)
-                import_desc.pUnloadIAT = self.normalize_import_va(
-                    import_desc.pUnloadIAT
+            # grAttrs bit 0 (dlattrRva) is the normative choice between RVA and
+            # VA fields. Old Visual Studio 6 descriptors leave the bit clear
+            # and store virtual addresses in every address field.
+            address_form = (
+                "RVA"
+                if import_desc.grAttrs & IMAGE_DELAY_IMPORT_ATTRIBUTE_RVA
+                else "VA"
+            )
+            legacy_address_form = address_form == "VA"
+            effective_desc = copy.deepcopy(import_desc)
+
+            if legacy_address_form:
+                # Keep import_desc as the declared descriptor. Parsing uses a
+                # separate copy so the report can still show the original VAs.
+                effective_desc.pBoundIAT = self.normalize_import_va(
+                    effective_desc.pBoundIAT
                 )
-                import_desc.phmod = self.normalize_import_va(import_desc.pUnloadIAT)
-                import_desc.szName = self.normalize_import_va(import_desc.szName)
-                contains_addresses = True
+                effective_desc.pIAT = self.normalize_import_va(effective_desc.pIAT)
+                effective_desc.pINT = self.normalize_import_va(effective_desc.pINT)
+                effective_desc.pUnloadIAT = self.normalize_import_va(
+                    effective_desc.pUnloadIAT
+                )
+                effective_desc.phmod = self.normalize_import_va(effective_desc.phmod)
+                effective_desc.szName = self.normalize_import_va(effective_desc.szName)
 
             rva += import_desc.sizeof()
 
@@ -5753,17 +5770,17 @@ class PE:
             # descriptor we can set a maximum length for the array. Otherwise
             # just set a maximum length of the size of the file
             max_len = len(self.__data__) - file_offset
-            if rva > import_desc.pINT or rva > import_desc.pIAT:
-                max_len = max(rva - import_desc.pINT, rva - import_desc.pIAT)
+            if rva > effective_desc.pINT or rva > effective_desc.pIAT:
+                max_len = max(rva - effective_desc.pINT, rva - effective_desc.pIAT)
 
             import_data = []
             try:
                 import_data = self.parse_imports(
-                    import_desc.pINT,
-                    import_desc.pIAT,
+                    effective_desc.pINT,
+                    effective_desc.pIAT,
                     None,
                     max_len,
-                    contains_addresses,
+                    legacy_address_form,
                 )
             except PEFormatError as excp:
                 self.__warnings.append(
@@ -5788,7 +5805,7 @@ class PE:
                 )
                 break
 
-            dll = self.get_string_at_rva(import_desc.szName, MAX_DLL_LENGTH)
+            dll = self.get_string_at_rva(effective_desc.szName, MAX_DLL_LENGTH)
             if not is_valid_dos_filename(dll):
                 dll = b"*invalid*"
 
@@ -5800,10 +5817,173 @@ class PE:
                             symbol.name = funcname
                             symbol.name_from_ordinal = True
                 import_descs.append(
-                    ImportDescData(struct=import_desc, imports=import_data, dll=dll)
+                    ImportDescData(
+                        struct=import_desc,
+                        declared_struct=import_desc,
+                        effective_struct=effective_desc,
+                        imports=import_data,
+                        dll=dll,
+                        address_form=address_form,
+                        declared_address_form=address_form,
+                        legacy_address_form=legacy_address_form,
+                        load_kind="delay-import",
+                        load_state="delay-load",
+                        loaded=False,
+                        loaded_at_startup=False,
+                        descriptor_rva=descriptor_rva,
+                        descriptor_size=import_desc.sizeof(),
+                    )
                 )
 
         return import_descs
+
+    def get_import_report(self):
+        """Return dependency records from both import directories.
+
+        The report keeps the load-time import table and the delay-load import
+        table as distinct records. A DLL present in both tables therefore
+        produces two identities, and delay-load entries are never reported as
+        already loaded. Each record includes the descriptor exactly as declared
+        in the file and the effective descriptor used for RVA-based parsing.
+        """
+
+        directory_indices = (
+            ("DIRECTORY_ENTRY_IMPORT", "IMAGE_DIRECTORY_ENTRY_IMPORT"),
+            ("DIRECTORY_ENTRY_DELAY_IMPORT", "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"),
+        )
+        missing_directories = [
+            DIRECTORY_ENTRY[directory_name]
+            for attribute_name, directory_name in directory_indices
+            if not hasattr(self, attribute_name)
+        ]
+        if missing_directories:
+            self.parse_data_directories(directories=missing_directories)
+
+        image_base = self.OPTIONAL_HEADER.ImageBase
+        image_range = (image_base, image_base + self.OPTIONAL_HEADER.SizeOfImage)
+        report = []
+
+        for attribute_name, directory_name in directory_indices:
+            modules = getattr(self, attribute_name, None)
+            if not modules:
+                continue
+
+            directory_index = DIRECTORY_ENTRY[directory_name]
+            try:
+                directory = self.OPTIONAL_HEADER.DATA_DIRECTORY[directory_index]
+            except IndexError:
+                directory = None
+
+            for module_index, module in enumerate(modules):
+                descriptor = getattr(module, "struct", None)
+                effective_descriptor = getattr(module, "effective_struct", descriptor)
+                address_form = getattr(module, "address_form", "RVA")
+                default_load_kind = (
+                    "delay-import"
+                    if directory_name == "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"
+                    else "import"
+                )
+                load_kind = getattr(module, "load_kind", default_load_kind)
+                loaded_at_startup = getattr(
+                    module,
+                    "loaded_at_startup",
+                    directory_name == "IMAGE_DIRECTORY_ENTRY_IMPORT",
+                )
+
+                if directory_name == "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT":
+                    address_fields = (
+                        "szName",
+                        "phmod",
+                        "pIAT",
+                        "pINT",
+                        "pBoundIAT",
+                        "pUnloadIAT",
+                    )
+                else:
+                    address_fields = (
+                        "OriginalFirstThunk",
+                        "FirstThunk",
+                        "Name",
+                    )
+
+                declared_addresses = {}
+                effective_addresses = {}
+                for field_name in address_fields:
+                    if descriptor is not None and hasattr(descriptor, field_name):
+                        declared_addresses[field_name] = getattr(descriptor, field_name)
+                    if effective_descriptor is not None and hasattr(
+                        effective_descriptor, field_name
+                    ):
+                        effective_addresses[field_name] = getattr(
+                            effective_descriptor, field_name
+                        )
+
+                symbols = []
+                for symbol in getattr(module, "imports", []):
+                    symbol_record = {
+                        "name": symbol.name,
+                        "ordinal": symbol.ordinal,
+                        "import_by_ordinal": symbol.import_by_ordinal,
+                        "address": symbol.address,
+                        "thunk_rva": symbol.thunk_rva,
+                        "declared_address": getattr(symbol, "declared_address", None),
+                        "address_form": getattr(symbol, "address_form", address_form),
+                    }
+                    if getattr(symbol, "declared_thunk_data", None) is not None:
+                        symbol_record["declared_thunk_data"] = (
+                            symbol.declared_thunk_data
+                        )
+                    symbols.append(symbol_record)
+
+                descriptor_rva = getattr(module, "descriptor_rva", None)
+                descriptor_size = getattr(module, "descriptor_size", None)
+                if descriptor_rva is None and descriptor is not None:
+                    descriptor_rva = self.get_rva_from_offset(
+                        descriptor.get_file_offset()
+                    )
+                    descriptor_size = descriptor.sizeof()
+
+                record = {
+                    "identity": f"{load_kind}:{module_index}",
+                    "index": module_index,
+                    "directory": directory_name,
+                    "directory_index": directory_index,
+                    "kind": load_kind,
+                    "load_kind": load_kind,
+                    "load_state": "load-time" if loaded_at_startup else "delay-load",
+                    "loaded": loaded_at_startup,
+                    "loaded_at_startup": loaded_at_startup,
+                    "delay": not loaded_at_startup,
+                    "delay_load": not loaded_at_startup,
+                    "is_delay_import": (
+                        directory_name == "IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT"
+                    ),
+                    "dll": module.dll,
+                    "address_form": address_form,
+                    "declared_address_form": address_form,
+                    "legacy_address_form": getattr(
+                        module, "legacy_address_form", address_form == "VA"
+                    ),
+                    "declared_addresses": declared_addresses,
+                    "effective_addresses": effective_addresses,
+                    "image_address_range": image_range,
+                    "address_range": image_range,
+                    "descriptor_rva": descriptor_rva,
+                    "descriptor_size": descriptor_size,
+                    "descriptor": descriptor,
+                    "effective_descriptor": effective_descriptor,
+                    "imports": symbols,
+                }
+                if directory is not None:
+                    record["directory_rva"] = directory.VirtualAddress
+                    record["directory_size"] = directory.Size
+                    record["directory_range"] = (
+                        directory.VirtualAddress,
+                        directory.VirtualAddress + directory.Size,
+                    )
+                report.append(record)
+
+        return report
 
     def get_rich_header_hash(self, algorithm="md5"):
         if not hasattr(self, "RICH_HEADER") or self.RICH_HEADER is None:
@@ -5928,6 +6108,7 @@ class PE:
             if not import_desc or import_desc.all_zeroes():
                 break
 
+            descriptor_rva = rva
             rva += import_desc.sizeof()
 
             # If the array of thunks is somewhere earlier than the import
@@ -5978,7 +6159,22 @@ class PE:
                             symbol.name = funcname
                             symbol.name_from_ordinal = True
                 import_descs.append(
-                    ImportDescData(struct=import_desc, imports=import_data, dll=dll)
+                    ImportDescData(
+                        struct=import_desc,
+                        declared_struct=import_desc,
+                        effective_struct=import_desc,
+                        imports=import_data,
+                        dll=dll,
+                        address_form="RVA",
+                        declared_address_form="RVA",
+                        legacy_address_form=False,
+                        load_kind="import",
+                        load_state="load-time",
+                        loaded=True,
+                        loaded_at_startup=True,
+                        descriptor_rva=descriptor_rva,
+                        descriptor_size=import_desc.sizeof(),
+                    )
                 )
 
         if not dllnames_only:
@@ -6156,6 +6352,15 @@ class PE:
                         hint_name_table_rva=hint_name_table_rva,
                         thunk_offset=thunk_offset,
                         thunk_rva=thunk_rva,
+                        declared_thunk_data=getattr(
+                            tbl_entry, "declared_thunk_data", None
+                        ),
+                        declared_address=getattr(
+                            tbl_entry,
+                            "declared_address_of_data",
+                            tbl_entry.AddressOfData,
+                        ),
+                        address_form="VA" if contains_addresses else "RVA",
                     )
                 )
 
@@ -6228,9 +6433,13 @@ class PE:
             thunk_data = self.__unpack_data__(
                 format, data, file_offset=self.get_offset_from_rva(rva)
             )
+            declared_thunk_data = copy.deepcopy(thunk_data)
+            thunk_data.declared_thunk_data = declared_thunk_data
+            thunk_data.declared_address_of_data = declared_thunk_data.AddressOfData
 
             # If the thunk data contains VAs instead of RVAs, we need to normalize them
             if contains_addresses:
+                thunk_data.address_form = "VA"
                 thunk_data.AddressOfData = self.normalize_import_va(
                     thunk_data.AddressOfData
                 )
@@ -6239,6 +6448,8 @@ class PE:
                 )
                 thunk_data.Function = self.normalize_import_va(thunk_data.Function)
                 thunk_data.Ordinal = self.normalize_import_va(thunk_data.Ordinal)
+            else:
+                thunk_data.address_form = "RVA"
 
             # Check if the AddressOfData lies within the range of RVAs that it's
             # being scanned, abort if that is the case, as it is very unlikely
@@ -7093,7 +7304,12 @@ class PE:
             for module in self.DIRECTORY_ENTRY_IMPORT:
                 import_list = []
                 dump_dict["Imported symbols"].append(import_list)
-                import_list.append(module.struct.dump_dict())
+                descriptor_dict = module.struct.dump_dict()
+                descriptor_dict["AddressForm"] = module.address_form
+                descriptor_dict["LegacyAddressForm"] = module.legacy_address_form
+                descriptor_dict["LoadKind"] = module.load_kind
+                descriptor_dict["LoadedAtStartup"] = module.loaded_at_startup
+                import_list.append(descriptor_dict)
                 for symbol in module.imports:
                     symbol_dict = {}
                     if symbol.import_by_ordinal is True:
@@ -7127,7 +7343,12 @@ class PE:
             for module in self.DIRECTORY_ENTRY_DELAY_IMPORT:
                 module_list = []
                 dump_dict["Delay Imported symbols"].append(module_list)
-                module_list.append(module.struct.dump_dict())
+                descriptor_dict = module.struct.dump_dict()
+                descriptor_dict["AddressForm"] = module.address_form
+                descriptor_dict["LegacyAddressForm"] = module.legacy_address_form
+                descriptor_dict["LoadKind"] = module.load_kind
+                descriptor_dict["LoadedAtStartup"] = module.loaded_at_startup
+                module_list.append(descriptor_dict)
 
                 for symbol in module.imports:
                     symbol_dict = {}
@@ -7142,6 +7363,10 @@ class PE:
                     if symbol.bound:
                         symbol_dict["Bound"] = symbol.bound
                     module_list.append(symbol_dict)
+
+        import_report = self.get_import_report()
+        dump_dict["Imported dependencies"] = import_report
+        dump_dict["Import report"] = import_report
 
         if hasattr(self, "DIRECTORY_ENTRY_RESOURCE"):
             dump_dict["Resource directory"] = []

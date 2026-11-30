@@ -51,6 +51,14 @@ Some of the tasks that pefile makes possible are:
 * Packer detection with [PEiD’s signatures](https://github.com/erocarrera/pefile/blob/wiki/PEiDSignatures.md)
 * [PEiD signature](https://github.com/erocarrera/pefile/blob/wiki/PEiDSignatures.md) generation
 
+### Import and delay-load reporting
+
+`PE.get_import_report()` returns records for both the load-time import table and
+the delay-load import table. A dependency present in both tables keeps two
+identities, and delay-load records have `loaded_at_startup=False`. Descriptors
+retain their declared address form (`RVA` or `VA`); legacy VA descriptors also
+expose an `effective_struct` with addresses normalized to RVAs for parsing.
+
 Please, refer to [Usage Examples](https://github.com/erocarrera/pefile/blob/wiki/UsageExamples.md#introduction) for some code snippets that demonstrate how to use _pefile_.
 
 Here are a few examples of what a dump produced with _pefile_ looks like for different types of files:
