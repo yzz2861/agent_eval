@@ -7,6 +7,7 @@ __version__ = "1.6.0"
 import argparse
 import datetime
 import json
+import os
 import re
 import textwrap
 from subprocess import list2cmdline
@@ -19,10 +20,14 @@ from LnkParse3.lnk_header import LnkHeader
 from LnkParse3.lnk_info import LnkInfo
 from LnkParse3.lnk_targets import LnkTargets
 from LnkParse3.string_data import StringData
+from LnkParse3.time_evidence import build_timeline
+from LnkParse3.time_evidence import extract_time_evidence
 
 
 class LnkFile:
-    def __init__(self, fhandle=None, indata=None, cp=None, allow_terminal_blocks=True):
+    def __init__(
+        self, fhandle=None, indata=None, cp=None, allow_terminal_blocks=True, file_metadata=None
+    ):
         if fhandle:
             self.indata = fhandle.read()
         elif indata:
@@ -30,8 +35,36 @@ class LnkFile:
 
         self.cp = cp
         self.allow_terminal_blocks = allow_terminal_blocks
+        self.file_metadata = (
+            file_metadata if file_metadata is not None else self._read_file_metadata(fhandle)
+        )
 
         self.process()
+
+    @staticmethod
+    def _read_file_metadata(fhandle):
+        """Attach read-time metadata of the LNK file itself, if available."""
+        name = getattr(fhandle, "name", None)
+        if not isinstance(name, str):
+            return {}
+
+        try:
+            stat = os.stat(name)
+        except OSError:
+            return {}
+
+        def to_datetime(timestamp):
+            return datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc)
+
+        metadata = {
+            "modified_time": to_datetime(stat.st_mtime),
+            "accessed_time": to_datetime(stat.st_atime),
+            "metadata_changed_time": to_datetime(stat.st_ctime),
+        }
+        birthtime = getattr(stat, "st_birthtime", None)
+        if birthtime is not None:
+            metadata["creation_time"] = to_datetime(birthtime)
+        return metadata
 
     def has_relative_path(self):
         return bool("HasRelativePath" in self.header.link_flags())
@@ -177,6 +210,14 @@ class LnkFile:
             print(json.dumps({"shortcut_target": out}))
         else:
             print(out)
+
+    def time_evidence(self):
+        """All timestamps of this LNK file, each tagged with its provenance."""
+        return extract_time_evidence(self)
+
+    def timeline(self):
+        """Dated evidence in chronological order; empty fields stay undated."""
+        return build_timeline(self.time_evidence())
 
     def print_json(self, print_all=False):
         res = self.get_json(print_all)
