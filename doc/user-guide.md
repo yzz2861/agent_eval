@@ -135,6 +135,12 @@ count and enumerate them. There are also some special segment classes
 that have more information about well-known segments. Take a look at
 `elftools/elf/segments.py` for more details.
 
+For read-only inspection of the program interpreter declared by `PT_INTERP`,
+and for matching that path against a caller-supplied deployment inventory, see
+[Reading a program interpreter without loading the binary](program-interpreter.md).
+It also explains why a loader declaration and an approved deployment are
+independent facts.
+
 ### Structs and headers
 
 Most objects in ELF and DWARF have \"headers\", and such objects usually
