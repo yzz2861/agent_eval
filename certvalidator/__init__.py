@@ -10,6 +10,22 @@ from .validate import validate_path, validate_tls_hostname, validate_usage
 from .version import __version__, __version_info__
 from ._errors import pretty_message
 from ._types import type_name, str_cls, byte_cls
+from .review import (
+    CandidateReview,
+    Finding,
+    NameConstraintRule,
+    ReviewReport,
+    audit_certificate,
+    audit_chain,
+    audit_names,
+    audit_path,
+    review_certificate,
+    review_chain,
+    review_names,
+    review_path,
+    review_path_names,
+    review_validator,
+)
 
 
 __all__ = [
@@ -17,6 +33,20 @@ __all__ = [
     '__version_info__',
     'CertificateValidator',
     'ValidationContext',
+    'CandidateReview',
+    'Finding',
+    'NameConstraintRule',
+    'ReviewReport',
+    'audit_certificate',
+    'audit_chain',
+    'audit_names',
+    'audit_path',
+    'review_certificate',
+    'review_chain',
+    'review_names',
+    'review_path',
+    'review_path_names',
+    'review_validator',
 ]
 
 
@@ -222,3 +252,65 @@ class CertificateValidator():
         self._validate_path()
         validate_tls_hostname(self._context, self._certificate, hostname)
         return self._path
+
+    def review(self, candidates=None, key_usage=None, extended_key_usage=None,
+               extended_optional=False, require_leaf_name='auto',
+               check_leaf_names=None, name_type=None, purpose=None,
+               purposes=None, names=None, candidate_names=None):
+        """
+        Reviews the path against candidate names and purposes without treating
+        a valid chain as a purpose approval.
+
+        :param candidates:
+            None, one candidate, or a list of candidates.  See
+            certvalidator.review.review_path() for the accepted forms.
+
+        :param key_usage:
+            A set/list/tuple of required key usage names
+
+        :param extended_key_usage:
+            A set/list/tuple of required EKU names or OIDs
+
+        :param extended_optional:
+            A bool - if an absent end-entity EKU is acceptable
+
+        :param require_leaf_name:
+            "auto", True or False - if candidate names must also appear in the
+            end-entity certificate.  Auto applies the check when at least one
+            candidate is covered by the certificate.
+
+        :param check_leaf_names:
+            Alias for require_leaf_name
+
+        :return:
+            A certvalidator.review.ReviewReport object
+        """
+
+        return review_validator(
+            self,
+            candidates=candidates,
+            key_usage=key_usage,
+            extended_key_usage=extended_key_usage,
+            extended_optional=extended_optional,
+            require_leaf_name=require_leaf_name,
+            check_leaf_names=check_leaf_names,
+            name_type=name_type,
+            purpose=purpose,
+            purposes=purposes,
+            names=names,
+            candidate_names=candidate_names
+        )
+
+    def review_names(self, candidates=None, **kwargs):
+        """
+        Alias for review() with a name-oriented entry point.
+        """
+
+        return self.review(candidates, **kwargs)
+
+    def audit(self, candidates=None, **kwargs):
+        """
+        Alias for review().
+        """
+
+        return self.review(candidates, **kwargs)

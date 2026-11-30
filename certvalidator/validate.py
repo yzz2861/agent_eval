@@ -678,6 +678,7 @@ def _validate_path(validation_context, path, end_entity_name_override=None):
             'policy_mappings',
             'policy_constraints',
             'inhibit_any_policy',
+            'name_constraints',
         ])
         unsupported_critical_extensions = cert.critical_extensions - supported_extensions
         if unsupported_critical_extensions:

@@ -606,3 +606,35 @@ class ValidationContext():
         """
 
         return self._crl_issuer_map.get(certificate_list.signature)
+
+    def review_path(self, path, **kwargs):
+        """
+        Reviews a certificate path against candidate names and purposes using
+        this context.  See certvalidator.review.review_path() for parameters.
+
+        :return:
+            A certvalidator.review.ReviewReport object
+        """
+
+        from .review import review_path
+        return review_path(self, path, **kwargs)
+
+    def review(self, end_entity_cert, intermediate_certs=None, **kwargs):
+        """
+        Builds and reviews a path using this context.  See
+        certvalidator.review.review_certificate() for parameters.
+
+        :return:
+            A certvalidator.review.ReviewReport object
+        """
+
+        from .review import review_certificate
+        return review_certificate(
+            end_entity_cert,
+            intermediate_certs,
+            validation_context=self,
+            **kwargs
+        )
+
+    audit_path = review_path
+    audit = review

@@ -34,6 +34,7 @@ Supported features include:
      - Policy constraints
      - Policy mapping
      - Inhibit anyPolicy
+   - Candidate review of permitted/excluded name subtrees
    - Failure on unknown/unsupported critical extensions
  - TLS/SSL server validation
  - Whitelisting certificates
@@ -51,7 +52,8 @@ Supported features include:
 
 Currently unsupported features:
  
- - Name constraints
+ - Automatic name constraint rejection in validate_path(); candidate-oriented
+   decisions are available through certvalidator.review
 
 Testing is performed using:
 

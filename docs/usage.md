@@ -2,6 +2,7 @@
 
  - [Basic Path Validation](#basic-path-validation)
  - [TLS/SSL Server Validation](#tlsssl-server-validation)
+ - [Candidate Name and Purpose Review](#candidate-name-and-purpose-review)
  - [Advanced Features](#advanced-features)
    - [Whitelisting Certificates](#whitelisting-certificates)
    - [Blacklisting Hash Algorithms](#blacklisting-hash-algorithms)
@@ -118,6 +119,52 @@ try:
 except (errors.PathValidationError):
     # The certificate did not match the hostname, or could not be otherwise validated
 ```
+
+## Candidate Name and Purpose Review
+
+`review_path()`, `review_certificate()`, `CertificateValidator.review()` and
+the `audit_*` aliases provide a reviewer-oriented view of a path.  They keep
+three decisions separate:
+
+ - `chain_valid` - the result of RFC 5280 path validation
+ - `name_allowed` - whether the candidate name satisfies every applicable
+   permitted/excluded subtree on the path
+ - `purpose_allowed` - whether the requested key usage / extended key usage is
+   authorized by the end entity and by any EKU restriction on a CA certificate
+
+A valid chain is therefore not reported as purpose approval.  Each `Finding`
+records `step` (where the restriction enters path processing), `applied_at_step`
+(where it is checked), the certificate index/role and the outcome.
+
+```python
+from certvalidator import ValidationContext, review_path
+
+context = ValidationContext(trust_roots=[root], other_certs=[intermediate])
+path = context.certificate_registry.build_paths(end_entity)[0]
+
+report = review_path(
+    context,
+    path,
+    candidates=[
+        {'name': 'api.example.com', 'purpose': 'server_auth'},
+        {'name': 'api.blocked.example.com', 'purpose': 'server_auth'},
+    ]
+)
+
+print(report.chain_valid)
+for candidate in report.candidates:
+    print(candidate.name, candidate.name_allowed, candidate.purpose_allowed,
+          candidate.allowed)
+    for finding in candidate.findings:
+        print(finding.step, finding.rule, finding.outcome)
+```
+
+`review_certificate()` builds paths without network access and is useful with
+offline synthetic certificates.  `report.as_dict()` and
+`candidate.as_dict()` return JSON-friendly structures.  Leaf identity checking
+uses ``require_leaf_name="auto"`` by default: it is enforced when at least one
+candidate is covered by the end-entity certificate, so both certificate-backed
+and purely hypothetical names can be reviewed.
 
 ## Advanced Features
 

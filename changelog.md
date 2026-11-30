@@ -1,5 +1,12 @@
 # changelog
 
+## 0.12.0
+
+ - Added candidate-oriented review APIs (`review_path()`, `review_certificate()`,
+   `CertificateValidator.review()` and `audit_*` aliases) that report permitted
+   and excluded name subtrees, key usage and EKU restrictions independently of
+   path validity, with the processing step attached to each finding.
+
 ## 0.11.1
 
  - Updated [asn1crypto](https://github.com/wbond/asn1crypto) dependency to

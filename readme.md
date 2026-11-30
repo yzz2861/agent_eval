@@ -37,6 +37,7 @@ revocation checks.
      - Policy constraints
      - Policy mapping
      - Inhibit anyPolicy
+   - Candidate review of permitted/excluded name subtrees
    - Failure on unknown/unsupported critical extensions
  - TLS/SSL server validation
  - Whitelisting certificates
@@ -54,7 +55,8 @@ revocation checks.
 
 Unsupported features:
  
- - Name constraints
+ - Automatic name constraint rejection in `validate_path()`; use the review
+   entry points for candidate-oriented name constraint decisions
 
 ## Related Crypto Libraries
 
