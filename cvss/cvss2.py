@@ -45,6 +45,16 @@ class CVSS2(object):
     """
 
     @classmethod
+    def evaluate_missing(cls, vector, allowed=None, version=None):
+        """Evaluate a partial CVSS vector; see :func:`cvss.evaluate_missing`."""
+        from .offline import evaluate_missing
+
+        return evaluate_missing(vector, allowed=allowed, version=version)
+
+    evaluate_partial = evaluate_missing
+    score_bounds = evaluate_missing
+
+    @classmethod
     def from_rh_vector(cls, vector):
         """
         Creates a CVSS2 object from CVSS vector in Red Hat notation, e.g. containing base score.

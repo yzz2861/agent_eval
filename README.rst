@@ -52,6 +52,37 @@ Library
     print(c.scores())
     print(c.severities())
 
+Partial vectors
+~~~~~~~~~~~~~~~
+
+The regular constructors require a complete base vector.  For incoming data
+which is explicitly incomplete, use the separate offline evaluation helper.
+It takes the caller-approved values for missing metrics, enumerates every legal
+completion, and returns the score range plus complete vectors for the minimum
+and maximum.  Missing metrics are not treated as having the lowest impact.
+
+.. code-block:: python
+
+    from cvss import CVSS3, evaluate_missing
+
+
+    partial = 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U'
+    result = evaluate_missing(
+        partial,
+        allowed={'C': ['N', 'H'], 'I': ['N', 'H'], 'A': ['N', 'H']},
+        version='3.1',
+    )
+    print(result.min_score, result.max_score)
+    print(result.min_vector, result.max_vector)
+    print(CVSS3(result.max_vector).scores())
+
+    # An empty allowed collection is reported without inventing a score.
+    result = evaluate_missing(partial, allowed=[], version='3.1')
+    assert result.empty
+
+Complete vectors are still validated by the normal version-specific
+constructor, so malformed input keeps the existing exception behaviour.
+
 Sample output:
 
 ::

@@ -77,6 +77,16 @@ class CVSS4(object):
     Class to hold CVSS4 vector, parsed values, and all scores.
     """
 
+    @classmethod
+    def evaluate_missing(cls, vector, allowed=None, version=None):
+        """Evaluate a partial CVSS vector; see :func:`cvss.evaluate_missing`."""
+        from .offline import evaluate_missing
+
+        return evaluate_missing(vector, allowed=allowed, version=version)
+
+    evaluate_partial = evaluate_missing
+    score_bounds = evaluate_missing
+
     def __init__(self, vector):
         """
         Args:
