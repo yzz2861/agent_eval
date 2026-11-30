@@ -33,3 +33,16 @@ Usage::
 Prints information about all architectures in a
 Mach-O file as well as all libraries it links
 to.
+
+python -mmacholib diff
+----------------------
+
+Usage::
+
+        $ python -mmacholib diff old-file new-file [--json]
+
+Compare load commands using local slices.  The report separates
+offset-only moves, field semantic changes, removed comparison
+bases and added commands.  Each change carries its own command
+and field SHA-256 evidence; it does not rely on one whole-file
+digest.

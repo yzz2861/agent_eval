@@ -27,6 +27,7 @@ Reference Guide
    :maxdepth: 1
 
    MachO
+   macho_diff
    MachoOGraph
    MachoOStandalone
    SymbolTable

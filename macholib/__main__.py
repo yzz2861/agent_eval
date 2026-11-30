@@ -46,6 +46,7 @@ def print_usage(fp):
     print("  python -mmacholib [help|--help]", file=fp)
     print("  python -mmacholib dump FILE ...", file=fp)
     print("  python -mmacholib find DIR ...", file=fp)
+    print("  python -mmacholib diff OLD NEW [options]", file=fp)
     print("  python -mmacholib standalone DIR ...", file=fp)
 
 
@@ -57,7 +58,12 @@ def main():
 
     gCommand = sys.argv[1]
 
-    if gCommand == "dump":
+    if gCommand == "diff":
+        from macholib import macho_diff
+
+        sys.exit(macho_diff.main(sys.argv[2:]))
+
+    elif gCommand == "dump":
         walk_tree(macho_dump.print_file, sys.argv[2:])
 
     elif gCommand == "find":

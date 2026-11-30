@@ -32,4 +32,12 @@ library on MacOS X.
 
       Added the *allow_unknown_load_commands* argument.
 
+   .. method:: compare(other)
+
+      Compare this Mach-O object with *other* (a path or another
+      :class:`MachO` instance).  Returns a
+      :class:`macholib.macho_diff.ComparisonReport` with one entry per
+      architecture and load-command change.  ``diff`` is an alias for this
+      method.
+
 .. note:: more information will be added later

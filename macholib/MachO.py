@@ -54,7 +54,7 @@ except NameError:
 if sys.version_info[0] == 2:
     range = xrange  # noqa: F821
 
-__all__ = ["MachO"]
+__all__ = ["MachO", "compare_macho", "diff", "diff_macho"]
 
 _RELOCATABLE = {
     # relocatable commands that should be used for dependency walking
@@ -89,6 +89,21 @@ def lc_str_value(offset, cmd_info):
 
     offset -= sizeof(cmd_load) + sizeof(cmd_cmd)
     return cmd_data[offset:].strip(b"\x00")
+
+
+def compare_macho(before, after):
+    """Compare two Mach-O inputs using local load-command slices."""
+    from macholib.macho_diff import compare_macho as _compare_macho
+
+    return _compare_macho(before, after)
+
+
+def diff_macho(before, after):
+    """Alias for :func:`compare_macho`."""
+    return compare_macho(before, after)
+
+
+diff = compare_macho
 
 
 class MachO(object):
@@ -147,6 +162,21 @@ class MachO(object):
 
         for arch in archs:
             self.load_header(fh, arch.offset, arch.size)
+
+    def compare(self, other):
+        """
+        Compare this Mach-O with another file or MachO instance.
+
+        Returns a :class:`macholib.macho_diff.ComparisonReport` containing
+        per-architecture, per-load-command changes with local slice digests.
+        """
+        from macholib.macho_diff import compare_macho
+
+        return compare_macho(self, other)
+
+    def diff(self, other):
+        """Alias for :meth:`compare`."""
+        return self.compare(other)
 
     def rewriteLoadCommands(self, *args, **kw):
         changed = False

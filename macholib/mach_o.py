@@ -396,6 +396,21 @@ class mach_timestamp_helper(p_uint32):
         return time.ctime(self)
 
 
+def format_version(version):
+    """
+    Format a packed Mach-O version number as ``major.minor.patch``.
+
+    The value uses the same layout as ``LC_BUILD_VERSION.minos`` and
+    ``LC_VERSION_MIN_*.version``: 16 bits major, 8 bits minor, 8 bits
+    patch.
+    """
+    version = int(version)
+    major = (version >> 16) & 0xFFFF
+    minor = (version >> 8) & 0xFF
+    patch = version & 0xFF
+    return "%d.%d.%d" % (major, minor, patch)
+
+
 def read_struct(f, s, **kw):
     return s.from_fileobj(f, **kw)
 
@@ -1169,21 +1184,9 @@ class version_min_command(Structure):
     )
 
     def describe(self):
-        v = int(self.version)
-        v3 = v & 0xFF
-        v = v >> 8
-        v2 = v & 0xFF
-        v = v >> 8
-        v1 = v & 0xFFFF
-        s = int(self.sdk)
-        s3 = s & 0xFF
-        s = s >> 8
-        s2 = s & 0xFF
-        s = s >> 8
-        s1 = s & 0xFFFF
         return {
-            "version": str(int(v1)) + "." + str(int(v2)) + "." + str(int(v3)),
-            "sdk": str(int(s1)) + "." + str(int(s2)) + "." + str(int(s3)),
+            "version": format_version(self.version),
+            "sdk": format_version(self.sdk),
         }
 
 
@@ -1214,11 +1217,22 @@ class build_version_command(Structure):
     )
 
     def describe(self):
-        return {}
+        return {
+            "platform": PLATFORM_NAMES.get(self.platform, self.platform),
+            "minos": format_version(self.minos),
+            "sdk": format_version(self.sdk),
+            "ntools": int(self.ntools),
+        }
 
 
 class build_tool_version(Structure):
     _fields_ = (("tool", p_uint32), ("version", p_uint32))
+
+    def describe(self):
+        return {
+            "tool": TOOL_NAMES.get(self.tool, self.tool),
+            "version": format_version(self.version),
+        }
 
 
 class data_in_code_entry(Structure):
