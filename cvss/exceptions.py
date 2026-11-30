@@ -136,3 +136,11 @@ class CVSS4RHMalformedError(CVSS4Error):
     """
 
     pass
+
+
+class CVSSMigrationError(CVSSError):
+    """
+    Exception for invalid CVSS3 to CVSS4 migration explanations or correspondences.
+    """
+
+    pass
