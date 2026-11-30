@@ -18,6 +18,15 @@ from ijson.common import JSONError, IncompleteJSONError, ObjectBuilder
 
 from ijson.utils import coroutine, sendable_list
 from .version import __version__
+from ijson import staging
+from ijson.staging import (
+    StagedRecord, StagingBuffer, BoundedStagingBuffer, StagingError,
+    StagingOverflow, MissingLevelError, InvalidLevelPolicy,
+    MissingLevelPolicy, stage_records, BoundedStage, StagingArea,
+    RecordStager, MissingLevelRejected, MissingLevel, MissingSensitivityError,
+    StagingLimitError,
+    BufferOverflowError, SensitivityPolicy,
+)
 
 
 ALL_BACKENDS = ('yajl2_c', 'yajl2_cffi', 'yajl2', 'yajl', 'python')
@@ -56,5 +65,11 @@ basic_parse_async = backend.basic_parse_async
 parse_async = backend.parse_async
 items_async = backend.items_async
 kvitems_async = backend.kvitems_async
+for _staged_name in staging._ALIASES:
+    globals()[_staged_name] = getattr(backend, _staged_name)
+    globals()[_staged_name + '_coro'] = getattr(backend, _staged_name + '_coro')
+    globals()[_staged_name + '_gen'] = getattr(backend, _staged_name + '_gen')
+    globals()[_staged_name + '_async'] = getattr(backend, _staged_name + '_async')
+del _staged_name
 backend_name = backend.backend_name
 backend = backend.backend

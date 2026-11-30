@@ -148,11 +148,23 @@ class ObjectBuilder:
 
 
 @utils.coroutine
-def items_basecoro(target, prefix, map_type=None):
+def items_basecoro(target, prefix, map_type=None, **options):
     '''
     An couroutine dispatching native Python objects constructed from the events
     under a given prefix.
     '''
+    if options:
+        from ijson import staging
+        if staging.has_staging_options(options):
+            pipeline = staging.staged_items_basecoro(
+                target, prefix, map_type=map_type, **options
+            )
+            try:
+                while True:
+                    pipeline.send((yield))
+            except GeneratorExit:
+                pipeline.close()
+                raise
     while True:
         current, event, value = (yield)
         if current == prefix:
@@ -172,11 +184,23 @@ def items_basecoro(target, prefix, map_type=None):
 
 
 @utils.coroutine
-def kvitems_basecoro(target, prefix, map_type=None):
+def kvitems_basecoro(target, prefix, map_type=None, **options):
     '''
     An coroutine dispatching (key, value) pairs constructed from the events
     under a given prefix. The prefix should point to JSON objects
     '''
+    if options:
+        from ijson import staging
+        if staging.has_staging_options(options):
+            pipeline = staging.staged_kvitems_basecoro(
+                target, prefix, map_type=map_type, **options
+            )
+            try:
+                while True:
+                    pipeline.send((yield))
+            except GeneratorExit:
+                pipeline.close()
+                raise
     builder = None
     while True:
         path, event, value = (yield)
@@ -271,6 +295,12 @@ def _make_basic_parse_coro(backend):
 
 def _make_parse_coro(backend):
     def parse_coro(target, **config):
+        from ijson import staging
+        if staging.has_staging_options(config) and 'prefix' in config:
+            prefix = config.pop('prefix')
+            return staging.dispatch_coro(
+                backend, 'parse', target, prefix, **config
+            )
         return utils.chain(
             target,
             *_parse_pipeline(backend, config)
@@ -280,6 +310,12 @@ def _make_parse_coro(backend):
 
 def _make_items_coro(backend):
     def items_coro(target, prefix, map_type=None, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging.dispatch_coro(
+                backend, 'items', target, prefix,
+                map_type=map_type, **config
+            )
         return utils.chain(
             target,
             *_items_pipeline(backend, prefix, map_type, config)
@@ -289,6 +325,12 @@ def _make_items_coro(backend):
 
 def _make_kvitems_coro(backend):
     def kvitems_coro(target, prefix, map_type=None, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging.dispatch_coro(
+                backend, 'kvitems', target, prefix,
+                map_type=map_type, **config
+            )
         return utils.chain(
             target,
             *_kvitems_pipeline(backend, prefix, map_type, config)
@@ -341,6 +383,12 @@ def _make_basic_parse_gen(backend):
 
 def _make_parse_gen(backend):
     def parse_gen(file_obj, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config) and 'prefix' in config:
+            prefix = config.pop('prefix')
+            return staging._make_gen(backend, 'parse')(
+                file_obj, prefix, buf_size=buf_size, **config
+            )
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_parse_pipeline(backend, config)
@@ -350,6 +398,12 @@ def _make_parse_gen(backend):
 
 def _make_items_gen(backend):
     def items_gen(file_obj, prefix, map_type=None, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging._make_gen(backend, 'items')(
+                file_obj, prefix, map_type=map_type,
+                buf_size=buf_size, **config
+            )
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_items_pipeline(backend, prefix, map_type, config)
@@ -359,6 +413,12 @@ def _make_items_gen(backend):
 
 def _make_kvitems_gen(backend):
     def kvitems_gen(file_obj, prefix, map_type=None, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging._make_gen(backend, 'kvitems')(
+                file_obj, prefix, map_type=map_type,
+                buf_size=buf_size, **config
+            )
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_kvitems_pipeline(backend, prefix, map_type, config)
@@ -383,6 +443,13 @@ def _make_basic_parse(backend):
 
 def _make_parse(backend):
     def parse(source, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config) and 'prefix' in config:
+            prefix = config.pop('prefix')
+            return staging.dispatch(
+                backend, 'parse', source, prefix,
+                buf_size=buf_size, **config
+            )
         source = _get_source(source)
         if is_async_file(source):
             return backend['parse_async'](
@@ -402,6 +469,12 @@ def _make_parse(backend):
 
 def _make_items(backend):
     def items(source, prefix, map_type=None, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging.dispatch(
+                backend, 'items', source, prefix,
+                map_type=map_type, buf_size=buf_size, **config
+            )
         source = _get_source(source)
         if is_async_file(source):
             return backend['items_async'](
@@ -421,6 +494,12 @@ def _make_items(backend):
 
 def _make_kvitems(backend):
     def kvitems(source, prefix, map_type=None, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging.dispatch(
+                backend, 'kvitems', source, prefix,
+                map_type=map_type, buf_size=buf_size, **config
+            )
         source = _get_source(source)
         if is_async_file(source):
             return backend['kvitems_async'](
@@ -521,3 +600,14 @@ def enrich_backend(backend, **capabilities_overrides):
             backend[async_name] = factory(backend)
         factory = globals()['_make_' + name]
         backend[name] = factory(backend)
+    from ijson import staging
+    staging.enrich_backend(backend)
+
+
+def __getattr__(name):
+    # Staging is a separate module, but keeping its names reachable here is
+    # convenient for code that already imports ``ijson.common`` directly.
+    from ijson import staging
+    if hasattr(staging, name):
+        return getattr(staging, name)
+    raise AttributeError(name)

@@ -72,6 +72,13 @@ def _make_basic_parse_async(backend):
 
 def _make_parse_async(backend):
     def parse_async(f, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config) and 'prefix' in config:
+            prefix = config.pop('prefix')
+            return staging.dispatch_async(
+                backend, 'parse', f, prefix,
+                buf_size=buf_size, **config
+            )
         return async_iterable(f, buf_size,
             *common._parse_pipeline(backend, config)
         )
@@ -79,6 +86,12 @@ def _make_parse_async(backend):
 
 def _make_items_async(backend):
     def items_async(f, prefix, map_type=None, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging.dispatch_async(
+                backend, 'items', f, prefix,
+                map_type=map_type, buf_size=buf_size, **config
+            )
         return async_iterable(f, buf_size,
             *common._items_pipeline(backend, prefix, map_type, config)
         )
@@ -86,6 +99,12 @@ def _make_items_async(backend):
 
 def _make_kvitems_async(backend):
     def kvitems_async(f, prefix, map_type=None, buf_size=64*1024, **config):
+        from ijson import staging
+        if staging.has_staging_options(config):
+            return staging.dispatch_async(
+                backend, 'kvitems', f, prefix,
+                map_type=map_type, buf_size=buf_size, **config
+            )
         return async_iterable(f, buf_size,
             *common._kvitems_pipeline(backend, prefix, map_type, config)
         )

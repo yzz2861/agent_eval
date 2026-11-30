@@ -370,6 +370,35 @@ like this:
    process_accumulated_events(events)
 
 
+Deferred classification and bounded staging
+-------------------------------------------
+
+Sometimes a record's sensitivity level is only known once its final member
+has been parsed.  The ``staged_*`` variants keep the record in a local,
+size-bounded staging area until the level is available, and only publish the
+records accepted by the caller's policy::
+
+   import ijson
+
+   records = ijson.staged_items(
+       f, 'records.item',
+       level_field='sensitivity',
+       allowed_levels=('public',),
+       missing_level='reject',
+       max_bytes=1024 * 1024,
+   )
+   for record in records:
+      publish(record)
+
+``missing_level`` accepts ``'reject'``, ``'accept'`` or ``'error'`` (or a
+callable), so the caller declares what happens to records without an explicit
+level.  ``staged_kvitems`` provides the same guarantee for callers that want
+individual members instead of whole records.  The push (``*_coro``), file
+iterable and asynchronous interfaces are available too.  For an explicit
+two-phase workflow, ``ijson.StagingBuffer`` holds values until ``confirm`` or
+``reject`` is called.
+
+
 Options
 =======
 
