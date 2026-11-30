@@ -166,6 +166,17 @@ with open("plain.xlsx", "rb") as f:
 ...
 ```
 
+### Read-only preservation migration queue
+
+`tools/migration_queue.py` is an operational example that plans read-only
+exports for preview, legal-preservation and offline-recovery endpoints. It
+uses the actual container type reported by msoffcrypto, requires the Agile
+`dataIntegrity` HMAC for legal preservation, rejects legacy XOR for recovery,
+and counts distinct physical inodes so a hardlink cannot satisfy two backup
+slots. See `examples/migration/README.md` and the generated
+`examples/migration/REPORT.md` for the three infeasible limits and the
+two-file relaxed repair.
+
 ## Supported encryption methods
 
 ### MS-OFFCRYPTO specs
