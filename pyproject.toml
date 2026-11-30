@@ -25,6 +25,7 @@ optional-dependencies.all = { file = ["requirements-all.txt"] }
 [project.scripts]
 unfurl = "unfurl.cli:command_line_interface"
 unfurl_app = "unfurl.app:web_app"
+unfurl-migrate = "unfurl.export_contract:command_line_interface"
 
 [project.urls]
 Home = "https://github.com/RyanDFIR/unfurl"

@@ -756,6 +756,63 @@ class Unfurl:
 
         return data_json
 
+    def generate_local_export(self):
+        """Return the versioned, replayable export used by local review tooling.
+
+        ``generate_full_json`` is an in-process debugging view: its edges are Node
+        objects, and it carries no statement about what a consumer may rely on. This
+        method is the contract. It keeps every observed field, records the parent link
+        explicitly, and names the format so an older export can be checked instead of
+        being guessed at.
+
+        No fields are synthesized here. A node that never had a ``data_type`` or
+        ``value`` is exported without one; consumers must treat the absence as missing
+        evidence, not as a default value.
+        """
+        nodes = []
+        for orig_node in self.graph.nodes():
+            node = orig_node.to_dict().copy()
+            nodes.append(node)
+
+        edges = []
+        for source, target in self.graph.edges():
+            edges.append({'from': int(source.node_id), 'to': int(target.node_id)})
+
+        roots = [node for node in nodes if node.get('parent_id') in (None, [], ())]
+        source = None
+        if len(roots) == 1:
+            source = {'node_id': roots[0].get('node_id')}
+            for field in ('data_type', 'key', 'value'):
+                if field in roots[0]:
+                    source[field] = roots[0][field]
+
+        return {
+            'contract': {
+                'name': 'unfurl.local-export',
+                'version': 1,
+                'provenance': 'parent_id plus edges; all values are observed',
+            },
+            'source': source,
+            'nodes': nodes,
+            'edges': edges,
+        }
+
+    export_contract = generate_local_export
+
+    def verify_export_migration(self, old_export, new_export=None, *, splits=None,
+                                replay=True):
+        """Check a saved local export against this instance or a replayed source.
+
+        Imported lazily so the core parser does not depend on the review tooling.
+        """
+        from unfurl.export_contract import verify_migration
+
+        if new_export is None:
+            new_export = self.generate_local_export()
+        return verify_migration(old_export, new_export, splits=splits, replay=replay)
+
+    migrate_export = verify_export_migration
+
     @staticmethod
     def transform_3d_node(node):
         def val_func(node_id):

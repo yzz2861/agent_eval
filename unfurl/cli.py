@@ -56,7 +56,7 @@ def command_line_interface():
         description='unfurl takes a URL and expands ("unfurls") it into a directed graph, extracting every '
                     'bit of information from the URL and exposing the obscured.')
     parser.add_argument(
-        'what_to_unfurl',
+        'what_to_unfurl', nargs='?',
         help='what to unfurl. typically this is a URL, but it also supports integers (timestamps), '
              'encoded protobufs, and more. if this is instead a file path, unfurl will open '
              'that file and process each line in it as a separate input.')
@@ -76,7 +76,26 @@ def command_line_interface():
     )
     parser.add_argument(
         '-v', '-V', '--version', action='version', version=f'unfurl v{core.unfurl.__version__}')
+    parser.add_argument(
+        '--verify-export', nargs=2, metavar=('OLD', 'NEW'),
+        help='verify a saved local export against a newer one, then exit')
+    parser.add_argument(
+        '--strict-export-check', action='store_true',
+        help='with --verify-export, fail unless every old fact is lossless')
     args = parser.parse_args()
+
+    if args.verify_export:
+        from unfurl.export_contract import load_export, verify_migration
+
+        report = verify_migration(
+            load_export(args.verify_export[0]), load_export(args.verify_export[1]))
+        print(report.json(indent=2, default=str))
+        if args.strict_export_check and not report.complete:
+            raise SystemExit(1)
+        return
+
+    if not args.what_to_unfurl:
+        parser.error('what_to_unfurl is required unless --verify-export is used')
 
     items_to_unfurl = []
 

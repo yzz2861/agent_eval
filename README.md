@@ -184,6 +184,32 @@ Older versions read a bare lowercase variable instead (`virustotal`, `bitly`,
 environment variables are case-sensitive on Linux and macOS but not on Windows, they can
 work on one platform and silently do nothing on another.
 
+## Checking a saved export after a parser change
+
+Local review tooling can compare an old export with the current parser without
+backfilling fields the old export never recorded. The versioned export is produced by
+`Unfurl.generate_local_export()`; the verifier also reads legacy `generate_full_json`
+output and the Python representation printed by the CLI.
+
+```bash
+python -m unfurl.export_contract old-export.json
+python -m unfurl.export_contract old-export.json new-export.json --json
+```
+
+If the new export is omitted, the old export's recorded source value is replayed through
+the current parsers. Every old fact is placed in one of three buckets:
+
+- `lossless`: the new graph carries the same `data_type`, `key`, `value`, and replayable
+  source chain.
+- `needs_evidence`: the old export is missing a field, a split half, or a usable parent
+  link. The report names the missing evidence instead of guessing it.
+- `judgment_changed`: both exports contain a fact at the same place, but the value or
+  interpretation differs.
+
+New facts that have no old counterpart are listed under `introduced`; they are not
+counted as migrated history. Pass `--strict` to make a run fail unless every old fact is
+lossless.
+
 ## Testing 
 
 1. All tests are run automatically on each PR by GitHub Actions. Tests need to pass before merging. 
