@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+* ngclient: add traceable target lookup and offline delegated-role removal
+  analysis (`Updater.get_targetinfo_trace()`, `tuf.ngclient.delegation`)
+
 ### Changed
 
 * Add Python 3.15 to tested versions, remove 3.10 from tested versions.

@@ -14,6 +14,6 @@ The ngclient module contains a complete TUF client library implementation.
    tuf.ngclient.updater
    tuf.ngclient.config
    tuf.ngclient.fetcher
+   tuf.ngclient.delegation
 
 .. _detailed client workflow: https://theupdateframework.github.io/specification/latest/#detailed-client-workflow
-

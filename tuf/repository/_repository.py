@@ -21,6 +21,10 @@ from tuf.api.metadata import (
     Targets,
     Timestamp,
 )
+from tuf.ngclient.delegation import (
+    DelegationRemovalReport,
+    analyze_delegation_removal,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -170,6 +174,42 @@ class Repository(ABC):
         if not isinstance(targets, Targets):
             raise AssertionError("Unexpected targets type")
         return targets
+
+    def targets_metadata(self) -> dict[str, Targets]:
+        """Return all current targets metadata known to the repository."""
+        role_names = {Targets.type}
+        for filename in self.targets_infos:
+            if filename.endswith(".json"):
+                role_names.add(filename[: -len(".json")])
+            else:
+                role_names.add(filename)
+
+        metadata: dict[str, Targets] = {}
+        for role in role_names:
+            signed = self.open(role).signed
+            if isinstance(signed, Targets):
+                metadata[role] = signed
+        return metadata
+
+    def analyze_delegation_removal(
+        self,
+        target_paths: list[str],
+        role: str,
+        *,
+        parent: str | None = None,
+        max_delegations: int = 32,
+    ) -> DelegationRemovalReport:
+        """Run the offline removal analysis against this repository.
+
+        This only reads current metadata: no edits or writes are performed.
+        """
+        return analyze_delegation_removal(
+            self.targets_metadata(),
+            target_paths,
+            role,
+            parent=parent,
+            max_delegations=max_delegations,
+        )
 
     def do_snapshot(
         self, force: bool = False

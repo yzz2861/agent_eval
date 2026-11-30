@@ -65,6 +65,10 @@ from urllib import parse
 
 from tuf.api import exceptions
 from tuf.api.metadata import Root, Snapshot, TargetFile, Targets, Timestamp
+from tuf.ngclient._internal.target_lookup import (
+    TargetLookupTrace,
+    walk_target,
+)
 from tuf.ngclient._internal.trusted_metadata_set import TrustedMetadataSet
 from tuf.ngclient.config import EnvelopeType, UpdaterConfig
 from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
@@ -213,6 +217,33 @@ class Updater:
         if Targets.type not in self._trusted_set:
             self.refresh()
         return self._preorder_depth_first_walk(target_path)
+
+    def get_targetinfo_trace(
+        self, target_path: str, *, strict: bool = True
+    ) -> tuple[TargetFile | None, TargetLookupTrace]:
+        """Return target information together with the delegation trace.
+
+        The trace records every role whose metadata was inspected and the
+        delegation rule that caused each role to be considered. The actual
+        lookup semantics are identical to :meth:`get_targetinfo`.
+
+        Args:
+            target_path: ``path-relative-URL string`` that uniquely identifies
+                the target within the repository.
+            strict: If true, metadata errors are raised as usual. If false,
+                the error is recorded in the trace and lookup returns ``None``.
+
+        Returns:
+            A tuple of the ``TargetFile`` (or ``None``) and the lookup trace.
+        """
+        if Targets.type not in self._trusted_set:
+            self.refresh()
+        return walk_target(
+            self._load_targets,
+            target_path,
+            self.config.max_delegations,
+            strict_errors=strict,
+        )
 
     def find_cached_target(
         self,
@@ -513,66 +544,12 @@ class Updater:
         target found in the most trusted role.
         """
 
-        # List of delegations to be interrogated. A (role, parent role) pair
-        # is needed to load and verify the delegated targets metadata.
-        delegations_to_visit = [(Targets.type, Root.type)]
-        visited_role_names: set[str] = set()
-
-        # Preorder depth-first traversal of the graph of target delegations.
-        while (
-            len(visited_role_names) <= self.config.max_delegations
-            and len(delegations_to_visit) > 0
-        ):
-            # Pop the role name from the top of the stack.
-            role_name, parent_role = delegations_to_visit.pop(-1)
-
-            # Skip any visited current role to prevent cycles.
-            if role_name in visited_role_names:
-                logger.debug("Skipping visited current role %s", role_name)
-                continue
-
-            # The metadata for 'role_name' must be downloaded/updated before
-            # its targets, delegations, and child roles can be inspected.
-            targets = self._load_targets(role_name, parent_role)
-
-            target = targets.targets.get(target_filepath)
-
-            if target is not None:
-                logger.debug("Found target in current role %s", role_name)
-                return target
-
-            # After preorder check, add current role to set of visited roles.
-            visited_role_names.add(role_name)
-
-            if targets.delegations is not None:
-                child_roles_to_visit = []
-                # NOTE: This may be a slow operation if there are many
-                # delegated roles.
-                for (
-                    child_name,
-                    terminating,
-                ) in targets.delegations.get_roles_for_target(target_filepath):
-                    logger.debug("Adding child role %s", child_name)
-                    child_roles_to_visit.append((child_name, role_name))
-                    if terminating:
-                        logger.debug("Not backtracking to other roles")
-                        delegations_to_visit = []
-                        break
-                # Push 'child_roles_to_visit' in reverse order of appearance
-                # onto 'delegations_to_visit'.  Roles are popped from the end of
-                # the list.
-                child_roles_to_visit.reverse()
-                delegations_to_visit.extend(child_roles_to_visit)
-
-        if len(delegations_to_visit) > 0:
-            logger.debug(
-                "%d roles left to visit, but allowed at most %d delegations",
-                len(delegations_to_visit),
-                self.config.max_delegations,
-            )
-
-        # If this point is reached then target is not found, return None
-        return None
+        target, _ = walk_target(
+            self._load_targets,
+            target_filepath,
+            self.config.max_delegations,
+        )
+        return target
 
 
 def _ensure_trailing_slash(url: str) -> str:
