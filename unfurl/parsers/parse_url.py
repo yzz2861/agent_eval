@@ -17,6 +17,7 @@ import re
 import urllib.parse
 
 from unfurl import utils
+from unfurl.core import Unfurl
 from unfurl.file_types import lookup_extension
 from unfurl.parsers.parse_initial_node import will_be_cleaned
 
@@ -37,11 +38,15 @@ def parse_delimited_string(unfurl_instance, node, delimiter, pairs=False) -> Non
             key, value = split_value.split('=')
             unfurl_instance.add_to_queue(
                 data_type='url.query.pair', key=key, value=value,
-                parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                parent_id=node.node_id,
+                incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
         else:
             unfurl_instance.add_to_queue(
                 data_type='string', key=None, value=split_value,
-                parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                parent_id=node.node_id,
+                incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
 
 
 def try_url_unquote(unfurl_instance, node, plus_is_space=False) -> bool:
@@ -76,7 +81,8 @@ def try_url_parse(unfurl_instance, node) -> bool:
         if (parsed_url.netloc and parsed_url.path) or (parsed_url.scheme and parsed_url.netloc):
             unfurl_instance.add_to_queue(
                 data_type='url', key=None, value=node.value, parent_id=node.node_id,
-                incoming_edge_config=urlparse_edge)
+                incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
             return True
         return False
     except (ValueError, AttributeError, TypeError):
@@ -175,48 +181,55 @@ def run(unfurl, node):
                     data_type='url.scheme', key='Scheme', value=parsed_url.scheme,
                     hover='This is the URL <b>scheme</b>, per <a href="'
                           'https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
 
             if parsed_url.netloc == parsed_url.hostname:
                 unfurl.add_to_queue(
                     data_type='url.hostname', key=None, value=parsed_url.hostname,
                     hover='This is the <b>host</b> subcomponent of authority (also often called '
                           'netloc), per <a href="https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
             else:
                 unfurl.add_to_queue(
                     data_type='url.authority', key=None, value=parsed_url.netloc,
                     hover='This is the <b>authority</b> (also often called '
                           'netloc), per <a href="https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
 
             if parsed_url.path and parsed_url.path != '/':
                 unfurl.add_to_queue(
                     data_type='url.path', key=None, value=parsed_url.path,
                     hover='This is the URL <b>path</b>, per <a href="'
                           'https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
 
             if parsed_url.params:
                 unfurl.add_to_queue(
                     data_type='url.params', key=None, value=parsed_url.params,
                     hover='This is the URL path <b>parameters</b>, per <a href="'
                           'https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
 
             if parsed_url.query:
                 unfurl.add_to_queue(
                     data_type='url.query', key=None, value=parsed_url.query,
                     hover='This is the URL <b>query</b>, per <a href="'
                           'https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
 
             if parsed_url.fragment:
                 unfurl.add_to_queue(
                     data_type='url.fragment', key=None, value=parsed_url.fragment,
                     hover='This is the URL <b>fragment</b>, per <a href="'
                           'https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
 
     elif node.data_type == 'url.path':
         # Adjacent slashes mean the path contains an empty segment. That is legal per
@@ -242,7 +255,9 @@ def run(unfurl, node):
             unfurl.add_to_queue(
                 data_type='url.path.segment', key=segment_number, value=path_segment,
                 hover='This is a URL <b>path segment</b> (the URL path is split on "/"s). '
-                      'Numbering starts at 1.', parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                      'Numbering starts at 1.', parent_id=node.node_id,
+                      incoming_edge_config=urlparse_edge,
+                      fact_kind=Unfurl.FACT_KIND_LITERAL)
 
     elif node.data_type == 'url.query' or node.data_type == 'url.fragment':
         fragment_value = node.value
@@ -272,7 +287,8 @@ def run(unfurl, node):
                 label=f'Fragment Anchor: {fragment_path}',
                 hover='This is the traditional URL <b>fragment</b> (anchor) that identifies '
                       'a specific section of the page.',
-                parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
 
         if fragment_value:
             parsed_qs = urllib.parse.parse_qs(fragment_value, keep_blank_values=True)
@@ -284,7 +300,9 @@ def run(unfurl, node):
                 for v in value:
                     unfurl.add_to_queue(
                         data_type='url.query.pair', key=key, value=v, label=f'{key}: {v}',
-                        parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                        parent_id=node.node_id,
+                        incoming_edge_config=urlparse_edge,
+                        fact_kind=Unfurl.FACT_KIND_DERIVED)
 
             # If the query string or fragment is actually another URL (as seen in some redirectors), we want to
             # continue doing subsequent parsing on it. For that, we need to recognize it and change the data_type to url.
@@ -339,14 +357,18 @@ def run(unfurl, node):
                               'https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986'
                               '</a>. It is not a "key=value" pair, so it is shown as it '
                               'was written.',
-                        parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                        parent_id=node.node_id,
+                        incoming_edge_config=urlparse_edge,
+                        fact_kind=Unfurl.FACT_KIND_LITERAL)
                     continue
 
                 key, _, value = parsed_param.partition('=')
                 unfurl.add_to_queue(
                     data_type='url.query.pair', key=key, value=value,
                     hover=path_param_hover,
-                    parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                    parent_id=node.node_id,
+                    incoming_edge_config=urlparse_edge,
+                    fact_kind=Unfurl.FACT_KIND_LITERAL)
 
     # This should only occur when a URL node was parsed previously and netloc != hostname, which means there are
     # additional subcomponents of the authority to parse: user, password, and/or port. Reparsing this way lets the
@@ -360,7 +382,8 @@ def run(unfurl, node):
                 data_type='url.username', key='Username', value=parsed_authority.username,
                 hover='This is the <b>username</b> subcomponent of authority, '
                       'per <a href="https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
 
         if parsed_authority.password:
             unfurl.add_to_queue(
@@ -368,20 +391,23 @@ def run(unfurl, node):
                 hover='This is the <b>password</b> subcomponent of authority, '
                       'per <a href="https://tools.ietf.org/html/rfc3986" '
                       'target="_blank">RFC3986</a>',
-                parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
 
         unfurl.add_to_queue(
             data_type='url.hostname', key='Host', value=parsed_authority.hostname,
             hover='This is the <b>host</b> subcomponent of authority (also often called '
                   'netloc), per <a href="https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-            parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+            parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+            fact_kind=Unfurl.FACT_KIND_LITERAL)
 
         if parsed_authority.port:
             unfurl.add_to_queue(
                 data_type='url.port', key='Port', value=parsed_authority.port,
                 hover='This is the <b>port</b> subcomponent of authority, '
                       'per <a href="https://tools.ietf.org/html/rfc3986" target="_blank">RFC3986</a>',
-                parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
 
     elif node.data_type == 'url.query.pair':
         if node.key in ['l', 'lang', 'language', 'set-lang']:
@@ -446,7 +472,8 @@ def run(unfurl, node):
             unfurl.add_to_queue(
                 data_type='file.ext', key='File Extension', value=extension,
                 hover=hover,
-                parent_id=node.node_id, incoming_edge_config=urlparse_edge)
+                parent_id=node.node_id, incoming_edge_config=urlparse_edge,
+                fact_kind=Unfurl.FACT_KIND_LITERAL)
 
         # RFC 3986 calls a ";"-delimited run inside a segment the path parameters, but
         # urlparse only splits them off the *last* segment, so a run in any earlier one

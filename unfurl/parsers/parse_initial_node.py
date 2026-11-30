@@ -15,6 +15,8 @@
 import re
 from collections import Counter
 
+from unfurl.core import Unfurl
+
 cleaning_edge = {
     'color': {
         'color': '#2C63FF'
@@ -162,4 +164,5 @@ def run(unfurl, node):
         cleaned_value, hover = cleaned
         unfurl.add_to_queue(data_type=node.data_type, key=node.key, value=cleaned_value,
                             hover=hover, parent_id=node.node_id,
-                            incoming_edge_config=cleaning_edge)
+                            incoming_edge_config=cleaning_edge,
+                            fact_kind=Unfurl.FACT_KIND_DERIVED)

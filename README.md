@@ -88,6 +88,21 @@ options:
 `-l` enables remote lookups for a single run; see [Configuration](#configuration) to turn
 them on persistently.
 
+### Offline fact protocol
+
+`-t json` and `Unfurl.generate_full_json()` include a fact protocol for offline
+consumers. Nodes remain the complete generation graph, while the top-level `facts`
+list merges observations with the same `data_type`, `key`, and `value`.
+
+Each merged fact keeps every parser-specific assertion and each assertion's root-to-node
+generation chain. Assertions are either `literal` (strength 2, a value carried directly
+in the input or extracted as a URL component) or `derived` (strength 1, a value produced
+by interpretation or transformation). A merged fact uses the strongest available kind,
+but never removes weaker assertions or their chains. An assertion also records the parser
+it depends on in `depends_on_parser`; if that parser is absent from a run, neither its
+assertion nor its source chain appears, so assertions relying only on that parser fail
+closed.
+
 ### Docker 
 
 1. `git clone https://github.com/RyanDFIR/unfurl`

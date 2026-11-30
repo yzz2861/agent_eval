@@ -154,6 +154,16 @@ def preload_reference_data():
 
 
 class Unfurl:
+    FACT_KIND_LITERAL = 'literal'
+    FACT_KIND_DERIVED = 'derived'
+    FACT_STRENGTHS = {
+        FACT_KIND_DERIVED: 1,
+        FACT_KIND_LITERAL: 2,
+    }
+    FACT_PROTOCOL_VERSION = '1.0'
+    INPUT_PARSER_NAME = 'input'
+    LITERAL_PARSER_NAMES = frozenset({INPUT_PARSER_NAME})
+
     def __init__(self, remote_lookups=None):
         self.graph = networkx.DiGraph()
         self.nodes = {}
@@ -173,6 +183,7 @@ class Unfurl:
         self.link_expansions_made = 0
         self.link_expansion_results = {}
         self.stash = {}
+        self.current_parser = None
 
         config = load_config()
         if config.has_section('API_KEYS'):
@@ -224,7 +235,9 @@ class Unfurl:
 
     class Node:
         def __init__(self, node_id, data_type, key, value, label=None, hover=None,
-                     parent_id=None, incoming_edge_config=None, extra_options=None):
+                     parent_id=None, incoming_edge_config=None,
+                     extra_options=None,
+                     parser_name=None, fact_kind=None):
             self.node_id = node_id
             self.data_type = data_type
             self.key = key
@@ -234,6 +247,9 @@ class Unfurl:
             self.parent_id = parent_id
             self.incoming_edge_config = incoming_edge_config
             self.extra_options = extra_options
+            self.parser_name = parser_name or Unfurl.INPUT_PARSER_NAME
+            self.fact_kind = fact_kind or Unfurl.FACT_KIND_DERIVED
+            self.fact_strength = Unfurl.FACT_STRENGTHS[self.fact_kind]
 
             if self.label is None:
                 if self.key and self.value:
@@ -559,13 +575,18 @@ class Unfurl:
         return new_id
 
     def create_node(
-            self, data_type, key, value, label, hover, parent_id=None,
-            incoming_edge_config=None, extra_options=None):
+            self, data_type, key, value, label, hover,
+            parent_id=None,
+            incoming_edge_config=None, extra_options=None,
+            parser_name=None, fact_kind=None):
+        parser_name, fact_kind = self.resolve_fact_provenance(
+            parser_name, fact_kind)
         new_node = self.Node(
             self.get_id(), data_type=data_type, key=key, value=value,
             label=label, hover=hover, parent_id=parent_id,
             incoming_edge_config=incoming_edge_config,
-            extra_options=extra_options)
+            extra_options=extra_options, parser_name=parser_name,
+            fact_kind=fact_kind)
         assert new_node.node_id not in self.nodes.keys()
         self.nodes[new_node.node_id] = new_node
         self.graph.add_node(new_node)
@@ -594,7 +615,10 @@ class Unfurl:
 
     def add_to_queue(
             self, data_type, key, value, label=None, hover=None,
-            parent_id=None, incoming_edge_config=None, extra_options=None):
+            parent_id=None, incoming_edge_config=None,
+            extra_options=None, parser_name=None, fact_kind=None):
+        parser_name, fact_kind = self.resolve_fact_provenance(
+            parser_name, fact_kind)
         new_item = {
             'data_type': data_type,
             'key': key,
@@ -602,7 +626,9 @@ class Unfurl:
             'label': label,
             'hover': hover,
             'incoming_edge_config': incoming_edge_config,
-            'extra_options': extra_options
+            'extra_options': extra_options,
+            'parser_name': parser_name,
+            'fact_kind': fact_kind,
         }
 
         if parent_id:
@@ -616,6 +642,20 @@ class Unfurl:
         log.info(f'Added to queue: {new_item}')
         self.queue.put(new_item)
 
+    def resolve_fact_provenance(self, parser_name=None, fact_kind=None):
+        """Resolve parser and fact strength for a queued or created node."""
+        resolved_parser = (
+            parser_name or self.current_parser or self.INPUT_PARSER_NAME)
+        resolved_kind = fact_kind
+        if resolved_kind is None:
+            if resolved_parser in self.LITERAL_PARSER_NAMES:
+                resolved_kind = self.FACT_KIND_LITERAL
+            else:
+                resolved_kind = self.FACT_KIND_DERIVED
+        if resolved_kind not in self.FACT_STRENGTHS:
+            raise ValueError(f'Unknown fact kind: {resolved_kind}')
+        return resolved_parser, resolved_kind
+
     def run_plugins(self, node):
 
         for unfurl_parser in unfurl.parsers.__all__:
@@ -625,10 +665,13 @@ class Unfurl:
                 log.exception(f'Failed to import {unfurl_parser}: {e}')
                 continue
 
+            self.current_parser = unfurl_parser
             try:
                 parser.run(self, node)
             except Exception as e:
                 log.exception(f'Exception in {unfurl_parser}: {e}')
+            finally:
+                self.current_parser = None
 
     def parse(self, queued_item):
         item = queued_item
@@ -655,7 +698,9 @@ class Unfurl:
             label=item['label'], hover=hover,
             parent_id=item.get('parent_id', None),
             incoming_edge_config=item.get('incoming_edge_config', None),
-            extra_options=item.get('extra_options', None))
+            extra_options=item.get('extra_options', None),
+            parser_name=item.get('parser_name'),
+            fact_kind=item.get('fact_kind'))
 
         if repeated_ancestor:
             log.info(
@@ -677,6 +722,7 @@ class Unfurl:
         self.next_id = 1
         self.link_expansions_made = 0
         self.link_expansion_results = {}
+        self.current_parser = None
 
     def take_link_expansion(self):
         """Claim one of this input's link-expansion requests; False if none are left.
@@ -748,13 +794,104 @@ class Unfurl:
         return data_json
 
     def generate_full_json(self):
-        data_json = {'nodes': [], 'edges': []}
+        data_json = {
+            'nodes': [],
+            'edges': [],
+            'fact_protocol': self.generate_fact_protocol_metadata(),
+            'facts': self.generate_merged_facts(),
+        }
         for orig_node in self.graph.nodes():
             data_json['nodes'].append(orig_node.to_dict())
         for orig_edge in self.graph.edges():
             data_json['edges'].append(orig_edge)
 
         return data_json
+
+    def generate_fact_protocol_metadata(self):
+        return {
+            'version': self.FACT_PROTOCOL_VERSION,
+            'offline': not self.remote_lookups,
+            'merge_key': ['data_type', 'key', 'value'],
+            'strengths': dict(self.FACT_STRENGTHS),
+            'literal_parsers': sorted(self.LITERAL_PARSER_NAMES),
+        }
+
+    def get_generation_chain_ids(self, node):
+        parent_nodes = list(self.graph.predecessors(node))
+        if not parent_nodes:
+            return [[node.node_id]]
+
+        chains = []
+        for parent_node in parent_nodes:
+            for parent_chain in self.get_generation_chain_ids(parent_node):
+                chains.append(parent_chain + [node.node_id])
+        return chains
+
+    def build_generation_chain(self, node):
+        chains = []
+        for chain_ids in self.get_generation_chain_ids(node):
+            chains.append({
+                'node_ids': chain_ids,
+                'steps': [
+                    {
+                        'node_id': node_id,
+                        'parser': self.nodes[node_id].parser_name,
+                        'fact_kind': self.nodes[node_id].fact_kind,
+                        'strength': self.nodes[node_id].fact_strength,
+                    }
+                    for node_id in chain_ids
+                ]
+            })
+        return chains
+
+    def generate_merged_facts(self):
+        """Merge equal observations, retaining parser-specific assertions."""
+        merged_facts = {}
+
+        for node in self.graph.nodes():
+            fact_key = (node.data_type, node.key, node.value)
+            if fact_key not in merged_facts:
+                merged_facts[fact_key] = {
+                    'data_type': node.data_type,
+                    'key': node.key,
+                    'value': node.value,
+                    'fact_kind': node.fact_kind,
+                    'strength': node.fact_strength,
+                    'merged': False,
+                    'assertions': [],
+                    'sources': [],
+                }
+
+            fact = merged_facts[fact_key]
+            chains = self.build_generation_chain(node)
+            assertion = {
+                'assertion_id': f'assertion-{node.node_id}',
+                'node_id': node.node_id,
+                'parser': node.parser_name,
+                'depends_on_parser': node.parser_name,
+                'fact_kind': node.fact_kind,
+                'strength': node.fact_strength,
+                'generation_chains': chains,
+            }
+            fact['assertions'].append(assertion)
+            fact['sources'].append({
+                'assertion_id': assertion['assertion_id'],
+                'parser': node.parser_name,
+                'node_id': node.node_id,
+                'generation_chain_ids': [
+                    chain['node_ids'] for chain in chains],
+            })
+
+            if node.fact_strength > fact['strength']:
+                fact['strength'] = node.fact_strength
+                fact['fact_kind'] = node.fact_kind
+
+        facts = list(merged_facts.values())
+        for fact_number, fact in enumerate(facts, start=1):
+            fact['fact_id'] = f'fact-{fact_number}'
+            fact['assertion_count'] = len(fact['assertions'])
+            fact['merged'] = fact['assertion_count'] > 1
+        return facts
 
     @staticmethod
     def transform_3d_node(node):
