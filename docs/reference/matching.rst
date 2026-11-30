@@ -41,6 +41,34 @@ SigmaMatch
    :undoc-members:
    :show-inheritance:
 
+Alert Coordination
+------------------
+
+.. autoclass:: sigma.matching.AlertCoordinationSimulator
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.AlertCoordinationResult
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.CoordinatedAlert
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.CoordinatedAction
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. autoclass:: sigma.matching.AlertEvidence
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 SigmaRuleMatcher
 ----------------
 

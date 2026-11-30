@@ -192,6 +192,41 @@ when integrating with resource-managed environments:
             for m in matcher.match(event):
                 handle_match(m)
 
+Offline Alert Coordination
+--------------------------
+
+Use :class:`~sigma.matching.AlertCoordinationSimulator` when two rules can match the same event
+but have different handling requirements. The simulator accepts the tags that may be displayed
+together and the dispositions that are allowed in the offline exercise. It keeps one
+:class:`~sigma.matching.AlertEvidence` object per independent rule match, then groups matching
+evidence for review.
+
+A coordinated alert is display-only when its evidence has different dispositions. Each allowed
+disposition still becomes a separate :class:`~sigma.matching.CoordinatedAction`, so matching the
+same event never causes registration and isolation to execute as one implicit combined action.
+
+.. code-block:: python
+
+    from sigma.matching import AlertCoordinationSimulator
+
+    with AlertCoordinationSimulator(
+        collection,
+        mergeable_tags={"response.case", "response.host-alpha"},
+        allowed_dispositions={"register", "isolate"},
+        disposition_by_rule={
+            "register_execution": "register",
+            "isolate_execution": "isolate",
+        },
+    ) as simulator:
+        result = simulator.simulate(events)
+
+    for alert in result.alerts:
+        print(alert.display_only, alert.display_only_reasons)
+        for evidence in alert.evidence:
+            print(evidence.rule_name, evidence.condition, evidence.disposition)
+        for action in alert.actions:
+            print(action.disposition, len(action.evidence))
+
 Correlation Rules
 -----------------
 
