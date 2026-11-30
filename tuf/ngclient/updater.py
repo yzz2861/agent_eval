@@ -214,6 +214,37 @@ class Updater:
             self.refresh()
         return self._preorder_depth_first_walk(target_path)
 
+    def get_targetinfo_with_role(
+        self, target_path: str
+    ) -> tuple[TargetFile, str, int] | None:
+        """Return target info together with the trusted role that supplied it.
+
+        This is the same lookup as ``get_targetinfo()``, but the result also
+        contains the role name and role metadata version.  Approval workflows
+        use this to bind a decision to the exact verified target entry rather
+        than only to the target path.
+
+        Args:
+            target_path: `path-relative-URL string
+                <https://url.spec.whatwg.org/#path-relative-url-string>`_
+                that uniquely identifies the target within the repository.
+
+        Raises:
+            OSError: New metadata could not be written to disk
+            RepositoryError: Metadata failed to verify in some way
+            DownloadError: Download of a metadata file failed in some way
+
+        Returns:
+            ``(TargetFile, role_name, role_version)`` or ``None``.
+        """
+        if Targets.type not in self._trusted_set:
+            self.refresh()
+        result = self._preorder_depth_first_walk_with_role(target_path)
+        if result is None:
+            return None
+        targetinfo, role = result
+        return targetinfo, role, self._trusted_set[role].version
+
     def find_cached_target(
         self,
         targetinfo: TargetFile,
@@ -513,6 +544,15 @@ class Updater:
         target found in the most trusted role.
         """
 
+        result = self._preorder_depth_first_walk_with_role(target_filepath)
+        if result is None:
+            return None
+        return result[0]
+
+    def _preorder_depth_first_walk_with_role(
+        self, target_filepath: str
+    ) -> tuple[TargetFile, str] | None:
+        """Return the target and the trusted role that supplied it."""
         # List of delegations to be interrogated. A (role, parent role) pair
         # is needed to load and verify the delegated targets metadata.
         delegations_to_visit = [(Targets.type, Root.type)]
@@ -539,7 +579,7 @@ class Updater:
 
             if target is not None:
                 logger.debug("Found target in current role %s", role_name)
-                return target
+                return target, role_name
 
             # After preorder check, add current role to set of visited roles.
             visited_role_names.add(role_name)
