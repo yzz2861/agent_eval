@@ -1,3 +1,4 @@
+import datetime as dt
 import logging
 from typing import Any, Optional, Union
 
@@ -16,10 +17,21 @@ class Plugin:
     def __init_subclass__(cls) -> None:
         PLUGINS.add(cls)
 
-    def __init__(self, registry_hive: RegistryHive, as_json=False, trim_values=False):
+    def __init__(
+        self,
+        registry_hive: RegistryHive,
+        as_json=False,
+        trim_values=False,
+        investigation_time: Optional[Union[dt.datetime, str, int, float]] = None,
+        as_of: Optional[Union[dt.datetime, str, int, float]] = None,
+        reference_time: Optional[Union[dt.datetime, str, int, float]] = None,
+    ):
         self.registry_hive = registry_hive
         self.as_json = as_json
         self.trim_values = trim_values
+        self.investigation_time = (
+            investigation_time if investigation_time is not None else as_of if as_of is not None else reference_time
+        )
 
         self.partial_hive_path = registry_hive.partial_hive_path
 

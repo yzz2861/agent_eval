@@ -17,6 +17,7 @@ from construct import (
     StreamError,
 )
 
+from regipy.control_sets import discover_control_sets, resolve_control_sets
 from regipy.exceptions import (
     NoRegistrySubkeysException,
     RegipyGeneralException,
@@ -321,15 +322,39 @@ class RegistryHive:
         :return: A list of paths, including the control sets
         """
 
+        control_set_names = discover_control_sets(self)
+        if not control_set_names:
+            control_set_names = [path.lstrip("\\") for path in self.CONTROL_SETS]
+
         found_control_sets = []
-        for cs in self.CONTROL_SETS:
+        for cs in control_set_names:
             try:
-                found_control_sets.append(self.get_key(cs))
+                found_control_sets.append(self.get_key(f"\\{cs}"))
             except RegistryKeyNotFoundException:
                 continue
         result = [rf"\{subkey.name}\{registry_path}" for subkey in found_control_sets]
         logger.debug(f"Found control sets: {result}")
         return result
+
+    def get_control_set_names(self):
+        """Return every ``ControlSetNNN`` present in this hive, in numeric order."""
+        return discover_control_sets(self)
+
+    def resolve_control_sets(self, investigation_time=None, as_json=False, as_of=None, reference_time=None):
+        """Resolve the selected control set and its fallbacks.
+
+        ``investigation_time`` is optional and accepts an aware datetime, an
+        ISO-8601 string, a Unix timestamp, or a raw Windows FILETIME.  When the
+        selector is unavailable it is used to infer the newest control set that
+        existed at that point in time.
+        """
+        return resolve_control_sets(
+            self,
+            investigation_time=investigation_time,
+            as_json=as_json,
+            as_of=as_of,
+            reference_time=reference_time,
+        )
 
 
 class HBin:

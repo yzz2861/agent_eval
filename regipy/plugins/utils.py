@@ -91,6 +91,9 @@ def run_relevant_plugins(
     plugins=None,
     include_unvalidated=False,
     continue_on_error=False,
+    investigation_time=None,
+    as_of=None,
+    reference_time=None,
 ):
     """
     Execute the relevant plugins on the hive
@@ -106,11 +109,21 @@ def run_relevant_plugins(
                               {"error": "<message>"} and the run continues. If False (default),
                               the original behavior applies: ModuleNotFoundError is logged and
                               the plugin is skipped, and any other exception propagates.
+    :param investigation_time: Explicit investigation timestamp for plugins that
+                               compare state as it existed at a point in time
+    :param as_of: Alias for investigation_time
+    :param reference_time: Alias for investigation_time
     :return: The result, as dict
     """
     plugin_results = {}
     for plugin_class in PLUGINS:
-        plugin = plugin_class(registry_hive, as_json=as_json)
+        plugin = plugin_class(
+            registry_hive,
+            as_json=as_json,
+            investigation_time=investigation_time,
+            as_of=as_of,
+            reference_time=reference_time,
+        )
 
         # If the list of plugins is defined, but the plugin is not in the list skip it.
         if plugins and plugin.NAME not in plugins:

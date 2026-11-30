@@ -43,6 +43,7 @@
 | routes                        | Get list of routes                                                                       | RoutesPlugin                    | RoutesPluginValidationCase                    | True      |
 | safeboot_configuration        | Get safeboot configuration                                                               | SafeBootConfigurationPlugin     | SafeBootConfigurationPluginValidationCase     | True      |
 | samparse                      | Parses user accounts from SAM hive                                                       | SAMParsePlugin                  | SAMParsePluginValidationCase                  | True      |
+| service_state                 | Compare service state across current and fallback control sets                           | ServiceStatePlugin              | ServiceStatePluginValidationCase              | True      |
 | services                      | Enumerate the services in the SYSTEM hive                                                | ServicesPlugin                  | ServicesPluginValidationCase                  | True      |
 | shimcache                     | Parse Shimcache artifact                                                                 | ShimCachePlugin                 | AmCacheValidationCase                         | True      |
 | shutdown                      | Get shutdown data                                                                        | ShutdownPlugin                  | ShutdownPluginValidationCase                  | True      |

@@ -37,6 +37,7 @@
     "routes",
     "safeboot_configuration",
     "samparse",
+    "service_state",
     "services",
     "shimcache",
     "shutdown",

@@ -8,6 +8,7 @@ from regipy.exceptions import (
 )
 from regipy.hive_types import SYSTEM_HIVE_TYPE
 from regipy.plugins.plugin import Plugin
+from regipy.plugins.system.service_state import ServiceStatePlugin
 from regipy.utils import convert_wintime
 
 logger = logging.getLogger(__name__)
@@ -64,3 +65,12 @@ class ServicesPlugin(Plugin):
                 }
                 services.append(entry)
             self.entries[control_set_services_path]["services"] = services
+
+
+# Descriptive aliases used by callers that treat this report as a control-set
+# comparison.  They deliberately point at the same class so only one plugin is
+# registered with the plugin framework.
+ControlSetServiceStatePlugin = ServiceStatePlugin
+ControlSetServicesPlugin = ServiceStatePlugin
+ServiceControlSetPlugin = ServiceStatePlugin
+ServiceControlSetStatePlugin = ServiceStatePlugin

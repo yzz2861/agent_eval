@@ -17,6 +17,7 @@ from .validation.validation_tests import typed_urls_plugin_validation
 from .validation.validation_tests import profile_list_plugin_validation
 from .validation.validation_tests import print_demon_plugin_validation
 from .validation.validation_tests import services_plugin_validation
+from .validation.validation_tests import service_state_validation
 from .validation.validation_tests import local_sid_plugin_validation
 from .validation.validation_tests import boot_key_plugin_validation
 from .validation.validation_tests import host_domain_name_plugin_validation

@@ -269,6 +269,34 @@ run_relevant_plugins(reg, as_json=True)
 }
 ```
 
+#### Compare service state across control sets
+
+`service_state` follows `SYSTEM\Select` instead of assuming that
+`ControlSet001` is current. It reports the selected control set, every fallback
+control set, and every service with its original control-set/source path, so a
+service with the same name in two control sets is never collapsed into a single
+record.
+
+```python
+from regipy.plugins.system.service_state import ServiceStatePlugin
+
+plugin = ServiceStatePlugin(reg, as_json=True, investigation_time="2024-01-01T00:00:00Z")
+plugin.run()
+
+# The same service can appear once per source; use source_path/control_set to
+# distinguish them. When all co-present copies match, the conclusion is
+# "consistent"; differing values produce "different".
+print(plugin.entries["conclusion"])
+print(plugin.entries["services"][0]["source_path"])
+```
+
+The same resolution is available on the hive object:
+
+```python
+selection = reg.resolve_control_sets(investigation_time="2024-01-01T00:00:00Z", as_json=True)
+print(selection["selected_control_set"], selection["fallback_control_sets"])
+```
+
 ## Validation cases
 
 [Validation cases report](regipy_tests/validation/plugin_validation.md)

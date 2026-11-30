@@ -238,7 +238,24 @@ def registry_dump(
     help="Continue running the remaining plugins when a plugin fails, "
     'recording the failure in the result as {"error": "<message>"} instead of aborting.',
 )
-def run_plugins(hive_path, output_path, plugins, hive_type, partial_hive_path, verbose, include_unvalidated, continue_on_error):
+@click.option(
+    "--as-of",
+    "investigation_time",
+    type=click.STRING,
+    required=False,
+    help="Explicit investigation timestamp in ISO-8601 form for point-in-time plugin results.",
+)
+def run_plugins(
+    hive_path,
+    output_path,
+    plugins,
+    hive_type,
+    partial_hive_path,
+    verbose,
+    include_unvalidated,
+    continue_on_error,
+    investigation_time,
+):
     _setup_logging(verbose=verbose)
     registry_hive = RegistryHive(hive_path, hive_type=hive_type, partial_hive_path=partial_hive_path)
     click.secho(f"Loaded {len(PLUGINS)} plugins", fg="white")
@@ -271,6 +288,7 @@ def run_plugins(hive_path, output_path, plugins, hive_type, partial_hive_path, v
         plugins=plugins,
         include_unvalidated=include_unvalidated,
         continue_on_error=continue_on_error,
+        investigation_time=investigation_time,
     )
 
     # If output path was set, dump results to disk
