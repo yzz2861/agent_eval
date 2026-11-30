@@ -161,6 +161,9 @@ Tools to analyze the structure of OLE files
    orphaned entries.
 -  `olemap <https://github.com/decalage2/oletools/wiki/olemap>`__: to
    display a map of all the sectors in an OLE file.
+-  `oleevidence <doc/oleevidence.md>`__: read-only occurrence evidence
+   for nested OLE/OOXML attachments, with a bounded cumulative read
+   budget and a digest-based content index.
 
 Projects using oletools:
 ------------------------

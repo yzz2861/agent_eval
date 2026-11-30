@@ -12,4 +12,5 @@ recursive-include cheatsheet *.pdf
 global-exclude *.pyc
 
 recursive-include tests *.py
+recursive-include demo *.py
 graft tests/test-data
