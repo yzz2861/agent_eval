@@ -1,0 +1,11 @@
+{
+  "include": [
+    "B102",
+    "B301",
+    "B602"
+  ],
+  "severity_overrides": {
+    "B301": "HIGH"
+  }
+}
+

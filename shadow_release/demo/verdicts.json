@@ -1,0 +1,13 @@
+{
+  "B102": {
+    "verdict": "false_positive",
+    "reviewer": "sec-ops",
+    "note": "exec only formats the trusted internal TEMPLATE constant; no external input"
+  },
+  "B301": {
+    "verdict": "true_positive",
+    "reviewer": "sec-ops",
+    "note": "pickle.loads on caller-supplied blob; fix scheduled"
+  }
+}
+
