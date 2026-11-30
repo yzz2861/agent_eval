@@ -11,10 +11,21 @@ from dissect.etl.exceptions import (
     InvalidRecordError,
     ManifestNotFoundError,
 )
+from dissect.etl.residency import (
+    CrossProcessorConflict,
+    MissingNextSwitch,
+    SwitchEvent,
+    ThreadIdReuse,
+    ThreadResidency,
+    ThreadResidencyReport,
+    cswitch_events,
+    thread_residencies,
+)
 
 __all__ = [
     "ETL",
     "Buffer",
+    "CrossProcessorConflict",
     "Error",
     "ExtendedDataItemException",
     "InvalidBufferError",
@@ -23,4 +34,11 @@ __all__ = [
     "InvalidMarkerError",
     "InvalidRecordError",
     "ManifestNotFoundError",
+    "MissingNextSwitch",
+    "SwitchEvent",
+    "ThreadIdReuse",
+    "ThreadResidency",
+    "ThreadResidencyReport",
+    "cswitch_events",
+    "thread_residencies",
 ]
