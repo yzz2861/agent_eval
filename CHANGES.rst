@@ -4,7 +4,10 @@ Changes
 9.1 (unreleased)
 ----------------
 
-- Nothing changed yet.
+- Add an explicit commit protocol to ``PrintCollector``.  ``debug_output``
+  exposes partial output for diagnostics, ``commit()`` publishes only a
+  complete run, and ``rollback()`` clears a failed collector's slot.  Nested
+  print scopes keep independent slots.
 
 
 9.0 (2026-11-04)

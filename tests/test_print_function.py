@@ -1,4 +1,5 @@
 import RestrictedPython
+import pytest
 from RestrictedPython.PrintCollector import PrintCollector
 
 
@@ -356,3 +357,132 @@ def test_print_function_conditional_print():
 
     assert glb['func'](True) == '1\n'
     assert glb['func'](False) == ''
+
+
+PARTIAL_APPROVAL = """
+print('approved: first')
+print('approved: second')
+raise ValueError('approval failed')
+"""
+
+
+def _run_with_collector(source):
+    collector = PrintCollector(None)
+    code, errors = compiler(source)[:2]
+    assert code is not None
+    assert errors == ()
+    glb = {
+        '_print_': lambda _getattr_: collector,
+        '_getattr_': None,
+        'ValueError': ValueError,
+    }
+    return collector, code, glb
+
+
+def test_print_collector_commit_reads_only_complete_output():
+    collector, code, glb = _run_with_collector(
+        "print('approved: first')\nprint('approved: second')\n")
+
+    exec(code, glb)
+
+    assert collector.debug_output == (
+        'approved: first\napproved: second\n')
+    assert collector.debug == collector.debug_output
+    assert collector.text == collector.debug_output
+    assert collector.getvalue() == collector.debug_output
+    assert collector() == collector.debug_output
+    assert collector.published_output == ''
+    assert collector.publish() == ''
+    assert not collector.is_committed
+
+    assert collector.commit() == collector.debug_output
+    assert collector.is_committed
+    assert collector.published_output == collector.debug_output
+    assert collector.published == collector.debug_output
+    assert collector.publish() == collector.debug_output
+    assert collector.output == collector.debug_output
+
+
+def test_print_collector_failure_clears_partial_output():
+    collector, code, glb = _run_with_collector(PARTIAL_APPROVAL)
+
+    try:
+        exec(code, glb)
+    except ValueError:
+        collector.rollback()
+
+    assert collector.debug_output == ''
+    assert collector.published_output == ''
+    assert collector() == ''
+    assert not collector.is_committed
+
+
+def test_print_collector_nested_slots_are_isolated():
+    outer = PrintCollector(None)
+    inner = PrintCollector(None)
+
+    outer.write('outer: approved\n')
+    inner.write('inner: approved\n')
+
+    inner.rollback()
+
+    assert inner.debug_output == ''
+    assert inner.published_output == ''
+    assert outer.debug_output == 'outer: approved\n'
+    assert outer.published_output == ''
+
+    assert outer.commit() == 'outer: approved\n'
+    assert outer.published_output == 'outer: approved\n'
+
+
+NESTED_FAILED_APPROVAL = """
+def child():
+    print('approved: child')
+    raise ValueError('child failed')
+
+def parent():
+    try:
+        child()
+    except ValueError:
+        print('failed: child')
+    return printed
+"""
+
+
+def test_failed_nested_call_does_not_publish_child_output():
+    code, errors = compiler(NESTED_FAILED_APPROVAL)[:2]
+    assert code is not None
+    assert errors == ()
+    glb = {
+        '_print_': PrintCollector,
+        '_getattr_': None,
+        'ValueError': ValueError,
+    }
+    exec(code, glb)
+
+    assert glb['parent']() == 'failed: child\n'
+
+
+def test_print_collector_context_protocol():
+    collector = PrintCollector(None)
+    with collector:
+        collector.write('complete\n')
+
+    assert collector.is_committed
+    assert collector.published_output == 'complete\n'
+
+    with pytest.raises(ValueError):
+        with collector:
+            collector.write('partial\n')
+            raise ValueError('failure')
+
+    assert collector.debug_output == ''
+    assert collector.published_output == ''
+
+    with pytest.raises(ValueError):
+        with collector.transaction():
+            collector.write('partial\n')
+            raise ValueError('failure')
+
+    assert collector.debug_output == ''
+    assert collector.published_output == ''

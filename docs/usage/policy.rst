@@ -154,6 +154,30 @@ collector collects it.  We can have access to the text using the
     >>> result
     'Hello World!\n'
 
+The collector also provides an explicit commit protocol.  The text buffered
+while the restricted code runs is available through ``debug_output`` (or by
+calling the collector, which preserves the historical behavior).  That view is
+useful for diagnostics, but it is not publishable output.  Only a complete run
+may be published by calling ``commit()`` after the restricted code returned
+successfully::
+
+    >>> from RestrictedPython.PrintCollector import PrintCollector
+    >>> collector = PrintCollector()
+    >>> collector.write('first result\n')
+    >>> collector.debug_output
+    'first result\n'
+    >>> collector.published_output
+    ''
+    >>> collector.commit()
+    'first result\n'
+    >>> collector.published_output
+    'first result\n'
+
+If execution fails, call ``rollback()`` (or ``clear()``) instead.  This
+discards the partial text so it cannot be mistaken for approved output.  Every
+collector owns one slot: nested calls only commit or roll back the collector
+created for their own print scope.
+
 Built-ins
 .........
 
