@@ -20,7 +20,7 @@ from collections.abc import Generator, Iterable
 from datetime import datetime
 from enum import Enum
 from itertools import chain
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 from uuid import UUID, uuid4
 from warnings import warn
 
@@ -715,6 +715,15 @@ class Bom:
 
         return None
 
+    def attribute_versions(
+        self,
+        declarations: Iterable[Any] = (),
+        **__: Any,
+    ) -> Any:
+        """Attribute this BOM's vulnerabilities and evidence offline."""
+        from .attribution import BomVersionAttribution
+        return BomVersionAttribution.from_boms((self,), declarations, **__).resolve()
+
     def get_urn_uuid(self) -> str:
         """
         Get the unique reference for this Bom.
@@ -885,3 +894,18 @@ class Bom:
 
     def __repr__(self) -> str:
         return f'<Bom uuid={self.serial_number}, hash={hash(self)}>'
+
+
+_ATTRIBUTION_EXPORTS = frozenset((
+    'AttributionConflict', 'BomVersionAttribution', 'ComponentContinuity',
+    'ContinuityDeclaration', 'ContinuityKind', 'EvidenceScope',
+    'OfflineVersionAttribution', 'RemediationHistory', 'VersionAttribution',
+    'attribute_bom_versions', 'attribute_version_history', 'attribute_versions',
+))
+
+
+def __getattr__(name: str) -> Any:
+    if name in _ATTRIBUTION_EXPORTS:
+        from . import attribution
+        return getattr(attribution, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

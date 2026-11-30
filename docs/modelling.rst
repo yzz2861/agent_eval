@@ -24,6 +24,42 @@ Vulnerabilities are supported by the Model as of version 0.3.0.
     **Note:** Known vulnerabilities associated with Components can be sourced from various data sources, but this library
     will not source them for you. Perhaps look at `Jake`_ if you're interested in this.
 
+Offline version attribution
+---------------------------
+
+When component coordinates stay the same but a module is renamed or split,
+findings from older BOMs cannot be attributed from coordinates alone.  The
+:class:`cyclonedx.model.attribution.VersionAttribution` ledger applies explicit
+continuity declarations supplied by the caller and never performs a network
+lookup.
+
+.. code-block:: python
+
+    from cyclonedx.model.attribution import (
+        ContinuityDeclaration, ContinuityKind, EvidenceScope, VersionAttribution,
+    )
+
+    attribution = VersionAttribution([
+        ContinuityDeclaration(
+            old_component, [left_component, right_component],
+            kind=ContinuityKind.SPLIT,
+            issue_owner=left_component,
+            evidence_scope=EvidenceScope.ALL,
+        ),
+    ])
+    attribution.add_issue(old_component, old_issue, remediation_history=[old_fix])
+    attribution.add_evidence(old_component, old_evidence)
+    attribution.add_remediation(old_issue, right_component, right_fix)
+    attribution.resolve()
+
+    attribution.issue_owners(old_issue)        # owners, including retained conflicts
+    attribution.evidence_for(right_component)  # shared evidence
+    attribution.remediation_history_for(left_component)
+
+Conflicting declarations retain every declared owner in
+:attr:`cyclonedx.model.attribution.VersionAttribution.conflicts`; remediation
+records are merged, so one split successor never overwrites another's history.
+
 Example BOM created programmatically
 ------------------------------------
 

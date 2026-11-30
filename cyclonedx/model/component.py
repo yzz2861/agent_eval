@@ -1748,3 +1748,21 @@ class Component(Dependable):
     def __repr__(self) -> str:
         return f'<Component bom-ref={self.bom_ref!r}, group={self.group}, name={self.name}, ' \
             f'version={self.version}, type={self.type}>'
+
+
+_ATTRIBUTION_EXPORTS = frozenset((
+    'AttributionConflict', 'AttributionEngine', 'AttributionResolver',
+    'AttributionResult', 'ComponentContinuity', 'Continuity',
+    'ContinuityDeclaration', 'ContinuityKind', 'ContinuityRelation',
+    'ContinuityType', 'EvidencePolicy', 'EvidencePropagation', 'EvidenceScope',
+    'OfflineVersionAttribution', 'OfflineVersionAttributor',
+    'RemediationHistory', 'VersionAttribution', 'VersionAttributor',
+    'VersionContinuity', 'attribute_versions',
+))
+
+
+def __getattr__(name: str) -> Any:
+    if name in _ATTRIBUTION_EXPORTS:
+        from . import attribution
+        return getattr(attribution, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

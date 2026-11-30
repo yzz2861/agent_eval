@@ -1263,3 +1263,19 @@ class Copyright:
 
     def __repr__(self) -> str:
         return f'<Copyright text={self.text}>'
+
+
+_ATTRIBUTION_EXPORTS = frozenset((
+    'AttributionConflict', 'BomVersionAttribution', 'ComponentContinuity',
+    'ContinuityDeclaration', 'ContinuityKind', 'EvidenceScope',
+    'IssueAttribution', 'OfflineVersionAttribution', 'RemediationHistory',
+    'VersionAttribution', 'attribute_bom_versions', 'attribute_version_history',
+    'attribute_versions',
+))
+
+
+def __getattr__(name: str) -> Any:
+    if name in _ATTRIBUTION_EXPORTS:
+        from . import attribution
+        return getattr(attribution, name)
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
