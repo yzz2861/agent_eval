@@ -17,12 +17,15 @@
 #   limitations under the License.
 from __future__ import absolute_import
 
+import datetime
 import re
 import xml.sax.saxutils
+import xml.etree.ElementTree
 
 import Evtx.Nodes as e_nodes
 
 XML_HEADER = '<?xml version="1.1" encoding="utf-8" standalone="yes" ?>\n'
+EVENT_XML_NAMESPACE = "http://schemas.microsoft.com/win/2004/08/events/event"
 
 
 class UnexpectedElementException(Exception):
@@ -237,6 +240,172 @@ def evtx_file_xml_view(file_header):
         for record in chunk.records():
             record_str = evtx_record_xml_view(record)
             yield record_str, record
+
+
+def _isoformat(value):
+    if value is None:
+        return None
+    return value.isoformat()
+
+
+def _find_event_text(element, tag):
+    node = element.find(".//{%s}%s" % (EVENT_XML_NAMESPACE, tag))
+    if node is None or node.text is None:
+        return None
+    return node.text.strip() or None
+
+
+def _parse_original_timestamp(value):
+    if value is None:
+        return None, None
+
+    normalized = value.replace("Z", "+00:00")
+    try:
+        return datetime.datetime.fromisoformat(normalized), None
+    except ValueError:
+        return None, "invalid timestamp: {}".format(value)
+
+
+def _record_evidence(record, receipt_index):
+    result = {
+        "receipt_index": receipt_index,
+        "record_number": record.record_num(),
+        "chunk_offset": record._chunk.offset(),
+        "record_offset": record.offset(),
+        "event_record_id": None,
+        "original_time": None,
+        "packaging_time": _isoformat(record.timestamp()),
+        "packaging_ordering": {
+            "axis": "packaging_time",
+            "provable": False,
+            "basis": "the wrapper timestamp can be compared, but receipt order is proved by record numbers",
+        },
+        "receipt_ordering": {
+            "axis": "receipt",
+            "provable": True,
+            "basis": "record_numbers are monotonically increasing in the parsed EVTX stream",
+        },
+        "original_ordering": {
+            "axis": "original_event_time",
+            "provable": False,
+            "basis": "the record body supplies SystemTime but does not by itself prove receipt order",
+        },
+        "parse_errors": [],
+    }
+
+    try:
+        event = xml.etree.ElementTree.fromstring(record.xml())
+    except Exception as exc:
+        result["parse_errors"].append(str(exc))
+        return result
+
+    result["event_record_id"] = _find_event_text(event, "EventRecordID")
+    time_created = event.find(".//{%s}TimeCreated" % EVENT_XML_NAMESPACE)
+    system_time = time_created.get("SystemTime") if time_created is not None else None
+    original_time, error = _parse_original_timestamp(system_time)
+    result["original_time"] = _isoformat(original_time)
+    if error is not None:
+        result["parse_errors"].append(error)
+
+    return result
+
+
+def _missing_record_intervals(records):
+    intervals = []
+    previous_number = None
+
+    for record in records:
+        current_number = record.record_num()
+        if previous_number is not None and current_number > previous_number + 1:
+            intervals.append(
+                {
+                    "after_record_number": previous_number,
+                    "before_record_number": current_number,
+                    "missing_record_numbers": list(range(previous_number + 1, current_number)),
+                    "axis": "receipt",
+                    "basis": "a non-unit increment between parsed record numbers proves missing receipt records",
+                }
+            )
+        previous_number = current_number
+
+    return intervals
+
+
+def _duplicate_event_evidence(records_view):
+    grouped = {}
+    for record in records_view:
+        event_record_id = record["event_record_id"]
+        if event_record_id is None:
+            continue
+        grouped.setdefault(event_record_id, []).append(
+            {
+                "receipt_index": record["receipt_index"],
+                "record_number": record["record_number"],
+            }
+        )
+
+    return [
+        {
+            "event_record_id": event_record_id,
+            "receipts": receipts,
+            "receipt_record_numbers": [receipt["record_number"] for receipt in receipts],
+            "ordering": {
+                "axis": "receipt",
+                "provable": True,
+                "basis": "the receipt record numbers establish the order in which duplicate event bodies were received",
+            },
+        }
+        for event_record_id, receipts in grouped.items()
+        if len(receipts) > 1
+    ]
+
+
+def evtx_evidence_view(file_header):
+    """
+    Build an offline, JSON-serializable evidence view of an EVTX file.
+
+    The view keeps the event body's original SystemTime separate from the
+    record header's packaging timestamp. Receipt ordering is only asserted on
+    the parsed record-number axis; gaps in that axis are reported separately.
+
+    Args:
+      file_header (Evtx.FileHeader): the file header to inspect.
+
+    Returns:
+      dict: evidence records, missing receipt-record intervals, and duplicate
+        event receipts with the ordering axis that supports each claim.
+    """
+    if hasattr(file_header, "records"):
+        records = list(file_header.records())
+    elif hasattr(file_header, "chunks"):
+        records = [record for chunk in file_header.chunks() for record in chunk.records()]
+    else:
+        records = list(file_header)
+    record_evidence = [_record_evidence(record, index) for index, record in enumerate(records)]
+
+    return {
+        "schema_version": "1.0",
+        "axes": {
+            "original_event_time": {
+                "source": "Event/System/TimeCreated/@SystemTime",
+                "meaning": "time asserted by the event body",
+                "receipt_order_provable": False,
+            },
+            "packaging_time": {
+                "source": "EVTX record header timestamp",
+                "meaning": "time stored with the received record wrapper",
+                "receipt_order_provable": False,
+            },
+            "receipt": {
+                "source": "parsed EVTX record numbers and stream position",
+                "meaning": "order in which receipt records appear in the EVTX stream",
+                "order_provable": True,
+            },
+        },
+        "records": record_evidence,
+        "missing_record_intervals": _missing_record_intervals(records),
+        "duplicate_event_receipts": _duplicate_event_evidence(record_evidence),
+    }
 
 
 def evtx_template_readable_view(root_node, cache=None):
