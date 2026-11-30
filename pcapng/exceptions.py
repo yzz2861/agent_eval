@@ -22,6 +22,18 @@ class PcapngDumpError(PcapngException):
     pass
 
 
+class PcapngMergeError(PcapngException):
+    """Indicate an error while merging pcapng captures"""
+
+    pass
+
+
+class PcapngVerificationError(PcapngException):
+    """Indicate that a merged pcapng file did not pass re-verification"""
+
+    pass
+
+
 class PcapngStrictnessError(PcapngException):
     """Indicate a condition about poorly formed pcapng files"""
 

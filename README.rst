@@ -181,6 +181,34 @@ Circumstances that will result in strictness warnings include:
     * Writing EPB/SPB/PB/ISB before writing any IDBs
 
 
+Merging captures
+================
+
+Interface IDs are section-local in pcapng, so naively joining two captures
+can make ``interface 0`` in the second capture resolve to the wrong NIC.  The
+offline merger keeps every input section (and its endianness) in input order:
+
+.. code-block:: python
+
+    from pcapng import merge_pcapng, verify_pcapng
+
+    report = merge_pcapng(
+        ["first.pcapng", "second.pcapng"],
+        "merged.pcapng",
+        source_names=["first", "second"],
+        quarantine="quarantine.jsonl",
+    )
+    verification = verify_pcapng("merged.pcapng", expected=report)
+    assert verification.ok
+
+Each output section, interface and packet carries a provenance comment, so a
+packet can be traced back to its source capture and source section.  Packet
+blocks that reference an interface not defined in their own section are
+skipped and recorded in ``report.quarantined`` (and in the optional JSONL
+quarantine file).  See ``examples/merge_pcapng.py`` for a mixed-endian demo
+with duplicate interface names.
+
+
 Creating a release
 ==================
 
