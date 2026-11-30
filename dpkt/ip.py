@@ -146,6 +146,313 @@ class IP(dpkt.Packet):
         self.offset = val
 
 
+IP_REASSEMBLY_FIRST = 'first'
+IP_REASSEMBLY_LAST = 'last'
+IP_REASSEMBLY_CONSENSUS = 'evidence'
+IP_REASSEMBLY_EVIDENCE = IP_REASSEMBLY_CONSENSUS
+
+IP_FRAGMENT_CONFIRMED = 'confirmed'
+IP_FRAGMENT_DUPLICATE = 'duplicate'
+IP_FRAGMENT_CONFLICT = 'conflict'
+IP_FRAGMENT_UNSEEN = 'unseen'
+
+
+class SparseBytes(object):
+    """Bytes with explicit ranges where no value was observed."""
+
+    __slots__ = ('_segments', 'length')
+
+    def __init__(self, length, segments=None):
+        self.length = length
+        merged = []
+        for start, end, value in (segments or ()):
+            if start < 0 or end < start or end > length:
+                raise ValueError('invalid sparse byte segment')
+            if start == end:
+                continue
+            if merged and start <= merged[-1][1]:
+                prev_start, prev_end, prev_value = merged[-1]
+                merged[-1] = (prev_start, max(prev_end, end),
+                              prev_value[:start - prev_start] + value)
+            else:
+                merged.append((start, end, value))
+        self._segments = tuple((start, end, bytes(value)) for start, end, value in merged)
+
+    @classmethod
+    def _from_mask(cls, data, mask):
+        segments = []
+        start = None
+        for index, flag in enumerate(mask):
+            if flag and start is None:
+                start = index
+            elif not flag and start is not None:
+                segments.append((start, index, bytes(data[start:index])))
+                start = None
+        if start is not None:
+            segments.append((start, len(data), bytes(data[start:])))
+        return cls(len(data), segments)
+
+    @property
+    def segments(self):
+        return self._segments
+
+    @property
+    def ranges(self):
+        return tuple((start, end) for start, end, _ in self._segments)
+
+    def to_bytes(self, fill=b'\x00'):
+        if len(fill) != 1:
+            raise ValueError('fill must be one byte')
+        result = bytearray(fill * self.length)
+        for start, end, value in self._segments:
+            result[start:end] = value
+        return bytes(result)
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self.length)
+            if step != 1:
+                raise ValueError('only contiguous slices are supported')
+            result = bytearray()
+            for seg_start, seg_end, value in self._segments:
+                overlap_start = max(start, seg_start)
+                overlap_end = min(stop, seg_end)
+                if overlap_start < overlap_end:
+                    result += value[overlap_start - seg_start:overlap_end - seg_start]
+            return bytes(result)
+        if index < 0:
+            index += self.length
+        if index < 0 or index >= self.length:
+            raise IndexError('index out of range')
+        for seg_start, seg_end, value in self._segments:
+            if seg_start <= index < seg_end:
+                return value[index - seg_start]
+        return None
+
+    def __eq__(self, other):
+        return (isinstance(other, SparseBytes) and self.length == other.length and
+                self._segments == other._segments)
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __repr__(self):
+        return 'SparseBytes(length=%d, segments=%d)' % (self.length, len(self._segments))
+
+
+class IPFragment(object):
+    """Metadata and payload for one IPv4 fragment."""
+
+    __slots__ = ('packet', 'index', 'offset', 'start', 'end', 'more_fragments',
+                 'duplicate', 'conflict')
+
+    def __init__(self, packet, index, start):
+        self.packet = packet
+        self.index = index
+        self.offset = packet.offset
+        self.start = start
+        self.end = start + len(packet.data)
+        self.more_fragments = bool(packet.mf)
+        self.duplicate = False
+        self.conflict = False
+
+    @property
+    def data(self):
+        return bytes(self.packet.data)
+
+    @property
+    def is_last(self):
+        return not self.more_fragments
+
+
+class IPFragmentReassembly(object):
+    """First/last reassembly views and the evidence shared by both."""
+
+    __slots__ = ('key', 'fragments', 'length', 'complete', 'first', 'last', 'evidence',
+                 'observed_ranges', 'duplicate_ranges', 'identical_retransmission_ranges',
+                 'retransmission_ranges', 'conflict_ranges', 'unseen_ranges', 'evidence_ranges')
+
+    def __init__(self, key, fragments, length, complete, first, last, observed,
+                 duplicate, identical, conflict, unseen):
+        confirmed = bytearray(observed[index] and not conflict[index] for index in range(length))
+        self.key = key
+        self.fragments = tuple(fragments)
+        self.length = length
+        self.complete = complete
+        self.first = SparseBytes._from_mask(first, observed)
+        self.last = SparseBytes._from_mask(last, observed)
+        self.evidence = SparseBytes._from_mask(first, confirmed)
+        self.observed_ranges = _mask_ranges(observed)
+        self.duplicate_ranges = _mask_ranges(duplicate)
+        self.identical_retransmission_ranges = _mask_ranges(identical)
+        self.retransmission_ranges = self.identical_retransmission_ranges
+        self.conflict_ranges = _mask_ranges(conflict)
+        self.unseen_ranges = _mask_ranges(unseen)
+        self.evidence_ranges = _mask_ranges(confirmed)
+
+    @property
+    def confirmed_data(self):
+        return self.evidence
+
+    @property
+    def has_conflicts(self):
+        return bool(self.conflict_ranges)
+
+    @property
+    def has_gaps(self):
+        return bool(self.unseen_ranges)
+
+    @property
+    def data(self):
+        return self.evidence
+
+    def status_at(self, offset):
+        if offset < 0 or offset >= self.length:
+            raise IndexError('offset out of range')
+        if _in_ranges(offset, self.conflict_ranges):
+            return IP_FRAGMENT_CONFLICT
+        if _in_ranges(offset, self.identical_retransmission_ranges):
+            return IP_FRAGMENT_DUPLICATE
+        if _in_ranges(offset, self.observed_ranges):
+            return IP_FRAGMENT_CONFIRMED
+        return IP_FRAGMENT_UNSEEN
+
+    def policy_data(self, policy):
+        if policy == IP_REASSEMBLY_FIRST:
+            return self.first
+        if policy == IP_REASSEMBLY_LAST:
+            return self.last
+        if policy in (IP_REASSEMBLY_CONSENSUS, IP_REASSEMBLY_EVIDENCE):
+            return self.evidence
+        raise ValueError('unknown reassembly policy: %r' % (policy,))
+
+    def export(self):
+        return self.evidence
+
+
+def _mask_ranges(mask):
+    ranges = []
+    start = None
+    for index, flag in enumerate(mask):
+        if flag and start is None:
+            start = index
+        elif not flag and start is not None:
+            ranges.append((start, index))
+            start = None
+    if start is not None:
+        ranges.append((start, len(mask)))
+    return tuple(ranges)
+
+
+def _in_ranges(offset, ranges):
+    for start, end in ranges:
+        if start <= offset < end:
+            return True
+    return False
+
+
+def _as_ip(packet):
+    return packet if isinstance(packet, IP) else IP(packet)
+
+
+def _fragment_key(packet):
+    return packet.src, packet.dst, packet.p, packet.id
+
+
+def reassemble_ip_fragments(fragments):
+    """Reassemble one IPv4 datagram and classify every payload byte."""
+    packets = [_as_ip(packet) for packet in fragments]
+    if not packets:
+        raise ValueError('at least one fragment is required')
+
+    key = _fragment_key(packets[0])
+    records = []
+    for index, packet in enumerate(packets):
+        if _fragment_key(packet) != key:
+            raise ValueError('fragments do not belong to the same IPv4 datagram')
+        start = packet.offset * 8
+        end = start + len(packet.data)
+        if end > IP_LEN_MAX:
+            raise ValueError('fragment extends past maximum IPv4 payload length')
+        records.append(IPFragment(packet, index, start))
+
+    length = max(record.end for record in records)
+    first = bytearray(length)
+    last = bytearray(length)
+    observed = bytearray(length)
+    duplicate = bytearray(length)
+    conflict = bytearray(length)
+
+    for record in records:
+        for position in range(record.start, record.end):
+            value = record.data[position - record.start]
+            if not observed[position]:
+                first[position] = value
+                last[position] = value
+                observed[position] = 1
+                continue
+
+            record.duplicate = True
+            duplicate[position] = 1
+            if first[position] != value or last[position] != value:
+                record.conflict = True
+                conflict[position] = 1
+            last[position] = value
+
+    unseen = bytearray(1 if index >= length or not observed[index] else 0 for index in range(length))
+    identical = bytearray(duplicate[index] and not conflict[index] for index in range(length))
+    complete = any(record.is_last for record in records) and not any(unseen)
+    return IPFragmentReassembly(key, records, length, complete, first, last,
+                                observed, duplicate, identical, conflict, unseen)
+
+
+def reassemble_ip_packet(fragments, policy=IP_REASSEMBLY_FIRST):
+    """Return first-wins, last-wins, or consensus-only reassembled data."""
+    return reassemble_ip_fragments(fragments).policy_data(policy)
+
+
+class IPFragmentReassembler(object):
+    """Stateful offline reassembler for fragments extracted from a capture."""
+
+    def __init__(self):
+        self._fragments = {}
+
+    def add(self, packet):
+        ip_packet = _as_ip(packet)
+        if not ip_packet.mf and ip_packet.offset == 0:
+            return reassemble_ip_fragments((ip_packet,))
+
+        key = _fragment_key(ip_packet)
+        self._fragments.setdefault(key, []).append(ip_packet)
+        result = reassemble_ip_fragments(self._fragments[key])
+        if result.complete:
+            del self._fragments[key]
+            return result
+        return None
+
+    def add_all(self, packets):
+        results = []
+        for packet in packets:
+            result = self.add(packet)
+            if result is not None:
+                results.append(result)
+        return results
+
+    def snapshot(self, key=None):
+        if key is not None:
+            return reassemble_ip_fragments(self._fragments[key])
+        return dict((group_key, reassemble_ip_fragments(group))
+                    for group_key, group in self._fragments.items())
+
+
+IPDefragmenter = IPFragmentReassembler
+IPReassembler = IPFragmentReassembler
+IPReassembly = IPFragmentReassembly
+
+
 # IP Headers
 IP_ADDR_LEN = 0x04
 IP_ADDR_BITS = 0x20
@@ -502,3 +809,76 @@ def test_default_udp_checksum():
 def test_get_proto_name():
     assert get_ip_proto_name(6) == 'TCP'
     assert get_ip_proto_name(999) is None
+
+
+def _frag(payload, offset, mf=False):
+    return IP(id=7, src=b'\x0a\x00\x00\x01', dst=b'\x0a\x00\x00\x02',
+              p=IP_PROTO_ICMP, offset=offset, mf=mf, data=payload)
+
+
+def test_ip_fragment_reassembly_duplicate_and_gap():
+    first = _frag(b'ABCDEFGH', 0, True)
+    duplicate = _frag(b'ABCDEFGH', 0, True)
+    last = _frag(b'IJKLMNOP', 2)
+
+    result = reassemble_ip_fragments((first, duplicate, last))
+    assert result.length == 24
+    assert not result.complete
+    assert result.has_gaps
+    assert not result.has_conflicts
+    assert result.observed_ranges == ((0, 8), (16, 24))
+    assert result.unseen_ranges == ((8, 16),)
+    assert result.duplicate_ranges == ((0, 8),)
+    assert result.identical_retransmission_ranges == ((0, 8),)
+    assert result.evidence.ranges == ((0, 8), (16, 24))
+    assert result.evidence.to_bytes() == b'ABCDEFGH' + b'\x00' * 8 + b'IJKLMNOP'
+    assert result.status_at(2) == IP_FRAGMENT_DUPLICATE
+    assert result.status_at(10) == IP_FRAGMENT_UNSEEN
+    assert result.fragments[1].duplicate
+    assert not result.fragments[1].conflict
+
+
+def test_ip_fragment_reassembly_conflict_consensus():
+    first = _frag(b'ABCDEFGH', 0, True)
+    middle = _frag(b'IJKLMNOP', 1)
+    overlap = _frag(b'ABXYYHGH', 0, True)
+
+    result = reassemble_ip_fragments((first, middle, overlap))
+    assert result.complete
+    assert result.has_conflicts
+    assert result.first.to_bytes() == b'ABCDEFGHIJKLMNOP'
+    assert result.last.to_bytes() == b'ABXYYHGHIJKLMNOP'
+    assert result.duplicate_ranges == ((0, 8),)
+    assert result.identical_retransmission_ranges == ((0, 2), (6, 8))
+    assert result.conflict_ranges == ((2, 6),)
+    assert result.evidence_ranges == ((0, 2), (6, 16))
+    assert result.export().segments == ((0, 2, b'AB'), (6, 16, b'GHIJKLMNOP'))
+    assert result.policy_data(IP_REASSEMBLY_FIRST).to_bytes() == b'ABCDEFGHIJKLMNOP'
+    assert result.policy_data(IP_REASSEMBLY_LAST).to_bytes() == b'ABXYYHGHIJKLMNOP'
+    assert result.policy_data(IP_REASSEMBLY_CONSENSUS).segments == result.evidence.segments
+    assert result.status_at(2) == IP_FRAGMENT_CONFLICT
+    assert result.status_at(0) == IP_FRAGMENT_DUPLICATE
+    assert result.status_at(8) == IP_FRAGMENT_CONFIRMED
+    assert result.fragments[2].duplicate
+    assert result.fragments[2].conflict
+
+
+def test_ip_fragment_reassembly_policies_and_stateful_reassembler():
+    assert reassemble_ip_packet((_frag(b'ABCDEFGH', 0, True), _frag(b'IJKLMNOP', 1)),
+                                IP_REASSEMBLY_FIRST).to_bytes() == b'ABCDEFGHIJKLMNOP'
+
+    reassembler = IPFragmentReassembler()
+    assert reassembler.add(_frag(b'ABCDEFGH', 0, True)) is None
+    snapshot = reassembler.snapshot()
+    assert snapshot[list(snapshot)[0]].unseen_ranges == ()
+    assert reassembler.add(_frag(b'IJKLMNOP', 2)) is None
+    assert reassembler.add(_frag(b'12345678', 3)) is None
+    assert len(reassembler.snapshot()) == 1
+    result = reassembler.add(_frag(b'QRSTUVWX', 1, True))
+    assert result.complete
+    assert result.evidence.to_bytes() == b'ABCDEFGHQRSTUVWXIJKLMNOP12345678'
+    assert not reassembler.snapshot()
+
+    complete = reassembler.add(_frag(b'xyz', 0, False))
+    assert complete.complete
+    assert complete.evidence.to_bytes() == b'xyz'
