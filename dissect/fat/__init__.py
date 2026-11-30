@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dissect.fat.exceptions import (
     BadClusterError,
+    CircularChainError,
     EmptyDirectoryError,
     Error,
     FileNotFoundError,
@@ -10,22 +11,51 @@ from dissect.fat.exceptions import (
     InvalidDirectoryError,
     InvalidHeaderMagic,
     LastEmptyDirectoryError,
+    MissingFATEntryError,
     NotADirectoryError,
 )
 from dissect.fat.exfat import ExFAT
 from dissect.fat.fat import FATFS
+from dissect.fat.reconcile import (
+    ChainState,
+    ChainWalk,
+    CopyEvidence,
+    FatDeclaration,
+    Reconciliation,
+    ReconciliationStatus,
+    common_cluster_prefix,
+    reconcile_chain,
+    reconcile_entry,
+    reconcile_fat_copies,
+    resolve_fat_declaration,
+    walk_chain,
+)
 
 __all__ = [
     "FATFS",
     "BadClusterError",
+    "ChainState",
+    "ChainWalk",
+    "CircularChainError",
+    "CopyEvidence",
     "EmptyDirectoryError",
     "Error",
     "ExFAT",
+    "FatDeclaration",
     "FileNotFoundError",
     "FreeClusterError",
     "InvalidBPB",
     "InvalidDirectoryError",
     "InvalidHeaderMagic",
     "LastEmptyDirectoryError",
+    "MissingFATEntryError",
     "NotADirectoryError",
+    "Reconciliation",
+    "ReconciliationStatus",
+    "common_cluster_prefix",
+    "reconcile_chain",
+    "reconcile_entry",
+    "reconcile_fat_copies",
+    "resolve_fat_declaration",
+    "walk_chain",
 ]

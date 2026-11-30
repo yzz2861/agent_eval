@@ -20,6 +20,29 @@ pip install dissect.fat
 
 This module is also automatically installed if you install the `dissect` package.
 
+## Dual FAT reconciliation
+
+`FATFS` parses every FAT copy listed in `BPB_NumFATs` and keeps all of them in `fs.fats`. FAT32 `BPB_ExtFlags` is
+honored: when mirroring is disabled, `fs.fat` points at the declared active copy; otherwise it points at FAT0.
+
+Use `entry.reconcile()` or `fs.reconcile_chain(start_cluster, size)` for a read-only evidence report:
+
+```python
+fs = FATFS(fh)
+report = fs.get("FILE.BIN").reconcile()
+print(report.status, report.selected_fat, report.selected_chain, report.common_prefix)
+```
+
+- A chain is selected only when it is complete, observed in a single FAT copy and long enough for the size declared
+  by the visible directory entry.
+- A FAT32 active-FAT declaration wins over a conflicting mirror. A broken active FAT is not replaced by a stale
+  mirror.
+- With mirrored copies and multiple conflicting valid chains, the result is `CONFLICT` and no chain is selected.
+- `common_prefix` contains only clusters that every copy observed identically. It ends at the first disagreement,
+  loop, missing entry or out-of-range cluster. If the declared size fits inside that prefix, `prefix_confirms_content`
+  is true even when the full chain remains unresolved. `content_confirmed` is also true when a single complete copy
+  supplies the whole chain. The prefix is never extended with another copy's suffix.
+
 ## Build and test instructions
 
 This project uses `tox` to build source and wheel distributions. Run the following command from the root folder to build

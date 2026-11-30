@@ -27,17 +27,22 @@ from dissect.fat.c_fat import (
 )
 from dissect.fat.exceptions import (
     BadClusterError,
+    CircularChainError,
     EmptyDirectoryError,
     FileNotFoundError,
     FreeClusterError,
     InvalidBPB,
     InvalidDirectoryError,
     LastEmptyDirectoryError,
+    MissingFATEntryError,
     NotADirectoryError,
 )
+from dissect.fat.reconcile import resolve_fat_declaration
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from dissect.fat.reconcile import Reconciliation
 
 
 class FATFS:
@@ -75,15 +80,27 @@ class FATFS:
 
         self.sector_size = self.bpb.BPB_BytsPerSec
         self.cluster_size = self.bpb.BPB_BytsPerSec * self.bpb.BPB_SecPerClus
+        self.num_fats = self.bpb.BPB_NumFATs
 
-        # FAT starts after reserved sectors
-        # Only parse the first FAT for now
-        fat_stream = RangeStream(
-            fh,
-            self.bpb.BPB_RsvdSecCnt * self.sector_size,
-            self.fat_size * self.sector_size,
-        )
-        self.fat = FAT(fat_stream, self.type)
+        # FAT copies start after the reserved sectors and are laid out back-to-back.
+        fat_offset = self.bpb.BPB_RsvdSecCnt * self.sector_size
+        fat_length = self.fat_size * self.sector_size
+        self.fats = [
+            FAT(RangeStream(fh, fat_offset + index * fat_length, fat_length), self.type)
+            for index in range(self.num_fats)
+        ]
+        self.fat_copies = self.fats
+        self.fat_count = len(self.fats)
+
+        ext_flags = self.bpb_ext.BPB_ExtFlags if self.type == Fattype.FAT32 else None
+        self.fat_declaration = resolve_fat_declaration(self.type, self.num_fats, ext_flags)
+        self.fat_mirroring = self.fat_declaration.mirrored
+        self.active_fat_index = self.fat_declaration.active_index
+        self.fat_declaration_valid = self.fat_declaration.valid
+
+        # Keep ``fat`` pointing at the copy the volume declaration says is authoritative.
+        # For normal mirrored volumes this remains FAT0.
+        self.fat = self.fats[self.active_fat_index] if self.active_fat_index is not None else self.fats[0]
         self.data_stream = RangeStream(fh, self.first_data_sector * self.sector_size, data_sec * self.sector_size)
 
         # volume label with stripped padding
@@ -95,7 +112,7 @@ class FATFS:
         self.root = RootDirectory(self)
 
     def get(self, path: str, dirent: DirectoryEntry | RootDirectory | None = None) -> DirectoryEntry | RootDirectory:
-        dirent = dirent if dirent else self.root
+        dirent = dirent or self.root
 
         # Programmatically we will often use the `/` separator, so replace it with the native path separator of FAT
         # `/` is an illegal character in FAT filenames, so it's safe to replace
@@ -116,6 +133,42 @@ class FATFS:
                 raise FileNotFoundError(f"File not found: {path}")
 
         return dirent
+
+    @property
+    def fat_mirrored(self) -> bool:
+        return self.fat_mirroring
+
+    @property
+    def mirrored(self) -> bool:
+        return self.fat_mirroring
+
+    @property
+    def active_fat(self) -> FAT | None:
+        if self.active_fat_index is None:
+            return None
+        return self.fats[self.active_fat_index]
+
+    @property
+    def declared_active_fat(self) -> int | None:
+        return self.active_fat_index
+
+    def reconcile_chain(self, start_cluster: int | None, size: int | None = None) -> Reconciliation:
+        """Reconcile every FAT copy for a cluster chain."""
+        from dissect.fat.reconcile import reconcile_chain
+
+        return reconcile_chain(self, start_cluster, size)
+
+    def reconcile_entry(self, entry: DirectoryEntry | RootDirectory) -> Reconciliation:
+        """Reconcile every FAT copy for a visible directory entry."""
+        from dissect.fat.reconcile import reconcile_entry
+
+        return reconcile_entry(self, entry)
+
+    def reconcile(self, subject: int | DirectoryEntry | RootDirectory, size: int | None = None) -> Reconciliation:
+        """Reconcile a start cluster or a visible directory entry against all FAT copies."""
+        if isinstance(subject, int):
+            return self.reconcile_chain(subject, size)
+        return self.reconcile_entry(subject)
 
 
 def validate_bpb(bpb: c_fat.Bpb | bytes) -> None:
@@ -168,31 +221,54 @@ class FAT:
         self.get = lru_cache(4096)(self.get)
 
     def get(self, cluster: int) -> int | None:
+        if cluster < 0:
+            raise ValueError(f"Cluster must not be negative: {cluster}")
+
         if cluster >= self.entry_count:
             raise ValueError(f"Cluster exceeds FAT entry count: {cluster} >= {self.entry_count}")
 
         if self.bits_per_entry == 12:
             offset_in_fat = cluster + (cluster // 2)
             self.fh.seek(offset_in_fat)
-            value = struct.unpack("<H", self.fh.read(2))[0]
+            data = self.fh.read(2)
+            if len(data) != 2:
+                raise MissingFATEntryError(
+                    f"FAT entry {cluster} is missing at offset {offset_in_fat}: expected 2 bytes, got {len(data)}"
+                )
+            value = struct.unpack("<H", data)[0]
 
             return value >> 4 if cluster & 1 else value & 0x0FFF
 
         if self.bits_per_entry == 16:
             offset_in_fat = cluster * 2
             self.fh.seek(offset_in_fat)
-            return struct.unpack("<H", self.fh.read(2))[0]
+            data = self.fh.read(2)
+            if len(data) != 2:
+                raise MissingFATEntryError(
+                    f"FAT entry {cluster} is missing at offset {offset_in_fat}: expected 2 bytes, got {len(data)}"
+                )
+            return struct.unpack("<H", data)[0]
 
         if self.bits_per_entry == 32:
             offset_in_fat = cluster * 4
             self.fh.seek(offset_in_fat)
-            return struct.unpack("<I", self.fh.read(4))[0] & 0x0FFFFFFF  # FAT32 clusters are 28 bits
+            data = self.fh.read(4)
+            if len(data) != 4:
+                raise MissingFATEntryError(
+                    f"FAT entry {cluster} is missing at offset {offset_in_fat}: expected 4 bytes, got {len(data)}"
+                )
+            return struct.unpack("<I", data)[0] & 0x0FFFFFFF  # FAT32 clusters are 28 bits
 
         raise ValueError("Unsupported FAT type")
 
     def chain(self, cluster: int) -> Iterator[int]:
         bits = self.bits_per_entry
+        seen = set()
         while True:
+            if cluster in seen:
+                raise CircularChainError(f"Cluster chain loops back to cluster {cluster}")
+            seen.add(cluster)
+
             value = self.get(cluster)
 
             if DATA_CLUSTER_MIN <= value <= mask(DATA_CLUSTER_MAX, bits):
@@ -307,6 +383,11 @@ class DirectoryEntry:
         return self.dirent.DIR_FileSize
 
     @property
+    def declared_size(self) -> int:
+        """The size stored in the visible directory entry."""
+        return self.dirent.DIR_FileSize
+
+    @property
     def cluster(self) -> int:
         return (self.dirent.DIR_FstClusHI << 16) | self.dirent.DIR_FstClusLO
 
@@ -368,6 +449,12 @@ class DirectoryEntry:
 
     def open(self) -> RunlistStream:
         return RunlistStream(self.fs.data_stream, self.dataruns(), self.size, self.fs.cluster_size)
+
+    def reconcile(self) -> Reconciliation:
+        """Compare every FAT copy for this visible item."""
+        from dissect.fat.reconcile import reconcile_entry
+
+        return reconcile_entry(self.fs, self)
 
 
 class RootDirectory(DirectoryEntry):

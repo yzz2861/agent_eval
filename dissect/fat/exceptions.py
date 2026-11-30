@@ -17,7 +17,15 @@ class BadClusterError(Error):
     pass
 
 
+class CircularChainError(Error):
+    pass
+
+
 class FreeClusterError(Error):
+    pass
+
+
+class MissingFATEntryError(Error):
     pass
 
 
