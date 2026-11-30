@@ -53,6 +53,34 @@ msoffcrypto-tool document.doc --test -v
 
 It returns `1` if the file is encrypted, `0` if not.
 
+#### Read-only inventory
+
+To describe the external structure of a file without decrypting it (and
+without asking for or guessing a password), use `--inventory`:
+
+```
+msoffcrypto-tool --inventory encrypted.docx
+```
+
+The command prints a JSON inventory record containing the SHA-256 digest of
+the source file, the structural evidence used to identify its format, and the
+byte ranges that were not parsed (for example, the opaque `EncryptedPackage`
+payload).  Truncated container headers are reported as partial records rather
+than causing an error.  A file whose name merely claims to be encrypted gets a
+`declaration_only` record; a plain OOXML file gets an evidence-backed record.
+
+The same record is available from Python:
+
+```python
+import msoffcrypto
+
+with open("encrypted.docx", "rb") as f:
+    record = msoffcrypto.inventory(f)
+    print(record["source"]["sha256"])
+    print(record["format"], record["encryption"]["method"])
+    print(record["unread_ranges"])
+```
+
 #### Encryption (OOXML only, experimental)
 
 > [!IMPORTANT]

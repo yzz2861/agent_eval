@@ -1,5 +1,6 @@
 import argparse
 import getpass
+import json
 import logging
 import sys
 
@@ -52,14 +53,44 @@ parser = argparse.ArgumentParser()
 group = parser.add_mutually_exclusive_group(required=True)
 group.add_argument("-p", "--password", nargs="?", const="", dest="password", help="password text")
 group.add_argument("-t", "--test", dest="test_encrypted", action="store_true", help="test if the file is encrypted")
+group.add_argument(
+    "-i",
+    "--inventory",
+    "--inspect",
+    "--attest",
+    "--manifest",
+    "--audit",
+    "--info",
+    "--structure",
+    "--read-only",
+    dest="inventory",
+    action="store_true",
+    help="print a read-only structural inventory (JSON) without decrypting",
+)
 parser.add_argument("-e", dest="encrypt", action="store_true", help="encryption mode (default is false)")
 parser.add_argument("-v", dest="verbose", action="store_true", help="print verbose information")
 parser.add_argument("infile", nargs="?", type=argparse.FileType("rb"), help="input file")
-parser.add_argument("outfile", nargs="?", type=argparse.FileType("wb"), help="output file (if blank, stdout is used)")
+parser.add_argument(
+    "outfile",
+    nargs="?",
+    help="output file (if blank, stdout is used); with --inventory, an additional input file",
+)
 
 
 def main():
     args = parser.parse_args()
+
+    if getattr(args, "inventory", False):
+        from msoffcrypto.inventory import build_inventory
+
+        records = [build_inventory(args.infile)]
+        if args.outfile:
+            with open(args.outfile, "rb") as extra:
+                records.append(build_inventory(extra))
+        payload = records[0] if len(records) == 1 else records
+        json.dump(payload, sys.stdout, indent=2, ensure_ascii=False)
+        sys.stdout.write("\n")
+        return
 
     if args.verbose:
         logger.removeHandler(logging.NullHandler())
@@ -87,22 +118,31 @@ def main():
         else:
             args.outfile = sys.stdout
 
-    if args.encrypt:
-        if not _is_ooxml(args.infile):
-            raise exceptions.FileFormatError("Not an OOXML file")
-
-        # OOXML is the only format we support for encryption
-        file = OOXMLFile(args.infile)
-
-        file.encrypt(password, args.outfile)
+        close_outfile = False
     else:
-        if not olefile.isOleFile(args.infile):
-            raise exceptions.FileFormatError("Not an OLE file")
+        args.outfile = open(args.outfile, "wb")
+        close_outfile = True
 
-        file = OfficeFile(args.infile)
-        file.load_key(password=password)
+    try:
+        if args.encrypt:
+            if not _is_ooxml(args.infile):
+                raise exceptions.FileFormatError("Not an OOXML file")
 
-        file.decrypt(args.outfile)
+            # OOXML is the only format we support for encryption
+            file = OOXMLFile(args.infile)
+
+            file.encrypt(password, args.outfile)
+        else:
+            if not olefile.isOleFile(args.infile):
+                raise exceptions.FileFormatError("Not an OLE file")
+
+            file = OfficeFile(args.infile)
+            file.load_key(password=password)
+
+            file.decrypt(args.outfile)
+    finally:
+        if close_outfile:
+            args.outfile.close()
 
 
 if __name__ == "__main__":

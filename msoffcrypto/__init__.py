@@ -76,3 +76,18 @@ def OfficeFile(file):
         return Ppt97File(file)
     else:
         raise exceptions.FileFormatError("Unrecognized file format")
+
+
+# Read-only structure inspection.  ``inventory`` is a callable module, so both
+# ``msoffcrypto.inventory(file)`` and ``msoffcrypto.inventory.build_inventory``
+# work without one shadowing the other.
+import msoffcrypto.inventory as inventory  # noqa: E402,F401
+
+attest = inventory.attest  # noqa: E402
+build_inventory = inventory.build_inventory  # noqa: E402
+inspect_file = inventory.inspect_file  # noqa: E402
+inventory_path = inventory.inventory_path  # noqa: E402
+inventory_many = inventory.inventory_many  # noqa: E402
+inspect = inventory  # noqa: E402,F401
+audit = inventory  # noqa: E402,F401
+structure = inventory  # noqa: E402,F401

@@ -1,4 +1,11 @@
 
+Unreleased
+==========
+
+  * Add read-only inventory (`--inventory` / `msoffcrypto.inventory`) that
+    records the source digest, format evidence, and unparsed byte ranges
+    without loading keys, decrypting, or guessing passwords.
+
 v6.1.0 / 2026-11-04
 ===================
 
