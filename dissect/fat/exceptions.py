@@ -33,6 +33,14 @@ class InvalidDirectoryError(Error):
     pass
 
 
+class DirectoryLoopError(InvalidDirectoryError):
+    """A directory or cluster chain refers back to itself or an ancestor."""
+
+
+DirectoryCycleError = DirectoryLoopError
+CircularDirectoryError = DirectoryLoopError
+
+
 class FileNotFoundError(Error, FileNotFoundError):
     pass
 

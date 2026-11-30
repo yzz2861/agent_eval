@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime
 import struct
+from enum import Enum
 from functools import lru_cache, reduce
 from operator import itemgetter
 from typing import TYPE_CHECKING, BinaryIO
@@ -27,7 +28,9 @@ from dissect.fat.c_fat import (
 )
 from dissect.fat.exceptions import (
     BadClusterError,
+    DirectoryLoopError,
     EmptyDirectoryError,
+    Error,
     FileNotFoundError,
     FreeClusterError,
     InvalidBPB,
@@ -38,6 +41,32 @@ from dissect.fat.exceptions import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+
+# A directory may legitimately be referenced by more than one directory entry,
+# but entering the same physical directory again on a single path is a loop.
+MAX_DIRECTORY_REPEATS = 1
+# Attribution must be able to prove both sides of a shared reference, while a
+# third visit is enough evidence that a cross-link is being followed in a loop.
+MAX_DIRECTORY_SOURCE_REPEATS = 2
+MAX_REPEATS = MAX_DIRECTORY_REPEATS
+MAX_VISITS = MAX_DIRECTORY_REPEATS
+
+
+class DirectoryConclusion(str, Enum):
+    """Provable conclusions for an attributed directory."""
+
+    DIRECTORY = "directory"
+    SHARED = "shared"
+    SHARED_REFERENCE = "shared"  # noqa: PIE796
+    LOOP = "loop"
+    SELF_LOOP = "loop"  # noqa: PIE796
+    CYCLE = "loop"  # noqa: PIE796
+    EMPTY = "empty"
+    EMPTY_DIRECTORY = "empty"  # noqa: PIE796
+
+    def __str__(self) -> str:
+        return self.value
 
 
 class FATFS:
@@ -94,28 +123,158 @@ class FATFS:
 
         self.root = RootDirectory(self)
 
-    def get(self, path: str, dirent: DirectoryEntry | RootDirectory | None = None) -> DirectoryEntry | RootDirectory:
-        dirent = dirent if dirent else self.root
+    def get(
+        self,
+        path: str,
+        dirent: DirectoryEntry | RootDirectory | None = None,
+        max_repeats: int = MAX_DIRECTORY_REPEATS,
+        *,
+        max_repeat: int | None = None,
+    ) -> DirectoryEntry | RootDirectory:
+        """Resolve ``path`` relative to ``dirent``.
+
+        Directory identity has three independent dimensions: the directory entry,
+        the cluster it points at and the parent relationship used to reach it.  The
+        same cluster may therefore be reached through multiple entries without
+        being treated as a duplicate path.  Entering the same cluster again on one
+        path (a self-loop or an ancestor loop) is bounded by ``max_repeats``.
+        """
+        if max_repeat is not None:
+            max_repeats = max_repeat
+        if max_repeats < 1:
+            raise ValueError("max_repeats must be at least 1")
+
+        dirent = dirent if dirent is not None else self.root
 
         # Programmatically we will often use the `/` separator, so replace it with the native path separator of FAT
         # `/` is an illegal character in FAT filenames, so it's safe to replace
-        parts = path.replace("/", "\\").split("\\")
-        for part in parts:
-            if not part:
+        parts = [part for part in path.replace("/", "\\").split("\\") if part]
+        ancestry = self._directory_ancestry(dirent)
+        for index, part in enumerate(parts):
+            if part == ".":
                 continue
 
-            if dirent is self.root and part in (".", ".."):
+            if part == "..":
+                parent = getattr(dirent, "parent", None)
+                if parent is not None:
+                    if ancestry and ancestry[-1] is dirent:
+                        ancestry.pop()
+                    dirent = parent
+                else:
+                    dirent = self.root
+                    ancestry = self._directory_ancestry(dirent)
                 continue
 
             part_upper = part.upper()
             for child in dirent.iterdir():
                 if part_upper in (child.name.upper(), child.short_name.upper()):
+                    if child.is_directory() and index < len(parts) - 1:
+                        self._check_directory_loop(ancestry, child, max_repeats)
+                        ancestry.append(child)
                     dirent = child
                     break
             else:
                 raise FileNotFoundError(f"File not found: {path}")
 
         return dirent
+
+    @staticmethod
+    def _directory_ancestry(dirent: DirectoryEntry | RootDirectory) -> list[DirectoryEntry | RootDirectory]:
+        ancestry = []
+        current: DirectoryEntry | RootDirectory | None = dirent
+        while current is not None:
+            ancestry.append(current)
+            current = getattr(current, "parent", None)
+        ancestry.reverse()
+        return ancestry
+
+    @staticmethod
+    def _check_directory_loop(
+        ancestry: list[DirectoryEntry | RootDirectory],
+        child: DirectoryEntry,
+        max_repeats: int,
+    ) -> None:
+        cluster = child.cluster
+        if cluster is None or cluster == FREE_CLUSTER:
+            return
+
+        repeats = sum(1 for parent in ancestry if getattr(parent, "cluster", None) == cluster)
+        if repeats >= max_repeats:
+            raise DirectoryLoopError(f"Directory loop at cluster {cluster}: {child.path}")
+
+    def get_source(
+        self,
+        path: str,
+        dirent: DirectoryEntry | RootDirectory | None = None,
+        max_repeats: int = MAX_DIRECTORY_REPEATS,
+        *,
+        max_repeat: int | None = None,
+    ) -> DirectorySource:
+        """Return the offline source attribution for ``path``."""
+        entry = self.get(path, dirent, max_repeats, max_repeat=max_repeat)
+        return entry.source
+
+    def directory_sources(
+        self,
+        path: str | None = None,
+        max_repeats: int = MAX_DIRECTORY_SOURCE_REPEATS,
+        *,
+        max_repeat: int | None = None,
+    ) -> list[DirectorySource]:
+        """Attribute every directory below ``path`` to its entry, cluster and parent.
+
+        Shared references are intentionally reported once per directory entry, not
+        once per cluster.  A cluster is only descended into after the configured
+        number of repeats, which keeps cross-linked and looping fixtures finite.
+        """
+        if max_repeat is not None:
+            max_repeats = max_repeat
+        if max_repeats < 1:
+            raise ValueError("max_repeats must be at least 1")
+
+        start = self.get(path) if path else self.root
+        sources: list[DirectorySource] = []
+        cluster_counts: dict[int, int] = {}
+
+        def visit(directory: DirectoryEntry | RootDirectory) -> None:
+            try:
+                children = list(directory.iterdir())
+            except DirectoryLoopError:
+                return
+
+            for child in children:
+                if child.name in (".", "..") or not child.is_directory():
+                    continue
+
+                source = child.source
+                sources.append(source)
+
+                cluster = child.cluster
+                if cluster is not None and cluster != FREE_CLUSTER:
+                    cluster_counts[cluster] = cluster_counts.get(cluster, 0) + 1
+                    source.ref_count = cluster_counts[cluster]
+
+                if child.is_loop:
+                    continue
+
+                if cluster is not None and cluster_counts.get(cluster, 0) > max_repeats:
+                    continue
+
+                visit(child)
+
+        visit(start)
+
+        for source in sources:
+            if source.cluster is not None and source.cluster != FREE_CLUSTER:
+                source.ref_count = cluster_counts.get(source.cluster, source.ref_count)
+            source._resolved = True
+
+        return sources
+
+    get_provenance = get_source
+    get_attribution = get_source
+    directory_provenance = directory_sources
+    attribute_directories = directory_sources
 
 
 def validate_bpb(bpb: c_fat.Bpb | bytes) -> None:
@@ -190,9 +349,26 @@ class FAT:
 
         raise ValueError("Unsupported FAT type")
 
-    def chain(self, cluster: int) -> Iterator[int]:
+    def chain(
+        self, cluster: int, max_repeats: int = MAX_DIRECTORY_REPEATS, *, max_repeat: int | None = None
+    ) -> Iterator[int]:
+        """Yield the cluster chain starting at ``cluster``.
+
+        A cluster may only be visited ``max_repeats`` times.  This turns corrupt
+        self-referential FAT chains into a bounded error instead of an endless loop.
+        """
+        if max_repeat is not None:
+            max_repeats = max_repeat
+        if max_repeats < 1:
+            raise ValueError("max_repeats must be at least 1")
+
         bits = self.bits_per_entry
+        visits: dict[int, int] = {}
         while True:
+            visits[cluster] = visits.get(cluster, 0) + 1
+            if visits[cluster] > max_repeats:
+                raise DirectoryLoopError(f"Cluster chain loops at cluster {cluster}")
+
             value = self.get(cluster)
 
             if DATA_CLUSTER_MIN <= value <= mask(DATA_CLUSTER_MAX, bits):
@@ -237,10 +413,157 @@ class FAT:
             yield (run_start, run_size)
 
 
+class DirectorySource:
+    """Offline source attribution for a directory.
+
+    The directory entry, the physical cluster and the parent relationship are
+    deliberately kept as separate dimensions.  Two paths can share a cluster
+    without sharing either their directory entry or their parent relationship.
+    """
+
+    __slots__ = ("_empty", "_resolved", "cluster", "entry", "offset", "parent", "ref_count")
+
+    def __init__(
+        self,
+        entry: DirectoryEntry | RootDirectory,
+        cluster: int | None,
+        parent: DirectoryEntry | RootDirectory | None,
+        offset: int | None = None,
+        ref_count: int = 1,
+        empty: bool | None = None,
+    ):
+        self.entry = entry
+        self.cluster = cluster
+        self.parent = parent
+        self.offset = offset
+        self.ref_count = ref_count
+        self._empty = empty
+        self._resolved = False
+
+    @property
+    def dirent(self) -> object:
+        return self.entry.dirent
+
+    @property
+    def directory_entry(self) -> DirectoryEntry | RootDirectory:
+        return self.entry
+
+    @property
+    def entry_offset(self) -> int | None:
+        return self.offset
+
+    @property
+    def dirent_offset(self) -> int | None:
+        return self.offset
+
+    @property
+    def declared_parent_cluster(self) -> int | None:
+        return self.entry.declared_parent_cluster
+
+    @property
+    def parent_cluster(self) -> int | None:
+        return self.entry.parent_cluster
+
+    @property
+    def parent_valid(self) -> bool | None:
+        return self.entry.parent_valid
+
+    @property
+    def parent_relationship(self) -> str:
+        valid = self.parent_valid
+        if valid is None:
+            return "unknown"
+        return "valid" if valid else "invalid"
+
+    @property
+    def name(self) -> str | None:
+        return self.entry.name
+
+    @property
+    def path(self) -> str:
+        return self.entry.path
+
+    @property
+    def is_shared(self) -> bool:
+        if not self._resolved:
+            self._resolved = True
+            try:
+                self.entry.fs.directory_sources()
+            except (AttributeError, Error):
+                pass
+        return self.ref_count > 1
+
+    @property
+    def visits(self) -> int:
+        return self.ref_count
+
+    @property
+    def dataruns(self) -> list[tuple[int, int]]:
+        return self.entry.dataruns()
+
+    @property
+    def is_loop(self) -> bool:
+        return self.entry.is_loop
+
+    @property
+    def contains_loop(self) -> bool:
+        return self.entry.contains_loop
+
+    @property
+    def is_empty(self) -> bool:
+        if self._empty is not None:
+            return self._empty
+        return self.entry.is_empty
+
+    @property
+    def conclusion(self) -> DirectoryConclusion:
+        """Return the strongest conclusion supported by this attribution."""
+        if self.is_loop or self.contains_loop:
+            return DirectoryConclusion.LOOP
+        if self.is_shared:
+            return DirectoryConclusion.SHARED
+        if self.is_empty:
+            return DirectoryConclusion.EMPTY
+        return DirectoryConclusion.DIRECTORY
+
+    @property
+    def dimensions(self) -> tuple[DirectoryEntry | RootDirectory, int | None, DirectoryEntry | RootDirectory | None]:
+        return (self.entry, self.cluster, self.parent)
+
+    def __iter__(self) -> Iterator[DirectoryEntry | RootDirectory | int | None]:
+        yield from self.dimensions
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, index: int) -> DirectoryEntry | RootDirectory | int | None:
+        return self.dimensions[index]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, DirectorySource):
+            return self.entry is other.entry and self.cluster == other.cluster and self.parent is other.parent
+        if isinstance(other, (tuple, list)) and len(other) == 3:
+            entry_matches = self.entry is other[0] or self.entry.dirent is other[0]
+            return entry_matches and self.cluster == other[1] and self.parent is other[2]
+        if isinstance(other, dict):
+            entry_matches = self.entry is other.get("entry") or self.entry.dirent is other.get("entry")
+            return entry_matches and self.cluster == other.get("cluster") and self.parent is other.get("parent")
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((id(self.entry), self.cluster, id(self.parent)))
+
+    def __repr__(self) -> str:
+        parent = getattr(self.parent, "name", None)
+        return f"<DirectorySource name={self.name!r} cluster={self.cluster} parent={parent!r}>"
+
+
 class DirectoryEntry:
     def __init__(self, fs: FATFS, fh: BinaryIO, parent: DirectoryEntry | RootDirectory | None = None):
         self.fs = fs
         self.parent = parent
+
+        self.entry_offset = None
 
         self.dirent = None
         self.ldirents = []
@@ -248,6 +571,7 @@ class DirectoryEntry:
         self.name = None
         self.short_name = None
 
+        offset = self._tell(fh)
         buf = fh.read(32)
         dirent = c_fat.Dirent(buf)
 
@@ -267,10 +591,12 @@ class DirectoryEntry:
                         raise InvalidDirectoryError("Dirent contains multiple last-long entries")
                     found_last = True
 
+                offset = self._tell(fh)
                 buf = fh.read(32)
                 ldirent = c_fat.Ldirent(buf)
 
             self.dirent = c_fat.Dirent(buf)
+            self.entry_offset = offset
 
             self.ldirents.sort(key=lambda e: e.LDIR_Ord & 0x3F)
             name_map = (e.LDIR_Name1 + e.LDIR_Name2 + e.LDIR_Name3 for e in self.ldirents)
@@ -278,6 +604,7 @@ class DirectoryEntry:
             self.name = c_fat.wchar[None](name_reduce + b"\x00\x00")
         else:
             self.dirent = dirent
+            self.entry_offset = offset
 
         dir_name = bytearray(self.dirent.DIR_Name)
         if dir_name[0] == 0x05:
@@ -292,9 +619,148 @@ class DirectoryEntry:
 
         self._runlist = None
         self._entries = None
+        self._cluster_loop = None
+        self._source = None
+
+    @staticmethod
+    def _tell(fh: BinaryIO) -> int | None:
+        try:
+            return fh.tell()
+        except (AttributeError, OSError, ValueError):
+            return None
+
+    @property
+    def offset(self) -> int | None:
+        return self.entry_offset
+
+    @property
+    def dirent_offset(self) -> int | None:
+        return self.entry_offset
 
     def __repr__(self) -> str:
         return f"<DirectoryEntry name={self.name}>"
+
+    @property
+    def source(self) -> DirectorySource:
+        """Return the offline attribution of this entry to an entry, cluster and parent."""
+        if self._source is None:
+            self._source = DirectorySource(self, self.cluster, self.parent, self.entry_offset)
+        return self._source
+
+    @property
+    def origin(self) -> DirectorySource:
+        return self.source
+
+    @property
+    def provenance(self) -> DirectorySource:
+        return self.source
+
+    @property
+    def attribution(self) -> DirectorySource:
+        return self.source
+
+    @property
+    def directory_source(self) -> DirectorySource:
+        return self.source
+
+    @property
+    def is_loop(self) -> bool:
+        """Return whether this directory points back to itself, an ancestor or its own chain."""
+        if self.name in (".", "..") or not self.is_directory():
+            return False
+
+        cluster = self.cluster
+        if cluster is None or cluster == FREE_CLUSTER:
+            return False
+
+        parent = self.parent
+        while parent is not None:
+            if getattr(parent, "cluster", None) == cluster:
+                return True
+            parent = getattr(parent, "parent", None)
+
+        declared_parent = self.declared_parent_cluster
+        if declared_parent is not None and declared_parent == cluster:
+            return True
+
+        return self.is_cluster_loop
+
+    @property
+    def parent_cluster(self) -> int | None:
+        """Return the cluster of the currently valid parent relationship."""
+        parent = self.parent
+        if parent is None:
+            return None
+        if isinstance(parent, RootDirectory):
+            return 0
+        return parent.cluster
+
+    @property
+    def declared_parent_cluster(self) -> int | None:
+        """Return the parent cluster declared by the directory's ``..`` entry."""
+        if not self.is_directory():
+            return None
+
+        try:
+            entries = _iter_dirent(self.fs, self.open(), self)
+            for entry in entries:
+                if entry.name == "..":
+                    return entry.cluster
+        except (EOFError, Error):
+            return None
+        return None
+
+    @property
+    def parent_valid(self) -> bool | None:
+        """Return whether the on-disk ``..`` entry matches the current parent."""
+        declared = self.declared_parent_cluster
+        if declared is None:
+            return None
+        return declared == self.parent_cluster
+
+    @property
+    def parent_relationship(self) -> str:
+        valid = self.parent_valid
+        if valid is None:
+            return "unknown"
+        return "valid" if valid else "invalid"
+
+    @property
+    def is_cluster_loop(self) -> bool:
+        """Return whether the FAT cluster chain for this directory revisits a cluster."""
+        if self._cluster_loop is None:
+            if self.cluster is None or self.cluster == FREE_CLUSTER:
+                self._cluster_loop = False
+            else:
+                try:
+                    for _ in self.fs.fat.chain(self.cluster):
+                        pass
+                except DirectoryLoopError:
+                    self._cluster_loop = True
+                else:
+                    self._cluster_loop = False
+        return self._cluster_loop
+
+    @property
+    def is_empty(self) -> bool:
+        """Return whether this directory contains no named entries besides ``.`` and ``..``."""
+        if not self.is_directory():
+            return False
+        try:
+            return not any(entry.name not in (".", "..") for entry in self.iterdir())
+        except DirectoryLoopError:
+            return False
+
+    @property
+    def contains_loop(self) -> bool:
+        """Return whether an immediate named child points back into this directory tree."""
+        if not self.is_directory():
+            return False
+        try:
+            entries = list(self.iterdir())
+        except DirectoryLoopError:
+            return True
+        return any(entry.name not in (".", "..") and entry.is_directory() and entry.is_loop for entry in entries)
 
     @property
     def path(self) -> str:
@@ -351,15 +817,12 @@ class DirectoryEntry:
         if not self.is_directory():
             raise NotADirectoryError(self.name)
 
-        if not self._entries:
-            entries = []
-            for entry in _iter_dirent(self.fs, self.open(), self):
-                yield entry
-                entries.append(entry)
+        if self.is_loop:
+            raise DirectoryLoopError(f"Directory entry loops back to an ancestor: {self.path}")
 
-            self._entries = entries
-        else:
-            yield from self._entries
+        if self._entries is None:
+            self._entries = list(_iter_dirent(self.fs, self.open(), self))
+        yield from self._entries
 
     def dataruns(self) -> list[tuple[int, int]]:
         if self._runlist is None:
@@ -376,8 +839,16 @@ class RootDirectory(DirectoryEntry):
         self.name = "\\"
         self.short_name = self.name
 
+        self.parent = None
+        self.entry_offset = None
+
+        self.dirent = None
+        self.ldirents = []
+
         self._runlist = None
         self._entries = None
+        self._cluster_loop = None
+        self._source = None
 
     @property
     def path(self) -> str:
@@ -426,15 +897,9 @@ class RootDirectory(DirectoryEntry):
         return False
 
     def iterdir(self) -> Iterator[DirectoryEntry]:
-        if not self._entries:
-            entries = []
-            for entry in _iter_dirent(self.fs, self.open(), self):
-                yield entry
-                entries.append(entry)
-
-            self._entries = entries
-        else:
-            yield from self._entries
+        if self._entries is None:
+            self._entries = list(_iter_dirent(self.fs, self.open(), self))
+        yield from self._entries
 
     def dataruns(self) -> list[tuple[int, int]]:
         if self._runlist is None:
@@ -465,3 +930,10 @@ def _iter_dirent(
             break
         except EOFError:
             break
+
+
+# Descriptive aliases keep the attribution vocabulary explicit for callers.
+DirectoryProvenance = DirectorySource
+DirectoryAttribution = DirectorySource
+DirectoryReference = DirectorySource
+DirectoryOrigin = DirectorySource

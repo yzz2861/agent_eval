@@ -21,7 +21,7 @@ from dissect.fat.c_exfat import (
     VOLUME_LABEL_ENTRY,
     c_exfat,
 )
-from dissect.fat.exceptions import InvalidHeaderMagic
+from dissect.fat.exceptions import DirectoryLoopError, InvalidHeaderMagic
 
 __all__ = ["ExFAT"]
 
@@ -120,7 +120,9 @@ class ExFAT:
 
         return runlist
 
-    def get_cluster_chain(self, starting_cluster: int) -> list[int]:
+    def get_cluster_chain(
+        self, starting_cluster: int, max_repeats: int = 1, *, max_repeat: int | None = None
+    ) -> list[int]:
         """Reads the on disk FAT to construct the cluster chain.
 
         Args:
@@ -129,13 +131,23 @@ class ExFAT:
         Returns:
             list: Chain of clusters. Including starting_cluster
         """
+        if max_repeat is not None:
+            max_repeats = max_repeat
+        if max_repeats < 1:
+            raise ValueError("max_repeats must be at least 1")
+
         next_ = 0x00000000
         chain = []
+        visits: dict[int, int] = {}
 
         if starting_cluster < 2:
             return chain
 
         while next_ != EOC:
+            visits[starting_cluster] = visits.get(starting_cluster, 0) + 1
+            if visits[starting_cluster] > max_repeats:
+                raise DirectoryLoopError(f"Cluster chain loops at cluster {starting_cluster}")
+
             self.fat.seek(starting_cluster * FAT_ENTRY_SIZE)
             next_ = struct.unpack("<L", self.fat.read(FAT_ENTRY_SIZE))[0]
             chain.append(starting_cluster)
