@@ -180,7 +180,7 @@ Available Plugins
 * ``shares`` - Parses network share configuration
 * ``pagefile`` - Parses pagefile configuration
 * ``lsa_packages`` - Parses LSA security packages
-* ``pending_file_rename`` - Parses pending file rename operations
+* ``pending_file_rename`` - Preserves pending file rename declarations, later observations, and their registry timestamps without treating declarations as executed
 
 **SAM Plugins:**
 

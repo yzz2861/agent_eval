@@ -63,3 +63,4 @@ from .validation.validation_tests import networklist_plugin_validation
 from .validation.validation_tests import execution_policy_plugin_validation
 from .validation.validation_tests import windows_defender_plugin_validation
 from .validation.validation_tests import samparse_plugin_validation
+from .validation.validation_tests import pending_file_rename_validation

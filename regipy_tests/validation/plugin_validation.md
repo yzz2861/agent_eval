@@ -35,6 +35,7 @@
 | ntuser_persistence            | Retrieve values from known persistence subkeys in NTUSER hive                            | NTUserPersistencePlugin         | NTUserPersistenceValidationCase               | True      |
 | ntuser_shellbag_plugin        | Parse NTUSER Shellbag items                                                              | ShellBagNtuserPlugin            | ShellBagNtuserPluginValidationCase            | True      |
 | pagefile                      | Parses pagefile configuration                                                            | PagefilePlugin                  | PagefilePluginValidationCase                  | True      |
+| pending_file_rename           | Parses pending file rename operations                                                    | PendingFileRenamePlugin         | PendingFileRenamePluginValidationCase         | True      |
 | previous_winver_plugin        | Get previous relevant OS information                                                     | PreviousWinVersionPlugin        | PreviousWinVersionPluginValidationCase        | True      |
 | print_demon_plugin            | Get list of installed printer ports, as could be taken advantage by cve-2020-1048        | PrintDemonPlugin                | PrintDemonPluginValidationCase                | True      |
 | processor_architecture        | Get processor architecture info from the System's environment key                        | ProcessorArchitecturePlugin     | ProcessorArchitecturePluginValidationCase     | True      |
@@ -79,11 +80,9 @@
 | appkeys             | Parses application keyboard shortcuts             | AppKeysPlugin           |                  | False     |
 | comdlg32            | Parses Open/Save dialog MRU lists                 | ComDlg32Plugin          |                  | False     |
 | muicache            | Parses MUI Cache (application display names)      | MUICachePlugin          |                  | False     |
-| pending_file_rename | Parses pending file rename operations             | PendingFileRenamePlugin |                  | False     |
 | powershell_logging  | Parses PowerShell logging and execution policy    | PowerShellLoggingPlugin |                  | False     |
 | putty               | Parses PuTTY sessions and SSH host keys           | PuTTYPlugin             |                  | False     |
 | recentdocs          | Parses recently opened documents                  | RecentDocsPlugin        |                  | False     |
 | runmru              | Parses Run dialog MRU list                        | RunMRUPlugin            |                  | False     |
 | shares              | Parses network share configuration                | SharesPlugin            |                  | False     |
 | sysinternals        | Parses Sysinternals tools EULA acceptance         | SysinternalsPlugin      |                  | False     |
-    

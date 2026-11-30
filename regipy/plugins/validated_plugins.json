@@ -29,6 +29,7 @@
     "ntuser_persistence",
     "ntuser_shellbag_plugin",
     "pagefile",
+    "pending_file_rename",
     "previous_winver_plugin",
     "print_demon_plugin",
     "processor_architecture",
