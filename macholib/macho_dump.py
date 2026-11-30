@@ -43,6 +43,21 @@ def print_file(fp, path):
     print("", file=fp)
 
 
+def print_mapping_file(fp, path, page_size=0x1000, include_pages=True):
+    """Print the static file/VM mapping table for *path*.
+
+    This is a thin compatibility wrapper around :mod:`macholib.macho_map`.
+    """
+    from macholib import macho_map
+
+    return macho_map.print_file(
+        fp, path, page_size=page_size, include_pages=include_pages
+    )
+
+
+print_mapping = print_mapping_file
+
+
 def main():
     print(
         "WARNING: 'macho_dump' is deprecated, use 'python -mmacholib dump' " "instead"

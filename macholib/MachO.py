@@ -108,7 +108,9 @@ class MachO(object):
     #   low_offset - essentially, the maximum mach-o header size
     #   id_cmd     - the index of my id command, or None
 
-    def __init__(self, filename, allow_unknown_load_commands=False):
+    def __init__(
+        self, filename, allow_unknown_load_commands=False, read_section_data=True
+    ):
         # supports the ObjectGraph protocol
         self.graphident = filename
         self.filename = filename
@@ -118,6 +120,7 @@ class MachO(object):
         self.fat = None
         self.headers = []
         self.allow_unknown_load_commands = allow_unknown_load_commands
+        self.read_section_data = read_section_data
         with open(filename, "rb") as fp:
             self.load(fp)
 
@@ -134,7 +137,9 @@ class MachO(object):
             fh.seek(0, 2)
             size = fh.tell()
             fh.seek(0)
-            self.load_header(fh, 0, size)
+            self.load_header(
+                fh, 0, size, read_section_data=self.read_section_data
+            )
 
     def load_fat(self, fh):
         self.fat = fat_header.from_fileobj(fh)
@@ -146,7 +151,9 @@ class MachO(object):
             raise ValueError("Unknown fat header magic: %r" % (self.fat.magic))
 
         for arch in archs:
-            self.load_header(fh, arch.offset, arch.size)
+            self.load_header(
+                fh, arch.offset, arch.size, read_section_data=self.read_section_data
+            )
 
     def rewriteLoadCommands(self, *args, **kw):
         changed = False
@@ -155,7 +162,22 @@ class MachO(object):
                 changed = True
         return changed
 
-    def load_header(self, fh, offset, size):
+    def mapping_table(self, page_size=0x1000):
+        """Return the static file/VM mapping table for all slices."""
+        from .macho_map import build_mapping_table
+
+        return build_mapping_table(self, page_size=page_size)
+
+    static_mapping = mapping_table
+    static_map = mapping_table
+    static_mapping_table = mapping_table
+    get_mapping_table = mapping_table
+
+    @property
+    def mapping(self):
+        return self.mapping_table()
+
+    def load_header(self, fh, offset, size, read_section_data=True):
         fh.seek(offset)
         header = struct.unpack(">I", fh.read(4))[0]
         fh.seek(offset)
@@ -170,7 +192,15 @@ class MachO(object):
         else:
             raise ValueError("Unknown Mach-O header: 0x%08x in %r" % (header, fh))
         hdr = MachOHeader(
-            self, fh, offset, size, magic, hdr, endian, self.allow_unknown_load_commands
+            self,
+            fh,
+            offset,
+            size,
+            magic,
+            hdr,
+            endian,
+            self.allow_unknown_load_commands,
+            read_section_data=read_section_data,
         )
         self.headers.append(hdr)
 
@@ -206,6 +236,7 @@ class MachOHeader(object):
         hdr,
         endian,
         allow_unknown_load_commands=False,
+        read_section_data=True,
     ):
         self.MH_MAGIC = magic
         self.mach_header = hdr
@@ -226,6 +257,7 @@ class MachOHeader(object):
         self.headers = []
 
         self.allow_unknown_load_commands = allow_unknown_load_commands
+        self.read_section_data = read_section_data
 
         self.load(fh)
 
@@ -237,6 +269,21 @@ class MachOHeader(object):
             self.size,
             self.endian,
         )
+
+    def mapping_table(self, page_size=0x1000):
+        """Return the static file/VM mapping table for this slice."""
+        from .macho_map import build_mapping_table
+
+        return build_mapping_table([self], page_size=page_size)
+
+    static_mapping = mapping_table
+    static_map = mapping_table
+    static_mapping_table = mapping_table
+    get_mapping_table = mapping_table
+
+    @property
+    def mapping(self):
+        return self.mapping_table()
 
     def load(self, fh):
         fh = fileview(fh, self.offset, self.size)
@@ -312,7 +359,7 @@ class MachOHeader(object):
                         not_zerofill = (seg.flags & S_ZEROFILL) != S_ZEROFILL
                         if seg.offset > 0 and seg.size > 0 and not_zerofill:
                             low_offset = min(low_offset, seg.offset)
-                        if not_zerofill:
+                        if not_zerofill and self.read_section_data:
                             c = fh.tell()
                             fh.seek(seg.offset)
                             sd = fh.read(seg.size)

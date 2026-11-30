@@ -33,3 +33,20 @@ Usage::
 Prints information about all architectures in a
 Mach-O file as well as all libraries it links
 to.
+
+python -mmacholib map
+---------------------
+
+Usage::
+
+        $ python -mmacholib map [options] file...
+
+Prints a static file/virtual-address mapping table for each slice of a
+Mach-O file.  File offsets are shown both relative to the slice and as
+absolute offsets in the containing file.  Zero-fill ranges have no file
+offset.  Pages with multiple mappings are classified as ``alias``,
+``ambiguous``, or ``split``.
+
+Useful options are ``--page-size SIZE``, ``--vm ADDRESS``, ``--file
+OFFSET``, ``--slice INDEX``, and ``--json``.  The command only reads
+Mach-O headers and never loads or executes the binary.

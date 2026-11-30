@@ -46,18 +46,32 @@ def print_usage(fp):
     print("  python -mmacholib [help|--help]", file=fp)
     print("  python -mmacholib dump FILE ...", file=fp)
     print("  python -mmacholib find DIR ...", file=fp)
+    print("  python -mmacholib map [options] FILE ...", file=fp)
     print("  python -mmacholib standalone DIR ...", file=fp)
 
 
 def main():
     global gCommand
-    if len(sys.argv) < 3:
+    if len(sys.argv) < 2:
         print_usage(sys.stderr)
         sys.exit(1)
 
     gCommand = sys.argv[1]
 
-    if gCommand == "dump":
+    if gCommand in ("help", "--help"):
+        print_usage(sys.stdout)
+        sys.exit(0)
+
+    elif gCommand in ("map", "mapping"):
+        from macholib import macho_map
+
+        sys.exit(macho_map.main(sys.argv[2:]))
+
+    elif len(sys.argv) < 3:
+        print_usage(sys.stderr)
+        sys.exit(1)
+
+    elif gCommand == "dump":
         walk_tree(macho_dump.print_file, sys.argv[2:])
 
     elif gCommand == "find":
@@ -66,10 +80,6 @@ def main():
     elif gCommand == "standalone":
         for dn in sys.argv[2:]:
             macho_standalone.standaloneApp(dn)
-
-    elif gCommand in ("help", "--help"):
-        print_usage(sys.stdout)
-        sys.exit(0)
 
     else:
         print_usage(sys.stderr)
