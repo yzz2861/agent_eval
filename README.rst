@@ -49,6 +49,26 @@ Everything is an object, and raw structure values are stored in an object's "str
 attribute.  The CLR directory entry object is accessible from the "net"
 attribute of a dnPE object.
 
+Metadata heap visibility
+------------------------
+
+The ``dnfile.heapaudit`` module checks each raw heap index against the bytes
+that are actually visible in the metadata stream, then compares that segment
+with the object dnfile parsed for the row.  It distinguishes normal entries,
+legal suffix sharing, truncated or unterminated entries, and out-of-bounds
+references.  A failure in one heap does not suppress findings from the others.
+
+.. code-block:: python
+
+    import dnfile
+
+    result = dnfile.heapaudit.audit_pe("sample.exe")
+    for reference in result["references"]:
+        print(reference["table"], reference["row"], reference["status"])
+
+The ``examples/heap-visibility.py`` script renders the same audit, including
+the raw table row bytes and the delimiter encountered for each reference.
+
 .. code-block:: python
 
     import dnfile

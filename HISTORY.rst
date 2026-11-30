@@ -5,7 +5,9 @@ History
 0.18.0 (2026)
 -------------
 
+* FEATURE: static metadata heap visibility audit (``dnfile.heapaudit``) that distinguishes canonical entries, legal suffix sharing, truncation, and out-of-bounds references
 * BUGFIX: sanity check value of mdtable num_rows value; do not process if larger than stream size
+* BUGFIX: do not drop the final visible byte of an unterminated #Strings entry
 * FEATURE: UserString objects, add ability to set string decode error option
 * add py 3.10 and 3.11 to supported versions list
 * minor example changes

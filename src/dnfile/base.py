@@ -89,6 +89,35 @@ class ClrStream(abc.ABC):
         """
         return self._data_size
 
+    @property
+    def declared_size(self) -> int:
+        """Size claimed by the metadata stream table entry."""
+        declared = getattr(self.struct, "Size", None)
+        return self._data_size if declared is None else declared
+
+    @property
+    def available_size(self) -> int:
+        """Number of stream bytes that are actually visible in the file."""
+        return self._data_size
+
+    @property
+    def is_truncated(self) -> bool:
+        """True when the stream table claims more bytes than were read."""
+        return self._data_size < self.declared_size
+
+    def get_visibility(self) -> dict:
+        """Describe the stream's declared range versus file-backed bytes."""
+        declared = self.declared_size
+        available = self._data_size
+        return {
+            "declared_size": declared,
+            "available_size": available,
+            "missing_size": max(0, declared - available),
+            "visible": available > 0,
+            "fully_visible": available >= declared,
+            "truncated": available < declared,
+        }
+
     def get_file_offset(self, rva=None):
         """
         Return the file offset of the given RVA within this stream.

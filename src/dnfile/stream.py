@@ -11,9 +11,10 @@ REFERENCES
 Copyright (c) 2020-2024 MalwareFrank
 """
 
-import struct as _struct
+import dataclasses
 import logging
-from typing import Dict, List, Tuple, Union, Optional, overload
+import struct as _struct
+from typing import Any, Dict, List, Tuple, Union, Optional, overload
 from binascii import hexlify as _hexlify
 from collections.abc import Sequence
 
@@ -23,6 +24,55 @@ from . import base, errors, mdtable
 from .utils import read_compressed_int
 
 logger = logging.getLogger(__name__)
+
+
+@dataclasses.dataclass
+class HeapIndexCheck:
+    """Result of statically checking one metadata heap index.
+
+    The check describes the bytes that are actually visible in the stream
+    that was read from the file.  It does not attempt to repair invalid data.
+
+    status values used by the built-in heaps include:
+
+    * ``canonical``: the index starts a new heap entry
+    * ``tail_shared``: the index starts inside an existing string entry; this
+      is legal suffix sharing, but is not a new entry
+    * ``empty``: the index is the empty entry (for example #Strings[0])
+    * ``out_of_bounds``: no byte exists at the index
+    * ``truncated``: the entry starts in visible data but its payload or
+      delimiter extends past the bytes available in the file
+    * ``unterminated``: a string entry has no NUL delimiter in visible data
+    * ``invalid_encoding``: the visible bytes are not valid for the heap
+    * ``invalid_length``: a compressed integer or fixed-size item is invalid
+    * ``absent``: index zero means "no entry" for this heap (for example #GUID)
+    """
+
+    heap: str
+    index: Optional[int]
+    status: str
+    index_base: int
+    declared_size: Optional[int]
+    available_size: int
+    visible: bool
+    fully_visible: bool
+    offset: Optional[int] = None
+    end: Optional[int] = None
+    delimiter: Optional[bytes] = None
+    terminator_offset: Optional[int] = None
+    shares_tail_with: Optional[int] = None
+    raw_data: bytes = b""
+    value: Optional[str] = None
+    rva: Optional[int] = None
+    detail: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        result = dataclasses.asdict(self)
+        result["raw_data"] = self.raw_data.hex()
+        result["delimiter"] = (
+            None if self.delimiter is None else self.delimiter.hex()
+        )
+        return result
 
 
 class GenericStream(base.ClrStream):
@@ -40,10 +90,27 @@ class HeapItemString(base.HeapItem):
     A HeapItemString can be compared directly to a str.
     """
     encoding: Optional[str]
+    index: Optional[int]
+    offset: Optional[int]
+    end: Optional[int]
+    terminated: bool
+    delimiter: Optional[bytes]
 
-    def __init__(self, data: bytes, rva: Optional[int] = None, encoding="utf-8"):
+    def __init__(
+        self,
+        data: bytes,
+        rva: Optional[int] = None,
+        encoding="utf-8",
+        index: Optional[int] = None,
+        terminated: bool = True,
+    ):
         super().__init__(data, rva=rva)
         self.encoding = encoding
+        self.index = index
+        self.offset = index
+        self.terminated = terminated
+        self.delimiter = b"\x00" if terminated else None
+        self.end = None if index is None else index + len(data)
         try:
             self.value: Optional[str] = self.__data__.decode(encoding)
         except UnicodeDecodeError as e:
@@ -67,19 +134,28 @@ class HeapItemBinary(base.HeapItem):
     A HeapItemBinary can be compared directly to a bytes object.
     """
     item_size: base.CompressedInt
+    index: Optional[int]
+    declared_value_size: int
+    visible_value_size: int
+    truncated: bool
 
-    def __init__(self, data: bytes, rva: Optional[int] = None):
+    def __init__(self, data: bytes, rva: Optional[int] = None, index: Optional[int] = None):
         self.rva = rva
+        self.index = index
         # read compressed int, which has a max size of four bytes
         size = base.CompressedInt.read(data[:4], rva)
         if size is None:
             raise ValueError("invalid compressed int")
         self.item_size = size
-        base.HeapItem.__init__(self, data[:self.item_size.raw_size + self.item_size], rva)
+        header_size = self.item_size.raw_size
+        self.declared_value_size = int(self.item_size)
+        available_value_size = max(0, len(data) - header_size)
+        self.visible_value_size = min(self.declared_value_size, available_value_size)
+        self.truncated = self.declared_value_size > self.visible_value_size
+        base.HeapItem.__init__(self, data[:header_size + self.visible_value_size], rva)
 
         # read data
-        offset = self.item_size.raw_size
-        self.value = self.__data__[offset:offset + self.item_size]
+        self.value = self.__data__[header_size:header_size + self.declared_value_size]
 
     def value_bytes(self):
         return self.__data__[self.item_size.raw_size:]
@@ -94,6 +170,9 @@ class HeapItemBinary(base.HeapItem):
 
 class StringsHeap(base.ClrHeap):
     offset_size = 0
+    heap_name = "#Strings"
+    index_base = 0
+    delimiter = b"\x00"
 
     def get_str(self, index, max_length=MAX_STRING_LENGTH, encoding="utf-8", as_bytes=False):
         """
@@ -119,20 +198,130 @@ class StringsHeap(base.ClrHeap):
         if not self.__data__ or index is None or not max_length:
             return None
 
-        if index >= len(self.__data__):
+        if not isinstance(index, int) or isinstance(index, bool):
+            raise IndexError("index must be an integer")
+
+        if index < 0 or index >= len(self.__data__):
             raise IndexError("index out of range")
 
         offset = index
         end = self.__data__.find(b"\x00", offset)
+        terminated = end != -1
+        if not terminated:
+            # A malformed entry may run to the end of the visible heap.  Keep
+            # all remaining bytes instead of slicing with -1, which would
+            # silently drop the final byte and return a different segment.
+            end = len(self.__data__)
         if end - offset > max_length:
             return None
 
-        item = HeapItemString(self.__data__[offset:end], rva=self.rva + offset, encoding=encoding)
+        item = HeapItemString(
+            self.__data__[offset:end],
+            rva=self.rva + offset,
+            encoding=encoding,
+            index=offset,
+            terminated=terminated,
+        )
 
         return item
 
+    def check_index(self, index, max_length=MAX_STRING_LENGTH, encoding="utf-8") -> HeapIndexCheck:
+        """Statically classify a #Strings index without losing raw evidence.
+
+        This distinguishes a normal entry boundary, a legal suffix shared with
+        an earlier string, and an out-of-bounds/torn entry.
+        """
+        data = self.__data__ or b""
+        declared = getattr(self.struct, "Size", None)
+        base_result: Dict[str, Any] = dict(
+            heap=self.heap_name,
+            index=index,
+            index_base=self.index_base,
+            declared_size=declared,
+            available_size=len(data),
+            visible=False,
+            fully_visible=False,
+            delimiter=None,
+        )
+
+        if not isinstance(index, int) or isinstance(index, bool):
+            return HeapIndexCheck(status="invalid_index", **base_result)
+
+        if index < 0 or index >= len(data):
+            detail = "index does not address a visible heap byte"
+            if declared is not None and len(data) < declared:
+                detail += " (stream truncated: declared {}, available {})".format(
+                    declared, len(data)
+                )
+            return HeapIndexCheck(
+                status="out_of_bounds", detail=detail, **base_result
+            )
+
+        base_result["visible"] = True
+        item = self.get(index, max_length=max_length, encoding=encoding)
+        if item is None:
+            return HeapIndexCheck(
+                status="invalid_length",
+                detail="entry exceeds max_length",
+                **base_result,
+            )
+
+        raw = item.raw_data
+        end = item.end
+        terminator_offset = end if item.terminated else None
+
+        if index == 0 and len(raw) == 0:
+            status = "empty"
+        elif index == 0 or data[index - 1] == 0:
+            status = "canonical"
+        else:
+            status = "tail_shared"
+
+        shares_tail_with = None
+        if status == "tail_shared":
+            # The enclosing entry starts just after the previous delimiter.
+            shares_tail_with = data.rfind(b"\x00", 0, index) + 1
+
+        detail = None
+        if not item.terminated:
+            if declared is not None and len(data) < declared:
+                status = "truncated"
+                detail = "no NUL before available EOF; declared {}, available {}".format(
+                    declared, len(data)
+                )
+            else:
+                status = "unterminated"
+                detail = "no NUL delimiter before end of visible heap"
+
+        if item.value is None and status not in ("truncated", "unterminated"):
+            status = (
+                "tail_shared_invalid_encoding"
+                if shares_tail_with is not None
+                else "invalid_encoding"
+            )
+            detail = "visible bytes are not valid {}".format(encoding)
+
+        base_result["fully_visible"] = item.terminated
+        base_result["delimiter"] = self.delimiter if item.terminated else None
+        return HeapIndexCheck(
+            status=status,
+            offset=index,
+            end=end,
+            terminator_offset=terminator_offset,
+            shares_tail_with=shares_tail_with,
+            raw_data=raw,
+            value=item.value,
+            rva=item.rva,
+            detail=detail,
+            **base_result,
+        )
+
 
 class BinaryHeap(base.ClrHeap):
+    heap_name = "#Blob"
+    index_base = 0
+    delimiter = None
+
     def get_with_size(self, index: int) -> Optional[Tuple[bytes, int]]:
         try:
             item = self.get(index)
@@ -160,6 +349,10 @@ class BinaryHeap(base.ClrHeap):
             logger.warning("stream has no data")
             return None
 
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            logger.warning("invalid heap index: %r", index)
+            return None
+
         if index >= len(self.__data__):
             logger.warning("stream is too small: wanted: 0x%x found: 0x%x", index, len(self.__data__))
             return None
@@ -167,7 +360,7 @@ class BinaryHeap(base.ClrHeap):
         offset = index
 
         try:
-            item = HeapItemBinary(self.__data__[index:], rva=self.rva + offset)
+            item = HeapItemBinary(self.__data__[index:], rva=self.rva + offset, index=index)
         except ValueError as e:
             # possible invalid compressed int length, such as invalid leading flags.
             logger.warning(f"stream entry error - {e} @ RVA=0x{hex(self.rva + offset)}")
@@ -175,9 +368,67 @@ class BinaryHeap(base.ClrHeap):
 
         return item
 
+    def check_index(self, index) -> HeapIndexCheck:
+        """Classify a binary-heap index using only visible stream bytes."""
+        data = self.__data__ or b""
+        declared = getattr(self.struct, "Size", None)
+        base_result: Dict[str, Any] = dict(
+            heap=self.heap_name,
+            index=index,
+            index_base=self.index_base,
+            declared_size=declared,
+            available_size=len(data),
+            visible=False,
+            fully_visible=False,
+            delimiter=self.delimiter,
+        )
+
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            return HeapIndexCheck(status="invalid_index", **base_result)
+
+        if index >= len(data):
+            detail = "index does not address a visible heap byte"
+            if declared is not None and len(data) < declared:
+                detail += " (stream truncated: declared {}, available {})".format(
+                    declared, len(data)
+                )
+            return HeapIndexCheck(
+                status="out_of_bounds", detail=detail, **base_result
+            )
+
+        base_result["visible"] = True
+        item = BinaryHeap.get(self, index)
+        if item is None:
+            return HeapIndexCheck(
+                status="invalid_length",
+                detail="invalid compressed integer",
+                **base_result,
+            )
+
+        if item.truncated:
+            status = "truncated"
+            detail = "declared payload {} bytes, only {} visible".format(
+                item.declared_value_size, item.visible_value_size
+            )
+        else:
+            status = "canonical"
+            detail = None
+
+        base_result["fully_visible"] = not item.truncated
+        return HeapIndexCheck(
+            status=status,
+            offset=index,
+            end=index + item.raw_size,
+            raw_data=item.raw_data,
+            value=None,
+            rva=item.rva,
+            detail=detail,
+            **base_result,
+        )
+
 
 class BlobHeap(BinaryHeap):
-    pass
+    heap_name = "#Blob"
 
 
 class UserString(HeapItemBinary, HeapItemString):
@@ -249,6 +500,9 @@ class UserString(HeapItemBinary, HeapItemString):
 
 
 class UserStringHeap(BinaryHeap):
+    heap_name = "#US"
+    delimiter = None
+
     def get_bytes(self, index) -> Optional[bytes]:
         item = self.get(index)
 
@@ -265,6 +519,32 @@ class UserStringHeap(BinaryHeap):
         us_item = UserString(bin_item, encoding=encoding, errors=errors)
 
         return us_item
+
+    def check_index(self, index, encoding="utf-16", errors="strict") -> HeapIndexCheck:
+        check = super().check_index(index)
+        if check.status not in ("canonical", "truncated"):
+            return check
+
+        if index == 0 and check.raw_data == b"\x00":
+            check.status = "empty"
+            check.detail = None
+            return check
+
+        item = self.get(index, encoding=encoding, errors=errors)
+        if item is None:
+            return check
+
+        if item.item_size.raw_size and int(item.item_size) % 2 == 0:
+            check.status = "missing_trailing_flag"
+            check.detail = "#US entry length is even; no trailing flag byte"
+        elif item.value is None:
+            check.status = "invalid_encoding"
+            check.detail = "visible bytes are not valid {}".format(encoding)
+        check.value = item.value
+        check.delimiter = None
+        check.end = index + item.raw_size
+        check.raw_data = item.raw_data
+        return check
 
 
 class HeapItemGuid(base.HeapItem):
@@ -293,6 +573,9 @@ class HeapItemGuid(base.HeapItem):
 
 class GuidHeap(base.ClrHeap, Sequence):
     offset_size = 0
+    heap_name = "#GUID"
+    index_base = 1
+    delimiter = None
 
     def get_str(self, index, as_bytes=False):
         item = self.get(index)
@@ -319,6 +602,67 @@ class GuidHeap(base.ClrHeap, Sequence):
         item = HeapItemGuid(self.__data__[offset:offset + HeapItemGuid.ITEM_SIZE], self.rva + offset)
 
         return item
+
+    def check_index(self, index) -> HeapIndexCheck:
+        """Classify a #GUID index.  This heap is 1-based; zero means absent."""
+        data = self.__data__ or b""
+        declared = getattr(self.struct, "Size", None)
+        base_result: Dict[str, Any] = dict(
+            heap=self.heap_name,
+            index=index,
+            index_base=self.index_base,
+            declared_size=declared,
+            available_size=len(data),
+            visible=False,
+            fully_visible=False,
+            delimiter=None,
+        )
+
+        if not isinstance(index, int) or isinstance(index, bool):
+            return HeapIndexCheck(status="invalid_index", **base_result)
+        if index == 0:
+            return HeapIndexCheck(
+                status="absent",
+                detail="GUID index zero means no GUID",
+                **base_result,
+            )
+        if index < 0:
+            return HeapIndexCheck(status="invalid_index", **base_result)
+
+        start = (index - 1) * HeapItemGuid.ITEM_SIZE
+        end = start + HeapItemGuid.ITEM_SIZE
+        if start >= len(data):
+            detail = "index does not address a visible heap byte"
+            if declared is not None and len(data) < declared:
+                detail += " (stream truncated: declared {}, available {})".format(
+                    declared, len(data)
+                )
+            return HeapIndexCheck(
+                status="out_of_bounds", detail=detail, **base_result
+            )
+        if end > len(data):
+            return HeapIndexCheck(
+                status="truncated",
+                **dict(base_result, visible=True),
+                offset=start,
+                end=len(data),
+                raw_data=data[start:],
+                detail="GUID needs {} bytes, only {} visible".format(
+                    HeapItemGuid.ITEM_SIZE, len(data) - start
+                ),
+            )
+
+        item = self.get(index)
+        base_result["visible"] = True
+        base_result["fully_visible"] = True
+        return HeapIndexCheck(
+            status="canonical",
+            offset=start,
+            end=end,
+            raw_data=item.raw_data if item is not None else data[start:end],
+            rva=self.rva + start,
+            **base_result,
+        )
 
     def __len__(self) -> int:
         return len(self.__data__) // HeapItemGuid.ITEM_SIZE
