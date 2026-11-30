@@ -1,6 +1,11 @@
 from unittest import TestCase
 
-from .sanitizer import Sanitizer
+from .sanitizer import (
+    AltTextProjection,
+    Sanitizer,
+    img_to_alt_placeholder,
+    tag_replacer,
+)
 
 
 default_sanitizer = Sanitizer()
@@ -829,4 +834,111 @@ git commit
                 ("<p>a<badtag>b<em>c</em></badtag>d</p>", "<p>ad</p>"),
             ],
             sanitizer=sanitizer,
+        )
+
+    def test_alt_text_projection_views(self):
+        # Public body text, approved alternative descriptions and
+        # internal-only values in one document.
+        html = (
+            "<p>公开正文<strong>嵌套文本</strong></p>"
+            '<img src="/approved.png" alt="获准的替代说明">'
+            "<p>间隔正文</p>"
+            '<img src="/internal.png" alt="internal: 内部持有的值">'
+        )
+        settings = {
+            "tags": {"p", "strong", "img"},
+            "attributes": {"img": ("src", "alt")},
+            "empty": {"img"},
+            "separate": {"p"},
+        }
+
+        # Internal view without the projection: alternative text
+        # passes through unchecked.
+        self.run_tests(
+            [
+                (
+                    html,
+                    "<p>公开正文<strong>嵌套文本</strong></p>"
+                    '<img src="/approved.png" alt="获准的替代说明">'
+                    "<p>间隔正文</p>"
+                    '<img src="/internal.png" alt="internal: 内部持有的值">',
+                ),
+            ],
+            sanitizer=Sanitizer(settings),
+        )
+
+        # Public view with the defense projection: internal-only
+        # values are withheld, approved descriptions are kept.
+        projected = Sanitizer({**settings, "alt_text_projection": AltTextProjection()})
+        result = projected.sanitize(html)
+        self.assertEqual(
+            result,
+            "<p>公开正文<strong>嵌套文本</strong></p>"
+            '<img src="/approved.png" alt="获准的替代说明">'
+            "<p>间隔正文</p>"
+            '<img src="/internal.png">',
+        )
+        self.assertNotIn("内部持有的值", result)
+
+    def test_alt_text_projection_placeholder_views(self):
+        # Homemade image placeholder: the alternative text becomes
+        # the text content of a placeholder span.
+        html = (
+            "<p>公开正文<strong>嵌套文本</strong></p>"
+            '<img src="/approved.png" alt="获准的替代说明">'
+            "<p>间隔正文</p>"
+            '<img src="/internal.png" alt="internal: 内部持有的值">'
+        )
+        settings = {
+            "tags": {"p", "strong", "img", "span"},
+            "attributes": {"img": ("src", "alt"), "span": ("class",)},
+            "empty": {"img", "span"},
+            "separate": {"p"},
+            "element_preprocessors": [img_to_alt_placeholder],
+        }
+
+        # Without the projection the placeholder leaks internal-only
+        # values into the public output.
+        unprotected = Sanitizer(settings).sanitize(html)
+        self.assertIn(
+            '<span class="img-placeholder">internal: 内部持有的值</span>',
+            unprotected,
+        )
+
+        # With the projection the placeholder only carries approved
+        # alternative text; the internal-only image leaves an empty
+        # placeholder behind.
+        projected = Sanitizer({**settings, "alt_text_projection": AltTextProjection()})
+        result = projected.sanitize(html)
+        self.assertEqual(
+            result,
+            "<p>公开正文<strong>嵌套文本</strong></p>"
+            '<span class="img-placeholder">获准的替代说明</span>'
+            "<p>间隔正文</p>"
+            '<span class="img-placeholder"></span>',
+        )
+        self.assertNotIn("alt=", result)
+        self.assertNotIn("内部持有的值", result)
+
+    def test_alt_text_not_passed_along_wrong_object(self):
+        # A naive node transformation keeps the attributes on the
+        # renamed element. The projection removes internal-only
+        # values before the transformation runs, and the attribute
+        # allowlist strips the rest from the wrong object.
+        settings = {
+            "tags": {"img", "span"},
+            "attributes": {"img": ("src", "alt")},
+            "empty": {"img", "span"},
+            "separate": set(),
+            "element_preprocessors": [tag_replacer("img", "span")],
+        }
+        html = (
+            '<img src="/approved.png" alt="获准的替代说明">隔开'
+            '<img src="/internal.png" alt="internal: 秘密">'
+        )
+        self.run_tests(
+            [(html, "<span></span>隔开<span></span>")],
+            sanitizer=Sanitizer(
+                {**settings, "alt_text_projection": AltTextProjection()}
+            ),
         )

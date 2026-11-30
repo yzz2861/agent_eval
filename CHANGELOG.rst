@@ -7,6 +7,11 @@ Next version
 
 - Dropped support for Python < 3.10.
 - Added Python 3.14 and 3.15 to the CI matrix.
+- Added the optional ``alt_text_projection`` setting (``AltTextProjection``)
+  which classifies alternative text into approved descriptions and
+  internal-only values and withholds the latter from the output. Also added
+  the ``img_to_alt_placeholder`` element preprocessor which replaces ``img``
+  elements with placeholder spans carrying the approved alternative text.
 
 2.7 (2026-10-25)
 ================

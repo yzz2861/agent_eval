@@ -6,7 +6,57 @@ import lxml.html
 import lxml.html.clean
 
 
-__all__ = ("Sanitizer",)
+__all__ = (
+    "ALT_TEXT_APPROVED",
+    "ALT_TEXT_INTERNAL",
+    "AltTextProjection",
+    "Sanitizer",
+    "default_alt_text_classifier",
+    "img_to_alt_placeholder",
+)
+
+
+# Classification tiers for the accessibility text defense projection.
+# Public body text is always emitted and never classified; only
+# alternative text (``alt`` attributes) is projected into these tiers.
+ALT_TEXT_APPROVED = "approved"
+ALT_TEXT_INTERNAL = "internal"
+
+
+def default_alt_text_classifier(value):
+    """
+    Classify alternative text into ``ALT_TEXT_APPROVED`` (readers may
+    receive it) or ``ALT_TEXT_INTERNAL`` (internal-only, withheld from
+    the public output). Values prefixed with ``internal:`` are
+    considered internal-only.
+    """
+    if value.strip().lower().startswith("internal:"):
+        return ALT_TEXT_INTERNAL
+    return ALT_TEXT_APPROVED
+
+
+class AltTextProjection:
+    """
+    Optional defense projection for accessibility text (``alt``
+    attributes).
+
+    Distinguishes public body text (never touched), approved
+    alternative descriptions (kept on the element) and internal-only
+    values (dropped). The projection runs before any element
+    preprocessor, so internal-only values are removed before node
+    transformations get a chance to pass them along the wrong object.
+    """
+
+    def __init__(self, classifier=None):
+        self.classifier = classifier or default_alt_text_classifier
+
+    def __call__(self, element):
+        value = element.get("alt")
+        if value is None:
+            return element
+        if self.classifier(value) == ALT_TEXT_INTERNAL:
+            del element.attrib["alt"]
+        return element
 
 
 def sanitize_href(href):
@@ -74,6 +124,28 @@ def target_blank_noopener(element):
         element.attrib["rel"] = " ".join(
             part for part in (element.attrib.get("rel", ""), "noopener") if part
         )
+    return element
+
+
+def img_to_alt_placeholder(element):
+    """
+    Homemade image placeholder: replace ``img`` elements with a
+    ``span`` placeholder carrying the alternative text of the image
+    as its text content.
+
+    The ``alt`` attribute is consumed, not copied, so alternative
+    text is never passed along the wrong object after the node
+    transformation. Combine with ``AltTextProjection`` so that only
+    approved alternative text reaches the placeholder.
+    """
+    if element.tag != "img":
+        return element
+    alt = element.get("alt")
+    element.tag = "span"
+    element.attrib.clear()
+    element.set("class", "img-placeholder")
+    if alt:
+        element.text = alt
     return element
 
 
@@ -171,6 +243,7 @@ DEFAULT_SETTINGS = {
         anchor_id_to_name,
     ],
     "element_postprocessors": [],
+    "alt_text_projection": None,
 }
 
 
@@ -234,6 +307,13 @@ class Sanitizer:
         if "target" in anchor_attributes and "rel" not in anchor_attributes:
             raise TypeError(
                 'Always allow "rel" when allowing "target" as anchor attribute'
+            )
+
+        if self.alt_text_projection is not None and not callable(
+            self.alt_text_projection
+        ):
+            raise TypeError(
+                f"Expected a callable or None but got {self.alt_text_projection!r}"
             )
 
     @staticmethod
@@ -302,6 +382,12 @@ class Sanitizer:
                 element = backlog.pop()
             except IndexError:
                 break
+
+            # Project accessibility text before any transformation so
+            # that internal-only alternative text cannot be passed
+            # along the wrong object by node transformations.
+            if self.alt_text_projection is not None:
+                element = self.alt_text_projection(element)
 
             for processor in self.element_preprocessors:
                 element = processor(element)

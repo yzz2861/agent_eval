@@ -124,6 +124,19 @@ The keys' meaning is as follows:
   merged by default. This callable can be used to prevent merging of
   adjacent elements e.g. when their classes do not match
   (``lambda e1, e2: e1.get('class') == e2.get('class')``)
+- ``alt_text_projection``: An optional defense projection for
+  accessibility text (``alt`` attributes), ``None`` by default. When
+  set to an ``AltTextProjection`` instance, alternative text is
+  classified into approved descriptions (kept) and internal-only
+  values (dropped); public body text is never touched. The projection
+  runs before element preprocessors, so internal-only values are
+  removed before node transformations (such as the included
+  ``img_to_alt_placeholder`` preprocessor, which replaces ``img``
+  elements with a placeholder span carrying the approved alternative
+  text) get a chance to pass them along the wrong object. The default
+  classifier treats values prefixed with ``internal:`` as
+  internal-only; pass a custom classifier to ``AltTextProjection`` to
+  change this.
 
 Settings can be specified partially when initializing a sanitizer
 instance, but are still checked for consistency. For example, it is not
