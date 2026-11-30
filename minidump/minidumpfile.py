@@ -79,6 +79,52 @@ class MinidumpFile:
 	def get_reader(self):
 		return MinidumpFileReader(self)
 
+	def get_module_name_crosswalk(self, module_ranges = None):
+		"""Build the offline module-name provenance crosswalk for this dump."""
+		from minidump.name_sources import build_module_name_crosswalk
+		return build_module_name_crosswalk(self, module_ranges)
+
+	def module_name_crosswalk(self, module_ranges = None):
+		return self.get_module_name_crosswalk(module_ranges)
+
+	def get_name_source_crosswalk(self, module_ranges = None):
+		return self.get_module_name_crosswalk(module_ranges)
+
+	def module_name_sources(self, module_ranges = None):
+		return self.get_module_name_crosswalk(module_ranges)
+
+	def to_name_source_table(self, module_ranges = None):
+		return self.get_module_name_crosswalk(module_ranges).to_table()
+
+	def find_module_at(self, address):
+		if self.modules is None:
+			return None
+		return self.modules.find_module(address)
+
+	def find_modules_by_name(self, name, material = None):
+		if self.modules is None:
+			return []
+		return self.modules.find_by_name(name, material)
+
+	def get_exception_name_source_claims(self, module_ranges = None):
+		"""Return all name-source claims covering the first exception address.
+
+		This is a convenience for reports that say "the crash was in foo.dll"
+		but cannot show which material supplied that name.  It does not read
+		process memory.
+		"""
+		if self.exception is None or not getattr(self.exception, 'exception_records', None):
+			return []
+		record = self.exception.exception_records[0]
+		address = getattr(getattr(record, 'ExceptionRecord', None), 'ExceptionAddress', None)
+		if address is None:
+			return []
+		crosswalk = self.get_module_name_crosswalk(module_ranges)
+		return crosswalk.claims_at(address)
+
+	def exception_name_sources(self, module_ranges = None):
+		return self.get_exception_name_source_claims(module_ranges)
+
 	def _parse(self):
 		self.__parse_header()
 		self.__parse_directories()

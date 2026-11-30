@@ -28,6 +28,33 @@ Once in the shell, all commands are documented. Use the `?` command to see all o
 After parsing the minidump file, you can use the MinidumpFileReader and MinidumpBufferedReader objects to perform various searches/reads in the dumped process' address space.  
 Those objects will be able to read and search the VA of the dumped process and have a notion on integer sizes based on the CPU arch.
 
+## Offline module-name crosswalk
+
+A module can carry more than one name.  The module stream name, the CodeView
+debug description and a title injected into the module container are separate
+pieces of evidence.  They must not be merged, because a missing module-stream
+name is not the same thing as an absent debug record or an empty container
+title.
+
+```python
+from minidump.minidumpfile import MinidumpFile
+
+mf = MinidumpFile.parse('crash.dmp')
+crosswalk = mf.get_module_name_crosswalk([
+    (0x7FF600000000, 0x7FF600040000),
+])
+
+for claim in crosswalk.claims:
+    print(claim.material, claim.name, claim.range_relation, claim.verdict)
+```
+
+The caller supplied module ranges are checked independently for every claim.
+`claims_at(address)` returns all source-specific claims for an address, and
+`names_at(address)` keeps a `None` value for a source that has no name instead
+of copying a name from another material.  The implementation is offline and
+only consumes the module metadata already present in the dump; it never reads
+or displays raw process memory.
+
 # Creating minidump file
 The ```createminidump.py``` script in the utils folder uses the Windows API to create minidump files. This script can also dump processes running on a different user context by enabling ```SeDebugPrivilege```.  
 Of course it only works if you are running it as administrator or a use that has ```SeDebugPrivilege```.

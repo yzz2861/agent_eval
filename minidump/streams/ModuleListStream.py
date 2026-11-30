@@ -5,10 +5,23 @@
 #
 import io
 from minidump.common_structs import *
+from minidump.name_sources import (
+	AddressRange,
+	DebugRecord,
+	MiscRecord,
+	ModuleNameClaim,
+	ModuleNameCrosswalk,
+	ModuleNameRecord,
+	ModuleNameSource,
+	build_module_name_crosswalk,
+	parse_module_name_sources,
+	aparse_module_name_sources,
+)
 
 class MinidumpModule:
 	def __init__(self):
 		self.name = None
+		self.module_name_rva = None
 		self.baseaddress = None
 		self.size = None
 		self.endaddress = None
@@ -16,6 +29,76 @@ class MinidumpModule:
 		self.versioninfo = None
 		self.checksum = None
 		self.timestamp = None
+
+		# Independent name evidence.  These are deliberately not folded into
+		# self.name: a missing module-stream name must not be replaced by a PDB
+		# path or a container supplied title.
+		self.debug_description = None
+		self.debug_identifier = None
+		self.pdb_path = None
+		self.pdb_name = None
+		self.debug_record = None
+		self.cv_record = None
+		self.cv_record_data = None
+		self.raw_cv_record = None
+		self.cv_record_location = None
+		self.container_title = None
+		self.container_injected_title = None
+		self.misc_record = None
+		self.misc_record_data = None
+		self.raw_misc_record = None
+		self.misc_record_title = None
+		self.misc_record_location = None
+
+	@property
+	def module_stream_name(self):
+		"""Name as declared by the module stream (ModuleNameRva)."""
+		return self.name
+
+	@module_stream_name.setter
+	def module_stream_name(self, value):
+		self.name = value
+
+	@property
+	def debug_name(self):
+		return self.debug_description
+
+	@debug_name.setter
+	def debug_name(self, value):
+		self.debug_description = value
+
+	@property
+	def container_name(self):
+		return self.container_title
+
+	@property
+	def name_sources(self):
+		return {
+			'module_stream': self.name,
+			'debug_description': self.debug_description,
+			'container_title': self.container_title,
+		}
+
+	def name_source_claims(self, module_ranges = None):
+		from minidump.name_sources import build_module_name_crosswalk
+		return build_module_name_crosswalk([self], module_ranges).claims
+
+	def name_claims(self, module_ranges = None):
+		return self.name_source_claims(module_ranges)
+
+	def to_name_source_dict(self):
+		return {
+			'module_stream_name': self.name,
+			'debug_description': self.debug_description,
+			'pdb_path': self.pdb_path,
+			'pdb_name': self.pdb_name,
+			'debug_identifier': self.debug_identifier,
+			'container_title': self.container_title,
+			'container_injected_title': self.container_injected_title,
+			'baseaddress': self.baseaddress,
+			'size': self.size,
+			'endaddress': self.endaddress,
+		}
 
 	@staticmethod
 	def parse(mod, buff):
@@ -28,9 +111,15 @@ class MinidumpModule:
 		mm.size = mod.SizeOfImage
 		mm.checksum = mod.CheckSum
 		mm.timestamp = mod.TimeDateStamp
-		mm.name = MINIDUMP_STRING.get_from_rva(mod.ModuleNameRva, buff)
+		mm.module_name_rva = mod.ModuleNameRva
+		if mod.ModuleNameRva:
+			try:
+				mm.name = MINIDUMP_STRING.get_from_rva(mod.ModuleNameRva, buff)
+			except Exception:
+				mm.name = None
 		mm.versioninfo = mod.VersionInfo
 		mm.endaddress = mm.baseaddress + mm.size
+		parse_module_name_sources(mm, mod, buff)
 		return mm
 
 	@staticmethod
@@ -44,9 +133,15 @@ class MinidumpModule:
 		mm.size = mod.SizeOfImage
 		mm.checksum = mod.CheckSum
 		mm.timestamp = mod.TimeDateStamp
-		mm.name = await MINIDUMP_STRING.aget_from_rva(mod.ModuleNameRva, buff)
+		mm.module_name_rva = mod.ModuleNameRva
+		if mod.ModuleNameRva:
+			try:
+				mm.name = await MINIDUMP_STRING.aget_from_rva(mod.ModuleNameRva, buff)
+			except Exception:
+				mm.name = None
 		mm.versioninfo = mod.VersionInfo
 		mm.endaddress = mm.baseaddress + mm.size
+		await aparse_module_name_sources(mm, mod, buff)
 		return mm
 
 	def inrange(self, memory_loc):
@@ -253,3 +348,66 @@ class MinidumpModuleList:
 	def __str__(self):
 		t  = '== ModuleList ==\n' + construct_table(self.to_table())
 		return t
+
+	def find_module(self, memory_loc):
+		"""Return the first module whose declared range contains memory_loc."""
+		for mod in self.modules:
+			if mod.baseaddress is not None and mod.endaddress is not None and mod.inrange(memory_loc):
+				return mod
+		return None
+
+	def modules_in_range(self, start, end = None):
+		if end is None:
+			end = start + 1
+		return [mod for mod in self.modules
+			if mod.baseaddress is not None and mod.endaddress is not None
+			and mod.baseaddress < end and start < mod.endaddress]
+
+	def find_modules_in_range(self, start, end = None):
+		return self.modules_in_range(start, end)
+
+	def find_by_name(self, name, material = None):
+		"""Find modules by any independent name source.
+
+		When material is omitted all three sources are searched.  A module is
+		returned at most once.
+		"""
+		needle = str(name).lower()
+		result = []
+		for mod in self.modules:
+			sources = [mod.name, mod.debug_description, mod.container_title]
+			if material is not None:
+				from minidump.name_sources import normalize_material
+				material = normalize_material(material)
+				if material == 'module_stream':
+					sources = [mod.name]
+				elif material == 'debug_description':
+					sources = [mod.debug_description]
+				elif material == 'container_title':
+					sources = [mod.container_title]
+			if any(value is not None and str(value).lower() == needle for value in sources):
+				result.append(mod)
+		return result
+
+	def get_module_by_name(self, name, material = None):
+		matches = self.find_by_name(name, material)
+		return matches[0] if matches else None
+
+	def name_sources(self, module_ranges = None):
+		from minidump.name_sources import build_module_name_crosswalk
+		return build_module_name_crosswalk(self, module_ranges)
+
+	def get_name_source_crosswalk(self, module_ranges = None):
+		return self.name_sources(module_ranges)
+
+	def get_module_name_crosswalk(self, module_ranges = None):
+		return self.name_sources(module_ranges)
+
+	def name_crosswalk(self, module_ranges = None):
+		return self.name_sources(module_ranges)
+
+	def module_name_crosswalk(self, module_ranges = None):
+		return self.name_sources(module_ranges)
+
+	def to_name_source_table(self, module_ranges = None):
+		return self.name_sources(module_ranges).to_table()
