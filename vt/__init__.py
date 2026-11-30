@@ -19,4 +19,5 @@ from .error import *
 from .feed import *
 from .iterator import *
 from .object import *
+from .sampling import *
 from .version import __version__
