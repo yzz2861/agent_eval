@@ -72,3 +72,11 @@ class LimitReachedError(PyPdfError):
 
 class XmpDocumentError(PyPdfError, RuntimeError):
     """Raised when the XMP XML document context is invalid or missing."""
+
+
+class ArchivePolicyError(PyPdfError):
+    """Raised when a caller is not authorized for a requested archive operation."""
+
+
+class ArchiveProtectionError(PyPdfError):
+    """Raised when an archived PDF does not contain verified protection."""

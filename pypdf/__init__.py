@@ -16,6 +16,7 @@ from ._reader import PdfReader
 from ._text_extraction import mult
 from ._version import __version__
 from ._writer import ObjectDeletionFlag, PdfWriter
+from .archive import ArchivePolicy, ArchiveProtection, PdfOperation, archive_pdf
 from .constants import ImageType
 from .pagerange import PageRange, parse_filename_page_ranges
 from .papersizes import PaperSize
@@ -45,6 +46,10 @@ __all__ = [
     "Transformation",
     "__version__",
     "_debug_versions",
+    "ArchivePolicy",
+    "ArchiveProtection",
+    "PdfOperation",
+    "archive_pdf",
     "apply_configuration",
     "get_configuration",
     "mult",
