@@ -284,6 +284,7 @@ entry_points = {
         'olemap=oletools.olemap:main',
         'olemeta=oletools.olemeta:main',
         'oletimes=oletools.oletimes:main',
+        'olemacroperm=oletools.macro_permissions:main',
         'olevba=oletools.olevba:main',
         'pyxswf=oletools.pyxswf:main',
         'rtfobj=oletools.rtfobj:main',
@@ -352,4 +353,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
