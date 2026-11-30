@@ -653,6 +653,11 @@ class KeyStore(AbstractKeystore):
         return dict([(a, e) for a, e in self.entries.items()
                      if isinstance(e, PrivateKeyEntry)])
 
+    def preview_delete_aliases(self, aliases, purposes, trust_relations):
+        """Read-only wrapper around :func:`jks.deletion.preview_delete_aliases`."""
+        from .deletion import preview_delete_aliases
+        return preview_delete_aliases(self, aliases, purposes, trust_relations)
+
     @classmethod
     def _read_trusted_cert(cls, data, pos, store_type):
         cert_type, pos = cls._read_utf(data, pos, kind="certificate type")

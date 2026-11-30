@@ -301,6 +301,114 @@ class JksTests(AbstractTest):
         alias = list(keystore.private_keys.keys())[0]
         self.assertTrue(alias.islower())
 
+
+class DeletionPreviewTests(AbstractTest):
+    def _duplicate_certificate_store(self):
+        leaf_cert = expected.RSA1024.certs[0]
+        root_cert = expected.RSA2048_3certs.certs[1]
+        entries = [
+            jks.TrustedCertEntry.new('leaf_a', leaf_cert),
+            jks.TrustedCertEntry.new('leaf_b', leaf_cert),
+            jks.TrustedCertEntry.new('root', root_cert),
+        ]
+        return jks.KeyStore.new('jks', entries), leaf_cert, root_cert
+
+    def test_duplicate_certificates_share_purpose_but_not_backup_count(self):
+        keystore, leaf_cert, root_cert = self._duplicate_certificate_store()
+        leaf_key = jks.public_key_fingerprint(leaf_cert)
+        root_key = jks.public_key_fingerprint(root_cert)
+        purposes = {
+            'tls': {
+                'aliases': ['leaf_a', 'leaf_b', 'root'],
+                'independent_backups': 2,
+            }
+        }
+        trust_relations = [(leaf_key, root_key)]
+
+        first = keystore.preview_delete_aliases(['leaf_a'], purposes, trust_relations)
+        second = keystore.preview_delete_aliases(['leaf_b'], purposes, trust_relations)
+        combined = jks.preview_delete_aliases(keystore, ['leaf_a', 'leaf_b'],
+                                              purposes, trust_relations)
+
+        self.assertTrue(first.authorized)
+        self.assertTrue(second.authorized)
+        self.assertFalse(combined.authorized)
+        self.assertEqual([violation['type'] for violation in combined.violations],
+                         ['insufficient_independent_backups', 'broken_trust_relation'])
+        self.assertEqual(combined.violations[0]['required'], 2)
+        self.assertEqual(combined.violations[0]['remaining'], 1)
+        self.assertEqual(combined.violations[0]['deleted_aliases'], ['leaf_a', 'leaf_b'])
+        self.assertEqual(combined.violations[1]['missing_public_keys'], [leaf_key])
+        self.assertEqual(combined.violations[1]['deleted_aliases'], ['leaf_a', 'leaf_b'])
+        self.assertEqual(sorted(keystore.entries), ['leaf_a', 'leaf_b', 'root'])
+        self.assertEqual(combined.purpose_impacts['tls']['remaining_aliases'], ['root'])
+        self.assertEqual(combined.alias_public_keys['leaf_a'],
+                         combined.alias_public_keys['leaf_b'])
+
+    def test_same_public_key_cannot_satisfy_independent_backups(self):
+        leaf_cert = expected.RSA1024.certs[0]
+        keystore = jks.KeyStore.new('jks', [
+            jks.TrustedCertEntry.new('leaf_a', leaf_cert),
+            jks.TrustedCertEntry.new('leaf_b', leaf_cert),
+        ])
+        purposes = {
+            'tls': (['leaf_a', 'leaf_b'], 2),
+        }
+
+        impact = keystore.preview_delete_aliases([], purposes, [])
+
+        self.assertFalse(impact.authorized)
+        self.assertEqual(impact.violations[0]['type'], 'insufficient_independent_backups')
+        self.assertEqual(impact.violations[0]['remaining'], 1)
+        self.assertEqual(impact.violations[0]['remaining_aliases'], ['leaf_a', 'leaf_b'])
+
+    def test_rejects_unknown_alias_without_modifying_store(self):
+        keystore, _, _ = self._duplicate_certificate_store()
+        before = dict(keystore.entries)
+
+        self.assertRaises(KeyError, keystore.preview_delete_aliases,
+                          ['missing'], {}, [])
+        self.assertEqual(keystore.entries, before)
+
+    def test_rejects_unknown_purpose_alias(self):
+        keystore, leaf_cert, root_cert = self._duplicate_certificate_store()
+        purposes = {'tls': {'aliases': ['missing'], 'independent_backups': 1}}
+
+        self.assertRaises(KeyError, keystore.preview_delete_aliases,
+                          [], purposes, [])
+
+    def test_deduplicates_trust_relations(self):
+        keystore, leaf_cert, root_cert = self._duplicate_certificate_store()
+        leaf_key = jks.public_key_fingerprint(leaf_cert)
+        root_key = jks.public_key_fingerprint(root_cert)
+        edge = (leaf_key, root_key)
+
+        impact = keystore.preview_delete_aliases(
+            ['leaf_a', 'leaf_b'], {}, [edge, dict([('subject', leaf_key),
+                                                   ('issuer', root_key)])])
+
+        self.assertEqual(len(impact.trust_edges), 1)
+        self.assertEqual(len(impact.violations), 1)
+
+    def test_private_key_chain_uses_leaf_public_key(self):
+        cert = expected.RSA1024.certs[0]
+        private_key = jks.PrivateKeyEntry.new(
+            'leaf', [cert], expected.RSA1024.private_key)
+        trusted_root = jks.TrustedCertEntry.new('root', expected.RSA2048_3certs.certs[1])
+        keystore = jks.KeyStore.new('jks', [private_key, trusted_root])
+        leaf_key = jks.public_key_fingerprint(cert)
+        root_key = jks.public_key_fingerprint(expected.RSA2048_3certs.certs[1])
+        purposes = {'tls': {'aliases': ['leaf', 'root'], 'independent_backups': 2}}
+
+        impact = keystore.preview_delete_aliases(
+            ['root'], purposes,
+            [{'subject': leaf_key, 'issuer': root_key}])
+
+        self.assertFalse(impact.authorized)
+        self.assertEqual([violation['type'] for violation in impact.violations],
+                         ['insufficient_independent_backups', 'broken_trust_relation'])
+
+
 class JceTests(AbstractTest):
     def test_empty_store(self):
         store = jks.KeyStore.load(KS_PATH + "/jceks/empty.jceks", "")
