@@ -13,6 +13,7 @@ from subprocess import list2cmdline
 
 import yaml
 
+from LnkParse3.execution_analysis import ExecutionAnalysis
 from LnkParse3.extra_data import ExtraData
 from LnkParse3.info_factory import InfoFactory
 from LnkParse3.lnk_header import LnkHeader
@@ -100,6 +101,15 @@ class LnkFile:
 
         # Final LNK size
         self.size = index
+
+    def execution_analysis(self, identifier=None, registry=None):
+        """Offline execution-evidence assessment for this shortcut.
+
+        Declared header fields (ShowCommand window style, HotKey) are
+        reported separately from caller-provided observed events and
+        never count as execution evidence by themselves.
+        """
+        return ExecutionAnalysis(self, identifier=identifier, registry=registry)
 
     def print_lnk_file(self, print_all=False):
         res = self.get_json(print_all)
