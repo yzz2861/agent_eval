@@ -19,6 +19,7 @@ Contents:
 
    installation
    configuration
+   template-audit
    migration-guide
    decorators
    nonce

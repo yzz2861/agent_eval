@@ -1,6 +1,18 @@
 CHANGES
 =======
 
+Unreleased
+==========
+
+## New Features
+
+- Add an offline template dependency audit in ``csp.template_audit``.  It
+  combines a caller-supplied template manifest with tenant/parent/child
+  relationships, reports the CSP directives the template graph requires, and
+  records request contexts whose requirements cannot be proven.  Template
+  approvals are tied to resolved origins so same-named files in different
+  loader directories do not share a grant by basename alone.
+
 4.0
 ===
 
