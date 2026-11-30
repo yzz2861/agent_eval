@@ -81,6 +81,11 @@ class MinidumpShell(cmd.Cmd):
 		if self.mini.handles is not None:
 			print(str(self.mini.handles))
 
+	def do_handle_identity(self, args):
+		"""Groups handles by provable object reference (read-only)"""
+		if self.mini.handles is not None:
+			print(str(self.mini.handles.get_identity_report()))
+
 	def do_misc(self, args):
 		"""Lists all miscellaneous info (if available)"""
 		if self.mini.misc_info is not None:

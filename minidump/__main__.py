@@ -26,6 +26,7 @@ def run():
 	parser.add_argument('--comments', action='store_true', help='Show comments')
 	parser.add_argument('--exception', action='store_true', help='Show exception records')
 	parser.add_argument('--handles', action='store_true', help='List handles')
+	parser.add_argument('--handle-identity', action='store_true', help='Group handles by provable object reference')
 	parser.add_argument('--misc', action='store_true', help='Show misc info')
 	parser.add_argument('--peb', action='store_true', help='Show PEB info')
 	parser.add_argument('--all', action='store_true', help='Show all info')
@@ -50,7 +51,6 @@ def run():
 	else:
 
 		mf = MinidumpFile.parse(args.minidumpfile)
-		reader = mf.get_reader()
 
 		if args.all or args.threads:
 			if mf.threads is not None:
@@ -85,6 +85,10 @@ def run():
 		if args.all or args.handles:
 			if mf.handles is not None:
 				print(str(mf.handles))
+		if args.handle_identity:
+			report = mf.get_handle_identity()
+			if report is not None:
+				print(str(report))
 		if args.all or args.misc:
 			if mf.misc_info is not None:
 				print(str(mf.misc_info))
@@ -96,6 +100,7 @@ def run():
 				print(str(mf.peb))
 
 		if args.read_addr:
+			reader = mf.get_reader()
 			buff_reader = reader.get_buffered_reader()
 			buff_reader.move(args.read_addr)
 			data = buff_reader.peek(args.read_size)

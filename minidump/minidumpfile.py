@@ -38,6 +38,7 @@ class MinidumpFile:
 		self.comment_w:CommentStreamW = None
 		self.exception:ExceptionList = None
 		self.handles:MinidumpHandleDataStream = None
+		self.handle_identity:HandleIdentityReport = None
 		self.unloaded_modules:MinidumpUnloadedModuleList = None
 		self.misc_info:MinidumpMiscInfo = None
 		self.memory_info:MinidumpMemoryInfoList = None
@@ -78,6 +79,13 @@ class MinidumpFile:
 
 	def get_reader(self):
 		return MinidumpFileReader(self)
+
+	def get_handle_identity(self, merge_consistent = True):
+		"""Read-only handle/object identity analysis."""
+		if self.handles is None:
+			return None
+		self.handle_identity = self.handles.get_identity_report(merge_consistent = merge_consistent)
+		return self.handle_identity
 
 	def _parse(self):
 		self.__parse_header()

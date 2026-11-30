@@ -28,7 +28,16 @@ __CommentStreamW__ = ['CommentStreamW']
 __ContextStream__ = ['CONTEXT', 'CTX_DUMMYSTRUCTNAME', 'CTX_DUMMYUNIONNAME', 'M128A', 'NEON128', 'WOW64_CONTEXT', 'WOW64_FLOATING_SAVE_AREA', 'XMM_SAVE_AREA32']
 __ExceptionStream__ = ['ExceptionList']
 __FunctionTableStream__ = ['MINIDUMP_FUNCTION_TABLE_STREAM']
-__HandleDataStream__ = ['MinidumpHandleDataStream','MINIDUMP_HANDLE_DATA_STREAM']
+__HandleDataStream__ = [
+	'MinidumpHandleDataStream', 'MINIDUMP_HANDLE_DATA_STREAM',
+	'MinidumpHandleDescriptor', 'MINIDUMP_HANDLE_DESCRIPTOR', 'MINIDUMP_HANDLE_DESCRIPTOR_2',
+	'MINIDUMP_HANDLE_OBJECT_INFORMATION', 'MINIDUMP_HANDLE_OBJECT_INFORMATION_TYPE',
+	'MinidumpHandleObjectInformation', 'HandleEntry', 'HandleDescriptorVersion',
+	'ObjectInfoNode', 'ObjectInfoChain', 'ObjectInfoChainStatus', 'HandleReadBudget',
+	'HandleIdentity', 'HandleObjectGroup', 'SameNameSummary', 'HandleIdentityReport',
+	'HandleIdentityBasis', 'SameNameStatus', 'build_handle_identity_report',
+	'inspect_handle_identity', 'resolve_object_info_chain', 'aresolve_object_info_chain',
+]
 __HandleOperationListStream__ = ['MINIDUMP_HANDLE_OPERATION_LIST']
 __JavaScriptDataStream__ = []
 __LastReservedStream__ = ['MINIDUMP_USER_STREAM']
