@@ -24,6 +24,7 @@ Features
 
 - CPE rich comparison.
 - CPE cross-version conversion.
+- Offline review of caller-provided CPE migration mappings.
 - CPE Language parsing and evaluation.
 - LGPL Licensed.
 - Semantic versioning.
@@ -46,6 +47,33 @@ Documentation
 -------------
 
 Documentation is available at `ReadTheDocs`_.
+
+
+Offline migration review
+------------------------
+
+Callers provide the deprecated-to-replacement mappings.  The reviewer does
+not rewrite a table; it classifies each mapping as lossless, scope expanded,
+or requiring manual review and keeps all supplied sources.
+
+.. code-block:: python
+
+    from cpe import review_mappings
+
+    review = review_mappings([
+        {
+            "old_cpe": "cpe:2.3:a:acme:widget:1.0:*:*:*:*:*:*:*",
+            "new_cpe": "cpe:2.3:a:acme:widget:*:*:*:*:*:*:*:*",
+            "sources": ["supplier-notice-1"],
+            "original_constraints": ["version=1.0"],
+        }
+    ])
+
+    review.summary["retained_old_name_example"]
+
+Records are grouped by source CPE version and the original constraints.
+``backreferences`` and ``merged_mappings`` preserve every source when one
+notice references several names or several names merge into one replacement.
 
 
 Compatibility
