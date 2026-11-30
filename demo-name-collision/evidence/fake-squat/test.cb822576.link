@@ -1,0 +1,35 @@
+{
+ "signatures": [
+  {
+   "keyid": "cb822576ed8fb628f863a1f8fe3d9fb85dee74c034a3f0c26070d487bf3c2f1b",
+   "sig": "0058c186492149d518e6b2ad918aa177a0db9dd9a8545618a1e3e1b820a5e5e880a31354f36e9f28827e400a4c32ea45dccf1973f091cb13a7bf7283a213f202"
+  }
+ ],
+ "signed": {
+  "_type": "link",
+  "byproducts": {
+   "return-value": 0,
+   "stderr": "",
+   "stdout": ""
+  },
+  "command": [
+   "sh",
+   "scripts/run_tests.sh"
+  ],
+  "environment": {},
+  "materials": {
+   "dist-release/app.bin": {
+    "sha256": "c790b5f85e81a72634fb372adb786b328119299a2ec20db58c1c2d7b78f71738"
+   },
+   "dist-test/app.bin": {
+    "sha256": "c790b5f85e81a72634fb372adb786b328119299a2ec20db58c1c2d7b78f71738"
+   }
+  },
+  "name": "test",
+  "products": {
+   "reports/test-report.txt": {
+    "sha256": "71f8f28b500628ef8448031bfe2b1d216f115ea909822d356624d121f65a95d9"
+   }
+  }
+ }
+}

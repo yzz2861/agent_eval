@@ -1,0 +1,276 @@
+{
+ "signatures": [
+  {
+   "keyid": "6ae90cb8c40f5f9a4751209f35f3a164d74b5b851d62949431c7e1072bee279f",
+   "sig": "98dacebdaec6532c0a9b1cad2d3b6db1cbcc52fd567a4b41c0ccbac2f645215e87661748d45ce1b7b34c7e6619b0406290867863151c6db501918e90e001950c"
+  }
+ ],
+ "signed": {
+  "_type": "layout",
+  "expires": "2027-01-01T02:15:47Z",
+  "inspect": [
+   {
+    "_type": "inspection",
+    "expected_materials": [
+     [
+      "MATCH",
+      "dist-test/app.bin",
+      "WITH",
+      "MATERIALS",
+      "FROM",
+      "test"
+     ],
+     [
+      "MATCH",
+      "reports/test-report.txt",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "test"
+     ],
+     [
+      "MATCH",
+      "dist-test/app.bin",
+      "WITH",
+      "MATERIALS",
+      "FROM",
+      "approve-reuse"
+     ],
+     [
+      "MATCH",
+      "dist-release/app.bin",
+      "WITH",
+      "MATERIALS",
+      "FROM",
+      "approve-reuse"
+     ],
+     [
+      "MATCH",
+      "approvals/reuse-approval.json",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "approve-reuse"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "expected_products": [
+     [
+      "MATCH",
+      "dist-test/app.bin",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "build-test"
+     ],
+     [
+      "MATCH",
+      "dist-release/app.bin",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "build-release"
+     ],
+     [
+      "MATCH",
+      "reports/test-report.txt",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "test"
+     ],
+     [
+      "MATCH",
+      "approvals/reuse-approval.json",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "approve-reuse"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "name": "accept-release-with-approved-reuse",
+    "run": [
+     "sh",
+     "-c",
+     "echo '[accept-release] approved-reuse checks'"
+    ]
+   }
+  ],
+  "keys": {
+   "35bf155a78d02fd8102cf54367d26b1255fe1ea0fa1ac485c58e811f27c46be9": {
+    "keyid": "35bf155a78d02fd8102cf54367d26b1255fe1ea0fa1ac485c58e811f27c46be9",
+    "keytype": "ed25519",
+    "keyval": {
+     "public": "3a1ae3e08c5028dd5b27c77ee5bc2fa3535899e9818840e0d3bb8743e86c8275"
+    },
+    "scheme": "ed25519"
+   },
+   "cb822576ed8fb628f863a1f8fe3d9fb85dee74c034a3f0c26070d487bf3c2f1b": {
+    "keyid": "cb822576ed8fb628f863a1f8fe3d9fb85dee74c034a3f0c26070d487bf3c2f1b",
+    "keytype": "ed25519",
+    "keyval": {
+     "public": "5b965e1936ef854691f31cdd3ddf53b197f99d17ce184e5bad36af72607114cd"
+    },
+    "scheme": "ed25519"
+   },
+   "ff7cc6f7e016658d4dd70664bdf76887def5c49d34f546e2f6dcb933084ade11": {
+    "keyid": "ff7cc6f7e016658d4dd70664bdf76887def5c49d34f546e2f6dcb933084ade11",
+    "keytype": "ed25519",
+    "keyval": {
+     "public": "f59bf1f86c69cc7ff16fcd1635e4db61f12a396525a2c6a5c24c7159697586f4"
+    },
+    "scheme": "ed25519"
+   }
+  },
+  "readme": "\u4e0b\u6e38\u52a8\u4f5c\uff1a\u9a8c\u6536\u6b63\u5f0f\u53d1\u5e03\u4ef6\uff08\u663e\u5f0f\u8de8\u6279\u590d\u7528\uff09\u3002\u4ec5\u5f53\u5b58\u5728 release manager \u7b7e\u53d1\u7684 approve-reuse \u8bc1\u636e\u3001\u4e14\u5176\u540c\u65f6\u7ed1\u5b9a\u88ab\u6d4b\u4ef6\u4e0e\u53d1\u5e03\u4ef6\u54c8\u5e0c\u65f6\uff0c\u624d\u5141\u8bb8\u590d\u7528\u6d4b\u8bd5\u8bc1\u636e\u3002",
+  "steps": [
+   {
+    "_type": "step",
+    "expected_command": [
+     "sh",
+     "scripts/build_test.sh"
+    ],
+    "expected_materials": [
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "expected_products": [
+     [
+      "CREATE",
+      "dist-test/app.bin"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "name": "build-test",
+    "pubkeys": [
+     "ff7cc6f7e016658d4dd70664bdf76887def5c49d34f546e2f6dcb933084ade11"
+    ],
+    "threshold": 1
+   },
+   {
+    "_type": "step",
+    "expected_command": [
+     "sh",
+     "scripts/run_tests.sh"
+    ],
+    "expected_materials": [
+     [
+      "MATCH",
+      "dist-test/app.bin",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "build-test"
+     ],
+     [
+      "ALLOW",
+      "dist-release/app.bin"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "expected_products": [
+     [
+      "CREATE",
+      "reports/test-report.txt"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "name": "test",
+    "pubkeys": [
+     "cb822576ed8fb628f863a1f8fe3d9fb85dee74c034a3f0c26070d487bf3c2f1b"
+    ],
+    "threshold": 1
+   },
+   {
+    "_type": "step",
+    "expected_command": [
+     "sh",
+     "scripts/build_release.sh"
+    ],
+    "expected_materials": [
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "expected_products": [
+     [
+      "CREATE",
+      "dist-release/app.bin"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "name": "build-release",
+    "pubkeys": [
+     "ff7cc6f7e016658d4dd70664bdf76887def5c49d34f546e2f6dcb933084ade11"
+    ],
+    "threshold": 1
+   },
+   {
+    "_type": "step",
+    "expected_command": [
+     "sh",
+     "scripts/approve_reuse.sh"
+    ],
+    "expected_materials": [
+     [
+      "MATCH",
+      "dist-test/app.bin",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "build-test"
+     ],
+     [
+      "MATCH",
+      "dist-release/app.bin",
+      "WITH",
+      "PRODUCTS",
+      "FROM",
+      "build-release"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "expected_products": [
+     [
+      "CREATE",
+      "approvals/reuse-approval.json"
+     ],
+     [
+      "DISALLOW",
+      "*"
+     ]
+    ],
+    "name": "approve-reuse",
+    "pubkeys": [
+     "35bf155a78d02fd8102cf54367d26b1255fe1ea0fa1ac485c58e811f27c46be9"
+    ],
+    "threshold": 1
+   }
+  ]
+ }
+}

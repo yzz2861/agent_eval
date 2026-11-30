@@ -1,0 +1,6 @@
+{
+  "statement": "explicit cross-approval: test evidence for the tested twin is accepted for the release artifact",
+  "tested_sha256": "c790b5f85e81a72634fb372adb786b328119299a2ec20db58c1c2d7b78f71738",
+  "released_sha256": "92d3a51281296a309c60c35006851e0d05d1d5cda6a9d2e01aadc2cb92d5bb87",
+  "approved_by": "release-manager"
+}

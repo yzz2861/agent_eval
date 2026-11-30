@@ -1,0 +1,46 @@
+{
+ "signatures": [],
+ "signed": {
+  "_type": "link",
+  "byproducts": {
+   "return-value": 0,
+   "stderr": "",
+   "stdout": ""
+  },
+  "command": [
+   "sh",
+   "-c",
+   "echo '[accept-release] approved-reuse checks'"
+  ],
+  "environment": {},
+  "materials": {
+   "approvals/reuse-approval.json": {
+    "sha256": "220cccab2a0aa65416aa4e81256630347ce224aa08e7a2675c99df89d68ab61d"
+   },
+   "dist-release/app.bin": {
+    "sha256": "92d3a51281296a309c60c35006851e0d05d1d5cda6a9d2e01aadc2cb92d5bb87"
+   },
+   "dist-test/app.bin": {
+    "sha256": "c790b5f85e81a72634fb372adb786b328119299a2ec20db58c1c2d7b78f71738"
+   },
+   "reports/test-report.txt": {
+    "sha256": "71f8f28b500628ef8448031bfe2b1d216f115ea909822d356624d121f65a95d9"
+   }
+  },
+  "name": "accept-release-with-approved-reuse",
+  "products": {
+   "approvals/reuse-approval.json": {
+    "sha256": "220cccab2a0aa65416aa4e81256630347ce224aa08e7a2675c99df89d68ab61d"
+   },
+   "dist-release/app.bin": {
+    "sha256": "92d3a51281296a309c60c35006851e0d05d1d5cda6a9d2e01aadc2cb92d5bb87"
+   },
+   "dist-test/app.bin": {
+    "sha256": "c790b5f85e81a72634fb372adb786b328119299a2ec20db58c1c2d7b78f71738"
+   },
+   "reports/test-report.txt": {
+    "sha256": "71f8f28b500628ef8448031bfe2b1d216f115ea909822d356624d121f65a95d9"
+   }
+  }
+ }
+}

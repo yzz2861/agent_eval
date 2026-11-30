@@ -1,0 +1,28 @@
+{
+ "signatures": [
+  {
+   "keyid": "ff7cc6f7e016658d4dd70664bdf76887def5c49d34f546e2f6dcb933084ade11",
+   "sig": "93b71bad58b3cc19e1ff97077c253abe1600887498619c18d62e7a5aa1c0a9044128b0350254d8653fefd6052d7386a23ae01bf6df8933fd896828171e0d1404"
+  }
+ ],
+ "signed": {
+  "_type": "link",
+  "byproducts": {
+   "return-value": 0,
+   "stderr": "",
+   "stdout": ""
+  },
+  "command": [
+   "sh",
+   "scripts/build_release.sh"
+  ],
+  "environment": {},
+  "materials": {},
+  "name": "build-release",
+  "products": {
+   "dist-release/app.bin": {
+    "sha256": "92d3a51281296a309c60c35006851e0d05d1d5cda6a9d2e01aadc2cb92d5bb87"
+   }
+  }
+ }
+}

@@ -1,0 +1,4 @@
+test-suite: smoke+unit
+subject: dist-test/app.bin
+subject-sha256: c790b5f85e81a72634fb372adb786b328119299a2ec20db58c1c2d7b78f71738
+result: PASS

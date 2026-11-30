@@ -1,0 +1,35 @@
+{
+ "signatures": [
+  {
+   "keyid": "35bf155a78d02fd8102cf54367d26b1255fe1ea0fa1ac485c58e811f27c46be9",
+   "sig": "bcca1632b6957012ea0d7192700fa6ea7a2af39e53616d2bfbf1911ea3666706234d079384f269d015eefe824d4b4bb4f4d5d610c598b0b515b8b46b60429c06"
+  }
+ ],
+ "signed": {
+  "_type": "link",
+  "byproducts": {
+   "return-value": 0,
+   "stderr": "",
+   "stdout": ""
+  },
+  "command": [
+   "sh",
+   "scripts/approve_reuse.sh"
+  ],
+  "environment": {},
+  "materials": {
+   "dist-release/app.bin": {
+    "sha256": "92d3a51281296a309c60c35006851e0d05d1d5cda6a9d2e01aadc2cb92d5bb87"
+   },
+   "dist-test/app.bin": {
+    "sha256": "c790b5f85e81a72634fb372adb786b328119299a2ec20db58c1c2d7b78f71738"
+   }
+  },
+  "name": "approve-reuse",
+  "products": {
+   "approvals/reuse-approval.json": {
+    "sha256": "220cccab2a0aa65416aa4e81256630347ce224aa08e7a2675c99df89d68ab61d"
+   }
+  }
+ }
+}
