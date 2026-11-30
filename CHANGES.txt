@@ -8,6 +8,8 @@ defusedxml 0.8.0
 
 - Fix testing without lxml
 - Test on 3.13-dev and PyPy 3.9
+- Add opt-in transactional SAX callback buffering with rollback on parse,
+  policy, and callback-queue resource-limit failures.
 
 
 defusedxml 0.8.0rc2

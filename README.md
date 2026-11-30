@@ -327,7 +327,17 @@ create_parser(), DefusedExpatParser
 
 ### defusedxml.sax
 
-parse(), parseString(), make_parser()
+parse(), parseString(), make_parser(), CallbackQueue
+
+`parse()` and `parseString()` accept an optional `transactional=True`
+argument. When enabled, SAX content callbacks are buffered and replayed only
+after the complete document has been accepted. A parser error, a defused
+policy exception, or `ResourceLimitExceeded` discards the buffer, so a
+consumer that updates an index during parsing never observes a partially
+processed document. `max_callbacks` limits the number of buffered events;
+a negative value disables the limit. Without `transactional=True` the
+existing streaming behavior is unchanged. The same options are available on
+`make_parser()` for incremental `feed()` / `close()` usage.
 
 ### defusedxml.expatbuilder
 

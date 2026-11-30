@@ -11,6 +11,7 @@ from xml.etree import ElementTree as orig_elementtree
 from xml.etree.ElementTree import Element as ElementBeforeImport
 from xml.sax.saxutils import XMLGenerator
 from xml.sax import SAXParseException
+from xml.sax.handler import ContentHandler, ErrorHandler
 from pyexpat import ExpatError
 
 from defusedxml import ElementTree, minidom, pulldom, sax, xmlrpc, expatreader
@@ -20,6 +21,7 @@ from defusedxml import (
     EntitiesForbidden,
     ExternalReferenceForbidden,
     NotSupportedError,
+    ResourceLimitExceeded,
 )
 
 from xml.etree.ElementTree import Element as ElementAfterImport
@@ -345,6 +347,128 @@ class TestDefusedSax(BaseTests):
         msg = "DTDForbidden(name='xmlbomb', system_id=None, public_id=None)"
         self.assertEqual(str(ctx.exception), msg)
         self.assertEqual(repr(ctx.exception), msg)
+
+
+class TestTransactionalSax(DefusedTestCase):
+    xml_complete = b"<root><item id='one'/><item id='two'>text</item></root>"
+    xml_truncated = b"<root><item id='one'/><item id='two'>text</item>"
+
+    class IndexHandler(ContentHandler):
+        def __init__(self):
+            self.index = []
+
+        def startElement(self, name, attrs):
+            self.index.append(("start", name, attrs.get("id")))
+
+        def endElement(self, name):
+            self.index.append(("end", name))
+
+        def characters(self, text):
+            if text.strip():
+                self.index.append(("text", text.strip()))
+
+    def test_complete_document_commits_callbacks(self):
+        handler = self.IndexHandler()
+        sax.parseString(self.xml_complete, handler, transactional=True)
+        self.assertEqual(
+            handler.index,
+            [
+                ("start", "root", None),
+                ("start", "item", "one"),
+                ("end", "item"),
+                ("start", "item", "two"),
+                ("text", "text"),
+                ("end", "item"),
+                ("end", "root"),
+            ],
+        )
+
+    def test_truncated_document_rolls_back_index(self):
+        handler = self.IndexHandler()
+        handler.index = [("existing", "entry")]
+        with self.assertRaises(SAXParseException):
+            sax.parseString(self.xml_truncated, handler, transactional=True)
+        self.assertEqual(handler.index, [("existing", "entry")])
+
+    def test_truncated_document_keeps_legacy_streaming_behavior(self):
+        handler = self.IndexHandler()
+        with self.assertRaises(SAXParseException):
+            sax.parseString(self.xml_truncated, handler)
+        self.assertNotEqual(handler.index, [])
+        self.assertEqual(
+            handler.index,
+            [
+                ("start", "root", None),
+                ("start", "item", "one"),
+                ("end", "item"),
+                ("start", "item", "two"),
+                ("text", "text"),
+                ("end", "item"),
+            ],
+        )
+
+    def test_early_rejection_rolls_back_index(self):
+        handler = self.IndexHandler()
+        with self.assertRaises(DTDForbidden):
+            sax.parseString(
+                b"<!DOCTYPE root><root><item/></root>",
+                handler,
+                forbid_dtd=True,
+                transactional=True,
+            )
+        self.assertEqual(handler.index, [])
+
+    def test_callback_queue_limit_rolls_back_index(self):
+        handler = self.IndexHandler()
+        with self.assertRaises(ResourceLimitExceeded):
+            sax.parseString(
+                self.xml_complete,
+                handler,
+                transactional=True,
+                max_callbacks=3,
+            )
+        self.assertEqual(handler.index, [])
+
+    def test_swallowed_fatal_error_still_rolls_back_index(self):
+        class QuietErrorHandler(ErrorHandler):
+            def fatalError(self, exception):
+                self.exception = exception
+
+        handler = self.IndexHandler()
+        error_handler = QuietErrorHandler()
+        sax.parseString(
+            self.xml_truncated,
+            handler,
+            errorHandler=error_handler,
+            transactional=True,
+        )
+        self.assertIsInstance(error_handler.exception, SAXParseException)
+        self.assertEqual(handler.index, [])
+
+    def test_incremental_parser_commits_on_close(self):
+        parser = sax.make_parser(transactional=True)
+        handler = self.IndexHandler()
+        parser.setContentHandler(handler)
+        parser.feed(self.xml_complete[:20])
+        parser.feed(self.xml_complete[20:])
+        parser.close()
+        self.assertNotEqual(handler.index, [])
+
+    def test_callback_queue_context_manager(self):
+        handler = self.IndexHandler()
+        queue = sax.CallbackQueue(handler)
+        with queue:
+            queue.startDocument()
+            queue.startElement("root", {})
+        self.assertEqual(handler.index, [("start", "root", None)])
+
+        handler = self.IndexHandler()
+        queue = sax.CallbackQueue(handler)
+        with self.assertRaises(RuntimeError):
+            with queue:
+                queue.startElement("root", {})
+                raise RuntimeError("abort")
+        self.assertEqual(handler.index, [])
 
 
 @unittest.skipUnless(lxml is not None, "test requires lxml")

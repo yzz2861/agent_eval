@@ -72,6 +72,20 @@ class NotSupportedError(DefusedXmlException):
     """The operation is not supported"""
 
 
+class ResourceLimitExceeded(DefusedXmlException):
+    """A configured resource limit was exceeded"""
+
+    def __init__(self, resource, limit):
+        super().__init__()
+        self.resource = resource
+        self.limit = limit
+
+    def __str__(self):
+        return "ResourceLimitExceeded(resource={!r}, limit={!r})".format(
+            self.resource, self.limit
+        )
+
+
 def _apply_defusing(defused_mod):
     assert defused_mod is sys.modules[defused_mod.__name__]
     stdlib_name = defused_mod.__origin__
