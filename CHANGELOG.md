@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - Declarative syntax for structures and unions in `dissect.cstruct.declarative`, using classes with type annotations.
+- Offline evidence API in `dissect.cstruct.evidence`: provide multiple `VersionClaim` declarations with independent
+  conditions and get a report of shared readable fields, version-exclusive fields, missing conditions and any
+  uninterpreted tail, without fabricating version-specific fields for an unknown layout.
 
 ### Changed
 

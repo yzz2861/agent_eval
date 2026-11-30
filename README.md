@@ -287,6 +287,44 @@ assert example.data == b"arbitrary length data"
 ### Custom definition parsers
 Don't like the C-like definition syntax? Write your own syntax parser!
 
+### Versioned layouts: offline evidence
+Structures that evolve across firmware versions often share a prefix while gaining or
+losing fields at the tail. Reading such a segment against the newest layout produces a
+plausible but fabricated tail when the actual version is unknown. The offline evidence
+API in `dissect.cstruct.evidence` takes one `VersionClaim` per version, each with its
+own independent condition, and reports what the bytes actually support:
+
+- `compare_layouts()` lists the fields shared by every version and the fields exclusive
+  to one or more versions.
+- `collect_evidence()` evaluates every condition against the raw segment. On a unique
+  match it parses that version completely; otherwise it only returns the shared fields
+  and keeps the remaining bytes as an unexplained, raw tail instead of guessing.
+
+```python
+from dissect.cstruct import VersionClaim, collect_evidence, cstruct
+
+cs = cstruct().load("""
+struct record_v1 { uint32 magic; uint16 flags; uint16 legacy_tail; };
+struct record_v2 { uint32 magic; uint16 flags; uint32 extended_tail; };
+""")
+
+claims = [
+    VersionClaim("v1", cs.record_v1, condition=lambda d: d[4:6] == b"\x01\x00"),
+    VersionClaim("v2", cs.record_v2, condition=lambda d: d[4:6] == b"\x02\x00"),
+]
+
+# Version marker absent: only the shared prefix is interpreted, the tail stays raw.
+report = collect_evidence(claims, b"\x37\x13\x00\x00\x09\x00\xab\xcd")
+assert report.identified is False
+assert report.fields == {"magic": 0x1337, "flags": 9}
+assert report.unexplained_tail == b"\xab\xcd"
+
+# Unique match: the full version-specific layout is parsed.
+report = collect_evidence(claims, b"\x37\x13\x00\x00\x02\x00\x78\x56\x34\x12")
+assert report.identified_version == "v2"
+assert report.values_for("v2")["extended_tail"] == 0x12345678
+```
+
 ## Copyright and license
 
 Dissect is released as open source by Fox-IT (<https://www.fox-it.com>) part of NCC Group Plc
