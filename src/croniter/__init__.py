@@ -18,8 +18,22 @@ from .croniter import (
     croniter_range,
     datetime_to_timestamp,
 )
+from .exceptions import (
+    DEFAULT_BASE_PRIORITY,
+    DEFAULT_EXCLUSION_PRIORITY,
+    DEFAULT_INCLUSION_PRIORITY,
+    CroniterExceptionLayer,
+    DayExclusion,
+    ExcludeDayRule,
+    IncludeTimeRule,
+    ManifestEntry,
+    TimeInclusion,
+)
 
 __all__ = [
+    "DEFAULT_BASE_PRIORITY",
+    "DEFAULT_EXCLUSION_PRIORITY",
+    "DEFAULT_INCLUSION_PRIORITY",
     "DAY_FIELD",
     "HOUR_FIELD",
     "MINUTE_FIELD",
@@ -32,8 +46,14 @@ __all__ = [
     "CroniterBadDateError",
     "CroniterBadTypeRangeError",
     "CroniterError",
+    "CroniterExceptionLayer",
     "CroniterNotAlphaError",
     "CroniterUnsupportedSyntaxError",
+    "DayExclusion",
+    "ExcludeDayRule",
+    "IncludeTimeRule",
+    "ManifestEntry",
+    "TimeInclusion",
     "cron_m",
     "croniter",
     "croniter_range",

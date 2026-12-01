@@ -4,6 +4,12 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+- Add ``CroniterExceptionLayer`` for local-day holiday exclusions, explicit
+  makeup times and priority-based rule resolution.  ``iter_range`` deduplicates
+  coincident base/inclusion matches and day skipping uses calendar days so DST
+  transitions keep the intended boundaries.  ``manifest``/``manifest_lines``
+  report which rule decided each result.
+
 
 7.0.0 (2026-11-08)
 ------------------
@@ -994,4 +1000,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-

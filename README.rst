@@ -452,6 +452,56 @@ List the first Saturday of every month in 2019::
     >>>     print(dt)
 
 
+Holiday exceptions and makeup times
+===================================
+
+``CroniterExceptionLayer`` keeps a normal cron expression and layers calendar
+exceptions on top of it.  Holidays (or shutdown days) are excluded by *local
+calendar date*; makeup work times are added as explicit local datetimes.  Each
+rule has an integer priority, so an explicit rule can override a broader one.
+
+The example below stops the drying line on 2026-10-01 but runs two makeup shifts
+on that same day.  The base cron still fires around it on normal days::
+
+    >>> from datetime import datetime
+    >>> from zoneinfo import ZoneInfo
+    >>> from croniter import CroniterExceptionLayer
+    >>>
+    >>> tz = ZoneInfo("Asia/Shanghai")
+    >>> layer = CroniterExceptionLayer(
+    ...     "0 8,12,17 * * *",
+    ...     datetime(2026, 9, 30, tzinfo=tz),
+    ...     tzinfo=tz,
+    ...     ret_type=datetime,
+    ... )
+    >>> layer.exclude_days("2026-10-01", rule_id="shutdown-line", priority=100)
+    >>> layer.include_times(
+    ...     ["2026-10-01 09:00", "2026-10-01 14:00"],
+    ...     rule_id="makeup-shift",
+    ...     priority=200,
+    ... )
+    >>> print("\n".join(layer.manifest_lines(
+    ...     datetime(2026, 9, 30, tzinfo=tz), datetime(2026, 10, 2, tzinfo=tz)
+    ... )))
+    2026-09-30T08:00:00+08:00 | base | base-cron (priority=0)
+    2026-09-30T12:00:00+08:00 | base | base-cron (priority=0)
+    2026-09-30T17:00:00+08:00 | base | base-cron (priority=0)
+    2026-10-01T09:00:00+08:00 | include | makeup-shift (priority=200)
+    2026-10-01T14:00:00+08:00 | include | makeup-shift (priority=200)
+
+Normal iteration keeps croniter semantics.  ``get_next``/``get_prev`` are still
+strictly after/before the current instant, and ``iter_range`` merges base matches
+with inclusions without reporting the same instant twice.  ``manifest()`` returns
+``ManifestEntry`` objects, while ``manifest_lines()`` returns the printable form
+shown above.  When priorities tie, an instant inclusion wins over a day exclusion,
+and a day exclusion wins over the base cron, so the default policy is safe for a
+closed plant.
+
+Day boundaries are computed by local calendar date, not by adding 24 hours.
+That matters for daylight-saving transitions (23- and 25-hour days) and for zones
+where a UTC date is already the next local day.
+
+
 Hashed expressions
 ==================
 
