@@ -5,6 +5,7 @@ import codecs
 import contextlib as cl
 import errno
 import functools as ft
+import hashlib
 import io
 import json
 import os
@@ -48,6 +49,7 @@ MODE_PICKLE = 4
 DEFAULT_SETTINGS = {
     'statistics': 0,  # False
     'tag_index': 0,  # False
+    'dedup': 0,  # False: content-addressed value deduplication
     'eviction_policy': 'least-recently-stored',
     'size_limit': 2**30,  # 1gb
     'cull_limit': 10,
@@ -59,6 +61,19 @@ DEFAULT_SETTINGS = {
     'disk_min_file_size': 2**15,  # 32kb
     'disk_pickle_protocol': pickle.HIGHEST_PROTOCOL,
 }
+
+# Extra constructor keywords accepted as aliases for the `dedup` setting so
+# that callers can opt into content deduplication with a descriptive name.
+DEDUP_SETTING_ALIASES = (
+    'dedupe',
+    'deduplication',
+    'content_dedup',
+    'content_deduplication',
+    'dedup_enabled',
+)
+
+# Relative directory (inside the cache directory) for content-addressed blobs.
+BLOB_DIRECTORY = 'blobs'
 
 METADATA = {
     'count': 0,
@@ -372,6 +387,104 @@ class JSONDisk(Disk):
         return data
 
 
+def content_digest(full_path):
+    """Return the SHA-256 hex digest of the bytes stored at `full_path`."""
+    digest = hashlib.sha256()
+    with open(full_path, 'rb') as reader:
+        while True:
+            chunk = reader.read(2**20)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def dedup_blob_filename(directory, mode, digest):
+    """Return ``(relative filename, full path)`` for a dedup blob.
+
+    The identity includes the storage `mode` (raw bytes, UTF-8 text, pickle
+    or file-like binary) so payloads that happen to share on-disk bytes but
+    use different decoding contracts are never merged.
+    """
+    sub_dir = op.join(BLOB_DIRECTORY, digest[:2], digest[2:4])
+    name = '%d-%s.val' % (mode, digest[4:])
+    filename = op.join(sub_dir, name)
+    return filename, op.join(directory, filename)
+
+
+def publish_content(staged_path, final_path):
+    """Publish a staged artifact at its content-addressed `final_path`.
+
+    The operation is safe when several processes create the same blob for
+    the first time concurrently. A hard link is used so the staged file and
+    the canonical blob share one inode; if the canonical path already exists
+    (another process won the race) its identical content is reused. Hard
+    links are unavailable on some filesystems, in which case the staged file
+    is atomically renamed into place.
+
+    :return: True when this call published the blob, False when an identical
+        canonical blob already existed
+    """
+    full_dir, _ = op.split(final_path)
+
+    for count in range(1, 11):
+        with cl.suppress(OSError):
+            os.makedirs(full_dir)
+
+        try:
+            os.link(staged_path, final_path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError as error:
+            if error.errno in (
+                errno.EPERM,
+                errno.ENOSYS,
+                errno.EXDEV,
+                errno.EACCES,
+                errno.ENOTSUP,
+            ):
+                with cl.suppress(OSError):
+                    os.rename(staged_path, final_path)
+                    return True
+            if count == 10:
+                raise
+            time.sleep(0.001 * count)
+
+    return False  # pragma: no cover
+
+
+class DedupDisk(Disk):
+    """Disk with explicit content-addressed deduplication support.
+
+    Use with :class:`Cache` (or :class:`DedupCache`)::
+
+        cache = Cache(directory, disk=DedupDisk)
+
+    The Cache layer keeps a ``Blob`` reference-count table in ``cache.db``.
+    Values with the same ``(mode, SHA-256 payload)`` identity share a single
+    file under ``blobs/`` while every Cache key retains its own expiration,
+    tag, size and row metadata. Same bytes stored under different decoding
+    modes are treated as distinct blobs.
+    """
+
+    def content_digest(self, full_path):
+        """Return the SHA-256 digest of a staged value file."""
+        return content_digest(full_path)
+
+    def content_filename(self, mode, digest):
+        """Return the ``(filename, full_path)`` pair for `mode` and `digest`."""
+        return dedup_blob_filename(self._directory, mode, digest)
+
+    def publish(self, staged_path, final_path):
+        """Race-safe publication of a staged content blob."""
+        return publish_content(staged_path, final_path)
+
+
+DeduplicatingDisk = DedupDisk
+ContentDedupDisk = DedupDisk
+
+
 class Timeout(Exception):
     """Database timeout expired."""
 
@@ -426,6 +539,11 @@ class Cache:
         :param settings: any of DEFAULT_SETTINGS
 
         """
+        for alias in DEDUP_SETTING_ALIASES:
+            if settings.pop(alias, None):
+                settings['dedup'] = 1
+                break
+
         try:
             assert issubclass(disk, Disk)
         except (TypeError, AssertionError):
@@ -490,7 +608,16 @@ class Cache:
             for key, value in sets.items()
             if key.startswith('disk_')
         }
-        self._disk = disk(directory, **kwargs)
+
+        # The `dedup` setting uses the content-addressed DedupDisk storage
+        # primitives when the default Disk was requested. A custom Disk
+        # subclass (e.g. JSONDisk) is preserved and the Cache layer falls
+        # back to the module-level content helpers.
+        disk_cls = disk
+        if disk is Disk and sets.get('dedup'):
+            disk_cls = DedupDisk
+
+        self._disk = disk_cls(directory, **kwargs)
 
         # Set cached attributes: updates settings and sets pragmas.
 
@@ -503,6 +630,14 @@ class Cache:
             query = 'INSERT OR IGNORE INTO Settings VALUES (?, ?)'
             sql(query, (key, value))
             self.reset(key)
+
+        # Choosing DedupDisk explicitly opts into deduplication. Persist the
+        # setting so that reopening the directory with the plain Cache API
+        # keeps the refcount-aware file lifecycle.
+        if isinstance(self._disk, DedupDisk) and not bool(
+            getattr(self, 'dedup', 0)
+        ):
+            self.reset('dedup', 1)
 
         ((self._page_size,),) = sql('PRAGMA page_size').fetchall()
 
@@ -575,6 +710,45 @@ class Cache:
             ' AFTER DELETE ON Cache FOR EACH ROW BEGIN'
             ' UPDATE Settings SET value = value - OLD.size'
             ' WHERE key = "size"; END'
+        )
+
+        # Content-addressed deduplication bookkeeping. One Blob row per
+        # distinct (mode, SHA-256 payload) identity; Cache rows reference
+        # the shared filename. The Blob.refs count is maintained by triggers
+        # so every Cache mutation path (set, delete, evict, clear, cull,
+        # pop, pull, check-fix) stays consistent with the file lifecycle.
+
+        sql(
+            'CREATE TABLE IF NOT EXISTS Blob ('
+            ' digest TEXT NOT NULL,'
+            ' mode INTEGER NOT NULL,'
+            ' size INTEGER NOT NULL,'
+            ' filename TEXT NOT NULL UNIQUE,'
+            ' refs INTEGER NOT NULL DEFAULT 0,'
+            ' PRIMARY KEY (digest, mode))'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Blob_refs_insert'
+            ' AFTER INSERT ON Cache FOR EACH ROW BEGIN'
+            ' UPDATE Blob SET refs = refs + 1'
+            ' WHERE filename = NEW.filename; END'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Blob_refs_delete'
+            ' AFTER DELETE ON Cache FOR EACH ROW BEGIN'
+            ' UPDATE Blob SET refs = refs - 1'
+            ' WHERE filename = OLD.filename; END'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Blob_refs_update'
+            ' AFTER UPDATE OF filename ON Cache FOR EACH ROW BEGIN'
+            ' UPDATE Blob SET refs = refs - 1'
+            ' WHERE filename = OLD.filename;'
+            ' UPDATE Blob SET refs = refs + 1'
+            ' WHERE filename = NEW.filename; END'
         )
 
         # Create tag index if requested.
@@ -739,12 +913,154 @@ class Cache:
             raise
         else:
             if begin:
+                if self.dedup_enabled:
+                    self._reap_blobs(sql)
                 assert self._txn_id == tid
                 self._txn_id = None
                 sql('COMMIT')
             for name in filenames:
                 if name is not None:
-                    _disk_remove(name)
+                    self._release_filename(name, _disk_remove)
+
+    @property
+    def dedup_enabled(self):
+        """True when content-addressed deduplication is active."""
+        return bool(getattr(self, 'dedup', 0)) or isinstance(
+            self._disk, DedupDisk
+        )
+
+    def _reap_blobs(self, sql):
+        """Delete Blob rows whose reference count reached zero.
+
+        Runs inside the write transaction so Blob bookkeeping commits atomically
+        with the Cache rows. Physical files are unlinked afterwards through
+        the normal cleanup path; a blob still referenced by another key keeps
+        its row (and file) untouched.
+        """
+        rows = sql('SELECT filename FROM Blob WHERE refs <= 0').fetchall()
+        for (blob_filename,) in rows:
+            sql(
+                'DELETE FROM Blob WHERE filename = ? AND refs <= 0',
+                (blob_filename,),
+            )
+
+    def _release_filename(self, filename, remove=None):
+        """Release a file name scheduled for cleanup after a transaction.
+
+        In deduplication mode the file may be shared by several Cache rows.
+        The Blob reference table is authoritative: the file is unlinked only
+        when no live Blob record references it. Staging files and legacy
+        per-row files are not tracked by Blob and are removed directly,
+        matching the historical behavior.
+        """
+        if remove is None:
+            remove = self._disk.remove
+
+        if not self.dedup_enabled:
+            remove(filename)
+            return
+
+        try:
+            row = self._sql(
+                'SELECT refs FROM Blob WHERE filename = ?',
+                (filename,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+
+        if row is not None and row[0] > 0:
+            return
+
+        remove(filename)
+
+    def _dedup_resolve(self, sql, cleanup, columns):
+        """Resolve a freshly stored artifact to a shared content blob.
+
+        `columns` is the ``(expire_time, tag, size, mode, filename, value)``
+        tuple returned by :meth:`Disk.store` for the new value. File-backed
+        values are fingerprinted by ``(mode, SHA-256 of the stored bytes)``.
+        Identical identities reuse one Blob row and filename; a new identity
+        is published atomically under the write lock. The per-row staged
+        file is always scheduled for removal.
+        """
+        expire_time, tag, size, mode, filename, db_value = columns
+
+        if not self.dedup_enabled or filename is None:
+            return columns
+
+        staged_path = op.join(self._directory, filename)
+
+        disk = self._disk
+        digest_file = getattr(disk, 'content_digest', None) or content_digest
+        filename_for = getattr(disk, 'content_filename', None)
+        publish_file = getattr(disk, 'publish', None) or publish_content
+
+        try:
+            digest = digest_file(staged_path)
+            if filename_for is not None:
+                blob_filename, blob_path = filename_for(mode, digest)
+            else:
+                blob_filename, blob_path = dedup_blob_filename(
+                    self._directory, mode, digest
+                )
+        except OSError:
+            return columns
+
+        row = sql(
+            'SELECT filename FROM Blob WHERE digest = ? AND mode = ?',
+            (digest, mode),
+        ).fetchone()
+
+        if row is not None:
+            blob_filename = row[0]
+        else:
+            try:
+                publish_file(staged_path, blob_path)
+            except OSError:
+                # Publication failed (e.g. filesystem limits). Keep the
+                # conventional per-row staged file so the write succeeds
+                # and the existing lifecycle handles cleanup.
+                return columns
+
+            sql(
+                'INSERT INTO Blob (digest, mode, size, filename, refs)'
+                ' VALUES (?, ?, ?, ?, 0)',
+                (digest, mode, size, blob_filename),
+            )
+
+        cleanup(filename)
+
+        return (
+            expire_time,
+            tag,
+            size,
+            mode,
+            blob_filename,
+            db_value,
+        )
+
+    def dedup_blobs(self):
+        """Return deduplication blob records as ``(digest, mode, size,
+        filename, refs)`` tuples ordered by identity."""
+        try:
+            return self._sql(
+                'SELECT digest, mode, size, filename, refs FROM Blob'
+                ' ORDER BY digest, mode'
+            ).fetchall()
+        except sqlite3.OperationalError:  # pragma: no cover
+            return []
+
+    def dedup_stats(self):
+        """Return ``(blob_count, blob_bytes, total_references)`` for the
+        content deduplication table."""
+        try:
+            row = self._sql(
+                'SELECT COUNT(*), COALESCE(SUM(size), 0),'
+                ' COALESCE(SUM(refs), 0) FROM Blob'
+            ).fetchone()
+        except sqlite3.OperationalError:  # pragma: no cover
+            return 0, 0, 0
+        return int(row[0]), int(row[1]), int(row[2])
 
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.
@@ -794,6 +1110,7 @@ class Cache:
         # need cleanup.
 
         with self._transact(retry, filename) as (sql, cleanup):
+            columns = self._dedup_resolve(sql, cleanup, columns)
             rows = sql(
                 'SELECT rowid, filename FROM Cache'
                 ' WHERE key = ? AND raw = ?',
@@ -1007,8 +1324,10 @@ class Cache:
                     return False
 
                 cleanup(old_filename)
+                columns = self._dedup_resolve(sql, cleanup, columns)
                 self._row_update(rowid, now, columns)
             else:
+                columns = self._dedup_resolve(sql, cleanup, columns)
                 self._row_insert(db_key, raw, now, columns)
 
             self._cull(now, sql, cleanup)
@@ -1058,6 +1377,7 @@ class Cache:
                 columns = (None, None) + self._disk.store(
                     value, False, key=key
                 )
+                columns = self._dedup_resolve(sql, cleanup, columns)
                 self._row_insert(db_key, raw, now, columns)
                 self._cull(now, sql, cleanup)
                 return value
@@ -1072,6 +1392,7 @@ class Cache:
                 columns = (None, None) + self._disk.store(
                     value, False, key=key
                 )
+                columns = self._dedup_resolve(sql, cleanup, columns)
                 self._row_update(rowid, now, columns)
                 self._cull(now, sql, cleanup)
                 cleanup(filename)
@@ -1322,7 +1643,7 @@ class Cache:
             return default
         finally:
             if filename is not None:
-                self._disk.remove(filename)
+                self._release_filename(filename)
 
         if expire_time and tag:
             return value, db_expire_time, db_tag
@@ -1479,6 +1800,7 @@ class Cache:
             else:
                 db_key = num
 
+            columns = self._dedup_resolve(sql, cleanup, columns)
             self._row_insert(db_key, raw, now, columns)
             self._cull(now, sql, cleanup)
 
@@ -1591,7 +1913,7 @@ class Cache:
                 continue
             finally:
                 if name is not None:
-                    self._disk.remove(name)
+                    self._release_filename(name)
             break
 
         if expire_time and tag:
@@ -1960,6 +2282,19 @@ class Cache:
                     if fix:
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
+                # Content-addressed Blob files are part of the cache even
+                # though several Cache rows may share one filename.
+
+                try:
+                    blob_rows = sql(
+                        'SELECT digest, mode, size, filename, refs FROM Blob'
+                    ).fetchall()
+                except sqlite3.OperationalError:  # pragma: no cover
+                    blob_rows = []
+
+                for _digest, _mode, _size, blob_name, _refs in blob_rows:
+                    filenames.add(op.join(self._directory, blob_name))
+
                 # Check file system against Cache.filename.
 
                 for dirpath, _, files in os.walk(self._directory):
@@ -2016,6 +2351,47 @@ class Cache:
                             'UPDATE Settings SET value = ? WHERE key =?',
                             (size, 'size'),
                         )
+
+                # Check Blob reference counts and blob file lifecycle.
+
+                for digest, mode, blob_size, blob_name, refs in blob_rows:
+                    blob_path = op.join(self._directory, blob_name)
+                    references = sql(
+                        'SELECT COUNT(*) FROM Cache WHERE filename = ?',
+                        (blob_name,),
+                    ).fetchone()[0]
+
+                    if refs != references:
+                        message = (
+                            'Blob.refs != Cache references: %s; %d != %d'
+                            % (blob_name, refs, references)
+                        )
+                        warnings.warn(message)
+
+                        if fix:
+                            sql(
+                                'UPDATE Blob SET refs = ? WHERE filename = ?',
+                                (references, blob_name),
+                            )
+
+                    if not op.exists(blob_path):
+                        warnings.warn('blob file not found: %s' % blob_path)
+
+                        if fix:
+                            sql(
+                                'DELETE FROM Blob WHERE filename = ?',
+                                (blob_name,),
+                            )
+                    elif references == 0:
+                        message = 'unused blob: %s' % blob_path
+                        warnings.warn(message, UnknownFileWarning)
+
+                        if fix:
+                            self._disk.remove(blob_name)
+                            sql(
+                                'DELETE FROM Blob WHERE filename = ?',
+                                (blob_name,),
+                            )
 
             return warns
 
@@ -2453,3 +2829,28 @@ class Cache:
 
         setattr(self, key, value)
         return value
+
+
+class DedupCache(Cache):
+    """Cache with explicit content-addressed deduplication enabled.
+
+    All file-backed values are stored as content-addressed blobs with
+    reference counting in the ``Blob`` table. Several keys holding the same
+    ``(mode, payload)`` share one file on disk while each key keeps its own
+    expiration time, tag and other metadata.
+
+    This is equivalent to ``Cache(directory, dedup=True, disk=DedupDisk)``.
+    """
+
+    def __init__(self, directory=None, timeout=60, disk=DedupDisk, **settings):
+        settings.setdefault('dedup', 1)
+        super().__init__(
+            directory=directory,
+            timeout=timeout,
+            disk=disk,
+            **settings,
+        )
+
+
+DeduplicatingCache = DedupCache
+ContentDedupCache = DedupCache

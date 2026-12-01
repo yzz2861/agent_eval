@@ -13,6 +13,17 @@ Read the :ref:`Cache tutorial <tutorial-cache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+DedupCache
+----------
+
+Read the :ref:`Content Deduplication tutorial <tutorial-dedup>` for example
+usage.
+
+.. autoclass:: diskcache.DedupCache
+   :members:
+   :special-members:
+   :exclude-members: __weakref__
+
 FanoutCache
 -----------
 
@@ -80,6 +91,9 @@ Read the :ref:`Settings tutorial <tutorial-settings>` for details.
 
    * `statistics` (int) default 0 - disabled when 0, enabled when 1.
    * `tag_index` (int) default 0 - disabled when 0, enabled when 1.
+   * `dedup` (int) default 0 - enabled when 1; file-backed values are stored
+     as content-addressed blobs with reference counting so identical values
+     shared by several keys occupy one file.
    * `eviction_policy` (str) default "least-recently-stored" - any of the keys
      in `EVICTION_POLICY` as described below.
    * `size_limit` (int, in bytes) default one gigabyte - approximate size limit
@@ -122,6 +136,14 @@ JSONDisk
 Read the :ref:`Disk tutorial <tutorial-disk>` for details.
 
 .. autoclass:: diskcache.JSONDisk
+   :members:
+   :special-members:
+   :exclude-members: __weakref__
+
+DedupDisk
+---------
+
+.. autoclass:: diskcache.DedupDisk
    :members:
    :special-members:
    :exclude-members: __weakref__

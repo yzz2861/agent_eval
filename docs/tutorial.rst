@@ -916,6 +916,45 @@ alternative :class:`Disk <diskcache.Disk>`.
 .. _`Parallels`: https://www.parallels.com/
 .. _`asyncio`: https://docs.python.org/3/library/asyncio.html
 
+.. _tutorial-dedup:
+
+Content Deduplication
+---------------------
+
+When several keys reference the same large binary (for example archive
+preview files), storing a separate value file per key wastes disk. Enable
+explicit content deduplication with the ``dedup`` setting or with the
+:class:`DedupCache <diskcache.DedupCache>` and :class:`DedupDisk
+<diskcache.DedupDisk>` helpers:
+
+.. code-block:: python
+
+    from diskcache import Cache, DedupCache, DedupDisk
+
+    cache = Cache('/path/to/cache', dedup=True)
+    cache = DedupCache('/path/to/cache')
+    cache = Cache('/path/to/cache', disk=DedupDisk)
+
+File-backed values are fingerprinted by ``(mode, SHA-256 of the encoded
+bytes)`` and stored once under the ``blobs/`` directory. Each
+:class:`Cache <diskcache.Cache>` row keeps its own expiration time, tag,
+size and mode, so two keys holding the same value may have different deadlines
+and tags. The ``Blob`` table in ``cache.db`` keeps a reference count that is
+maintained by triggers; a blob file is removed only when the last referencing
+key is deleted, evicted, expired or cleared. The identity includes the
+decoding mode, so payloads with identical bytes but different decoding
+contracts (raw ``bytes`` versus UTF-8 ``str`` versus pickle) are stored as
+distinct blobs. Concurrent first writes of the same value from multiple
+processes converge on a single blob through atomic publication and SQLite
+write-lock serialization.
+
+Use :meth:`Cache.dedup_blobs <diskcache.Cache.dedup_blobs>` and
+:meth:`Cache.dedup_stats <diskcache.Cache.dedup_stats>` to inspect the blob
+table and :meth:`Cache.check <diskcache.Cache.check>` to verify that database
+counts and the files on disk agree. The ``dedup`` setting is persisted in the
+``Settings`` table, so reopening the directory with plain ``Cache(path)``
+keeps deduplication active.
+
 Implementation
 --------------
 
