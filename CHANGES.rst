@@ -6,6 +6,15 @@ Unreleased
 -   Drop support for Python 3.8 and 3.9.
 -   Remove previously deprecated code.
 
+-   Add an optional itsdangerous.versioned module with a payload schema
+    version registry and forward-upgrade protocol. VersionedURLSafeSerializer
+    distinguishes signature verification, decompression, decoding and
+    business version conversion through stage-tagged errors, handles text and
+    binary tokens, versionless historical tickets and unknown versions, and
+    can issue both versioned and legacy tokens during a dual-issue rollout.
+    The existing loads entry points continue to use the caller's configured
+    serializer unchanged.
+
 
 Version 2.2.0
 -------------

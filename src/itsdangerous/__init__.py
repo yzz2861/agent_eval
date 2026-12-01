@@ -15,3 +15,16 @@ from .timed import TimedSerializer as TimedSerializer
 from .timed import TimestampSigner as TimestampSigner
 from .url_safe import URLSafeSerializer as URLSafeSerializer
 from .url_safe import URLSafeTimedSerializer as URLSafeTimedSerializer
+from .versioned import LoadedToken as LoadedToken
+from .versioned import PayloadUpgradeError as PayloadUpgradeError
+from .versioned import PayloadVersionRegistry as PayloadVersionRegistry
+from .versioned import TokenDecodingError as TokenDecodingError
+from .versioned import TokenDecompressionError as TokenDecompressionError
+from .versioned import TokenSignatureError as TokenSignatureError
+from .versioned import TokenStage as TokenStage
+from .versioned import UnknownPayloadVersionError as UnknownPayloadVersionError
+from .versioned import UnknownVersionError as UnknownVersionError
+from .versioned import VersionedSerializer as VersionedSerializer
+from .versioned import VersionedTokenError as VersionedTokenError
+from .versioned import VersionedURLSafeSerializer as VersionedURLSafeSerializer
+from .versioned import VersionRegistry as VersionRegistry
