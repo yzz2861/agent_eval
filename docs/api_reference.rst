@@ -12,6 +12,13 @@ API Reference
     :show-inheritance:
     :members:
 
+.. autoclass:: pluggy.PluginBatchRegistrationError
+    :show-inheritance:
+    :members:
+
+.. autoclass:: pluggy.HistoricReplay
+    :members:
+
 .. autodecorator:: pluggy.HookspecMarker
 
 .. autodecorator:: pluggy.HookimplMarker

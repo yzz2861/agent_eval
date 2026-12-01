@@ -4,6 +4,7 @@ from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from dataclasses import dataclass
 import inspect
 import types
 from typing import Any
@@ -138,6 +139,95 @@ class PluginValidationError(Exception):
         self.plugin = plugin
 
 
+@dataclass(frozen=True)
+class HistoricReplay:
+    """A historic hook replay which was executed by a batch registration.
+
+    Instances are exposed through :attr:`PluginBatchRegistrationError.executed`
+    so callers can tell which side effects happened before a replay failed.
+    """
+
+    plugin: _Plugin
+    plugin_name: str
+    hook_name: str
+    kwargs: Mapping[str, object]
+    result: object | None = None
+    error: BaseException | None = None
+
+
+class PluginBatchRegistrationError(Exception):
+    """A batch was committed, but replaying a historic hook failed.
+
+    Validation errors are raised before anything is committed and use
+    :class:`PluginValidationError` instead.  Once the batch is committed all
+    plugins are visible together; this error reports the historic callbacks
+    which already ran so their side effects can be inspected or compensated.
+    """
+
+    def __init__(
+        self,
+        cause: BaseException,
+        *,
+        executed: Sequence[HistoricReplay],
+        failed: HistoricReplay,
+        pending: Sequence[tuple[str, str]],
+        registered_names: Sequence[str],
+    ) -> None:
+        self.error = cause
+        self.cause = cause
+        self.original_exception = cause
+        self.executed = list(executed)
+        self.replayed = self.executed
+        self.side_effects = self.executed
+        self.failed = failed
+        self.pending = list(pending)
+        self.remaining = self.pending
+        self.registered_names = list(registered_names)
+        self.registered = self.registered_names
+        self.committed = self.registered_names
+        self.plugin = failed.plugin
+        self.plugin_name = failed.plugin_name
+        self.hook_name = failed.hook_name
+        super().__init__(
+            f"Historic replay failed for plugin {failed.plugin_name!r} "
+            f"on hook {failed.hook_name!r}: {cause}. "
+            f"The batch was committed as {self.registered_names!r}; "
+            f"executed replays: {self._describe(self.executed)}; "
+            f"not replayed: {[name for name, _ in self.pending]!r}"
+        )
+
+    @staticmethod
+    def _describe(replays: Sequence[HistoricReplay]) -> list[tuple[str, str]]:
+        return [(replay.plugin_name, replay.hook_name) for replay in replays]
+
+
+# Aliases kept short for callers which only care that the batch/replay failed.
+PluginReplayError = PluginBatchRegistrationError
+BatchRegistrationError = PluginBatchRegistrationError
+
+
+@dataclass
+class _StagedPlugin:
+    plugin: _Plugin
+    name: str
+    hookimpls: list[tuple[str, HookImpl, bool]]
+
+
+@dataclass(frozen=True)
+class _ReplayPlan:
+    hook: HookCaller
+    hookimpl: HookImpl
+    verified: bool
+
+
+_ReplayCall: TypeAlias = tuple[
+    HookCaller,
+    HookImpl,
+    Mapping[str, object],
+    Callable[[Any], None] | None,
+]
+
+
 class PluginManager:
     """Core class which manages registration of plugin objects and 1:N hook
     calling.
@@ -258,6 +348,280 @@ class PluginManager:
             hook._maybe_apply_history(hookimpl)
             hook._add_hookimpl(hookimpl)
         return plugin_name
+
+    def register_many(
+        self,
+        plugins: Iterable[_Plugin | tuple[_Plugin, str | None] | tuple[str, _Plugin]]
+        | Mapping[str, _Plugin],
+        names: Iterable[str | None] | None = None,
+    ) -> list[str | None]:
+        """Register several plugins as one validated batch.
+
+        ``plugins`` may be an iterable of plugin objects, an iterable of
+        ``(plugin, name)`` pairs, or a mapping of names to plugins.  ``names``
+        can be supplied separately when plain plugin objects are used.
+
+        The returned list has one entry per input plugin: the registered name,
+        or ``None`` for an ignored ``None`` plugin or a blocked name.
+
+        All names are reserved, and every hook implementation is checked
+        against its hook specification (including wrapper and historic
+        compatibility), before the registry or any hook implementation is
+        changed.  A validation error therefore leaves the manager untouched
+        and performs no historic replay.
+
+        After validation, every plugin name and hook implementation is
+        installed first.  Historic calls are replayed only after that commit
+        boundary, so code invoked during replay sees the complete batch rather
+        than a partially populated registry.  If replay fails, the batch stays
+        committed; :class:`PluginBatchRegistrationError` reports which replays
+        already ran.
+        """
+        normalized = self._normalize_batch(plugins, names)
+        staged: list[_StagedPlugin] = []
+        result: list[str | None] = []
+        reserved_names: dict[str, _Plugin] = {}
+        reserved_plugins: list[_Plugin] = []
+
+        existing_plugins = [
+            plugin for plugin in self._name2plugin.values() if plugin is not None
+        ]
+
+        # Reserve all names before constructing HookImpl objects.  No manager
+        # state is changed here, so a later validation error is a no-op.
+        for plugin, requested_name in normalized:
+            if plugin is None:
+                result.append(None)
+                continue
+
+            plugin_name = requested_name or self.get_canonical_name(plugin)
+            if plugin_name in self._name2plugin:
+                if self._name2plugin.get(plugin_name, -1) is None:
+                    result.append(None)
+                    continue
+                raise ValueError(
+                    "Plugin name already registered: "
+                    f"{plugin_name}={plugin}\n{self._name2plugin}"
+                )
+            if plugin_name in reserved_names:
+                raise ValueError(
+                    "Plugin name already registered in this batch: "
+                    f"{plugin_name}={plugin}"
+                )
+            if any(plugin == other for other in existing_plugins) or any(
+                plugin == other for other in reserved_plugins
+            ):
+                raise ValueError(
+                    "Plugin already registered under a different name: "
+                    f"{plugin_name}={plugin}\n{self._name2plugin}"
+                )
+
+            reserved_names[plugin_name] = plugin
+            reserved_plugins.append(plugin)
+            result.append(plugin_name)
+
+        # Validate every hook implementation against the existing hookspecs
+        # without touching hook callers or replaying any call history.
+        for plugin_name, plugin in reserved_names.items():
+            staged.append(
+                _StagedPlugin(
+                    plugin,
+                    plugin_name,
+                    self._stage_hookimpls(plugin, plugin_name),
+                )
+            )
+
+        replay_plan = self._commit_batch(staged)
+        self._replay_batch(replay_plan, [plugin.name for plugin in staged])
+        return result
+
+    #: Alias for :meth:`register_many`.
+    register_batch = register_many
+
+    def _normalize_batch(
+        self,
+        plugins: Iterable[_Plugin | tuple[_Plugin, str | None] | tuple[str, _Plugin]]
+        | Mapping[str, _Plugin],
+        names: Iterable[str | None] | None,
+    ) -> list[tuple[_Plugin, str | None]]:
+        if isinstance(plugins, Mapping):
+            if names is not None:
+                raise TypeError(
+                    "names cannot be combined with a name-to-plugin mapping"
+                )
+            return [(plugin, name) for name, plugin in plugins.items()]
+
+        items = list(plugins)
+        if names is None:
+            normalized: list[tuple[_Plugin, str | None]] = []
+            for item in items:
+                if isinstance(item, tuple) and len(item) == 2:
+                    first, second = item
+                    if second is None or isinstance(second, str):
+                        normalized.append((first, second))
+                        continue
+                    if isinstance(first, str):
+                        normalized.append((second, first))
+                        continue
+                normalized.append((item, None))
+            return normalized
+
+        names_list = list(names)
+        if len(names_list) != len(items):
+            raise ValueError("plugins and names must have the same length")
+        return list(zip(items, names_list))
+
+    def _stage_hookimpls(
+        self, plugin: _Plugin, plugin_name: str
+    ) -> list[tuple[str, HookImpl, bool]]:
+        hookimpls: list[tuple[str, HookImpl, bool]] = []
+        for attr_name in dir(plugin):
+            hookimpl_opts = self.parse_hookimpl_opts(plugin, attr_name)
+            if hookimpl_opts is None:
+                continue
+            normalize_hookimpl_opts(hookimpl_opts)
+            found = _static_hook_attr(plugin, attr_name)
+            assert found is not None, (
+                f"{plugin!r}.{attr_name} is not a hookable attribute"
+            )
+            method: _HookImplFunction[object] = found[1]
+            hookimpl = HookImpl(
+                plugin,
+                plugin_name,
+                method,
+                hookimpl_opts,
+                is_staticmethod=isinstance(found[0], staticmethod),
+            )
+            hook_name = hookimpl_opts.get("specname") or attr_name
+            hook: HookCaller | None = getattr(self.hook, hook_name, None)
+            verified = False
+            if hook is not None and hook.has_spec():
+                self._verify_hook(hook, hookimpl)
+                verified = True
+            hookimpls.append((hook_name, hookimpl, verified))
+        return hookimpls
+
+    def _commit_batch(self, staged: Sequence[_StagedPlugin]) -> list[_ReplayPlan]:
+        name2plugin_before = dict(self._name2plugin)
+        hookimpls_before: dict[HookCaller, list[HookImpl]] = {}
+        new_hook_names: list[str] = []
+        replay_plan: list[_ReplayPlan] = []
+
+        try:
+            for plugin in staged:
+                for hook_name, hookimpl, verified in plugin.hookimpls:
+                    hook: HookCaller | None = getattr(self.hook, hook_name, None)
+                    if hook is None:
+                        hook = HookCaller(hook_name, self._hookexec)
+                        setattr(self.hook, hook_name, hook)
+                        new_hook_names.append(hook_name)
+                    elif hook not in hookimpls_before:
+                        hookimpls_before[hook] = list(hook._hookimpls)
+                    replay_plan.append(_ReplayPlan(hook, hookimpl, verified))
+
+            # Publish all names in one step, then install all implementations.
+            # No plugin code runs between these operations, so a hook call can
+            # only observe the registry before or after the complete batch.
+            self._name2plugin.update({plugin.name: plugin.plugin for plugin in staged})
+            for plan in replay_plan:
+                plan.hook._add_hookimpl(plan.hookimpl)
+        except BaseException:
+            self._name2plugin.clear()
+            self._name2plugin.update(name2plugin_before)
+            for hook, hookimpls in hookimpls_before.items():
+                hook._hookimpls[:] = hookimpls
+            for hook_name in new_hook_names:
+                self.hook.__dict__.pop(hook_name, None)
+            raise
+
+        return replay_plan
+
+    def _replay_batch(
+        self, replay_plan: Sequence[_ReplayPlan], registered_names: Sequence[str]
+    ) -> None:
+        # Fix the replay work at the commit boundary.  Calls made while a
+        # replay is running apply to future registrations, not to this batch.
+        replay_calls: list[_ReplayCall] = []
+        for plan in replay_plan:
+            hook = plan.hook
+            if not hook.is_historic():
+                continue
+            assert hook._call_history is not None
+            for kwargs, result_callback in hook._call_history:
+                replay_calls.append((hook, plan.hookimpl, kwargs, result_callback))
+
+        executed: list[HistoricReplay] = []
+        for index, (hook, hookimpl, kwargs, result_callback) in enumerate(replay_calls):
+            replay = HistoricReplay(
+                hookimpl.plugin,
+                hookimpl.plugin_name,
+                hook.name,
+                dict(kwargs),
+            )
+            try:
+                res = hook._hookexec(hook.name, [hookimpl], kwargs, False)
+            except BaseException as error:
+                raise PluginBatchRegistrationError(
+                    error,
+                    executed=executed,
+                    failed=HistoricReplay(
+                        replay.plugin,
+                        replay.plugin_name,
+                        replay.hook_name,
+                        replay.kwargs,
+                        error=error,
+                    ),
+                    pending=self._pending_replays(replay_calls[index + 1 :]),
+                    registered_names=registered_names,
+                ) from error
+
+            executed_replay = HistoricReplay(
+                replay.plugin,
+                replay.plugin_name,
+                replay.hook_name,
+                replay.kwargs,
+                result=res,
+            )
+            executed.append(executed_replay)
+            if res and result_callback is not None:
+                assert isinstance(res, list)
+                try:
+                    result_callback(res[0])
+                except BaseException as error:
+                    raise PluginBatchRegistrationError(
+                        error,
+                        executed=executed,
+                        failed=HistoricReplay(
+                            replay.plugin,
+                            replay.plugin_name,
+                            replay.hook_name,
+                            replay.kwargs,
+                            result=res,
+                            error=error,
+                        ),
+                        pending=self._pending_replays(replay_calls[index + 1 :]),
+                        registered_names=registered_names,
+                    ) from error
+
+        # A replay may have added hook specs for implementations which were
+        # unknown during the validation phase.  Verify those now, still inside
+        # the same boundary and with the full batch already visible.
+        for plan in replay_plan:
+            hook = plan.hook
+            hookimpl = plan.hookimpl
+            if not plan.verified and hook.has_spec():
+                self._verify_hook(hook, hookimpl)
+
+        return
+
+    @staticmethod
+    def _pending_replays(
+        replay_calls: Sequence[_ReplayCall],
+    ) -> list[tuple[str, str]]:
+        return [
+            (hookimpl.plugin_name, hook.name)
+            for hook, hookimpl, _kwargs, _callback in replay_calls
+        ]
 
     def parse_hookimpl_opts(self, plugin: _Plugin, name: str) -> HookimplOpts | None:
         """Try to obtain a hook implementation from an item with the given name

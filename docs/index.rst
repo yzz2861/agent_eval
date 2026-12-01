@@ -786,6 +786,26 @@ You can unregister any *plugin*'s hooks using
 registered by passing its name to the
 :py:meth:`~pluggy.PluginManager.is_registered()` method.
 
+Batched registration
+^^^^^^^^^^^^^^^^^^^^
+Use :py:meth:`~pluggy.PluginManager.register_many()` when a set of plugins must
+be accepted or rejected together. Names, hook implementations, argument
+signatures, and wrapper/historic compatibility are all validated against an
+isolated view before the registry is changed. A validation error therefore
+leaves the registry untouched and performs no historic replay.
+
+.. code-block:: python
+
+    names = pm.register_many(
+        [(Plugin1(), "one"), (Plugin2(), "two"), (Plugin3(), "three")]
+    )
+
+After validation, all names and hook implementations are installed as one
+commit. Historic calls are replayed only after that boundary, so callbacks run
+with the complete batch visible. If a replay fails, the batch remains committed
+and :py:class:`pluggy.PluginBatchRegistrationError` reports the replays which
+already executed and those which remain.
+
 Loading ``setuptools`` entry points
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 You can automatically load plugins registered through

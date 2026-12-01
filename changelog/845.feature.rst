@@ -1,0 +1,5 @@
+Add :meth:`PluginManager.register_many() <pluggy.PluginManager.register_many>`
+for validated, batched plugin registration. Names and hook implementations are
+validated before any registry change, the complete batch is committed before
+historic calls are replayed, and replay failures report which replays already
+executed.

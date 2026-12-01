@@ -12,6 +12,7 @@ import pytest
 from pluggy import HookCallError
 from pluggy import HookimplMarker
 from pluggy import HookspecMarker
+from pluggy import PluginBatchRegistrationError
 from pluggy import PluginManager
 from pluggy import PluginValidationError
 
@@ -462,6 +463,197 @@ def test_register_verifies_spec_added_by_historic_replay(pm: PluginManager) -> N
 
     with pytest.raises(PluginValidationError, match="qlwkje"):
         pm.register(hello())
+
+
+def test_register_many_validates_before_replay_and_can_be_retried(
+    pm: PluginManager,
+) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def configure(self, value):
+            pass  # pragma: no cover
+
+    pm.add_hookspecs(Hooks)
+    events = []
+    pm.hook.configure.call_historic(kwargs={"value": 1})
+
+    class Plugin1:
+        @hookimpl
+        def configure(self, value):
+            events.append(("one", value))
+
+    class Plugin2:
+        @hookimpl
+        def configure(self, value):
+            events.append(("two", value))
+
+    class InvalidPlugin:
+        @hookimpl
+        def configure(self, wrong_argument):
+            pass  # pragma: no cover
+
+    plugins = [Plugin1(), Plugin2(), InvalidPlugin()]
+    with pytest.raises(PluginValidationError) as excinfo:
+        pm.register_many(plugins, names=["one", "two", "invalid"])
+
+    assert excinfo.value.plugin is plugins[-1]
+    assert pm.list_name_plugin() == []
+    assert events == []
+
+    # Loading the same batch again with a valid third plugin succeeds.  The
+    # first validation failure left neither registry entries nor call history.
+    class Plugin3:
+        @hookimpl
+        def configure(self, value):
+            events.append(("three", value))
+
+    assert pm.register_many(
+        [plugins[0], plugins[1], Plugin3()], names=["one", "two", "three"]
+    ) == ["one", "two", "three"]
+    assert [name for name, _plugin in pm.list_name_plugin()] == [
+        "one",
+        "two",
+        "three",
+    ]
+    assert events == [("one", 1), ("two", 1), ("three", 1)]
+    call_history = pm.hook.configure._call_history
+    assert call_history is not None
+    assert len(call_history) == 1
+
+
+def test_register_many_rejects_wrapper_before_replay(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def configure(self, value):
+            pass  # pragma: no cover
+
+    pm.add_hookspecs(Hooks)
+    events = []
+    pm.hook.configure.call_historic(kwargs={"value": 1})
+
+    class Plugin:
+        @hookimpl
+        def configure(self, value):
+            events.append(value)
+
+    class InvalidWrapper:
+        @hookimpl(wrapper=True)
+        def configure(self, value):
+            yield  # pragma: no cover
+
+    with pytest.raises(PluginValidationError, match="historic incompatible"):
+        pm.register_many([Plugin(), InvalidWrapper()], names=["ok", "invalid"])
+
+    assert pm.list_name_plugin() == []
+    assert events == []
+
+
+def test_register_many_name_conflict_leaves_no_state(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def configure(self, value):
+            pass  # pragma: no cover
+
+    pm.add_hookspecs(Hooks)
+    events = []
+    pm.hook.configure.call_historic(kwargs={"value": 1})
+
+    class Plugin:
+        @hookimpl
+        def configure(self, value):
+            events.append(value)
+
+    with pytest.raises(ValueError, match="this batch"):
+        pm.register_many([Plugin(), Plugin()], names=["same", "same"])
+
+    assert pm.list_name_plugin() == []
+    assert events == []
+
+
+def test_register_many_replay_sees_complete_registry(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def configure(self):
+            pass  # pragma: no cover
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.configure.call_historic()
+    snapshots = []
+
+    class Plugin:
+        def __init__(self, plugin_name):
+            self.plugin_name = plugin_name
+
+        @hookimpl
+        def configure(self):
+            snapshots.append(
+                (self.plugin_name, [name for name, _ in pm.list_name_plugin()])
+            )
+
+    pm.register_many(
+        [Plugin("one"), Plugin("two"), Plugin("three")],
+        names=["one", "two", "three"],
+    )
+
+    expected = ["one", "two", "three"]
+    assert snapshots == [
+        ("one", expected),
+        ("two", expected),
+        ("three", expected),
+    ]
+
+
+def test_register_many_replay_failure_reports_executed_side_effects(
+    pm: PluginManager,
+) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def configure(self, value):
+            pass  # pragma: no cover
+
+    pm.add_hookspecs(Hooks)
+    pm.hook.configure.call_historic(kwargs={"value": 1})
+    pm.hook.configure.call_historic(kwargs={"value": 2})
+    events = []
+
+    class Plugin1:
+        @hookimpl
+        def configure(self, value):
+            events.append(("one", value))
+
+    class Plugin2:
+        @hookimpl
+        def configure(self, value):
+            events.append(("two", value))
+            if value == 2:
+                raise RuntimeError("replay failed")
+
+    class Plugin3:
+        @hookimpl
+        def configure(self, value):
+            events.append(("three", value))
+
+    with pytest.raises(PluginBatchRegistrationError) as excinfo:
+        pm.register_many(
+            [Plugin1(), Plugin2(), Plugin3()],
+            names=["one", "two", "three"],
+        )
+
+    error = excinfo.value
+    assert isinstance(error.__cause__, RuntimeError)
+    assert error.plugin_name == "two"
+    assert [(replay.plugin_name, replay.kwargs) for replay in error.executed] == [
+        ("one", {"value": 1}),
+        ("one", {"value": 2}),
+        ("two", {"value": 1}),
+    ]
+    assert error.pending == [("three", "configure"), ("three", "configure")]
+    assert [name for name, _plugin in pm.list_name_plugin()] == [
+        "one",
+        "two",
+        "three",
+    ]
+    assert events == [("one", 1), ("one", 2), ("two", 1), ("two", 2)]
 
 
 def test_register_hookwrapper_not_a_generator_function(he_pm: PluginManager) -> None:
