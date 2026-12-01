@@ -249,6 +249,27 @@ class RouteBuildError(RouteError):
     """ The route could not be built. """
 
 
+class RouteMountError(RouteBuildError, ValueError):
+    """ A route could not be resolved below a mount point. """
+
+
+class RouteMountAmbiguousError(RouteMountError):
+    """ A mount point or route name resolves to more than one target. """
+
+
+def _normalize_mountpoint(prefix):
+    """ Normalize a mount prefix to the form used by SCRIPT_NAME. """
+    segments = [part for part in (prefix or '').split('/') if part]
+    return '/' + '/'.join(segments) + '/' if segments else '/'
+
+
+def _join_mountpoint(base, prefix):
+    """ Join two normalized mount prefixes without losing a trailing slash. """
+    segments = [part for part in (base or '').split('/') if part]
+    segments.extend(part for part in (prefix or '').split('/') if part)
+    return '/' + '/'.join(segments) + '/' if segments else '/'
+
+
 def _re_flatten(p):
     """ Turn all capturing groups in a regular expression pattern into
         non-capturing groups. """
@@ -478,6 +499,10 @@ class Route:
         self.app = app
         #: The path-rule string (e.g. ``/wiki/<page>``).
         self.rule = rule
+        #: The rule before any mount prefix was applied. Used for URL building.
+        self._local_rule = rule
+        #: Native mount chain entries (parent, child, prefix) from outer to inner.
+        self._mounts = []
         #: The HTTP method as a string (e.g. ``GET``).
         self.method = method
         #: The original callback with no plugins applied. Useful for introspection.
@@ -617,6 +642,10 @@ class Bottle:
             self.config['json.enable'] = False
 
         self._mounts = []
+        #: Mount points below this application: (prefix, name, child app).
+        self._mountpoint_registry = []
+        #: Mount points this application was mounted to: (parent, prefix, name).
+        self._mountpoint_parents = []
 
         #: A :class:`ResourceManager` for application files
         self.resources = ResourceManager()
@@ -683,8 +712,12 @@ class Bottle:
         path_depth = len(segments)
 
         def mountpoint_wrapper():
+            previous_base = request.environ.get('bottle.mount.base', _UNSET)
+            request.environ['bottle.mount.base'] = app
+            shifted = False
             try:
                 request.path_shift(path_depth)
+                shifted = True
                 rs = HTTPResponse([])
 
                 def start_response(status, headerlist, exc_info=None):
@@ -701,7 +734,12 @@ class Bottle:
                 rs.body = itertools.chain(rs.body, body) if rs.body else body
                 return rs
             finally:
-                request.path_shift(-path_depth)
+                if shifted:
+                    request.path_shift(-path_depth)
+                if previous_base is _UNSET:
+                    request.environ.pop('bottle.mount.base', None)
+                else:
+                    request.environ['bottle.mount.base'] = previous_base
 
         options.setdefault('skip', True)
         options.setdefault('method', 'PROXY')
@@ -733,6 +771,7 @@ class Bottle:
         app.config['_mount.app'] = self
         for route in app.routes:
             route.rule = prefix + route.rule.lstrip('/')
+            route._mounts.append((self, app, _normalize_mountpoint(prefix)))
             self.add_route(route)
 
     def mount(self, prefix, app, **options):
@@ -743,6 +782,8 @@ class Bottle:
 
             :param prefix: path prefix or `mount-point`.
             :param app: an instance of :class:`Bottle` or a WSGI application.
+            :param name: optional name used to resolve routes below this mount
+                         point (see :meth:`get_url`).
 
             Plugins from the parent application are not applied to the routes
             of the mounted child application. If you need plugins in the child
@@ -760,10 +801,21 @@ class Bottle:
         if not prefix.startswith('/'):
             raise ValueError("Prefix must start with '/'")
 
+        mount_name = options.pop('name', None)
+        if mount_name is None:
+            mount_name = options.pop('mount_name', None)
+        if mount_name is None and isinstance(options.get('mountpoint'), str):
+            mount_name = options.pop('mountpoint')
         if isinstance(app, Bottle):
-            return self._mount_app(prefix, app, **options)
+            result = self._mount_app(prefix, app, **options)
         else:
-            return self._mount_wsgi(prefix, app, **options)
+            result = self._mount_wsgi(prefix, app, **options)
+
+        mountpoint = _normalize_mountpoint(prefix)
+        self._mountpoint_registry.append((mountpoint, mount_name, app))
+        if isinstance(app, Bottle):
+            app._mountpoint_parents.append((self, mountpoint, mount_name))
+        return result
 
     def merge(self, routes):
         """ Merge the routes of another :class:`Bottle` application or a list of
@@ -831,11 +883,282 @@ class Bottle:
             from the URL. Raise :exc:`HTTPError` (404/405) on a non-match."""
         return self.router.match(environ)
 
+    def _local_named_route(self, routename):
+        """ Return the last route installed by this application itself. """
+        route = None
+        for candidate in self.routes:
+            if candidate.name == routename and candidate.app is self:
+                route = candidate
+        return route
+
+    def _build_route(self, route, **kargs):
+        """ Build a URL for a route without applying mount prefixes. """
+        rule = getattr(route, '_local_rule', route.rule)
+        return route.app.router.build(rule, **kargs)
+
+    def _find_named_route(self, routename, prefix='', seen=None):
+        """ Resolve a named route locally, then through mounted Bottle apps. """
+        route = self._local_named_route(routename)
+        if route is not None:
+            return route, prefix
+
+        seen = seen or set()
+        if id(self) in seen:
+            return None
+        seen.add(id(self))
+
+        results, keys = [], set()
+        for mountpoint, _name, child in self._mountpoint_registry:
+            if not isinstance(child, Bottle):
+                continue
+            found = child._find_named_route(routename,
+                                            _join_mountpoint(prefix, mountpoint),
+                                            seen.copy())
+            if found:
+                key = (id(found[0]), found[1])
+                if key not in keys:
+                    keys.add(key)
+                    results.append(found)
+
+        if len(results) == 1:
+            return results[0]
+        if len(results) > 1:
+            raise RouteMountAmbiguousError(
+                "Route %r is ambiguous below %r: %s" % (
+                    routename, prefix or '/',
+                    ', '.join('%s (%r)' % (repr(r), p)
+                              for r, p in results)))
+        return None
+
+    def _mount_candidates(self, target, base='', include_parents=True,
+                          seen=None):
+        """ Find mounted applications by mount name, path, app or route path. """
+        seen = seen or set()
+        if id(self) in seen:
+            return []
+        seen.add(id(self))
+
+        results, keys = [], set()
+
+        def add(app, prefix):
+            key = (id(app), _normalize_mountpoint(prefix))
+            if key not in keys:
+                keys.add(key)
+                results.append((app, _normalize_mountpoint(prefix)))
+
+        if isinstance(target, Bottle):
+            for mountpoint, _name, child in self._mountpoint_registry:
+                if child is target:
+                    add(child, _join_mountpoint(base, mountpoint))
+            return results
+
+        target = str(target)
+        is_path = target.startswith('/')
+        norm = _normalize_mountpoint(target) if is_path else None
+
+        def matches(name, mountpoint):
+            if is_path:
+                return mountpoint == norm
+            if name == target:
+                return True
+            return mountpoint.strip('/').split('/')[-1] == target
+
+        matched = False
+        for mountpoint, name, child in self._mountpoint_registry:
+            if matches(name, mountpoint):
+                add(child, _join_mountpoint(base, mountpoint))
+                matched = True
+
+        if include_parents:
+            for _parent, mountpoint, name in self._mountpoint_parents:
+                if matches(name, mountpoint):
+                    add(self, _join_mountpoint(base, mountpoint))
+                    matched = True
+
+        if matched:
+            return results
+        if is_path:
+            # A full mount path may address a mounted app below a parent mount.
+            for mountpoint, _name, child in self._mountpoint_registry:
+                if not isinstance(child, Bottle):
+                    continue
+                if norm.startswith(mountpoint) and len(norm) > len(mountpoint):
+                    rest = '/' + norm[len(mountpoint):].strip('/') + '/'
+                    if rest != '/':
+                        for app, prefix in child._mount_candidates(
+                                rest, _join_mountpoint(base, mountpoint),
+                                False, seen.copy()):
+                            add(app, prefix)
+            if include_parents:
+                for _parent, mountpoint, _name in self._mountpoint_parents:
+                    if norm.startswith(mountpoint) and len(norm) > len(mountpoint):
+                        rest = '/' + norm[len(mountpoint):].strip('/') + '/'
+                        if rest != '/':
+                            for app, prefix in self._mount_candidates(
+                                    rest, _join_mountpoint(base, mountpoint),
+                                    False, seen.copy()):
+                                add(app, prefix)
+        else:
+            # Mount names may also refer to nested mounts.
+            for mountpoint, _name, child in self._mountpoint_registry:
+                if not isinstance(child, Bottle):
+                    continue
+                for app, prefix in child._mount_candidates(
+                        target, _join_mountpoint(base, mountpoint), False,
+                        seen.copy()):
+                    add(app, prefix)
+
+        return results
+
+    def _resolve_mountpoint(self, target):
+        candidates = self._mount_candidates(target)
+        if not candidates and isinstance(target, str) and target.startswith('/'):
+            norm = _normalize_mountpoint(target)
+            candidates = [(self, path) for path in self._self_mount_paths()
+                          if path == norm]
+        if not candidates:
+            raise RouteMountError(
+                "No mount point matches %r below %r. Available mount points: %s"
+                % (target, '/', ', '.join(repr(p) for p, _n, _a
+                                          in self._mountpoint_registry) or 'none'))
+        if len(candidates) > 1:
+            raise RouteMountAmbiguousError(
+                "Mount point %r is ambiguous: %s" % (
+                    target,
+                    ', '.join('%r (%r)' % (app, prefix)
+                              for app, prefix in candidates)))
+        return candidates[0]
+
+    def _self_mount_paths(self, seen=None):
+        """ Return all full mount paths at which this application is installed. """
+        seen = seen or set()
+        if id(self) in seen:
+            return []
+        if not self._mountpoint_parents:
+            return ['']
+        seen.add(id(self))
+        paths, keys = [], set()
+        for parent, mountpoint, _name in self._mountpoint_parents:
+            for base in parent._self_mount_paths(seen.copy()):
+                path = _join_mountpoint(base, mountpoint)
+                if path not in keys:
+                    keys.add(path)
+                    paths.append(path)
+        return paths
+
+    def _request_environ(self):
+        try:
+            return request.environ
+        except RuntimeError:
+            return None
+
+    def _current_mountpoint(self, environ):
+        """ Return this app's mount prefix for the current request. """
+        if not environ:
+            return ''
+        chain = list(reversed(environ.get('bottle.mount.chain', ())))
+        base = environ.get('bottle.mount.base')
+        start = 0
+        for i, (_parent, child, _prefix) in enumerate(chain):
+            if child is base:
+                start = i + 1
+        prefix = ''
+        for _parent, child, mountpoint in chain[start:]:
+            prefix = _join_mountpoint(prefix, mountpoint)
+            if child is self:
+                return prefix
+        return ''
+
+    def get_route(self, routename, mountpoint=_UNSET):
+        """ Resolve a named route, optionally below an explicit mount point. """
+        if mountpoint is _UNSET:
+            found = self._find_named_route(routename)
+        else:
+            app, _prefix = self._resolve_mountpoint(mountpoint)
+            if not isinstance(app, Bottle):
+                raise RouteMountError(
+                    "Mount point %r does not contain a Bottle application "
+                    "with named routes." % (mountpoint,))
+            found = app._find_named_route(routename)
+            if not found:
+                raise RouteMountError(
+                    "No route named %r below mount point %r."
+                    % (routename, mountpoint))
+        if not found:
+            raise RouteBuildError("No route with that name.", routename)
+        return found[0]
+
     def get_url(self, routename, **kargs):
-        """ Return a string that matches a named route """
-        scriptname = request.environ.get('SCRIPT_NAME', '').strip('/') + '/'
-        location = self.router.build(routename, **kargs).lstrip('/')
-        return urljoin(urljoin('/', scriptname), location)
+        """ Return a string that matches a named route.
+
+            By default, names are resolved locally first and then through
+            mounted sub-applications. If an application is mounted more than
+            once, pass ``mountpoint`` to select one mount (e.g.
+            ``child.get_url('detail', mountpoint='/ops/')``). """
+        mountpoint = _UNSET
+        for key in ('mountpoint', '_mountpoint', 'mount', '_mount',
+                    'mount_path', '_mount_path', 'mountpath', '_mountpath',
+                    'mount_name', '_mount_name', 'mountname'):
+            if key in kargs:
+                if mountpoint is not _UNSET:
+                    raise TypeError("Multiple mount points specified.")
+                mountpoint = kargs.pop(key)
+
+        for key in ('app', '_app'):
+            if key in kargs:
+                value = kargs[key]
+                if isinstance(value, Bottle) or isinstance(value, str):
+                    kargs.pop(key)
+                    if mountpoint is not _UNSET:
+                        raise TypeError("Multiple mount points specified.")
+                    mountpoint = value
+
+        script_name = kargs.pop('script_name', _UNSET)
+        if script_name is _UNSET:
+            script_name = kargs.pop('_script_name', _UNSET)
+
+        environ = self._request_environ()
+        if mountpoint is not _UNSET:
+            app, prefix = self._resolve_mountpoint(mountpoint)
+            if not isinstance(app, Bottle):
+                raise RouteMountError(
+                    "Mount point %r does not contain a Bottle application "
+                    "with named routes." % (mountpoint,))
+            found = app._find_named_route(routename)
+            if not found:
+                raise RouteMountError(
+                    "No route named %r below mount point %r."
+                    % (routename, mountpoint))
+            route, subprefix = found
+            prefix = _join_mountpoint(prefix, subprefix)
+        else:
+            if environ is None:
+                raise RuntimeError("Request context not initialized.")
+            found = self._find_named_route(routename)
+            if found:
+                route, subprefix = found
+                prefix = _join_mountpoint(self._current_mountpoint(environ),
+                                          subprefix)
+            else:
+                route = None
+                prefix = self._current_mountpoint(environ)
+
+        if route is None:
+            location = self.router.build(routename, **kargs)
+        else:
+            location = prefix + self._build_route(route, **kargs).lstrip('/')
+
+        if script_name is _UNSET:
+            if mountpoint is _UNSET:
+                script_name = environ.get('SCRIPT_NAME', '') if environ else ''
+            else:
+                # Outside of a running request, an explicitly chosen mount
+                # point is already a complete path. Do not reuse a stale
+                # thread-local SCRIPT_NAME from an earlier request.
+                active = bool(environ and environ.get('bottle.mount.active'))
+                script_name = environ.get('SCRIPT_NAME', '') if active else ''
+        scriptname = str(script_name).strip('/') + '/'
+        return urljoin(urljoin('/', scriptname), location.lstrip('/'))
 
     def add_route(self, route):
         """ Add a route object, but do not change the :data:`Route.app`
@@ -948,36 +1271,57 @@ class Bottle:
         request.bind(environ)
         response.bind()
         out = None
+        previous_base = environ.get('bottle.mount.base', _UNSET)
+        previous_chain = environ.get('bottle.mount.chain', _UNSET)
+        previous_active = environ.get('bottle.mount.active', _UNSET)
+        if previous_base is _UNSET:
+            environ['bottle.mount.base'] = self
+        environ['bottle.mount.active'] = True
 
         try:
             try:
-                self.trigger_hook('before_request')
-                route, args = self.router.match(environ)
-                environ['route.handle'] = route
-                environ['bottle.route'] = route
-                environ['route.url_args'] = args
-                out = route.call(**args)
-            except HTTPResponse as E:
-                out = E
-            finally:
-                if isinstance(out, HTTPResponse):
-                    out.apply(response)
                 try:
-                    self.trigger_hook('after_request')
+                    self.trigger_hook('before_request')
+                    route, args = self.router.match(environ)
+                    environ['route.handle'] = route
+                    environ['bottle.route'] = route
+                    environ['route.url_args'] = args
+                    environ['bottle.mount.chain'] = tuple(route._mounts)
+                    out = route.call(**args)
                 except HTTPResponse as E:
                     out = E
-                    out.apply(response)
-        except (KeyboardInterrupt, SystemExit, MemoryError):
-            raise
-        except Exception as E:
-            _try_close(out)
-            if not self.catchall: raise
-            stacktrace = format_exc()
-            environ['wsgi.errors'].write(stacktrace)
-            environ['wsgi.errors'].flush()
-            environ['bottle.exc_info'] = sys.exc_info()
-            out = HTTPError(500, "Internal Server Error", E, stacktrace)
-            out.apply(response)
+                finally:
+                    if isinstance(out, HTTPResponse):
+                        out.apply(response)
+                    try:
+                        self.trigger_hook('after_request')
+                    except HTTPResponse as E:
+                        out = E
+                        out.apply(response)
+            except (KeyboardInterrupt, SystemExit, MemoryError):
+                raise
+            except Exception as E:
+                _try_close(out)
+                if not self.catchall: raise
+                stacktrace = format_exc()
+                environ['wsgi.errors'].write(stacktrace)
+                environ['wsgi.errors'].flush()
+                environ['bottle.exc_info'] = sys.exc_info()
+                out = HTTPError(500, "Internal Server Error", E, stacktrace)
+                out.apply(response)
+        finally:
+            if previous_base is _UNSET:
+                environ.pop('bottle.mount.base', None)
+            else:
+                environ['bottle.mount.base'] = previous_base
+            if previous_chain is _UNSET:
+                environ.pop('bottle.mount.chain', None)
+            else:
+                environ['bottle.mount.chain'] = previous_chain
+            if previous_active is _UNSET:
+                environ.pop('bottle.mount.active', None)
+            else:
+                environ['bottle.mount.active'] = previous_active
 
         return out
 
