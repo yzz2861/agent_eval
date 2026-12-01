@@ -44,6 +44,7 @@ from .retry import (
 )
 
 if t.TYPE_CHECKING:
+    from tenacity.iterator import AsyncRetryingIterator
     from tenacity.retry import RetryBaseT as SyncRetryBaseT
     from tenacity.stop import StopBaseT
     from tenacity.wait import WaitBaseT
@@ -239,8 +240,11 @@ class AsyncRetrying(BaseRetrying):
         return t.cast("_RetryDecorated[P, R]", async_wrapped)
 
 
+from tenacity.iterator import AsyncRetryingIterator  # noqa: E402
+
 __all__ = [
     "AsyncRetrying",
+    "AsyncRetryingIterator",
     "WrappedFn",
     "retry_all",
     "retry_any",

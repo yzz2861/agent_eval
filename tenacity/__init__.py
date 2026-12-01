@@ -562,6 +562,12 @@ class Retrying(BaseRetrying):
                 return do  # type: ignore[no-any-return]
 
 
+from tenacity.iterator import (  # noqa: E402
+    AsyncRetryingIterator,
+    RetryingIterator,
+)
+
+
 class Future(futures.Future[t.Any]):
     """Encapsulates a (future or past) attempted call to a target function."""
 
@@ -816,6 +822,7 @@ if _has_tornado():
 __all__ = [
     "NO_RESULT",
     "AsyncRetrying",
+    "AsyncRetryingIterator",
     "AttemptManager",
     "BaseAction",
     "BaseRetrying",
@@ -826,6 +833,7 @@ __all__ = [
     "RetryCallState",
     "RetryError",
     "Retrying",
+    "RetryingIterator",
     "TryAgain",
     "WrappedFn",
     "after_log",

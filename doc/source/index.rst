@@ -745,6 +745,55 @@ generator with ``@retry`` will not retry on exceptions raised during iteration
 — the decorator wraps the function call itself, which for generators simply
 returns a generator object without executing any of the body.
 
+Use an explicit retryable iterator when a source emits batches and a later
+``next()`` can fail. The application supplies a zero-argument factory that
+rebuilds a fresh source from its own business position. Tenacity only remembers
+that an item was successfully yielded; it does not inspect batch identities, so
+the factory must position the replacement source after every delivered batch.
+
+.. code-block:: python
+
+    from tenacity import Retrying, RetryingIterator, retry_if_exception_type, stop_after_attempt
+
+    delivered_batches = []
+
+    def batches_from_business_position():
+        # Recreate the request or cursor from delivered_batches. A failed
+        # attempt that did not yield must not be recorded as delivered.
+        start_after = delivered_batches[-1].id if delivered_batches else None
+        return api.batches(after=start_after)
+
+    batches = RetryingIterator(
+        Retrying(
+            stop=stop_after_attempt(3),
+            retry=retry_if_exception_type(NetworkError),
+        ),
+        batches_from_business_position,
+    )
+    for batch in batches:
+        delivered_batches.append(batch)
+        process(batch)
+
+Ordinary exceptions from source construction or ``next()`` follow the retry
+policy. ``StopIteration`` ends iteration without a retry, and ``close()``
+closes the active source and permanently ends the adapter.
+
+The async equivalent is ``AsyncRetryingIterator``. Cancellation propagates
+immediately: it is not treated as a retryable exception and never starts a
+replacement source. Reconstruction remains the factory's responsibility on a
+subsequent explicit request.
+
+.. code-block:: python
+
+    from tenacity import AsyncRetrying, AsyncRetryingIterator
+
+    batches = AsyncRetryingIterator(
+        AsyncRetrying(stop=stop_after_attempt(3)),
+        batches_from_business_position,
+    )
+    async for batch in batches:
+        await process(batch)
+
 Also note that generators passed *as arguments* to a retried function will be
 exhausted after the first attempt and will not be rewound automatically on
 retry. If you need to pass a generator as an argument, consider passing a

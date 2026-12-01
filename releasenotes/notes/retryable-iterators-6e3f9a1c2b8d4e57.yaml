@@ -1,0 +1,11 @@
+---
+features:
+  - |
+    Add ``RetryingIterator`` and ``AsyncRetryingIterator`` for retrying source
+    construction and individual iterator reads. Application-provided factories
+    rebuild each source at the caller's business position, while successfully
+    yielded items are never replayed by the adapters.
+  - |
+    Treat normal exhaustion and explicit generator closure as terminal events
+    rather than retryable failures. Async cancellation is propagated without
+    rebuilding the source.
