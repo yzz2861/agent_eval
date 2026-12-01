@@ -1,0 +1,67 @@
+---
+name: CodSpeed Benchmarks
+
+on:
+  push:
+    # Baseline performance to compare against in PRs.
+    branches: [main]
+    paths: &codspeed_paths
+      - src/**.py
+      - benchmarks/**
+      - codspeed.yml
+      - .github/workflows/codspeed.yml
+  pull_request:
+    paths: *codspeed_paths
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: "1"
+
+permissions: {}
+
+jobs:
+  codspeed:
+    name: Run CodSpeed benchmarks
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+           persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version-file: .python-version-default
+      - uses: hynek/setup-cached-uv@v2.6.0
+
+      - name: Run CodSpeed benchmarks
+        uses: CodSpeedHQ/action@v5.8.0
+        with:
+          mode: simulation
+          run: >
+            uv run --only-group tox
+            tox run -e codspeed
+
+  imports:
+    name: Measure import times
+    runs-on: codspeed-macro
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version-file: .python-version-default
+      - uses: hynek/setup-cached-uv@v2.6.0
+
+      - name: Install attrs
+        run: uv pip install --system --compile-bytecode .
+
+      - name: Run import benchmarks
+        uses: CodSpeedHQ/action@v5.8.0
+        with:
+          mode: walltime
