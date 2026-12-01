@@ -11,6 +11,7 @@ from collections import OrderedDict
 import copy
 from functools import partial, reduce
 import inspect
+import itertools
 import logging
 
 try:
@@ -30,6 +31,19 @@ from ..core import State, Machine, Transition, Event, listify, MachineError, Eve
 
 _LOGGER = logging.getLogger(__name__)
 _LOGGER.addHandler(logging.NullHandler())
+
+
+class StateMigrationError(MachineError, ValueError):
+    """Raised when a hierarchical state migration cannot be applied atomically.
+
+    Migrations are applied all-or-nothing.  When a leaf state or a pending
+    event cannot be mapped, or when mapped states would violate the exclusive
+    semantics of their new parent, the original machine definition is kept.
+    """
+
+
+# Short alias for callers which prefer the more explicit name.
+MigrationError = StateMigrationError
 
 
 # converts a hierarchical tree into a list of current states
@@ -66,6 +80,39 @@ def resolve_order(state_tree):
             break
         prefix, state_tree = queue.pop(0)
     return reversed(res)
+
+
+def _state_tree_paths(state_tree, prefix=None):
+    """Return all active leaf paths of a state tree."""
+    prefix = prefix or []
+    paths = []
+    for name, children in state_tree.items():
+        path = prefix + [name]
+        if children:
+            paths.extend(_state_tree_paths(children, path))
+        else:
+            paths.append(path)
+    return paths
+
+
+def _state_tree_value(state_tree, machine, prefix=None):
+    """Convert a state tree into the canonical nested model representation."""
+    prefix = prefix or []
+    values = []
+    for name, children in state_tree.items():
+        path = prefix + [name]
+        if children:
+            values.append(_state_tree_value(children, machine, path))
+        else:
+            values.append(machine._set_state(machine.state_cls.separator.join(path)))
+    if not values:
+        return machine._set_state(machine.state_cls.separator.join(prefix))
+    return values if len(values) > 1 else values[0]
+
+
+def _is_parallel_state(state):
+    """A NestedState is parallel when its initial value declares multiple regions."""
+    return isinstance(getattr(state, 'initial', None), (list, tuple))
 
 
 class FunctionWrapper(object):
@@ -407,6 +454,7 @@ class HierarchicalMachine(Machine):
         self.prefix_path = []
         self.scoped = self
         self._next_scope = None
+        self._migration_event_map = {}
         super(HierarchicalMachine, self).__init__(
             model=model, states=states, initial=initial, transitions=transitions,
             send_event=send_event, auto_transitions=auto_transitions,
@@ -760,6 +808,7 @@ class HierarchicalMachine(Machine):
                 delattr(model, trigger)
 
     def _can_trigger(self, model, trigger, *args, **kwargs):
+        trigger = self._migration_event_map.get(trigger, trigger)
         state_tree = self.build_state_tree(getattr(model, self.model_attribute), self.state_cls.separator)
         ordered_states = resolve_order(state_tree)
         with self():
@@ -864,6 +913,553 @@ class HierarchicalMachine(Machine):
         for mod in models:
             setattr(mod, self.model_attribute, values if len(values) > 1 else values[0])
 
+    def migrate(self, states=None, transitions=None, initial=None, state_map=None,
+                event_map=None, model=None, models=None, source=None, **kwargs):
+        """Atomically move models to a new version of this machine definition.
+
+        The caller supplies the new state/transition definition and maps every
+        currently active leaf state to a state of the new definition.  Pending
+        events can be mapped as well; their old names remain usable after the
+        migration and are resolved when the queue is processed.
+
+        If a leaf state or pending event is unmapped, or if two mapped leaves
+        would occupy mutually exclusive branches, the migration raises
+        :class:`StateMigrationError` and the machine is left untouched.
+
+        Enter callbacks of states which continue to be active are NOT replayed.
+        New parallel regions and initial states created by the new definition
+        are initialized according to the new definition instead.
+
+        Args:
+            states: New state definition (or a :class:`HierarchicalMachine`
+                whose definition should be used).
+            transitions: New transitions for the definition.
+            initial: New initial state used for root-level initialization.
+            state_map (dict): Mapping of old leaf state names to new state
+                names.  A mapping for a parent path is applied as a prefix
+                mapping as a convenience.
+            event_map (dict): Mapping of old (potentially queued) event names
+                to names in the new definition.
+            model / models: Models to migrate.  By default all attached models
+                are migrated.
+            source: Alternatively pass the new definition as a machine instance.
+            **kwargs: ``version`` is stored as ``definition_version``;
+                ``initialize``/``run_callbacks`` control initialization of new
+                regions; ``auto_transitions`` overrides the new definition's
+                auto transition setting.
+        Returns:
+            HierarchicalMachine: self, to allow chaining.
+        """
+        for alias in ('state_mapping', 'state_mappings', 'state_translation', 'state_translations',
+                      'states_map',
+                      'leaf_map', 'leaf_state_map'):
+            if state_map is None and alias in kwargs:
+                state_map = kwargs.pop(alias)
+        for alias in ('event_mapping', 'event_mappings', 'event_translation', 'event_translations',
+                      'pending_events',
+                      'pending_event_map', 'trigger_map'):
+            if event_map is None and alias in kwargs:
+                event_map = kwargs.pop(alias)
+        if source is None and 'new_machine' in kwargs:
+            source = kwargs.pop('new_machine')
+        if states is None and 'definition' in kwargs:
+            states = kwargs.pop('definition')
+        if states is None and 'new_states' in kwargs:
+            states = kwargs.pop('new_states')
+        if transitions is None and 'new_transitions' in kwargs:
+            transitions = kwargs.pop('new_transitions')
+        version = kwargs.pop('version', None)
+        run_callbacks = kwargs.pop('initialize', kwargs.pop('run_callbacks', True))
+        auto_transitions = kwargs.pop('auto_transitions', None)
+
+        if state_map is None and isinstance(transitions, dict) \
+                and not any(key in transitions for key in ('trigger', 'source', 'dest')):
+            state_map, transitions = transitions, None
+        if event_map is None and isinstance(initial, dict) \
+                and all(isinstance(value, string_types) or value is None for value in initial.values()):
+            event_map, initial = initial, None
+
+        if source is None and isinstance(states, HierarchicalMachine):
+            source, states, transitions = states, None, None
+        elif source is None and isinstance(transitions, HierarchicalMachine) \
+                and not self._looks_like_state_definition(states):
+            model, source, states, transitions = states, transitions, None, None
+        elif source is None and states is not None \
+                and not self._looks_like_state_definition(states) \
+                and self._looks_like_state_definition(transitions):
+            model, states, transitions = states, transitions, None
+        elif source is None and states is not None and not self._looks_like_state_definition(states) \
+                and transitions is None:
+            model, states = states, None
+
+        if source is not None and not isinstance(source, HierarchicalMachine):
+            raise StateMigrationError("Migration source must be a HierarchicalMachine instance.")
+
+        if source is not None:
+            state_defs, trans_defs, defined_initial, defined_auto = self._migration_definition(source)
+            if initial is None:
+                initial = defined_initial
+            if auto_transitions is None:
+                auto_transitions = defined_auto
+        elif states is None:
+            state_defs, trans_defs, defined_initial, defined_auto = self._migration_definition(self)
+            if initial is None:
+                initial = defined_initial
+            if auto_transitions is None:
+                auto_transitions = defined_auto
+        else:
+            state_defs = states
+            trans_defs = transitions
+            defined_auto = self.auto_transitions if auto_transitions is None else auto_transitions
+
+        if auto_transitions is None:
+            auto_transitions = self.auto_transitions
+        if state_map is None:
+            state_map = {}
+        if event_map is None:
+            event_map = {}
+        if not isinstance(state_map, dict):
+            raise StateMigrationError("state_map must be a dictionary.")
+        if not isinstance(event_map, dict):
+            raise StateMigrationError("event_map must be a dictionary.")
+
+        try:
+            candidate = HierarchicalMachine(
+                model=None,
+                states=state_defs, transitions=trans_defs, initial=initial,
+                auto_transitions=auto_transitions,
+                ignore_invalid_triggers=self.ignore_invalid_triggers,
+                model_attribute=self.model_attribute, queued=False, name='migration-candidate')
+        except BaseException as err:
+            raise StateMigrationError("Could not build the new machine definition: %s" % err)
+
+        target_models = listify(models if models is not None else (model if model is not None
+                                                                   else self.models))
+        for mod in target_models:
+            if mod not in self.models:
+                raise StateMigrationError("Model %r is not attached to this machine." % (mod,))
+            if not hasattr(mod, self.model_attribute):
+                raise StateMigrationError("Model %r has no state attribute '%s'."
+                                          % (mod, self.model_attribute))
+
+        normalized_map = self._migration_normalize_state_map(state_map)
+        order = self._migration_state_order(candidate)
+        model_targets = []
+        scope_map = {}
+        for mod in target_models:
+            old_tree = self.build_state_tree(listify(getattr(mod, self.model_attribute)),
+                                             self.state_cls.separator)
+            old_leaves = [tuple(path) for path in _state_tree_paths(old_tree)]
+            targets, direct, continued, created = self._migration_resolve_targets(
+                candidate, old_leaves, normalized_map, scope_map)
+            self._migration_check_conflicts(candidate, targets)
+            model_targets.append((mod, targets, direct, continued, created))
+
+        pending_events = self._migration_pending_events()
+        for trigger in pending_events:
+            mapped = event_map.get(trigger)
+            target_trigger = mapped if mapped is not None else trigger
+            if not candidate.has_trigger(target_trigger):
+                raise StateMigrationError(
+                    "Pending event '%s' has no transition in the new definition and was not mapped."
+                    % trigger)
+        for old_trigger, new_trigger in event_map.items():
+            if new_trigger is not None and not candidate.has_trigger(new_trigger):
+                raise StateMigrationError(
+                    "Event '%s' is mapped to unknown event '%s'." % (old_trigger, new_trigger))
+
+        old_states = self.states
+        old_events = self.events
+        old_initial = self._initial
+        old_auto_transitions = self.auto_transitions
+        old_event_map = self._migration_event_map
+        old_version = getattr(self, 'definition_version', None)
+        old_stack = list(self._stack)
+        old_queue = list(self._transition_queue)
+        old_model_states = [(mod, copy.deepcopy(getattr(mod, self.model_attribute)))
+                            for mod in self.models]
+
+        try:
+            for mod in self.models:
+                self._migration_unbind_model(mod)
+
+            self.states = OrderedDict()
+            self.events = OrderedDict()
+            self._initial = None
+            self._stack = []
+            self.prefix_path = []
+            self.scoped = self
+            self._next_scope = None
+            self.auto_transitions = auto_transitions
+            self.add_states(state_defs)
+            if initial is not None:
+                self.initial = initial
+            if trans_defs:
+                self.add_transitions(trans_defs)
+
+            self._migration_event_map = dict(event_map)
+            for mod in self.models:
+                self._migration_bind_base_methods(mod)
+            for old_trigger in event_map:
+                for mod in self.models:
+                    self._checked_assignment(mod, old_trigger,
+                                             partial(self.trigger_event, mod, old_trigger))
+                    self._checked_assignment(mod, 'may_%s' % old_trigger,
+                                             partial(self._can_trigger, mod, old_trigger))
+
+            for mod, targets, _, _, _ in model_targets:
+                self._migration_apply_model_state(mod, targets, order)
+            if run_callbacks:
+                for mod, _, _, continued, created in model_targets:
+                    self._migration_initialize_created(mod, continued, created, order)
+            if version is not None:
+                self.definition_version = version
+            self._migration_restore_scope(old_stack, scope_map)
+        except BaseException:
+            for mod in self.models:
+                self._migration_unbind_model(mod)
+            self.states = old_states
+            self.events = old_events
+            self._initial = old_initial
+            self.auto_transitions = old_auto_transitions
+            self._migration_event_map = old_event_map
+            self._stack = old_stack
+            self._transition_queue.clear()
+            self._transition_queue.extend(old_queue)
+            if old_stack:
+                self.scoped, self.states, self.events, self.prefix_path = old_stack[-1]
+            else:
+                self.prefix_path = []
+                self.scoped = self
+            self._next_scope = None
+            for mod in self.models:
+                self._migration_bind_definition_methods(mod)
+            for mod, state in old_model_states:
+                setattr(mod, self.model_attribute, state)
+            if old_version is None:
+                self.__dict__.pop('definition_version', None)
+            else:
+                self.definition_version = old_version
+            raise
+        return self
+
+    def migrate_model(self, model, *args, **kwargs):
+        """Convenience wrapper for :meth:`migrate` with an explicit model."""
+        kwargs['model'] = model
+        return self.migrate(*args, **kwargs)
+
+    def migrate_definition(self, *args, **kwargs):
+        """Convenience alias for :meth:`migrate`."""
+        return self.migrate(*args, **kwargs)
+
+    @staticmethod
+    def _looks_like_state_definition(value):
+        return isinstance(value, (string_types, list, tuple, dict, Enum, State))
+
+    @staticmethod
+    def _migration_definition(machine):
+        """Serialize a hierarchical machine definition into add_states/add_transitions configs."""
+        def transitions_of(events):
+            result = []
+            for trigger, event in events.items():
+                if machine.auto_transitions and trigger.startswith('to_'):
+                    continue
+                for trans in itertools.chain(*event.transitions.values()):
+                    conditions = [cond.func for cond in trans.conditions if cond.target]
+                    unless = [cond.func for cond in trans.conditions if not cond.target]
+                    result.append({
+                        'trigger': trigger,
+                        'source': trans.source,
+                        'dest': trans.dest,
+                        'conditions': conditions,
+                        'unless': unless,
+                        'prepare': list(trans.prepare),
+                        'before': list(trans.before),
+                        'after': list(trans.after)})
+            return result
+
+        def state_of(state):
+            config = {'name': state.name, 'final': state.final,
+                      'ignore_invalid_triggers': state.ignore_invalid_triggers}
+            if state.on_enter:
+                config['on_enter'] = list(state.on_enter)
+            if state.on_exit:
+                config['on_exit'] = list(state.on_exit)
+            if state.initial is not None:
+                config['initial'] = state.initial
+            if getattr(state, 'on_final', None):
+                config['on_final'] = list(state.on_final)
+            children = [state_of(child) for child in state.states.values()]
+            if children:
+                config['children'] = children
+            state_transitions = transitions_of(state.events)
+            if state_transitions:
+                config['transitions'] = state_transitions
+            return config
+
+        return ([state_of(state) for state in machine.states.values()],
+                transitions_of(machine.events), machine._initial, machine.auto_transitions)
+
+    def _migration_normalize_state_map(self, state_map):
+        normalized = {}
+        separator = self.state_cls.separator
+        for key, value in state_map.items():
+            if isinstance(key, string_types):
+                key_path = key.split(separator)
+            elif isinstance(key, Enum):
+                key_path = self._get_enum_path(key)
+            elif isinstance(key, State):
+                key_path = self._get_state_path(key) or [key.name]
+            else:
+                key_path = list(key)
+            normalized[tuple(key_path)] = value
+            normalized[separator.join(key_path)] = value
+        return normalized
+
+    def _migration_lookup(self, path, state_map):
+        separator = self.state_cls.separator
+        if tuple(path) in state_map:
+            return state_map[tuple(path)]
+        key = separator.join(path)
+        if key in state_map:
+            return state_map[key]
+        for index in range(len(path) - 1, 0, -1):
+            prefix = path[:index]
+            if tuple(prefix) in state_map or separator.join(prefix) in state_map:
+                mapped = state_map.get(tuple(prefix), state_map.get(separator.join(prefix)))
+                if mapped is None:
+                    return None
+                mapped_path = self._migration_path(None, mapped)
+                return mapped_path + list(path[index:])
+        return None
+
+    def _migration_path(self, machine, value):
+        machine = machine or self
+        separator = self.state_cls.separator
+        if isinstance(value, Enum):
+            return machine._get_enum_path(value)
+        if isinstance(value, State):
+            path = machine._get_state_path(value) if hasattr(machine, '_get_state_path') else []
+            return path or [value.name]
+        if isinstance(value, string_types):
+            return value.split(separator)
+        if isinstance(value, (list, tuple)):
+            path = []
+            for item in value:
+                if isinstance(item, (list, tuple)):
+                    path.extend(self._migration_path(machine, item))
+                else:
+                    path.append(item.name if hasattr(item, 'name') else item)
+            return path
+        raise StateMigrationError("Cannot interpret state mapping value %r." % (value,))
+
+    def _migration_expand(self, machine, path):
+        state = machine.get_state(path)
+        children = getattr(state, 'states', None)
+        initial = getattr(state, 'initial', None)
+        if children and initial is not None:
+            leaves = []
+            for child in listify(initial):
+                child_name = child.name if hasattr(child, 'name') else child
+                leaves.extend(self._migration_expand(machine, path + [child_name]))
+            return leaves
+        return [list(path)]
+
+    def _migration_resolve_targets(self, candidate, old_leaves, state_map, scope_map=None):
+        all_leaves = set()
+        direct = set()
+        continued = set()
+        expanded = []
+        for old_path in old_leaves:
+            mapped = self._migration_lookup(old_path, state_map)
+            if mapped is None:
+                raise StateMigrationError(
+                    "No migration mapping for active leaf state '%s'."
+                    % self.state_cls.separator.join(old_path))
+            target = self._migration_path(candidate, mapped)
+            if not target:
+                raise StateMigrationError("Migration target for '%s' is empty."
+                                          % self.state_cls.separator.join(old_path))
+            try:
+                candidate.get_state(target)
+            except ValueError:
+                raise StateMigrationError(
+                    "Migration target '%s' is not defined in the new machine."
+                    % self.state_cls.separator.join(target))
+            leaves = self._migration_expand(candidate, target)
+            target_state = candidate.get_state(target)
+            is_leaf = not getattr(target_state, 'states', None) or target_state.initial is None
+            expanded.append((target, leaves, is_leaf))
+            if scope_map is not None:
+                for index in range(1, len(old_path) + 1):
+                    if index <= len(target):
+                        scope_map.setdefault(tuple(old_path[:index]), tuple(target[:index]))
+            for index in range(1, len(target) + 1):
+                continued.add(tuple(target[:index]))
+        for _, leaves, is_leaf in expanded:
+            for leaf in leaves:
+                all_leaves.add(tuple(leaf))
+            if is_leaf and len(leaves) == 1:
+                direct.add(tuple(leaves[0]))
+
+        created = set(all_leaves) - direct
+        queue = list(all_leaves)
+        seen_parallel = set()
+        while queue:
+            leaf = queue.pop(0)
+            for index in range(1, len(leaf) + 1):
+                parent_path = leaf[:index]
+                parent = candidate.get_state(list(parent_path))
+                if not _is_parallel_state(parent) or parent_path in seen_parallel:
+                    continue
+                seen_parallel.add(parent_path)
+                branches = listify(parent.initial) if parent.initial is not None else list(parent.states)
+                for branch in branches:
+                    branch_name = branch.name if hasattr(branch, 'name') else branch
+                    branch_path = tuple(parent_path) + (branch_name,)
+                    if any(active[:len(branch_path)] == branch_path for active in all_leaves):
+                        continue
+                    for new_leaf in self._migration_expand(candidate, list(branch_path)):
+                        new_leaf = tuple(new_leaf)
+                        if new_leaf not in all_leaves:
+                            all_leaves.add(new_leaf)
+                            created.add(new_leaf)
+                            queue.append(new_leaf)
+
+        targets = sorted(all_leaves, key=lambda path: (len(path), path))
+        return targets, direct, continued, created
+
+    def _migration_check_conflicts(self, candidate, targets):
+        seen = set()
+        for path in targets:
+            if path in seen:
+                raise StateMigrationError(
+                    "Several active leaves were mapped to the same state '%s'."
+                    % self.state_cls.separator.join(path))
+            seen.add(path)
+        for index, left in enumerate(targets):
+            for right in targets[index + 1:]:
+                common = []
+                for left_part, right_part in zip(left, right):
+                    if left_part != right_part:
+                        break
+                    common.append(left_part)
+                if len(common) == len(left) or len(common) == len(right):
+                    parent_path = left if len(left) < len(right) else right
+                    parent = candidate.get_state(list(parent_path))
+                    if not _is_parallel_state(parent):
+                        raise StateMigrationError(
+                            "Mapped states '%s' and '%s' overlap in an exclusive branch."
+                            % (self.state_cls.separator.join(left),
+                               self.state_cls.separator.join(right)))
+                elif common:
+                    parent = candidate.get_state(common)
+                    if not _is_parallel_state(parent):
+                        raise StateMigrationError(
+                            "Mapped states '%s' and '%s' are mutually exclusive in '%s'."
+                            % (self.state_cls.separator.join(left),
+                               self.state_cls.separator.join(right),
+                               self.state_cls.separator.join(common)))
+                else:
+                    raise StateMigrationError(
+                        "Mapped states '%s' and '%s' occupy different root states."
+                        % (self.state_cls.separator.join(left),
+                           self.state_cls.separator.join(right)))
+
+    def _migration_pending_events(self):
+        pending = []
+        entries = list(self._transition_queue)
+        # The first entry is the transition currently being processed.
+        for entry in entries[1:] if entries else []:
+            if isinstance(entry, partial) and len(entry.args) > 1 \
+                    and entry.func == self._trigger_event:
+                pending.append(entry.args[1])
+        return pending
+
+    @staticmethod
+    def _migration_state_order(candidate):
+        separator = candidate.state_cls.separator
+        return {tuple(name.split(separator)): index
+                for index, name in enumerate(candidate.get_nested_state_names())}
+
+    def _migration_apply_model_state(self, model, targets, order):
+        separator = self.state_cls.separator
+        state_names = [separator.join(path) for path in
+                       sorted(targets, key=lambda path: order.get(path, len(order)))]
+        tree = self.build_state_tree(state_names, separator)
+        setattr(model, self.model_attribute, _state_tree_value(tree, self))
+
+    def _migration_initialize_created(self, model, continued, created, order):
+        paths = set()
+        for leaf in created:
+            for index in range(1, len(leaf) + 1):
+                path = leaf[:index]
+                if path not in continued:
+                    paths.add(path)
+        event_data = NestedEventData(None, None, self, model, (), {})
+        for path in sorted(paths, key=lambda item: (len(item), order.get(item, len(order)))):
+            state = self.get_state(list(path))
+            event_data.state = state
+            state.scoped_enter(event_data, list(path[:-1]))
+
+    def _migration_is_own_binding(self, value, seen=None):
+        seen = seen or set()
+        if id(value) in seen:
+            return False
+        seen.add(id(value))
+        if isinstance(value, FunctionWrapper):
+            if self._migration_is_own_binding(value._func, seen):
+                return True
+            return any(self._migration_is_own_binding(item, seen)
+                       for name, item in vars(value).items() if name != '_func')
+        if isinstance(value, partial):
+            return self._migration_is_own_binding(value.func, seen)
+        owner = getattr(value, '__self__', None)
+        if owner is self:
+            return True
+        return getattr(owner, 'machine', None) is self
+
+    def _migration_unbind_model(self, model):
+        for name, value in list(vars(model).items()):
+            if self._migration_is_own_binding(value):
+                try:
+                    delattr(model, name)
+                except AttributeError:  # pragma: no cover - slots/custom descriptors
+                    pass
+
+    def _migration_bind_base_methods(self, model):
+        self._checked_assignment(model, 'trigger', partial(self._get_trigger, model))
+        self._checked_assignment(model, 'may_trigger', partial(self._can_trigger, model))
+
+    def _migration_bind_definition_methods(self, model):
+        self._migration_bind_base_methods(model)
+        for trigger in self.events:
+            self._add_trigger_to_model(trigger, model)
+        for state in self.states.values():
+            self._add_model_to_state(state, model)
+
+    def _migration_restore_scope(self, old_stack, scope_map=None):
+        """Rebind active ``with machine(scope)`` frames to the new definition."""
+        scope_map = scope_map or {}
+        new_stack = []
+        for old_scope, _, _, path in old_stack:
+            if old_scope is self or not path:
+                new_stack.append((self, self.states, self.events, []))
+                continue
+            new_path = list(scope_map.get(tuple(path), path))
+            try:
+                scope = self.get_state(new_path)
+            except ValueError:
+                scope = self
+                new_path = []
+            new_stack.append((scope, scope.states, scope.events, new_path))
+        self._stack = new_stack
+        if new_stack:
+            self.scoped, self.states, self.events, self.prefix_path = new_stack[-1]
+        else:
+            self.scoped = self
+            self.prefix_path = []
+
     def to_state(self, model, state_name, *args, **kwargs):
         """Helper function to add go to states in case a custom state separator is used.
         Args:
@@ -902,12 +1498,14 @@ class HierarchicalMachine(Machine):
                           is not True. Note that a transition which is not executed due to conditions
                           is still considered valid.
         """
+        trigger = self._migration_event_map.get(trigger, trigger)
         event_data = NestedEventData(state=None, event=None, machine=self, model=model, args=args, kwargs=kwargs)
         event_data.result = None
 
         return self._process(partial(self._trigger_event, event_data, trigger))
 
     def _trigger_event(self, event_data, trigger):
+        trigger = self._migration_event_map.get(trigger, trigger)
         try:
             with self():
                 res = self._trigger_event_nested(event_data, trigger, None)

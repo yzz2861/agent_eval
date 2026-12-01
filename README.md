@@ -1595,6 +1595,30 @@ While you can reference substates as done in `['go', '2_z', '2_x']` you cannot r
 When a parent state is exited, its children will also be exited.
 In addition to the processing order of transitions known from `Machine` where transitions are considered in the order they were added, `HierarchicalMachine` considers hierarchy as well.
 Transitions defined in substates will be evaluated first (e.g. `C_1_a` is left before `C_2_z`) and transitions defined with wildcard `*` will (for now) only add transitions to root states (in this example `A`, `B`, `C`)
+
+#### Migrating state definitions
+
+When a persisted model is migrated to a new version of an HSM definition, `HierarchicalMachine.migrate` can remap the currently active leaves in one atomic step.
+Every active leaf must be present in `state_map`; mapped leaves keep their state without replaying their `on_enter` callbacks. If a mapping is missing or maps two leaves into the same exclusive branch, `MigrationError` is raised and the original machine and model state are kept.
+New parallel regions required by the new definition are initialized from their own `initial` states. Pending events can be redirected with `event_map`; an event that was already queued under its old name is resolved against the new definition when it leaves the queue.
+
+```python
+from transitions.extensions.nesting import HierarchicalMachine, MigrationError
+
+try:
+    machine.migrate(
+        states=new_states,
+        transitions=new_transitions,
+        initial='factory',
+        state_map={'factory_collect_running': 'factory_intake_receiving',
+                   'factory_clean_washing': 'factory_purify_washing'},
+        event_map={'finish_clean': 'finish_purify'},
+        version='2.0')
+except MigrationError:
+    # the old definition, state and queue are still intact
+    pass
+```
+
 Starting with _0.8.0_ nested states can be added directly and will issue the creation of parent states on-the-fly:
 
 ```python

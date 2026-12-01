@@ -8,7 +8,7 @@ and made easier to access with a convenience factory.
 """
 
 from .diagrams import GraphMachine, HierarchicalGraphMachine
-from .nesting import HierarchicalMachine
+from .nesting import HierarchicalMachine, MigrationError, StateMigrationError
 from .locking import LockedMachine
 
 from .factory import MachineFactory, LockedHierarchicalGraphMachine
