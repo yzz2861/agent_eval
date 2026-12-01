@@ -11,10 +11,80 @@
 from collections.abc import Generator
 from typing import IO, Any
 
-from sqlparse import cli, engine, filters, formatter, sql, tokens
+from sqlparse import (
+    cli,
+    engine,
+    filters,
+    formatter,
+    identifier_quotes,
+    sql,
+    tokens,
+)
+from sqlparse.identifier_quotes import (
+    AmbiguousQuote,
+    Change,
+    ConversionResult,
+    IdentifierQuoteChange,
+    QuoteChange,
+    QuoteConversionResult,
+    QuoteRewriteResult,
+    apply_changes,
+    convert_identifier_quotes,
+    convert_identifier_quotes_batch,
+    convert_identifier_quotes_with_changes,
+    convert_quotes,
+    convert_to_sqlite_quotes,
+    invert_changes,
+    normalize_identifier_quotes,
+    normalize_identifier_quotes_batch,
+    normalize_identifier_quotes_with_changes,
+    normalize_quotes,
+    normalize_sqlite_quotes,
+    quote_identifiers,
+    revert_changes,
+    rewrite_identifier_quotes,
+    rewrite_identifier_quotes_batch,
+    rewrite_identifier_quotes_with_changes,
+    rewrite_sqlite_identifier_quotes,
+    sqlite_identifier_quotes,
+)
 
 __version__ = "0.6.1"
-__all__ = ["cli", "engine", "filters", "formatter", "sql", "tokens"]
+__all__ = [
+    "AmbiguousQuote",
+    "Change",
+    "ConversionResult",
+    "IdentifierQuoteChange",
+    "QuoteChange",
+    "QuoteConversionResult",
+    "QuoteRewriteResult",
+    "apply_changes",
+    "cli",
+    "convert_identifier_quotes",
+    "convert_identifier_quotes_batch",
+    "convert_identifier_quotes_with_changes",
+    "convert_quotes",
+    "convert_to_sqlite_quotes",
+    "engine",
+    "filters",
+    "formatter",
+    "identifier_quotes",
+    "invert_changes",
+    "normalize_identifier_quotes",
+    "normalize_identifier_quotes_batch",
+    "normalize_identifier_quotes_with_changes",
+    "normalize_quotes",
+    "normalize_sqlite_quotes",
+    "quote_identifiers",
+    "revert_changes",
+    "rewrite_identifier_quotes",
+    "rewrite_identifier_quotes_batch",
+    "rewrite_identifier_quotes_with_changes",
+    "rewrite_sqlite_identifier_quotes",
+    "sql",
+    "sqlite_identifier_quotes",
+    "tokens",
+]
 
 
 def parse(
@@ -53,6 +123,42 @@ def format(sql: str, encoding: str | None = None, **options: Any) -> str:
 
     :returns: The formatted SQL statement as string.
     """
+    quote_options = options.pop("quote_options", None)
+    quote_mode = None
+    for key in (
+        "identifier_quotes",
+        "normalize_identifier_quotes",
+        "normalize_quotes",
+        "quote_identifiers",
+        "quote_identifier",
+    ):
+        if key in options:
+            value = options.pop(key)
+            if value:
+                quote_mode = value
+    if quote_mode not in (None, False, "none", "preserve"):
+        quote_kwargs = dict(quote_options or {})
+        for key in (
+            "source_dialect",
+            "target_dialect",
+            "ambiguous",
+            "default_role",
+            "interpretations",
+            "overrides",
+            "identifiers",
+            "known_identifiers",
+            "strings",
+            "known_strings",
+            "resolver",
+            "ansi_quotes",
+            "double_quoted_strings",
+        ):
+            if key in options:
+                quote_kwargs[key] = options.pop(key)
+        if quote_mode not in (True, "sqlite", "sqlite3", "double"):
+            quote_kwargs.setdefault("source_dialect", str(quote_mode))
+        sql = str(rewrite_identifier_quotes(sql, **quote_kwargs))
+
     stack = engine.FilterStack()
     options = formatter.validate_options(options)
     stack = formatter.build_filter_stack(stack, options)

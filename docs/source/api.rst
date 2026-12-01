@@ -12,6 +12,12 @@ The :mod:`sqlparse` module provides the following functions on module-level.
 
 .. autofunction:: sqlparse.parse
 
+.. autofunction:: sqlparse.rewrite_identifier_quotes
+
+.. autofunction:: sqlparse.convert_identifier_quotes
+
+.. autofunction:: sqlparse.normalize_identifier_quotes
+
 In most cases there's no need to set the `encoding` parameter. If
 `encoding` is not set, sqlparse assumes that the given SQL statement
 is encoded either in utf-8 or latin-1.
@@ -83,6 +89,13 @@ The :meth:`~sqlparse.format` function accepts the following keyword arguments.
 
 ``comma_first``
   If ``True`` comma-first notation for column names is used.
+
+``identifier_quotes``
+  Rewrite quoted identifiers to SQLite's production convention before
+  formatting.  The value ``"sqlite"`` (or ``True``) selects the normal form:
+  double-quoted identifiers and single-quoted string literals.  The change
+  ledger is available from :func:`sqlparse.rewrite_identifier_quotes` when
+  the rewrite is done directly instead of through ``format``.
 
 
 Security and Performance Considerations
