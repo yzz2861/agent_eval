@@ -5,6 +5,13 @@ Unreleased
 
 -   Drop support for Python 3.8 and 3.9.
 -   Remove previously deprecated code.
+-   Add ``return_metadata`` to ``TimedSerializer.loads`` to return a
+    ``TimedMetadata`` with the index of the signer that validated the
+    value, the original signing time, and whether re-signing is
+    recommended. Add ``TimedSerializer.resign`` to explicitly re-sign a
+    valid value with the current signer while keeping the original
+    signing time, so it expires at the same time. Add
+    ``TimestampSigner.sign_at`` to sign with an explicit timestamp.
 
 
 Version 2.2.0

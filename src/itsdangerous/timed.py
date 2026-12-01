@@ -19,6 +19,29 @@ from .serializer import Serializer
 from .signer import Signer
 
 
+class TimedMetadata(t.NamedTuple):
+    """Returned by :meth:`TimedSerializer.loads` when
+    ``return_metadata`` is enabled. Describes which signer validated
+    the value and whether re-signing with the current signer is
+    recommended.
+    """
+
+    #: Index of the signer that validated the value, in the order
+    #: produced by :meth:`.Serializer.iter_unsigners`. ``0`` is the
+    #: primary signer configured on the serializer, higher indexes are
+    #: fallback signers.
+    signer_index: int
+
+    #: The time the value was originally signed, as an aware
+    #: :class:`datetime.datetime` in UTC.
+    signed_at: datetime
+
+    #: ``True`` if the value was validated by a fallback signer rather
+    #: than the primary one, meaning it was signed with an outdated
+    #: configuration and should be re-signed with :meth:`TimedSerializer.resign`.
+    should_resign: bool
+
+
 class TimestampSigner(Signer):
     """Works like the regular :class:`.Signer` but also records the time
     of the signing and can be used to expire signatures. The
@@ -44,8 +67,16 @@ class TimestampSigner(Signer):
 
     def sign(self, value: str | bytes) -> bytes:
         """Signs the given string and also attaches time information."""
+        return self.sign_at(value, self.get_timestamp())
+
+    def sign_at(self, value: str | bytes, timestamp: int) -> bytes:
+        """Like :meth:`sign` but records the given ``timestamp`` instead
+        of the current time. This is useful to re-sign a value while
+        keeping its original age, so that it still expires at the same
+        time as the original signature.
+        """
         value = want_bytes(value)
-        timestamp = base64_encode(int_to_bytes(self.get_timestamp()))
+        timestamp = base64_encode(int_to_bytes(timestamp))
         sep = want_bytes(self.sep)
         value = value + sep + timestamp
         return value + sep + self.get_signature(value)
@@ -182,34 +213,23 @@ class TimedSerializer(Serializer[_TSerialized]):
     # TODO: Signature is incompatible because parameters were added
     #  before salt.
 
-    def loads(  # type: ignore[override]
-        self,
-        s: str | bytes,
-        max_age: int | None = None,
-        return_timestamp: bool = False,
-        salt: str | bytes | None = None,
-    ) -> t.Any:
-        """Reverse of :meth:`dumps`, raises :exc:`.BadSignature` if the
-        signature validation fails. If a ``max_age`` is provided it will
-        ensure the signature is not older than that time in seconds. In
-        case the signature is outdated, :exc:`.SignatureExpired` is
-        raised. All arguments are forwarded to the signer's
-        :meth:`~TimestampSigner.unsign` method.
+    def _unsign_with_metadata(
+        self, s: str | bytes, max_age: int | None, salt: str | bytes | None
+    ) -> tuple[bytes, datetime, int]:
+        """Validates the signature like :meth:`loads`, following the
+        same primary-then-fallback signer order. Returns the unsigned
+        payload, the signing timestamp, and the index of the signer
+        that validated the value.
         """
         s = want_bytes(s)
         last_exception = None
 
-        for signer in self.iter_unsigners(salt):
+        for signer_index, signer in enumerate(self.iter_unsigners(salt)):
             try:
                 base64d, timestamp = signer.unsign(
                     s, max_age=max_age, return_timestamp=True
                 )
-                payload = self.load_payload(base64d)
-
-                if return_timestamp:
-                    return payload, timestamp
-
-                return payload
+                return base64d, timestamp, signer_index
             except SignatureExpired:
                 # The signature was unsigned successfully but was
                 # expired. Do not try the next signer.
@@ -218,6 +238,80 @@ class TimedSerializer(Serializer[_TSerialized]):
                 last_exception = err
 
         raise t.cast(BadSignature, last_exception)
+
+    def loads(  # type: ignore[override]
+        self,
+        s: str | bytes,
+        max_age: int | None = None,
+        return_timestamp: bool = False,
+        salt: str | bytes | None = None,
+        return_metadata: bool = False,
+    ) -> t.Any:
+        """Reverse of :meth:`dumps`, raises :exc:`.BadSignature` if the
+        signature validation fails. If a ``max_age`` is provided it will
+        ensure the signature is not older than that time in seconds. In
+        case the signature is outdated, :exc:`.SignatureExpired` is
+        raised. All arguments are forwarded to the signer's
+        :meth:`~TimestampSigner.unsign` method.
+
+        If ``return_metadata`` is enabled, a :class:`TimedMetadata`
+        is returned along with the payload, identifying which signer
+        validated the value, when it was signed, and whether re-signing
+        is recommended. If ``return_timestamp`` is also enabled, the
+        timestamp is returned between the payload and the metadata.
+
+        .. versionadded:: 2.3
+            The ``return_metadata`` parameter.
+        """
+        base64d, timestamp, signer_index = self._unsign_with_metadata(
+            s, max_age, salt
+        )
+        payload = self.load_payload(base64d)
+
+        if return_metadata:
+            metadata = TimedMetadata(
+                signer_index=signer_index,
+                signed_at=timestamp,
+                should_resign=signer_index > 0,
+            )
+
+            if return_timestamp:
+                return payload, timestamp, metadata
+
+            return payload, metadata
+
+        if return_timestamp:
+            return payload, timestamp
+
+        return payload
+
+    def resign(
+        self,
+        s: str | bytes,
+        max_age: int | None = None,
+        salt: str | bytes | None = None,
+    ) -> _TSerialized:
+        """Validates a signed value like :meth:`loads`, then signs the
+        same payload again with the current (primary) signer. The
+        original signing time is preserved, so the re-signed value
+        expires at exactly the same time as the original for a given
+        ``max_age``.
+
+        This must be called explicitly to renew a value, for example
+        when :meth:`loads` reports :attr:`TimedMetadata.should_resign`.
+
+        .. versionadded:: 2.3
+        """
+        base64d, timestamp, _ = self._unsign_with_metadata(s, max_age, salt)
+        signer = self.make_signer(salt)
+        rv = t.cast(TimestampSigner, signer).sign_at(
+            base64d, int(timestamp.timestamp())
+        )
+
+        if self.is_text_serializer:
+            return rv.decode("utf-8")  # type: ignore[return-value]
+
+        return rv  # type: ignore[return-value]
 
     def loads_unsafe(  # type: ignore[override]
         self,

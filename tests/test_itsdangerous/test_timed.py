@@ -1,3 +1,4 @@
+import hashlib
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -9,6 +10,7 @@ from freezegun import freeze_time
 from itsdangerous.exc import BadTimeSignature
 from itsdangerous.exc import SignatureExpired
 from itsdangerous.signer import Signer
+from itsdangerous.timed import TimedMetadata
 from itsdangerous.timed import TimedSerializer
 from itsdangerous.timed import TimestampSigner
 from test_itsdangerous.test_serializer import TestSerializer
@@ -113,3 +115,83 @@ class TestTimedSerializer(FreezeMixin, TestSerializer):
     def test_return_payload(self, serializer, value, ts):
         signed = serializer.dumps(value)
         assert serializer.loads(signed, return_timestamp=True) == (value, ts)
+
+    def test_return_metadata(self, serializer, value, ts):
+        signed = serializer.dumps(value)
+        assert serializer.loads(signed, return_metadata=True) == (
+            value,
+            TimedMetadata(signer_index=0, signed_at=ts, should_resign=False),
+        )
+
+    def test_return_timestamp_and_metadata(self, serializer, value, ts):
+        signed = serializer.dumps(value)
+        assert serializer.loads(
+            signed, return_timestamp=True, return_metadata=True
+        ) == (
+            value,
+            ts,
+            TimedMetadata(signer_index=0, signed_at=ts, should_resign=False),
+        )
+
+    def test_return_metadata_fallback(self, serializer_factory, value, ts):
+        old_serializer = serializer_factory(
+            signer_kwargs={"digest_method": hashlib.sha256}
+        )
+        signed = old_serializer.dumps(value)
+        serializer = serializer_factory(
+            fallback_signers=[{"digest_method": hashlib.sha256}]
+        )
+        assert serializer.loads(signed, return_metadata=True) == (
+            value,
+            TimedMetadata(signer_index=1, signed_at=ts, should_resign=True),
+        )
+
+    def test_resign_same_expiry(self, serializer_factory, value, ts, freeze):
+        old_serializer = serializer_factory(
+            signer_kwargs={"digest_method": hashlib.sha256}
+        )
+        signed = old_serializer.dumps(value)
+        serializer = serializer_factory(
+            fallback_signers=[{"digest_method": hashlib.sha256}]
+        )
+        # Advance until the original link has one hour left.
+        freeze.tick(timedelta(hours=1))
+        resigned = serializer.resign(signed, max_age=7200)
+        assert resigned != signed
+        assert serializer.loads(resigned, max_age=7200) == value
+        assert serializer.loads(resigned, return_metadata=True)[1] == TimedMetadata(
+            signer_index=0, signed_at=ts, should_resign=False
+        )
+        # Both links expire at the time defined by the original link.
+        freeze.tick(timedelta(hours=1))
+        assert serializer.loads(signed, max_age=7200) == value
+        assert serializer.loads(resigned, max_age=7200) == value
+        freeze.tick(timedelta(seconds=1))
+
+        with pytest.raises(SignatureExpired):
+            serializer.loads(signed, max_age=7200)
+
+        with pytest.raises(SignatureExpired):
+            serializer.loads(resigned, max_age=7200)
+
+    def test_resign_fallback(self, serializer_factory, value, ts, freeze):
+        old_serializer = serializer_factory(
+            signer_kwargs={"digest_method": hashlib.sha256}
+        )
+        signed = old_serializer.dumps(value)
+        serializer = serializer_factory(
+            fallback_signers=[{"digest_method": hashlib.sha256}]
+        )
+        freeze.tick(timedelta(hours=1))
+        resigned = serializer.resign(signed, max_age=7200)
+        # The re-signed link works with the current signer alone and
+        # keeps the original signing time.
+        current_only = serializer_factory()
+        assert current_only.loads(resigned, return_timestamp=True) == (value, ts)
+
+    def test_resign_expired(self, serializer, value, freeze):
+        signed = serializer.dumps(value)
+        freeze.tick(timedelta(hours=3))
+
+        with pytest.raises(SignatureExpired):
+            serializer.resign(signed, max_age=7200)
