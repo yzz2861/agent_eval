@@ -3,14 +3,36 @@ Contains the :class:`base class <tinydb.storages.Storage>` for storages and
 implementations.
 """
 
-import io
 import json
 import os
+import tempfile
+import threading
 import warnings
 from abc import ABC, abstractmethod
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
 __all__ = ('Storage', 'JSONStorage', 'MemoryStorage')
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
+
+
+_path_locks: dict[str, threading.RLock] = {}
+_path_locks_guard = threading.Lock()
+
+
+def _path_lock(path: str) -> threading.RLock:
+    """Return a process-local lock for a storage path."""
+
+    with _path_locks_guard:
+        try:
+            return _path_locks[path]
+        except KeyError:
+            lock = _path_locks[path] = threading.RLock()
+            return lock
 
 
 def touch(path: str, create_dirs: bool):
@@ -43,6 +65,79 @@ class Storage(ABC):
 
     # Using ABCMeta as metaclass allows instantiating only storages that have
     # implemented read and write
+
+    def revision(self) -> Any:
+        """
+        Return a token that changes whenever the stored data changes.
+
+        Tables use this to invalidate their query and document-ID caches when
+        another TinyDB instance writes to the same storage. The default
+        implementation only covers changes made through this storage object.
+        Storages that can observe external changes should override it.
+        """
+
+        return getattr(self, '_revision', 0)
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """
+        Hold an exclusive lock for a read-modify-write cycle.
+
+        The default implementation is a no-op. Storages that can be shared
+        between threads or processes should override this method.
+        """
+
+        yield
+
+    def transaction(self):
+        """
+        Start an explicit transaction for this storage.
+
+        If the storage belongs to a TinyDB instance, this is the same
+        transaction as :meth:`TinyDB.transaction`. Otherwise a standalone
+        storage-level transaction is returned.
+        """
+
+        database = getattr(self, '_transaction_database', None)
+        if database is not None:
+            return database.transaction()
+
+        from .transaction import StorageTransaction
+        return StorageTransaction(self)
+
+    def begin_transaction(self):
+        """Alias for :meth:`transaction`."""
+
+        return self.transaction()
+
+    def commit_transaction(self) -> None:
+        """Commit the storage-level transaction that is currently active."""
+
+        transaction = getattr(self, '_active_transaction', None)
+        if transaction is not None:
+            transaction.commit()
+
+    def rollback_transaction(self) -> None:
+        """Roll back the storage-level transaction that is active."""
+
+        transaction = getattr(self, '_active_transaction', None)
+        if transaction is not None:
+            transaction.rollback()
+
+    def begin(self):
+        """Alias for :meth:`transaction`."""
+
+        return self.transaction()
+
+    def commit(self) -> None:
+        """Alias for :meth:`commit_transaction`."""
+
+        self.commit_transaction()
+
+    def rollback(self) -> None:
+        """Alias for :meth:`rollback_transaction`."""
+
+        self.rollback_transaction()
 
     @abstractmethod
     def read(self) -> Optional[dict[str, dict[str, Any]]]:
@@ -104,6 +199,9 @@ class JSONStorage(Storage):
 
         self._mode = access_mode
         self.kwargs = kwargs
+        self._encoding = encoding
+        self._path = os.fspath(path)
+        self._revision = 0
 
         if access_mode not in ('r', 'rb', 'r+', 'rb+'):
             warnings.warn(
@@ -123,42 +221,101 @@ class JSONStorage(Storage):
         self._handle.close()
 
     def read(self) -> Optional[dict[str, dict[str, Any]]]:
-        # Get the file size by moving the cursor to the file end and reading
-        # its location
-        self._handle.seek(0, os.SEEK_END)
-        size = self._handle.tell()
+        # Read from the path instead of the long-lived handle. This is needed
+        # because an atomic write replaces the file (and its inode), so the
+        # handle opened by the constructor may refer to an older version.
+        read_mode = 'rb' if 'b' in self._mode else 'r'
+        if read_mode == 'rb':
+            with open(self._path, mode='rb') as handle:
+                contents = handle.read()
+        else:
+            with open(self._path, mode='r', encoding=self._encoding) as handle:
+                contents = handle.read()
 
-        if not size:
+        if not contents:
             # File is empty, so we return ``None`` so TinyDB can properly
             # initialize the database
             return None
-        else:
-            # Return the cursor to the beginning of the file
-            self._handle.seek(0)
 
-            # Load the JSON contents of the file
-            return json.load(self._handle)
+        # Load the JSON contents of the file
+        return json.loads(contents)
 
     def write(self, data: dict[str, dict[str, Any]]):
-        # Move the cursor to the beginning of the file just in case
-        self._handle.seek(0)
+        if not any(character in self._mode for character in ('+', 'w', 'a')):
+            raise IOError(
+                'Cannot write to the database. Access mode is "{0}"'.format(
+                    self._mode
+                )
+            )
 
-        # Serialize the database state using the user-provided arguments
+        # Serialize first: a serialization error must leave the old file
+        # completely untouched.
         serialized = json.dumps(data, **self.kwargs)
 
-        # Write the serialized data to the file
+        directory = os.path.dirname(os.path.abspath(self._path))
+        basename = os.path.basename(self._path)
+        fd, temporary_path = tempfile.mkstemp(
+            dir=directory, prefix=f'.{basename}.', suffix='.tmp'
+        )
+
         try:
-            self._handle.write(serialized)
-        except io.UnsupportedOperation:
-            raise IOError('Cannot write to the database. Access mode is "{0}"'.format(self._mode))
+            with os.fdopen(fd, mode='w', encoding=self._encoding) as handle:
+                handle.write(serialized)
+                handle.flush()
+                os.fsync(handle.fileno())
 
-        # Ensure the file has been written
-        self._handle.flush()
-        os.fsync(self._handle.fileno())
+            # Replacing the file is atomic: readers see either the complete
+            # old state or the complete new state, never a partial write.
+            os.replace(temporary_path, self._path)
+            temporary_path = ''
 
-        # Remove data that is behind the new cursor in case the file has
-        # gotten shorter
-        self._handle.truncate()
+            try:
+                directory_fd = os.open(directory, os.O_RDONLY)
+            except OSError:  # pragma: no cover - platform dependent
+                directory_fd = None
+
+            if directory_fd is not None:
+                try:
+                    try:
+                        os.fsync(directory_fd)
+                    except OSError:  # pragma: no cover - platform dependent
+                        pass
+                finally:
+                    os.close(directory_fd)
+        finally:
+            if temporary_path:
+                try:
+                    os.remove(temporary_path)
+                except OSError:
+                    pass
+
+        self._revision += 1
+
+    def revision(self) -> Any:
+        try:
+            stat = os.stat(self._path)
+            return (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size,
+                    stat.st_ino, self._revision)
+        except OSError:  # pragma: no cover - file temporarily unavailable
+            return self._revision
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        # Serialize read-modify-write cycles between instances in this
+        # process and, where supported, between processes.
+        with _path_lock(os.path.abspath(self._path)):
+            if fcntl is None:  # pragma: no cover - Windows
+                yield
+                return
+
+            lock_path = self._path + '.lock'
+            with open(lock_path, mode='a') as lock_handle:
+                fcntl.flock(lock_handle, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_handle, fcntl.LOCK_UN)
+
 
 
 class MemoryStorage(Storage):
@@ -173,9 +330,11 @@ class MemoryStorage(Storage):
 
         super().__init__()
         self.memory = None
+        self._revision = 0
 
     def read(self) -> Optional[dict[str, dict[str, Any]]]:
         return self.memory
 
     def write(self, data: dict[str, dict[str, Any]]):
         self.memory = data
+        self._revision += 1

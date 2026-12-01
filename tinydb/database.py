@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from . import JSONStorage
 from .storages import Storage
 from .table import Table, Document
+from .transaction import Transaction
 from .utils import with_typehint
 
 # The table's base class. This is used to add type hinting from the Table
@@ -92,10 +93,16 @@ class TinyDB(TableBase):
         storage = kwargs.pop('storage', self.default_storage_class)
 
         # Prepare the storage
-        self._storage: Storage = storage(*args, **kwargs)
+        if isinstance(storage, Storage):
+            self._storage: Storage = storage
+        else:
+            self._storage = storage(*args, **kwargs)
+
+        setattr(self._storage, '_transaction_database', self)
 
         self._opened = True
         self._tables: dict[str, Table] = {}
+        self._transaction: 'Transaction | None' = None
 
     def __repr__(self):
 
@@ -128,6 +135,7 @@ class TinyDB(TableBase):
             return self._tables[name]
 
         table = self.table_class(self.storage, name, **kwargs)
+        table._database = self
         self._tables[name] = table
 
         return table
@@ -158,7 +166,7 @@ class TinyDB(TableBase):
         # so we need to consider this case to and return an empty set in this
         # case.
 
-        return set(self.storage.read() or {})
+        return set(self._data_storage().read() or {})
 
     def drop_tables(self) -> None:
         """
@@ -167,11 +175,13 @@ class TinyDB(TableBase):
 
         # We drop all tables from this database by writing an empty dict
         # to the storage thereby returning to the initial state with no tables.
-        self.storage.write({})
+        self._data_storage().write({})
 
         # After that we need to remember to empty the ``_tables`` dict, so we'll
         # create new table instances when a table is accessed again.
         self._tables.clear()
+        if self._transaction is not None:
+            self._transaction._tables.clear()
 
     def drop_table(self, name: str) -> None:
         """
@@ -185,7 +195,8 @@ class TinyDB(TableBase):
         if name in self._tables:
             del self._tables[name]
 
-        data = self.storage.read()
+        storage = self._data_storage()
+        data = storage.read()
 
         # The database is uninitialized, there's nothing to do
         if data is None:
@@ -199,7 +210,7 @@ class TinyDB(TableBase):
         del data[name]
 
         # Store the updated data back to the storage
-        self.storage.write(data)
+        storage.write(data)
 
     @property
     def storage(self) -> Storage:
@@ -209,6 +220,70 @@ class TinyDB(TableBase):
         :return: This instance's storage
         :rtype: Storage
         """
+        return self._storage
+
+    def transaction(self) -> Transaction:
+        """
+        Start (or return) an explicit multi-table transaction.
+
+        The transaction is committed when the context manager exits normally
+        and rolled back when an exception escapes the block. For manual
+        control, :meth:`begin`, :meth:`commit` and :meth:`rollback` are also
+        available.
+        """
+
+        return self.begin()
+
+    def begin(self) -> Transaction:
+        """Begin an explicit transaction."""
+
+        if self._transaction is not None and self._transaction.active:
+            return self._transaction
+
+        transaction = Transaction(self)
+        setattr(self._storage, '_active_transaction', transaction)
+        setattr(
+            self._storage,
+            '_active_transaction_storage',
+            transaction._staged_storage,
+        )
+
+        self._transaction = transaction
+        self._invalidate_caches()
+        return transaction
+
+    def commit(self) -> None:
+        """Commit the active transaction, if there is one."""
+
+        if self._transaction is not None:
+            self._transaction.commit()
+
+    def rollback(self) -> None:
+        """Roll back the active transaction, if there is one."""
+
+        if self._transaction is not None:
+            self._transaction.rollback()
+
+    def _finish_transaction(self, transaction: Transaction) -> None:
+        """Forget a transaction after it was committed or rolled back."""
+
+        if self._transaction is transaction:
+            self._transaction = None
+        self._invalidate_caches()
+
+    def _invalidate_caches(self) -> None:
+        """Drop query and document-ID caches after a snapshot change."""
+
+        for table in list(self._tables.values()):
+            table.clear_cache()
+            table._next_id = None
+            table._next_id_revision = None
+
+    def _data_storage(self) -> Storage:
+        """Return the storage currently used for database-level operations."""
+
+        if self._transaction is not None and self._transaction.active:
+            return self._transaction._staged_storage
         return self._storage
 
     def close(self) -> None:

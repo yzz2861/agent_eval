@@ -77,6 +77,13 @@ details.
 
         The document's id
 
+``tinydb.transaction``
+----------------------
+
+.. autoclass:: tinydb.transaction.Transaction
+    :members:
+    :member-order: bysource
+
 ``tinydb.queries``
 ------------------
 

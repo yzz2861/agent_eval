@@ -104,10 +104,13 @@ class Table:
 
         self._storage = storage
         self._name = name
+        self._database = None
         self._query_cache: LRUCache[QueryLike, list[Document]] \
             = self.query_cache_class(capacity=cache_size)
+        self._query_cache_revision: object = None
 
         self._next_id: Optional[int] = None
+        self._next_id_revision: object = None
         # Only persist a brand-new empty table. Never clear existing documents
         # when reopen/construct with persist_empty=True (see issue #636).
         if persist_empty and not self._read_table():
@@ -135,6 +138,41 @@ class Table:
         Get the table storage instance.
         """
         return self._storage
+
+    def transaction(self):
+        """Start an explicit transaction on this table's database."""
+
+        database = getattr(self, '_database', None)
+        if database is None:
+            raise RuntimeError(
+                'Transactions require a table created by TinyDB'
+            )
+        return database.transaction()
+
+    def begin(self):
+        """Alias for :meth:`transaction`."""
+
+        return self.transaction()
+
+    def commit(self) -> None:
+        """Commit the transaction owned by this table's database."""
+
+        database = getattr(self, '_database', None)
+        if database is None:
+            raise RuntimeError(
+                'Transactions require a table created by TinyDB'
+            )
+        database.commit()
+
+    def rollback(self) -> None:
+        """Roll back the transaction owned by this table's database."""
+
+        database = getattr(self, '_database', None)
+        if database is None:
+            raise RuntimeError(
+                'Transactions require a table created by TinyDB'
+            )
+        database.rollback()
 
     def insert(self, document: Mapping) -> int:
         """
@@ -223,6 +261,7 @@ class Table:
                     else:
                         next_id = 1
                 self._next_id = next_id
+                self._next_id_revision = self._storage_revision()
                 doc_id = self._get_next_id()
                 doc_ids.append(doc_id)
                 table[doc_id] = dict(document)
@@ -260,6 +299,12 @@ class Table:
         :returns: list of matching documents
         """
 
+        # Invalidate cached results if another TinyDB instance has written
+        # to the shared storage since the cache was populated.
+        revision = self._storage_revision()
+        if revision != self._query_cache_revision:
+            self._query_cache.clear()
+
         # First, we check the query cache to see if it has results for this
         # query
         cached_results = self._query_cache.get(cond)
@@ -293,6 +338,7 @@ class Table:
         if is_cacheable():
             # Update the query cache
             self._query_cache[cond] = docs[:]
+            self._query_cache_revision = revision
 
         return docs
 
@@ -721,6 +767,7 @@ class Table:
         """
 
         self._query_cache.clear()
+        self._query_cache_revision = self._storage_revision()
 
     def __len__(self):
         """
@@ -745,6 +792,11 @@ class Table:
         """
         Return the ID for a newly inserted document.
         """
+
+        revision = self._storage_revision()
+        if revision != self._next_id_revision:
+            self._next_id = None
+            self._next_id_revision = revision
 
         # If we already know the next ID
         if self._next_id is not None:
@@ -786,7 +838,7 @@ class Table:
         """
 
         # Retrieve the tables from the storage
-        tables = self._storage.read()
+        tables = self._effective_storage().read()
 
         if tables is None:
             # The database is empty
@@ -815,7 +867,8 @@ class Table:
         document class, as the table data will *not* be returned to the user.
         """
 
-        tables = self._storage.read()
+        storage = self._effective_storage()
+        tables = storage.read()
 
         if tables is None:
             # The database is empty
@@ -848,7 +901,34 @@ class Table:
         }
 
         # Write the newly updated data back to the storage
-        self._storage.write(tables)
+        storage.write(tables)
+
+        # A successful write changes the storage revision. Remember it so
+        # the cached next ID stays valid until the storage changes again.
+        self._next_id_revision = self._storage_revision()
 
         # Clear the query cache, as the table contents have changed
         self.clear_cache()
+
+    def _effective_storage(self) -> Storage:
+        """Return the transaction staging storage if one is active."""
+
+        database = getattr(self, '_database', None)
+        if database is not None:
+            transaction = getattr(database, '_transaction', None)
+            if transaction is not None and transaction.active:
+                return transaction._staged_storage
+            return self._storage
+
+        return getattr(
+            self._storage, '_active_transaction_storage', self._storage
+        )
+
+    def _storage_revision(self) -> object:
+        """Return the revision token of the storage currently in effect."""
+
+        storage = self._effective_storage()
+        revision = getattr(storage, 'revision', None)
+        if revision is None:
+            return None
+        return revision()

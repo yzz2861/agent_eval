@@ -575,6 +575,26 @@ class variable to modify the default table name for all instances:
 >>> #2: for all instances
 >>> TinyDB.default_table_name = 'my-default'
 
+Transactions
+............
+
+Operations inside :meth:`TinyDB.transaction` are staged in a private
+snapshot. They are written to the storage once, when the block exits
+normally, so changes spanning multiple tables are all-or-nothing:
+
+>>> with db.transaction() as tx:
+...     param_id = tx.table('machine_params').insert({'name': 'spindle'})
+...     tx.table('assembly').insert({'part': param_id})
+
+Leaving the block because of an exception rolls everything back. For manual
+control use ``db.begin()``, ``db.commit()`` and ``db.rollback()``.
+
+If the storage changed while the transaction was open, the staged changes
+are rebased onto the latest contents at commit time. Documents written by
+other instances are kept and colliding auto-assigned document IDs are
+reallocated. A failed write leaves the transaction active, so it can be
+committed again without restoring a stale snapshot.
+
 .. _query_caching:
 
 Query Caching
@@ -600,10 +620,11 @@ to the ``table(...)`` function:
    settings. After the first invocation, all the subsequent calls will return
    the same table with the same settings as the first one.
 
-.. hint:: The TinyDB query cache doesn't check if the underlying storage
-   that the database uses has been modified by an external process. In this
-   case the query cache may return outdated results. To clear the cache and
-   read data from the storage again you can use ``db.clear_cache()``.
+.. hint:: The query cache checks the storage revision before serving cached
+   results, so commits made by other TinyDB instances invalidate it. Custom
+   storages should override :meth:`Storage.revision` if they can observe
+   external changes. You can also clear the cache explicitly with
+   ``db.clear_cache()``.
 
 .. hint:: When using an unlimited cache size and ``test()`` queries, TinyDB
    will store a reference to the test function. As a result of that behavior
