@@ -386,7 +386,7 @@
     ],
     "python": "Python 3.12.13",
     "dependencies": [
-      "jsonpointer"
+      "jsonpointer>=3.8"
     ],
     "services": [],
     "environment": {
@@ -394,7 +394,8 @@
       "PYTHONDONTWRITEBYTECODE": "1",
       "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
     },
-    "command": "uv run --no-project --python python3.12 --with jsonpointer python -m unittest -q tests.ApplyPatchTestCase tests.MakePatchTestCase tests.AtomicApplyTests tests.CustomOperationTests"
+    "command": "uv run --no-project --python python3.12 --with pytest --with 'jsonpointer>=3.8' --with jsonpointer python -m pytest -q -o addopts= -p no:cacheprovider tests.py -k 'not test_tutorial'",
+    "baseline_note": "目标为业务测试。固定起点的完整套件中，教程 doctest 有 1 项失败。"
   },
   "croniter": {
     "source": "https://github.com/pallets-eco/croniter",
