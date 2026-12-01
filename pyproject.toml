@@ -276,6 +276,16 @@ ignore = [
   "TRY",     # exception best practices don't matter in tests
 ]
 
+"device_log_snapshot.py" = [
+  "E402",   # src/ path bootstrap must run before attr imports
+  "S101",   # runnable self-check script uses asserts
+  "S106",   # sample ingest tokens are fake fixtures
+  "T201",   # demo walkthrough prints its results
+  "TRY003", # sample business-rule messages are local
+  "EM101",
+  "EM102",
+]
+
 "src/*/*.pyi" = ["ALL"] # TODO
 "tests/test_annotations.py" = [
     "FA100",
