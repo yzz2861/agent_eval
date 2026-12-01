@@ -307,6 +307,28 @@ class BaseStorage(object):
         self.flush_results()
         self.flush_counters()
 
+    # Multi-reader result contract.
+    #
+    # A result contract allows a task result to be retained until a set of
+    # named readers have each acknowledged it (or an optional deadline has
+    # passed). The default implementation is a no-op so that storages without
+    # multi-reader support raise ``NotImplementedError`` only when the feature
+    # is actually used. Subclasses persist the contract alongside the result.
+    def supports_result_readers(self):
+        return False
+
+    def declare_result_readers(self, key, readers, deadline=None):
+        raise NotImplementedError
+
+    def read_result_for_reader(self, key, reader):
+        raise NotImplementedError
+
+    def acknowledge_result_reader(self, key, reader):
+        raise NotImplementedError
+
+    def release_result_reader(self, key, reader):
+        raise NotImplementedError
+
 
 class BlackHoleStorage(BaseStorage):
     def enqueue(self, data, priority=None): pass
@@ -870,8 +892,25 @@ class SqliteStorage(BaseSqlStorage):
                      'queue text not null, key text not null, '
                      'value integer not null default 0, '
                      'primary key(queue, key))')
+    # Multi-reader result contract. A contract row tracks an optional deadline
+    # (unix timestamp, NULL means the result never expires) for a result key,
+    # while each reader row tracks one named reader and whether it has
+    # acknowledged the result. The result itself continues to live in ``kv``.
+    table_result_contract = (
+        'create table if not exists result_contract ('
+        'queue text not null, key text not null, '
+        'deadline real, primary key(queue, key))')
+    table_result_reader = (
+        'create table if not exists result_reader ('
+        'queue text not null, key text not null, reader text not null, '
+        'acknowledged integer not null default 0, '
+        'primary key(queue, key, reader))')
+    index_result_reader = (
+        'create index if not exists result_reader_queue_key '
+        'on result_reader (queue, key)')
     ddl = [table_kv, table_sched, index_sched, table_task, index_task,
-           table_counter, drop_index_task]
+           table_counter, drop_index_task, table_result_contract,
+           table_result_reader, index_result_reader]
 
     def __init__(self, name='huey', filename='huey.db', cache_mb=8,
                  fsync=None, journal_mode='wal', timeout=5, strict_fifo=False,
@@ -1072,9 +1111,132 @@ class SqliteStorage(BaseSqlStorage):
 
     def flush_results(self):
         self.sql('delete from kv where queue=?', (self.name,), True)
+        self.sql('delete from result_reader where queue=?', (self.name,),
+                 True)
+        self.sql('delete from result_contract where queue=?', (self.name,),
+                 True)
 
     def flush_counters(self):
         self.sql('delete from counter where queue=?', (self.name,), True)
+
+    # ------------------------------------------------------------------
+    # Multi-reader result contract.
+    # ------------------------------------------------------------------
+    def supports_result_readers(self):
+        return True
+
+    def _delete_result_contract(self, curs, key):
+        curs.execute('delete from result_reader where queue = ? and key = ?',
+                     (self.name, key))
+        curs.execute('delete from result_contract where queue = ? and key = ?',
+                     (self.name, key))
+        curs.execute('delete from kv where queue = ? and key = ?',
+                     (self.name, key))
+
+    def _expired_result_contract(self, curs, key, now):
+        curs.execute('select deadline from result_contract where queue = ? '
+                     'and key = ?', (self.name, key))
+        row = curs.fetchone()
+        return row is not None and row[0] is not None and row[0] <= now
+
+    def declare_result_readers(self, key, readers, deadline=None):
+        readers = list(readers)
+        if not readers:
+            raise ValueError('at least one reader must be declared')
+        if len(set(readers)) != len(readers):
+            raise ValueError('reader names must be unique')
+        with self.db(commit=True) as curs:
+            curs.execute('insert into result_contract (queue, key, deadline) '
+                         'values (?, ?, ?)',
+                         (self.name, key, deadline))
+            curs.executemany(
+                'insert into result_reader (queue, key, reader, acknowledged) '
+                'values (?, ?, ?, 0)',
+                [(self.name, key, reader) for reader in readers])
+
+    def read_result_for_reader(self, key, reader):
+        # Non-destructive read. The result is retained regardless of how many
+        # times it is read until every declared reader acknowledges it.
+        now = time.time()
+        with self.db(commit=True) as curs:
+            if self._expired_result_contract(curs, key, now):
+                self._delete_result_contract(curs, key)
+                return EmptyData
+            curs.execute('select 1 from result_contract where queue = ? and '
+                         'key = ?', (self.name, key))
+            if curs.fetchone() is None:
+                # The contract was already completed and cleaned up.
+                return EmptyData
+            curs.execute('select 1 from result_reader where queue = ? and '
+                         'key = ? and reader = ?', (self.name, key, reader))
+            if curs.fetchone() is None:
+                raise KeyError('reader %r is not declared for result %r' %
+                               (reader, key))
+            curs.execute('select value from kv where queue = ? and key = ?',
+                         (self.name, key))
+            row = curs.fetchone()
+            return EmptyData if row is None else row[0]
+
+    def acknowledge_result_reader(self, key, reader):
+        now = time.time()
+        with self.db(commit=True) as curs:
+            if self._expired_result_contract(curs, key, now):
+                self._delete_result_contract(curs, key)
+                return EmptyData
+            curs.execute('select 1 from result_contract where queue = ? and '
+                         'key = ?', (self.name, key))
+            if curs.fetchone() is None:
+                # The contract was already completed and cleaned up.
+                return EmptyData
+            curs.execute('update result_reader set acknowledged = 1 where '
+                         'queue = ? and key = ? and reader = ?',
+                         (self.name, key, reader))
+            if curs.rowcount != 1:
+                raise KeyError('reader %r is not declared for result %r' %
+                               (reader, key))
+            curs.execute('select value from kv where queue = ? and key = ?',
+                         (self.name, key))
+            row = curs.fetchone()
+            if row is None:
+                # The task has not produced a result yet; nothing can be
+                # cleaned up, but the acknowledgement is recorded.
+                return EmptyData
+            curs.execute('select 1 from result_reader where queue = ? and '
+                         'key = ? and acknowledged = 0 limit 1',
+                         (self.name, key))
+            if curs.fetchone() is None:
+                # Every declared reader has acknowledged: clean up.
+                self._delete_result_contract(curs, key)
+            return row[0]
+
+    def release_result_reader(self, key, reader):
+        now = time.time()
+        with self.db(commit=True) as curs:
+            if self._expired_result_contract(curs, key, now):
+                self._delete_result_contract(curs, key)
+                return False
+            curs.execute('select 1 from result_contract where queue = ? and '
+                         'key = ?', (self.name, key))
+            if curs.fetchone() is None:
+                return False
+            curs.execute('delete from result_reader where queue = ? and '
+                         'key = ? and reader = ?', (self.name, key, reader))
+            if curs.rowcount != 1:
+                raise KeyError('reader %r is not declared for result %r' %
+                               (reader, key))
+            curs.execute('select 1 from result_reader where queue = ? and '
+                         'key = ? limit 1', (self.name, key))
+            if curs.fetchone() is None:
+                # No readers remain: the contract is satisfied.
+                self._delete_result_contract(curs, key)
+                return True
+            curs.execute('select 1 from result_reader where queue = ? and '
+                         'key = ? and acknowledged = 0 limit 1',
+                         (self.name, key))
+            if curs.fetchone() is None:
+                self._delete_result_contract(curs, key)
+                return True
+            return False
 
 
 class CySqliteStorage(SqliteStorage):

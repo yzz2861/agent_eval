@@ -1,4 +1,5 @@
 import copy
+import calendar
 import datetime
 import inspect
 import itertools
@@ -40,6 +41,7 @@ from huey.storage import SqliteStorage
 from huey.utils import ChordConfig
 from huey.utils import Error
 from huey.utils import SKIPPED
+from huey.utils import local_to_utc
 from huey.utils import noop_context
 from huey.utils import normalize_expire_time
 from huey.utils import normalize_time
@@ -399,6 +401,74 @@ class Huey(object):
 
     def delete(self, key):
         return self.storage.delete_data(key)
+
+    def _result_deadline(self, deadline):
+        if deadline is None:
+            return None
+        if isinstance(deadline, datetime.timedelta):
+            now = utcnow() if self.utc else datetime.datetime.now()
+            deadline = now + deadline
+        if isinstance(deadline, datetime.datetime):
+            if deadline.tzinfo is not None:
+                deadline = deadline.astimezone(datetime.timezone.utc) \
+                    .replace(tzinfo=None)
+            elif not self.utc:
+                deadline = local_to_utc(deadline)
+            return calendar.timegm(deadline.utctimetuple())
+        return float(deadline)
+
+    def supports_result_readers(self):
+        """Return whether the storage implements the multi-reader contract."""
+        return self.storage.supports_result_readers()
+
+    def declare_result_readers(self, key, readers, deadline=None):
+        """
+        Declare the readers that must each acknowledge a task result before
+        the result is removed.
+
+        :param key: Result key, typically the task id.
+        :param readers: An iterable of unique reader names, or an integer
+                        number of readers (named ``reader-1``, ``reader-2``,
+                        ...).
+        :param deadline: Optional point in time after which the result may be
+                         reclaimed regardless of outstanding readers. Accepts
+                         a ``datetime``, ``timedelta`` or unix timestamp.
+        """
+        if isinstance(readers, int):
+            if readers < 1:
+                raise ValueError('at least one reader must be declared')
+            readers = ['reader-%d' % i for i in range(1, readers + 1)]
+        else:
+            readers = [str(reader) for reader in readers]
+        return self.storage.declare_result_readers(
+            key, readers, self._result_deadline(deadline))
+
+    def read_result(self, key, reader):
+        """Non-destructively read a result on behalf of a declared reader."""
+        data = self.storage.read_result_for_reader(key, str(reader))
+        if data is EmptyData:
+            return EmptyData
+        return self.serializer.deserialize(data)
+
+    def acknowledge_result(self, key, reader):
+        """
+        Record that a declared reader has consumed the result. The result and
+        its contract are removed once every declared reader acknowledges (or is
+        released). Returns the result, or ``EmptyData`` if it is not ready or
+        the contract had already expired.
+        """
+        data = self.storage.acknowledge_result_reader(key, str(reader))
+        if data is EmptyData:
+            return EmptyData
+        return self.serializer.deserialize(data)
+
+    def release_result_reader(self, key, reader):
+        """
+        Explicitly abandon a reader that will never acknowledge the result.
+        Returns ``True`` if the release completed the contract and removed the
+        result.
+        """
+        return self.storage.release_result_reader(key, str(reader))
 
     def _timeout_context(self, task):
         if not task.timeout or self._timeout_handler is None:
@@ -1262,6 +1332,41 @@ class Result(object):
             raise TaskException(result.metadata)
         return result
 
+    def declare_readers(self, readers, deadline=None):
+        """
+        Declare the named readers (or an integer count) that must each
+        acknowledge this task's result before it is removed. Returns this
+        ``Result`` so calls can be chained.
+        """
+        self.huey.declare_result_readers(self.id, readers, deadline)
+        return self
+
+    def reader(self, name):
+        """Return a :class:`ResultReader` handle for the given reader."""
+        return ResultReader(self, str(name))
+
+    def read_for(self, reader):
+        """Non-destructively read the result for a declared reader."""
+        result = self.huey.read_result(self.id, reader)
+        if result is not None and isinstance(result, Error):
+            raise TaskException(result.metadata)
+        return result
+
+    def acknowledge(self, reader):
+        """
+        Acknowledge the result on behalf of a declared reader. The result is
+        removed only after every declared reader has acknowledged (or been
+        released).
+        """
+        result = self.huey.acknowledge_result(self.id, reader)
+        if result is not None and isinstance(result, Error):
+            raise TaskException(result.metadata)
+        return result
+
+    def release_reader(self, reader):
+        """Abandon a reader that will never acknowledge this result."""
+        return self.huey.release_result_reader(self.id, reader)
+
     def is_revoked(self):
         return self.huey.is_revoked(self.task, peek=True)
 
@@ -1303,6 +1408,74 @@ class Result(object):
 
     def reset(self):
         self._result = EmptyData
+
+
+class ResultReader(object):
+    """
+    Handle for one declared reader of a task result.
+
+    Reading is always non-destructive: the result is retained in storage until
+    every declared reader acknowledges it (or is explicitly released). The
+    usual one-shot and ``preserve`` semantics of :meth:`Result.get` are
+    unaffected.
+
+    Two independent processes may create a handle for the same reader name --
+    or different reader names -- against the same database, and the result is
+    removed only once all acknowledgements are recorded.
+    """
+    def __init__(self, result, name):
+        self.result = result
+        self.huey = result.huey
+        self.name = str(name)
+
+    def __repr__(self):
+        return '<ResultReader: %s on task %s>' % (self.name, self.result.id)
+
+    @property
+    def id(self):
+        return self.result.id
+
+    def is_ready(self):
+        return self.read() is not EmptyData
+
+    def read(self):
+        """Return the result without removing it, or ``EmptyData``."""
+        value = self.huey.read_result(self.result.id, self.name)
+        if value is not None and isinstance(value, Error):
+            raise TaskException(value.metadata)
+        return value
+
+    def get(self, blocking=False, timeout=None, backoff=1.15,
+            max_delay=1.0):
+        """
+        Read the result non-destructively, optionally blocking until it is
+        available. Returns ``None`` if the result is not ready and blocking is
+        disabled.
+        """
+        value = self.read()
+        if value is not EmptyData:
+            return value
+        if not blocking:
+            return
+        if not self.huey.storage.wait_result(self.result.id, timeout, backoff,
+                                             max_delay):
+            raise ResultTimeout('timed out waiting for result')
+        return self.read()
+
+    def acknowledge(self):
+        """
+        Record this reader's acknowledgement. Returns the result, or
+        ``EmptyData`` if it was not ready when the acknowledgement was made.
+        The underlying result is deleted only once all readers are done.
+        """
+        value = self.result.acknowledge(self.name)
+        if value is not None and isinstance(value, Error):
+            raise TaskException(value.metadata)
+        return value
+
+    def release(self):
+        """Mark this reader as permanently gone without acknowledging."""
+        return self.result.release_reader(self.name)
 
 
 class ResultGroup(object):

@@ -1,11 +1,13 @@
 import datetime
 import hashlib
 import itertools
+import multiprocessing
 import os
 import random
 import shutil
 import sqlite3
 import struct
+import tempfile
 import threading
 import time
 import unittest
@@ -34,6 +36,7 @@ from huey.api import SqliteHuey
 from huey.api import chord
 from huey.constants import EmptyData
 from huey.exceptions import ConfigurationError
+from huey.exceptions import TaskException
 from huey.storage import FileStorage
 from huey.tests.base import BaseTestCase
 from huey.tests.base import CI
@@ -610,6 +613,294 @@ class TestSqliteStorage(StorageTests, BaseTestCase):
                                    ('index', 'task'))
         self.assertEqual([r[0] for r in curs.fetchall()],
                          ['task_queue_priority_id'])
+
+
+def _reader_process_worker(db_path, task_id, reader_name, queue):
+    # Runs in a fully independent process with its own Huey/database handle.
+    huey = SqliteHuey(filename=db_path, timeout=5, utc=False)
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            value = huey.read_result(task_id, reader_name)
+            if value is not EmptyData:
+                break
+            time.sleep(0.02)
+        queue.put(value)
+        huey.acknowledge_result(task_id, reader_name)
+    finally:
+        huey.storage.close()
+
+
+class TestSqliteResultReaders(BaseTestCase):
+    def setUp(self):
+        self.db_path = os.path.join(tempfile.mkdtemp(), 'readers.db')
+        super(TestSqliteResultReaders, self).setUp()
+        self._task_counter = itertools.count()
+
+    def tearDown(self):
+        self.huey.storage.close()
+        for suffix in ('', '-wal', '-shm'):
+            path = self.db_path + suffix
+            if os.path.exists(path):
+                os.unlink(path)
+        super(TestSqliteResultReaders, self).tearDown()
+
+    def get_huey(self):
+        return SqliteHuey(filename=self.db_path, timeout=3, utc=False)
+
+    def _execute_task(self, value=None):
+        counter = next(self._task_counter)
+
+        @self.huey.task(name='task_reader_%d' % counter)
+        def task_a():
+            return value if value is not None else 'done'
+
+        result = task_a()
+        self.execute_next()
+        return result
+
+    def test_supports_result_readers(self):
+        self.assertTrue(self.huey.supports_result_readers())
+
+    def test_result_retained_until_all_readers_acknowledge(self):
+        result = self._execute_task()
+        result.declare_readers(['exporter', 'notifier'])
+
+        exporter = result.reader('exporter')
+        notifier = result.reader('notifier')
+
+        # Reads are non-destructive and repeatable.
+        self.assertEqual(exporter.read(), 'done')
+        self.assertEqual(exporter.read(), 'done')
+        self.assertEqual(notifier.read(), 'done')
+        self.assertEqual(self.huey.result_count(), 1)
+
+        self.assertEqual(exporter.acknowledge(), 'done')
+        # One acknowledgement does not remove the result.
+        self.assertEqual(self.huey.result_count(), 1)
+        self.assertEqual(notifier.read(), 'done')
+
+        self.assertEqual(notifier.acknowledge(), 'done')
+        self.assertEqual(self.huey.result_count(), 0)
+        # After cleanup the contract is gone, reads resolve to EmptyData.
+        self.assertTrue(exporter.read() is EmptyData)
+        self.assertTrue(exporter.acknowledge() is EmptyData)
+        self.assertFalse(exporter.release())
+
+    def test_integer_reader_count(self):
+        result = self._execute_task(11)
+        result.declare_readers(3)
+        readers = [result.reader('reader-%d' % i) for i in (1, 2, 3)]
+        for reader in readers[:-1]:
+            self.assertEqual(reader.acknowledge(), 11)
+        self.assertEqual(self.huey.result_count(), 1)
+        self.assertEqual(readers[-1].acknowledge(), 11)
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_unknown_reader_raises_while_contract_alive(self):
+        result = self._execute_task()
+        result.declare_readers(['only'])
+        with self.assertRaises(KeyError):
+            result.read_for('ghost')
+        with self.assertRaises(KeyError):
+            result.acknowledge('ghost')
+        with self.assertRaises(KeyError):
+            result.release_reader('ghost')
+
+    def test_release_reader_completes_contract(self):
+        result = self._execute_task()
+        result.declare_readers(['exporter', 'notifier'])
+        exporter = result.reader('exporter')
+        notifier = result.reader('notifier')
+
+        self.assertEqual(exporter.acknowledge(), 'done')
+        # Releasing the last outstanding reader completes the contract.
+        self.assertTrue(notifier.release())
+        self.assertEqual(self.huey.result_count(), 0)
+
+        result2 = self._execute_task('second')
+        result2.declare_readers(['a', 'b'])
+        self.assertFalse(result2.release_reader('a'))
+        self.assertEqual(self.huey.result_count(), 1)
+        # The remaining reader can still read and acknowledge.
+        self.assertEqual(result2.read_for('b'), 'second')
+        self.assertTrue(result2.reader('b').acknowledge() == 'second')
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_release_last_reader_removes_result(self):
+        result = self._execute_task()
+        result.declare_readers(['exporter', 'notifier'])
+        self.assertFalse(result.release_reader('exporter'))
+        self.assertEqual(self.huey.result_count(), 1)
+        self.assertTrue(result.release_reader('notifier'))
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_deadline_reclaims_result(self):
+        result = self._execute_task()
+        # Deadline already in the past.
+        result.declare_readers(['slow'], deadline=time.time() - 1)
+        self.assertTrue(result.reader('slow').read() is EmptyData)
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_acknowledge_before_result_ready(self):
+        @self.huey.task(name='task_late')
+        def task_late():
+            return 'late'
+
+        result = task_late()
+        result.declare_readers(['exporter', 'notifier'])
+        # Acknowledging before the task has run records the acknowledgement
+        # but cannot clean up the (absent) result yet.
+        self.assertTrue(result.reader('exporter').acknowledge() is EmptyData)
+        self.execute_next()
+        self.assertEqual(self.huey.result_count(), 1)
+        self.assertEqual(result.read_for('notifier'), 'late')
+        # Final acknowledgement now removes the ready result.
+        self.assertEqual(result.reader('notifier').acknowledge(), 'late')
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_interleaved_reader_threads(self):
+        result = self._execute_task('shared')
+        result.declare_readers(['t1', 't2'])
+        errors = []
+
+        def consume(reader_name):
+            try:
+                reader = result.reader(reader_name)
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    value = reader.read()
+                    if value is not EmptyData:
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(value, 'shared')
+                reader.acknowledge()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=consume, args=(name,))
+                   for name in ('t1', 't2')]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_two_processes_interleave_and_acknowledge(self):
+        result = self._execute_task('export-payload')
+        task_id = result.id
+        result.declare_readers(['exporter', 'notifier'])
+        ctx = multiprocessing.get_context('spawn')
+        queue = ctx.Queue()
+        processes = [
+            ctx.Process(target=_reader_process_worker,
+                        args=(self.db_path, task_id, 'exporter', queue)),
+            ctx.Process(target=_reader_process_worker,
+                        args=(self.db_path, task_id, 'notifier', queue)),
+        ]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=20)
+            self.assertFalse(process.is_alive())
+            self.assertEqual(process.exitcode, 0)
+
+        values = sorted(queue.get(timeout=5) for _ in range(2))
+        self.assertEqual(values, ['export-payload', 'export-payload'])
+        # Both independent processes read the same result before either could
+        # remove it; once both acknowledged the result is gone.
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_contract_persists_across_reopen(self):
+        result = self._execute_task('persisted')
+        task_id = result.id
+        result.declare_readers(['exporter', 'notifier'])
+
+        # A separate connection/process acknowledges one reader, then closes.
+        other = SqliteHuey(filename=self.db_path, timeout=3, utc=False)
+        try:
+            self.assertTrue(other.supports_result_readers())
+            self.assertEqual(other.read_result(task_id, 'exporter'),
+                             'persisted')
+            self.assertEqual(other.acknowledge_result(task_id, 'exporter'),
+                             'persisted')
+        finally:
+            other.storage.close()
+
+        # Reopen as the original process would: the unacknowledged reader and
+        # the result itself are still present; the task is not re-executed.
+        self.huey.storage.close()
+        reopened = SqliteHuey(filename=self.db_path, timeout=3, utc=False)
+        try:
+            self.assertEqual(reopened.result_count(), 1)
+            self.assertEqual(reopened.pending_count(), 0)
+            self.assertEqual(reopened.read_result(task_id, 'notifier'),
+                             'persisted')
+            # The already-acknowledged reader's handle resolves to EmptyData
+            # only after cleanup; its row is simply marked acknowledged.
+            self.assertEqual(
+                reopened.acknowledge_result(task_id, 'notifier'),
+                'persisted')
+            self.assertEqual(reopened.result_count(), 0)
+        finally:
+            reopened.storage.close()
+
+    def test_legacy_get_semantics_unchanged(self):
+        @self.huey.task(name='task_legacy')
+        def task_legacy(n):
+            return n + 1
+
+        result = task_legacy(1)
+        self.execute_next()
+        # Default one-shot get removes the result.
+        self.assertEqual(result.get(), 2)
+        self.assertEqual(self.huey.result_count(), 0)
+
+        result2 = task_legacy(2)
+        self.execute_next()
+        self.assertEqual(result2.get(preserve=True), 3)
+        self.assertEqual(self.huey.result_count(), 1)
+        result2.reset()
+        self.assertEqual(result2.get(), 3)
+        self.assertEqual(self.huey.result_count(), 0)
+
+    def test_declare_validation(self):
+        result = self._execute_task()
+        with self.assertRaises(ValueError):
+            result.declare_readers([])
+        with self.assertRaises(ValueError):
+            result.declare_readers(0)
+        with self.assertRaises(ValueError):
+            result.declare_readers(['dup', 'dup'])
+
+    def test_flush_results_clears_contracts(self):
+        result = self._execute_task()
+        result.declare_readers(['a', 'b'])
+        self.assertEqual(self.huey.result_count(), 1)
+        self.huey.storage.flush_results()
+        self.assertEqual(self.huey.result_count(), 0)
+        self.assertTrue(result.reader('a').read() is EmptyData)
+
+    def test_error_result_propagates_to_each_reader(self):
+        @self.huey.task(name='task_error')
+        def task_error():
+            raise ValueError('boom')
+
+        result = task_error()
+        result.declare_readers(['a', 'b'])
+        self.execute_next()
+
+        for name in ('a', 'b'):
+            with self.assertRaises(TaskException):
+                result.read_for(name)
+        with self.assertRaises(TaskException):
+            result.reader('a').acknowledge()
+        # The acknowledgement was recorded despite the raised exception.
+        self.assertEqual(self.huey.result_count(), 1)
+        with self.assertRaises(TaskException):
+            result.reader('b').acknowledge()
+        self.assertEqual(self.huey.result_count(), 0)
 
 
 @unittest.skipIf(cysqlite is None, 'requires cysqlite')

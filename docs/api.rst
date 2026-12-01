@@ -138,6 +138,37 @@ Huey types
 
     .. seealso:: :py:class:`SqliteStorage`
 
+    **Multi-reader result contract**
+
+    By default a task result is consumed by the first :py:meth:`Result.get`
+    call, which removes it from the store. When several independent processes
+    (for example an export program and a notification program) must each read
+    the same result, SqliteHuey provides an explicit multi-reader contract.
+    Declare the expected readers when enqueuing the task; the result is then
+    retained until every declared reader acknowledges it (or an optional
+    deadline passes), regardless of how many times it is read:
+
+    .. code-block:: python
+
+        result = export_report()
+        result.declare_readers(['exporter', 'notifier'])
+
+        # In the exporter process:
+        exporter = result.reader('exporter')
+        payload = exporter.get(blocking=True, timeout=30)
+        exporter.acknowledge()  # Result is retained for the other reader.
+
+        # In the notifier process (same database, separate process):
+        notifier = result.reader('notifier')
+        notifier.get(blocking=True)
+        notifier.acknowledge()  # Last acknowledgement removes the result.
+
+    A reader that will never return can be abandoned explicitly with
+    :py:meth:`Result.release_reader` so it cannot block cleanup. The contract
+    is persisted in the database, so reopening a process keeps unacknowledged
+    results without re-executing the task. The one-shot and ``preserve``
+    semantics of :py:meth:`Result.get` are unchanged.
+
 .. py:class:: CySqliteHuey
 
     :py:class:`Huey` that utilizes sqlite for queue and result storage, driven
@@ -901,6 +932,42 @@ Huey object
             call to the :py:meth:`~Huey.result` or :py:meth:`Result.get`
             methods). If you intend to access the task result multiple times,
             you must specify ``preserve=True`` when calling these methods.
+
+    .. py:method:: supports_result_readers()
+
+        :returns: whether the configured storage implements the multi-reader
+            result contract. Only the SQLite-based storages return ``True``;
+            other storages raise ``NotImplementedError`` from the methods
+            below.
+
+    .. py:method:: declare_result_readers(key, readers, deadline=None)
+
+        :param key: result key, usually the task id.
+        :param readers: iterable of unique reader names, or an integer count.
+        :param deadline: optional ``datetime``, ``timedelta`` or unix
+            timestamp after which the result may be reclaimed.
+
+        Declare the readers that must each acknowledge the result before it is
+        removed. The contract is stored persistently.
+
+    .. py:method:: read_result(key, reader)
+
+        Non-destructively read a result for a declared reader. Returns the
+        deserialized value, or ``EmptyData`` if the result is not ready or the
+        contract has already been cleaned up.
+
+    .. py:method:: acknowledge_result(key, reader)
+
+        Record a reader's acknowledgement. The result is removed together with
+        its contract once all readers have acknowledged or been released.
+        Returns the value, or ``EmptyData`` if the result was not ready or the
+        contract had expired.
+
+    .. py:method:: release_result_reader(key, reader)
+
+        Abandon a reader that will never acknowledge the result. Returns
+        ``True`` when the release completes the contract and removes the
+        result, otherwise ``False``.
 
     .. py:method:: lock_task(lock_name, ttl=None)
 
@@ -2107,6 +2174,82 @@ Result
                 # Now we can read the result from the successful retry:
                 value = result.get(blocking=True, timeout=30)
 
+    **Multi-reader results (SqliteHuey)**
+
+    The multi-reader contract keeps a task result in storage until a set of
+    named readers have each acknowledged it. It is independent of the
+    one-shot :py:meth:`~Result.get` / ``preserve`` behavior, which is
+    unchanged. Use :py:meth:`Huey.supports_result_readers` to check whether
+    the configured storage implements the contract.
+
+    .. py:method:: declare_readers(readers, deadline=None)
+
+        :param readers: an iterable of unique reader names, or an integer
+            number of readers (named ``reader-1``, ``reader-2``, ...).
+        :param deadline: optional point in time after which the result may be
+            reclaimed even if readers remain. Accepts a ``datetime``,
+            ``timedelta`` or unix timestamp.
+        :returns: this :py:class:`Result`, for chaining.
+
+        Declare the readers that must each acknowledge the result before it
+        is removed. The declaration is stored persistently, so it survives
+        process restarts.
+
+    .. py:method:: reader(name)
+
+        :returns: a :py:class:`ResultReader` handle bound to the named reader.
+
+    .. py:method:: read_for(reader)
+
+        Non-destructively read the result for a declared reader. Reading never
+        removes the result. Raises ``KeyError`` if the reader was not declared
+        while the contract is still active; returns ``EmptyData`` once the
+        contract has been completed and cleaned up.
+
+    .. py:method:: acknowledge(reader)
+
+        Record that the named reader has consumed the result. The result and
+        its contract are deleted only when every declared reader has
+        acknowledged (or been released). Returns the result, or ``EmptyData``
+        if it was not ready yet or the contract had already expired.
+
+    .. py:method:: release_reader(reader)
+
+        Abandon a reader that will never acknowledge the result. Returns
+        ``True`` if the release completes the contract and removes the result,
+        otherwise ``False``.
+
+
+.. py:class:: ResultReader(result, name)
+
+    Handle returned by :py:meth:`Result.reader` representing one declared
+    reader of a task result. Two independent processes can open handles for
+    the same reader name, or for different reader names, against the same
+    database. All operations are persisted, so unacknowledged results survive
+    a process restart without re-running the task.
+
+    .. py:method:: read()
+
+        Return the result without removing it, or ``EmptyData`` if it is not
+        ready or the contract has been cleaned up.
+
+    .. py:method:: get(blocking=False, timeout=None, backoff=1.15, max_delay=1.0)
+
+        Non-destructively read the result, optionally blocking until it is
+        available. Raises :py:class:`ResultTimeout` if the timeout elapses
+        first. Unlike :py:meth:`Result.get`, this never deletes the result.
+
+    .. py:method:: acknowledge()
+
+        Record this reader's acknowledgement. The underlying result is removed
+        only once all declared readers are done. Returns the result value, or
+        ``EmptyData`` if it was not ready when acknowledged.
+
+    .. py:method:: release()
+
+        Mark this reader as permanently gone without acknowledging. Returns
+        ``True`` if this completes the contract and removes the result.
+
 
 .. py:class:: ResultGroup
 
@@ -2451,6 +2594,13 @@ Huey comes with several built-in storage implementations:
     :param kwargs: Additional keyword arguments passed to the ``sqlite3``
         connection constructor.
 
+    Multi-reader result contracts are stored in two additional tables,
+    ``result_contract`` (the result key and optional deadline) and
+    ``result_reader`` (one row per named reader with its acknowledgement
+    flag). The result value itself continues to be stored in the ``kv`` table.
+    All contract operations run inside an exclusive transaction, so separate
+    processes or threads can acknowledge different readers safely.
+
 
 .. py:class:: CySqliteStorage(name='huey', filename='huey.db', pragmas=None, timeout=5, strict_fifo=False, create_tables=True, **kwargs)
 
@@ -2543,4 +2693,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-
