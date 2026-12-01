@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 ''' Tests for the BaseRequest and BaseResponse objects and their subclasses. '''
 
+import os
 import unittest
 import sys
+import tempfile
 
 import itertools
 
@@ -13,6 +15,276 @@ import wsgiref.util
 import base64
 
 from bottle import BaseRequest, BaseResponse, LocalRequest
+
+
+class ForwardOnlyInput:
+    def __init__(self, data):
+        self.data = data
+        self.position = 0
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = len(self.data) - self.position
+        part = self.data[self.position:self.position + size]
+        self.position += len(part)
+        return part
+
+
+class OneByteInput(ForwardOnlyInput):
+    def read(self, size=-1):
+        return super().read(1)
+
+
+class SmallBodyRequest(BaseRequest):
+    MEMFILE_MAX = 8
+
+
+class TestRequestBodyHandles(unittest.TestCase):
+    def make_request(self, data, request_class=BaseRequest, **environ):
+        env = {}
+        wsgiref.util.setup_testing_defaults(env)
+        env['wsgi.input'] = ForwardOnlyInput(data)
+        env['CONTENT_LENGTH'] = str(len(data))
+        env.update(environ)
+        return request_class(env), env
+
+    def test_handles_have_independent_positions(self):
+        request, env = self.make_request(tob('abcdef'))
+        first = request.open_body()
+        second = request.open_body()
+        self.assertEqual(tob('ab'), first.read(2))
+        self.assertEqual(tob('abc'), second.read(3))
+        first.close()
+        self.assertEqual(tob('def'), second.read())
+        self.assertEqual(6, env['wsgi.input'].position)
+
+    def test_handle_supports_file_protocol(self):
+        request, env = self.make_request(tob('one\ntwo\n'))
+        with request.open_body() as handle:
+            self.assertEqual(tob('one\n'), handle.readline())
+            self.assertEqual([tob('two\n')], list(handle))
+        self.assertTrue(handle.closed)
+
+    def test_replacing_wsgi_input_reopens_body(self):
+        request, env = self.make_request(tob('old'))
+        self.assertEqual(tob('old'), request.body.read())
+        request['wsgi.input'] = ForwardOnlyInput(tob('new'))
+        env['CONTENT_LENGTH'] = '3'
+        self.assertEqual(tob('new'), request.body.read())
+
+    def test_temp_file_is_closed_with_unclosed_handle(self):
+        old_tempdir = tempfile.tempdir
+        with tempfile.TemporaryDirectory() as tempdir:
+            tempfile.tempdir = tempdir
+            try:
+                request, env = self.make_request(tob('x') * 20, SmallBodyRequest)
+                body = request.body
+                self.assertTrue(hasattr(body, 'fileno'))
+                self.assertEqual(tob('x') * 20, body.read())
+                self.assertEqual(1, len(os.listdir(tempdir)))
+                request.close()
+                self.assertEqual([], os.listdir(tempdir))
+            finally:
+                tempfile.tempdir = old_tempdir
+
+    def test_open_body_accepts_memfile_limit(self):
+        old_tempdir = tempfile.tempdir
+        with tempfile.TemporaryDirectory() as tempdir:
+            tempfile.tempdir = tempdir
+            try:
+                request, env = self.make_request(tob('x') * 20)
+                body = request.open_body(memfile_max=8)
+                self.assertTrue(hasattr(body, 'fileno'))
+                self.assertEqual(tob('x') * 20, body.read())
+                request.close()
+            finally:
+                tempfile.tempdir = old_tempdir
+
+    def test_open_body_rejects_changed_memfile_limit(self):
+        request, env = self.make_request(tob('x') * 20)
+        request.open_body(memfile_max=8)
+        self.assertRaises(ValueError, request.open_body, memfile_max=16)
+        request.close()
+
+    def test_lazy_prefix_waits_for_temp_file_threshold(self):
+        old_tempdir = tempfile.tempdir
+        with tempfile.TemporaryDirectory() as tempdir:
+            tempfile.tempdir = tempdir
+            try:
+                request, env = self.make_request(tob('x') * 20, SmallBodyRequest)
+                handle = request.open_body()
+                self.assertEqual(tob('xxxx'), handle.read(4))
+                self.assertEqual([], os.listdir(tempdir))
+                self.assertEqual(tob('x') * 10, handle.read(10))
+                self.assertEqual(1, len(os.listdir(tempdir)))
+                request.close()
+                self.assertEqual([], os.listdir(tempdir))
+            finally:
+                tempfile.tempdir = old_tempdir
+
+    def test_response_close_removes_temp_file(self):
+        app = bottle.Bottle()
+        old_limit = BaseRequest.MEMFILE_MAX
+        old_tempdir = tempfile.tempdir
+        BaseRequest.MEMFILE_MAX = 8
+        try:
+            with tempfile.TemporaryDirectory() as tempdir:
+                tempfile.tempdir = tempdir
+
+                @app.post('/')
+                def upload():
+                    bottle.request.open_body().read()
+                    return []
+
+                env = {}
+                wsgiref.util.setup_testing_defaults(env)
+                env['REQUEST_METHOD'] = 'POST'
+                env['PATH_INFO'] = '/'
+                data = tob('x') * 20
+                env['CONTENT_LENGTH'] = str(len(data))
+                env['wsgi.input'] = ForwardOnlyInput(data)
+                response = app(env, lambda status, headers, exc_info=None: None)
+                self.assertEqual(1, len(os.listdir(tempdir)))
+                response.close()
+                self.assertEqual([], os.listdir(tempdir))
+        finally:
+            BaseRequest.MEMFILE_MAX = old_limit
+            tempfile.tempdir = old_tempdir
+
+    def test_head_response_closes_request_body(self):
+        app = bottle.Bottle()
+        old_limit = BaseRequest.MEMFILE_MAX
+        old_tempdir = tempfile.tempdir
+        BaseRequest.MEMFILE_MAX = 8
+        try:
+            with tempfile.TemporaryDirectory() as tempdir:
+                tempfile.tempdir = tempdir
+
+                @app.route('/')
+                def upload():
+                    bottle.request.open_body().read()
+                    return 'response'
+
+                env = {}
+                wsgiref.util.setup_testing_defaults(env)
+                env['REQUEST_METHOD'] = 'HEAD'
+                env['PATH_INFO'] = '/'
+                data = tob('x') * 20
+                env['CONTENT_LENGTH'] = str(len(data))
+                env['wsgi.input'] = ForwardOnlyInput(data)
+                response = app(env, lambda status, headers, exc_info=None: None)
+                self.assertEqual([], list(response))
+                self.assertEqual([], os.listdir(tempdir))
+        finally:
+            BaseRequest.MEMFILE_MAX = old_limit
+            tempfile.tempdir = old_tempdir
+
+    def test_form_and_json_share_forward_only_input(self):
+        form_data = tob('a=1&b=two')
+        json_data = tob(json_dumps({'a': 1, 'b': 'two'}))
+        form_request, form_env = self.make_request(
+            form_data, CONTENT_TYPE='application/x-www-form-urlencoded')
+        json_request, json_env = self.make_request(
+            json_data, CONTENT_TYPE='application/json')
+        self.assertEqual('1', form_request.POST['a'])
+        self.assertEqual(form_data, form_request.body.read())
+        self.assertEqual({'a': 1, 'b': 'two'}, json_request.json)
+        self.assertEqual(json_data, json_request.body.read())
+        self.assertEqual(len(form_data), form_env['wsgi.input'].position)
+        self.assertEqual(len(json_data), json_env['wsgi.input'].position)
+
+    def test_prefix_read_does_not_buffer_entire_body(self):
+        data = tob('a=1&b=two')
+        request, env = self.make_request(
+            data, CONTENT_TYPE='application/x-www-form-urlencoded')
+        handle = request.open_body()
+        self.assertEqual(tob('a=1'), handle.read(3))
+        self.assertEqual(3, env['wsgi.input'].position)
+        self.assertEqual('two', request.POST['b'])
+        self.assertEqual(len(data), env['wsgi.input'].position)
+
+    def test_chunked_failure_position_is_shared(self):
+        request, env = self.make_request(
+            tob('4\r\nab'), HTTP_TRANSFER_ENCODING='chunked')
+        del env['CONTENT_LENGTH']
+        first = request.open_body()
+        second = request.open_body()
+        self.assertEqual(tob('ab'), first.read(10))
+        self.assertRaises(HTTPError, first.read, 1)
+        self.assertEqual(2, first.tell())
+        self.assertEqual(tob('ab'), second.read())
+        self.assertRaises(HTTPError, second.read, 1)
+        self.assertEqual(2, second.tell())
+
+    def test_chunked_one_byte_short_reads(self):
+        raw = tob('1\r\nx\r\nff\r\n' + 'y' * 255 + '\r\n0\r\n')
+        expected = tob('x' + 'y' * 255)
+        env = {}
+        wsgiref.util.setup_testing_defaults(env)
+        env['HTTP_TRANSFER_ENCODING'] = 'chunked'
+        env['wsgi.input'] = OneByteInput(raw)
+        request = BaseRequest(env)
+        first = request.open_body()
+        second = request.open_body()
+        self.assertEqual(expected[:3], first.read(3))
+        self.assertEqual(expected[:7], second.read(7))
+        self.assertEqual(expected[3:], first.read())
+        self.assertEqual(expected[7:], second.read())
+
+    def test_streaming_response_can_finish_reading_before_cleanup(self):
+        app = bottle.Bottle()
+
+        @app.post('/')
+        def stream():
+            handle = bottle.request.open_body()
+            self.assertEqual(tob('ab'), handle.read(2))
+
+            def generate():
+                yield tob('first')
+                self.assertEqual(tob('cdef'), handle.read())
+                yield tob('second')
+
+            return generate()
+
+        env = {}
+        wsgiref.util.setup_testing_defaults(env)
+        env['REQUEST_METHOD'] = 'POST'
+        env['PATH_INFO'] = '/'
+        env['CONTENT_LENGTH'] = '6'
+        env['wsgi.input'] = ForwardOnlyInput(tob('abcdef'))
+        response = app(env, lambda status, headers, exc_info=None: None)
+        try:
+            self.assertEqual([tob('first'), tob('second')], list(response))
+            self.assertIn('bottle.request.body', env)
+        finally:
+            response.close()
+        self.assertNotIn('bottle.request.body', env)
+
+    def test_error_handler_can_reopen_forward_only_body(self):
+        app = bottle.Bottle()
+
+        @app.post('/')
+        def fail():
+            handle = bottle.request.open_body()
+            self.assertEqual(tob('ab'), handle.read(2))
+            raise RuntimeError('boom')
+
+        @app.error(500)
+        def handle_error(error):
+            return bottle.request.open_body().read()
+
+        env = {}
+        wsgiref.util.setup_testing_defaults(env)
+        env['REQUEST_METHOD'] = 'POST'
+        env['PATH_INFO'] = '/'
+        env['CONTENT_LENGTH'] = '6'
+        env['wsgi.input'] = ForwardOnlyInput(tob('abcdef'))
+        response = app(env, lambda status, headers, exc_info=None: None)
+        try:
+            self.assertEqual(tob('abcdef'), b''.join(response))
+        finally:
+            response.close()
+        self.assertNotIn('bottle.request.body', env)
 
 
 class TestRequest(unittest.TestCase):

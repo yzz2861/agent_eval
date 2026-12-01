@@ -228,6 +228,314 @@ class BottleException(Exception):
     """ A base class for exceptions used by bottle. """
     pass
 
+
+class _FixedLengthBodyReader:
+    def __init__(self, read, size):
+        self._read = read
+        self._remaining = max(0, size)
+
+    def read(self, bufsize):
+        if not self._remaining:
+            return
+        part = self._read(min(self._remaining, bufsize))
+        if part:
+            self._remaining -= len(part)
+            yield part
+
+    @property
+    def finished(self):
+        return self._remaining == 0
+
+
+class _ChunkedBodyReader:
+    def __init__(self, read):
+        self._read = read
+        self._state = 'chunk-header'
+        self._header = b''
+        self._buffer = b''
+        self._remaining = 0
+        self._finished = False
+        self._error = HTTPError(400, 'Error while parsing chunked transfer body.')
+
+    def _read1(self):
+        if self._buffer:
+            part, self._buffer = self._buffer[:1], self._buffer[1:]
+            return part
+        return self._read(1)
+
+    def read(self, bufsize):
+        if self._finished:
+            return
+        data = b''
+        while not self._finished and len(data) < bufsize:
+            if self._state == 'chunk-header':
+                part = self._read1()
+                if not part:
+                    raise self._error
+                self._header += part
+                if len(self._header) > 1024 * 64:
+                    raise self._error
+                if self._header[-2:] != b'\r\n':
+                    continue
+                size, _, _ = self._header.partition(b';')
+                try:
+                    self._remaining = int(size.strip(), 16)
+                except ValueError:
+                    raise self._error
+                self._header = b''
+                if self._remaining == 0:
+                    self._finished = True
+                    break
+                self._state = 'chunk-data'
+
+            elif self._state == 'chunk-data':
+                wanted = min(self._remaining, bufsize - len(data))
+                chunk = self._read(wanted)
+                if not chunk:
+                    if data:
+                        break
+                    raise self._error
+                if len(chunk) > wanted:
+                    extra, chunk = chunk[wanted:], chunk[:wanted]
+                    self._buffer = extra + self._buffer
+                data += chunk
+                self._remaining -= len(chunk)
+                if self._remaining == 0:
+                    self._state = 'chunk-cr'
+                if len(data) >= bufsize:
+                    break
+
+            elif self._state == 'chunk-cr':
+                if self._read1() != b'\r':
+                    raise self._error
+                self._state = 'chunk-lf'
+
+            elif self._state == 'chunk-lf':
+                if self._read1() != b'\n':
+                    raise self._error
+                self._state = 'chunk-header'
+
+        if data:
+            yield data
+        elif self._state == 'chunk-data':
+            raise self._error
+
+    @property
+    def finished(self):
+        return self._finished
+
+
+class _RequestBodyBuffer:
+    def __init__(self, source, request, memfile_max):
+        self._source = source
+        self._request = request
+        self._memfile_max = memfile_max
+        self._spool = BytesIO()
+        self._size = 0
+        self._complete = False
+        self._closed = False
+        self._error = None
+        self._condition = threading.Condition()
+        self._reader = None
+
+    def _use_temp_file(self):
+        old_spool = self._spool
+        temp_file = NamedTemporaryFile(mode='w+b')
+        old_spool.seek(0)
+        while True:
+            chunk = old_spool.read(1024 * 64)
+            if not chunk:
+                break
+            temp_file.write(chunk)
+        self._spool = temp_file
+        old_spool.close()
+
+    def _load(self, size):
+        request = self._request
+        if self._reader is None:
+            if request.chunked:
+                self._reader = _ChunkedBodyReader(self._source.read)
+            else:
+                self._reader = _FixedLengthBodyReader(
+                    self._source.read, request.content_length)
+        bufsize = min(size, self._memfile_max) or self._memfile_max
+        target_size = self._size + size
+        while not self._reader.finished and self._size < target_size:
+            for part in self._reader.read(bufsize):
+                part = part[:target_size - self._size]
+                self._spool.write(part)
+                self._size += len(part)
+                if isinstance(self._spool, BytesIO) and self._size > self._memfile_max:
+                    self._use_temp_file()
+                self._condition.notify_all()
+        if self._reader.finished:
+            self._complete = True
+
+    def fill(self, size):
+        with self._condition:
+            if self._closed:
+                raise ValueError('I/O operation on closed file.')
+            if self._error:
+                raise self._error
+            if not self._complete and self._size < size:
+                try:
+                    self._load(size - self._size)
+                except Exception as error:
+                    self._error = error
+                    self._condition.notify_all()
+                    raise
+            return self._size
+
+    def load_all(self):
+        with self._condition:
+            if self._closed:
+                raise ValueError('I/O operation on closed file.')
+            if self._error:
+                raise self._error
+            if not self._complete:
+                try:
+                    while not self._complete and self._error is None:
+                        self._load(self._memfile_max)
+                except Exception as error:
+                    self._error = error
+                    self._condition.notify_all()
+                    raise
+            return self._size
+
+    def read_from(self, position, size):
+        with self._condition:
+            if self._closed:
+                raise ValueError('I/O operation on closed file.')
+            self._spool.seek(position)
+            return self._spool.read(size)
+
+    def open(self):
+        return _RequestBodyHandle(self)
+
+    def close(self):
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            spool, self._spool = self._spool, None
+            self._condition.notify_all()
+        spool.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class _RequestBodyHandle:
+    def __init__(self, buffer):
+        self._buffer = buffer
+        self._position = 0
+        self._closed = False
+
+    def _check_open(self):
+        if self._closed:
+            raise ValueError('I/O operation on closed file.')
+
+    def read(self, size=-1):
+        self._check_open()
+        if size is None or size < 0:
+            try:
+                total_size = self._buffer.load_all()
+            except Exception:
+                if self._position >= self._buffer._size:
+                    raise
+                total_size = self._buffer._size
+            size = total_size - self._position
+            if size <= 0:
+                return b''
+        elif size == 0:
+            return b''
+        else:
+            try:
+                self._buffer.fill(self._position + size)
+            except Exception:
+                if self._position >= self._buffer._size:
+                    raise
+        data = self._buffer.read_from(self._position, size)
+        self._position += len(data)
+        return data
+
+    def readline(self, size=-1):
+        self._check_open()
+        if size is None or size < 0:
+            size = -1
+        line = b''
+        while size < 0 or len(line) < size:
+            part = self.read(1)
+            if not part:
+                break
+            line += part
+            if part == b'\n':
+                break
+        return line
+
+    def readlines(self, hint=-1):
+        lines = []
+        total = 0
+        while hint is None or hint < 0 or total < hint:
+            line = self.readline()
+            if not line:
+                break
+            lines.append(line)
+            total += len(line)
+        return lines
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
+
+    def seek(self, offset, whence=0):
+        self._check_open()
+        if whence == 0:
+            position = offset
+        elif whence == 1:
+            position = self._position + offset
+        elif whence == 2:
+            self.read()
+            position = self._position + offset
+        else:
+            raise ValueError('Invalid whence value: %r' % whence)
+        if position < 0:
+            raise ValueError('negative seek position %r' % position)
+        self._position = position
+        return position
+
+    def tell(self):
+        self._check_open()
+        return self._position
+
+    def fileno(self):
+        self._check_open()
+        with self._buffer._condition:
+            if self._buffer._closed:
+                raise ValueError('I/O operation on closed file.')
+            return self._buffer._spool.fileno()
+
+    def close(self):
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    @property
+    def closed(self):
+        return self._closed
+
 ###############################################################################
 # Routing ######################################################################
 ###############################################################################
@@ -1056,15 +1364,30 @@ class Bottle:
             new_iter = _closeiter(new_iter, out.close)
         return new_iter
 
+    def _close_request_body(self, environ):
+        body_buffer = environ.pop('bottle.request.body', None)
+        if body_buffer is not None:
+            body_buffer.close()
+
+    def _attach_request_body_close(self, out, environ):
+        if 'bottle.request.body' not in environ:
+            return out
+        callbacks = []
+        if hasattr(out, 'close'):
+            callbacks.append(out.close)
+        callbacks.append(lambda: self._close_request_body(environ))
+        return _closeiter(out, callbacks)
+
     def wsgi(self, environ, start_response):
         """ The bottle WSGI-interface. """
         out = None
         try:
             out = self._cast(self._handle(environ))
+            out = self._attach_request_body_close(out, environ)
             # rfc2616 section 4.3
             if response._status_code in (100, 101, 204, 304) \
                or environ['REQUEST_METHOD'] == 'HEAD':
-                if hasattr(out, 'close'): out.close()
+                _try_close(out)
                 out = []
             exc_info = environ.get('bottle.exc_info')
             if exc_info is not None:
@@ -1075,6 +1398,7 @@ class Bottle:
             raise
         except Exception as E:
             _try_close(out)
+            self._close_request_body(environ)
             if not self.catchall: raise
             err = '<h1>Critical error while processing request: %s</h1>' \
                   % html_escape(environ.get('PATH_INFO', '/'))
@@ -1259,62 +1583,34 @@ class BaseRequest:
                 raise HTTPError(400, 'Invalid JSON', exception=err)
         return None
 
-    def _iter_body(self, read, bufsize):
-        maxread = max(0, self.content_length)
-        while maxread:
-            part = read(min(maxread, bufsize))
-            if not part: break
-            yield part
-            maxread -= len(part)
-
-    @staticmethod
-    def _iter_chunked(read, bufsize):
-        err = HTTPError(400, 'Error while parsing chunked transfer body.')
-        rn, sem, bs = b'\r\n', b';', b''
-        while True:
-            header = read(1)
-            while header[-2:] != rn:
-                c = read(1)
-                header += c
-                if not c: raise err
-                if len(header) > bufsize: raise err
-            size, _, _ = header.partition(sem)
-            try:
-                maxread = int(size.strip(), 16)
-            except ValueError:
-                raise err
-            if maxread == 0: break
-            buff = bs
-            while maxread > 0:
-                if not buff:
-                    buff = read(min(maxread, bufsize))
-                part, buff = buff[:maxread], buff[maxread:]
-                if not part: raise err
-                yield part
-                maxread -= len(part)
-            if read(2) != rn:
-                raise err
-
     @DictProperty('environ', 'bottle.request.body', read_only=True)
-    def _body(self):
+    def _body_buffer(self):
         try:
-            read_func = self.environ['wsgi.input'].read
+            source = self.environ['wsgi.input']
         except KeyError:
-            self.environ['wsgi.input'] = BytesIO()
-            return self.environ['wsgi.input']
-        body_iter = self._iter_chunked if self.chunked else self._iter_body
-        body, body_size, is_temp_file = BytesIO(), 0, False
-        for part in body_iter(read_func, self.MEMFILE_MAX):
-            body.write(part)
-            body_size += len(part)
-            if not is_temp_file and body_size > self.MEMFILE_MAX:
-                body, tmp = NamedTemporaryFile(mode='w+b'), body
-                body.write(tmp.getvalue())
-                del tmp
-                is_temp_file = True
-        self.environ['wsgi.input'] = body
-        body.seek(0)
-        return body
+            source = BytesIO()
+        return _RequestBodyBuffer(source, self, self.MEMFILE_MAX)
+
+    def open_body(self, memfile_max=None):
+        """ Open an independent, lazily read request body handle. """
+        if memfile_max is None:
+            memfile_max = self.MEMFILE_MAX
+        if 'bottle.request.body' in self.environ:
+            if self._body_buffer._memfile_max != memfile_max:
+                raise ValueError('Request body buffer already exists.')
+        else:
+            try:
+                source = self.environ['wsgi.input']
+            except KeyError:
+                source = BytesIO()
+            self.environ['bottle.request.body'] = _RequestBodyBuffer(
+                source, self, memfile_max)
+        return self._body_buffer.open()
+
+    def close(self):
+        body_buffer = self.environ.pop('bottle.request.body', None)
+        if body_buffer is not None:
+            body_buffer.close()
 
     def _get_body_string(self, maxread):
         """ Read body into a string. Raise HTTPError(413) on requests that are
@@ -1328,13 +1624,10 @@ class BaseRequest:
 
     @property
     def body(self):
-        """ The HTTP request body as a seek-able file-like object. Depending on
-            :attr:`MEMFILE_MAX`, this is either a temporary file or a
-            :class:`io.BytesIO` instance. Accessing this property for the first
-            time reads and replaces the ``wsgi.input`` environ variable.
-            Subsequent accesses just do a `seek(0)` on the file object. """
-        self._body.seek(0)
-        return self._body
+        """ Open an independent, seek-able request body handle. """
+        body = self._body_buffer
+        body.load_all()
+        return body.open()
 
     @property
     def chunked(self):
@@ -1532,7 +1825,9 @@ class BaseRequest:
             todelete = ('headers', 'cookies')
 
         for key in todelete:
-            self.environ.pop('bottle.request.' + key, None)
+            body_buffer = self.environ.pop('bottle.request.' + key, None)
+            if body_buffer is not None:
+                body_buffer.close()
 
     def __repr__(self):
         return '<%s: %s %s>' % (self.__class__.__name__, self.method, self.url)

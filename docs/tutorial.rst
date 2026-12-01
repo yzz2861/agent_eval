@@ -662,7 +662,7 @@ requests or those that did not contain ``application/json`` data. Parsing errors
 Raw Request Data
 --------------------
 
-You can access the raw body data as a file-like object via :attr:`Request.body <BaseRequest.body>`. This is a :class:`io.BytesIO` buffer or a temporary file depending on the content length and :attr:`Request.MEMFILE_MAX <BaseRequest.MEMFILE_MAX>` setting. In both cases the body is completely buffered before you can access the attribute. If you expect huge amounts of data and want to get direct unbuffered access to the stream, have a look at ``request['wsgi.input']``.
+Use :meth:`Request.open_body <BaseRequest.open_body>` for independent, forward-reading file-like handles. Each handle has its own read position, so closing one handle does not affect the others. Data is buffered in a :class:`io.BytesIO` object or moved to a temporary file once the configurable memory limit is exceeded. :attr:`Request.body <BaseRequest.body>` keeps the fully buffered, seek-able behavior. Unclosed handles are cleaned up automatically at the end of a request, while streaming responses may finish their final read first.
 
 
 WSGI Environment
@@ -803,4 +803,3 @@ Glossary
    source directory
       The directory which, including its subdirectories, contains all
       source files for one Sphinx project.
-
