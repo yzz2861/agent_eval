@@ -122,6 +122,22 @@ class JsonPatch:
     ) -> Self: ...
     def to_string(self, dumps: Callable[[Any], str] | None = None) -> str: ...
     def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
+    def rebase_result(
+        self,
+        base: Any,
+        onto: Any,
+        key: str | Callable[[Any, tuple[str, ...]], Any] | None = None,
+        key_paths: Mapping[str, str | Callable[[Any, tuple[str, ...]], Any]] | None = None,
+        check_tests: bool = True,
+    ) -> RebaseResult: ...
+    def rebase(
+        self,
+        base: Any,
+        onto: Any,
+        key: str | Callable[[Any, tuple[str, ...]], Any] | None = None,
+        key_paths: Mapping[str, str | Callable[[Any, tuple[str, ...]], Any]] | None = None,
+        check_tests: bool = True,
+    ) -> JsonPatch: ...
 
 class JsonPatchWithAppend(JsonPatch): ...
 
@@ -149,3 +165,138 @@ class DiffBuilder:
     def remove(self, index: Any) -> None: ...
     def __iter__(self) -> Iterator[Any]: ...
     def execute(self) -> Iterator[dict[str, Any]]: ...
+
+
+# Identity-aware rebase of two patches derived from a common base document.
+class OperationReference:
+    side: str
+    index: int
+    operation: dict[str, Any]
+    def __init__(self, side: str, index: int, operation: Mapping[str, Any]) -> None: ...
+    @property
+    def op(self) -> str | None: ...
+    @property
+    def path(self) -> Any: ...
+    @property
+    def from_path(self) -> Any: ...
+    @property
+    def value(self) -> Any: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def describe(self) -> str: ...
+
+
+class RebaseConflictItem:
+    kind: str
+    message: str
+    row_key: Any
+    field_path: str | None
+    rebased_path: str | None
+    expected: Any
+    actual: Any
+    ours: OperationReference | None
+    theirs: OperationReference | None
+    def __init__(
+        self,
+        kind: str,
+        message: str,
+        *,
+        ours: OperationReference | None = None,
+        theirs: OperationReference | None = None,
+        row_key: Any = None,
+        field_path: str | None = None,
+        rebased_path: str | None = None,
+        expected: Any = None,
+        actual: Any = None,
+    ) -> None: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+
+class RebaseConflict(JsonPatchConflict):
+    conflicts: list[RebaseConflictItem]
+    result: RebaseResult | None
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        conflicts: Iterable[RebaseConflictItem] | None = None,
+        result: RebaseResult | None = None,
+        op: Any = None,
+    ) -> None: ...
+    @classmethod
+    def from_result(cls, result: RebaseResult) -> RebaseConflict: ...
+
+
+class RebaseResult:
+    patch: JsonPatch
+    conflicts: list[RebaseConflictItem]
+    base: Any
+    onto: JsonPatch
+    onto_document: Any
+    pointer_cls: type[JsonPointer]
+    def __init__(
+        self,
+        patch: JsonPatch,
+        conflicts: list[RebaseConflictItem],
+        *,
+        base: Any = None,
+        onto: JsonPatch | None = None,
+        onto_document: Any = None,
+        pointer_cls: type[JsonPointer] = ...,
+    ) -> None: ...
+    @property
+    def ok(self) -> bool: ...
+    def conflict_dicts(self) -> list[dict[str, Any]]: ...
+    def merge_document(self) -> Any: ...
+
+
+class PatchRebaser:
+    key: Any
+    key_paths: Mapping[str, Any] | None
+    pointer_cls: type[JsonPointer]
+    check_tests: bool
+    def __init__(
+        self,
+        key: Any = None,
+        key_paths: Mapping[str, Any] | None = None,
+        pointer_cls: type[JsonPointer] = ...,
+        check_tests: bool = True,
+    ) -> None: ...
+    def rebase(self, base: Any, patch: Any, onto: Any) -> RebaseResult: ...
+    def rebase_patch(self, base: Any, patch: Any, onto: Any) -> JsonPatch: ...
+
+
+def rebase_result(
+    base: Any,
+    patch: Any,
+    onto: Any,
+    key: Any = None,
+    key_paths: Mapping[str, Any] | None = None,
+    pointer_cls: type[JsonPointer] = ...,
+    check_tests: bool = True,
+) -> RebaseResult: ...
+
+
+def rebase_patch(
+    base: Any,
+    patch: Any,
+    onto: Any,
+    key: Any = None,
+    key_paths: Mapping[str, Any] | None = None,
+    pointer_cls: type[JsonPointer] = ...,
+    check_tests: bool = True,
+) -> JsonPatch: ...
+
+
+def merge_patches(
+    base: Any,
+    patch: Any,
+    onto: Any,
+    key: Any = None,
+    key_paths: Mapping[str, Any] | None = None,
+    pointer_cls: type[JsonPointer] = ...,
+    check_tests: bool = True,
+) -> Any: ...
+
+
+rebase_json_patch: Callable[..., JsonPatch]
+rebase_two_patches: Callable[..., JsonPatch]

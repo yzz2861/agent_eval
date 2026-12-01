@@ -1161,6 +1161,33 @@ class JsonPatch:
 
         return obj
 
+    def rebase_result(self, base, onto, key=None, key_paths=None,
+                      check_tests=True):
+        """Rebase this patch onto ``onto``, both derived from ``base``.
+
+        See :func:`rebase_result` for the semantics and the structured
+        RebaseResult returned.  The patch itself is not modified.
+        """
+        return rebase_result(base, self, onto, key=key,
+                            key_paths=key_paths,
+                            pointer_cls=self.pointer_cls,
+                            check_tests=check_tests)
+
+    def rebase(self, base, onto, key=None, key_paths=None,
+               check_tests=True):
+        """Return a copy of this patch with array references rewritten.
+
+        The references are transformed through the move/add/remove
+        operations of ``onto``; both patches must be based on the common
+        ``base`` document.  Raises RebaseConflict (a JsonPatchConflict)
+        when a test precondition fails or both patches change the same
+        logical field to different values.  The exception carries the
+        concrete operations of both sides.  See :func:`rebase_patch`.
+        """
+        return rebase_patch(base, self, onto, key=key, key_paths=key_paths,
+                            pointer_cls=self.pointer_cls,
+                            check_tests=check_tests)
+
     def _get_operation(self, operation):
         if not isinstance(operation, Mapping):
             raise InvalidJsonPatch("Operation must be an object", op=operation)
@@ -1867,3 +1894,1180 @@ def _to_existing_last(pointer, doc):
         raise JsonPointerException("invalid array index '{0}'".format(part))
 
     return subobj, part
+
+
+# ---------------------------------------------------------------------------
+# Identity-aware rebase of parallel JSON Patches
+# ---------------------------------------------------------------------------
+#
+# Two patches can be produced in parallel from one common base document.
+# When one patch moves, adds or removes array items, the other patch still
+# refers to those items by the indices of the common draft.  Rebasing
+# rewrites the references of the patch being rebased through the operations
+# of the other patch, following the same logical array items by their stable
+# row keys (or by identity tracked through the replayed operations).  Numeric
+# indices are never shifted blindly: a path such as /rows/0/name is resolved
+# to the row it addressed in the common draft and located again in the
+# document after the other patch's changes.
+
+
+class OperationReference:
+    """A concrete operation of one side of a rebase, for diagnostics."""
+
+    __slots__ = ('side', 'index', 'operation')
+
+    def __init__(self, side, index, operation):
+        self.side = side
+        self.index = index
+        self.operation = dict(operation)
+
+    @property
+    def op(self):
+        return self.operation.get('op')
+
+    @property
+    def path(self):
+        return self.operation.get('path')
+
+    @property
+    def from_path(self):
+        return self.operation.get('from')
+
+    @property
+    def value(self):
+        return self.operation.get('value')
+
+    def to_dict(self):
+        result = {'side': self.side, 'index': self.index}
+        result.update(self.operation)
+        return result
+
+    def describe(self):
+        """One-line, human-readable identification of the operation."""
+        location = self.operation.get('path', '')
+        if 'from' in self.operation:
+            location = 'from {0!r} to {1!r}'.format(
+                self.operation.get('from'), self.operation.get('path'))
+        text = '{0} operation #{1} ({2}) {3}'.format(
+            self.side, self.index, self.op, location)
+        if 'value' in self.operation:
+            text += ' value={0!r}'.format(self.operation['value'])
+        return text
+
+    def __str__(self):
+        return self.describe()
+
+
+class RebaseConflictItem:
+    """One conflict found while rebasing two patches from a common base."""
+
+    __slots__ = ('kind', 'message', 'row_key', 'field_path',
+                 'rebased_path', 'expected', 'actual', 'ours', 'theirs')
+
+    def __init__(self, kind, message, *, ours=None, theirs=None,
+                 row_key=None, field_path=None, rebased_path=None,
+                 expected=None, actual=None):
+        self.kind = kind
+        self.message = message
+        self.ours = ours
+        self.theirs = theirs
+        self.row_key = row_key
+        self.field_path = field_path
+        self.rebased_path = rebased_path
+        self.expected = expected
+        self.actual = actual
+
+    def to_dict(self):
+        return {
+            'kind': self.kind,
+            'message': self.message,
+            'row_key': self.row_key,
+            'field_path': self.field_path,
+            'rebased_path': self.rebased_path,
+            'expected': self.expected,
+            'actual': self.actual,
+            'ours': self.ours.to_dict() if self.ours is not None else None,
+            'theirs': self.theirs.to_dict() if self.theirs is not None else None,
+        }
+
+    def __str__(self):
+        return self.message
+
+
+class RebaseConflict(JsonPatchConflict):
+    """Raised when a patch cannot be rebased without a conflict.
+
+    The conflicts list holds RebaseConflictItem instances; every item
+    references the concrete operations of both sides that cause the
+    conflict.  It is a JsonPatchConflict, so existing handlers catch it.
+    """
+
+    def __init__(self, message=None, *, conflicts=None, result=None, op=None):
+        self.conflicts = list(conflicts or [])
+        self.result = result
+        if message is None:
+            message = 'patch rebase found {0} conflict(s)'.format(
+                len(self.conflicts))
+        super().__init__(message, op=op)
+
+    @classmethod
+    def from_result(cls, result):
+        lines = ['patch rebase found {0} conflict(s):'.format(
+            len(result.conflicts))]
+        for item in result.conflicts:
+            lines.append('- ' + item.message)
+            if item.ours is not None:
+                lines.append('    ours   : ' + item.ours.describe())
+            if item.theirs is not None:
+                lines.append('    theirs : ' + item.theirs.describe())
+        return cls(chr(10).join(lines), conflicts=result.conflicts,
+                   result=result)
+
+
+class RebaseResult:
+    """The outcome of rebasing one patch onto another."""
+
+    __slots__ = ('patch', 'conflicts', 'base', 'onto', 'onto_document',
+                 'pointer_cls')
+
+    def __init__(self, patch, conflicts, *, base=None, onto=None,
+                 onto_document=None, pointer_cls=JsonPointer):
+        self.patch = patch
+        self.conflicts = conflicts
+        self.base = base
+        self.onto = onto
+        self.onto_document = onto_document
+        self.pointer_cls = pointer_cls
+
+    @property
+    def ok(self):
+        """True when no conflict or failed precondition was found."""
+        return not self.conflicts
+
+    def conflict_dicts(self):
+        return [item.to_dict() for item in self.conflicts]
+
+    def merge_document(self):
+        """Apply the rebased patch to the document after the onto patch."""
+        return self.patch.apply(self.onto_document)
+
+
+def _canonical_json(value):
+    """A stable string key for a JSON-ish value, distinguishing 1/True/'1'."""
+    try:
+        return json.dumps(value, sort_keys=True, separators=(',', ':'),
+                          ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
+class _StableKeyResolver:
+    """Resolves the stable row key of array items.
+
+    key is either one field name used for every array of objects or a
+    callable taking the item and the unescaped parts of the array path.
+    key_paths maps JSON Pointer paths of arrays to a field name or a
+    callable, for arrays that use different row keys.
+    """
+
+    def __init__(self, key=None, key_paths=None, pointer_cls=JsonPointer):
+        self.pointer_cls = pointer_cls
+        self.default_field = key if isinstance(key, str) else None
+        self.custom_key = key if callable(key) and not isinstance(key, str) else None
+        self.array_fields = {}
+        if key_paths:
+            if not isinstance(key_paths, Mapping):
+                raise InvalidJsonPatch(
+                    'key_paths must be a mapping of array paths to key specs')
+            for array_path, spec in key_paths.items():
+                if isinstance(array_path, str):
+                    parts = tuple(pointer_cls(array_path).parts)
+                else:
+                    parts = tuple(array_path)
+                self.array_fields[parts] = spec
+
+    def field_spec(self, array_path):
+        spec = self.array_fields.get(tuple(array_path))
+        if spec is None:
+            spec = self.default_field
+        return spec
+
+    def row_identity(self, item, array_path):
+        """Returns (identity, human readable key value); identity hashable."""
+        spec = self.field_spec(array_path)
+        if callable(spec):
+            try:
+                key_value = spec(item, tuple(array_path))
+            except Exception:
+                key_value = None
+            return ('stable-key', 'callable', _canonical_json(key_value)), key_value
+        field = spec if isinstance(spec, str) else None
+        if field is not None and isinstance(item, Mapping) and field in item:
+            key_value = item[field]
+            return ('stable-key', field, _canonical_json(key_value)), key_value
+        if self.custom_key is not None:
+            try:
+                key_value = self.custom_key(item, tuple(array_path))
+            except Exception:
+                key_value = None
+            return ('stable-key', 'custom', _canonical_json(key_value)), key_value
+        return None, None
+
+
+class _SymArray:
+    """A symbolic array: ordered rows that carry identity tokens."""
+
+    __slots__ = ('path', 'rows')
+
+    def __init__(self, path):
+        self.path = path
+        self.rows = []
+
+
+class _SymRow:
+    """One element of a _SymArray, carrying its cross-patch identity."""
+
+    __slots__ = ('identity', 'value', 'key_label')
+
+    def __init__(self, identity, value, key_label=None):
+        self.identity = identity
+        self.value = value
+        self.key_label = key_label
+
+
+class _SymbolicFrame:
+    """A JSON document whose array items carry stable identities."""
+
+    __slots__ = ('resolver', 'root', '_new_row_count')
+
+    def __init__(self, document, resolver):
+        self.resolver = resolver
+        self.root = _build_symbolic(document, resolver, ())
+        self._new_row_count = 0
+
+    def new_row_identity(self):
+        self._new_row_count += 1
+        return ('new-row', self._new_row_count)
+
+
+def _build_symbolic(value, resolver, path=()):
+    if isinstance(value, Mapping):
+        return {str(key): _build_symbolic(item, resolver,
+                                         path + (str(key),))
+                for key, item in value.items()}
+    if isinstance(value, Sequence) and not isinstance(
+            value, (str, bytes, bytearray)):
+        array = _SymArray(path)
+        for index, item in enumerate(value):
+            item_path = path + (index,)
+            identity, key_label = resolver.row_identity(item, path)
+            if identity is None:
+                identity = ('positional', path, index)
+            row = _SymRow(identity,
+                          _build_symbolic(item, resolver, item_path),
+                          key_label)
+            array.rows.append(row)
+        return array
+    return value
+
+
+def _unwrap(node):
+    if isinstance(node, _SymArray):
+        return [_unwrap(row.value) for row in node.rows]
+    if isinstance(node, Mapping):
+        return {key: _unwrap(item) for key, item in node.items()}
+    return node
+
+
+_DIGITS = set('0123456789')
+
+
+def _strict_array_index(part):
+    """Parses a JSON Pointer array token like JsonPointer.get_part."""
+    if not isinstance(part, str) or not part:
+        raise JsonPointerException("invalid array index {0!r}".format(part))
+    if part == '0':
+        return 0
+    if part[0] == '0' or any(char not in _DIGITS for char in part):
+        raise JsonPointerException(
+            "'{0}' is not a valid sequence index".format(part))
+    return int(part)
+
+
+def _last_row_label(labels):
+    return next((label for label in reversed(labels)
+                 if label is not None), None)
+
+
+def _resolve_existing(frame, parts):
+    """Walks parts that must name existing locations.
+
+    Returns (logical address, reached node, row key labels crossed).
+    A logical segment is ('k', key) for an object member or
+    ('r', identity) for an array item.
+    """
+    node = frame.root
+    logical = []
+    row_labels = []
+    for part in parts:
+        if isinstance(node, _SymArray):
+            index = _strict_array_index(part)
+            if index >= len(node.rows):
+                raise JsonPatchPathNotFound(
+                    "array index {0} is out of range".format(part))
+            row = node.rows[index]
+            logical.append(('r', row.identity))
+            row_labels.append(row.key_label)
+            node = row.value
+        elif isinstance(node, Mapping):
+            if part not in node:
+                raise JsonPatchPathNotFound(
+                    "object member {0!r} does not exist".format(part))
+            logical.append(('k', part))
+            node = node[part]
+        else:
+            raise JsonPatchConflict(
+                "cannot resolve pointer part {0!r} through a scalar"
+                .format(part))
+    return tuple(logical), node, row_labels
+
+
+def _locate_logical(frame, logical):
+    """Locates a logical address in a frame.
+
+    Returns (concrete pointer parts, node), or None when a row or member
+    of the address is absent.
+    """
+    node = frame.root
+    concrete = []
+    for segment in logical:
+        kind = segment[0]
+        if kind == 'k':
+            key = segment[1]
+            if not isinstance(node, Mapping) or key not in node:
+                return None
+            concrete.append(key)
+            node = node[key]
+        else:
+            identity = segment[1]
+            if not isinstance(node, _SymArray):
+                return None
+            for index, row in enumerate(node.rows):
+                if row.identity == identity:
+                    concrete.append(index)
+                    node = row.value
+                    break
+            else:
+                return None
+    return tuple(concrete), node
+
+
+def _missing_row_identity(logical, frame):
+    """Returns the identity of the first array row missing in frame."""
+    node = frame.root
+    for segment in logical:
+        if segment[0] == 'k':
+            key = segment[1]
+            if not isinstance(node, Mapping) or key not in node:
+                return None
+            node = node[key]
+        else:
+            identity = segment[1]
+            if not isinstance(node, _SymArray):
+                return identity
+            for row in node.rows:
+                if row.identity == identity:
+                    node = row.value
+                    break
+            else:
+                return identity
+    return None
+
+
+class _PlanTrace:
+    """What a symbolic replay of one operation references."""
+
+    __slots__ = ('op_name', 'raw', 'target_logical', 'source_logical',
+                 'row_key', 'test_ok', 'actual_value', 'plan',
+                 'created_identity')
+
+    def __init__(self, op_name, raw):
+        self.op_name = op_name
+        self.raw = raw
+        self.target_logical = None
+        self.source_logical = None
+        self.row_key = None
+        self.test_ok = None
+        self.actual_value = None
+        self.plan = None
+        self.created_identity = None
+
+
+def _apply_add(frame, path_parts, value, trace, forced_identity=None):
+    if not path_parts:
+        frame.root = _build_symbolic(value, frame.resolver)
+        trace.target_logical = ()
+        trace.plan = {'mode': 'root'}
+        trace.created_identity = ('root',)
+        return
+
+    parent_logical, parent, _ = _resolve_existing(frame, path_parts[:-1])
+    last = path_parts[-1]
+
+    if isinstance(parent, _SymArray):
+        if last == '-':
+            index = len(parent.rows)
+            anchor = None
+        else:
+            index = _strict_array_index(last)
+            if index > len(parent.rows):
+                raise JsonPatchConflict(
+                    "can't insert outside of list", op=trace.raw)
+            anchor = parent.rows[index] if index < len(parent.rows) else None
+
+        if forced_identity is not None:
+            identity = forced_identity
+            key_label = None
+        else:
+            identity, key_label = frame.resolver.row_identity(value, parent.path)
+            if identity is None:
+                identity = frame.new_row_identity()
+
+        row = _SymRow(identity,
+                      _build_symbolic(value, frame.resolver,
+                                      parent.path + (index,)),
+                      key_label)
+        parent.rows.insert(index, row)
+        trace.created_identity = identity
+        trace.target_logical = parent_logical + (('r', identity),)
+        trace.row_key = key_label
+        trace.plan = {
+            'mode': 'array_insert',
+            'parent_logical': parent_logical,
+            'anchor_logical':
+                parent_logical + (('r', anchor.identity),)
+                if anchor is not None else None,
+            'end': anchor is None,
+        }
+
+    elif isinstance(parent, Mapping):
+        parent[last] = _build_symbolic(value, frame.resolver)
+        trace.target_logical = parent_logical + (('k', last),)
+        trace.plan = {'mode': 'key', 'parent_logical': parent_logical,
+                      'key': last}
+    else:
+        raise JsonPatchConflict(
+            "unable to fully resolve json pointer", op=trace.raw)
+
+
+def _apply_move(frame, op, pointer_cls, trace):
+    from_parts = list(pointer_cls(op['from']).parts)
+    path_parts = list(pointer_cls(op['path']).parts)
+
+    if not from_parts:
+        # Moving the whole document is a no-op, matching MoveOperation.
+        trace.target_logical = ()
+        trace.plan = {'mode': 'noop'}
+        return
+
+    if _is_inside(path_parts, from_parts):
+        raise JsonPatchConflict(
+            'Cannot move values into their own children', op=op)
+
+    # Remove the source first, keeping its symbolic token so identity travels.
+    src_parent_logical, src_parent, _ = _resolve_existing(
+        frame, from_parts[:-1])
+    src_last = from_parts[-1]
+    moved_row = None
+    moved_node = None
+
+    if isinstance(src_parent, _SymArray):
+        src_index = _strict_array_index(src_last)
+        if src_index >= len(src_parent.rows):
+            raise JsonPatchPathNotFound(
+                "can't move a non-existent array item", op=op)
+        moved_row = src_parent.rows.pop(src_index)
+        source_logical = src_parent_logical + (('r', moved_row.identity),)
+        trace.row_key = moved_row.key_label
+    elif isinstance(src_parent, Mapping):
+        if src_last not in src_parent:
+            raise JsonPatchPathNotFound(
+                "can't move a non-existent object member", op=op)
+        moved_node = src_parent.pop(src_last)
+        source_logical = src_parent_logical + (('k', src_last),)
+    else:
+        raise JsonPatchConflict(
+            "unable to fully resolve json pointer of from", op=op)
+
+    trace.source_logical = source_logical
+
+    if not path_parts:
+        frame.root = moved_row.value if moved_row is not None else moved_node
+        trace.target_logical = ()
+        trace.plan = {'mode': 'root'}
+        return
+
+    # The destination index is interpreted after the source removal, exactly
+    # like MoveOperation's remove followed by AddOperation.
+    dst_parent_logical, dst_parent, _ = _resolve_existing(
+        frame, path_parts[:-1])
+    dst_last = path_parts[-1]
+
+    if isinstance(dst_parent, _SymArray):
+        if dst_last == '-':
+            dst_index = len(dst_parent.rows)
+            anchor = None
+        else:
+            dst_index = _strict_array_index(dst_last)
+            if dst_index > len(dst_parent.rows):
+                raise JsonPatchConflict(
+                    "can't insert outside of list", op=op)
+            anchor = (dst_parent.rows[dst_index]
+                      if dst_index < len(dst_parent.rows) else None)
+
+        if moved_row is not None:
+            row = moved_row
+        else:
+            identity, key_label = frame.resolver.row_identity(
+                moved_node, dst_parent.path)
+            if identity is None:
+                identity = frame.new_row_identity()
+            row = _SymRow(identity, moved_node, key_label)
+
+        dst_parent.rows.insert(dst_index, row)
+        trace.created_identity = row.identity
+        trace.target_logical = dst_parent_logical + (('r', row.identity),)
+        trace.plan = {
+            'mode': 'array_insert',
+            'parent_logical': dst_parent_logical,
+            'anchor_logical':
+                dst_parent_logical + (('r', anchor.identity),)
+                if anchor is not None else None,
+            'end': anchor is None,
+        }
+
+    elif isinstance(dst_parent, Mapping):
+        dst_parent[dst_last] = (moved_row.value
+                                if moved_row is not None else moved_node)
+        trace.target_logical = dst_parent_logical + (('k', dst_last),)
+        trace.plan = {'mode': 'key', 'parent_logical': dst_parent_logical,
+                      'key': dst_last}
+    else:
+        raise JsonPatchConflict(
+            "unable to fully resolve json pointer of path", op=op)
+
+
+def _apply_copy(frame, op, pointer_cls, trace):
+    from_parts = list(pointer_cls(op['from']).parts)
+    source_logical, source_node, labels = _resolve_existing(frame, from_parts)
+    trace.source_logical = source_logical
+    trace.row_key = _last_row_label(labels)
+    value = _unwrap(source_node)
+    path_parts = list(pointer_cls(op['path']).parts)
+    _apply_add(frame, path_parts, value, trace)
+
+
+def _plan_apply(frame, op, pointer_cls, forced_identity=None):
+    """Replays one operation on a symbolic frame and records its references."""
+    name = op.get('op')
+    trace = _PlanTrace(name, op)
+
+    if name == 'test':
+        parts = list(pointer_cls(op['path']).parts)
+        logical, node, labels = _resolve_existing(frame, parts)
+        trace.target_logical = logical
+        trace.row_key = _last_row_label(labels)
+        trace.actual_value = _unwrap(node)
+        trace.test_ok = _json_equal(trace.actual_value, op.get('value'))
+        trace.plan = {'mode': 'existing', 'logical': logical}
+
+    elif name == 'remove':
+        parts = list(pointer_cls(op['path']).parts)
+        if not parts:
+            raise JsonPatchConflict("can't remove the whole document", op=op)
+        parent_logical, parent, _ = _resolve_existing(frame, parts[:-1])
+        last = parts[-1]
+        if isinstance(parent, _SymArray):
+            index = _strict_array_index(last)
+            if index >= len(parent.rows):
+                raise JsonPatchPathNotFound(
+                    "can't remove a non-existent array item", op=op)
+            row = parent.rows.pop(index)
+            trace.target_logical = parent_logical + (('r', row.identity),)
+            trace.row_key = row.key_label
+        elif isinstance(parent, Mapping):
+            if last not in parent:
+                raise JsonPatchPathNotFound(
+                    "can't remove a non-existent object member", op=op)
+            del parent[last]
+            trace.target_logical = parent_logical + (('k', last),)
+        else:
+            raise JsonPatchConflict(
+                "unable to fully resolve json pointer", op=op)
+        trace.plan = {'mode': 'existing', 'logical': trace.target_logical}
+
+    elif name == 'replace':
+        parts = list(pointer_cls(op['path']).parts)
+        if not parts:
+            frame.root = _build_symbolic(op['value'], frame.resolver)
+            trace.target_logical = ()
+        else:
+            parent_logical, parent, labels = _resolve_existing(
+                frame, parts[:-1])
+            last = parts[-1]
+            if isinstance(parent, _SymArray):
+                index = _strict_array_index(last)
+                if index >= len(parent.rows):
+                    raise JsonPatchPathNotFound(
+                        "can't replace outside of list", op=op)
+                row = parent.rows[index]
+                row.value = _build_symbolic(
+                    op['value'], frame.resolver, parent.path + (index,))
+                trace.target_logical = parent_logical + (('r', row.identity),)
+                trace.row_key = row.key_label
+            elif isinstance(parent, Mapping):
+                if last not in parent:
+                    raise JsonPatchPathNotFound(
+                        "can't replace a non-existent object member", op=op)
+                parent[last] = _build_symbolic(op['value'], frame.resolver)
+                trace.target_logical = parent_logical + (('k', last),)
+                trace.row_key = _last_row_label(labels)
+            else:
+                raise JsonPatchConflict(
+                    "unable to fully resolve json pointer", op=op)
+        trace.plan = {'mode': 'existing', 'logical': trace.target_logical}
+
+    elif name == 'add':
+        parts = list(pointer_cls(op['path']).parts)
+        _apply_add(frame, parts, op.get('value'), trace, forced_identity)
+
+    elif name == 'move':
+        _apply_move(frame, op, pointer_cls, trace)
+
+    elif name == 'copy':
+        _apply_copy(frame, op, pointer_cls, trace)
+
+    else:
+        raise InvalidJsonPatch(
+            "Unknown operation {0!r}".format(name), op=op)
+
+    return trace
+
+
+def _emit_path(plan, target_frame, pointer_cls, source_concrete=None):
+    """Builds a concrete JSON Pointer string for a recorded plan."""
+    mode = plan.get('mode')
+
+    if mode == 'root':
+        return ''
+
+    if mode == 'existing':
+        located = _locate_logical(target_frame, plan['logical'])
+        if located is None:
+            return None
+        return path_join(located[0], pointer_cls)
+
+    if mode == 'key':
+        located = _locate_logical(target_frame, plan['parent_logical'])
+        if located is None:
+            return None
+        return path_join(located[0] + (plan['key'],), pointer_cls)
+
+    if mode == 'array_insert':
+        parent = _locate_logical(target_frame, plan['parent_logical'])
+        if parent is None:
+            return None
+        concrete_parent, _ = parent
+        if plan.get('end') or plan.get('anchor_logical') is None:
+            return path_join(concrete_parent + ('-',), pointer_cls)
+
+        anchor = _locate_logical(target_frame, plan['anchor_logical'])
+        if anchor is None:
+            return None
+        anchor_concrete, _ = anchor
+        emit_index = anchor_concrete[-1]
+
+        # A move removes its source before interpreting the destination
+        # index; shift the anchor index for that pending removal.
+        same_array = (
+            source_concrete is not None
+            and source_concrete[:-1] == anchor_concrete[:-1]
+            and isinstance(source_concrete[-1], int)
+            and isinstance(emit_index, int)
+            and emit_index > source_concrete[-1]
+        )
+        if same_array:
+            emit_index -= 1
+
+        return path_join(anchor_concrete[:-1] + (emit_index,), pointer_cls)
+
+    return None
+
+
+def _logical_field_path(logical, pointer_cls):
+    """Pointer suffix of object keys after the last array row segment."""
+    if not logical:
+        return ''
+    trailing = []
+    for segment in reversed(logical):
+        if segment[0] == 'r':
+            break
+        trailing.append(segment[1])
+    trailing.reverse()
+    return path_join(trailing, pointer_cls)
+
+
+def _onto_reference_refs(missing_identity, onto_traces):
+    refs = []
+    for index, operation, trace in onto_traces:
+        logicals = [trace.target_logical, trace.source_logical]
+        plan = trace.plan or {}
+        for key in ('logical', 'parent_logical', 'anchor_logical'):
+            value = plan.get(key)
+            if isinstance(value, tuple):
+                logicals.append(value)
+        for logical in logicals:
+            if logical is None:
+                continue
+            if any(segment == ('r', missing_identity) for segment in logical):
+                ref = OperationReference('theirs', index, operation)
+                if not any(existing.index == index for existing in refs):
+                    refs.append(ref)
+                break
+    return refs
+
+
+def _reference_conflict(error, ours_ref, trace, missing_identity,
+                        onto_traces):
+    cited = (_onto_reference_refs(missing_identity, onto_traces)
+             if missing_identity is not None else [])
+    removed = any(ref.op == 'remove' for ref in cited)
+    kind = ('row_removed_by_other_patch' if removed
+            else 'reference_unmapped_after_rebase')
+    message = (
+        'ours operation #{0} ({1}) references an array item that cannot be '
+        'located after the other patch: {2}'.format(
+            ours_ref.index, ours_ref.op, error))
+    return RebaseConflictItem(
+        kind, message, ours=ours_ref,
+        theirs=cited[0] if cited else None,
+        row_key=trace.row_key, rebased_path=trace.raw.get('path'))
+
+
+def _coerce_patch(patch, pointer_cls):
+    if isinstance(patch, JsonPatch):
+        if patch.pointer_cls is pointer_cls:
+            return patch
+        return JsonPatch(patch.patch, pointer_cls=pointer_cls)
+    if isinstance(patch, (str, bytes)):
+        return JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+    return JsonPatch(patch, pointer_cls=pointer_cls)
+
+
+class PatchRebaser:
+    """Identity-aware rebaser for two patches sharing one base document."""
+
+    def __init__(self, key=None, key_paths=None, pointer_cls=JsonPointer,
+                 check_tests=True):
+        self.key = key
+        self.key_paths = key_paths
+        self.pointer_cls = pointer_cls
+        self.check_tests = check_tests
+
+    def rebase(self, base, patch, onto):
+        return _rebase(base, patch, onto, self)
+
+    def rebase_patch(self, base, patch, onto):
+        result = self.rebase(base, patch, onto)
+        if result.conflicts:
+            raise RebaseConflict.from_result(result)
+        return result.patch
+
+
+def _clone_symbolic(node):
+    """Deep-copies a symbolic tree while preserving row identities."""
+    if isinstance(node, _SymArray):
+        cloned = _SymArray(node.path)
+        cloned.rows = [
+            _SymRow(row.identity, _clone_symbolic(row.value), row.key_label)
+            for row in node.rows]
+        return cloned
+    if isinstance(node, Mapping):
+        return {key: _clone_symbolic(value) for key, value in node.items()}
+    return node
+
+
+def _clone_frame(frame):
+    cloned = _SymbolicFrame.__new__(_SymbolicFrame)
+    cloned.resolver = frame.resolver
+    cloned.root = _clone_symbolic(frame.root)
+    cloned._new_row_count = frame._new_row_count
+    return cloned
+
+
+def _onto_writers_for_leaf(logical, onto_traces):
+    """References to onto operations that established the leaf's row."""
+    row_ids = [segment[1] for segment in logical if segment[0] == 'r']
+    if not row_ids:
+        return []
+    target_id = row_ids[-1]
+    refs = []
+    for index, operation, trace in onto_traces:
+        if trace.op_name not in ('add', 'replace', 'move'):
+            continue
+        logicals = [trace.target_logical, trace.source_logical]
+        plan = trace.plan or {}
+        for key in ('logical', 'parent_logical', 'anchor_logical'):
+            value = plan.get(key)
+            if isinstance(value, tuple):
+                logicals.append(value)
+        touches = any(
+            logical is not None and
+            any(segment == ('r', target_id) for segment in logical)
+            for logical in logicals)
+        if touches:
+            refs.append(OperationReference('theirs', index, operation))
+    return refs
+
+
+def _write_conflict_items(index, operation, ours_ref, trace, rebased_path,
+                          pointer_cls, onto_frame, base_frame, onto_traces):
+    """Detects divergent writes to the same logical leaf on both sides."""
+    items = []
+    logical = trace.target_logical
+    if operation.get('op') not in ('replace', 'add') or logical is None:
+        return items
+
+    field_path = _logical_field_path(logical, pointer_cls)
+    ours_value = operation.get('value')
+
+    exact = []
+    for oi, oraw, ot in onto_traces:
+        if ot.op_name in ('replace', 'add') and ot.target_logical == logical:
+            if not _json_equal(ours_value, oraw.get('value')):
+                exact.append((oi, oraw, oraw.get('value')))
+
+    if exact:
+        for oi, oraw, theirs_value in exact:
+            items.append(RebaseConflictItem(
+                'concurrent_value_change',
+                'both patches write the same logical field {0} of row key '
+                '{1!r}: ours #{2} ({3}) sets {4!r}; theirs #{5} ({6}) '
+                'sets {7!r}'.format(
+                    field_path or '/', trace.row_key, index,
+                    operation.get('op'), ours_value, oi,
+                    oraw.get('op'), theirs_value),
+                ours=ours_ref,
+                theirs=OperationReference('theirs', oi, oraw),
+                row_key=trace.row_key, field_path=field_path,
+                rebased_path=rebased_path, expected=theirs_value,
+                actual=ours_value))
+        return items
+
+    # The other patch may represent the change as a whole-row remove/add or
+    # replace (for example a diff that cannot pair an edited row as a move).
+    onto_located = _locate_logical(onto_frame, logical)
+    base_located = _locate_logical(base_frame, logical)
+    if onto_located is None:
+        return items
+    onto_value = _unwrap(onto_located[1])
+    base_value = _unwrap(base_located[1]) if base_located is not None else None
+    onto_changed = base_located is None or not _json_equal(onto_value, base_value)
+    if not onto_changed or _json_equal(onto_value, ours_value):
+        return items
+
+    writers = _onto_writers_for_leaf(logical, onto_traces)
+    theirs_ref = writers[-1] if writers else None
+    suffix = (' via ' + theirs_ref.describe()) if theirs_ref is not None else ''
+    items.append(RebaseConflictItem(
+        'concurrent_value_change',
+        'both patches change the same logical field {0} of row key {1!r}: '
+        'ours #{2} ({3}) sets {4!r}; the other patch has {5!r} there{suffix}'
+        .format(field_path or '/', trace.row_key, index,
+                operation.get('op'), ours_value, onto_value, suffix=suffix),
+        ours=ours_ref, theirs=theirs_ref, row_key=trace.row_key,
+        field_path=field_path, rebased_path=rebased_path,
+        expected=onto_value, actual=ours_value))
+    return items
+
+
+def _rebase(base, patch, onto, rebaser):
+    pointer_cls = rebaser.pointer_cls
+    ours = _coerce_patch(patch, pointer_cls)
+    theirs = _coerce_patch(onto, pointer_cls)
+    resolver = _StableKeyResolver(
+        rebaser.key, rebaser.key_paths, pointer_cls)
+
+    # Pristine common-draft frame, used to tell whether the other patch
+    # actually changed a logical leaf.
+    base_frame = _SymbolicFrame(base, resolver)
+
+    # Replay the other patch on a symbolic frame.  Its traces are the source
+    # of truth for how it moved, added and removed logical rows.
+    onto_frame = _SymbolicFrame(base, resolver)
+    onto_traces = []
+    for index, operation in enumerate(theirs.patch):
+        trace = _plan_apply(onto_frame, operation, pointer_cls)
+        onto_traces.append((index, operation, trace))
+
+    # The real document after the other patch, used for the final dry run and
+    # as the base of the merged document.
+    onto_document = theirs.apply(base)
+
+    # Replay the patch being rebased on its own frame (common draft plus its
+    # earlier operations).  The target frame is a clone of the onto result
+    # and advances in lockstep with the emitted operations, so sequential
+    # index references stay correct while the onto frame stays unchanged
+    # for conflict attribution.
+    b_frame = _SymbolicFrame(base, resolver)
+    target_frame = _clone_frame(onto_frame)
+    transformed_ops = []
+    conflicts = []
+
+    for index, operation in enumerate(ours.patch):
+        ours_ref = OperationReference('ours', index, operation)
+        try:
+            trace = _plan_apply(b_frame, operation, pointer_cls)
+        except JsonPatchException as exc:
+            conflicts.append(RebaseConflictItem(
+                'patch_not_rebaseable',
+                'ours operation #{0} ({1}) cannot be planned against the '
+                'common base: {2}'.format(
+                    index, operation.get('op'), exc),
+                ours=ours_ref))
+            transformed_ops.append(dict(operation))
+            continue
+
+        new_operation = dict(operation)
+        mapped_node = None
+        path_error = None
+
+        missing_identity = None
+        try:
+            if trace.plan is not None and trace.plan.get('mode') == 'noop':
+                pass
+            elif operation.get('op') in ('move', 'copy'):
+                source = _locate_logical(
+                    target_frame, trace.source_logical)
+                if source is None:
+                    path_error = ('the {0} source is absent after the other '
+                                  'patch'.format(operation.get('op')))
+                    missing_identity = _missing_row_identity(
+                        trace.source_logical, target_frame)
+                else:
+                    source_concrete, _ = source
+                    new_operation['from'] = path_join(
+                        source_concrete, pointer_cls)
+                    if operation.get('op') == 'move':
+                        new_path = _emit_path(
+                            trace.plan, target_frame, pointer_cls,
+                            source_concrete)
+                    else:
+                        # copy keeps its source, so no removal shift applies
+                        new_path = _emit_path(
+                            trace.plan, target_frame, pointer_cls)
+                    if new_path is None:
+                        path_error = ('the {0} destination anchor is absent '
+                                      'after the other patch'.format(
+                                          operation.get('op')))
+                    else:
+                        new_operation['path'] = new_path
+            else:
+                new_path = _emit_path(trace.plan, target_frame, pointer_cls)
+                if new_path is None:
+                    path_error = ('a referenced array item or member is '
+                                  'absent after the other patch')
+                    if trace.target_logical is not None:
+                        missing_identity = _missing_row_identity(
+                            trace.target_logical, target_frame)
+                else:
+                    new_operation['path'] = new_path
+                    if operation.get('op') == 'test':
+                        located = _locate_logical(
+                            target_frame, trace.target_logical)
+                        if located is not None:
+                            mapped_node = located[1]
+        except JsonPatchException as exc:
+            path_error = str(exc)
+
+        if path_error is not None:
+            conflicts.append(_reference_conflict(
+                path_error, ours_ref, trace, missing_identity, onto_traces))
+
+        # A test operation is a precondition: its remapped location must hold
+        # the tested value after the other patch's changes.
+        if (operation.get('op') == 'test' and rebaser.check_tests
+                and mapped_node is not None):
+            actual = _unwrap(mapped_node)
+            if not _json_equal(actual, operation.get('value')):
+                field_path = _logical_field_path(
+                    trace.target_logical, pointer_cls)
+                opposing = [(oi, oraw)
+                            for oi, oraw, ot in onto_traces
+                            if ot.op_name in ('replace', 'add')
+                            and ot.target_logical == trace.target_logical]
+                if opposing:
+                    for oi, oraw in opposing:
+                        conflicts.append(RebaseConflictItem(
+                            'test_precondition_failed',
+                            'test precondition of ours #{0} at {1} expects '
+                            '{2!r}, but after theirs #{3} ({4}) the '
+                            'location holds {5!r}'.format(
+                                index, new_operation.get('path'),
+                                operation.get('value'), oi, oraw.get('op'),
+                                actual),
+                            ours=ours_ref,
+                            theirs=OperationReference('theirs', oi, oraw),
+                            row_key=trace.row_key, field_path=field_path,
+                            rebased_path=new_operation.get('path'),
+                            expected=operation.get('value'), actual=actual))
+                else:
+                    writers = _onto_writers_for_leaf(
+                        trace.target_logical, onto_traces)
+                    if writers:
+                        for writer in writers:
+                            conflicts.append(RebaseConflictItem(
+                                'test_precondition_failed',
+                                'test precondition of ours #{0} at {1} '
+                                'expects {2!r}, but the other patch leaves '
+                                '{3!r} there ({4})'.format(
+                                    index, new_operation.get('path'),
+                                    operation.get('value'), actual,
+                                    writer.describe()),
+                                ours=ours_ref, theirs=writer,
+                                row_key=trace.row_key, field_path=field_path,
+                                rebased_path=new_operation.get('path'),
+                                expected=operation.get('value'),
+                                actual=actual))
+                    else:
+                        conflicts.append(RebaseConflictItem(
+                            'test_precondition_failed',
+                            'test precondition of ours #{0} at {1} expects '
+                            '{2!r}, but the rebased location holds {3!r}'
+                            .format(index, new_operation.get('path'),
+                                    operation.get('value'), actual),
+                            ours=ours_ref, row_key=trace.row_key,
+                            field_path=field_path,
+                            rebased_path=new_operation.get('path'),
+                            expected=operation.get('value'), actual=actual))
+
+        # Business conflict: divergent writes to the same logical leaf.
+        conflicts.extend(_write_conflict_items(
+            index, operation, ours_ref, trace,
+            new_operation.get('path'), pointer_cls,
+            onto_frame, base_frame, onto_traces))
+
+        transformed_ops.append(new_operation)
+
+        # Keep the target model in sync with the emitted operation.  Rows
+        # created by the rebased patch reuse the identity planned in the
+        # ours frame, so later references to them map correctly.
+        try:
+            forced = (trace.created_identity
+                      if operation.get('op') in ('add', 'copy') else None)
+            _plan_apply(target_frame, new_operation, pointer_cls,
+                        forced_identity=forced)
+        except JsonPatchException as exc:
+            conflicts.append(RebaseConflictItem(
+                'rebased_operation_failed',
+                'the transformed ours operation #{0} cannot be applied to '
+                'the rebased model: {1}'.format(index, exc),
+                ours=ours_ref, rebased_path=new_operation.get('path')))
+
+    rebased = JsonPatch(transformed_ops, pointer_cls=pointer_cls)
+
+    # Authoritative end-to-end validation on the real document produced by
+    # the other patch.  A failure already reported per ours operation is not
+    # duplicated.
+    dry_document = copy.deepcopy(onto_document)
+    for index, operation_obj in enumerate(rebased._ops):
+        try:
+            dry_document = operation_obj.apply(dry_document)
+        except Exception as exc:
+            already_reported = any(
+                item.ours is not None and item.ours.index == index
+                for item in conflicts)
+            if not already_reported:
+                conflicts.append(RebaseConflictItem(
+                    'rebased_patch_apply_failed',
+                    'rebased ours operation #{0} fails on the document after '
+                    'the other patch: {1}'.format(index, exc),
+                    ours=OperationReference('ours', index,
+                                            transformed_ops[index]),
+                    rebased_path=transformed_ops[index].get('path')))
+            break
+
+    return RebaseResult(rebased, conflicts, base=base, onto=theirs,
+                       onto_document=onto_document, pointer_cls=pointer_cls)
+
+
+def rebase_result(base, patch, onto, key=None, key_paths=None,
+                  pointer_cls=JsonPointer, check_tests=True):
+    """Rebase patch onto onto, both based on the common base document.
+
+    Returns a RebaseResult whose patch is the rewritten JsonPatch and whose
+    conflicts list describes test precondition failures and business
+    conflicts with the concrete operations of both sides.  This function
+    never raises for conflicts; use rebase_patch when a conflict should
+    raise RebaseConflict.
+    """
+    return PatchRebaser(key=key, key_paths=key_paths,
+                        pointer_cls=pointer_cls,
+                        check_tests=check_tests).rebase(base, patch, onto)
+
+
+def rebase_patch(base, patch, onto, key=None, key_paths=None,
+                 pointer_cls=JsonPointer, check_tests=True):
+    """Rebase patch (based on base) onto onto (also based on base).
+
+    Array references of patch are rewritten so they keep addressing the same
+    logical rows after onto's move/add/remove operations.  Stable row keys
+    are used when given (key is a field name, a callable, or a mapping of
+    array paths to key specs); otherwise row identity is tracked through the
+    replayed operations.  Paths are emitted as RFC 6901 JSON Pointers with
+    ~ and / escaped.
+
+    Returns the rewritten JsonPatch.  Raises RebaseConflict (a
+    JsonPatchConflict) when a test precondition fails or the patches write
+    different values to the same logical field; the exception's conflicts
+    carry OperationReference objects for both sides.
+
+    >>> base = {'rows': [{'id': 'r1', 'name': 'old'},
+    ...                  {'id': 'r2', 'name': 'ok'}]}
+    >>> move = [{'op': 'move', 'from': '/rows/0', 'path': '/rows/1'}]
+    >>> edit = [{'op': 'replace', 'path': '/rows/0/name', 'value': 'new'}]
+    >>> rebased = rebase_patch(base, edit, move, key='id')
+    >>> rebased.patch
+    [{'op': 'replace', 'path': '/rows/1/name', 'value': 'new'}]
+    >>> apply_patch(apply_patch(base, move), rebased)
+    {'rows': [{'id': 'r2', 'name': 'ok'}, {'id': 'r1', 'name': 'new'}]}
+    """
+    result = rebase_result(base, patch, onto, key=key, key_paths=key_paths,
+                           pointer_cls=pointer_cls, check_tests=check_tests)
+    if result.conflicts:
+        raise RebaseConflict.from_result(result)
+    return result.patch
+
+
+def merge_patches(base, patch, onto, key=None, key_paths=None,
+                  pointer_cls=JsonPointer, check_tests=True):
+    """Rebase patch onto onto and apply the result to the onto document.
+
+    Returns the merged document.  Raises RebaseConflict on conflicts.
+    """
+    result = rebase_result(base, patch, onto, key=key, key_paths=key_paths,
+                           pointer_cls=pointer_cls, check_tests=check_tests)
+    if result.conflicts:
+        raise RebaseConflict.from_result(result)
+    return result.merge_document()
+
+
+# Descriptive aliases for the common entry points.
+rebase_json_patch = rebase_patch
+rebase_two_patches = rebase_patch
+rebase = rebase_patch
+
+# Alternative names for the rebaser and its conflict exception.
+JsonPatchRebaser = PatchRebaser
+PatchRebaseConflict = RebaseConflict
+RebaseError = RebaseConflict
