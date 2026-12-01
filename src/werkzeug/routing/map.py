@@ -4,10 +4,12 @@ import collections.abc as cabc
 import typing as t
 import warnings
 import wsgiref.types as wt
+from dataclasses import dataclass
 from pprint import pformat
 from threading import Lock
 from urllib.parse import quote
 from urllib.parse import urljoin
+from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
 
 from ..datastructures import HeaderSet
@@ -22,6 +24,7 @@ from ..wrappers.request import Request
 from . import converters
 from .converters import BaseConverter
 from .exceptions import BuildError
+from .exceptions import HostRequiredError
 from .exceptions import NoMatch
 from .exceptions import RequestAliasRedirect
 from .exceptions import RequestPath
@@ -33,6 +36,187 @@ from .rules import Rule
 
 if t.TYPE_CHECKING:
     from .rules import RuleFactory
+
+
+_PATH_SAFE = "!$&'()*+,/:;=@%"
+
+
+def _deployment_value(
+    data: cabc.Mapping[str, t.Any], *names: str, default: t.Any = None
+) -> t.Any:
+    for name in names:
+        if name in data:
+            return data[name]
+
+    lowered = {str(key).lower(): value for key, value in data.items()}
+
+    for name in names:
+        if name in lowered:
+            return lowered[name]
+
+    return default
+
+
+@dataclass(frozen=True, init=False, slots=True)
+class Deployment:
+    """A description of one deployment of an application.
+
+    A deployment records the host, script prefix, and defaults used by one
+    environment, such as an intranet server mounted at ``/desk`` or an edge
+    server using a different host. It can be passed to :meth:`Map.bind` with
+    ``deployment=...`` so an offline script can build and match URLs without a
+    live request.
+
+    ``host`` is optional. A host is required for host matching and for
+    generating external URLs. If it is missing, building such a URL raises
+    :class:`~.HostRequiredError` rather than selecting a host from another
+    deployment.
+
+    :param host: The host (``server_name``) of the deployment. This is also
+        available as the ``server_name`` attribute.
+    :param script_name: The URL path prefix the application is mounted under.
+    :param subdomain: The subdomain to use when subdomain matching is enabled.
+    :param url_scheme: The default URL scheme, such as ``https``.
+    :param default_method: The default HTTP method used for matching.
+    :param path_info: The default path under ``script_name``.
+    :param query_args: Query arguments used when redirecting.
+    :param defaults: Default values used when building URLs.
+
+    .. versionadded:: 3.2
+    """
+
+    host: str | None
+    script_name: str
+    subdomain: str | None
+    url_scheme: str
+    default_method: str
+    path_info: str | None
+    query_args: cabc.Mapping[str, t.Any] | str | None
+    defaults: cabc.Mapping[str, t.Any] | None
+
+    def __init__(
+        self,
+        host: str | None = None,
+        script_name: str = "/",
+        subdomain: str | None = None,
+        url_scheme: str = "http",
+        default_method: str = "GET",
+        path_info: str | None = None,
+        query_args: cabc.Mapping[str, t.Any] | str | None = None,
+        *,
+        server_name: str | None = None,
+        defaults: cabc.Mapping[str, t.Any] | None = None,
+    ) -> None:
+        if host is not None and server_name is not None and host != server_name:
+            raise ValueError("Pass only one of 'host' or 'server_name'.")
+
+        if host is None:
+            host = server_name
+
+        object.__setattr__(self, "host", host)
+        object.__setattr__(self, "script_name", script_name or "/")
+        object.__setattr__(self, "subdomain", subdomain)
+        object.__setattr__(
+            self, "url_scheme", "http" if url_scheme is None else url_scheme
+        )
+        object.__setattr__(self, "default_method", default_method or "GET")
+        object.__setattr__(self, "path_info", path_info)
+        object.__setattr__(self, "query_args", query_args)
+        object.__setattr__(self, "defaults", dict(defaults) if defaults else None)
+
+    @property
+    def server_name(self) -> str | None:
+        """Alias for :attr:`host`."""
+        return self.host
+
+    @classmethod
+    def from_value(cls, value: t.Any) -> Deployment:
+        """Normalize a deployment description from a mapping, sequence, or
+        object into a :class:`Deployment`.
+        """
+        if isinstance(value, cls):
+            return value
+
+        if isinstance(value, (tuple, list)):
+            if not 1 <= len(value) <= 3:
+                raise ValueError("A deployment sequence must have 1-3 items.")
+
+            host = value[0]
+            script_name = value[1] if len(value) > 1 else "/"
+            subdomain = value[2] if len(value) > 2 else None
+            return cls(host=host, script_name=script_name, subdomain=subdomain)
+
+        data: dict[str, t.Any]
+
+        if isinstance(value, cabc.Mapping):
+            data = dict(value)
+        else:
+            data = {}
+
+            for name in (
+                "host",
+                "server_name",
+                "http_host",
+                "hostname",
+                "script_name",
+                "script_root",
+                "root_path",
+                "path_prefix",
+                "subdomain",
+                "url_scheme",
+                "scheme",
+                "default_method",
+                "method",
+                "path_info",
+                "path",
+                "query_args",
+                "query_string",
+                "defaults",
+                "default_parameters",
+                "url_defaults",
+            ):
+                if hasattr(value, name):
+                    data[name] = getattr(value, name)
+
+        host = _deployment_value(
+            data, "host", "server_name", "http_host", "hostname"
+        )
+        script_name = _deployment_value(
+            data, "script_name", "script_root", "root_path", "path_prefix", default="/"
+        )
+        subdomain = _deployment_value(data, "subdomain")
+        url_scheme = _deployment_value(
+            data, "url_scheme", "scheme", default="http"
+        )
+        default_method = _deployment_value(
+            data, "default_method", "method", default="GET"
+        )
+        path_info = _deployment_value(data, "path_info", "path")
+        query_args = _deployment_value(data, "query_args", "query_string")
+        defaults = _deployment_value(
+            data, "defaults", "default_parameters", "url_defaults"
+        )
+
+        return cls(
+            host=host,
+            script_name=script_name,
+            subdomain=subdomain,
+            url_scheme=url_scheme,
+            default_method=default_method,
+            path_info=path_info,
+            query_args=query_args,
+            defaults=defaults,
+        )
+
+
+#: Descriptive aliases for :class:`Deployment`.
+DeploymentBinding = Deployment
+MapDeployment = Deployment
+
+DeploymentDescription = Deployment | cabc.Mapping[str, t.Any] | str
+DeploymentCollection = cabc.Mapping[
+    str, Deployment | cabc.Mapping[str, t.Any]
+]
 
 
 class Map:
@@ -121,6 +305,7 @@ class Map:
         host_matching: bool = False,
         *,
         subdomain_matching: bool = True,
+        deployments: DeploymentCollection | None = None,
     ) -> None:
         self._matcher = StateMachineMatcher(merge_slashes)
         self._rules_by_endpoint: dict[t.Any, list[Rule]] = {}
@@ -132,6 +317,7 @@ class Map:
         self.redirect_defaults = redirect_defaults
         self.subdomain_matching = subdomain_matching and not host_matching
         self.host_matching = host_matching
+        self.deployments = dict(deployments or {})
 
         self.converters = dict(self.default_converters)
 
@@ -203,13 +389,20 @@ class Map:
 
     def bind(
         self,
-        server_name: str,
+        server_name: str | None = None,
         script_name: str | None = None,
         subdomain: str | None = None,
-        url_scheme: str = "http",
-        default_method: str = "GET",
+        url_scheme: str | None = None,
+        default_method: str | None = None,
         path_info: str | None = None,
         query_args: t.Mapping[str, t.Any] | str | None = None,
+        *,
+        deployment: DeploymentDescription | None = None,
+        deployment_name: str | None = None,
+        environment: DeploymentDescription | None = None,
+        env: DeploymentDescription | None = None,
+        deployments: DeploymentCollection | None = None,
+        defaults: cabc.Mapping[str, t.Any] | None = None,
     ) -> MapAdapter:
         """Create a :class:`MapAdapter` to match and build URLs based on the
         given request information. Typically, you should call
@@ -232,6 +425,18 @@ class Map:
             rules. Defaults to the base ``/``.
         :param query_args: The part of the URL after ``?``. Used to preserve the
             args when redirecting during matching, not used to match or build.
+        :param deployment: A deployment description, or the name of one in
+            :attr:`deployments`. The values provided by the description are used
+            for the other parameters that are not passed explicitly. A
+            deployment may omit the host; external URLs then raise
+            :class:`~.HostRequiredError` instead of using another deployment's
+            host.
+        :param deployments: Deployment descriptions to select from when
+            ``deployment`` is a name. Defaults to :attr:`deployments` on the
+            map.
+        :param defaults: Default values used when building URLs. These are
+            merged with, and take lower precedence than, values passed to
+            :meth:`MapAdapter.build`.
 
         .. versionchanged:: 1.0
             If ``url_scheme`` is ``ws`` or ``wss``, only WebSocket rules
@@ -246,6 +451,56 @@ class Map:
         .. versionchanged:: 0.7
             Added ``query_args``.
         """
+        if deployment is None:
+            if deployment_name is not None:
+                deployment = deployment_name
+            elif environment is not None:
+                deployment = environment
+            else:
+                deployment = env
+
+        if not isinstance(server_name, (str, type(None))):
+            if deployment is not None:
+                raise ValueError(
+                    "Pass the deployment as 'deployment', not 'server_name'."
+                )
+
+            deployment = server_name
+            server_name = None
+
+        resolved = self._resolve_deployment(deployment, deployments)
+
+        if resolved is not None:
+            if server_name is None:
+                server_name = resolved.host
+
+            if script_name is None:
+                script_name = resolved.script_name
+
+            if subdomain is None:
+                subdomain = resolved.subdomain
+
+            if url_scheme is None:
+                url_scheme = resolved.url_scheme
+
+            if default_method is None:
+                default_method = resolved.default_method
+
+            if path_info is None:
+                path_info = resolved.path_info
+
+            if query_args is None:
+                query_args = resolved.query_args
+
+            if defaults is None:
+                defaults = resolved.defaults
+
+        if url_scheme is None:
+            url_scheme = "http"
+
+        if default_method is None:
+            default_method = "GET"
+
         if self.host_matching:
             if subdomain is not None:
                 raise RuntimeError(
@@ -260,30 +515,78 @@ class Map:
         if path_info is None:
             path_info = "/"
 
-        # Port isn't part of IDNA, and might push a name over the 63 octet limit.
-        server_name, port_sep, port = server_name.lower().partition(":")
+        if server_name is None:
+            server_name = ""
 
-        try:
-            server_name = server_name.encode("idna").decode("ascii")
-        except UnicodeError as e:
-            raise BadHost() from e
+        if server_name:
+            # Port isn't part of IDNA, and might push a name over the 63 octet limit.
+            server_name, port_sep, port = server_name.lower().partition(":")
+
+            try:
+                server_name = server_name.encode("idna").decode("ascii")
+            except UnicodeError as e:
+                raise BadHost() from e
+
+            server_name = f"{server_name}{port_sep}{port}"
 
         return MapAdapter(
             map=self,
             url_scheme=url_scheme,
-            server_name=f"{server_name}{port_sep}{port}",
+            server_name=server_name,
             subdomain=subdomain,
             default_method=default_method,
             script_name=script_name,
             path_info=path_info,
             query_args=query_args,
+            deployment=resolved,
+            defaults=defaults,
         )
+
+    def _resolve_deployment(
+        self,
+        deployment: DeploymentDescription | None,
+        deployments: DeploymentCollection | None = None,
+    ) -> Deployment | None:
+        """Resolve a deployment name or description to a :class:`Deployment`."""
+        if deployment is None:
+            return None
+
+        registry = self.deployments if deployments is None else deployments
+
+        if isinstance(deployment, str):
+            if deployment not in registry:
+                raise KeyError(f"Unknown deployment {deployment!r}.")
+
+            deployment = registry[deployment]
+
+        try:
+            return Deployment.from_value(deployment)
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Invalid deployment description: {e}") from e
+
+    def bind_to_deployment(
+        self,
+        deployment: DeploymentDescription,
+        **kwargs: t.Any,
+    ) -> MapAdapter:
+        """Bind using a deployment description or a name from
+        :attr:`deployments`.
+
+        .. versionadded:: 3.2
+        """
+        return self.bind(deployment=deployment, **kwargs)
+
+    #: Alias for :meth:`bind_to_deployment`.
+    bind_deployment = bind_to_deployment
 
     def bind_to_environ(
         self,
         environ: wt.WSGIEnvironment | Request,
         server_name: str | None = None,
         subdomain: str | None = None,
+        *,
+        deployment: DeploymentDescription | None = None,
+        deployments: DeploymentCollection | None = None,
     ) -> MapAdapter:
         """Call :meth:`bind` with information from the WSGI environ.
         ``PATH_INFO`` is used so it doesn't need to be passed to
@@ -354,7 +657,11 @@ class Map:
             request = Request(environ)
 
         return self.bind_to_request(
-            request, server_name=server_name, subdomain=subdomain
+            request,
+            server_name=server_name,
+            subdomain=subdomain,
+            deployment=deployment,
+            deployments=deployments,
         )
 
     def bind_to_request(
@@ -362,6 +669,9 @@ class Map:
         request: SansIORequest,
         server_name: str | None = None,
         subdomain: str | None = None,
+        *,
+        deployment: DeploymentDescription | None = None,
+        deployments: DeploymentCollection | None = None,
     ) -> MapAdapter:
         """Create a :class:`MapAdapter` to match and build URLs, by calling
         :meth:`bind` with the current request object.
@@ -390,6 +700,8 @@ class Map:
         """
         wsgi_server_name = request.host.lower()
         scheme = request.scheme
+        resolved = self._resolve_deployment(deployment, deployments)
+        deployment_host = None if resolved is None else resolved.host
 
         if "upgrade" in HeaderSet.from_header(
             request.headers.get("Connection")
@@ -397,7 +709,10 @@ class Map:
             scheme = "wss" if scheme == "https" else "ws"
 
         if server_name is None or self.host_matching:
-            server_name = wsgi_server_name
+            if deployment_host is not None and not wsgi_server_name:
+                server_name = deployment_host
+            else:
+                server_name = wsgi_server_name
         else:
             server_name = server_name.lower()
 
@@ -428,14 +743,21 @@ class Map:
                 # Remove server_name as a suffix from Host to get the subdomain.
                 subdomain = ".".join(cur_server_name[:offset])
 
+        script_name = request.root_path
+
+        if resolved is not None and not script_name:
+            script_name = resolved.script_name
+
         return self.bind(
             url_scheme=scheme,
             subdomain=subdomain,
             server_name=server_name,
             default_method=request.method,
-            script_name=request.root_path,
+            script_name=script_name,
             path_info=request.path,
             query_args=request.query_string.decode(),
+            deployment=deployment,
+            deployments=deployments,
         )
 
     def update(self) -> None:
@@ -467,20 +789,50 @@ class MapAdapter:
     def __init__(
         self,
         map: Map,
-        server_name: str,
+        server_name: str | None,
         script_name: str,
         subdomain: str | None,
         url_scheme: str,
         path_info: str,
         default_method: str,
         query_args: t.Mapping[str, t.Any] | str | None = None,
+        *,
+        deployment: DeploymentDescription | None = None,
+        environment: DeploymentDescription | None = None,
+        defaults: cabc.Mapping[str, t.Any] | None = None,
     ):
         self.map = map
-        self.server_name = server_name
+
+        if deployment is None:
+            deployment = environment
+
+        if deployment is not None and not isinstance(deployment, Deployment):
+            deployment = map._resolve_deployment(deployment)
+
+        if deployment is not None:
+            if server_name is None:
+                server_name = deployment.host
+
+            if defaults is None:
+                defaults = deployment.defaults
 
         if not script_name.endswith("/"):
             script_name += "/"
 
+        self.server_name = server_name or ""
+        self._has_host = bool(self.server_name)
+        self.deployment = deployment
+        self.binding = deployment or Deployment(
+            host=self.server_name or None,
+            script_name=script_name,
+            subdomain=subdomain,
+            url_scheme=url_scheme,
+            default_method=default_method,
+            path_info=path_info,
+            query_args=query_args,
+            defaults=defaults,
+        )
+        self.defaults = dict(defaults) if defaults else None
         self.script_name = script_name
         self.subdomain = subdomain or ""
         self.url_scheme = url_scheme
@@ -488,6 +840,16 @@ class MapAdapter:
         self.default_method = default_method
         self.query_args = query_args
         self.websocket = self.url_scheme in {"ws", "wss"}
+
+    @property
+    def host(self) -> str | None:
+        """The host of this deployment, or ``None`` if it was not provided."""
+        return self.server_name if self._has_host else None
+
+    @property
+    def _quoted_script_name(self) -> str:
+        """The script name, percent encoded while preserving existing quotes."""
+        return quote(self.script_name.rstrip("/"), safe=_PATH_SAFE)
 
     def dispatch(
         self,
@@ -670,6 +1032,24 @@ class MapAdapter:
         if path_info is None:
             path_info = self.path_info
 
+        url_domain = None
+
+        if "://" in path_info:
+            parts = urlsplit(path_info)
+
+            if parts.scheme in {"http", "https", "ws", "wss"} and parts.netloc:
+                url_domain = parts.netloc.lower()
+                path_info = parts.path
+
+                if query_args is None and parts.query:
+                    query_args = parts.query
+
+        elif "?" in path_info:
+            path_info, _, relative_query = path_info.partition("?")
+
+            if query_args is None and relative_query:
+                query_args = relative_query
+
         if query_args is None:
             query_args = self.query_args or {}
 
@@ -678,7 +1058,46 @@ class MapAdapter:
         if websocket is None:
             websocket = self.websocket
 
-        if self.map.subdomain_matching:
+        if self.map.host_matching and not self._has_host:
+            # A host is required to select the correct host-specific rule. Do
+            # not let the matcher fall back to an empty or arbitrary host.
+            raise HostRequiredError(
+                method=method,
+                adapter=self,
+                message=(
+                    "Cannot match a host-matching map because the deployment"
+                    " does not provide a host."
+                ),
+            )
+
+        if url_domain is not None:
+            if not self._has_host:
+                raise HostRequiredError(
+                    method=method,
+                    adapter=self,
+                    message=(
+                        "Cannot match an external URL because the deployment"
+                        " does not provide a host."
+                    ),
+                )
+
+            if self.map.host_matching:
+                domain_part = url_domain
+            elif self.map.subdomain_matching:
+                base = self.server_name.lower()
+
+                if url_domain == base:
+                    domain_part = ""
+                elif url_domain.endswith(f".{base}"):
+                    domain_part = url_domain[: -len(base) - 1]
+                else:
+                    raise NotFound() from None
+            else:
+                if url_domain != self.server_name.lower():
+                    raise NotFound() from None
+
+                domain_part = ""
+        elif self.map.subdomain_matching:
             domain_part = self.subdomain
         elif self.map.host_matching:
             domain_part = self.server_name
@@ -686,9 +1105,15 @@ class MapAdapter:
             domain_part = ""
 
         path_part = f"/{path_info.lstrip('/')}" if path_info else ""
+        stripped_path_info = self._strip_script_name(path_info)
+        stripped_path_part = (
+            f"/{stripped_path_info.lstrip('/')}" if stripped_path_info else ""
+        )
 
         try:
-            result = self.map._matcher.match(domain_part, path_part, method, websocket)
+            result = self._match_path(
+                domain_part, path_part, stripped_path_part, method, websocket
+            )
         except RequestPath as e:
             # safe = https://url.spec.whatwg.org/#url-path-segment-string
             new_path = quote(e.path_info, safe="!$&'()*+,/:;=@")
@@ -738,16 +1163,87 @@ class MapAdapter:
                     netloc = self.server_name
 
                 raise RequestRedirect(
-                    urljoin(
-                        f"{self.url_scheme or 'http'}://{netloc}{self.script_name}",
-                        redirect_url,
-                    )
+                    urljoin(self._external_base_url(netloc), redirect_url)
                 )
 
             if return_rule:
                 return rule, rv
             else:
                 return rule.endpoint, rv
+
+    def _match_path(
+        self,
+        domain_part: str,
+        path_part: str,
+        stripped_path_part: str,
+        method: str,
+        websocket: bool,
+    ) -> tuple[Rule, t.MutableMapping[str, t.Any]]:
+        """Match the path, falling back to the path after the script name.
+
+        The normal routing API expects a path relative to ``script_name``. For
+        offline round trips, also accept a path that still includes the
+        deployment's script prefix. The unprefixed interpretation is tried
+        first so a route that legitimately starts with the same text is not
+        changed.
+        """
+        try:
+            return self.map._matcher.match(
+                domain_part, path_part, method, websocket
+            )
+        except NoMatch as error:
+            if (
+                stripped_path_part == path_part
+                or error.have_match_for
+                or error.websocket_mismatch
+            ):
+                raise
+
+            try:
+                return self.map._matcher.match(
+                    domain_part, stripped_path_part, method, websocket
+                )
+            except NoMatch:
+                raise error from None
+
+    def _strip_script_name(self, path_info: str) -> str:
+        """Accept a full deployment path in addition to the path after the
+        script name. This makes it possible to feed a URL built by the same
+        adapter back into :meth:`match`.
+        """
+        if not path_info.startswith("/"):
+            return path_info
+
+        prefixes = [self.script_name.rstrip("/"), self._quoted_script_name]
+
+        for prefix in prefixes:
+            if not prefix:
+                continue
+
+            if path_info == prefix:
+                return "/"
+
+            if path_info.startswith(f"{prefix}/"):
+                return path_info[len(prefix) :]
+
+        return path_info
+
+    def _external_base_url(self, netloc: str | None = None) -> str:
+        """Build the scheme, host, and script name prefix for an external URL.
+
+        Raises :class:`HostRequiredError` if the deployment did not provide a
+        host, rather than borrowing the host from a rule in another deployment.
+        """
+        if netloc is None:
+            netloc = self.server_name
+
+        if not self._has_host:
+            raise HostRequiredError(adapter=self)
+
+        return (
+            f"{self.url_scheme or 'http'}://{netloc}"
+            f"{self._quoted_script_name}/"
+        )
 
     def test(self, path_info: str | None = None, method: str | None = None) -> bool:
         """Test if a rule would match.  Works like `match` but returns `True`
@@ -850,7 +1346,11 @@ class MapAdapter:
 
         scheme = self.url_scheme or "http"
         host = self.get_host(domain_part)
-        path = "/".join((self.script_name.strip("/"), path_info.lstrip("/")))
+
+        if not self._has_host:
+            raise HostRequiredError(adapter=self)
+
+        path = f"{self._quoted_script_name}/{path_info.lstrip('/')}"
         return urlunsplit((scheme, host, path, query_str, None))
 
     def make_alias_redirect_url(
@@ -982,6 +1482,9 @@ class MapAdapter:
         else:
             values = {}
 
+        if self.defaults:
+            values = {**self.defaults, **values}
+
         rv = self._partial_build(endpoint, values, method, append_unknown)
         if rv is None:
             raise BuildError(endpoint, values, method, self)
@@ -1010,7 +1513,12 @@ class MapAdapter:
             or (self.map.subdomain_matching and domain_part == self.subdomain)
             or (self.map.host_matching and host == self.server_name)
         ):
-            return f"{self.script_name.rstrip('/')}/{path.lstrip('/')}"
+            return f"{self._quoted_script_name}/{path.lstrip('/')}"
+
+        if not self._has_host:
+            raise HostRequiredError(
+                endpoint=endpoint, values=values, method=method, adapter=self
+            )
 
         scheme = f"{url_scheme}:" if url_scheme else ""
-        return f"{scheme}//{host}{self.script_name[:-1]}/{path.lstrip('/')}"
+        return f"{scheme}//{host}{self._quoted_script_name}/{path.lstrip('/')}"

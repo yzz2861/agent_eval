@@ -3,6 +3,13 @@
 Version 3.2.0
 -------------
 
+-   Add :class:`~werkzeug.routing.Deployment` descriptions for binding a
+    :class:`~werkzeug.routing.Map` to multiple deployments. A deployment can
+    provide a host, script prefix, subdomain, scheme, and defaults for building
+    and matching URLs from offline code. Building an external URL without a
+    host raises :class:`~werkzeug.routing.HostRequiredError` instead of using a
+    host from another deployment. Script prefixes with existing percent
+    encoding are preserved.
 -   Drop support for Python 3.9 and 3.10. :pr:`3098`
 -   Remove previous deprecated code: :pr:`3099`
 

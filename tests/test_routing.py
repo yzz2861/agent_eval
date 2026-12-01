@@ -1917,3 +1917,115 @@ def test_bind_untrusted_host() -> None:
 
     with pytest.raises(SecurityError):
         r.Map().bind_to_request(req)
+
+
+def test_deployment_binding_round_trip() -> None:
+    map_ = r.Map(
+        [r.Rule("/item/<int:id>", endpoint="item"), r.Rule("/home", endpoint="home")],
+        deployments={
+            "intranet": {
+                "host": "intranet.test",
+                "script_name": "/desk",
+            },
+            "edge": {
+                "host": "edge.test",
+                "script_name": "/",
+                "url_scheme": "https",
+            },
+        },
+    )
+    intranet = map_.bind(deployment="intranet")
+    edge = map_.bind(deployment="edge")
+
+    intranet_url = intranet.build("item", {"id": 42}, force_external=True)
+    edge_url = edge.build("item", {"id": 42}, force_external=True)
+    assert intranet_url == "http://intranet.test/desk/item/42"
+    assert edge_url == "https://edge.test/item/42"
+
+    expected = ("item", {"id": 42})
+    assert intranet.match(intranet_url.removeprefix("http://intranet.test")) == expected
+    assert edge.match(edge_url.removeprefix("https://edge.test")) == expected
+    assert intranet.match(intranet_url) == expected
+    assert edge.match(edge_url) == expected
+
+
+def test_deployment_encoded_script_name() -> None:
+    map_ = r.Map([r.Rule("/item/<int:id>", endpoint="item")])
+    adapter = map_.bind(
+        deployment={"host": "example.test", "script_name": "/desk%2Fteam"}
+    )
+
+    relative = adapter.build("item", {"id": 1})
+    external = adapter.build("item", {"id": 1}, force_external=True)
+    assert relative == "/desk%2Fteam/item/1"
+    assert external == "http://example.test/desk%2Fteam/item/1"
+    assert adapter.match(relative) == ("item", {"id": 1})
+
+
+def test_deployment_host_required() -> None:
+    map_ = r.Map(
+        [
+            r.Rule("/health", host="desk.test", endpoint="health"),
+            r.Rule("/admin", host="admin.test", endpoint="admin"),
+        ],
+        host_matching=True,
+    )
+    adapter = map_.bind(deployment={"host": "desk.test", "script_name": "/desk"})
+    assert adapter.build("health") == "/desk/health"
+    assert adapter.build("admin", force_external=True) == (
+        "http://admin.test/desk/admin"
+    )
+    assert adapter.match("http://admin.test/desk/admin") == ("admin", {})
+
+    hostless = map_.bind(deployment={"script_name": "/desk"})
+    assert hostless.host is None
+    with pytest.raises(r.HostRequiredError):
+        hostless.build("admin", force_external=True)
+    with pytest.raises(r.HostRequiredError):
+        hostless.match("/desk/admin")
+
+
+def test_deployment_subdomain_external_url() -> None:
+    map_ = r.Map(
+        [
+            r.Rule("/foo", endpoint="main"),
+            r.Rule("/bar", subdomain="ops", endpoint="ops"),
+        ],
+        default_subdomain="www",
+    )
+    adapter = map_.bind(
+        deployment={
+            "host": "corp.test",
+            "script_name": "/desk",
+            "subdomain": "ops",
+            "url_scheme": "https",
+        }
+    )
+    assert adapter.build("ops") == "/desk/bar"
+    assert adapter.build("main", force_external=True) == (
+        "https://www.corp.test/desk/foo"
+    )
+    assert adapter.match("https://www.corp.test/desk/foo") == ("main", {})
+    assert adapter.match("https://ops.corp.test/desk/bar") == ("ops", {})
+
+
+def test_deployment_redirect_defaults_per_environment() -> None:
+    map_ = r.Map(
+        [
+            r.Rule("/foo", defaults={"bar": 42}, endpoint="foo"),
+            r.Rule("/foo/<int:bar>", endpoint="foo"),
+        ]
+    )
+    intranet = map_.bind(deployment={"host": "intranet.test", "script_name": "/desk"})
+    edge = map_.bind(deployment={"host": "edge.test", "script_name": "/"})
+
+    with pytest.raises(r.RequestRedirect) as intranet_redirect:
+        intranet.match("/desk/foo/42")
+    assert intranet_redirect.value.new_url == "http://intranet.test/desk/foo"
+
+    with pytest.raises(r.RequestRedirect) as edge_redirect:
+        edge.match("/foo/42")
+    assert edge_redirect.value.new_url == "http://edge.test/foo"
+
+    assert intranet.match("/desk/foo") == ("foo", {"bar": 42})
+    assert edge.match("/foo") == ("foo", {"bar": 42})

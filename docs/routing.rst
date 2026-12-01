@@ -160,6 +160,9 @@ Maps, Rules and Adapters
       class, the `converters` parameter to the constructor has to be used
       instead.
 
+.. autoclass:: Deployment
+   :members:
+
 .. autoclass:: MapAdapter
    :members:
 
@@ -170,6 +173,8 @@ Maps, Rules and Adapters
 
 .. autoclass:: DuplicateRuleError
     :members:
+
+.. autoclass:: HostRequiredError
 
 
 Rule Factories
@@ -340,6 +345,46 @@ will be 5000 (by default) and the rules would need to be updated. You could
 write a small helper to append the correct port based on configuration when
 creating rules, or you could add an HTTP server as described in
 :doc:`deployment/index` to proxy the port.
+
+
+Deployment Bindings
+-------------------
+
+The same :class:`Map` can be used with several deployments, such as an intranet
+server mounted at ``/desk`` and an edge server mounted at the root. A
+:class:`Deployment` describes the host, script prefix, scheme, subdomain, and
+defaults for one of them. Bind with a deployment name from ``Map.deployments``
+or pass the description directly.
+
+.. code-block:: python
+
+    from werkzeug.routing import Deployment, Map, Rule
+
+    url_map = Map(
+        [Rule("/item/<int:id>", endpoint="item")],
+        deployments={
+            "intranet": Deployment(host="intranet.example", script_name="/desk"),
+            "edge": Deployment(
+                host="edge.example", script_name="/", url_scheme="https"
+            ),
+        },
+    )
+
+    intranet = url_map.bind(deployment="intranet")
+    edge = url_map.bind(deployment="edge")
+    assert intranet.build("item", {"id": 42}) == "/desk/item/42"
+    assert edge.build("item", {"id": 42}, force_external=True) == (
+        "https://edge.example/item/42"
+    )
+
+The host may be omitted for deployments that only build relative URLs. Building
+an external URL or matching a host-matching map without a host raises
+:class:`HostRequiredError` instead of borrowing a host from another rule or
+deployment.
+
+A ``script_name`` that already contains percent encoding is preserved. URL
+paths include the deployment's script prefix when matching, so a URL built by
+one deployment matches back to the same endpoint in that deployment.
 
 
 WebSockets

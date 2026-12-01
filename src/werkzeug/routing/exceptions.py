@@ -154,6 +154,43 @@ class BuildError(RoutingException, LookupError):
         return "".join(message)
 
 
+class HostRequiredError(BuildError, ValueError, RuntimeError):
+    """Raised when a deployment does not provide a host that is required to
+    build or match a host-dependent URL.
+
+    This is both a :class:`BuildError` (because it happens while building a
+    URL) and a :class:`ValueError`/:class:`RuntimeError` (because it indicates
+    an invalid or incomplete deployment binding).
+
+    .. versionadded:: 3.2
+    """
+
+    def __init__(
+        self,
+        endpoint: t.Any = None,
+        values: t.Mapping[str, t.Any] | None = None,
+        method: str | None = None,
+        adapter: MapAdapter | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.endpoint = endpoint
+        self.values = values or {}
+        self.method = method
+        self.adapter = adapter
+        self.message = message or (
+            "The deployment does not provide a host, but one is required to"
+            " build an external URL or match by host."
+        )
+        ValueError.__init__(self, self.message)
+
+    def __str__(self) -> str:
+        return self.message
+
+
+#: Backwards-friendly descriptive alias for :class:`HostRequiredError`.
+MissingHostError = HostRequiredError
+
+
 class WebsocketMismatch(BadRequest):
     """The only matched rule is either a WebSocket and the request is
     HTTP, or the rule is HTTP and the request is a WebSocket.
