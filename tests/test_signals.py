@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import collections.abc as c
 import gc
 import sys
 import typing as t
 
-import pytest
-
 import blinker
+import pytest
 
 
 def collect_acyclic_refs() -> None:
@@ -281,6 +281,188 @@ async def test_async_receiver() -> None:
 
     with pytest.raises(RuntimeError):
         sig.send()
+
+
+async def test_send_async_concurrency_limit() -> None:
+    sig = blinker.Signal()
+    started: list[str] = []
+    release = asyncio.Event()
+
+    async def slow(sender: t.Any) -> str:
+        started.append("slow")
+        await release.wait()
+        return "slow"
+
+    async def fast_one(sender: t.Any) -> str:
+        started.append("fast_one")
+        return "fast_one"
+
+    async def fast_two(sender: t.Any) -> str:
+        started.append("fast_two")
+        return "fast_two"
+
+    sig.connect(slow, weak=False)
+    sig.connect(fast_one, weak=False)
+    sig.connect(fast_two, weak=False)
+
+    task = asyncio.create_task(sig.send_async(max_concurrency=2))
+
+    while "slow" not in started:
+        await asyncio.sleep(0)
+
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+    # The slow receiver is still blocked, but its slot limit lets another
+    # receiver start instead of waiting for the slow one to finish.
+    assert len(started) >= 2
+
+    release.set()
+    results = await task
+
+    assert {receiver for receiver, _ in results} == {slow, fast_one, fast_two}
+    assert set(started) == {"slow", "fast_one", "fast_two"}
+
+
+async def test_send_async_snapshots_receivers_at_start() -> None:
+    sig = blinker.Signal()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def waiting_receiver(sender: t.Any) -> None:
+        calls.append("waiting")
+        entered.set()
+        await release.wait()
+        calls.append("waiting_done")
+
+    async def removed_receiver(sender: t.Any) -> None:
+        calls.append("removed")
+
+    async def existing_receiver(sender: t.Any) -> None:
+        calls.append("existing")
+
+    async def added_receiver(sender: t.Any) -> None:
+        calls.append("added")
+
+    sig.connect(waiting_receiver, weak=False)
+    sig.connect(removed_receiver, weak=False)
+    sig.connect(existing_receiver, weak=False)
+
+    task = asyncio.create_task(sig.send_async(max_concurrency=None))
+    await entered.wait()
+
+    # Mutate the registrations while the first notification is still running.
+    sig.disconnect(removed_receiver)
+    sig.connect(added_receiver, weak=False)
+    release.set()
+    first_results = await task
+
+    first_receivers = {receiver for receiver, _ in first_results}
+    assert first_receivers == {waiting_receiver, removed_receiver, existing_receiver}
+    assert "removed" in calls
+    assert "added" not in calls
+
+    calls.clear()
+    second_results = await sig.send_async(max_concurrency=None)
+
+    second_receivers = {receiver for receiver, _ in second_results}
+    assert second_receivers == {waiting_receiver, existing_receiver, added_receiver}
+    assert "removed" not in calls
+    assert "added" in calls
+
+
+async def test_send_async_fail_fast_cancels_children() -> None:
+    sig = blinker.Signal()
+    waiting_started = asyncio.Event()
+    child_cancelled = asyncio.Event()
+
+    async def failing_receiver(sender: t.Any) -> None:
+        await waiting_started.wait()
+        raise ValueError("boom")
+
+    async def waiting_receiver(sender: t.Any) -> None:
+        waiting_started.set()
+
+        try:
+            await asyncio.Event().wait()
+        finally:
+            child_cancelled.set()
+
+    sig.connect(failing_receiver, weak=False)
+    sig.connect(waiting_receiver, weak=False)
+
+    with pytest.raises(ValueError, match="boom"):
+        await sig.send_async(max_concurrency=None)
+
+    assert child_cancelled.is_set()
+
+
+async def test_send_async_collects_partial_exceptions() -> None:
+    sig = blinker.Signal()
+
+    async def successful_receiver(sender: t.Any) -> str:
+        await asyncio.sleep(0)
+        return "ok"
+
+    async def failing_receiver(sender: t.Any) -> None:
+        await asyncio.sleep(0)
+        raise ValueError("boom")
+
+    sig.connect(successful_receiver, weak=False)
+    sig.connect(failing_receiver, weak=False)
+
+    results = await sig.send_async(max_concurrency=2, return_exceptions=True)
+    values = dict(results)
+
+    assert values[successful_receiver] == "ok"
+    assert isinstance(values[failing_receiver], ValueError)
+
+
+async def test_send_async_external_cancel_cancels_children() -> None:
+    sig = blinker.Signal()
+    started = asyncio.Event()
+    child_cancelled = asyncio.Event()
+
+    async def waiting_receiver(sender: t.Any) -> None:
+        started.set()
+
+        try:
+            await asyncio.Event().wait()
+        finally:
+            child_cancelled.set()
+
+    sig.connect(waiting_receiver, weak=False)
+    task = asyncio.create_task(sig.send_async(max_concurrency=None))
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert child_cancelled.is_set()
+
+
+async def test_send_async_reuses_sync_wrapper_concurrently() -> None:
+    sig = blinker.Signal()
+    received: list[t.Any] = []
+
+    def synchronous_receiver(sender: t.Any) -> str:
+        received.append(sender)
+        return "sync"
+
+    def wrapper(func: c.Callable[..., t.Any]) -> c.Callable[..., t.Any]:
+        async def inner(*args: t.Any, **kwargs: t.Any) -> t.Any:
+            await asyncio.sleep(0)
+            return func(*args, **kwargs)
+
+        return inner
+
+    sig.connect(synchronous_receiver, weak=False)
+    results = await sig.send_async(max_concurrency=2, _sync_wrapper=wrapper)
+
+    assert received == [None]
+    assert results == [(synchronous_receiver, "sync")]
 
 
 def test_instancemethod_receiver() -> None:

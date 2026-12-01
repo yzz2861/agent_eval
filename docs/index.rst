@@ -334,6 +334,38 @@ event loop the following example can be used:
    await sig.send(_async_wrapper=wrapper)
 
 
+Concurrent async receivers
+--------------------------
+
+By default, :meth:`~Signal.send_async` awaits receivers one at a time. A slow
+receiver therefore delays every receiver after it. Pass ``max_concurrency`` to
+allow several receivers to run at once, which prevents one slow receiver from
+holding up the others:
+
+.. code-block:: python
+
+   await sig.send_async(max_concurrency=3)
+
+Use ``max_concurrency=None`` to run every receiver concurrently. The receiver
+list is snapshotted when the send starts, so receivers connected or
+disconnected while a receiver is running only affect the next send. Results are
+returned in snapshot order as ``(receiver, result)`` tuples, following the
+ordering policy configured by :attr:`Signal.set_class`.
+
+If a receiver raises an exception, the send fails fast: unfinished child tasks
+are cancelled and awaited before the exception is re-raised. Pass
+``return_exceptions=True`` to instead run every receiver and collect each
+exception as that receiver's result, so partial success is available. If the
+task awaiting :meth:`~Signal.send_async` is cancelled externally, all child
+tasks are cancelled and awaited before ``CancelledError`` propagates.
+
+The ``_sync_wrapper`` argument is reused for concurrent sends, so synchronous
+receivers can still be adapted to coroutines. If the wrapper runs a synchronous
+callback in a thread, cancelling the wrapper task cannot forcibly stop that
+thread; the task closes only after the callback returns or the wrapper provides
+its own cancellation support.
+
+
 Call receivers in order of registration
 ---------------------------------------
 

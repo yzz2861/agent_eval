@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import collections.abc as c
 import sys
 import typing as t
@@ -261,6 +262,9 @@ class Signal:
             [c.Callable[..., t.Any]], c.Callable[..., c.Coroutine[t.Any, t.Any, t.Any]]
         ]
         | None = None,
+        max_concurrency: int | None = 1,
+        return_exceptions: bool = False,
+        fail_fast: bool | None = None,
         **kwargs: t.Any,
     ) -> list[tuple[c.Callable[..., t.Any], t.Any]]:
         """Await all receivers that are connected to the given ``sender``
@@ -268,39 +272,141 @@ class Signal:
         argument along with any extra keyword arguments. Return a list of
         ``(receiver, return value)`` tuples.
 
-        The order receivers are called is undefined, but can be influenced by
-        setting :attr:`set_class`.
+        The receivers are snapshotted before any of them are called. Connecting
+        or disconnecting a receiver while this call is in progress affects the
+        next call, not the current one.
 
-        If a receiver raises an exception, that exception will propagate up.
-        This makes debugging straightforward, with an assumption that correctly
-        implemented receivers will not raise.
+        By default, receivers are awaited one at a time. Set ``max_concurrency``
+        to a positive integer to allow that many receivers to run concurrently,
+        or to ``None`` to run all receivers concurrently. Results are returned
+        in snapshot order, which follows the receiver registration policy set
+        by :attr:`set_class`.
+
+        If a receiver raises an exception, by default the exception propagates
+        after all unfinished child tasks have been cancelled and awaited. Set
+        ``return_exceptions=True`` to let every receiver finish and return each
+        exception object in place of that receiver's result. If the sending
+        task is cancelled externally, all child tasks are cancelled and awaited
+        before the cancellation propagates.
 
         :param sender: Call receivers connected to this sender, in addition to
             those connected to :data:`ANY`.
         :param _sync_wrapper: Will be called on any receivers that are sync
             callables to turn them into async coroutines. For example,
             could call the receiver in a thread.
+        :param max_concurrency: Maximum number of receivers to run at once.
+            Defaults to one to preserve the previous sequential behavior. Use
+            ``None`` for no limit.
+        :param return_exceptions: Run all receivers and return exceptions as
+            results instead of failing fast.
+        :param fail_fast: If true, cancel remaining receivers when one raises.
+            Defaults to ``not return_exceptions``.
         :param kwargs: Extra keyword arguments to pass to each receiver.
+
+        .. versionchanged:: 1.10
+            Added ``max_concurrency``, ``return_exceptions``, and ``fail_fast``.
 
         .. versionadded:: 1.7
         """
         if self.is_muted:
             return []
 
-        results = []
+        if fail_fast is None:
+            fail_fast = not return_exceptions
+        elif fail_fast and return_exceptions:
+            raise ValueError("fail_fast and return_exceptions cannot both be true")
 
-        for receiver in self.receivers_for(sender):
+        if max_concurrency is not None:
+            if isinstance(max_concurrency, bool) or not isinstance(
+                max_concurrency, int
+            ):
+                raise TypeError("max_concurrency must be a positive integer or None")
+
+            if max_concurrency < 1:
+                raise ValueError("max_concurrency must be at least 1")
+
+        receivers = list(self.receivers_for(sender))
+
+        if not receivers:
+            return []
+
+        semaphore = (
+            None if max_concurrency is None else asyncio.Semaphore(max_concurrency)
+        )
+
+        async def call_receiver(receiver: c.Callable[..., t.Any]) -> t.Any:
             if not iscoroutinefunction(receiver):
                 if _sync_wrapper is None:
                     raise RuntimeError("Cannot send to a non-coroutine function.")
 
-                result = await _sync_wrapper(receiver)(sender, **kwargs)
+                return await _sync_wrapper(receiver)(sender, **kwargs)
+
+            return await receiver(sender, **kwargs)
+
+        async def dispatch(receiver: c.Callable[..., t.Any]) -> t.Any:
+            if semaphore is None:
+                return await call_receiver(receiver)
+
+            async with semaphore:
+                return await call_receiver(receiver)
+
+        tasks = [asyncio.create_task(dispatch(receiver)) for receiver in receivers]
+
+        async def cancel_children() -> None:
+            for task in tasks:
+                task.cancel()
+
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        try:
+            if fail_fast:
+                results = await asyncio.gather(*tasks)
             else:
-                result = await receiver(sender, **kwargs)
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            await cancel_children()
+            raise
+        except BaseException:
+            await cancel_children()
+            raise
 
-            results.append((receiver, result))
+        if not return_exceptions and not fail_fast:
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
-        return results
+        return list(zip(receivers, results))
+
+    async def send_async_concurrent(
+        self,
+        sender: t.Any | None = None,
+        /,
+        *,
+        _sync_wrapper: c.Callable[
+            [c.Callable[..., t.Any]], c.Callable[..., c.Coroutine[t.Any, t.Any, t.Any]]
+        ]
+        | None = None,
+        max_concurrency: int | None = None,
+        return_exceptions: bool = False,
+        fail_fast: bool | None = None,
+        **kwargs: t.Any,
+    ) -> list[tuple[c.Callable[..., t.Any], t.Any]]:
+        """Send to receivers concurrently, with no limit by default.
+
+        This is a convenience wrapper around :meth:`send_async` using the same
+        snapshot, result, and cancellation semantics. Pass ``max_concurrency``
+        to bound the number of receivers running at once.
+
+        .. versionadded:: 1.10
+        """
+        return await self.send_async(
+            sender,
+            _sync_wrapper=_sync_wrapper,
+            max_concurrency=max_concurrency,
+            return_exceptions=return_exceptions,
+            fail_fast=fail_fast,
+            **kwargs,
+        )
 
     def has_receivers_for(self, sender: t.Any) -> bool:
         """Check if there is at least one receiver that will be called with the

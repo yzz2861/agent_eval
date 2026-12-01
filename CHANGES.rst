@@ -3,6 +3,13 @@ Version 1.10.0
 
 Unreleased
 
+-   Add bounded-concurrency dispatch to ``Signal.send_async`` with explicit
+    ``max_concurrency``, ``return_exceptions``, and ``fail_fast`` options.
+    Receivers are snapshotted at send start, results follow snapshot order,
+    and unfinished child tasks are cancelled and awaited on failure or external
+    cancellation. Add ``Signal.send_async_concurrent`` as a convenience for
+    unbounded concurrent sends.
+
 
 Version 1.9.0
 -------------
