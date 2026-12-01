@@ -47,9 +47,35 @@ class WSConnection:
         return self.connection.state
 
     def initiate_upgrade_connection(
-        self, headers: Headers, path: bytes | str,
+        self,
+        headers: Headers,
+        path: bytes | str,
+        data: bytes | None = None,
+        *,
+        trailing_data: bytes | None = None,
     ) -> None:
-        self.handshake.initiate_upgrade_connection(headers, path)
+        self.handshake.initiate_upgrade_connection(
+            headers, path, data, trailing_data=trailing_data,
+        )
+
+    @property
+    def trailing_data(self) -> bytes:
+        """
+        Data received after the handshake request that has not been consumed.
+
+        If the handshake is accepted, the first frame data is handed to the
+        WebSocket connection and this returns an empty bytes object. If the
+        handshake is rejected, this contains the data that the caller may
+        parse again.
+        """
+        if self.connection is None:
+            return self.handshake.trailing_data
+        return b""
+
+    @property
+    def unconsumed_data(self) -> bytes:
+        """Alias for :attr:`trailing_data`."""
+        return self.trailing_data
 
     def send(self, event: Event) -> bytes:
         """

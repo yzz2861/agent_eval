@@ -6,8 +6,14 @@ import h11
 import pytest
 
 from wsproto import WSConnection
-from wsproto.connection import SERVER
-from wsproto.events import AcceptConnection, RejectConnection, RejectData, Request
+from wsproto.connection import CLIENT, SERVER, Connection
+from wsproto.events import (
+    AcceptConnection,
+    RejectConnection,
+    RejectData,
+    Request,
+    TextMessage,
+)
 from wsproto.extensions import Extension
 from wsproto.typing import Headers
 from wsproto.utilities import (
@@ -159,6 +165,61 @@ def test_upgrade_request() -> None:
     assert headers[b"sec-websocket-version"] == b"13"
     assert headers[b"upgrade"] == b"websocket"
     assert headers[b"x-foo"] == b"bar"
+
+
+def _upgrade_headers() -> Headers:
+    return [
+        (b"Host", b"localhost"),
+        (b"Connection", b"Keep-Alive, Upgrade"),
+        (b"Upgrade", b"websocket"),
+        (b"Sec-WebSocket-Version", b"13"),
+        (b"Sec-WebSocket-Key", generate_nonce()),
+    ]
+
+
+def test_upgrade_request_with_early_data_is_delivered_once() -> None:
+    frame = Connection(CLIENT).send(TextMessage(data="hello"))
+    server = WSConnection(SERVER)
+
+    server.initiate_upgrade_connection(_upgrade_headers(), "/", frame)
+    assert isinstance(next(server.events()), Request)
+    assert list(server.events()) == []
+
+    server.send(AcceptConnection())
+    assert list(server.events()) == [TextMessage(data="hello")]
+    assert list(server.events()) == []
+    assert server.trailing_data == b""
+
+
+def test_upgrade_request_with_early_data_is_returned_on_rejection() -> None:
+    frame = Connection(CLIENT).send(TextMessage(data="hello"))
+    server = WSConnection(SERVER)
+
+    server.initiate_upgrade_connection(_upgrade_headers(), "/", trailing_data=frame)
+    assert isinstance(next(server.events()), Request)
+
+    server.send(RejectConnection(status_code=403))
+    assert list(server.events()) == []
+    assert server.trailing_data == frame
+    assert server.unconsumed_data == frame
+
+    recovered = Connection(SERVER)
+    recovered.receive_data(server.trailing_data)
+    assert list(recovered.events()) == [TextMessage(data="hello")]
+
+
+def test_byte_handshake_with_early_data_is_delivered_once() -> None:
+    client = h11.Connection(h11.CLIENT)
+    frame = Connection(CLIENT).send(TextMessage(data="hello"))
+    server = WSConnection(SERVER)
+    request = client.send(h11.Request(method="GET", target="/", headers=_upgrade_headers()))
+
+    server.receive_data(request + frame)
+    assert isinstance(next(server.events()), Request)
+
+    server.send(AcceptConnection())
+    assert list(server.events()) == [TextMessage(data="hello")]
+    assert list(server.events()) == []
 
 
 def _make_handshake(

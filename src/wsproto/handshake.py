@@ -73,7 +73,12 @@ class H11Handshake:
         return self._connection
 
     def initiate_upgrade_connection(
-        self, headers: Headers, path: bytes | str,
+        self,
+        headers: Headers,
+        path: bytes | str,
+        data: bytes | None = None,
+        *,
+        trailing_data: bytes | None = None,
     ) -> None:
         """
         Initiate an upgrade connection.
@@ -83,15 +88,44 @@ class H11Handshake:
 
         :param list headers: HTTP headers represented as a list of 2-tuples.
         :param str path: A URL path.
+        :param bytes data: Any data that has already been received after the
+            request. It is held until the upgrade is accepted and then passed
+            to the WebSocket connection. If the upgrade is rejected it remains
+            available through :attr:`trailing_data`.
+        :param bytes trailing_data: Alias for ``data``.
         """
         if self.client:
             msg = "Cannot initiate an upgrade connection when acting as the client"
             raise LocalProtocolError(
                 msg,
             )
+        if data is not None and trailing_data is not None:
+            msg = "Cannot specify both data and trailing_data"
+            raise TypeError(msg)
+        if data is None:
+            data = trailing_data
         upgrade_request = h11.Request(method=b"GET", target=path, headers=headers)
         h11_client = h11.Connection(h11.CLIENT)
-        self.receive_data(h11_client.send(upgrade_request))
+        request_data = h11_client.send(upgrade_request) or b""
+        self.receive_data(request_data + (data or b""))
+
+    @property
+    def trailing_data(self) -> bytes:
+        """
+        Data received after the handshake request that has not been consumed.
+
+        When the handshake is accepted this is consumed by the WebSocket
+        connection. When the handshake is rejected it is left for the caller,
+        so that it can be handed to another protocol parser.
+        """
+        if self._connection is not None:
+            return b""
+        return self._h11_connection.trailing_data[0]
+
+    @property
+    def unconsumed_data(self) -> bytes:
+        """Alias for :attr:`trailing_data`."""
+        return self.trailing_data
 
     def send(self, event: Event) -> bytes:
         """
@@ -305,6 +339,7 @@ class H11Handshake:
         self._connection = Connection(
             ConnectionType.CLIENT if self.client else ConnectionType.SERVER,
             event.extensions,
+            self._h11_connection.trailing_data[0],
         )
         self._state = ConnectionState.OPEN
         return self._h11_connection.send(response) or b""
