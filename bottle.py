@@ -68,9 +68,10 @@ if __name__ == '__main__':
 # Imports and Helpers used everywhere else #####################################
 ###############################################################################
 
-import base64, calendar, email.utils, functools, hmac, itertools, \
+import base64, calendar, copy, email.utils, functools, hmac, itertools, \
     mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib
 
+from collections import deque, namedtuple
 from types import FunctionType
 from datetime import date as datedate, datetime, timedelta
 from tempfile import NamedTemporaryFile
@@ -249,6 +250,20 @@ class RouteBuildError(RouteError):
     """ The route could not be built. """
 
 
+_RouterRouteRecord = namedtuple('_RouterRouteRecord',
+                                ('label', 'method', 'rule', 'target', 'order',
+                                 'static', 'pattern', 'custom_filter',
+                                 'unsupported'))
+RouterHandlerChange = namedtuple('RouterHandlerChange',
+                                 ('method', 'path', 'old_target', 'new_target',
+                                  'old_route', 'new_route', 'reason'))
+RouterUndeterminedRoute = namedtuple('RouterUndeterminedRoute',
+                                     ('router', 'method', 'rule', 'order',
+                                      'reason', 'sample_path'))
+RouterComparisonReport = namedtuple('RouterComparisonReport',
+                                    ('changes', 'undetermined'))
+
+
 def _re_flatten(p):
     """ Turn all capturing groups in a regular expression pattern into
         non-capturing groups. """
@@ -256,6 +271,351 @@ def _re_flatten(p):
         return p
     return re.sub(r'(\\*)(\(\?P<[^>]+>|\((?!\?))', lambda m: m.group(0) if
                   len(m.group(1)) % 2 else m.group(1) + '(?:', p)
+
+
+class _RouteNFA:
+    def __init__(self):
+        self.states = [[]]
+
+    def state(self):
+        self.states.append([])
+        return len(self.states) - 1
+
+    def epsilon(self, start, end):
+        self.states[start].append((end, None))
+
+    def literal(self, value):
+        nfa = _RouteNFA()
+        end = nfa.state()
+        if value:
+            nfa.states[0].append((end, [(ord(value), ord(value))]))
+        else:
+            nfa.epsilon(0, end)
+        return nfa, 0, end
+
+    def char(self, intervals):
+        nfa = _RouteNFA()
+        end = nfa.state()
+        nfa.states[0].append((end, _merge_intervals(intervals)))
+        return nfa, 0, end
+
+    def append(self, fragment, start, end=None):
+        source, fragment_start, fragment_end = fragment
+        offset = len(self.states)
+        for edges in source.states:
+            self.states.append([
+                (next_state + offset, copy.copy(intervals))
+                for next_state, intervals in edges
+            ])
+        fragment_start += offset
+        fragment_end += offset
+        self.epsilon(start, fragment_start)
+        if end is not None:
+            self.epsilon(fragment_end, end)
+            return end
+        return fragment_end
+
+    def concat(self, left, right):
+        nfa = _RouteNFA()
+        start = 0
+        left_end = nfa.append(left, start)
+        right_start = nfa.state()
+        nfa.epsilon(left_end, right_start)
+        end = nfa.append(right, right_start)
+        return nfa, start, end
+
+    def either(self, left, right):
+        nfa = _RouteNFA()
+        start = nfa.state()
+        end = nfa.state()
+        nfa.epsilon(0, start)
+        nfa.append(left, start, end)
+        nfa.append(right, start, end)
+        return nfa, start, end
+
+    def repeat(self, fragment, minimum, maximum, unlimited):
+        nfa = _RouteNFA()
+        start = 0
+        current = start
+        for _ in range(minimum):
+            current = nfa.append(fragment, current)
+        end = nfa.state()
+        nfa.epsilon(current, end)
+        if unlimited:
+            loop = nfa.state()
+            nfa.epsilon(current, loop)
+            repeated = nfa.append(fragment, loop)
+            nfa.epsilon(repeated, loop)
+            nfa.epsilon(loop, end)
+        else:
+            for _ in range(maximum - minimum):
+                option = nfa.state()
+                nfa.epsilon(current, option)
+                current = nfa.append(fragment, option)
+                nfa.epsilon(current, end)
+        return nfa, start, end
+
+    def epsilon_closure(self, states):
+        pending = deque(states)
+        closure = set(states)
+        while pending:
+            state = pending.popleft()
+            for next_state, intervals in self.states[state]:
+                if intervals is None and next_state not in closure:
+                    closure.add(next_state)
+                    pending.append(next_state)
+        return frozenset(closure)
+
+    def accepts(self, value, end=None):
+        states = self.epsilon_closure({0})
+        for char in value:
+            code = ord(char)
+            next_states = set()
+            for state in states:
+                for next_state, intervals in self.states[state]:
+                    if intervals is not None and any(
+                            low <= code <= high for low, high in intervals):
+                        next_states.add(next_state)
+            states = self.epsilon_closure(next_states)
+        return (len(self.states) - 1 if end is None else end) in states
+
+
+def _merge_intervals(intervals):
+    merged = []
+    for low, high in sorted(intervals):
+        if merged and low <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def _intersect_intervals(left, right):
+    result = []
+    for left_low, left_high in left:
+        for right_low, right_high in right:
+            low = max(left_low, right_low)
+            high = min(left_high, right_high)
+            if low <= high:
+                result.append((low, high))
+    return _merge_intervals(result)
+
+
+def _complement_intervals(intervals):
+    result = []
+    current = 0
+    for low, high in _merge_intervals(intervals):
+        if current < low:
+            result.append((current, low - 1))
+        current = max(current, high + 1)
+    if current <= sys.maxunicode:
+        result.append((current, sys.maxunicode))
+    return result
+
+
+class _RouteRegexParser:
+    shorthand = {
+        'd': [(ord('0'), ord('9'))],
+        'w': _merge_intervals([(ord('0'), ord('9')), (ord('A'), ord('Z')),
+                               (ord('_'), ord('_')), (ord('a'), ord('z'))]),
+        's': [(9, 10), (12, 13), (32, 32)],
+    }
+
+    def __init__(self, pattern):
+        self.pattern = pattern
+        self.position = 0
+        self.nfa = _RouteNFA()
+
+    def parse(self):
+        anchored_start = self.pattern.startswith('^')
+        anchored_end = self.pattern.endswith('$') and not self.pattern.endswith(r'\$')
+        if anchored_start:
+            self.position = 1
+        if anchored_end:
+            self.pattern = self.pattern[:-1]
+        nfa, start, end = self.parse_alternation()
+        if self.position != len(self.pattern):
+            raise RouteSyntaxError('Unsupported regular expression subset.')
+        return nfa, start, end
+
+    def parse_alternation(self):
+        result = self.parse_sequence()
+        while self.peek() == '|':
+            self.position += 1
+            right = self.parse_sequence()
+            result = self.nfa.either(result, right)
+        return result
+
+    def parse_sequence(self):
+        result = None
+        while self.position < len(self.pattern) and self.peek() not in ')|':
+            fragment = self.parse_quantified()
+            result = fragment if result is None else self.nfa.concat(result, fragment)
+        if result is None:
+            result = self.nfa.literal('')
+        return result
+
+    def parse_quantified(self):
+        fragment = self.parse_atom()
+        while self.position < len(self.pattern):
+            mark = self.peek()
+            if mark in '*+?':
+                self.position += 1
+                if self.peek() == '?':
+                    self.position += 1
+                bounds = {'*': (0, None), '+': (1, None), '?': (0, 1)}[mark]
+                fragment = self.nfa.repeat(fragment, *bounds, bounds[1] is None)
+            elif mark == '{':
+                close = self.pattern.find('}', self.position)
+                if close < 0:
+                    raise RouteSyntaxError('Unsupported regular expression subset.')
+                body = self.pattern[self.position + 1:close]
+                try:
+                    if ',' in body:
+                        minimum_text, maximum_text = body.split(',', 1)
+                        minimum = int(minimum_text or 0)
+                        maximum = None if not maximum_text else int(maximum_text)
+                    else:
+                        minimum = maximum = int(body)
+                except ValueError:
+                    raise RouteSyntaxError('Unsupported regular expression subset.')
+                if minimum < 0 or (maximum is not None and maximum < minimum) or maximum == 0:
+                    raise RouteSyntaxError('Unsupported regular expression subset.')
+                if minimum > 100 or (maximum or 0) > 100:
+                    raise RouteSyntaxError('Unsupported regular expression subset.')
+                self.position = close + 1
+                if self.peek() == '?':
+                    self.position += 1
+                fragment = self.nfa.repeat(fragment, minimum, maximum or 1, maximum is None)
+            else:
+                break
+        return fragment
+
+    def parse_atom(self):
+        mark = self.peek()
+        if mark == '(':
+            return self.parse_group()
+        if mark == '[':
+            return self.parse_class()
+        if mark == '.':
+            self.position += 1
+            return self.nfa.char([(0, 9), (11, 11), (13, sys.maxunicode)])
+        if mark == '\\':
+            return self.parse_escape(inside_class=False)
+        if mark in '$^' or mark is None:
+            raise RouteSyntaxError('Unsupported regular expression subset.')
+        self.position += 1
+        return self.nfa.literal(mark)
+
+    def parse_group(self):
+        self.position += 1
+        if self.pattern.startswith('(?:', self.position - 1):
+            self.position += 2
+        elif self.pattern.startswith('(?#', self.position - 1):
+            close = self.pattern.find(')', self.position)
+            if close < 0:
+                raise RouteSyntaxError('Unsupported regular expression subset.')
+            self.position = close + 1
+            return self.nfa.literal('')
+        else:
+            raise RouteSyntaxError('Unsupported regular expression subset.')
+        result = self.parse_alternation()
+        if self.peek() != ')':
+            raise RouteSyntaxError('Unsupported regular expression subset.')
+        self.position += 1
+        return result
+
+    def parse_class(self):
+        self.position += 1
+        negated = False
+        if self.peek() == '^':
+            negated = True
+            self.position += 1
+        intervals = []
+        first = True
+        while self.position < len(self.pattern) and (first or self.peek() != ']'):
+            first = False
+            if self.peek() == '\\':
+                intervals.extend(self.parse_escape(inside_class=True)[0].states[0][0][1])
+            else:
+                low = self.pattern[self.position]
+                self.position += 1
+                if (self.peek() == '-'
+                        and self.position + 1 < len(self.pattern)
+                        and self.pattern[self.position + 1] != ']'):
+                    self.position += 1
+                    high = self.pattern[self.position]
+                    self.position += 1
+                    if ord(low) > ord(high):
+                        raise RouteSyntaxError('Unsupported regular expression subset.')
+                    intervals.append((ord(low), ord(high)))
+                else:
+                    intervals.append((ord(low), ord(low)))
+        if self.peek() != ']':
+            raise RouteSyntaxError('Unsupported regular expression subset.')
+        self.position += 1
+        if negated:
+            intervals = _complement_intervals(intervals)
+        return self.nfa.char(intervals)
+
+    def parse_escape(self, inside_class):
+        self.position += 1
+        mark = self.peek()
+        if mark is None:
+            raise RouteSyntaxError('Unsupported regular expression subset.')
+        self.position += 1
+        if mark in self.shorthand:
+            return self.nfa.char(self.shorthand[mark])
+        if mark in 'DWS':
+            return self.nfa.char(_complement_intervals(self.shorthand[mark.lower()]))
+        if mark in 'bBAZ':
+            raise RouteSyntaxError('Unsupported regular expression subset.')
+        return self.nfa.literal(mark)
+
+    def peek(self):
+        return self.pattern[self.position] if self.position < len(self.pattern) else None
+
+
+def _route_regex_intersection(left_pattern, right_pattern):
+    left, _, left_end = _RouteRegexParser(left_pattern).parse()
+    right, _, right_end = _RouteRegexParser(right_pattern).parse()
+    queue = deque([(left.epsilon_closure({0}), right.epsilon_closure({0}), '')])
+    seen = {(queue[0][0], queue[0][1])}
+    while queue:
+        left_states, right_states, value = queue.popleft()
+        if left_end in left_states and right_end in right_states:
+            return value
+        transitions = {}
+        for state in left_states:
+            for next_state, intervals in left.states[state]:
+                if intervals is not None:
+                    transitions.setdefault(next_state, set()).update(intervals)
+        for state in right_states:
+            for next_state, intervals in right.states[state]:
+                if intervals is not None:
+                    for left_next, left_intervals in list(transitions.items()):
+                        overlap = _intersect_intervals(left_intervals, list(intervals))
+                        for point in _candidate_code_points(overlap):
+                            next_left = left.epsilon_closure({left_next})
+                            next_right = right.epsilon_closure({next_state})
+                            key = (next_left, next_right)
+                            if key not in seen:
+                                seen.add(key)
+                                queue.append((next_left, next_right,
+                                              value + chr(point)))
+    return None
+
+
+def _candidate_code_points(intervals):
+    preferred = (ord('/'), ord('0'), ord('a'), ord('A'), ord('-'), ord('_'))
+    for point in preferred:
+        if any(low <= point <= high for low, high in intervals):
+            yield point
+    for low, high in intervals:
+        if low <= 126:
+            yield max(low, 32)
+        else:
+            yield low
 
 
 class Router:
@@ -462,6 +822,230 @@ class Router:
 
         # No matching route and no alternative method found. We give up
         raise HTTPError(404, "Not found: " + repr(path))
+
+
+_ROUTER_AUDIT_METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD',
+                         'OPTIONS')
+_ROUTER_STANDARD_FILTERS = {
+    're': None,
+    'int': r'-?\d+',
+    'float': r'-?[\d.]+',
+    'path': r'.+?',
+}
+
+
+def compare_routers(old_router, new_router):
+    """ Compare two routers using real Router.match calls as verification. """
+    old_records = _list_router_records(old_router, 'old')
+    new_records = _list_router_records(new_router, 'new')
+    undetermined = _collect_undetermined(old_records) + _collect_undetermined(new_records)
+    changes = []
+    seen = set()
+    for method, path in _route_candidates(old_records, new_records):
+        key = (method, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            old_target, _ = old_router.match({'PATH_INFO': path,
+                                              'REQUEST_METHOD': method})
+            new_target, _ = new_router.match({'PATH_INFO': path,
+                                              'REQUEST_METHOD': method})
+        except HTTPError:
+            continue
+        except Exception as exc:
+            undetermined.append(RouterUndeterminedRoute(
+                'old/new', method, path, None,
+                'match raised %s: %s' % (type(exc).__name__, exc), path))
+            continue
+        if old_target == new_target:
+            continue
+        old_record = _find_route_record(old_records, old_target, method)
+        new_record = _find_route_record(new_records, new_target, method)
+        if old_record is None or new_record is None:
+            continue
+        changes.append(RouterHandlerChange(
+            method, path, old_target, new_target, old_record.rule,
+            new_record.rule,
+            _route_preemption_reason(old_record, new_record, new_records,
+                                     method, path)))
+    changes.sort(key=lambda item: (item.method, item.path, item.new_route))
+    undetermined.sort(key=lambda item: (item.router, item.method or '',
+                                        item.rule or '', item.order or -1))
+    return RouterComparisonReport(tuple(changes), tuple(undetermined))
+
+
+def _list_router_records(router, label):
+    records = []
+    static_entries = []
+    for method, paths in router.static.items():
+        for path, entry in paths.items():
+            static_entries.append((method, path, entry))
+    dynamic_entries = []
+    for method, rules in router.dyna_routes.items():
+        for rule, pattern, target, _getargs in rules:
+            dynamic_entries.append((method, rule, pattern, target))
+    if router.strict_order:
+        entries = [('dynamic', item) for item in dynamic_entries]
+    else:
+        entries = [('static', item) for item in static_entries]
+        entries.extend(('dynamic', item) for item in dynamic_entries)
+    for order, (kind, entry) in enumerate(entries):
+        if kind == 'static':
+            method, path, target_entry = entry
+            records.append(_RouterRouteRecord(
+                label, method, path, target_entry[0], order, True,
+                re.escape(path), False, None))
+        else:
+            method, rule, pattern, target = entry
+            if router.strict_order and not any(
+                    token[1] for token in router._itertokens(rule)):
+                records.append(_RouterRouteRecord(
+                    label, method, rule, target, order, True,
+                    re.escape(rule), False, None))
+                continue
+            records.append(_dynamic_route_record(router, label, method, rule,
+                                                 target, order, pattern))
+    return records
+
+
+def _dynamic_route_record(router, label, method, rule, target, order, pattern):
+    custom_filter = False
+    unsupported = None
+    rebuilt = ''
+    try:
+        if re.search(r'(?<![\w<:]):[A-Za-z_]', rule):
+            raise RouteSyntaxError(
+                'legacy route syntax is outside the supported subset')
+        tokens = list(router._itertokens(rule))
+        for key, mode, conf in tokens:
+            if mode is None:
+                rebuilt += re.escape(key)
+                continue
+            if mode == 'default':
+                mode = router.default_filter
+            if mode not in _ROUTER_STANDARD_FILTERS or _is_custom_filter(router, mode):
+                custom_filter = True
+                unsupported = 'custom filter %r is outside the supported subset' % mode
+                continue
+            if mode == 're':
+                mask = _re_flatten(conf or router.default_pattern)
+            else:
+                mask = _ROUTER_STANDARD_FILTERS[mode]
+            rebuilt += '(?:%s)' % mask
+        if not custom_filter:
+            _RouteRegexParser(_re_flatten(rebuilt)).parse()
+    except RouteSyntaxError as exc:
+        unsupported = str(exc)
+    except Exception as exc:
+        unsupported = '%s: %s' % (type(exc).__name__, exc)
+    rebuilt = _re_flatten(rebuilt)
+    return _RouterRouteRecord(label, method, rule, target, order, False,
+                              rebuilt, custom_filter, unsupported)
+
+
+def _is_custom_filter(router, mode):
+    if mode not in _ROUTER_STANDARD_FILTERS:
+        return True
+    try:
+        mask, _to_python, _to_url = router.filters[mode](None)
+    except Exception:
+        return True
+    expected = _ROUTER_STANDARD_FILTERS[mode]
+    if mode == 're':
+        return False
+    return mask != expected
+
+
+def _collect_undetermined(records):
+    result = []
+    for record in records:
+        if record.unsupported:
+            for method in _audit_methods(record):
+                result.append(RouterUndeterminedRoute(
+                    record.label, method, record.rule, record.order,
+                    record.unsupported, None))
+    return result
+
+
+def _audit_methods(record):
+    if record.method == 'PROXY':
+        return tuple(dict.fromkeys(_ROUTER_AUDIT_METHODS))
+    if record.method == 'ANY':
+        return tuple(dict.fromkeys(('HEAD',) + _ROUTER_AUDIT_METHODS))
+    if record.method == 'GET':
+        return ('GET', 'HEAD')
+    return (record.method,)
+
+
+def _route_candidates(old_records, new_records):
+    candidates = []
+    methods = set(_route_record_methods(old_records))
+    methods.update(_route_record_methods(new_records))
+    for method in sorted(methods):
+        old_routes = _routes_for_method(old_records, method)
+        new_routes = _routes_for_method(new_records, method)
+        for old in old_routes:
+            for new in new_routes:
+                candidates.extend(_pair_candidates(old, new, method))
+    return candidates
+
+
+def _route_record_methods(records):
+    for record in records:
+        yield from _audit_methods(record)
+
+
+def _routes_for_method(records, method):
+    return [record for record in records if method in _audit_methods(record)]
+
+
+def _pair_candidates(old, new, method):
+    if old.unsupported or new.unsupported:
+        return []
+    path = _route_regex_intersection(old.pattern, new.pattern)
+    return [(method, path)] if path is not None else []
+
+
+def _unescape_route_literal(pattern):
+    return re.sub(r'\\(.)', r'\1', pattern)
+
+
+def _pattern_accepts(pattern, path):
+    try:
+        nfa, _start, end = _RouteRegexParser(pattern).parse()
+        return nfa.accepts(path, end)
+    except RouteSyntaxError:
+        return False
+
+
+def _find_route_record(records, target, method):
+    for record in records:
+        if record.target == target and record.method == method:
+            return record
+    for record in records:
+        if record.target == target and method in _audit_methods(record):
+            return record
+    for record in records:
+        if record.target == target:
+            return record
+    return None
+
+
+def _route_preemption_reason(old_record, new_record, new_records, method, path):
+    if new_record.static and not old_record.static:
+        return 'static route checked before dynamic route'
+    if new_record.method == 'HEAD' and old_record.method == 'GET':
+        return 'explicit HEAD route preempts GET fallback'
+    if new_record.method == 'PROXY':
+        return 'PROXY route preempts method-specific route'
+    if new_record.method == 'ANY' and old_record.method != 'ANY':
+        return 'ANY route selected after method-specific lookup'
+    if any(record.order > new_record.order and method in _audit_methods(record)
+           and not record.unsupported and _pattern_accepts(record.pattern, path)
+           for record in new_records):
+        return 'earlier registration order'
+    return 'matching route changed'
 
 
 class Route:

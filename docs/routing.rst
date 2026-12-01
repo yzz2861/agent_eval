@@ -113,3 +113,31 @@ In fact, any :class:`Bottle` instance routing can be configured same way::
     app = Bottle()
     setup_routing(app)
 
+Router comparison
+--------------------------------------------------------------------------------
+
+Use ``compare_routers`` to compare an old and a new ``Router`` before merging
+route lists. The audit builds candidate paths for static segments and the
+standard ``int``, ``float``, ``path`` and ``re`` filters. Custom filters and
+regular expressions outside the supported subset are reported as
+undetermined.
+
+The supported regular-expression subset contains literals, character classes,
+non-capturing groups, alternation and greedy, non-greedy, optional and bounded
+quantifiers. No candidate is added to the change report until both routers
+accept it through their real ``Router.match`` implementation. The check
+therefore observes Bottle's normal static-first, registration-order, ``ANY``,
+``PROXY`` and ``HEAD`` to ``GET`` fallback behavior without invoking route
+targets::
+
+    report = bottle.compare_routers(old_router, new_router)
+    for change in report.changes:
+        print(change.method, change.path, change.old_target,
+              change.new_target, change.reason)
+    for item in report.undetermined:
+        print(item.router, item.method, item.rule, item.reason)
+
+Each confirmed change includes the concrete request method and path that were
+matched, along with the winning old and new rules and a reason explaining the
+preemption.
+
