@@ -59,6 +59,18 @@ from pypika.dialects import (
 )
 
 # noinspection PyUnresolvedReferences
+from pypika.cursor import (
+    CursorDirection,
+    CursorPage,
+    CursorPaginationError,
+    CursorPaginator,
+    NullsPosition,
+    SortRule,
+    cursor_paginate,
+    paginate,
+)
+
+# noinspection PyUnresolvedReferences
 from pypika.enums import (
     DatePart,
     JoinType,
@@ -135,6 +147,14 @@ __all__ = (
     'RedshiftQuery',
     'SQLLiteQuery',
     'VerticaQuery',
+    'CursorDirection',
+    'CursorPage',
+    'CursorPaginationError',
+    'CursorPaginator',
+    'NullsPosition',
+    'SortRule',
+    'cursor_paginate',
+    'paginate',
     'DatePart',
     'JoinType',
     'Order',

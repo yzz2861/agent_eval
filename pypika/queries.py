@@ -1624,6 +1624,39 @@ class QueryBuilder(Selectable, Term):
         """
         return func(self, *args, **kwargs)
 
+    def cursor_paginate(
+        self,
+        rules: Sequence[Any],
+        cursor: Any = None,
+        *,
+        page_size: int = 20,
+        direction: Any = None,
+        source_parameters: Sequence[Any] | None = None,
+        placeholder: str = "?",
+    ) -> Any:
+        """Build a keyset cursor page over this SELECT builder.
+
+        This is a thin fluent wrapper around :func:`pypika.cursor.cursor_paginate`.
+        The builder itself is not modified; the returned
+        :class:`~pypika.cursor.CursorPage` carries the final SQL and ordered
+        bind parameters.
+
+        See :mod:`pypika.cursor` for the rule and cursor semantics.
+        """
+        from pypika.cursor import CursorDirection, cursor_paginate
+
+        if direction is None:
+            direction = CursorDirection.NEXT
+        return cursor_paginate(
+            self,
+            rules,
+            cursor,
+            page_size=page_size,
+            direction=direction,
+            source_parameters=source_parameters,
+            placeholder=placeholder,
+        )
+
 
 class Joiner(Generic[QB]):
     def __init__(self, query: QB, item: Table | QueryBuilder | AliasedQuery, how: JoinType, type_label: str) -> None:

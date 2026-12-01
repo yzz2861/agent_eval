@@ -1732,6 +1732,77 @@ Jira Query Language (JQL)
 
 JQL fields support ``isempty()`` and ``notempty()`` methods for checking empty/non-empty values.
 
+Cursor (Keyset) Pagination
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The ``pypika.cursor`` module adds reusable keyset pagination on top of an existing ``SELECT`` builder.
+Pages are positioned by the values of the ordered columns instead of ``LIMIT/OFFSET``, so paging stays
+stable when rows change and stepping forwards and backwards is efficient.
+
+The source query is wrapped as a derived table, so its ``WHERE``, ``GROUP BY`` and ``HAVING`` clauses,
+``DISTINCT`` projections and aliased aggregates (for example ``MAX(sign_time) AS last_sign_time``) keep
+their original result semantics.  The cursor predicate and the display ``ORDER BY`` are then applied to
+the final output column names.
+
+Sort rules are named by final output column; each rule declares its direction (``ASC``/``DESC``) and
+NULL placement (``FIRST``/``LAST``).  The last rule must be a caller-declared unique terminal key so the
+total order is unambiguous (for example a site id after a non-unique sign timestamp).
+
+.. code-block:: python
+
+    from pypika import Query, Order, Table, functions as fn
+    from pypika.cursor import SortRule, NullsPosition, CursorDirection, cursor_paginate
+
+    sites = Table('sites')
+    deliveries = Table('deliveries')
+
+    delivery_list = (
+        Query.from_(sites)
+        .left_join(deliveries).on(sites.site_id == deliveries.site_id)
+        .select(
+            sites.site_id.as_('site_id'),
+            fn.Max(deliveries.sign_time).as_('last_sign_time'),
+        )
+        .groupby(sites.site_id)
+    )
+
+    rules = [
+        SortRule('last_sign_time', Order.desc, NullsPosition.last),
+        SortRule('site_id', Order.asc, unique=True),
+    ]
+
+    # First page: no cursor; the same ordering rules are used.
+    page = cursor_paginate(delivery_list, rules, page_size=20)
+    rows = connection.execute(page.sql, page.parameters).fetchall()
+
+    # Next page: use the last row's output values as the cursor.
+    last = rows[-1]
+    cursor = {'last_sign_time': last['last_sign_time'], 'site_id': last['site_id']}
+    page = cursor_paginate(delivery_list, rules, cursor, page_size=20)
+
+    # Previous page: the SQL still returns rows in normal display order; an
+    # inner reversed window selects the neighbouring rows.
+    first = rows[0]
+    page = cursor_paginate(
+        delivery_list,
+        rules,
+        {'last_sign_time': first['last_sign_time'], 'site_id': first['site_id']},
+        page_size=20,
+        direction=CursorDirection.PREVIOUS,
+    )
+
+Each ``CursorPage`` exposes ``sql`` and ``parameters`` and also unpacks as ``sql, parameters``.  Cursor
+values are emitted as bound placeholders.  Pass the source query's own bind values via
+``source_parameters`` and the returned parameter list is ordered exactly like the placeholders in the
+final SQL (source placeholders first, then cursor values in render order).  Use ``placeholder='%s'``
+for psycopg-style drivers.
+
+Wildcard projections (``*`` or ``table.*``), ambiguous output column names, and source queries that
+already define ``LIMIT``/``OFFSET`` raise ``CursorPaginationError``.  The original builder is never
+modified and can keep being reused.  The ``CursorPaginator`` facade bundles a query and rule set for
+repeated ``first_page``/``next_page``/``previous_page`` calls, and ``QueryBuilder.cursor_paginate(...)``
+exposes the same capability as a fluent method.
+
 .. _advanced_end:
 
 Chaining Functions

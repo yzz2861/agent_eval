@@ -1,9 +1,10 @@
 pypika package
 ==============
 
-.. toctree::
+   .. toctree::
 
    pypika.analytics
+   pypika.cursor
    pypika.dialects
    pypika.enums
    pypika.functions
