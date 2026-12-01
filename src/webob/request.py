@@ -35,6 +35,15 @@ from webob.descriptors import (
     serialize_range,
     upath_property,
 )
+from webob.dispatch import (
+    DISPATCH_CALL_ENVIRON_KEY,
+    DISPATCH_MODE_ENVIRON_KEY,
+    DISPATCH_SHADOW_ENVIRON_KEY,
+    DISPATCH_TREE_ENVIRON_KEY,
+    DispatchTree,
+    current_dispatch_call,
+    dispatch_call,
+)
 from webob.etag import AnyETag, IfRange, NoETag, etag_property
 from webob.headers import EnvironHeaders
 from webob.multidict import GetDict, MultiDict, NestedMultiDict, NoVars
@@ -1368,7 +1377,7 @@ class BaseRequest:
     # Will be filled in later:
     ResponseClass = None
 
-    def send(self, application=None, catch_exc_info=False):
+    def send(self, application=None, catch_exc_info=False, shadow=False, name=None):
         """
         Like ``.call_application(application)``, except returns a
         response object with ``.status``, ``.headers``, and ``.body``
@@ -1378,27 +1387,111 @@ class BaseRequest:
         of the response object to return.
 
         If ``application`` is not given, this will send the request to
-        ``self.make_default_send_app()``
+        ``self.make_default_send_app()``.
+
+        Set ``shadow`` to true to record a mirror call without allowing its
+        status, headers, body, or exceptions to affect the calling response.
+        Nested calls are attached to the dispatch tree of the active call.
         """
 
         if application is None:
             application = self.make_default_send_app()
 
-        if catch_exc_info:
-            status, headers, app_iter, exc_info = self.call_application(
-                application, catch_exc_info=True
-            )
-            del exc_info
-        else:
-            status, headers, app_iter = self.call_application(
-                application, catch_exc_info=False
-            )
+        if name is not None and not isinstance(name, str):
+            raise TypeError("dispatch name must be a string or None")
+        if not isinstance(shadow, bool):
+            raise TypeError("shadow must be a boolean")
 
-        return self.ResponseClass(
-            status=status, headerlist=list(headers), app_iter=app_iter
+        parent = current_dispatch_call()
+        dispatch_keys = (
+            DISPATCH_CALL_ENVIRON_KEY,
+            DISPATCH_TREE_ENVIRON_KEY,
+            DISPATCH_MODE_ENVIRON_KEY,
+            DISPATCH_SHADOW_ENVIRON_KEY,
         )
+        previous_environ = {
+            key: self.environ.get(key, DEFAULT) for key in dispatch_keys
+        }
+        tree = None
+
+        try:
+            with dispatch_call(name=name, shadow=shadow, parent=parent) as call:
+                tree = parent.tree if parent is not None else None
+
+                if tree is None:
+                    tree = self.environ.get(DISPATCH_TREE_ENVIRON_KEY)
+
+                if tree is None:
+                    tree = DispatchTree(call)
+                elif parent is None:
+                    tree.add_root(call)
+
+                call.tree = tree
+
+                self.environ[DISPATCH_CALL_ENVIRON_KEY] = call
+                self.environ[DISPATCH_TREE_ENVIRON_KEY] = tree
+                self.environ[DISPATCH_MODE_ENVIRON_KEY] = call.dispatch_mode
+                self.environ[DISPATCH_SHADOW_ENVIRON_KEY] = call.is_shadow
+
+                if catch_exc_info:
+                    status, headers, app_iter, exc_info = self.call_application(
+                        application, catch_exc_info=True
+                    )
+                    del exc_info
+                else:
+                    status, headers, app_iter = self.call_application(
+                        application, catch_exc_info=False
+                    )
+
+                response = self.ResponseClass(
+                    status=status, headerlist=list(headers), app_iter=app_iter
+                )
+                call.response = response
+
+                if shadow:
+                    response.close()
+                    call.closed = True
+
+                return response
+        except Exception:
+            if not shadow:
+                raise
+
+            return None
+        finally:
+            for key, value in previous_environ.items():
+                if value is DEFAULT:
+                    self.environ.pop(key, None)
+                else:
+                    self.environ[key] = value
+            if tree is not None:
+                self.environ[DISPATCH_TREE_ENVIRON_KEY] = tree
 
     get_response = send
+
+    @property
+    def dispatch_call(self):
+        """The dispatch node associated with this request, if any."""
+
+        return self.environ.get(DISPATCH_CALL_ENVIRON_KEY)
+
+    @property
+    def dispatch_tree(self):
+        """The dispatch tree associated with this request, if any."""
+
+        return self.environ.get(DISPATCH_TREE_ENVIRON_KEY)
+
+    @property
+    def dispatch_mode(self):
+        """The dispatch mode used to invoke this request, if any."""
+
+        return self.environ.get(DISPATCH_MODE_ENVIRON_KEY)
+
+    @property
+    def is_shadow_call(self):
+        """Whether this request was invoked as a mirror call."""
+
+        return self.environ.get(DISPATCH_SHADOW_ENVIRON_KEY, False)
 
     def make_default_send_app(self):
         global _client

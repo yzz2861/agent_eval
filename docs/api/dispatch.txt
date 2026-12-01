@@ -1,0 +1,5 @@
+:mod:`webob.dispatch` -- Dispatch trees
+=======================================
+
+.. automodule:: webob.dispatch
+   :members:

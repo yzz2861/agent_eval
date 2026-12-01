@@ -8,12 +8,15 @@ from webob.datetime_utils import (
     week,
     year,
 )
+from webob.dispatch import DispatchCall, DispatchTree
 from webob.request import BaseRequest, Request
 from webob.response import Response
 from webob.util import html_escape
 
 __all__ = [
     "BaseRequest",
+    "DispatchCall",
+    "DispatchTree",
     "Request",
     "Response",
     "UTC",

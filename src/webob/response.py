@@ -753,6 +753,11 @@ class Response:
         _app_iter__get, _app_iter__set, _app_iter__del, doc=_app_iter__get.__doc__
     )
 
+    def close(self):
+        """Close the response's WSGI app_iter if it provides close()."""
+
+        iter_close(self._app_iter)
+
     #
     # headers attrs
     #
