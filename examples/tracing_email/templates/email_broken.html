@@ -1,0 +1,10 @@
+{# 场景一：数据里没有 fill_code，且没有 default 兜底；StrictUndefined 下渲染到第 9 行抛错 #}
+【邮件通知】
+收件人：{{ email.to }} <{{ email.address }}>
+验证码：{{ email.code }}
+{% include "email_part.html" %}
+{% for item in email.channels %}
+渠道：{{ item.name }}（{{ item.code }}）
+{% endfor %}
+推荐码：{{ email.fill_code }}
+邮件即将发送……

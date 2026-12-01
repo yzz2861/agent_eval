@@ -13,6 +13,17 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add optional call-level tracing of template value accesses. Pass a
+    TraceCollector (or any tracer exposing a record method, or a plain
+    callable) as the tracer= keyword argument of Template.render,
+    Template.generate, Template.stream, Template.render_async or
+    Template.generate_async. Events record the field path, template
+    name and line number for name, attribute and item accesses,
+    including accesses inside macros, includes and loop variables, and
+    decisions of the default filter. Boolean and/or short-circuiting is
+    followed through normal evaluation order. Tracing is a side channel:
+    rendered output is unchanged and StrictUndefined still raises its
+    original exception.
 
 
 Version 3.1.6

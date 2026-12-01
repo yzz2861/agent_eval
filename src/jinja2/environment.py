@@ -47,6 +47,7 @@ from .parser import Parser
 from .runtime import Context
 from .runtime import new_context
 from .runtime import Undefined
+from .tracing import tracer_scope
 from .utils import _PassArg
 from .utils import concat
 from .utils import consume
@@ -1269,29 +1270,41 @@ class Template:
 
         return t
 
-    def render(self, *args: t.Any, **kwargs: t.Any) -> str:
+    def render(self, *args: t.Any, tracer: t.Any = None, **kwargs: t.Any) -> str:
         """This method accepts the same arguments as the `dict` constructor:
         A dict, a dict subclass or some keyword arguments.  If no arguments
         are given the context will be empty.  These two calls do the same::
 
             template.render(knights='that say nih')
-            template.render({'knights': 'that say nih'})
+        template.render({'knights': 'that say nih'})
 
         This will return the rendered template as a string.
+
+        The optional tracer keyword argument accepts a
+        jinja2.tracing.TraceCollector, an object with a record method,
+        or a plain callable. It collects call-level events for value
+        accesses (field path, template and line) and is a side channel:
+        rendered output and raised exceptions are unchanged. See
+        jinja2.tracing for the event model and the supported constructs.
         """
         if self.environment.is_async:
             import asyncio
 
-            return asyncio.run(self.render_async(*args, **kwargs))
+            return asyncio.run(self.render_async(*args, tracer=tracer, **kwargs))
 
-        ctx = self.new_context(dict(*args, **kwargs))
+        ctx = self.new_context(dict(*args, **kwargs), tracer=tracer)
 
-        try:
-            return self.environment.concat(self.root_render_func(ctx))  # type: ignore
-        except Exception:
-            self.environment.handle_exception()
+        with tracer_scope(tracer):
+            try:
+                return self.environment.concat(  # type: ignore
+                    self.root_render_func(ctx)
+                )
+            except Exception:
+                self.environment.handle_exception()
 
-    async def render_async(self, *args: t.Any, **kwargs: t.Any) -> str:
+    async def render_async(
+        self, *args: t.Any, tracer: t.Any = None, **kwargs: t.Any
+    ) -> str:
         """This works similar to :meth:`render` but returns a coroutine
         that when awaited returns the entire rendered template string.  This
         requires the async feature to be enabled.
@@ -1305,22 +1318,30 @@ class Template:
                 "The environment was not created with async mode enabled."
             )
 
-        ctx = self.new_context(dict(*args, **kwargs))
+        ctx = self.new_context(dict(*args, **kwargs), tracer=tracer)
 
-        try:
-            return self.environment.concat(  # type: ignore
-                [n async for n in self.root_render_func(ctx)]  # type: ignore
-            )
-        except Exception:
-            return self.environment.handle_exception()
+        with tracer_scope(tracer):
+            try:
+                return self.environment.concat(  # type: ignore
+                    [
+                        n
+                        async for n in self.root_render_func(ctx)  # type: ignore
+                    ]
+                )
+            except Exception:
+                return self.environment.handle_exception()
 
-    def stream(self, *args: t.Any, **kwargs: t.Any) -> "TemplateStream":
+    def stream(
+        self, *args: t.Any, tracer: t.Any = None, **kwargs: t.Any
+    ) -> "TemplateStream":
         """Works exactly like :meth:`generate` but returns a
         :class:`TemplateStream`.
         """
-        return TemplateStream(self.generate(*args, **kwargs))
+        return TemplateStream(self.generate(*args, tracer=tracer, **kwargs))
 
-    def generate(self, *args: t.Any, **kwargs: t.Any) -> t.Iterator[str]:
+    def generate(
+        self, *args: t.Any, tracer: t.Any = None, **kwargs: t.Any
+    ) -> t.Iterator[str]:
         """For very large templates it can be useful to not render the whole
         template at once but evaluate each statement after another and yield
         piece for piece.  This method basically does exactly that and returns
@@ -1332,20 +1353,23 @@ class Template:
             import asyncio
 
             async def to_list() -> list[str]:
-                return [x async for x in self.generate_async(*args, **kwargs)]
+                return [
+                    x async for x in self.generate_async(*args, tracer=tracer, **kwargs)
+                ]
 
             yield from asyncio.run(to_list())
             return
 
-        ctx = self.new_context(dict(*args, **kwargs))
+        ctx = self.new_context(dict(*args, **kwargs), tracer=tracer)
 
-        try:
-            yield from self.root_render_func(ctx)
-        except Exception:
-            yield self.environment.handle_exception()
+        with tracer_scope(tracer):
+            try:
+                yield from self.root_render_func(ctx)
+            except Exception:
+                yield self.environment.handle_exception()
 
     async def generate_async(
-        self, *args: t.Any, **kwargs: t.Any
+        self, *args: t.Any, tracer: t.Any = None, **kwargs: t.Any
     ) -> t.AsyncGenerator[str, object]:
         """An async version of :meth:`generate`.  Works very similarly but
         returns an async iterator instead.
@@ -1355,22 +1379,24 @@ class Template:
                 "The environment was not created with async mode enabled."
             )
 
-        ctx = self.new_context(dict(*args, **kwargs))
+        ctx = self.new_context(dict(*args, **kwargs), tracer=tracer)
 
-        try:
-            agen: t.AsyncGenerator[str, None] = self.root_render_func(ctx)  # type: ignore[assignment]
+        with tracer_scope(tracer):
+            try:
+                agen: t.AsyncGenerator[str, None] = self.root_render_func(ctx)  # type: ignore[assignment]
 
-            async with aclosing(agen):
-                async for event in agen:
-                    yield event
-        except Exception:
-            yield self.environment.handle_exception()
+                async with aclosing(agen):
+                    async for event in agen:
+                        yield event
+            except Exception:
+                yield self.environment.handle_exception()
 
     def new_context(
         self,
         vars: dict[str, t.Any] | None = None,
         shared: bool = False,
         locals: t.Mapping[str, t.Any] | None = None,
+        tracer: t.Any = None,
     ) -> Context:
         """Create a new :class:`Context` for this template.  The vars
         provided will be passed to the template.  Per default the globals
@@ -1380,7 +1406,14 @@ class Template:
         `locals` can be a dict of local variables for internal usage.
         """
         return new_context(
-            self.environment, self.name, self.blocks, vars, shared, self.globals, locals
+            self.environment,
+            self.name,
+            self.blocks,
+            vars,
+            shared,
+            self.globals,
+            locals,
+            tracer=tracer,
         )
 
     def make_module(
@@ -1388,6 +1421,7 @@ class Template:
         vars: dict[str, t.Any] | None = None,
         shared: bool = False,
         locals: t.Mapping[str, t.Any] | None = None,
+        tracer: t.Any = None,
     ) -> "TemplateModule":
         """This method works like the :attr:`module` attribute when called
         without arguments but it will evaluate the template on every call
@@ -1395,7 +1429,7 @@ class Template:
         a dict which is then used as context.  The arguments are the same
         as for the :meth:`new_context` method.
         """
-        ctx = self.new_context(vars, shared, locals)
+        ctx = self.new_context(vars, shared, locals, tracer=tracer)
         return TemplateModule(self, ctx)
 
     async def make_module_async(
@@ -1403,13 +1437,14 @@ class Template:
         vars: dict[str, t.Any] | None = None,
         shared: bool = False,
         locals: t.Mapping[str, t.Any] | None = None,
+        tracer: t.Any = None,
     ) -> "TemplateModule":
         """As template module creation can invoke template code for
         asynchronous executions this method must be used instead of the
         normal :meth:`make_module` one.  Likewise the module attribute
         becomes unavailable in async mode.
         """
-        ctx = self.new_context(vars, shared, locals)
+        ctx = self.new_context(vars, shared, locals, tracer=tracer)
         return TemplateModule(
             self,
             ctx,
@@ -1417,7 +1452,9 @@ class Template:
         )
 
     @internalcode
-    def _get_default_module(self, ctx: Context | None = None) -> "TemplateModule":
+    def _get_default_module(
+        self, ctx: Context | None = None, tracer: t.Any = None
+    ) -> "TemplateModule":
         """If a context is passed in, this means that the template was
         imported. Imported templates have access to the current
         template's globals by default, but they can only be accessed via
@@ -1436,24 +1473,26 @@ class Template:
             keys = ctx.globals_keys - self.globals.keys()
 
             if keys:
-                return self.make_module({k: ctx.parent[k] for k in keys})
+                return self.make_module({k: ctx.parent[k] for k in keys}, tracer=tracer)
 
         if self._module is None:
-            self._module = self.make_module()
+            self._module = self.make_module(tracer=tracer)
 
         return self._module
 
     async def _get_default_module_async(
-        self, ctx: Context | None = None
+        self, ctx: Context | None = None, tracer: t.Any = None
     ) -> "TemplateModule":
         if ctx is not None:
             keys = ctx.globals_keys - self.globals.keys()
 
             if keys:
-                return await self.make_module_async({k: ctx.parent[k] for k in keys})
+                return await self.make_module_async(
+                    {k: ctx.parent[k] for k in keys}, tracer=tracer
+                )
 
         if self._module is None:
-            self._module = await self.make_module_async()
+            self._module = await self.make_module_async(tracer=tracer)
 
         return self._module
 

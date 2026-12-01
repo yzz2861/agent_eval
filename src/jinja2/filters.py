@@ -20,6 +20,7 @@ from .async_utils import auto_await
 from .async_utils import auto_to_list
 from .exceptions import FilterArgumentError
 from .runtime import Undefined
+from .tracing import record_default_decision
 from .utils import htmlsafe_json_dumps
 from .utils import pass_context
 from .utils import pass_environment
@@ -570,7 +571,9 @@ def do_default(
        on nested elements and attributes that may contain undefined values
        in the chain without getting an :exc:`~jinja2.UndefinedError`.
     """
-    if isinstance(value, Undefined) or (boolean and not value):
+    applied = isinstance(value, Undefined) or (boolean and not value)
+    record_default_decision(value, default_value, boolean, applied)
+    if applied:
         return default_value
 
     return value

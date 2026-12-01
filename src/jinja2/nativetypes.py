@@ -11,6 +11,7 @@ from .compiler import Frame
 from .compiler import has_safe_repr
 from .environment import Environment
 from .environment import Template
+from .tracing import tracer_scope
 
 
 def native_concat(values: t.Iterable[t.Any]) -> t.Any | None:
@@ -95,36 +96,43 @@ class NativeEnvironment(Environment):
 class NativeTemplate(Template):
     environment_class = NativeEnvironment
 
-    def render(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+    def render(self, *args: t.Any, tracer: t.Any = None, **kwargs: t.Any) -> t.Any:
         """Render the template to produce a native Python type. If the
         result is a single node, its value is returned. Otherwise, the
         nodes are concatenated as strings. If the result can be parsed
         with :func:`ast.literal_eval`, the parsed value is returned.
         Otherwise, the string is returned.
         """
-        ctx = self.new_context(dict(*args, **kwargs))
+        ctx = self.new_context(dict(*args, **kwargs), tracer=tracer)
 
-        try:
-            return self.environment_class.concat(  # type: ignore
-                self.root_render_func(ctx)
-            )
-        except Exception:
-            return self.environment.handle_exception()
+        with tracer_scope(tracer):
+            try:
+                return self.environment_class.concat(  # type: ignore
+                    self.root_render_func(ctx)
+                )
+            except Exception:
+                return self.environment.handle_exception()
 
-    async def render_async(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+    async def render_async(
+        self, *args: t.Any, tracer: t.Any = None, **kwargs: t.Any
+    ) -> t.Any:
         if not self.environment.is_async:
             raise RuntimeError(
                 "The environment was not created with async mode enabled."
             )
 
-        ctx = self.new_context(dict(*args, **kwargs))
+        ctx = self.new_context(dict(*args, **kwargs), tracer=tracer)
 
-        try:
-            return self.environment_class.concat(  # type: ignore
-                [n async for n in self.root_render_func(ctx)]  # type: ignore
-            )
-        except Exception:
-            return self.environment.handle_exception()
+        with tracer_scope(tracer):
+            try:
+                return self.environment_class.concat(  # type: ignore
+                    [
+                        n
+                        async for n in self.root_render_func(ctx)  # type: ignore
+                    ]
+                )
+            except Exception:
+                return self.environment.handle_exception()
 
 
 NativeEnvironment.template_class = NativeTemplate

@@ -16,6 +16,9 @@ from .exceptions import TemplateNotFound  # noqa: F401
 from .exceptions import TemplateRuntimeError  # noqa: F401
 from .exceptions import UndefinedError
 from .nodes import EvalContext
+from .tracing import trace_attr  # noqa: F401
+from .tracing import trace_item  # noqa: F401
+from .tracing import trace_name  # noqa: F401
 from .utils import _PassArg
 from .utils import concat
 from .utils import internalcode
@@ -59,6 +62,9 @@ exported = [
     "Namespace",
     "Undefined",
     "internalcode",
+    "trace_name",
+    "trace_attr",
+    "trace_item",
 ]
 async_exported = [
     "AsyncLoopContext",
@@ -98,6 +104,7 @@ def new_context(
     shared: bool = False,
     globals: t.MutableMapping[str, t.Any] | None = None,
     locals: t.Mapping[str, t.Any] | None = None,
+    tracer: t.Any = None,
 ) -> "Context":
     """Internal helper for context creation."""
     if vars is None:
@@ -114,9 +121,11 @@ def new_context(
         for key, value in locals.items():
             if value is not missing:
                 parent[key] = value
-    return environment.context_class(
+    context = environment.context_class(
         environment, parent, template_name, blocks, globals=globals
     )
+    context.tracer = tracer
+    return context
 
 
 class TemplateReference:
@@ -169,6 +178,7 @@ class Context:
         name: str | None,
         blocks: dict[str, t.Callable[["Context"], t.Iterator[str]]],
         globals: t.MutableMapping[str, t.Any] | None = None,
+        tracer: t.Any = None,
     ):
         self.parent = parent
         self.vars: dict[str, t.Any] = {}
@@ -177,6 +187,8 @@ class Context:
         self.exported_vars: set[str] = set()
         self.name = name
         self.globals_keys = set() if globals is None else set(globals)
+        #: Optional per-render trace sink; see :mod:`jinja2.tracing`.
+        self.tracer = tracer
 
         # create the initial mapping of blocks.  Whenever template inheritance
         # takes place the runtime will update this mapping with the new blocks
@@ -315,6 +327,7 @@ class Context:
         context = new_context(
             self.environment, self.name, {}, self.get_all(), True, None, locals
         )
+        context.tracer = self.tracer
         context.eval_ctx = self.eval_ctx
         context.blocks.update((k, list(v)) for k, v in self.blocks.items())
         return context
@@ -813,6 +826,7 @@ class Undefined:
         "_undefined_obj",
         "_undefined_name",
         "_undefined_exception",
+        "_jinja_trace_link",
     )
 
     def __init__(
@@ -826,6 +840,7 @@ class Undefined:
         self._undefined_obj = obj
         self._undefined_name = name
         self._undefined_exception = exc
+        self._jinja_trace_link = None
 
     @property
     def _undefined_message(self) -> str:

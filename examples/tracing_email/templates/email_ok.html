@@ -1,0 +1,21 @@
+{# 场景二：正确模板。缺失的 fill_code 由 default 兜底；宏、include、循环、短路都经过追踪 #}
+【邮件通知】{{ email.subject }}
+收件人：{{ email.to }} <{{ email.address }}>
+验证码：{{ email.code }}
+{% include "email_part.html" %}
+{% import "email_macros.html" as macros %}
+{{ macros.channel_badge(email.channels[0]) }}
+{% for item in email.channels %}
+渠道：{{ item.name }}（{{ item.code }}）
+{% if item.enabled and item.fill_code %}
+  备用码：{{ item.fill_code }}
+{% endif %}
+{% endfor %}
+推荐码：{{ email.fill_code | default("未提供（default 兜底）") }}
+{% if email.notify and email.fill_code %}
+该分支不应出现：{{ email.fill_code }}
+{% endif %}
+兜底或运算：{{ email.announce or email.fill_code | default("默认推荐码") }}
+{% macro inline_badge(channel) %}[{{ channel.name }}/{{ channel.code | default("无编码") }}]{% endmacro %}
+内联宏：{{ inline_badge(email.channels[1]) }}
+邮件已正常发送。

@@ -152,6 +152,33 @@ def find_undeclared(nodes: t.Iterable[nodes.Node], names: t.Iterable[str]) -> se
     return visitor.undeclared
 
 
+def _trace_path(node: nodes.Node) -> str:
+    """Build a best-effort source-level field path for an access chain.
+
+    The result is only used as a label in trace events (never evaluated),
+    so dynamic keys and non-access expressions are rendered as compact
+    placeholders.
+    """
+    if isinstance(node, nodes.Name):
+        return node.name
+    if isinstance(node, nodes.Getattr):
+        base = _trace_path(node.node)
+        if node.attr.isidentifier():
+            return f"{base}.{node.attr}"
+        return f"{base}[{node.attr!r}]"
+    if isinstance(node, nodes.Getitem):
+        base = _trace_path(node.node)
+        arg = node.arg
+        if isinstance(arg, nodes.Const):
+            return f"{base}[{arg.value!r}]"
+        if isinstance(arg, nodes.Slice):
+            return f"{base}[:]"
+        return f"{base}[<{type(arg).__name__}>]"
+    if isinstance(node, nodes.Const):
+        return repr(node.value)
+    return f"<{type(node).__name__}>"
+
+
 class MacroRef:
     def __init__(self, node: nodes.Macro | nodes.CallBlock) -> None:
         self.node = node
@@ -1069,7 +1096,7 @@ class CodeGenerator(NodeVisitor):
             self.writeline(
                 f"gen = template.root_render_func("
                 "template.new_context(context.get_all(), True,"
-                f" {self.dump_local_context(frame)}))"
+                f" {self.dump_local_context(frame)}, tracer=context.tracer))"
             )
             self.writeline("try:")
             self.indent()
@@ -1081,12 +1108,16 @@ class CodeGenerator(NodeVisitor):
             )
         elif self.environment.is_async:
             self.writeline(
-                "for event in (await template._get_default_module_async())"
+                "for event in (await template._get_default_module_async("
+                "tracer=context.tracer))"
                 "._body_stream:"
             )
             loop_body()
         else:
-            self.writeline("yield from template._get_default_module()._body_stream")
+            self.writeline(
+                "yield from template._get_default_module(tracer=context.tracer)"
+                "._body_stream"
+            )
 
         if node.ignore_missing:
             self.outdent()
@@ -1101,10 +1132,14 @@ class CodeGenerator(NodeVisitor):
         if node.with_context:
             f_name = f"make_module{self.choose_async('_async')}"
             self.write(
-                f"{f_name}(context.get_all(), True, {self.dump_local_context(frame)})"
+                f"{f_name}(context.get_all(), True, {self.dump_local_context(frame)},"
+                " tracer=context.tracer)"
             )
         else:
-            self.write(f"_get_default_module{self.choose_async('_async')}(context)")
+            self.write(
+                f"_get_default_module{self.choose_async('_async')}(context,"
+                " tracer=context.tracer)"
+            )
 
     def visit_Import(self, node: nodes.Import, frame: Frame) -> None:
         """Visit regular imports."""
@@ -1646,12 +1681,22 @@ class CodeGenerator(NodeVisitor):
                 and load[0] == VAR_LOAD_PARAMETER
                 and not self.parameter_is_undeclared(ref)
             ):
-                self.write(
+                expression = (
                     f"(undefined(name={node.name!r}) if {ref} is missing else {ref})"
+                )
+                self.write(
+                    f"trace_name({self.get_context_ref()}, {expression},"
+                    f" {node.name!r}, {node.lineno})"
                 )
                 return
 
-        self.write(ref)
+        if node.ctx == "load":
+            self.write(
+                f"trace_name({self.get_context_ref()}, {ref},"
+                f" {node.name!r}, {node.lineno})"
+            )
+        else:
+            self.write(ref)
 
     def visit_NSRef(self, node: nodes.NSRef, frame: Frame) -> None:
         # NSRef is a dotted assignment target a.b=c, but uses a[b]=c internally.
@@ -1747,9 +1792,9 @@ class CodeGenerator(NodeVisitor):
         if self.environment.is_async:
             self.write("(await auto_await(")
 
-        self.write("environment.getattr(")
+        self.write(f"trace_attr({self.get_context_ref()}, ")
         self.visit(node.node, frame)
-        self.write(f", {node.attr!r})")
+        self.write(f", {node.attr!r}, {_trace_path(node)!r}, {node.lineno})")
 
         if self.environment.is_async:
             self.write("))")
@@ -1766,11 +1811,11 @@ class CodeGenerator(NodeVisitor):
             if self.environment.is_async:
                 self.write("(await auto_await(")
 
-            self.write("environment.getitem(")
+            self.write(f"trace_item({self.get_context_ref()}, ")
             self.visit(node.node, frame)
             self.write(", ")
             self.visit(node.arg, frame)
-            self.write(")")
+            self.write(f", {_trace_path(node)!r}, {node.lineno})")
 
             if self.environment.is_async:
                 self.write("))")
