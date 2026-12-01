@@ -436,6 +436,31 @@ Events will be one of the following:
 - ``null``, ``boolean``, ``integer``, ``double``, ``number`` and ``string``
   all indicate actual content, which is stored in the associated value.
 
+Event locations
+---------------
+
+The pure ``python`` backend can optionally attach the raw source location of
+each event through its separate ``locations`` API::
+
+    from ijson.backends import python
+
+    for event, value, location in python.locations(json_file):
+        start_byte, end_byte = location.byte_span
+
+``location`` is a ``python.Location`` named tuple with 1-based
+``start_line``/``start_column`` and ``end_line``/``end_column`` values.
+Columns count Unicode code points, while ``start_byte`` and ``end_byte``
+count UTF-8 bytes in the original binary input. Byte spans use Python's
+half-open convention, so ``end_byte - start_byte`` is the lexeme length and
+``data[start_byte:end_byte]`` returns the raw JSON lexeme. The end line and
+column are also exclusive.
+
+The same locations are produced regardless of the size of the chunks fed to
+the parser. ``python.locations_coro`` and ``python.locations_async`` provide
+the same API for push-based and asynchronous consumers, and
+``basic_parse(..., with_locations=True)`` returns the same three-element
+events while regular ``basic_parse`` events remain two-element tuples.
+
 
 Prefix
 ======

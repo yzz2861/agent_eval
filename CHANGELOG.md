@@ -2,6 +2,11 @@
 
 ## Development
 
+* The `python` backend now has a separate `locations` API that yields each
+  basic parse event together with a `Location` containing its UTF-8 byte span
+  and 1-based start/end line and column positions. Locations are stable across
+  chunk sizes, and regular event tuples remain unchanged unless
+  `with_locations=True` is explicitly requested.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).
