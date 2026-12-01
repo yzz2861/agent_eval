@@ -278,7 +278,8 @@
     ],
     "python": "Python 3.12.13",
     "dependencies": [
-      "anyio"
+      "anyio",
+      "typing_extensions>=4.10.0 (Python 3.12)"
     ],
     "services": [],
     "environment": {
