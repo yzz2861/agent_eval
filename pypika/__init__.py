@@ -117,6 +117,27 @@ from pypika.utils import (
     SetOperationException,
 )
 
+# noinspection PyUnresolvedReferences
+from pypika.versioning import (
+    OptimisticVersion,
+    OptimisticLock,
+    VersionCapabilityError,
+    VersionGuard,
+    VersionPrecondition,
+    VersionedDelete,
+    VersionedMerge,
+    VersionedUpdate,
+    VersioningError,
+    apply_version_precondition,
+    conflict_guard_supported_dialects,
+    returning_supported_dialects,
+    supports_conflict_guard,
+    supports_returning,
+    versioned_delete,
+    versioned_merge,
+    versioned_update,
+)
+
 __author__ = "Timothy Heys"
 __email__ = "theys@kayak.com"
 __version__ = "0.51.1"
@@ -175,6 +196,23 @@ __all__ = (
     'RollupException',
     'SetOperationException',
     'FunctionException',
+    'VersioningError',
+    'VersionCapabilityError',
+    'VersionPrecondition',
+    'VersionGuard',
+    'OptimisticLock',
+    'OptimisticVersion',
+    'VersionedUpdate',
+    'VersionedDelete',
+    'VersionedMerge',
+    'apply_version_precondition',
+    'versioned_update',
+    'versioned_delete',
+    'versioned_merge',
+    'returning_supported_dialects',
+    'conflict_guard_supported_dialects',
+    'supports_returning',
+    'supports_conflict_guard',
     'NULL',
     'SYSTEM_TIME',
 )

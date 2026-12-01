@@ -1732,6 +1732,51 @@ Jira Query Language (JQL)
 
 JQL fields support ``isempty()`` and ``notempty()`` methods for checking empty/non-empty values.
 
+Versioned Merge Writes (Optimistic Concurrency)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When a versioned aggregate such as an uploaded maintenance procedure is merged with an expected
+version read earlier, ``pypika.versioning.VersionPrecondition`` provides an explicit structure that
+bundles the three required clauses, all built from one canonical field so the version column is
+escaped identically in references and assignments:
+
+* old-version matching: ``"version" = <expected>`` in ``WHERE``;
+* version auto increment: ``"version" = "version" + 1`` in ``SET`` (or the conflict ``DO UPDATE SET``);
+* changed-column returning: ``RETURNING <changed columns>, "version"``.
+
+The ``versioned_update``, ``versioned_delete`` and ``versioned_merge`` factories build complete
+statements; the same precondition can also be applied to an existing builder with
+``QueryBuilder.version_precondition(guard)`` or ``query.pipe(apply_version_precondition, guard)``.
+
+.. code-block:: python
+
+    from pypika import Table
+    from pypika.versioning import versioned_update
+
+    procedures = Table("maintenance_procedures")
+    query = versioned_update(
+        procedures,
+        {"title": "Revised procedure", "content": "Revised content"},
+        expected_version=3,
+        where=procedures.id == 7,
+    )
+    print(query)
+
+.. code-block:: sql
+
+    UPDATE "maintenance_procedures" SET "title"='Revised procedure',"content"='Revised content',"version"="version"+1 WHERE "id"=7 AND "version"=3 RETURNING "title","content","version"
+
+Two calls that hold the same expected version execute against SQLite; the first matches the row,
+increments the version and returns the changed row (``cursor.rowcount == 1``), while the second
+matches no row, ``fetchone()`` returns ``None`` and ``rowcount`` is ``0``. The returned row is the
+primary signal of which call won.
+
+The version condition follows ``UPDATE`` and ``DELETE`` and the ``ON CONFLICT ... DO UPDATE``
+branch of ``INSERT`` (``versioned_merge``). SQLite and PostgreSQL render the native ``RETURNING``
+syntax; dialects without returning support (for example MySQL) raise ``VersionCapabilityError`` when
+returning is requested, and ``returning=False`` still renders the version-guarded DML so
+``rowcount`` can distinguish success. Ordinary PyPika builders are unchanged.
+
 .. _advanced_end:
 
 Chaining Functions

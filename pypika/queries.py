@@ -39,11 +39,42 @@ if TYPE_CHECKING:
     else:
         from typing_extensions import Self
 
+    from pypika.versioning import VersionPrecondition
+
 __author__ = "Timothy Heys"
 __email__ = "theys@kayak.com"
 
 
 QB = TypeVar("QB", bound="QueryBuilder")
+
+
+_VERSIONING_EXPORTS = frozenset(
+    {
+        "VersionPrecondition",
+        "VersionGuard",
+        "OptimisticLock",
+        "OptimisticVersion",
+        "VersioningError",
+        "VersionCapabilityError",
+        "VersionedUpdate",
+        "VersionedDelete",
+        "VersionedMerge",
+        "apply_version_precondition",
+        "versioned_update",
+        "versioned_delete",
+        "versioned_merge",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    # The explicit version-precondition structure lives in pypika.versioning;
+    # re-export it here so it is reachable from either entry module.
+    if name in _VERSIONING_EXPORTS:
+        from pypika import versioning as _versioning
+
+        return getattr(_versioning, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class Selectable(Node):
@@ -971,6 +1002,22 @@ class QueryBuilder(Selectable, Term):
             self._wheres &= criterion
         else:
             self._wheres = criterion
+
+    @builder
+    def version_precondition(self, precondition: VersionPrecondition) -> QueryBuilder:
+        """
+        Apply an explicit :class:`pypika.versioning.VersionPrecondition` to this
+        DML builder.
+
+        The precondition adds the old-version matching predicate, the version
+        auto-increment assignment and the changed-column ``RETURNING`` clause to
+        ``UPDATE``/``DELETE`` queries (or to the ``ON CONFLICT ... DO UPDATE``
+        branch of an ``INSERT``).  The builder remains immutable; a new builder
+        is returned.
+        """
+        from pypika.versioning import apply_version_precondition
+
+        return apply_version_precondition(self, precondition)
 
     @builder
     def having(self, criterion: Term | EmptyCriterion) -> None:

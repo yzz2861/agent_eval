@@ -11,6 +11,7 @@ pypika package
    pypika.queries
    pypika.terms
    pypika.utils
+   pypika.versioning
 
 Module contents
 ---------------
