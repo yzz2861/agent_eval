@@ -6,6 +6,13 @@ Changelog
 
 Features:
 
+- Add ``Union`` field (``marshmallow.fields.Union``) for explicit union
+  deserialization. It supports discriminator-based branch selection (loading
+  only the selected branch) and field-combination matching that distinguishes
+  unique, zero, and multiple matches without silently choosing the first
+  candidate. Candidate probing does not run ``post_load`` processors, and
+  ``Nested``/``many``/``unknown`` candidates keep their usual error paths and
+  indices.
 - Simplify `get_value` to match actual usage (:pr:`3024`).
 
 Bug fixes:

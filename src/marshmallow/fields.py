@@ -78,6 +78,8 @@ __all__ = [
     "Time",
     "TimeDelta",
     "Tuple",
+    "Union",
+    "UnionField",
     "Url",
 ]
 
@@ -889,6 +891,386 @@ class Tuple(Field[tuple]):
             raise ValidationError(errors, valid_data=result)
 
         return tuple(result)
+
+
+class _UnionCandidate(typing.NamedTuple):
+    """A member of a :class:`Union` field: its optional discriminator tag
+    and the field used to (de)serialize it.
+    """
+
+    tag: typing.Any
+    field: Field
+
+
+def _resolve_union_member(member: typing.Any) -> Field:
+    """Resolve a union candidate to a :class:`Field` instance.
+
+    Field classes/instances are resolved like in :func:`_resolve_field_instance`.
+    Schema classes/instances are wrapped in a :class:`Nested` field so that
+    candidates can be declared as schemas directly.
+    """
+    if isinstance(member, Field):
+        return member
+    if isinstance(member, type) and issubclass(member, Field):
+        return member()
+    from marshmallow.schema import Schema  # noqa: PLC0415
+
+    if isinstance(member, Schema) or (
+        isinstance(member, type) and issubclass(member, Schema)
+    ):
+        return Nested(member)
+    raise _FieldInstanceResolutionError
+
+
+def _as_tagged_pair(item: typing.Any) -> tuple[typing.Any, typing.Any] | None:
+    """Return ``(tag, candidate)`` if ``item`` is an explicit tagged pair."""
+    if isinstance(item, (tuple, list)) and len(item) == 2:
+        tag, member = item
+        if not isinstance(tag, (Field, type)) and _is_union_member(member):
+            return tag, member
+    return None
+
+
+def _is_union_member(member: typing.Any) -> bool:
+    try:
+        _resolve_union_member(member)
+    except _FieldInstanceResolutionError:
+        return False
+    return True
+
+
+class Union(Field[typing.Any]):
+    """An explicit union of candidate fields.
+
+    A ``Union`` field deserializes a value against one of several candidate
+    fields. Candidates are field classes or instances (``Schema`` classes or
+    instances are wrapped in :class:`Nested`).
+
+    Two selection strategies are supported:
+
+    * **Discriminated selection** -- pass ``discriminator`` as the name of the
+      key holding the discriminator value in the input mapping and associate
+      each branch with the value(s) it handles. Candidates can be given as a
+      mapping ``{discriminator_value: candidate}`` or as ``(tag, candidate)``
+      pairs inside the candidate iterable. When the input carries a known
+      discriminator, only the selected branch is deserialized; validation
+      errors from that branch are propagated unchanged, preserving nested
+      paths and collection indices.
+    * **Field-combination matching** -- when no discriminator is configured,
+      or the input mapping does not contain the discriminator key, every
+      candidate is probed with validation only. Probing never runs
+      ``post_load`` processors (neither field-level processors nor
+      ``@post_load`` schema hooks), so side effects fire at most once, when
+      the unique winning candidate is loaded for real. Exactly one match
+      loads the winner; no match raises ``no_match``; more than one match
+      raises ``multiple_matches`` instead of silently choosing the first
+      candidate.
+
+    Candidates that are :class:`Nested` fields keep their own ``many`` and
+    ``unknown`` behavior, including index propagation for nested collections.
+
+    Example: ::
+
+        class SensorSchema(Schema):
+            kind = fields.Constant("sensor")
+            temperature = fields.Float()
+
+
+        class ActuatorSchema(Schema):
+            kind = fields.Constant("actuator")
+            position = fields.Int()
+
+
+        device = fields.Union(
+            {
+                "sensor": fields.Nested(SensorSchema),
+                "actuator": fields.Nested(ActuatorSchema),
+            },
+            discriminator="kind",
+        )
+
+    :param candidates: Candidate fields, a mapping of discriminator values to
+        candidates, or an iterable of candidate fields and/or
+        ``(tag, candidate)`` pairs.
+    :param discriminator: Name of the discriminator key in the input mapping.
+        May also be passed as the second positional argument.
+    :param kwargs: The same keyword arguments that :class:`Field` receives.
+
+    .. versionadded:: 4.4.0
+    """
+
+    #: Default error messages.
+    default_error_messages: types.ErrorMessages = {
+        "no_match": "No matching union candidate for the input value.",
+        "multiple_matches": (
+            "Multiple matching union candidates for the input value "
+            "({count}: {candidates}); "
+            "refusing to select the first candidate implicitly."
+        ),
+        "discriminator_unknown": (
+            "Unknown discriminator value {value!r} for discriminator {discriminator!r}."
+        ),
+    }
+
+    def __init__(
+        self,
+        candidates: typing.Any = missing_,
+        *args: typing.Any,
+        discriminator: str | None = None,
+        discriminator_field: str | None = None,
+        discriminator_key: str | None = None,
+        discriminator_name: str | None = None,
+        fields: typing.Any = missing_,
+        members: typing.Any = missing_,
+        options: typing.Any = missing_,
+        **kwargs: Unpack[_BaseFieldKwargs],
+    ) -> None:
+        super().__init__(**kwargs)
+
+        extra_candidates: tuple[typing.Any, ...] = args
+        # Allow ``Union(candidates, "discriminator_key")`` as a shorthand.
+        if discriminator is None and args and isinstance(args[0], str):
+            discriminator = args[0]
+            extra_candidates = args[1:]
+        if discriminator is None:
+            discriminator = (
+                discriminator_field or discriminator_key or discriminator_name
+            )
+        if discriminator is not None and not isinstance(discriminator, str):
+            raise ValueError(
+                "The 'discriminator' argument must be the name (a string) of "
+                "the discriminator key."
+            )
+        self.discriminator: str | None = discriminator
+
+        raw_candidates = candidates
+        if raw_candidates is missing_:
+            for alias in (fields, members, options):
+                if alias is not missing_:
+                    raw_candidates = alias
+                    break
+
+        self._records: list[_UnionCandidate] = self._build_records(
+            raw_candidates, extra_candidates
+        )
+        self.candidates: list[Field] = [record.field for record in self._records]
+
+    @staticmethod
+    def _build_records(
+        candidates: typing.Any, extra_candidates: tuple[typing.Any, ...]
+    ) -> list[_UnionCandidate]:
+        items: list[tuple[typing.Any, typing.Any]] = []
+
+        if candidates is missing_ or candidates is None:
+            items = [(None, member) for member in extra_candidates]
+        elif isinstance(candidates, _Mapping):
+            items = list(candidates.items())
+            items.extend((None, member) for member in extra_candidates)
+        elif isinstance(candidates, (Field, type)):
+            items = [(None, candidates)]
+            items.extend((None, member) for member in extra_candidates)
+        elif utils.is_iterable_but_not_string(candidates):
+            for item in candidates:
+                tagged_pair = _as_tagged_pair(item)
+                if tagged_pair is None:
+                    items.append((None, item))
+                else:
+                    tag, member = tagged_pair
+                    items.append((tag, member))
+            items.extend((None, member) for member in extra_candidates)
+        else:
+            raise ValueError(
+                "Union 'candidates' must be a field, a mapping of tags to "
+                "fields, or an iterable of fields and (tag, field) pairs."
+            )
+
+        records: list[_UnionCandidate] = []
+        seen_tags: dict[typing.Any, int] = {}
+        for tag, member in items:
+            try:
+                field_obj = _resolve_union_member(member)
+            except _FieldInstanceResolutionError as error:
+                raise ValueError(
+                    "Union candidates must be Field classes or instances "
+                    "(or Schema classes/instances)."
+                ) from error
+            if tag is not None:
+                if tag in seen_tags:
+                    raise ValueError(
+                        f"Duplicate discriminator value {tag!r} for Union candidate "
+                        f"at index {len(records)}; tag already used at index "
+                        f"{seen_tags[tag]}."
+                    )
+                seen_tags[tag] = len(records)
+            records.append(_UnionCandidate(tag=tag, field=field_obj))
+
+        if not records:
+            raise ValueError("Union requires at least one candidate field.")
+        return records
+
+    def _bind_to_schema(self, field_name: str, parent: Schema | Field) -> None:
+        super()._bind_to_schema(field_name, parent)
+        bound_records: list[_UnionCandidate] = []
+        for record in self._records:
+            child = copy.deepcopy(record.field)
+            child._bind_to_schema(field_name, self)
+            bound_records.append(_UnionCandidate(tag=record.tag, field=child))
+        self._records = bound_records
+        self.candidates = [record.field for record in self._records]
+
+    def _candidate_label(self, record: _UnionCandidate) -> str:
+        label = type(record.field).__name__
+        if record.tag is not None:
+            return f"{record.tag!r}:{label}"
+        return label
+
+    def _discriminator_tag(self, value: typing.Any) -> tuple[bool, typing.Any]:
+        """Return ``(key_present, tag_value)`` for the configured discriminator."""
+        if self.discriminator is None or not isinstance(value, _Mapping):
+            return False, missing_
+        if self.discriminator not in value:
+            return False, missing_
+        return True, value[self.discriminator]
+
+    def _select_tagged(self, tag: typing.Any) -> _UnionCandidate | None:
+        for record in self._records:
+            if record.tag is not None and record.tag == tag:
+                return record
+        return None
+
+    def _has_explicit_tags(self) -> bool:
+        return any(record.tag is not None for record in self._records)
+
+    def _infer_tag_map(self) -> dict[typing.Any, _UnionCandidate]:
+        """Infer tags from ``Constant`` discriminator fields on Nested branches.
+
+        Supports the style where candidates are a plain list of
+        ``Nested(Schema)`` fields and each branch declares the discriminator
+        key as a ``Constant`` (for example ``kind = fields.Constant("sensor")``).
+        """
+        tag_map: dict[typing.Any, _UnionCandidate] = {}
+        for record in self._records:
+            if record.tag is not None or not isinstance(record.field, Nested):
+                continue
+            nested_schema = record.field.schema
+            tag_field = nested_schema.fields.get(
+                self.discriminator,
+                nested_schema.declared_fields.get(self.discriminator),
+            )
+            if isinstance(tag_field, Constant):
+                tag_map[tag_field.constant] = record
+        return tag_map
+
+    def _probe_candidate(
+        self,
+        candidate: Field,
+        value: typing.Any,
+        attr: str | None,
+        data: typing.Mapping[str, typing.Any] | None,
+        kwargs: dict[str, typing.Any],
+    ) -> tuple[bool, ValidationError | None]:
+        """Check whether ``candidate`` accepts ``value`` without running
+        post-load processors.
+
+        This mirrors the deserialization pipeline of
+        :meth:`Field.deserialize` (pre-load, formatting, validators) but skips
+        the candidate's ``post_load`` callables. For :class:`Nested`
+        candidates the nested schema is validated with ``postprocess=False``
+        so ``@post_load`` schema hooks are not triggered during probing.
+        """
+        try:
+            probe_value = value
+            for processor in candidate.pre_load:
+                probe_value = processor(probe_value)
+
+            if probe_value is None:
+                if candidate.allow_none:
+                    return True, None
+                raise candidate.make_error("null")
+
+            if isinstance(candidate, Nested):
+                candidate._test_collection(probe_value)
+                candidate.schema._do_load(
+                    probe_value,
+                    unknown=candidate.unknown,
+                    partial=kwargs.get("partial"),
+                    postprocess=False,
+                )
+                return True, None
+
+            output = candidate._deserialize(probe_value, attr, data, **kwargs)
+            candidate._validate(output)
+        except ValidationError as error:
+            return False, error
+        return True, None
+
+    def _load_winner(
+        self,
+        record: _UnionCandidate,
+        value: typing.Any,
+        attr: str | None,
+        data: typing.Mapping[str, typing.Any] | None,
+        kwargs: dict[str, typing.Any],
+    ) -> typing.Any:
+        # Go through the public pipeline so the winning branch's pre-load,
+        # validation and post-load processors run exactly once.
+        return record.field.deserialize(value, attr, data, **kwargs)
+
+    def _deserialize(
+        self,
+        value: typing.Any,
+        attr: str | None,
+        data: typing.Mapping[str, typing.Any] | None,
+        **kwargs: typing.Any,
+    ) -> typing.Any:
+        has_discriminator, tag = self._discriminator_tag(value)
+        if has_discriminator:
+            selected: _UnionCandidate | None = self._select_tagged(tag)
+            if selected is None and self._has_explicit_tags():
+                # Explicit tag associations define a closed set of branches.
+                raise self.make_error(
+                    "discriminator_unknown",
+                    value=tag,
+                    discriminator=self.discriminator,
+                )
+
+            if selected is None:
+                inferred_tags = self._infer_tag_map()
+                if inferred_tags:
+                    selected = inferred_tags.get(tag)
+                    if selected is None:
+                        raise self.make_error(
+                            "discriminator_unknown",
+                            value=tag,
+                            discriminator=self.discriminator,
+                        )
+
+            if selected is not None:
+                # A known discriminator selects exactly one branch: load only it.
+                return self._load_winner(selected, value, attr, data, kwargs)
+
+        # No discriminator selection applies: fall back to field-combination
+        # matching (this also handles legacy nodes without a discriminator key).
+
+        matches: list[_UnionCandidate] = []
+        for record in self._records:
+            accepted, _error = self._probe_candidate(
+                record.field, value, attr, data, kwargs
+            )
+            if accepted:
+                matches.append(record)
+
+        if len(matches) == 1:
+            return self._load_winner(matches[0], value, attr, data, kwargs)
+
+        if not matches:
+            raise self.make_error("no_match")
+
+        raise self.make_error(
+            "multiple_matches",
+            count=len(matches),
+            candidates=", ".join(self._candidate_label(record) for record in matches),
+        )
 
 
 class String(Field[str]):
@@ -2151,3 +2533,4 @@ URL = Url
 Str = String
 Bool = Boolean
 Int = Integer
+UnionField = Union
