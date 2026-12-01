@@ -67,6 +67,7 @@ __all__ = [
     "wirebase",
     "xfr",
     "zone",
+    "zone_sync",
     "zonefile",
     "zonetypes",
 ]
