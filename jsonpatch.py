@@ -116,6 +116,61 @@ class JsonPatchTestFailed(JsonPatchException, AssertionError):
     """ A Test operation failed """
 
 
+class JsonPatchApplyResult(tuple):
+    """The result of applying a patch together with the patch that undoes it.
+
+    It is a pair, so it can be unpacked as ``result, inverse_patch = ...``,
+    and also exposes the two members by name.
+    """
+
+    __slots__ = ()
+
+    def __new__(cls, result, inverse_patch):
+        return super().__new__(cls, (result, inverse_patch))
+
+    @property
+    def result(self):
+        """The patched document."""
+        return self[0]
+
+    @property
+    def document(self):
+        """An alias of :attr:`result`."""
+        return self[0]
+
+    @property
+    def patched(self):
+        """An alias of :attr:`result`."""
+        return self[0]
+
+    @property
+    def inverse_patch(self):
+        """The patch that changes :attr:`result` back into the input."""
+        return self[1]
+
+    @property
+    def inverse(self):
+        """An alias of :attr:`inverse_patch`."""
+        return self[1]
+
+    @property
+    def undo_patch(self):
+        """An alias of :attr:`inverse_patch`."""
+        return self[1]
+
+    @property
+    def rollback_patch(self):
+        """An alias of :attr:`inverse_patch`."""
+        return self[1]
+
+
+# Descriptive aliases for callers that describe the returning object as a
+# receipt rather than a result.
+ApplyResult = JsonPatchApplyResult
+JsonPatchApplyReceipt = JsonPatchApplyResult
+ApplyReceipt = JsonPatchApplyResult
+
+
 def multidict(ordered_pairs):
     """Convert duplicate keys values to lists."""
     # read all values into lists
@@ -136,7 +191,9 @@ _jsonloads = functools.partial(json.loads, object_pairs_hook=multidict)
 
 
 def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
-                atomic=False):
+                atomic=False, return_inverse=False, inverse=False,
+                return_undo=False, with_inverse=False,
+                return_receipt=False):
     """Apply patch operations to the specified JSON document.
 
     :param doc: JSON document, including arrays and scalar values.
@@ -157,6 +214,12 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
                    either fully patched or left unchanged. See
                    :meth:`JsonPatch.apply`.
     :type atomic: bool
+
+    :param return_inverse: Return the resulting document together with a
+                           patch that undoes it, as a
+                           :class:`JsonPatchApplyResult`. The inverse is only
+                           returned if the patch succeeds.
+    :type return_inverse: bool
 
     :return: Resulting document, which may have a different type from ``doc``.
     :rtype: object
@@ -179,7 +242,32 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
         patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
     else:
         patch = JsonPatch(patch, pointer_cls=pointer_cls)
+    if (return_inverse or inverse or return_undo or with_inverse or
+            return_receipt):
+        return patch.apply_with_inverse(doc, in_place, atomic=atomic)
     return patch.apply(doc, in_place, atomic=atomic)
+
+
+def apply_patch_with_inverse(doc, patch, in_place=False, pointer_cls=JsonPointer,
+                             atomic=False):
+    """Applies a patch and returns the result with the patch that undoes it.
+
+    This is :func:`apply_patch` with ``return_inverse=True``. The returned
+    :class:`JsonPatchApplyResult` can be unpacked as ``result, inverse``.
+    """
+    if isinstance(patch, (str, bytes)):
+        patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+    else:
+        patch = JsonPatch(patch, pointer_cls=pointer_cls)
+    return patch.apply_with_inverse(doc, in_place, atomic=atomic)
+
+
+# Aliases for callers that call the returned pair an undo or rollback receipt.
+apply_patch_with_undo = apply_patch_with_inverse
+apply_patch_with_rollback = apply_patch_with_inverse
+apply_patch_with_receipt = apply_patch_with_inverse
+apply_patch_and_make_inverse_patch = apply_patch_with_inverse
+apply_patch_and_make_rollback_patch = apply_patch_with_inverse
 
 
 def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
@@ -218,6 +306,46 @@ def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
 
     return JsonPatch.from_diff(src, dst, pointer_cls=pointer_cls,
                                generate_test_ops=generate_test_ops)
+
+
+def make_inverse_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
+                       atomic=False):
+    """Creates the patch that undoes `patch` applied to `doc`.
+
+    The patch is applied to a copy of `doc`, unless ``in_place=True``, so that
+    its intermediate values can be recorded. Only the values that operations
+    remove, overwrite or move are kept in the inverse patch.
+
+    :param doc: The document before `patch` is applied.
+    :param patch: Iterable of operation dicts or a raw JSON-encoded string.
+    :param in_place: Apply `patch` to `doc` itself instead of to a copy.
+    :param pointer_cls: JSON pointer class to use.
+    :param atomic: With ``in_place=True``, undo preceding operations if an
+                   operation fails.
+
+    :return: A :class:`JsonPatch` that changes the result back into `doc`.
+    :raises JsonPatchException: if applying `patch` fails. No usable inverse
+                                patch is returned in that case.
+
+    >>> doc = {'a': [1, 2], 'b': {'x': 3}}
+    >>> patch = [{'op': 'move', 'from': '/a/0', 'path': '/b/y'}]
+    >>> inverse = make_inverse_patch(doc, patch)
+    >>> result = apply_patch(doc, patch)
+    >>> apply_patch(result, inverse) == doc
+    True
+    """
+
+    if isinstance(patch, (str, bytes)):
+        patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+    else:
+        patch = JsonPatch(patch, pointer_cls=pointer_cls)
+    return patch.make_inverse_patch(doc, in_place=in_place, atomic=atomic)
+
+
+make_undo_patch = make_inverse_patch
+make_rollback_patch = make_inverse_patch
+make_reverse_patch = make_inverse_patch
+inverse_patch = make_inverse_patch
 
 
 def path_split(path, pointer_cls=JsonPointer):
@@ -301,20 +429,24 @@ class _NullJournal:
     """Performs the changes of patch operations without recording them."""
 
     @staticmethod
-    def setitem(container, key, value):
+    def setitem(container, key, value, path=None):
         container[key] = value
 
     @staticmethod
-    def delitem(container, key):
+    def delitem(container, key, path=None):
         del container[key]
 
     @staticmethod
-    def insert(container, index, value):
+    def insert(container, index, value, path=None):
         container.insert(index, value)
 
     @staticmethod
-    def append(container, value):
+    def append(container, value, path=None, first_path=None):
         container.append(value)
+
+    @staticmethod
+    def set_root(old, path=''):
+        pass
 
 
 _NO_JOURNAL = _NullJournal()
@@ -322,6 +454,10 @@ _NO_JOURNAL = _NullJournal()
 
 class _Journal:
     """Performs the changes of patch operations and records how to undo them.
+
+    With ``record_inverse=True`` it also records a JSON Patch operation for
+    every change, so that the changes can be undone on a document that is
+    equal to the result.
 
     Each undo step refers to the changed container itself rather than to a
     path. As :meth:`rollback` undoes the steps in reverse order, every
@@ -338,12 +474,22 @@ class _Journal:
     ChainMap, to the end can add it to a different underlying mapping.
     """
 
-    def __init__(self):
+    def __init__(self, record_inverse=False):
         self._undo = []
         # id of a mapping -> (mapping, its keys before the first removal)
         self._orders = {}
+        # operations that undo every change, in the order they are to be
+        # applied; they are recorded in reverse, see inverse_patch()
+        self._inverse = [] if record_inverse else None
+        # suppress the per-mutation records while an operation records one
+        # compound inverse step, e.g. a move
+        self._suppress_inverse = 0
 
-    def setitem(self, container, key, value):
+    def _record(self, operation):
+        if self._inverse is not None and not self._suppress_inverse:
+            self._inverse.append(operation)
+
+    def setitem(self, container, key, value, path=None):
         if (isinstance(container, MutableMapping) and key not in container or
                 # a ChainMap adds the members of its other mappings that are
                 # set to its first one
@@ -351,12 +497,16 @@ class _Journal:
                 key not in container.maps[0]):
             container[key] = value
             self._undo.append((_undo_delitem, container, key))
+            if path is not None:
+                self._record({'op': 'remove', 'path': path})
         else:
             old = container[key]
             container[key] = value
             self._undo.append((_undo_setitem, container, key, old))
+            if path is not None:
+                self._record({'op': 'replace', 'path': path, 'value': old})
 
-    def delitem(self, container, key):
+    def delitem(self, container, key, path=None):
         # reading a missing member can create it, e.g. in a defaultdict
         if isinstance(container, Mapping) and key not in container:
             raise KeyError(key)
@@ -373,12 +523,16 @@ class _Journal:
         else:
             del container[key]
             self._undo.append((_undo_setitem, container, key, old))
+        if path is not None:
+            self._record({'op': 'add', 'path': path, 'value': old})
 
-    def insert(self, container, index, value):
+    def insert(self, container, index, value, path=None):
         container.insert(index, value)
         self._undo.append((_undo_delitem, container, index))
+        if path is not None:
+            self._record({'op': 'remove', 'path': path})
 
-    def append(self, container, value):
+    def append(self, container, value, path=None, first_path=None):
         if (isinstance(container, collections.deque) and
                 container.maxlen is not None and
                 len(container) == container.maxlen):
@@ -387,6 +541,13 @@ class _Journal:
                 dropped = container[0]
                 container.append(value)
                 self._undo.append((_undo_dropping_append, container, dropped))
+                if path is not None and first_path is not None:
+                    # Undo the append, and then add the dropped item back.
+                    # As the recorded operations are applied in reverse,
+                    # record them in reverse order.
+                    self._record({'op': 'add', 'path': first_path,
+                                  'value': dropped})
+                    self._record({'op': 'remove', 'path': path})
             else:
                 container.append(value)  # it stays empty
             return
@@ -394,6 +555,17 @@ class _Journal:
         # the list may shrink again before this step is undone, but by then
         # it has the same length as right after the append
         self._undo.append((_undo_delitem, container, len(container) - 1))
+        if path is not None:
+            self._record({'op': 'remove', 'path': path})
+
+    def set_root(self, old, path=''):
+        """Records that the root document ``old`` was replaced."""
+        self._record({'op': 'replace', 'path': path, 'value': old})
+
+    def inverse_patch(self, pointer_cls=JsonPointer):
+        """Returns the operations recorded so far as a JsonPatch."""
+        return JsonPatch(list(reversed(self._inverse or ())),
+                         pointer_cls=pointer_cls)
 
     def rollback(self):
         """Undoes all recorded changes, the most recent one first."""
@@ -584,7 +756,7 @@ class RemoveOperation(PatchOperation):
             raise JsonPointerException("invalid array index '{0}'".format(part))
 
         try:
-            journal.delitem(subobj, part)
+            journal.delitem(subobj, part, path=self.location)
         except (KeyError, IndexError):
             msg = "can't remove a non-existent object '{0}'".format(part)
             raise JsonPatchPathNotFound(msg, op=self)
@@ -616,20 +788,35 @@ class AddOperation(PatchOperation):
         subobj, part = self.pointer.to_last(obj)
 
         if part is None:
-            return value  # we're replacing the root, whatever its type
+            # we're replacing the root, whatever its type
+            journal.set_root(obj, path=self.location)
+            return value
 
         if isinstance(subobj, MutableSequence):
             if part == '-':
-                journal.append(subobj, value)
+                parts = tuple(self.pointer.parts)
+                index = len(subobj)
+                if (isinstance(subobj, collections.deque) and
+                        subobj.maxlen is not None and
+                        index == subobj.maxlen and index):
+                    # appending to a full bounded deque drops its first item
+                    index -= 1
+                first_path = path_join(parts[:-1] + (0,),
+                                       self.pointer_cls)
+                journal.append(
+                    subobj, value,
+                    path=path_join(parts[:-1] + (index,),
+                                   self.pointer_cls),
+                    first_path=first_path)
 
             elif part > len(subobj) or part < 0:
                 raise JsonPatchConflict("can't insert outside of list", op=self)
 
             else:
-                journal.insert(subobj, part, value)
+                journal.insert(subobj, part, value, path=self.location)
 
         elif isinstance(subobj, MutableMapping):
-            journal.setitem(subobj, part, value)
+            journal.setitem(subobj, part, value, path=self.location)
 
         else:
             raise JsonPatchConflict("unable to fully resolve json pointer {0}, part {1}".format(self.location, part), op=self)
@@ -652,6 +839,7 @@ class ReplaceOperation(PatchOperation):
         subobj, part = self.pointer.to_last(obj)
 
         if part is None:
+            journal.set_root(obj, path=self.location)
             return value
 
         if isinstance(subobj, MutableSequence):
@@ -670,7 +858,7 @@ class ReplaceOperation(PatchOperation):
         else:
             raise JsonPatchConflict("unable to fully resolve json pointer {0}, part {1}".format(self.location, part), op=self)
 
-        journal.setitem(subobj, part, value)
+        journal.setitem(subobj, part, value, path=self.location)
         return obj
 
 
@@ -701,11 +889,35 @@ class MoveOperation(PatchOperation):
         if self.pointer == from_ptr:
             return obj
 
+        record_inverse = getattr(journal, '_inverse', None) is not None
+        target_kind = target_old = target_path = None
+        if record_inverse:
+            journal._suppress_inverse += 1
         try:
             obj = RemoveOperation({
                 'op': 'remove',
                 'path': self.operation['from']
             }, pointer_cls=self.pointer_cls)._apply(obj, journal)
+
+            if record_inverse:
+                subobj, part = self.pointer.to_last(obj)
+                if part is None:
+                    target_kind, target_old = 'root', obj
+                    target_path = self.location
+                elif isinstance(subobj, MutableMapping):
+                    target_path = self.location
+                    if part in subobj:
+                        target_kind, target_old = 'replace', subobj[part]
+                    else:
+                        target_kind = 'absent'
+                else:
+                    target_kind = 'insert'
+                    parts = tuple(self.pointer.parts)
+                    if part == '-':
+                        target_path = path_join(
+                            parts[:-1] + (len(subobj),), self.pointer_cls)
+                    else:
+                        target_path = self.location
 
             # the value has been detached from its old location, so no copy
             # needed
@@ -718,6 +930,28 @@ class MoveOperation(PatchOperation):
             # internal, synthetic remove / add operations
             ex.op = self
             raise
+        finally:
+            if record_inverse:
+                journal._suppress_inverse -= 1
+
+        if record_inverse:
+            # The inverse operations are recorded in reverse, as the
+            # journal returns them in reverse order. Moving the value looks
+            # it up at the target instead of keeping a second copy of it.
+            if target_kind == 'root':
+                journal._record({'op': 'add', 'path': from_ptr.path,
+                                 'value': value})
+                journal._record({'op': 'replace', 'path': self.location,
+                                 'value': target_old})
+            elif target_kind == 'replace':
+                journal._record({'op': 'add', 'path': target_path,
+                                 'value': target_old})
+                journal._record({'op': 'move', 'from': target_path,
+                                 'path': from_ptr.path})
+            else:
+                if target_path != from_ptr.path:
+                    journal._record({'op': 'move', 'from': target_path,
+                                     'path': from_ptr.path})
 
         return obj
 
@@ -837,7 +1071,8 @@ class AppendOperation(PatchOperation):
 
         if not isinstance(subobj[part], str):
             raise JsonPatchConflict("Cannot append to a non-string value", op=self)
-        journal.setitem(subobj, part, subobj[part] + value)
+        journal.setitem(subobj, part, subobj[part] + value,
+                        path=self.location)
         return obj
 
 
@@ -870,7 +1105,7 @@ def _restore(obj, saved):
 
 _JOURNALED_OPERATIONS = (
     RemoveOperation, AddOperation, ReplaceOperation, MoveOperation,
-    TestOperation, CopyOperation,
+    TestOperation, CopyOperation, AppendOperation,
 )
 
 
@@ -1097,7 +1332,9 @@ class JsonPatch:
     def _ops(self):
         return tuple(map(self._get_operation, self.patch))
 
-    def apply(self, obj, in_place=False, atomic=False):
+    def apply(self, obj, in_place=False, atomic=False, return_inverse=False,
+              with_inverse=False, inverse=False, return_undo=False,
+              return_receipt=False):
         """Applies the patch to a given object.
 
         :param obj: JSON document, including arrays and scalar values.
@@ -1125,7 +1362,19 @@ class JsonPatch:
         :return: Resulting document. Use this return value even with
                  ``in_place=True``, because a root replacement returns a new
                  value rather than modifying the original container.
+
+        With ``return_inverse=True`` (or the ``with_inverse``, ``inverse``,
+        ``return_undo`` and ``return_receipt`` aliases), returns a
+        :class:`JsonPatchApplyResult`: the resulting document and a patch
+        that changes it back into `obj`. The original document is copied
+        unless ``in_place=True``. The inverse is only returned when the
+        whole patch succeeds.
         """
+
+        if (return_inverse or with_inverse or inverse or return_undo or
+                return_receipt):
+            return self.apply_with_inverse(obj, in_place=in_place,
+                                           atomic=atomic)
 
         if not in_place:
             obj = copy.deepcopy(obj)
@@ -1160,6 +1409,88 @@ class JsonPatch:
             raise
 
         return obj
+
+    def apply_with_inverse(self, obj, in_place=False, atomic=False):
+        """Applies the patch and returns the result with its inverse patch.
+
+        The returned :class:`JsonPatchApplyResult` can be unpacked into the
+        patched document and a :class:`JsonPatch` that changes it back into
+        the input document. The inverse records only the values that an
+        operation removes, overwrites or moves, not a copy of the whole
+        document. If an operation fails, no result is returned.
+
+        With ``in_place=False`` (the default), `obj` itself is not changed.
+        With ``in_place=True``, members of `obj` are changed in place;
+        use the returned document, as replacing the root returns a new value.
+        With ``atomic=True``, a failure during ``in_place=True`` also undoes
+        the preceding operations.
+        """
+
+        ops = self._ops
+
+        if not all(map(_supports_journal, ops)):
+            # Custom operations may change the document without using the
+            # journal, so the only reliable inverse is the difference between
+            # the result and the input document.
+            saved = obj if not in_place else copy.deepcopy(obj)
+            result = self.apply(obj, in_place=in_place, atomic=atomic)
+            inverse = make_patch(result, saved,
+                                 pointer_cls=self.pointer_cls)
+            return JsonPatchApplyResult(result, inverse)
+
+        if not in_place:
+            obj = copy.deepcopy(obj)
+            atomic = False
+
+        journal = _Journal(record_inverse=True)
+        try:
+            for operation in ops:
+                obj = operation._apply(obj, journal)
+        except BaseException:
+            if atomic:
+                journal.rollback()
+            raise
+
+        return JsonPatchApplyResult(
+            obj, journal.inverse_patch(self.pointer_cls))
+
+    def apply_with_undo(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`apply_with_inverse`."""
+        return self.apply_with_inverse(obj, in_place=in_place, atomic=atomic)
+
+    def apply_with_rollback(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`apply_with_inverse`."""
+        return self.apply_with_inverse(obj, in_place=in_place, atomic=atomic)
+
+    def apply_and_make_inverse_patch(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`apply_with_inverse`."""
+        return self.apply_with_inverse(obj, in_place=in_place, atomic=atomic)
+
+    def make_inverse_patch(self, obj, in_place=False, atomic=False):
+        """Applies the patch and returns only the patch that undoes it."""
+        _, inverse = self.apply_with_inverse(obj, in_place=in_place,
+                                             atomic=atomic)
+        return inverse
+
+    def make_undo_patch(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`make_inverse_patch`."""
+        return self.make_inverse_patch(obj, in_place=in_place, atomic=atomic)
+
+    def make_rollback_patch(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`make_inverse_patch`."""
+        return self.make_inverse_patch(obj, in_place=in_place, atomic=atomic)
+
+    def inverse_patch(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`make_inverse_patch`."""
+        return self.make_inverse_patch(obj, in_place=in_place, atomic=atomic)
+
+    def rollback_patch(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`make_inverse_patch`."""
+        return self.make_inverse_patch(obj, in_place=in_place, atomic=atomic)
+
+    def undo_patch(self, obj, in_place=False, atomic=False):
+        """An alias of :meth:`make_inverse_patch`."""
+        return self.make_inverse_patch(obj, in_place=in_place, atomic=atomic)
 
     def _get_operation(self, operation):
         if not isinstance(operation, Mapping):

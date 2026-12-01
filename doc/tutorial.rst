@@ -298,6 +298,50 @@ whose key is the empty string:
     False
 
 
+Creating an Inverse Patch
+-------------------------
+
+``apply_with_inverse`` applies a patch and returns the result together with
+a patch that undoes it. ``make_inverse_patch`` creates that patch for a
+document and a patch that has not been applied yet:
+
+.. code-block:: python
+
+    >>> original = {'a': {'id': 1}, 'b': {'id': 2}, 'c': {}}
+    >>> patch = jsonpatch.JsonPatch([
+    ...     {'op': 'move', 'from': '/a', 'path': '/b'},
+    ...     {'op': 'move', 'from': '/b', 'path': '/c'},
+    ...     {'op': 'replace', 'path': '', 'value': {'quota': 10}},
+    ... ])
+    >>> result, inverse = patch.apply_with_inverse(original)
+    >>> result
+    {'quota': 10}
+    >>> jsonpatch.apply_patch(result, inverse) == original
+    True
+
+With the default ``in_place=False`` the input document is unchanged. Pass
+``in_place=True`` to apply the patch to the document itself; use the returned
+result when the root document is replaced. With ``atomic=True`` a failure
+also restores the document when applying in place.
+
+The inverse is recorded while the patch is applied, in reverse order, so
+array indices remain valid after inserts, removes and ``-`` targets. A move
+is inverted with a move rather than a stored copy of the moved value; only
+the value a move or copy overwrites is kept. If an operation fails, no inverse
+patch is returned.
+
+Only the inverse patch is needed when the forward result is discarded:
+
+.. code-block:: python
+
+    >>> inverse = jsonpatch.make_inverse_patch(
+    ...     {'a': 1, 'b': 2},
+    ...     [{'op': 'move', 'from': '/a', 'path': '/b'}],
+    ... )
+    >>> inverse.patch
+    [{'op': 'move', 'from': '/b', 'path': '/a'}, {'op': 'add', 'path': '/b', 'value': 2}]
+
+
 Paths and Special Characters
 ----------------------------
 

@@ -30,8 +30,16 @@ new suffix when an object member's string grows. `JsonPatch`, `make_patch()`
 and `apply_patch()` retain their standard RFC 6902 behavior.
 
 See the [tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.html#string-append-extension)
-for examples.
-Both sender and receiver must support the extension.
+for examples. Both sender and receiver must support the extension.
+
+Undoing a patch
+---------------
+`JsonPatch.apply_with_inverse()` and `jsonpatch.make_inverse_patch()` return
+or create a patch that changes the result back into the original document.
+They keep only the values that operations remove or overwrite. An inverse
+patch is returned only if the whole application succeeds. Ordinary
+`apply()` keeps its immutable default; pass `in_place=True` to apply to the
+document itself.
 
 Type hints
 ----------

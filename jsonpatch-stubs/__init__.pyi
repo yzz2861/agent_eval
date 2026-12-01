@@ -39,6 +39,27 @@ class JsonPatchConflict(JsonPatchException): ...
 class JsonPatchPathNotFound(JsonPatchConflict): ...
 class JsonPatchTestFailed(JsonPatchException, AssertionError): ...
 
+class JsonPatchApplyResult(tuple[Any, JsonPatch]):
+    def __new__(cls, result: Any, inverse_patch: JsonPatch) -> Self: ...
+    @property
+    def result(self) -> Any: ...
+    @property
+    def document(self) -> Any: ...
+    @property
+    def patched(self) -> Any: ...
+    @property
+    def inverse_patch(self) -> JsonPatch: ...
+    @property
+    def inverse(self) -> JsonPatch: ...
+    @property
+    def undo_patch(self) -> JsonPatch: ...
+    @property
+    def rollback_patch(self) -> JsonPatch: ...
+
+ApplyResult = JsonPatchApplyResult
+JsonPatchApplyReceipt = JsonPatchApplyResult
+ApplyReceipt = JsonPatchApplyResult
+
 def multidict(ordered_pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]: ...
 def apply_patch(
     doc: Any,
@@ -46,13 +67,41 @@ def apply_patch(
     in_place: bool = False,
     pointer_cls: type[JsonPointer] = ...,
     atomic: bool = False,
+    return_inverse: bool = False,
+    inverse: bool = False,
+    return_undo: bool = False,
+    with_inverse: bool = False,
+    return_receipt: bool = False,
 ) -> Any: ...
+def apply_patch_with_inverse(
+    doc: Any,
+    patch: str | bytes | Iterable[_Operation],
+    in_place: bool = False,
+    pointer_cls: type[JsonPointer] = ...,
+    atomic: bool = False,
+) -> JsonPatchApplyResult: ...
+apply_patch_with_undo = apply_patch_with_inverse
+apply_patch_with_rollback = apply_patch_with_inverse
+apply_patch_with_receipt = apply_patch_with_inverse
+apply_patch_and_make_inverse_patch = apply_patch_with_inverse
+apply_patch_and_make_rollback_patch = apply_patch_with_inverse
 def make_patch(
     src: Any,
     dst: Any,
     pointer_cls: type[JsonPointer] = ...,
     generate_test_ops: bool = False,
 ) -> JsonPatch: ...
+def make_inverse_patch(
+    doc: Any,
+    patch: str | bytes | Iterable[_Operation],
+    in_place: bool = False,
+    pointer_cls: type[JsonPointer] = ...,
+    atomic: bool = False,
+) -> JsonPatch: ...
+make_undo_patch = make_inverse_patch
+make_rollback_patch = make_inverse_patch
+make_reverse_patch = make_inverse_patch
+inverse_patch = make_inverse_patch
 def path_split(path: str, pointer_cls: type[JsonPointer] = ...) -> tuple[str, ...]: ...
 def path_join(parts: Iterable[str | int], pointer_cls: type[JsonPointer] = ...) -> str: ...
 
@@ -121,7 +170,47 @@ class JsonPatch:
         generate_test_ops: bool = False,
     ) -> Self: ...
     def to_string(self, dumps: Callable[[Any], str] | None = None) -> str: ...
-    def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
+    def apply(
+        self,
+        obj: Any,
+        in_place: bool = False,
+        atomic: bool = False,
+        return_inverse: bool = False,
+        with_inverse: bool = False,
+        inverse: bool = False,
+        return_undo: bool = False,
+        return_receipt: bool = False,
+    ) -> Any: ...
+    def apply_with_inverse(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatchApplyResult: ...
+    def apply_with_undo(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatchApplyResult: ...
+    def apply_with_rollback(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatchApplyResult: ...
+    def apply_and_make_inverse_patch(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatchApplyResult: ...
+    def make_inverse_patch(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatch: ...
+    def make_undo_patch(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatch: ...
+    def make_rollback_patch(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatch: ...
+    def inverse_patch(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatch: ...
+    def rollback_patch(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatch: ...
+    def undo_patch(
+        self, obj: Any, in_place: bool = False, atomic: bool = False
+    ) -> JsonPatch: ...
 
 class JsonPatchWithAppend(JsonPatch): ...
 

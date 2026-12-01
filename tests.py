@@ -3382,6 +3382,82 @@ class AtomicApplyTests(unittest.TestCase):
                 self.assertFalse(jsonpatch._supports_journal(op))
 
 
+class InversePatchTests(unittest.TestCase):
+
+    def assertRoundTrip(self, doc, patch, in_place=False):
+        saved = copy.deepcopy(doc)
+        result, inverse = jsonpatch.apply_patch_with_inverse(
+            doc, patch, in_place=in_place, atomic=True)
+        self.assertEqual(result, jsonpatch.apply_patch(saved, patch))
+        self.assertEqual(jsonpatch.apply_patch(result, inverse), saved)
+        if not in_place:
+            self.assertEqual(doc, saved)
+        return result, inverse
+
+    def test_two_moves_and_root_replacement(self):
+        doc = {'a': {'id': 1}, 'b': {'id': 2}, 'c': {}}
+        patch = [
+            {'op': 'move', 'from': '/a', 'path': '/b'},
+            {'op': 'move', 'from': '/b', 'path': '/c'},
+            {'op': 'replace', 'path': '', 'value': {'quota': 10}},
+        ]
+        result, inverse = self.assertRoundTrip(doc, patch)
+        self.assertEqual(result, {'quota': 10})
+        self.assertEqual(inverse.patch[0],
+                         {'op': 'replace', 'path': '',
+                          'value': {'c': {'id': 1}}})
+
+    def test_move_overwriting_target_keeps_only_old_target(self):
+        doc = {'a': 1, 'b': 2}
+        _, inverse = self.assertRoundTrip(
+            doc, [{'op': 'move', 'from': '/a', 'path': '/b'}])
+        self.assertEqual(inverse.patch, [
+            {'op': 'move', 'from': '/b', 'path': '/a'},
+            {'op': 'add', 'path': '/b', 'value': 2},
+        ])
+
+    def test_move_without_overwrite_keeps_no_value(self):
+        doc = {'a': 1}
+        _, inverse = self.assertRoundTrip(
+            doc, [{'op': 'move', 'from': '/a', 'path': '/c'}])
+        self.assertEqual(inverse.patch,
+                         [{'op': 'move', 'from': '/c', 'path': '/a'}])
+
+    def test_copy_overwriting_target(self):
+        doc = {'a': {'x': 1}, 'b': {'x': 2}}
+        _, inverse = self.assertRoundTrip(
+            doc, [{'op': 'copy', 'from': '/a', 'path': '/b/x'}])
+        self.assertEqual(inverse.patch, [
+            {'op': 'replace', 'path': '/b/x', 'value': 2},
+        ])
+
+    def test_array_shifts_and_dash(self):
+        doc = {'l': [1, 2, 3, 4]}
+        patch = [
+            {'op': 'add', 'path': '/l/0', 'value': 0},
+            {'op': 'remove', 'path': '/l/2'},
+            {'op': 'move', 'from': '/l/1', 'path': '/l/-'},
+        ]
+        self.assertRoundTrip(doc, patch)
+
+    def test_in_place(self):
+        doc = {'a': [1, 2], 'b': {'x': 3}}
+        patch = [{'op': 'move', 'from': '/a/0', 'path': '/b/y'}]
+        result, inverse = self.assertRoundTrip(doc, patch, in_place=True)
+        self.assertIs(result, doc)
+
+    def test_failure_returns_no_inverse(self):
+        patch = [{'op': 'add', 'path': '/b', 'value': 2},
+                 {'op': 'remove', 'path': '/a'},
+                 {'op': 'test', 'path': '/missing', 'value': 1}]
+        doc = {'a': 1}
+        saved = copy.deepcopy(doc)
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            jsonpatch.apply_patch(doc, patch, in_place=True, atomic=True,
+                                  return_inverse=True)
+        self.assertEqual(doc, saved)
+
+
 class ScriptRunner:
     """ Runs the command line programs of this checkout """
 
