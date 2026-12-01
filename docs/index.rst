@@ -1028,6 +1028,65 @@ to make normal, :py:meth:`~pluggy.HookCaller.call_historic`, or
 :py:meth:`~pluggy.HookCaller.call_extra` calls as necessary.
 
 
+.. _context_views:
+
+Context-local hook views
+------------------------
+
+A service can run several requests against the same
+:py:class:`~pluggy.PluginManager` while one request wants to try a
+new plugin without changing the manager's permanent registration.
+:py:meth:`~pluggy.PluginManager.hook_view` returns a context manager
+that creates a context-local view of the hook chain. While the scope is
+active, named registered plugins are hidden by their registered plugin name
+and temporary plugin implementations are checked against the relevant hook
+specifications and merged into the chain.
+
+The view uses a :py:class:`contextvars.ContextVar` stack. Entering a
+scope in an asyncio task changes only that task's view; other tasks and
+ordinary hook calls keep using the permanent registry. Nested scopes compose
+as layers and reset to the previous view when exited. The manager's plugin
+mapping and the persistent
+:py:class:`~pluggy.HookCaller` implementation lists are never
+modified.
+
+Marker ordering and result semantics are unchanged because temporary
+implementations are inserted with the same tryfirst/trylast/wrapper rules as
+normal registration and executed by the same multicall machinery. This includes
+new-style and old-style wrappers as well as
+:ref:`firstresult <firstresult>`.
+
+A typical request-scoped trial looks like this:
+
+.. code-block:: python
+
+    pm.register(LegacyDiagnostic(), name="legacy-diagnostic")
+
+
+    async def diagnose_request(request_id):
+        with pm.hook_view(
+            hide_plugins=["legacy-diagnostic"],
+            add_plugins={"new-diagnostic": NewDiagnostic()},
+        ):
+            return pm.hook.diagnose(request_id=request_id)
+
+The mapping form gives the temporary plugin an explicit name, which is useful
+when a nested scope needs to hide the layer added by an outer scope. A plain
+iterable of plugin objects is also accepted; its names use
+:py:meth:`~pluggy.PluginManager.get_canonical_name`. Pass
+``hooks`` as a name or iterable of hook names to limit the
+overlay to selected hooks. The shorter
+:py:meth:`~pluggy.PluginManager.context` method is an alias for
+:py:meth:`~pluggy.PluginManager.hook_view`.
+
+Use :py:meth:`~pluggy.HookView.get_hookimpls` on the entered view
+to inspect the effective ordered chain for a hook. After the scope exits,
+calls return the original chain and results, while
+:py:meth:`~pluggy.PluginManager.list_name_plugin` and
+:py:meth:`~pluggy.HookCaller.get_hookimpls` continue to report the
+formal registration state.
+
+
 .. _tracing:
 
 Built-in tracing

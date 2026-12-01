@@ -1,0 +1,8 @@
+Added :py:meth:`~pluggy.PluginManager.hook_view` and its
+:py:meth:`~pluggy.PluginManager.context` alias for context-local,
+task-local hook chains. A scope can hide registered plugins by name and merge
+validated temporary implementations while preserving
+``tryfirst``, ``trylast``,
+wrapper/hookwrapper and ``firstresult`` behavior. Nested
+scopes and asyncio tasks are isolated through ``contextvars``,
+and exiting a scope restores the manager's formal hook chain.

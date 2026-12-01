@@ -27,6 +27,33 @@ _HookExec: TypeAlias = Callable[
     [str, Sequence[HookImpl], Mapping[str, object], bool],
     object | list[object],
 ]
+_ContextApplier: TypeAlias = Callable[[str, Sequence[HookImpl]], Sequence[HookImpl]]
+
+
+def _insert_hookimpl(hookimpls: list[HookImpl], hookimpl: HookImpl) -> None:
+    """Insert a hook implementation using Pluggy's call-order rules."""
+    for i, method in enumerate(hookimpls):
+        if method.hookwrapper or method.wrapper:
+            splitpoint = i
+            break
+    else:
+        splitpoint = len(hookimpls)
+
+    if hookimpl.hookwrapper or hookimpl.wrapper:
+        start, end = splitpoint, len(hookimpls)
+    else:
+        start, end = 0, splitpoint
+
+    if hookimpl.trylast:
+        hookimpls.insert(start, hookimpl)
+    elif hookimpl.tryfirst:
+        hookimpls.insert(end, hookimpl)
+    else:
+        # Find the last non-tryfirst method.
+        i = end - 1
+        while i >= start and hookimpls[i].tryfirst:
+            i -= 1
+        hookimpls.insert(i + 1, hookimpl)
 
 
 @final
@@ -58,6 +85,7 @@ class HookCaller:
 
     __slots__ = (
         "_call_history",
+        "_context_applier",
         "_hookexec",
         "_hookimpls",
         "name",
@@ -70,11 +98,13 @@ class HookCaller:
         hook_execute: _HookExec,
         specmodule_or_class: _Namespace | None = None,
         spec_opts: HookspecOpts | None = None,
+        context_applier: _ContextApplier | None = None,
     ) -> None:
         """:meta private:"""
         #: Name of the hook getting called.
         self.name: Final = name
         self._hookexec: Final = hook_execute
+        self._context_applier: Final = context_applier
         # The hookimpls list. The caller iterates it *in reverse*. Format:
         # 1. trylast nonwrappers
         # 2. nonwrappers
@@ -126,27 +156,7 @@ class HookCaller:
 
     def _add_hookimpl(self, hookimpl: HookImpl) -> None:
         """Add an implementation to the callback chain."""
-        for i, method in enumerate(self._hookimpls):
-            if method.hookwrapper or method.wrapper:
-                splitpoint = i
-                break
-        else:
-            splitpoint = len(self._hookimpls)
-        if hookimpl.hookwrapper or hookimpl.wrapper:
-            start, end = splitpoint, len(self._hookimpls)
-        else:
-            start, end = 0, splitpoint
-
-        if hookimpl.trylast:
-            self._hookimpls.insert(start, hookimpl)
-        elif hookimpl.tryfirst:
-            self._hookimpls.insert(end, hookimpl)
-        else:
-            # find last non-tryfirst method
-            i = end - 1
-            while i >= start and self._hookimpls[i].tryfirst:
-                i -= 1
-            self._hookimpls.insert(i + 1, hookimpl)
+        _insert_hookimpl(self._hookimpls, hookimpl)
 
     def __repr__(self) -> str:
         return f"<HookCaller {self.name!r}>"
@@ -194,9 +204,10 @@ class HookCaller:
         self._verify_all_args_are_provided(call_kwargs)
         firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
         # Copy because plugins may register other plugins during iteration (#438).
-        return self._hookexec(
-            self.name, self._hookimpls.copy(), call_kwargs, firstresult
-        )
+        hookimpls = self._hookimpls.copy()
+        if self._context_applier is not None:
+            hookimpls = list(self._context_applier(self.name, hookimpls))
+        return self._hookexec(self.name, hookimpls, call_kwargs, firstresult)
 
     def call_historic(
         self,
@@ -219,7 +230,10 @@ class HookCaller:
         # Historizing hooks don't return results.
         # Remember firstresult isn't compatible with historic.
         # Copy because plugins may register other plugins during iteration (#438).
-        res = self._hookexec(self.name, self._hookimpls.copy(), kwargs, False)
+        hookimpls = self._hookimpls.copy()
+        if self._context_applier is not None:
+            hookimpls = list(self._context_applier(self.name, hookimpls))
+        res = self._hookexec(self.name, hookimpls, kwargs, False)
         if result_callback is None:
             return
         if isinstance(res, list):
@@ -259,6 +273,8 @@ class HookCaller:
                 i -= 1
             hookimpls.insert(i + 1, hookimpl)
         firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
+        if self._context_applier is not None:
+            hookimpls = list(self._context_applier(self.name, hookimpls))
         return self._hookexec(self.name, hookimpls, kwargs, firstresult)
 
     def _maybe_apply_history(self, method: HookImpl) -> None:
@@ -301,6 +317,7 @@ class _SubsetHookCaller(HookCaller):
         self._remove_plugins = remove_plugins
         self.name = orig.name  # type: ignore[misc]
         self._hookexec = orig._hookexec  # type: ignore[misc]
+        self._context_applier = orig._context_applier  # type: ignore[misc]
 
     @property  # type: ignore[misc]
     def _hookimpls(self) -> list[HookImpl]:

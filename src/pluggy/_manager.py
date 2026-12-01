@@ -4,6 +4,7 @@ from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from contextvars import ContextVar
 import inspect
 import types
 from typing import Any
@@ -16,6 +17,7 @@ import warnings
 from . import _tracing
 from ._callers import _multicall
 from ._compat import DistFacade
+from ._context import HookView
 from ._hooks import _HookImplFunction
 from ._hooks import _Namespace
 from ._hooks import _Plugin
@@ -168,6 +170,10 @@ class PluginManager:
             "pluginmanage"
         )
         self._inner_hookexec = _multicall
+        self._hook_view_stack: ContextVar[tuple[HookView, ...]] = ContextVar(
+            f"pluggy_hook_view_stack_{project_name}_{id(self)}",
+            default=(),
+        )
 
     def _hookexec(
         self,
@@ -179,6 +185,47 @@ class PluginManager:
         # called from all hookcaller instances.
         # enable_tracing will set its own wrapping function at self._inner_hookexec
         return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+
+    def _apply_hook_views(
+        self, hook_name: str, hookimpls: Sequence[HookImpl]
+    ) -> Sequence[HookImpl]:
+        """Apply the current context-local view stack to a call's chain."""
+        effective_hookimpls: Sequence[HookImpl] = hookimpls
+        for view in self._hook_view_stack.get():
+            effective_hookimpls = view.apply(hook_name, effective_hookimpls)
+        return effective_hookimpls
+
+    def _build_hook_impls(
+        self, plugin: _Plugin, plugin_name: str
+    ) -> list[tuple[str, HookImpl, bool]]:
+        """Build and validate hook implementations without registering them."""
+        hookimpls: list[tuple[str, HookImpl, bool]] = []
+        for attr_name in dir(plugin):
+            hookimpl_opts = self.parse_hookimpl_opts(plugin, attr_name)
+            if hookimpl_opts is not None:
+                normalize_hookimpl_opts(hookimpl_opts)
+                found = _static_hook_attr(plugin, attr_name)
+                # Only reachable when a subclass overrode parse_hookimpl_opts
+                # to claim an attribute pluggy cannot bind.
+                assert found is not None, (
+                    f"{plugin!r}.{attr_name} is not a hookable attribute"
+                )
+                method: _HookImplFunction[object] = found[1]
+                hookimpl = HookImpl(
+                    plugin,
+                    plugin_name,
+                    method,
+                    hookimpl_opts,
+                    is_staticmethod=isinstance(found[0], staticmethod),
+                )
+                hook_name = hookimpl_opts.get("specname") or attr_name
+                hook: HookCaller | None = getattr(self.hook, hook_name, None)
+                verified = False
+                if hook is not None and hook.has_spec():
+                    self._verify_hook(hook, hookimpl)
+                    verified = True
+                hookimpls.append((hook_name, hookimpl, verified))
+        return hookimpls
 
     def register(self, plugin: _Plugin, name: str | None = None) -> str | None:
         """Register a plugin and return its name.
@@ -217,38 +264,17 @@ class PluginManager:
 
         # Validate every hookimpl before changing any state, so a plugin that
         # fails validation leaves the manager untouched.
-        hookimpls: list[tuple[str, HookImpl, bool]] = []
-        for attr_name in dir(plugin):
-            hookimpl_opts = self.parse_hookimpl_opts(plugin, attr_name)
-            if hookimpl_opts is not None:
-                normalize_hookimpl_opts(hookimpl_opts)
-                found = _static_hook_attr(plugin, attr_name)
-                # Only reachable when a subclass overrode parse_hookimpl_opts
-                # to claim an attribute pluggy cannot bind.
-                assert found is not None, (
-                    f"{plugin!r}.{attr_name} is not a hookable attribute"
-                )
-                method: _HookImplFunction[object] = found[1]
-                hookimpl = HookImpl(
-                    plugin,
-                    plugin_name,
-                    method,
-                    hookimpl_opts,
-                    is_staticmethod=isinstance(found[0], staticmethod),
-                )
-                hook_name = hookimpl_opts.get("specname") or attr_name
-                hook: HookCaller | None = getattr(self.hook, hook_name, None)
-                verified = False
-                if hook is not None and hook.has_spec():
-                    self._verify_hook(hook, hookimpl)
-                    verified = True
-                hookimpls.append((hook_name, hookimpl, verified))
+        hookimpls = self._build_hook_impls(plugin, plugin_name)
 
         self._name2plugin[plugin_name] = plugin
         for hook_name, hookimpl, verified in hookimpls:
             hook = getattr(self.hook, hook_name, None)
             if hook is None:
-                hook = HookCaller(hook_name, self._hookexec)
+                hook = HookCaller(
+                    hook_name,
+                    self._hookexec,
+                    context_applier=self._apply_hook_views,
+                )
                 setattr(self.hook, hook_name, hook)
             elif not verified and hook.has_spec():
                 # An earlier impl's historic replay added this spec after the
@@ -364,7 +390,13 @@ class PluginManager:
             if spec_opts is not None:
                 hc: HookCaller | None = getattr(self.hook, name, None)
                 if hc is None:
-                    hc = HookCaller(name, self._hookexec, module_or_class, spec_opts)
+                    hc = HookCaller(
+                        name,
+                        self._hookexec,
+                        module_or_class,
+                        spec_opts,
+                        context_applier=self._apply_hook_views,
+                    )
                     setattr(self.hook, name, hc)
                 else:
                     # Plugins registered this hook without knowing the spec.
@@ -666,6 +698,85 @@ class PluginManager:
         if not plugins_to_remove:
             return orig
         return _SubsetHookCaller(orig, plugins_to_remove)
+
+    def hook_view(
+        self,
+        hide_plugins: Iterable[str] | str = (),
+        add_plugins: Mapping[str, _Plugin] | Iterable[_Plugin] | _Plugin = (),
+        *,
+        hooks: Iterable[str] | str | None = None,
+    ) -> HookView:
+        """Create a context-local view of this manager's hook calls.
+
+        Use the returned object as a context manager.  Inside the scope, hooks
+        are called with the named registered plugins hidden and the hook
+        implementations discovered from add_plugins validated and merged into
+        the chain.  Marker ordering, wrappers and firstresult keep using
+        Pluggy's normal execution rules.
+
+        The manager registry and persistent hook caller lists are unchanged.
+        The scope is stored in a context variable, so each asyncio task has its
+        own view and nested scopes restore the previous view on exit.
+        """
+        if isinstance(hide_plugins, str):
+            hidden_plugin_names = frozenset({hide_plugins})
+        else:
+            hidden_plugin_names = frozenset(hide_plugins)
+
+        known_plugin_names = set(self._name2plugin)
+        for active_view in self._hook_view_stack.get():
+            known_plugin_names.update(active_view.known_plugin_names)
+        unknown_names = hidden_plugin_names.difference(known_plugin_names)
+        if unknown_names:
+            raise ValueError(
+                "Unknown plugin name(s) in hook view: "
+                + ", ".join(sorted(unknown_names))
+            )
+
+        if hooks is None:
+            selected_hook_names: frozenset[str] | None = None
+        elif isinstance(hooks, str):
+            selected_hook_names = frozenset({hooks})
+        else:
+            selected_hook_names = frozenset(hooks)
+
+        if isinstance(add_plugins, Mapping):
+            plugins_to_add: list[tuple[str, _Plugin]] = list(add_plugins.items())
+        elif isinstance(add_plugins, Iterable):
+            plugins_to_add = [
+                (self.get_canonical_name(plugin), plugin) for plugin in add_plugins
+            ]
+        else:
+            plugins_to_add = [(self.get_canonical_name(add_plugins), add_plugins)]
+
+        additions: dict[str, list[HookImpl]] = {}
+        for plugin_name, plugin in plugins_to_add:
+            for hook_name, hookimpl, _verified in self._build_hook_impls(
+                plugin, plugin_name
+            ):
+                additions.setdefault(hook_name, []).append(hookimpl)
+
+        return HookView(
+            self,
+            self._hook_view_stack,
+            hide_plugin_names=hidden_plugin_names,
+            hook_names=selected_hook_names,
+            additions=additions,
+        )
+
+    def context(
+        self,
+        hide_plugins: Iterable[str] | str = (),
+        add_plugins: Mapping[str, _Plugin] | Iterable[_Plugin] | _Plugin = (),
+        *,
+        hooks: Iterable[str] | str | None = None,
+    ) -> HookView:
+        """Alias for hook_view."""
+        return self.hook_view(
+            hide_plugins=hide_plugins,
+            add_plugins=add_plugins,
+            hooks=hooks,
+        )
 
 
 def _formatdef(func: Callable[..., object]) -> str:

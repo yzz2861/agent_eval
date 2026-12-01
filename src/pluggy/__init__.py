@@ -2,6 +2,7 @@ __all__ = [
     "HookCallError",
     "HookCaller",
     "HookImpl",
+    "HookView",
     "HookRelay",
     "HookimplMarker",
     "HookimplOpts",
@@ -14,6 +15,7 @@ __all__ = [
     "Result",
     "__version__",
 ]
+from ._context import HookView
 from ._hooks import HookCaller
 from ._hooks import HookImpl
 from ._hooks import HookimplMarker
