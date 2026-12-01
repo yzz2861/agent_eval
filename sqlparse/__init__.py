@@ -12,9 +12,39 @@ from collections.abc import Generator
 from typing import IO, Any
 
 from sqlparse import cli, engine, filters, formatter, sql, tokens
+from sqlparse.fingerprint import (
+    ExpressionComparison,
+    ExpressionDifference,
+    ExpressionFingerprint,
+    ExpressionFingerprinter,
+    canonicalize_expression,
+    compare_expressions,
+    diff_expressions,
+    expression_fingerprint,
+    fingerprint_expression,
+    group_expressions,
+)
 
 __version__ = "0.6.1"
-__all__ = ["cli", "engine", "filters", "formatter", "sql", "tokens"]
+__all__ = [
+    "ExpressionComparison",
+    "ExpressionDifference",
+    "ExpressionFingerprint",
+    "ExpressionFingerprinter",
+    "canonicalize_expression",
+    "cli",
+    "compare_expressions",
+    "diff_expressions",
+    "engine",
+    "expression_fingerprint",
+    "filters",
+    "fingerprint",
+    "fingerprint_expression",
+    "formatter",
+    "group_expressions",
+    "sql",
+    "tokens",
+]
 
 
 def parse(
