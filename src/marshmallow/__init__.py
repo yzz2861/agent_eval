@@ -7,18 +7,38 @@ from marshmallow.decorators import (
     validates,
     validates_schema,
 )
+from marshmallow.diff import (
+    DEFAULT,
+    INPUT,
+    MISSING,
+    NULL,
+    Difference,
+    DiffReport,
+    DiffSide,
+    diff,
+    diff_schema,
+)
 from marshmallow.exceptions import ValidationError
 from marshmallow.schema import Schema, SchemaOpts
 
 from . import fields
 
 __all__ = [
+    "DEFAULT",
     "EXCLUDE",
     "INCLUDE",
+    "INPUT",
+    "MISSING",
+    "NULL",
     "RAISE",
+    "DiffReport",
+    "DiffSide",
+    "Difference",
     "Schema",
     "SchemaOpts",
     "ValidationError",
+    "diff",
+    "diff_schema",
     "fields",
     "missing",
     "post_dump",

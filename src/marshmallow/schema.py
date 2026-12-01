@@ -837,6 +837,70 @@ class Schema(metaclass=SchemaMeta):
             return typing.cast("dict[str, list[str]]", exc.messages)
         return {}
 
+    def diff(
+        self,
+        left: typing.Any,
+        right: typing.Any,
+        *,
+        many: bool | None = None,
+        partial: bool | types.StrSequenceOrSet | None = None,
+        unknown: types.UnknownOption | None = None,
+        list_keys: typing.Any = None,
+        list_key: typing.Any = None,
+        business_keys: typing.Any = None,
+        left_schema: Schema | None = None,
+        right_schema: Schema | None = None,
+        include_converted: bool = False,
+    ):
+        """Return the API-facing differences between two payloads.
+
+        Both payloads are loaded once through this schema (or the optional
+        per-side schemas) and values are compared after conversion.  External
+        paths, missing/default/NULL provenance, and keyed nested-list positions
+        are retained from the original payloads.
+
+        :param left: Original payload from the left collector.
+        :param right: Original payload from the right collector.
+        :param many: Whether the payloads are collections.
+        :param partial: Partial-loading configuration. Missing required fields
+            are made partial automatically when omitted.
+        :param unknown: Unknown-key handling passed to `load`.
+        :param list_keys: Business key(s) used to align nested lists. Accepts a
+            mapping from field path to key field, a single key field name, a
+            sequence of ``(path, key)`` pairs, or a callable.
+        :param list_key: Alias for ``list_keys`` when one key applies to every list.
+        :param business_keys: Alias for ``list_keys``.
+        :param left_schema: Optional schema for the left payload.
+        :param right_schema: Optional schema for the right payload.
+        :param include_converted: Include converted Python values in the report.
+        :return: A :class:`marshmallow.diff.DiffReport` mapping.
+        """
+        from marshmallow.diff import diff  # noqa: PLC0415
+
+        return diff(
+            self,
+            left,
+            right,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            list_keys=list_keys,
+            list_key=list_key,
+            business_keys=business_keys,
+            left_schema=left_schema,
+            right_schema=right_schema,
+            include_converted=include_converted,
+        )
+
+    def compare(
+        self,
+        left: typing.Any,
+        right: typing.Any,
+        **kwargs: typing.Any,
+    ):
+        """Alias for :meth:`diff`."""
+        return self.diff(left, right, **kwargs)
+
     ##### Private Helpers #####
 
     def _do_load(

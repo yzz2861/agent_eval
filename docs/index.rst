@@ -52,6 +52,7 @@ Usage guide
     install
     quickstart
     nesting
+    diffing
     custom_fields
     extending/index
     examples/index

@@ -7,6 +7,9 @@ Changelog
 Features:
 
 - Simplify `get_value` to match actual usage (:pr:`3024`).
+- Add `Schema.diff <marshmallow.Schema.diff>` for schema-aware API payload
+  comparison with converted-value semantics, external path/provenance reporting,
+  and caller-keyed nested-list alignment.
 
 Bug fixes:
 
