@@ -21,6 +21,12 @@ pypika.functions
 
 Wrappers for common SQL functions are stored in this package.
 
+pypika.ordered_set
+------------------
+
+Ordered-set (inverse distribution) aggregates such as ``PercentileCont`` and ``Median``, including a
+window-function based fallback for SQLite.
+
 pypika.pseudocolumns
 --------------------
 
