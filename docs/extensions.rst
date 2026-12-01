@@ -312,6 +312,67 @@ following example caches a sidebar for 300 seconds:
 .. _cachelib: https://github.com/pallets/cachelib
 
 
+Recomputable Fragments
+~~~~~~~~~~~~~~~~~~~~~~
+
+The fragment tag marks a region that can be captured once and recomputed
+independently when only part of the context changes.  The tag is
+registered by default in every Environment and is also available as
+jinja2.fragments.FragmentExtension; the recompute tag and the
+jinja2.fragment / jinja2.recompute alias modules provide alternative
+names.
+
+Inside a loop each fragment needs a stable identity supplied by the
+caller through name (the shared block name) and key (for example the row
+id).  Two iterations may share the same name and differ only by key:
+
+.. sourcecode:: jinja
+
+    {% for item in items %}
+      {% fragment name="notice-row" key=item.id %}
+        ...
+      {% endfragment %}
+    {% endfor %}
+
+A FragmentTracker performs the first capture render and records the real
+dependencies observed while each fragment executes, including context
+names, attribute and item accesses, loop positions, variables reached
+through macros and the template name of a dynamic include.  The rendered
+result of every fragment is stored as well:
+
+.. sourcecode:: python
+
+    from jinja2 import Environment
+    from jinja2.fragments import FragmentTracker
+
+    env = Environment()
+    template = env.from_string(source)
+    tracker = FragmentTracker()
+    first_html = tracker.capture(template, context)
+
+After the data changes, refresh re-renders the template.  Fragments whose
+captured dependencies are unchanged reuse their stored content and their
+body is not executed again; changed fragments are recomputed and returned
+in document/update order as FragmentUpdate objects.  The returned list is
+a FragmentUpdateList; each update has name, key, content and order, and
+its output attribute holds the complete refreshed document:
+
+.. sourcecode:: python
+
+    updates = tracker.refresh(new_context)
+    for update in updates:
+        print(update.order, update.name, update.key, update.content)
+    full_html = updates.output
+
+If a dynamic include inside a fragment switches to another template name,
+the include name is part of the fragment dependencies, so the whole
+fragment is recomputed.  Outer variables referenced by macros called from
+a fragment are tracked as well.  Without an active tracker the marker is
+transparent and Template.render and Template.generate behave exactly as
+without the tag.  A runnable end-to-end example is
+examples/fragment_recompute.py.
+
+
 Inline ``gettext``
 ~~~~~~~~~~~~~~~~~~
 

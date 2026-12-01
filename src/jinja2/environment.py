@@ -363,6 +363,12 @@ class Environment:
         self.policies = DEFAULT_POLICIES.copy()
 
         # load extensions
+        # The recomputable-fragment marker is part of the built-in feature
+        # set.  Its helper stays fully transparent unless a FragmentTracker
+        # drives the render, so ordinary rendering is unchanged.
+        from .fragments import FragmentExtension
+
+        extensions = [FragmentExtension, *tuple(extensions)]
         self.extensions = load_extensions(self, extensions)
 
         self.is_async = enable_async

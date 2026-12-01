@@ -19,6 +19,15 @@ from .exceptions import TemplateRuntimeError as TemplateRuntimeError
 from .exceptions import TemplatesNotFound as TemplatesNotFound
 from .exceptions import TemplateSyntaxError as TemplateSyntaxError
 from .exceptions import UndefinedError as UndefinedError
+from .fragments import Dependency as Dependency
+from .fragments import FragmentExtension as FragmentExtension
+from .fragments import FragmentId as FragmentId
+from .fragments import FragmentRecord as FragmentRecord
+from .fragments import FragmentSession as FragmentSession
+from .fragments import FragmentSnapshot as FragmentSnapshot
+from .fragments import FragmentTracker as FragmentTracker
+from .fragments import FragmentUpdate as FragmentUpdate
+from .fragments import FragmentUpdateList as FragmentUpdateList
 from .loaders import BaseLoader as BaseLoader
 from .loaders import ChoiceLoader as ChoiceLoader
 from .loaders import DictLoader as DictLoader

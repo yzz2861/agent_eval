@@ -5,6 +5,16 @@ Version 3.2.0
 
 Unreleased
 
+-   Add explicitly marked recomputable fragments.  The built-in fragment
+    and recompute block tags (jinja2.fragments.FragmentExtension) mark
+    regions with a caller supplied stable name/key identity.
+    FragmentTracker.capture records the dependencies actually observed
+    during rendering and the fragment results; FragmentTracker.refresh
+    returns ordered FragmentUpdate objects for only the fragments whose
+    dependencies changed.  Outer variables used by macros and the names
+    of dynamic includes are tracked transitively, and ordinary render and
+    generate usage is unchanged.
+
 -   Drop support for Python 3.7, 3.8, and 3.9.
 -   Update minimum MarkupSafe version to >= 3.0.
 -   Update minimum Babel version to >= 2.17.
