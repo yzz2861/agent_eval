@@ -429,7 +429,13 @@ the request process, or signal event handling.
 Available hooks:
 
 ``response``:
-    The response generated from a Request.
+    The final response generated from a Request.  It runs once, after any
+    redirects have been resolved.
+
+``response_before_redirect``:
+    A response returned by the adapter before Requests decides whether to
+    follow a redirect.  This hook may return a replacement response to treat a
+    redirecting response (for example, a legacy 302) as the final result.
 
 
 You can assign a hook function on a per-request basis by passing a
@@ -470,6 +476,23 @@ You can add multiple hooks to a single request.  Let's call two hooks at once::
     https://httpbin.org/
     >>> r.hook_called
     True
+
+If you need to inspect or replace a response before Requests follows its
+``Location`` header, use the pre-redirect phase::
+
+    def stop_legacy_redirect(r, *args, **kwargs):
+        if r.status_code == 302 and r.headers.get("x-result-ready") == "yes":
+            replacement = requests.Response()
+            replacement.status_code = 200
+            replacement._content = r.content
+            replacement._content_consumed = True
+            return replacement
+
+    r = requests.get(url, hooks={"response_before_redirect": stop_legacy_redirect})
+
+When a hook returns a new response, Requests associates it with the original
+request and the history that preceded it, then closes the body of the response
+that was replaced.  Final ``response`` hooks still run exactly once.
 
 You can also add hooks to a ``Session`` instance.  Any hooks you add will then
 be called on every request made to the session.  For example::

@@ -12,7 +12,7 @@ import os
 import sys
 import time
 from collections import OrderedDict
-from collections.abc import Generator, Mapping, MutableMapping
+from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -33,7 +33,14 @@ from .exceptions import (
     InvalidSchema,
     TooManyRedirects,
 )
-from .hooks import default_hooks, dispatch_hook
+from .hooks import (
+    KNOWN_HOOKS,
+    dispatch_final_response_hooks,
+    dispatch_hook,  # noqa: F401  # re-exported for backwards compatibility
+    dispatch_pre_redirect_hooks,
+    default_hooks,
+    response_hook_event,
+)
 
 # formerly defined here, reexposed here for backward compatibility
 from .models import (  # noqa: F401
@@ -112,16 +119,40 @@ def merge_hooks(
 ) -> _t.HooksType:
     """Properly merges both requests and session hooks.
 
-    This is necessary because when request_hooks == {'response': []}, the
-    merge breaks Session hooks entirely.
+    Empty hook lists never override session hooks.  This is necessary because
+    ``Request`` and ``PreparedRequest`` always start with a ``response`` entry
+    (usually an empty list), which must not hide hooks configured on the
+    session.  Staged response hooks are merged independently from the final
+    ``response`` hook.
     """
-    if session_hooks is None or session_hooks.get("response") == []:
-        return request_hooks
-
-    if request_hooks is None or request_hooks.get("response") == []:
+    if request_hooks is None:
         return session_hooks
 
-    return merge_setting(request_hooks, session_hooks, dict_class)
+    if session_hooks is None:
+        return request_hooks
+
+    request_effective = {event: value for event, value in request_hooks.items() if value}
+    session_effective = {event: value for event, value in session_hooks.items() if value}
+
+    if not request_effective:
+        return session_hooks
+
+    if not session_effective:
+        return request_hooks
+
+    merged = dict_class(to_key_val_list(session_hooks))
+    merged.update(request_effective)
+    return merged
+
+
+def _close_response(response: Response) -> None:
+    """Close a response, tolerating minimal response objects from adapters."""
+    close = getattr(response, "close", None)
+    if close is not None:
+        try:
+            close()
+        except AttributeError:
+            pass
 
 
 class SessionRedirectMixin:
@@ -219,7 +250,7 @@ class SessionRedirectMixin:
                 )
 
             # Release the connection back into the pool.
-            resp.close()
+            _close_response(resp)
 
             # Handle redirection without scheme (see: RFC 1808 Section 4)
             if url.startswith("//"):
@@ -297,6 +328,7 @@ class SessionRedirectMixin:
                     cert=cert,
                     proxies=proxies,
                     allow_redirects=False,
+                    _skip_final_hooks=True,
                     **adapter_kwargs,
                 )
 
@@ -507,6 +539,39 @@ class Session(SessionRedirectMixin):
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+    def register_hook(
+        self, event: str, hook: Iterable[_t.HookType] | _t.HookType
+    ) -> None:
+        """Register a hook on this session."""
+        if event not in self.hooks and event not in KNOWN_HOOKS:
+            raise ValueError(f'Unsupported event specified, with event name "{event}"')
+
+        hook_list = self.hooks.setdefault(event, [])
+        if isinstance(hook, Callable):
+            hook_list.append(hook)
+        elif hasattr(hook, "__iter__"):
+            hook_list.extend(h for h in hook if isinstance(h, Callable))
+
+    def register_response_hook(
+        self,
+        hook: Iterable[_t.HookType] | _t.HookType,
+        *,
+        before_redirect: bool = False,
+        stage: str | None = None,
+    ) -> None:
+        """Register a session response hook for an explicit phase."""
+        self.register_hook(
+            response_hook_event(before_redirect=before_redirect, stage=stage), hook
+        )
+
+    def deregister_hook(self, event: str, hook: _t.HookType) -> bool:
+        """Deregister a previously registered session hook."""
+        try:
+            self.hooks[event].remove(hook)
+            return True
+        except (KeyError, ValueError):
+            return False
 
     def prepare_request(self, request: Request) -> PreparedRequest:
         """Constructs a :class:`PreparedRequest <PreparedRequest>` for
@@ -771,6 +836,7 @@ class Session(SessionRedirectMixin):
 
         # Set up variables needed for resolve_redirects and dispatching of hooks
         allow_redirects = kwargs.pop("allow_redirects", True)
+        skip_final_hooks = kwargs.pop("_skip_final_hooks", False)
         stream = kwargs.get("stream")
         hooks = request.hooks
 
@@ -786,9 +852,14 @@ class Session(SessionRedirectMixin):
         # Total elapsed time of the request (approximately)
         elapsed = preferred_clock() - start
         r.elapsed = timedelta(seconds=elapsed)
+        if getattr(r, "request", None) is None:
+            r.request = request
+        if getattr(r, "url", None) is None:
+            r.url = request.url
 
-        # Response manipulation hooks
-        r = dispatch_hook("response", hooks, r, **kwargs)
+        # Hooks that can turn a redirecting response into the final result run
+        # before resolve_redirects makes the redirect decision.
+        r = dispatch_pre_redirect_hooks(hooks, r, **kwargs)
 
         # Persist cookies
         if r.history:
@@ -813,6 +884,11 @@ class Session(SessionRedirectMixin):
             # Get the last request made
             r = history.pop()
             r.history = history
+
+        # Final response hooks run once, and only after redirect resolution has
+        # selected the response that will be returned to the caller.
+        if not skip_final_hooks:
+            r = dispatch_final_response_hooks(hooks, r, **kwargs)
 
         # If redirects aren't being followed, store the response on the Request for Response.next().
         if not allow_redirects:

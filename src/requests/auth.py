@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Final, cast, overload
 from ._internal_utils import to_native_string
 from .compat import basestring, str, urlparse
 from .cookies import extract_cookies_to_jar
+from .hooks import PRE_REDIRECT_HOOKS
 from .utils import parse_dict_header
 
 if TYPE_CHECKING:
@@ -336,8 +337,8 @@ class HTTPDigestAuth(AuthBase):
             # file position of the previous body. Ensure it's set to
             # None.
             self._thread_local.pos = None
-        r.register_hook("response", self.handle_401)
-        r.register_hook("response", self.handle_redirect)
+        r.register_hook(PRE_REDIRECT_HOOKS[0], self.handle_401)
+        r.register_hook(PRE_REDIRECT_HOOKS[0], self.handle_redirect)
         self._thread_local.num_401_calls = 1
 
         return r

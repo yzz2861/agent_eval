@@ -66,7 +66,7 @@ from .exceptions import (
 )
 from .exceptions import JSONDecodeError as RequestsJSONDecodeError
 from .exceptions import SSLError as RequestsSSLError
-from .hooks import default_hooks
+from .hooks import KNOWN_HOOKS, default_hooks, response_hook_event
 from .status_codes import codes
 from .structures import CaseInsensitiveDict
 from .utils import (
@@ -259,15 +259,32 @@ class RequestHooksMixin:
     ) -> None:
         """Properly register a hook."""
 
-        if event not in self.hooks:
+        if event not in self.hooks and event not in KNOWN_HOOKS:
             raise ValueError(f'Unsupported event specified, with event name "{event}"')
 
+        hook_list = self.hooks.setdefault(event, [])
         if isinstance(hook, Callable):
-            self.hooks[event].append(hook)
+            hook_list.append(hook)
         elif hasattr(hook, "__iter__"):
-            self.hooks[event].extend(
+            hook_list.extend(
                 h for h in hook if isinstance(h, Callable)
             )  # defensive runtime filter
+
+    def register_response_hook(
+        self,
+        hook: Iterable[_t.HookType] | _t.HookType,
+        *,
+        before_redirect: bool = False,
+        stage: str | None = None,
+    ) -> None:
+        """Register a response hook for an explicit phase.
+
+        By default the hook runs once on the final response.  Passing
+        ``before_redirect=True`` (or ``stage="pre_redirect"``) runs it before
+        Requests decides whether to follow a redirect.
+        """
+        event = response_hook_event(before_redirect=before_redirect, stage=stage)
+        self.register_hook(event, hook)
 
     def deregister_hook(self, event: str, hook: _t.HookType) -> bool:
         """Deregister a previously registered hook.
