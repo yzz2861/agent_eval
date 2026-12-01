@@ -498,7 +498,7 @@ class Route:
     def call(self):
         """ The route callback with all plugins applied. This property is
             created on demand and then cached to speed up subsequent requests."""
-        return self._make_callback()
+        return self._make_callback(self.app._plugin_generation)
 
     def reset(self):
         """ Forget any cached values. The next time :attr:`call` is accessed,
@@ -520,7 +520,7 @@ class Route:
             if name: unique.add(name)
             yield p
 
-    def _make_callback(self):
+    def _make_callback(self, generation=None):
         callback = self.callback
         for plugin in self.all_plugins():
             if hasattr(plugin, 'apply'):
@@ -529,6 +529,22 @@ class Route:
                 callback = plugin(callback)
             if callback is not self.callback:
                 update_wrapper(callback, self.callback)
+        if generation is not None:
+            def generation_wrapper(*args, **kwargs):
+                generation.acquire()
+                try:
+                    result = callback(*args, **kwargs)
+                except BaseException:
+                    generation.release()
+                    raise
+                if hasattr(result, 'close'):
+                    result = _closeiter(result, generation.release)
+                else:
+                    generation.release()
+                return result
+            update_wrapper(generation_wrapper, self.callback)
+            generation_wrapper._bottle_plugin_generation = generation
+            return generation_wrapper
         return callback
 
     def get_undecorated_callback(self):
@@ -574,6 +590,46 @@ class Route:
         return '<%s %s -> %s:%s>' % (
             self.method, self.rule, cb.__module__, getattr(cb, '__name__', '?')
         )
+
+
+class _PluginGeneration:
+    def __init__(self, plugins):
+        self.plugins = list(plugins)
+        self.active_responses = 0
+        self.closed = False
+        self.retired = False
+
+    def acquire(self):
+        self.active_responses += 1
+
+    def release(self):
+        if self.closed:
+            return
+        self.active_responses -= 1
+        if self.retired and self.active_responses == 0:
+            self.close()
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        for plugin in reversed(self.plugins):
+            if hasattr(plugin, 'close'):
+                plugin.close()
+
+    def retire(self):
+        self.retired = True
+        if self.active_responses == 0:
+            self.close()
+
+
+def _set_plugin_generation(app, generation):
+    object.__setattr__(app, '_plugin_generation', generation)
+
+
+def _set_plugins(app, plugins):
+    object.__setattr__(app, 'plugins', plugins)
+
 
 ###############################################################################
 # Application Object ###########################################################
@@ -627,6 +683,7 @@ class Bottle:
 
         # Core plugins
         self.plugins = []  # List of installed plugins.
+        self._plugin_generation = _PluginGeneration([])
         self.install(JSONPlugin())
         self.install(TemplatePlugin())
 
@@ -784,6 +841,7 @@ class Bottle:
         if not callable(plugin) and not hasattr(plugin, 'apply'):
             raise TypeError("Plugins must be callable or implement .apply()")
         self.plugins.append(plugin)
+        _set_plugin_generation(self, _PluginGeneration(self.plugins))
         self.reset()
         return plugin
 
@@ -798,9 +856,63 @@ class Bottle:
                or getattr(plugin, 'name', True) == remove:
                 removed.append(plugin)
                 del self.plugins[i]
+        if removed:
+            _set_plugin_generation(self, _PluginGeneration(self.plugins))
+            self.reset()
+            for plugin in removed:
                 if hasattr(plugin, 'close'): plugin.close()
-        if removed: self.reset()
         return removed
+
+    def _restore_plugin_state(self, plugins, generation, callbacks):
+        _set_plugins(self, plugins)
+        _set_plugin_generation(self, generation)
+        for route, callback in zip(self.routes, callbacks):
+            route.reset()
+            if callback is not None:
+                route.call = callback
+
+    def replace_plugins(self, plugins):
+        """ Atomically replace all application plugins.
+
+            Route callbacks are rebuilt before the active plugin set changes.
+            If any route callback cannot be built, the current plugin set stays
+            active. Plugins removed by a successful replacement stay alive
+            until responses using their callbacks are finished or closed.
+        """
+        plugins = makelist(plugins)
+        for plugin in plugins:
+            if not callable(plugin) and not hasattr(plugin, 'apply'):
+                raise TypeError("Plugins must be callable or implement .apply()")
+        generation = _PluginGeneration(plugins)
+        callbacks = []
+        old_plugins = self.plugins
+        old_callbacks = [route.__dict__.get('call') for route in self.routes]
+        try:
+            _set_plugins(self, plugins)
+            for route in self.routes:
+                callbacks.append(route._make_callback(generation))
+        except:  # noqa: E722
+            self._restore_plugin_state(old_plugins, self._plugin_generation,
+                                        old_callbacks)
+            raise
+
+        old_generation = self._plugin_generation
+        try:
+            _set_plugins(self, plugins)
+            _set_plugin_generation(self, generation)
+            for route, callback in zip(self.routes, callbacks):
+                route.reset()
+                route.call = callback
+            for plugin in plugins:
+                if hasattr(plugin, 'setup'):
+                    plugin.setup(self)
+        except:  # noqa: E722
+            self._restore_plugin_state(old_plugins, old_generation,
+                                        old_callbacks)
+            raise
+        self.trigger_hook('app_reset')
+        old_generation.retire()
+        return plugins
 
     def reset(self, route=None):
         """ Reset all routes (force plugins to be re-applied) and clear all
@@ -818,8 +930,7 @@ class Bottle:
 
     def close(self):
         """ Close the application and all installed plugins. """
-        for plugin in self.plugins:
-            if hasattr(plugin, 'close'): plugin.close()
+        self.replace_plugins([])
 
     def run(self, **kwargs):
         """ Calls :func:`run` with the same parameters. """
@@ -2533,7 +2644,13 @@ class _closeiter:
 
     def __init__(self, iterator, close=None):
         self.iterator = iterator
-        self.close_callbacks = makelist(close)
+        if isinstance(iterator, _closeiter):
+            self.close_callbacks = list(iterator.close_callbacks)
+        else:
+            self.close_callbacks = []
+            if hasattr(iterator, 'close'):
+                self.close_callbacks.append(iterator.close)
+        self.close_callbacks.extend(makelist(close))
 
     def __iter__(self):
         return iter(self.iterator)

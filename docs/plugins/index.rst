@@ -71,6 +71,14 @@ You can also :func:`uninstall` a previously installed plugin by name, class or i
 
 Plugins can be installed and also removed at any time, even at runtime while serving requests. They are applied on-demand, that is, as soon as the route is requested for the first time. This enables some neat tricks (e.g. installing slow debugging or profiling plugins only when needed) but should not be overused. Each time the list of plugins changes, the route cache is flushed and all plugins need to be re-applied.
 
+To hand over a running application without interrupting responses that are
+still iterating, use :meth:`Bottle.replace_plugins`. It first builds route
+callbacks for the complete new plugin set. If a single route fails to build,
+the old plugin set and route cache remain active. After a successful swap,
+new requests use the new callbacks, while responses that already selected an
+old callback keep the old plugins alive until their response is finished,
+raises an error and is closed, or its ``close()`` method is called.
+
 .. note::
     The module-level :func:`install` and :func:`uninstall` functions affect the :ref:`default application <default-app>`. To manage plugins for a specific application, use the corresponding methods on a :class:`Bottle` instance.
 

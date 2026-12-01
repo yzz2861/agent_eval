@@ -40,7 +40,7 @@ Any callable that accepts a function and returns a function is a valid plugin. T
 
     .. method:: close(self)
 
-        Called as soon as the plugin is uninstalled or the application is closed (see :meth:`Bottle.uninstall` or :meth:`Bottle.close`). This method is *not* called for plugins that were applied to routes via `apply`, but only for plugins installed to an application.
+        Called as soon as the plugin is uninstalled or the application is closed (see :meth:`Bottle.uninstall` or :meth:`Bottle.close`). With :meth:`Bottle.replace_plugins`, removed plugins stay alive until all responses using their callbacks have finished or been closed. This method is *not* called for plugins that were applied to routes via `apply`, but only for plugins installed to an application.
 
 
 .. _plugin-changelog:

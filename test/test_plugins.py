@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 import unittest
+import wsgiref.util
 from . import tools
 
-from bottle import HTTPResponse, HTTPError, json_dumps
+from bottle import HTTPResponse, HTTPError, json_dumps, tob
 
 
 class MyPlugin(object):
@@ -219,3 +220,211 @@ class TestPluginAPI(tools.ServerTestBase):
         self.assertTrue(getattr(plugin, 'closed', False))
         self.app.close()
         self.assertTrue(getattr(plugin2, 'closed', False))
+
+
+class TestPluginReplacement(tools.ServerTestBase):
+
+    def environ(self, path='/'):
+        env = {}
+        wsgiref.util.setup_testing_defaults(env)
+        env['REQUEST_METHOD'] = 'GET'
+        env['PATH_INFO'] = path
+        env['QUERY_STRING'] = ''
+        return env
+
+    def start_response(self, status, headers, exc_info=None):
+        pass
+
+    def test_streaming_response_keeps_old_plugins_until_closed(self):
+        class VersionPlugin(object):
+            def __init__(self, version):
+                self.version = version
+                self.closed = 0
+
+            def apply(self, callback, route):
+                def wrapper(*args, **kwargs):
+                    result = callback(*args, **kwargs)
+                    if hasattr(result, 'close'):
+                        return ('%s:%s' % (self.version, part) for part in result)
+                    return '%s:%s' % (self.version, result)
+                return wrapper
+
+            def close(self):
+                self.closed += 1
+
+        @self.app.route('/download')
+        def download():
+            yield 'first'
+            yield 'second'
+            yield 'third'
+
+        @self.app.route('/ping')
+        def ping():
+            return 'pong'
+
+        old_plugin = VersionPlugin('old')
+        new_plugin = VersionPlugin('new')
+        self.app.replace_plugins([old_plugin])
+
+        response = self.app(self.environ('/download'), self.start_response)
+        self.assertEqual(tob('old:first'), next(iter(response)))
+
+        self.app.replace_plugins([new_plugin])
+        self.assertFalse(old_plugin.closed)
+
+        new_response = self.app(self.environ('/ping'), self.start_response)
+        self.assertEqual([tob('new:pong')], list(new_response))
+        self.assertFalse(old_plugin.closed)
+
+        self.assertEqual(tob('old:second'), next(iter(response)))
+        response.close()
+        self.assertEqual(1, old_plugin.closed)
+
+    def test_failed_route_build_keeps_old_plugin_set(self):
+        class GoodPlugin(object):
+            def apply(self, callback, route):
+                return callback
+
+        class BadPlugin(object):
+            def apply(self, callback, route):
+                raise RuntimeError('broken wrapper')
+
+        @self.app.route('/download')
+        def download():
+            yield 'data'
+
+        old_plugin = GoodPlugin()
+        self.app.replace_plugins([old_plugin])
+        route = self.app.router.match(self.environ('/download'))[0]
+        old_generation = self.app._plugin_generation
+        cached_callback = route.call
+
+        with self.assertRaises(RuntimeError):
+            self.app.replace_plugins([BadPlugin()])
+
+        self.assertEqual([old_plugin], self.app.plugins)
+        self.assertIs(old_generation, self.app._plugin_generation)
+        self.assertIs(cached_callback, route.call)
+        response = self.app(self.environ('/download'), self.start_response)
+        self.assertEqual([tob('data')], list(response))
+
+    def test_failed_setup_keeps_old_plugin_set(self):
+        class GoodPlugin(object):
+            def apply(self, callback, route):
+                return callback
+
+        class BadSetupPlugin(object):
+            def setup(self, app):
+                raise RuntimeError('broken setup')
+
+            def apply(self, callback, route):
+                return callback
+
+        @self.app.route('/download')
+        def download():
+            yield 'data'
+
+        old_plugin = GoodPlugin()
+        self.app.replace_plugins([old_plugin])
+        route = self.app.router.match(self.environ('/download'))[0]
+        old_generation = self.app._plugin_generation
+        cached_callback = route.call
+
+        with self.assertRaises(RuntimeError):
+            self.app.replace_plugins([BadSetupPlugin()])
+
+        self.assertEqual([old_plugin], self.app.plugins)
+        self.assertIs(old_generation, self.app._plugin_generation)
+        self.assertIs(cached_callback, route.call)
+        response = self.app(self.environ('/download'), self.start_response)
+        self.assertEqual([tob('data')], list(response))
+
+    def test_error_during_iteration_retires_old_plugins(self):
+        class VersionPlugin(object):
+            def __init__(self, version):
+                self.version = version
+                self.closed = 0
+
+            def apply(self, callback, route):
+                def wrapper(*args, **kwargs):
+                    return ('%s:%s' % (self.version, part) for part in callback())
+                return wrapper
+
+            def close(self):
+                self.closed += 1
+
+        @self.app.route('/download')
+        def download():
+            yield 'first'
+            raise RuntimeError('download failed')
+
+        old_plugin = VersionPlugin('old')
+        self.app.replace_plugins([old_plugin])
+        response = self.app(self.environ('/download'), self.start_response)
+        iterator = iter(response)
+        self.assertEqual(tob('old:first'), next(iterator))
+        self.app.replace_plugins([VersionPlugin('new')])
+
+        with self.assertRaises(RuntimeError):
+            next(iterator)
+
+        response.close()
+        self.assertEqual(1, old_plugin.closed)
+
+    def test_application_close_waits_for_streaming_response(self):
+        class VersionPlugin(object):
+            def __init__(self):
+                self.closed = 0
+
+            def apply(self, callback, route):
+                def wrapper(*args, **kwargs):
+                    return ('plugin:%s' % part for part in callback())
+                return wrapper
+
+            def close(self):
+                self.closed += 1
+
+        @self.app.route('/download')
+        def download():
+            yield 'first'
+            yield 'second'
+
+        plugin = VersionPlugin()
+        self.app.replace_plugins([plugin])
+        response = self.app(self.environ('/download'), self.start_response)
+        self.assertEqual(tob('plugin:first'), next(iter(response)))
+
+        self.app.close()
+        self.assertFalse(plugin.closed)
+
+        response.close()
+        self.assertEqual(1, plugin.closed)
+
+    def test_replacement_keeps_skip_and_duplicate_name_priority(self):
+        class NamedPlugin(object):
+            def __init__(self, name, marker):
+                self.name = name
+                self.marker = marker
+
+            def apply(self, callback, route):
+                def wrapper(*args, **kwargs):
+                    return callback(*args, **kwargs) + self.marker
+                return wrapper
+
+        skipped = NamedPlugin('skip', ':skipped')
+        first = NamedPlugin('dup', ':first')
+        second = NamedPlugin('dup', ':second')
+        other = NamedPlugin('other', ':other')
+
+        @self.app.route('/skipped', skip=['skip'])
+        @self.app.route('/priority')
+        def route():
+            return 'body'
+
+        self.app.replace_plugins([skipped, first, second, other])
+
+        skipped_response = self.app(self.environ('/skipped'), self.start_response)
+        priority_response = self.app(self.environ('/priority'), self.start_response)
+        self.assertEqual([tob('body:other:second')], list(skipped_response))
+        self.assertEqual([tob('body:other:second:skipped')],
+                         list(priority_response))
