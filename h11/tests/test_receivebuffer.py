@@ -11,6 +11,7 @@ def test_receivebuffer() -> None:
     assert not b
     assert len(b) == 0
     assert bytes(b) == b""
+    assert b.consumed_offset == 0
 
     b += b"123"
     assert b
@@ -23,12 +24,21 @@ def test_receivebuffer() -> None:
     assert b
     assert len(b) == 1
     assert bytes(b) == b"3"
+    assert b.consumed_offset == 2
 
     assert bytes(b) == b"3"
 
     assert b.maybe_extract_at_most(10) == b"3"
     assert bytes(b) == b""
+    assert b.consumed_offset == 3
 
+    b += b"456"
+    assert b.consumed_offset == 3
+    assert b.maybe_extract_at_most(2) == b"45"
+    assert b.consumed_offset == 5
+
+    assert b.maybe_extract_at_most(10) == b"6"
+    assert b.consumed_offset == 6
     assert b.maybe_extract_at_most(10) is None
     assert not b
 

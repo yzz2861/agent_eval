@@ -1,0 +1,2 @@
+Add optional receive observers that record the absolute half-open byte
+ranges consumed by emitted events and ``PAUSED`` results.

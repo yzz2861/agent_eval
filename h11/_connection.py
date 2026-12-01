@@ -1,5 +1,6 @@
 # This contains the main Connection class. Everything in h11 revolves around
 # this.
+from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
@@ -8,6 +9,7 @@ from typing import (
     List,
     Optional,
     overload,
+    Protocol,
     Tuple,
     Type,
     Union,
@@ -45,7 +47,14 @@ from ._util import (  # Import the internal things we need
 from ._writers import WRITERS, WritersType
 
 # Everything in __all__ gets re-exported as part of the h11 public API.
-__all__ = ["Connection", "NEED_DATA", "PAUSED"]
+__all__ = [
+    "Connection",
+    "NEED_DATA",
+    "PAUSED",
+    "ReceiveObservation",
+    "ReceiveObserver",
+    "RecordingReceiveObserver",
+]
 
 
 class NEED_DATA(Sentinel, metaclass=Sentinel):
@@ -54,6 +63,47 @@ class NEED_DATA(Sentinel, metaclass=Sentinel):
 
 class PAUSED(Sentinel, metaclass=Sentinel):
     pass
+
+
+ObservedReceiveEvent = Union[Event, Type[NEED_DATA], Type[PAUSED]]
+
+
+@dataclass(frozen=True)
+class ReceiveObservation:
+    """An event and the absolute half-open byte range it consumed."""
+
+    event: ObservedReceiveEvent
+    bytes_consumed: Tuple[int, int]
+
+
+class ReceiveObserver(Protocol):
+    """Protocol for objects that observe receive event byte consumption."""
+
+    def record_receive_observation(
+        self,
+        event: ObservedReceiveEvent,
+        bytes_consumed: Tuple[int, int],
+    ) -> None:
+        ...
+
+
+class RecordingReceiveObserver:
+    """A receive observer that stores observations in emission order."""
+
+    def __init__(self) -> None:
+        self.observations: List[ReceiveObservation] = []
+
+    def record_receive_observation(
+        self,
+        event: ObservedReceiveEvent,
+        bytes_consumed: Tuple[int, int],
+    ) -> None:
+        self.observations.append(
+            ReceiveObservation(event=event, bytes_consumed=bytes_consumed)
+        )
+
+
+ReceiveObserverInput = Union[bool, ReceiveObserver]
 
 
 # If we ever have this much buffered without it making a complete parseable
@@ -162,12 +212,17 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        receive_observer:
+            Pass a :class:`ReceiveObserver` to record receive observations,
+            or ``True`` to create a :class:`RecordingReceiveObserver`.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        receive_observer: Optional[ReceiveObserverInput] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
         # State and role tracking
@@ -202,6 +257,15 @@ class Connection:
         # This is pure flow-control and doesn't at all affect the set of legal
         # transitions, so no need to bother ConnectionState with it:
         self.client_is_waiting_for_100_continue = False
+        self.receive_observer: Optional[ReceiveObserver]
+        if receive_observer is True:
+            self.receive_observer = RecordingReceiveObserver()
+        elif receive_observer:
+            self.receive_observer = receive_observer
+        else:
+            self.receive_observer = None
+        self._receive_observer = self.receive_observer
+        self._observation_pending_start: Optional[int] = None
 
     @property
     def states(self) -> Dict[Type[Sentinel], Type[Sentinel]]:
@@ -350,6 +414,23 @@ class Connection:
         if self.their_state != old_states[self.their_role]:
             self._reader = self._get_io_object(self.their_role, event, READERS)
 
+    def _flush_observation_pending(self, end: int) -> Optional[Tuple[int, int]]:
+        if self._observation_pending_start is None:
+            return None
+        bytes_consumed = (self._observation_pending_start, end)
+        self._observation_pending_start = None
+        return bytes_consumed
+
+    def _record_receive_observation(
+        self, event: ObservedReceiveEvent, end: int
+    ) -> None:
+        if self._receive_observer is None:
+            return
+        bytes_consumed = self._flush_observation_pending(end)
+        if bytes_consumed is None:
+            bytes_consumed = (end, end)
+        self._receive_observer.record_receive_observation(event, bytes_consumed)
+
     @property
     def trailing_data(self) -> Tuple[bytes, bool]:
         """Data that has been received, but not yet processed, represented as
@@ -411,13 +492,30 @@ class Connection:
         self,
     ) -> Union[Event, Type[NEED_DATA], Type[PAUSED]]:
         state = self.their_state
+        consumed_before = self._receive_buffer.consumed_offset
         # We don't pause immediately when they enter DONE, because even in
         # DONE state we can still process a ConnectionClosed() event. But
         # if we have data in our buffer, then we definitely aren't getting
         # a ConnectionClosed() immediately and we need to pause.
         if state is DONE and self._receive_buffer:
+            if (
+                self._receive_observer is not None
+                and self._observation_pending_start is None
+            ):
+                self._observation_pending_start = consumed_before
+            self._record_receive_observation(
+                PAUSED, self._receive_buffer.consumed_offset
+            )
             return PAUSED
         if state is MIGHT_SWITCH_PROTOCOL or state is SWITCHED_PROTOCOL:
+            if (
+                self._receive_observer is not None
+                and self._observation_pending_start is None
+            ):
+                self._observation_pending_start = consumed_before
+            self._record_receive_observation(
+                PAUSED, self._receive_buffer.consumed_offset
+            )
             return PAUSED
         assert self._reader is not None
         event = self._reader(self._receive_buffer)
@@ -432,7 +530,18 @@ class Connection:
                 else:
                     event = ConnectionClosed()
         if event is None:
+            if (
+                self._receive_observer is not None
+                and self._observation_pending_start is None
+            ):
+                self._observation_pending_start = consumed_before
             event = NEED_DATA
+        elif self._receive_observer is not None:
+            if self._observation_pending_start is None:
+                self._observation_pending_start = consumed_before
+            self._record_receive_observation(
+                event, self._receive_buffer.consumed_offset
+            )
         return event  # type: ignore[no-any-return]
 
     def next_event(self) -> Union[Event, Type[NEED_DATA], Type[PAUSED]]:

@@ -47,11 +47,13 @@ blank_line_regex = re.compile(b"\n\r?\n", re.MULTILINE)
 class ReceiveBuffer:
     def __init__(self) -> None:
         self._data = bytearray()
+        self._received_offset = 0
         self._next_line_search = 0
         self._multiple_lines_search = 0
 
     def __iadd__(self, byteslike: Union[bytes, bytearray]) -> "ReceiveBuffer":
         self._data += byteslike
+        self._received_offset += len(byteslike)
         return self
 
     def __bool__(self) -> bool:
@@ -59,6 +61,10 @@ class ReceiveBuffer:
 
     def __len__(self) -> int:
         return len(self._data)
+
+    @property
+    def consumed_offset(self) -> int:
+        return self._received_offset - len(self._data)
 
     # for @property unprocessed_data
     def __bytes__(self) -> bytes:

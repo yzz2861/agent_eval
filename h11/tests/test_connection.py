@@ -2,7 +2,14 @@ from typing import Any, cast, Dict, List, Optional, Tuple, Type
 
 import pytest
 
-from .._connection import _body_framing, _keep_alive, Connection, NEED_DATA, PAUSED
+from .._connection import (
+    _body_framing,
+    _keep_alive,
+    Connection,
+    NEED_DATA,
+    PAUSED,
+    RecordingReceiveObserver,
+)
 from .._events import (
     ConnectionClosed,
     Data,
@@ -236,6 +243,298 @@ def test_chunk_boundaries() -> None:
 
     conn.receive_data(b"0\r\n\r\n")
     assert conn.next_event() == EndOfMessage()
+
+
+def test_receive_observer_records_chunk_syntax_and_event_order() -> None:
+    observer = RecordingReceiveObserver()
+    conn = Connection(our_role=SERVER, receive_observer=observer)
+
+    request = (
+        b"POST / HTTP/1.1\r\n"
+        b"Host: example.com\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"\r\n"
+    )
+    conn.receive_data(request)
+    assert conn.next_event() == Request(
+        method="POST",
+        target="/",
+        headers=[("Host", "example.com"), ("Transfer-Encoding", "chunked")],
+    )
+    assert conn.next_event() is NEED_DATA
+
+    conn.receive_data(b"5\r\nhello\r\n")
+    assert conn.next_event() == Data(
+        data=b"hello", chunk_start=True, chunk_end=True
+    )
+
+    conn.receive_data(b"5\r\nhel")
+    assert conn.next_event() == Data(
+        data=b"hel", chunk_start=True, chunk_end=False
+    )
+    conn.receive_data(b"l")
+    assert conn.next_event() == Data(
+        data=b"l", chunk_start=False, chunk_end=False
+    )
+    conn.receive_data(b"o\r\n")
+    assert conn.next_event() == Data(
+        data=b"o", chunk_start=False, chunk_end=True
+    )
+
+    conn.receive_data(b"5\r\nhello")
+    assert conn.next_event() == Data(
+        data=b"hello", chunk_start=True, chunk_end=True
+    )
+    conn.receive_data(b"\r\n")
+    assert conn.next_event() is NEED_DATA
+    conn.receive_data(b"0\r\nx: y\r\n\r\n")
+    assert conn.next_event() == EndOfMessage(headers=[("x", "y")])
+
+    assert [observation.event for observation in observer.observations] == [
+        Request(
+            method="POST",
+            target="/",
+            headers=[("Host", "example.com"), ("Transfer-Encoding", "chunked")],
+        ),
+        Data(data=b"hello", chunk_start=True, chunk_end=True),
+        Data(data=b"hel", chunk_start=True, chunk_end=False),
+        Data(data=b"l", chunk_start=False, chunk_end=False),
+        Data(data=b"o", chunk_start=False, chunk_end=True),
+        Data(data=b"hello", chunk_start=True, chunk_end=True),
+        EndOfMessage(headers=[("x", "y")]),
+    ]
+    assert [
+        observation.bytes_consumed for observation in observer.observations
+    ] == [
+        (0, len(request)),
+        (len(request), len(request) + 8),
+        (len(request) + 8, len(request) + 16),
+        (len(request) + 16, len(request) + 17),
+        (len(request) + 17, len(request) + 18),
+        (len(request) + 18, len(request) + 28),
+        (len(request) + 28, len(request) + 41),
+    ]
+
+
+def test_receive_observer_records_empty_events_and_paused_tail() -> None:
+    observer = RecordingReceiveObserver()
+    conn = Connection(CLIENT, receive_observer=observer)
+
+    conn.receive_data(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+    response = conn.next_event()
+    end_of_message = conn.next_event()
+
+    assert type(response) is Response
+    assert end_of_message == EndOfMessage()
+    assert [observation.event for observation in observer.observations] == [
+        response,
+        end_of_message,
+    ]
+    assert observer.observations[0].bytes_consumed == (0, 46)
+    assert observer.observations[1].bytes_consumed == (46, 46)
+
+    conn.receive_data(b"extra")
+    assert conn.next_event() is PAUSED
+    assert observer.observations[-1].event is PAUSED
+    assert observer.observations[-1].bytes_consumed == (46, 46)
+    assert conn.trailing_data == (b"extra", False)
+
+    conn.receive_data(b" data")
+    assert conn.next_event() is PAUSED
+    assert observer.observations[-1].event is PAUSED
+    assert observer.observations[-1].bytes_consumed == (46, 46)
+    assert conn.trailing_data == (b"extra data", False)
+
+
+def test_receive_observer_records_connection_closed_without_bytes() -> None:
+    observer = RecordingReceiveObserver()
+    conn = Connection(CLIENT, receive_observer=observer)
+    conn.receive_data(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+    assert type(conn.next_event()) is Response
+    assert conn.next_event() == EndOfMessage()
+
+    conn.receive_data(b"")
+    assert conn.next_event() == ConnectionClosed()
+
+    assert observer.observations[-1].event == ConnectionClosed()
+    assert observer.observations[-1].bytes_consumed == (46, 46)
+
+
+def test_receive_observer_accepts_custom_callable_object() -> None:
+    class CustomObserver:
+        def __init__(self) -> None:
+            self.records = []
+
+        def record_receive_observation(
+            self, event: object, bytes_consumed: Tuple[int, int]
+        ) -> None:
+            self.records.append((event, bytes_consumed))
+
+    observer = CustomObserver()
+    conn = Connection(CLIENT, receive_observer=observer)
+    conn.receive_data(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+    response = conn.next_event()
+    end_of_message = conn.next_event()
+
+    assert observer.records == [
+        (response, (0, 46)),
+        (end_of_message, (46, 46)),
+    ]
+
+
+def test_receive_observer_can_be_enabled_with_true() -> None:
+    conn = Connection(CLIENT, receive_observer=True)
+    assert isinstance(conn.receive_observer, RecordingReceiveObserver)
+
+    conn.receive_data(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+    assert type(conn.next_event()) is Response
+    assert conn.next_event() == EndOfMessage()
+
+    assert [
+        observation.bytes_consumed
+        for observation in cast(
+            RecordingReceiveObserver, conn.receive_observer
+        ).observations
+    ] == [(0, 46), (46, 46)]
+
+
+def test_receive_observer_records_protocol_switch_tail() -> None:
+    observer = RecordingReceiveObserver()
+    conn = Connection(SERVER, receive_observer=observer)
+    conn.receive_data(
+        b"GET / HTTP/1.1\r\n"
+        b"Host: example.com\r\n"
+        b"Connection: upgrade\r\n"
+        b"Upgrade: test\r\n"
+        b"\r\n"
+    )
+    request = conn.next_event()
+    end_of_message = conn.next_event()
+    assert type(request) is Request
+    assert end_of_message == EndOfMessage()
+
+    assert conn.next_event() is PAUSED
+    conn.receive_data(b"raw")
+    assert conn.next_event() is PAUSED
+    conn.receive_data(b" bytes")
+    assert conn.next_event() is PAUSED
+
+    paused_observations = [
+        observation
+        for observation in observer.observations
+        if observation.event is PAUSED
+    ]
+    assert [observation.bytes_consumed for observation in paused_observations] == [
+        (73, 73),
+        (73, 73),
+        (73, 73),
+    ]
+    assert conn.trailing_data == (b"raw bytes", False)
+
+
+def test_receive_observer_continues_ranges_after_pipeline_pause() -> None:
+    observer = RecordingReceiveObserver()
+    conn = Connection(SERVER, receive_observer=observer)
+    first_request = (
+        b"GET /1 HTTP/1.1\r\n"
+        b"Host: a.com\r\n"
+        b"Content-Length: 5\r\n"
+        b"\r\n"
+        b"12345"
+    )
+    second_request = b"GET /2 HTTP/1.1\r\nHost: a.com\r\n\r\n"
+    conn.receive_data(first_request + second_request)
+
+    assert type(conn.next_event()) is Request
+    assert type(conn.next_event()) is Data
+    assert conn.next_event() == EndOfMessage()
+    assert conn.next_event() is PAUSED
+    assert observer.observations[-1].bytes_consumed == (56, 56)
+
+    conn.send(Response(status_code=200, headers=[]))
+    conn.send(EndOfMessage())
+    conn.start_next_cycle()
+
+    assert type(conn.next_event()) is Request
+    assert conn.next_event() == EndOfMessage()
+    assert observer.observations[-2].bytes_consumed == (56, 88)
+    assert observer.observations[-1].bytes_consumed == (88, 88)
+
+
+def test_receive_observer_combines_bytes_from_incomplete_event() -> None:
+    observer = RecordingReceiveObserver()
+    conn = Connection(CLIENT, receive_observer=observer)
+
+    chunks = [
+        b"HTTP/1.1 200",
+        b" OK\r\n",
+        b"Content-Length: 0",
+        b"\r\n\r\n",
+    ]
+    for chunk in chunks[:-1]:
+        conn.receive_data(chunk)
+        assert conn.next_event() is NEED_DATA
+
+    conn.receive_data(chunks[-1])
+    assert type(conn.next_event()) is Response
+    assert conn.next_event() == EndOfMessage()
+    assert [
+        observation.bytes_consumed for observation in observer.observations
+    ] == [(0, 38), (38, 38)]
+
+
+def test_receive_observer_semantic_ranges_are_independent_of_receive_splits() -> None:
+    response = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Length: 10\r\n"
+        b"\r\n"
+        b"0123456789"
+    )
+    receive_splits = [
+        [response],
+        [response[:10], response[10:40], response[40:]],
+        [response[:1], response[1:50], response[50:]],
+    ]
+
+    observed_ranges = []
+    for chunks in receive_splits:
+        observer = RecordingReceiveObserver()
+        conn = Connection(CLIENT, receive_observer=observer)
+        for chunk in chunks:
+            conn.receive_data(chunk)
+            while conn.trailing_data[0]:
+                event = conn.next_event()
+                if event in (NEED_DATA, PAUSED):
+                    break
+        if type(observer.observations[-1].event) is not EndOfMessage:
+            assert conn.next_event() == EndOfMessage()
+        ranges_by_type = {}
+        for observation in observer.observations:
+            event_type = type(observation.event)
+            if event_type is Data:
+                current = ranges_by_type.setdefault(
+                    event_type,
+                    [
+                        observation.bytes_consumed[0],
+                        observation.bytes_consumed[1],
+                    ],
+                )
+                current[1] = observation.bytes_consumed[1]
+            else:
+                ranges_by_type[event_type] = observation.bytes_consumed
+        observed_ranges.append(
+            [
+                ranges_by_type[Response],
+                tuple(ranges_by_type[Data]),
+                ranges_by_type[EndOfMessage],
+            ]
+        )
+
+    assert observed_ranges == [
+        [(0, 39), (39, 49), (49, 49)],
+        [(0, 39), (39, 49), (49, 49)],
+        [(0, 39), (39, 49), (49, 49)],
+    ]
 
 
 def test_client_talking_to_http10_server() -> None:

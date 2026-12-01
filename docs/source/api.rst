@@ -413,6 +413,7 @@ The Connection object
    .. autoattribute:: states
    .. autoattribute:: our_state
    .. autoattribute:: their_state
+   .. autoattribute:: receive_observer
 
    .. attribute:: their_http_version
 
@@ -444,6 +445,16 @@ The Connection object
       :attr:`client_is_waiting_for_100_continue`.
 
    .. autoattribute:: trailing_data
+
+.. autoclass:: ReceiveObservation()
+
+.. autoclass:: ReceiveObserver
+
+.. autoclass:: RecordingReceiveObserver()
+
+Pass ``receive_observer=True`` when constructing a :class:`Connection` to
+automatically create a :class:`RecordingReceiveObserver`, or pass any object
+implementing :class:`ReceiveObserver`.
 
 
 .. _error-handling:
