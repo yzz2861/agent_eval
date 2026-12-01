@@ -1763,6 +1763,36 @@ on the content table, which perform them at exactly the right time:
      INSERT INTO blogindex(rowid, content) VALUES (new.id, new.content);
    END;
 
+Peewee can create these triggers and populate the index for you.  This works
+against an existing content table, including one that already contains rows:
+
+.. code-block:: python
+
+   BlogIndex.install()
+
+``install()`` creates the external-content index if necessary, installs the
+three maintenance triggers, and rebuilds the index from the content table.  It
+is idempotent, so it is safe to call on every application start.  The whole
+operation runs in a transaction: if it fails, the index and triggers are rolled
+back and the operation can be retried.
+
+The trigger names are derived from the index table name (for example,
+``blogindex_ai``, ``blogindex_ad`` and ``blogindex_au``).  More than one index
+may be attached to the same content table; each has its own triggers.  If an
+object with one of those names already exists with a different definition, or
+an unmanaged trigger already writes to the same index, ``install()`` raises an
+error and leaves the object untouched.  This prevents a hand-written trigger
+from being duplicated or silently replaced.  Call ``install()`` again after
+resolving the conflict.
+
+To remove the triggers and the index table, call ``uninstall()``.  Pass
+``drop_table=False`` to remove only the triggers.  ``uninstall()`` likewise
+refuses to remove objects whose definitions it cannot confirm:
+
+.. code-block:: python
+
+   BlogIndex.uninstall()
+
 .. warning::
    With SQLite's default ``recursive_triggers=off``, ``INSERT OR REPLACE``
    will not fire the delete trigger, which leaves stale rows in the index. If
@@ -2154,6 +2184,32 @@ Using both:
 
       Discard and rebuild the search index from its content. Not valid for
       contentless tables, which have no content to rebuild from.
+
+   .. classmethod:: install(rebuild=None)
+
+      :param rebuild: ``True`` to always rebuild, ``False`` to skip, or
+          ``None`` (default) to rebuild unless the index and all of its
+          triggers were already installed.
+
+      Create the external-content index if necessary, install triggers that
+      keep it synchronized with the content table, and backfill it from that
+      table. This method is only valid when ``Meta.options['content']`` names
+      an external content table.
+
+      Installation is transactional and idempotent, so it is safe to call on
+      every application start. Multiple indexes may be managed for the same
+      content table. Existing objects with the expected names are reused only
+      when their definitions match; an unmanaged trigger that also writes to
+      this index, or an object with a conflicting definition, raises an error
+      and is left unchanged.
+
+   .. classmethod:: uninstall(drop_table=True)
+
+      :param bool drop_table: Also drop the FTS5 index table.
+
+      Remove the triggers installed by :meth:`install`, and by default the
+      index table as well. Objects whose ownership or definition cannot be
+      confirmed are left untouched and cause an error to be raised.
 
    .. classmethod:: optimize()
 
@@ -2638,4 +2694,3 @@ Available functions
    SequenceMatcher's algorithm.
 
    .. note:: Only available if you compiled the ``_sqlite_udf`` extension.
-

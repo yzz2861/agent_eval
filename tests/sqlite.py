@@ -1,6 +1,8 @@
 from decimal import Decimal as D
 import datetime
 import json
+import os
+import tempfile
 
 from peewee import *
 from playhouse.sqlite_ext import *
@@ -1728,3 +1730,161 @@ class TestISODateTimeField(ModelTestCase):
 
         query = DT.select().where(DT.iso >= '2026-01-01')
         self.assertEqual([d.key for d in query], ['k2'])
+
+
+@skip_unless(FTS5Model.fts5_installed(), 'requires fts5')
+class TestFTS5Install(BaseTestCase):
+    def setUp(self):
+        super(TestFTS5Install, self).setUp()
+        fd, path = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        os.unlink(path)
+        self.path = path
+        self.database = SqliteDatabase(path, timeout=5)
+
+    def tearDown(self):
+        if not self.database.is_closed():
+            self.database.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+        super(TestFTS5Install, self).tearDown()
+
+    def _notes(self, db):
+        class Note(Model):
+            body = TextField()
+            class Meta:
+                database = db
+                table_name = 'install_note'
+        return Note
+
+    def _index(self, db, model, name='install_note_index'):
+        content_rowid = (model.id if isinstance(model, type) else 'id')
+        class NoteIndex(FTS5Model):
+            body = SearchField()
+            class Meta:
+                database = db
+                table_name = name
+                options = {
+                    'content': model,
+                    'content_rowid': content_rowid}
+        return NoteIndex
+
+    def _search_ids(self, database, index, term):
+        if database.is_closed():
+            with database.connection_context():
+                return sorted(r.rowid for r in index.search(term))
+        else:
+            return sorted(r.rowid for r in index.search(term))
+
+    def test_backfill_and_live_updates_from_second_connection(self):
+        writer = self.database
+        reader = SqliteDatabase(self.path, timeout=5)
+        Note = self._notes(writer)
+        Index = self._index(writer, Note)
+        ReadIndex = self._index(reader, 'install_note')
+
+        writer.create_tables([Note])
+        ids = [Note.create(body='legacy needle %s' % i).id
+               for i in range(5)]
+        Index.install()
+        self.assertEqual(self._search_ids(reader, ReadIndex, 'legacy'), ids)
+
+        with writer.atomic():
+            writer.execute_sql(
+                "INSERT INTO install_note(body) VALUES ('fresh peach')")
+            fresh_id = writer.execute_sql(
+                'SELECT last_insert_rowid()').fetchone()[0]
+            writer.execute_sql(
+                "UPDATE install_note SET id = 20, body = 'modern plum' "
+                "WHERE id = %s" % ids[1])
+            writer.execute_sql('DELETE FROM install_note WHERE id = %s' %
+                               ids[0])
+
+        self.assertEqual(self._search_ids(reader, ReadIndex, 'legacy'),
+                         ids[2:])
+        self.assertEqual(self._search_ids(reader, ReadIndex, 'fresh'),
+                         [fresh_id])
+        self.assertEqual(self._search_ids(reader, ReadIndex, 'peach'),
+                         [fresh_id])
+        self.assertEqual(self._search_ids(reader, ReadIndex, 'modern'), [20])
+        self.assertEqual(self._search_ids(reader, ReadIndex, 'needle'),
+                         ids[2:])
+        Index.integrity_check(rank=1)
+        reader.close()
+
+    def test_two_indexes_uninstall_one(self):
+        db = self.database
+        class Note(Model):
+            body = TextField()
+            title = TextField()
+            class Meta:
+                database = db
+                table_name = 'multi_note'
+
+        class BodyIndex(FTS5Model):
+            body = SearchField()
+            class Meta:
+                database = db
+                table_name = 'multi_body_index'
+                options = {'content': Note, 'content_rowid': Note.id}
+
+        class TitleIndex(FTS5Model):
+            title = SearchField()
+            class Meta:
+                database = db
+                table_name = 'multi_title_index'
+                options = {'content': Note, 'content_rowid': Note.id}
+
+        db.create_tables([Note])
+        BodyIndex.install()
+        TitleIndex.install()
+        note = Note.create(body='alpha', title='bravo')
+        self.assertEqual(self._search_ids(db, BodyIndex, 'alpha'), [note.id])
+        self.assertEqual(self._search_ids(db, TitleIndex, 'bravo'), [note.id])
+
+        BodyIndex.uninstall()
+        db.execute_sql("UPDATE multi_note SET body = 'charlie', "
+                       "title = 'delta' WHERE id = %s" % note.id)
+        self.assertEqual(self._search_ids(db, TitleIndex, 'delta'), [note.id])
+        self.assertEqual(self._search_ids(db, TitleIndex, 'bravo'), [])
+
+        triggers = [r[0] for r in db.execute_sql(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' "
+            'ORDER BY name')]
+        self.assertEqual(triggers, ['multi_title_index_ad',
+                                    'multi_title_index_ai',
+                                    'multi_title_index_au'])
+
+    def test_savepoint_rollback_and_conflict(self):
+        db = self.database
+        Note = self._notes(db)
+        Index = self._index(db, Note)
+        db.create_tables([Note])
+        Index.install()
+        note = Note.create(body='alpha')
+
+        with db.atomic():
+            try:
+                with db.savepoint():
+                    Note.update(body='beta').where(
+                        Note.id == note.id).execute()
+                    self.assertEqual(self._search_ids(db, Index, 'beta'),
+                                     [note.id])
+                    raise ValueError('rollback')
+            except ValueError:
+                pass
+        self.assertEqual(self._search_ids(db, Index, 'alpha'), [note.id])
+        self.assertEqual(self._search_ids(db, Index, 'beta'), [])
+
+        # A conflicting manually-authored trigger is reported and preserved.
+        db.execute_sql('DROP TRIGGER install_note_index_ai')
+        db.execute_sql(
+            'CREATE TRIGGER install_note_index_ai AFTER INSERT ON '
+            'install_note BEGIN SELECT 1; END')
+        self.assertRaises(ValueError, Index.install)
+        row = db.execute_sql(
+            "SELECT sql FROM sqlite_master WHERE name = "
+            "'install_note_index_ai'").fetchone()
+        self.assertIn('SELECT 1', row[0])

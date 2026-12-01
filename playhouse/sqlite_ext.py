@@ -633,6 +633,12 @@ class FTS5Model(BaseFTSModel):
         'pk': 'FTS5 models must use the default `rowid` primary key',
     }
 
+    # Trigger suffixes for an external-content index.  The full trigger name
+    # is the index table name plus one of these suffixes.  Including the index
+    # name means that multiple indexes can be attached to one content table
+    # without their maintenance triggers colliding.
+    _trigger_suffixes = ('ai', 'ad', 'au')
+
     @classmethod
     def validate_model(cls):
         # Perform FTS5-specific validation and options post-processing.
@@ -665,6 +671,332 @@ class FTS5Model(BaseFTSModel):
             tmp_db.close()
 
         return True
+
+    @classmethod
+    def _quote(cls, name):
+        return '"%s"' % str(name).replace('"', '""')
+
+    @classmethod
+    def _quote_qualified(cls, name, schema=None):
+        if schema:
+            return '%s.%s' % (cls._quote(schema), cls._quote(name))
+        return cls._quote(name)
+
+    @classmethod
+    def _normalize_sql(cls, sql):
+        if not sql:
+            return ''
+        sql = sql.strip().rstrip(';')
+        sql = re.sub(r'\s+', ' ', sql)
+        # SQLite accepts several quoting styles and treats keywords and
+        # identifiers case-insensitively.  Normalize those differences so an
+        # object created by us is still recognized after it has round-tripped
+        # through sqlite_master.
+        sql = sql.replace('`', '"')
+        sql = sql.replace('[', '"').replace(']', '"')
+        sql = sql.replace("'", '"')
+        sql = re.sub(r'\bIF\s+NOT\s+EXISTS\s+', '', sql, flags=re.I)
+        # Identifier quoting and insignificant whitespace around punctuation
+        # are not part of the definition.
+        sql = sql.replace('"', '')
+        sql = re.sub(r'\s*([(),=])\s*', r'\1', sql)
+        return sql.lower().rstrip(';')
+
+    @classmethod
+    def _db(cls):
+        db = cls._meta.database
+        if db is None:
+            raise ImproperlyConfigured('database attribute does not appear to '
+                                       'be set on the model: %s' % cls)
+        return db
+
+    @classmethod
+    def _schema_master(cls, schema=None):
+        return cls._quote_qualified('sqlite_master', schema)
+
+    @classmethod
+    def _get_schema_object(cls, name, object_type=None, schema=None):
+        sql = ('SELECT type, name, tbl_name, sql FROM %s '
+               'WHERE name = ? COLLATE NOCASE' % cls._schema_master(schema))
+        params = [name]
+        if object_type is not None:
+            sql += ' AND type = ?'
+            params.append(object_type)
+        return cls._db().execute_sql(sql, params).fetchone()
+
+    @classmethod
+    def _get_content_triggers(cls, content_table, content_schema=None):
+        sql = ('SELECT type, name, tbl_name, sql FROM %s '
+               'WHERE type = ? AND tbl_name = ? COLLATE NOCASE '
+               'ORDER BY name' %
+               cls._quote_qualified('sqlite_master', content_schema))
+        return cls._db().execute_sql(sql, ['trigger', content_table])
+
+    @classmethod
+    def _sql_references_table(cls, sql, table_name):
+        norm = cls._normalize_sql(sql)
+        table = str(table_name).lower()
+        escaped = re.escape(table)
+        pattern = (r'\b(?:insert\s+into|replace\s+into|update|delete\s+from)'
+                   r'\s+(?:"%s"|`%s`|\[%s\]|%s)(?![\w$])' %
+                   (escaped, escaped, escaped, escaped))
+        return re.search(pattern, norm) is not None
+
+    @classmethod
+    def _external_content(cls):
+        options = cls._meta.options or {}
+        content = options.get('content')
+        if content is None:
+            raise ImproperlyConfigured(
+                '%s does not specify an external content table. Set '
+                'Meta.options["content"] to a Model or table name.' % cls)
+        if isinstance(content, str):
+            if not content:
+                raise ImproperlyConfigured(
+                    '%s uses a contentless FTS5 table; install() requires '
+                    'an external content table.' % cls)
+            content_table = content
+            content_schema = None
+        elif isinstance(content, type) and issubclass(content, Model):
+            content_table = content._meta.table_name
+            content_schema = content._meta.schema
+        elif isinstance(content, Field):
+            raise ImproperlyConfigured(
+                'Meta.options["content"] for %s must be a Model, a table '
+                'name, or the empty string for a contentless table.' % cls)
+        else:
+            content_table = str(content)
+            content_schema = None
+
+        content_rowid = options.get('content_rowid')
+        if content_rowid is None:
+            content_rowid = 'rowid'
+        elif isinstance(content_rowid, Field):
+            content_rowid = content_rowid.column_name or content_rowid.name
+        else:
+            content_rowid = str(content_rowid)
+
+        return content_table, content_rowid, content_schema
+
+    @classmethod
+    def _validate_content_table(cls, content_table, content_rowid,
+                                content_schema=None):
+        row = cls._get_schema_object(content_table, schema=content_schema)
+        if row is None:
+            raise ValueError(
+                'Cannot install FTS5 index %s: content table %s does not '
+                'exist.' % (cls._meta.table_name, content_table))
+        if row[0] != 'table':
+            raise ValueError(
+                'Cannot install FTS5 index %s: content object %s is a %s, '
+                'not a table. Maintenance triggers can only be installed on '
+                'a table.' % (cls._meta.table_name, content_table, row[0]))
+
+        if content_schema:
+            pragma = 'PRAGMA %s.table_info(%s)' % (
+                cls._quote(content_schema), cls._quote(content_table))
+        else:
+            pragma = 'PRAGMA table_info(%s)' % cls._quote(content_table)
+        columns = set(row[1].lower() for row in
+                      cls._db().execute_sql(pragma).fetchall())
+        missing = []
+        for field in cls._meta.sorted_fields:
+            if not isinstance(field, SearchField):
+                continue
+            if field.column_name.lower() not in columns:
+                missing.append(field.column_name)
+        if content_rowid != 'rowid' and content_rowid.lower() not in columns:
+            missing.append(content_rowid)
+        if missing:
+            raise ValueError(
+                'Cannot install FTS5 index %s: content table %s is missing '
+                'column(s): %s.' %
+                (cls._meta.table_name, content_table,
+                 ', '.join(sorted(set(missing)))))
+
+    @classmethod
+    def _expected_table_sql(cls):
+        query = cls._schema._create_table(safe=False)
+        return query.query()[0]
+
+    @classmethod
+    def _trigger_sql(cls, content_table, content_rowid,
+                     content_schema=None):
+        index = cls._quote(cls._meta.table_name)
+        content = cls._quote_qualified(content_table, content_schema)
+        fields = [f.column_name for f in cls._meta.sorted_fields
+                  if isinstance(f, SearchField)]
+        columns = [cls._quote(f) for f in fields]
+        insert_columns = ', '.join(['"rowid"'] + columns)
+        insert_values = ', '.join(
+            ['new.%s' % cls._quote(content_rowid)] +
+            ['new.%s' % cls._quote(f) for f in fields])
+        delete_columns = ', '.join([index, '"rowid"'] + columns)
+        delete_values = ', '.join(
+            ["'delete'", 'old.%s' % cls._quote(content_rowid)] +
+            ['old.%s' % cls._quote(f) for f in fields])
+
+        insert = (
+            'CREATE TRIGGER IF NOT EXISTS %s AFTER INSERT ON %s BEGIN '
+            'INSERT INTO %s (%s) VALUES (%s); END' %
+            (cls._quote(cls._trigger_name('ai')), content, index,
+             insert_columns, insert_values))
+        delete = (
+            'CREATE TRIGGER IF NOT EXISTS %s AFTER DELETE ON %s BEGIN '
+            'INSERT INTO %s (%s) VALUES (%s); END' %
+            (cls._quote(cls._trigger_name('ad')), content, index,
+             delete_columns, delete_values))
+        update = (
+            'CREATE TRIGGER IF NOT EXISTS %s AFTER UPDATE ON %s BEGIN '
+            'INSERT INTO %s (%s) VALUES (%s); '
+            'INSERT INTO %s (%s) VALUES (%s); END' %
+            (cls._quote(cls._trigger_name('au')), content, index,
+             delete_columns, delete_values, index, insert_columns,
+             insert_values))
+        return {'ai': insert, 'ad': delete, 'au': update}
+
+    @classmethod
+    def _trigger_name(cls, action):
+        return '%s_%s' % (cls._meta.table_name, action)
+
+    @classmethod
+    def _check_trigger_ownership(cls, expected, content_table,
+                                 content_schema=None, action='install'):
+        expected_by_name = dict(
+            (cls._trigger_name(action), sql)
+            for action, sql in expected.items())
+        content_triggers = cls._get_content_triggers(
+            content_table, content_schema)
+        owned = set()
+
+        for _, name, _, sql in content_triggers:
+            expected_sql = expected_by_name.get(name)
+            if expected_sql is not None:
+                if (not cls._sql_references_table(sql, cls._meta.table_name)
+                        or cls._normalize_sql(sql) !=
+                        cls._normalize_sql(expected_sql)):
+                    raise ValueError(
+                        'Cannot %s FTS5 index %s: trigger %s on content '
+                        'table %s already exists with a different definition. '
+                        'It was left unchanged.' %
+                        (action, cls._meta.table_name, name, content_table))
+                owned.add(name)
+            elif cls._sql_references_table(sql, cls._meta.table_name):
+                raise ValueError(
+                    'Cannot %s FTS5 index %s: trigger %s on content '
+                    'table %s also maintains this index, but is not owned by '
+                    '%s. Remove it explicitly, or use uninstall() only for '
+                    'objects created by install().' %
+                    (action, cls._meta.table_name, name, content_table,
+                     cls.__name__))
+
+        # Trigger names share SQLite's schema namespace with tables and views.
+        # Detect collisions even when the existing trigger is on another table.
+        for action in cls._trigger_suffixes:
+            name = cls._trigger_name(action)
+            row = cls._get_schema_object(name, schema=cls._meta.schema)
+            if row is None:
+                continue
+            if (row[0] != 'trigger' or
+                    row[2].lower() != content_table.lower()):
+                raise ValueError(
+                    'Cannot %s FTS5 index %s: object %s already exists '
+                    'as a %s on %s. It was left unchanged.' %
+                    (action, cls._meta.table_name, name, row[0], row[2]))
+            if name not in owned:
+                raise ValueError(
+                    'Cannot %s FTS5 index %s: trigger %s already exists '
+                    'with a different definition. It was left unchanged.' %
+                    (action, cls._meta.table_name, name))
+        return owned
+
+    @classmethod
+    def install(cls, rebuild=None):
+        """Create and populate an external-content index and its triggers.
+
+        The operation is transactional.  Existing objects bearing our names
+        are reused only when their definitions match exactly; any ambiguous
+        or conflicting object raises without being modified.
+
+        :param rebuild: ``True`` to always rebuild the index from the content
+            table, ``False`` to skip rebuilding, or ``None`` (default) to
+            rebuild unless this index and all of its triggers were already
+            installed.
+        """
+        content_table, content_rowid, content_schema = cls._external_content()
+        expected_table_sql = cls._expected_table_sql()
+        expected_triggers = cls._trigger_sql(
+            content_table, content_rowid, content_schema)
+        db = cls._db()
+
+        with db.atomic():
+            cls._validate_content_table(
+                content_table, content_rowid, content_schema)
+            table_row = cls._get_schema_object(
+                cls._meta.table_name, schema=cls._meta.schema)
+            complete = table_row is not None
+            if table_row is not None:
+                if (table_row[0] != 'table' or
+                        cls._normalize_sql(table_row[3]) !=
+                        cls._normalize_sql(expected_table_sql)):
+                    raise ValueError(
+                        'Cannot install FTS5 index %s: an object with that '
+                        'name already exists with a different definition. '
+                        'It was left unchanged.' % cls._meta.table_name)
+
+            owned = cls._check_trigger_ownership(
+                expected_triggers, content_table, content_schema, 'install')
+            complete = complete and len(owned) == len(expected_triggers)
+
+            if table_row is None:
+                db.execute_sql(expected_table_sql)
+            for action in cls._trigger_suffixes:
+                if action not in owned:
+                    db.execute_sql(expected_triggers[action])
+
+            if rebuild is None:
+                rebuild = not complete
+            if rebuild:
+                cls.rebuild()
+
+    @classmethod
+    def uninstall(cls, drop_table=True):
+        """Remove the maintenance triggers, and optionally the index table.
+
+        Only objects whose definitions match the objects created by
+        :meth:`install` are removed.  A conflicting object, or a trigger not
+        managed by this model, aborts the operation before anything is
+        dropped.
+
+        :param drop_table: Also drop the FTS5 index table (default ``True``).
+        """
+        content_table, content_rowid, content_schema = cls._external_content()
+        expected_table_sql = cls._expected_table_sql()
+        expected_triggers = cls._trigger_sql(
+            content_table, content_rowid, content_schema)
+        db = cls._db()
+
+        with db.atomic():
+            table_row = cls._get_schema_object(
+                cls._meta.table_name, schema=cls._meta.schema)
+            if table_row is not None:
+                if (table_row[0] != 'table' or
+                        cls._normalize_sql(table_row[3]) !=
+                        cls._normalize_sql(expected_table_sql)):
+                    raise ValueError(
+                        'Cannot uninstall FTS5 index %s: an object with that '
+                        'name exists with a different definition. It was left '
+                        'unchanged.' % cls._meta.table_name)
+
+            owned = cls._check_trigger_ownership(
+                expected_triggers, content_table, content_schema, 'uninstall')
+            for action in reversed(cls._trigger_suffixes):
+                name = cls._trigger_name(action)
+                if name in owned:
+                    db.execute_sql('DROP TRIGGER %s' % cls._quote(name))
+            if drop_table and table_row is not None:
+                db.execute_sql('DROP TABLE %s' % cls._quote(
+                    cls._meta.table_name))
 
     @staticmethod
     def validate_query(query):
