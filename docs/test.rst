@@ -58,6 +58,12 @@ appropriately. For example, to post YAML:
         data="a: value\nb: 1\n", content_type="application/yaml"
     )
 
+Pass ``stream_input=True`` to generate a multipart body lazily while the
+application reads it. File streams are not read until their part is reached,
+which allows the application to return after reading only the preceding form
+metadata. Use :meth:`EnvironBuilder.set_multipart_input_stream` with
+``calculate_length=False`` when the content length is unknown.
+
 A shortcut when testing JSON APIs is to pass a dict to ``json`` instead
 of using ``data``. This will automatically call ``json.dumps()`` and
 set the content type to ``application/json``. Additionally, if the
@@ -110,6 +116,10 @@ API
     :member-order: bysource
 
 .. autoclass:: EnvironBuilder
+    :members:
+    :member-order: bysource
+
+.. autoclass:: MultipartInputStream
     :members:
     :member-order: bysource
 

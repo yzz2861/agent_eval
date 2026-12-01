@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import io
 import json
 import mimetypes
 import sys
@@ -136,6 +137,212 @@ def _iter_data(data: t.Mapping[str, t.Any]) -> t.Iterator[tuple[str, t.Any]]:
                 yield key, value
 
 
+class MultipartInputStream(io.RawIOBase):
+    """Read a multipart body without building it all in memory first.
+
+    The encoded bytes are generated only when :meth:`read` is called. File
+    values remain wrapped in their original streams until their part is reached.
+    :attr:`consumed` records encoded bytes read, and :attr:`closed_count`
+    records whether and when this stream was closed. :attr:`close_events`
+    records the consumed byte count at each close.
+    """
+
+    def __init__(
+        self,
+        data: t.Mapping[str, t.Any],
+        boundary: str | None = None,
+        content_length: int | None = None,
+        calculate_length: bool = True,
+    ) -> None:
+        super().__init__()
+        self.data = data
+        self.boundary = (
+            boundary or f"---------------WerkzeugFormPart_{time()}{random()}"
+        )
+        self.closed_count = 0
+        self.close_events: list[int] = []
+        self.bytes_read = 0
+        self._closed_values: set[int] = set()
+        self._buffer = b""
+        self._parts = self._iter_data()
+        self._current_part: t.Iterator[bytes] | None = None
+        self._file_chunk_size = 16384
+        self._finished = False
+
+        if calculate_length and content_length is None:
+            content_length = self._get_content_length()
+
+        self.content_length = content_length
+
+    @property
+    def consumed(self) -> int:
+        """Number of bytes read from this encoded multipart stream."""
+        return self.bytes_read
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, memory: bytearray) -> int:
+        data = self.read(len(memory))
+        memory[: len(data)] = data
+        return len(data)
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self.closed:
+            raise ValueError("read from closed file.")
+
+        if size is None or size < 0:
+            return super().read()
+
+        if size == 0:
+            return b""
+
+        self._file_chunk_size = size
+
+        while len(self._buffer) < size and not self._finished:
+            if self._current_part is None:
+                try:
+                    self._current_part = next(self._parts)
+                except StopIteration:
+                    self._buffer += self._epilogue()
+                    self._finished = True
+                    break
+
+            try:
+                self._buffer += next(self._current_part)
+            except StopIteration:
+                self._current_part = None
+
+        data = self._buffer[:size]
+        self._buffer = self._buffer[size:]
+        self.bytes_read += len(data)
+        return data
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed_count += 1
+            self.close_events.append(self.bytes_read)
+            super().close()
+
+            for _, value in _iter_data(self.data):
+                close = getattr(value, "close", None)
+
+                value_id = id(value)
+
+                if close is not None and value_id not in self._closed_values:
+                    self._closed_values.add(value_id)
+                    value.close()
+
+    def _iter_data(self) -> t.Iterator[t.Iterator[bytes]]:
+        encoder = MultipartEncoder(self.boundary.encode())
+        yield iter((encoder.send_event(Preamble(data=b"")),))
+
+        for key, value in _iter_data(self.data):
+            reader = getattr(value, "read", None)
+            event, encoded_value = self._make_part_event(key, value)
+
+            yield iter((encoder.send_event(event),))
+
+            if reader is None:
+                yield iter(
+                    (encoder.send_event(Data(data=encoded_value, more_data=False)),)
+                )
+                continue
+
+            yield self._iter_file_data(reader, encoder)
+
+    @staticmethod
+    def _make_part_event(key: str, value: t.Any) -> tuple[Field | File, bytes]:
+        reader = getattr(value, "read", None)
+
+        if reader is None:
+            if not isinstance(value, str):
+                value = str(value)
+
+            return Field(name=key, headers=Headers()), value.encode()
+
+        filename = getattr(value, "filename", getattr(value, "name", None))
+        content_type = getattr(value, "content_type", None)
+
+        if content_type is None:
+            content_type = (
+                filename
+                and mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
+
+        headers = value.headers
+        headers.update([("Content-Type", content_type)])
+
+        if filename is None:
+            return Field(name=key, headers=headers), b""
+
+        return File(name=key, filename=filename, headers=headers), b""
+
+    def _iter_file_data(
+        self, reader: t.Callable[[int], bytes], encoder: MultipartEncoder
+    ) -> t.Iterator[bytes]:
+        while True:
+            chunk = reader(self._file_chunk_size)
+
+            if not chunk:
+                yield encoder.send_event(Data(data=chunk, more_data=False))
+                return
+
+            yield encoder.send_event(Data(data=chunk, more_data=True))
+
+    def _epilogue(self) -> bytes:
+        encoder = MultipartEncoder(self.boundary.encode())
+        encoder.state = encoder.state.DATA
+        return encoder.send_event(Epilogue(data=b""))
+
+    def _get_content_length(self) -> int | None:
+        encoder = MultipartEncoder(self.boundary.encode())
+        length = len(encoder.send_event(Preamble(data=b"")))
+
+        for key, value in _iter_data(self.data):
+            reader = getattr(value, "read", None)
+            event, encoded_value = self._make_part_event(key, value)
+            length += len(encoder.send_event(event))
+
+            if reader is None:
+                length += len(
+                    encoder.send_event(Data(data=encoded_value, more_data=False))
+                )
+                continue
+
+            file_length = self._get_remaining_length(value)
+
+            if file_length is None:
+                return None
+
+            length += file_length
+
+            if file_length:
+                length += len(b"\r\n")
+
+        length += len(encoder.send_event(Epilogue(data=b"")))
+        return length
+
+    @staticmethod
+    def _get_remaining_length(stream: t.IO[bytes]) -> int | None:
+        tell = getattr(stream, "tell", None)
+        seek = getattr(stream, "seek", None)
+
+        if tell is None or seek is None:
+            return None
+
+        try:
+            current = tell()
+            seek(0, io.SEEK_END)
+            end = tell()
+            seek(current)
+        except OSError:
+            return None
+
+        return end - current
+
+
 class EnvironBuilder:
     """This class can be used to conveniently create a WSGI environment
     for testing purposes.  It can be used to quickly create WSGI environments
@@ -187,6 +394,8 @@ class EnvironBuilder:
         request, without reading, which simulates a streaming request. The
         stream is not closed when calling :meth:`.close`, as it must remain open
         to be read in the application.
+    :param stream_input: Generate a multipart request body lazily while the
+        application reads it instead of building the complete body first.
 
     .. versionchanged:: 3.2
         Can be used as a ``with`` context manager to automatically close
@@ -239,6 +448,8 @@ class EnvironBuilder:
     _form: MultiDict[str, str] = MultiDict()
     _files: FileMultiDict = FileMultiDict()
     _input_stream: t.IO[bytes] | None = None
+    _stream_input: bool = False
+    _owned_multipart_input_streams: set[MultipartInputStream]
 
     def __init__(
         self,
@@ -263,6 +474,7 @@ class EnvironBuilder:
         mimetype: str | None = None,
         json: t.Mapping[str, t.Any] | None = None,
         auth: Authorization | tuple[str, str] | None = None,
+        stream_input: bool = False,
     ) -> None:
         if query_string is not None and "?" in path:
             raise ValueError("Query string is defined in the path and as an argument")
@@ -299,6 +511,8 @@ class EnvironBuilder:
         self.run_once = run_once
         self.environ_base = environ_base
         self.environ_overrides = environ_overrides
+        self._stream_input = stream_input
+        self._owned_multipart_input_streams = set()
         self.input_stream = input_stream
         self.content_length = content_length
 
@@ -383,6 +597,49 @@ class EnvironBuilder:
             self.files.add_file(key, *value)
         else:
             self.files.add_file(key, value)
+
+    def set_multipart_input_stream(
+        self,
+        data: t.Mapping[str, t.Any] | None = None,
+        *,
+        boundary: str | None = None,
+        content_length: int | None = None,
+        calculate_length: bool = True,
+    ) -> MultipartInputStream:
+        """Set a lazily generated multipart request body.
+
+        Set ``calculate_length`` to ``False`` to declare an unknown content
+        length. The environ then sets ``wsgi.input_terminated`` so request form
+        parsing can safely read until EOF. Pass ``content_length`` to declare
+        the length instead.
+        """
+        if data is not None:
+            self._form.clear()
+            self._files.clear()
+
+            for key, value in _iter_data(data):
+                if isinstance(value, (tuple, dict)) or hasattr(value, "read"):
+                    self._add_file_from_data(key, value)
+                else:
+                    self.form.setlistdefault(key).append(value)
+
+        stream = MultipartInputStream(
+            CombinedMultiDict([self.form, self.files]),
+            boundary=boundary,
+            content_length=content_length,
+            calculate_length=calculate_length,
+        )
+        self._owned_multipart_input_streams.add(stream)
+        self._input_stream = stream
+        self.content_type = "multipart/form-data"
+
+        if calculate_length and stream.content_length is not None:
+            self.content_length = stream.content_length
+        else:
+            self.content_length = content_length
+            self.headers.pop("Content-Length", None)
+
+        return stream
 
     @staticmethod
     def _make_base_url(scheme: str, host: str, script_root: str) -> str:
@@ -529,6 +786,15 @@ class EnvironBuilder:
         self._files = value
 
     @property
+    def stream_input(self) -> bool:
+        """Whether multipart data is generated lazily while reading."""
+        return self._stream_input
+
+    @stream_input.setter
+    def stream_input(self, value: bool) -> None:
+        self._stream_input = value
+
+    @property
     def input_stream(self) -> t.IO[bytes] | None:
         """A binary IO object to pass through as the body of the request,
         without reading, which simulates a streaming request.
@@ -632,7 +898,11 @@ class EnvironBuilder:
         """Close all open files in :attr:`files`. :attr:`input_stream` is not
         closed, as it is assumed to be managed externally.
         """
-        self._files.close()
+        for stream in getattr(self, "_owned_multipart_input_streams", set()):
+            stream.close()
+
+        if not isinstance(self._input_stream, MultipartInputStream):
+            self._files.close()
 
     def get_environ(self) -> wt.WSGIEnvironment:
         """Return the built environ.
@@ -648,16 +918,29 @@ class EnvironBuilder:
         mimetype = self.mimetype
         content_type = self.content_type
 
-        if input_stream is not None:
+        if isinstance(input_stream, MultipartInputStream):
+            content_length = input_stream.content_length
+            content_type = f'{mimetype}; boundary="{input_stream.boundary}"'
+        elif input_stream is not None:
             start_pos = input_stream.tell()
             input_stream.seek(0, 2)
             end_pos = input_stream.tell()
             input_stream.seek(start_pos)
             content_length = end_pos - start_pos
         elif mimetype == "multipart/form-data":
-            input_stream, content_length, boundary = stream_encode_multipart(
-                CombinedMultiDict([self.form, self.files])
-            )
+            data = CombinedMultiDict([self.form, self.files])
+            if self.stream_input:
+                input_stream = self._input_stream = MultipartInputStream(
+                    data,
+                    content_length=content_length,
+                    calculate_length=self.content_length is None,
+                )
+                self._owned_multipart_input_streams.add(input_stream)
+                content_length = input_stream.content_length
+                boundary = input_stream.boundary
+            else:
+                input_stream, content_length, boundary = stream_encode_multipart(data)
+
             content_type = f'{mimetype}; boundary="{boundary}"'
         elif mimetype == "application/x-www-form-urlencoded":
             form_encoded = _urlencode(self.form).encode("ascii")
@@ -709,6 +992,9 @@ class EnvironBuilder:
         if content_length is not None:
             result["CONTENT_LENGTH"] = str(content_length)
 
+        if content_length is None and isinstance(input_stream, MultipartInputStream):
+            result["wsgi.input_terminated"] = True
+
         combined_headers = defaultdict(list)
 
         for key, value in headers.to_wsgi_list():
@@ -719,6 +1005,9 @@ class EnvironBuilder:
 
         if self.environ_overrides:
             result.update(self.environ_overrides)
+
+        if isinstance(input_stream, MultipartInputStream):
+            self._owned_multipart_input_streams.discard(input_stream)
 
         return result
 
@@ -1013,9 +1302,11 @@ class Client:
 
         # Certain statuses switch to GET in some cases
         # https://fetch.spec.whatwg.org/#http-redirect-fetch
-        if (response.status_code in {301, 302} and builder.method == "POST") or (
-            response.status_code == 303 and builder.method not in {"GET", "HEAD"}
-        ):
+        changes_method = (
+            response.status_code in {301, 302} and builder.method == "POST"
+        ) or (response.status_code == 303 and builder.method not in {"GET", "HEAD"})
+
+        if changes_method:
             builder.method = "GET"
 
             if builder.input_stream is not None:
@@ -1028,14 +1319,14 @@ class Client:
             builder.headers.pop("Content-Language", None)
             builder.headers.pop("Content-Location", None)
             builder.headers.pop("Transfer-Encoding", None)
-
-        return self.open(builder, buffered=buffered)
+        return self.open(builder, buffered=buffered, _outermost=False)
 
     def open(
         self,
         *args: t.Any,
         buffered: bool = False,
         follow_redirects: bool = False,
+        _outermost: bool = True,
         **kwargs: t.Any,
     ) -> TestResponse:
         """Generate an environ dict from the given arguments, make a
@@ -1075,6 +1366,7 @@ class Client:
             arg = args[0]
 
             if isinstance(arg, EnvironBuilder):
+                arg.stream_input = True
                 request = arg.get_request()
             elif isinstance(arg, dict):
                 with EnvironBuilder.from_environ(arg) as builder:
@@ -1084,9 +1376,13 @@ class Client:
 
         if request is None:
             with EnvironBuilder(*args, **kwargs) as builder:
+                builder.stream_input = True
                 request = builder.get_request()
 
         response = self.run_wsgi_app(request, buffered=buffered)
+
+        if _outermost:
+            response.call_on_close(request.environ["wsgi.input"].close)
 
         redirects = set()
         history: list[TestResponse] = []
@@ -1099,7 +1395,6 @@ class Client:
             # that returns an iterator runs any cleanup code.
             if not buffered:
                 response.make_sequence()
-                response.close()
 
             new_redirect_entry = (response.location, response.status_code)
 
@@ -1116,9 +1411,6 @@ class Client:
         else:
             # This is the final request after redirects.
             response.history = tuple(history)
-            # Close the input stream when closing the response, in case
-            # the input is an open temporary file.
-            response.call_on_close(request.environ["wsgi.input"].close)
             return response
 
     def get(self, *args: t.Any, **kw: t.Any) -> TestResponse:

@@ -83,6 +83,10 @@ Version 3.2.0
     ``Request.user_agent`` is a string and can be parsed directly if needed.
     :issue:`3271`
 -   The ``testapp`` module and its ``test_app`` are deprecated.
+-   The test client supports lazy multipart request bodies with
+    ``EnvironBuilder(stream_input=True)``. File parts are not read until the
+    application reaches them, and the generated stream records consumption and
+    close events. Unknown content lengths are supported for form parsing.
 -   The ``environ_property`` function, and the ``Request`` properties
     ``input_stream``, ``remote_user``, ``is_multithread``, ``is_multiprocess``,
     and ``is_run_once`` are deprecated. Access them from ``request.environ``

@@ -4,7 +4,6 @@ from functools import partial
 from io import BytesIO
 
 import pytest
-
 from werkzeug.datastructures import Authorization
 from werkzeug.datastructures import FileStorage
 from werkzeug.datastructures import Headers
@@ -13,7 +12,9 @@ from werkzeug.test import Client
 from werkzeug.test import ClientRedirectError
 from werkzeug.test import create_environ
 from werkzeug.test import EnvironBuilder
+from werkzeug.test import MultipartInputStream
 from werkzeug.test import run_wsgi_app
+from werkzeug.test import stream_encode_multipart
 from werkzeug.test import TestResponse
 from werkzeug.utils import redirect
 from werkzeug.wrappers import Request
@@ -325,6 +326,228 @@ def test_environ_builder_empty_file() -> None:
     ) as request:
         assert request.form["s"] == ""
         assert request.files["f"].read() == b""
+
+
+class RecordingUpload:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._position = 0
+        self.close_count = 0
+        self.read_count = 0
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_count += 1
+
+        if self._position >= len(self._data):
+            return b""
+
+        if size is None or size < 0:
+            size = len(self._data) - self._position
+
+        start = self._position
+        self._position = min(len(self._data), start + size)
+        return self._data[start : self._position]
+
+    def tell(self) -> int:
+        return self._position
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            self._position = offset
+        elif whence == io.SEEK_CUR:
+            self._position += offset
+        else:
+            self._position = len(self._data) + offset
+
+        return self._position
+
+    def close(self) -> None:
+        self.close_count += 1
+
+    @property
+    def closed(self) -> bool:
+        return self.close_count > 0
+
+
+def test_multipart_input_stream_partial_read_and_close() -> None:
+    upload = RecordingUpload(b"file contents")
+    builder = EnvironBuilder(
+        method="POST",
+        data={"field": ["first", "second"], "file": FileStorage(upload, "test.txt")},
+        stream_input=True,
+    )
+
+    with builder:
+        environ = builder.get_environ()
+        stream = environ["wsgi.input"]
+
+        assert isinstance(stream, MultipartInputStream)
+        assert upload.read_count == 0
+        assert environ["CONTENT_LENGTH"] == str(stream.content_length)
+
+        first_read = stream.read(64)
+
+        assert first_read.startswith(b"\r\n--")
+        assert upload.read_count == 0
+        assert stream.consumed == len(first_read)
+
+        stream.close()
+        stream.close()
+
+        assert stream.closed_count == 1
+        assert upload.close_count == 1
+
+
+def test_multipart_input_stream_client_and_parser() -> None:
+    def make_upload() -> RecordingUpload:
+        return RecordingUpload(b"file contents")
+
+    @Request.application
+    def partial_app(request: Request) -> Response:
+        request.environ["wsgi.input"].read(64)
+        return Response(status=202)
+
+    @Request.application
+    def complete_app(request: Request) -> Response:
+        assert request.form.getlist("field") == ["first", "second"]
+        assert request.files["file"].read() == b"file contents"
+        return Response(status=200)
+
+    partial_upload = make_upload()
+    partial_builder = EnvironBuilder(
+        method="POST",
+        data={
+            "field": ["first", "second"],
+            "file": FileStorage(partial_upload, "test.txt"),
+        },
+        stream_input=True,
+    )
+    partial_response = Client(partial_app).open(partial_builder)
+    partial_stream = partial_response.request.environ["wsgi.input"]
+
+    assert partial_response.status_code == 202
+    assert isinstance(partial_stream, MultipartInputStream)
+    assert partial_upload.read_count == 0
+
+    partial_response.close()
+
+    complete_upload = make_upload()
+    complete_builder = EnvironBuilder(
+        method="POST",
+        data={
+            "field": ["first", "second"],
+            "file": FileStorage(complete_upload, "test.txt"),
+        },
+        stream_input=True,
+    )
+    complete_response = Client(complete_app).open(complete_builder)
+    complete_stream = complete_response.request.environ["wsgi.input"]
+
+    assert complete_response.status_code == 200
+    assert isinstance(complete_stream, MultipartInputStream)
+    assert complete_stream.consumed > partial_stream.consumed
+    assert complete_upload.read_count > partial_upload.read_count
+
+    complete_response.close()
+
+    assert partial_upload.close_count == 1
+    assert complete_upload.close_count == 1
+    assert partial_stream.closed_count == 1
+    assert complete_stream.closed_count == 1
+    assert partial_stream.close_events == [partial_stream.consumed]
+    assert complete_stream.close_events == [complete_stream.consumed]
+    assert complete_stream.close_events > partial_stream.close_events
+
+
+def test_multipart_input_stream_unknown_length() -> None:
+    class NonSeekableUpload(RecordingUpload):
+        def tell(self) -> int:
+            raise OSError
+
+        def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+            raise OSError
+
+    upload = NonSeekableUpload(b"file contents")
+    builder = EnvironBuilder(method="POST")
+    builder.files.add_file("file", upload, "test.txt")
+    builder.form["field"] = "value"
+    stream = builder.set_multipart_input_stream(calculate_length=False)
+    environ = builder.get_environ()
+
+    assert environ["wsgi.input"] is stream
+    assert "CONTENT_LENGTH" not in environ
+    assert environ["wsgi.input_terminated"] is True
+
+    with Request(environ) as request:
+        assert request.form["field"] == "value"
+        assert request.files["file"].read() == b"file contents"
+        assert upload.read_count > 0
+
+    stream.close()
+
+    assert stream.closed_count == 1
+    assert upload.close_count == 1
+
+
+def test_client_multipart_unknown_length() -> None:
+    class NonSeekableUpload(RecordingUpload):
+        def tell(self) -> int:
+            raise OSError
+
+        def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+            raise OSError
+
+    upload = NonSeekableUpload(b"file contents")
+
+    @Request.application
+    def app(request: Request) -> Response:
+        assert request.content_length is None
+        assert request.form.getlist("field") == ["first", "second"]
+        assert request.files["file"].read() == b"file contents"
+        return Response(status=200)
+
+    response = Client(app).post(
+        data={
+            "field": ["first", "second"],
+            "file": FileStorage(upload, "test.txt"),
+        }
+    )
+
+    assert response.status_code == 200
+    response.close()
+    assert upload.close_count == 1
+
+
+def test_multipart_input_stream_declared_length() -> None:
+    upload = RecordingUpload(b"file contents")
+    builder = EnvironBuilder(method="POST")
+    builder.files.add_file("file", upload, "test.txt")
+    stream = builder.set_multipart_input_stream(
+        content_length=42, calculate_length=False
+    )
+    environ = builder.get_environ()
+
+    assert environ["wsgi.input"] is stream
+    assert environ["CONTENT_LENGTH"] == "42"
+    assert "wsgi.input_terminated" not in environ
+    assert upload.read_count == 0
+
+
+def test_multipart_input_stream_matches_eager_encoding() -> None:
+    data = {
+        "field": ["first", "second"],
+        "file": FileStorage(RecordingUpload(b"file contents"), "test.txt"),
+    }
+    eager_stream, length, boundary = stream_encode_multipart(
+        {
+            "field": data["field"],
+            "file": FileStorage(RecordingUpload(b"file contents"), "test.txt"),
+        }
+    )
+    lazy_stream = MultipartInputStream(data, boundary=boundary)
+
+    assert lazy_stream.content_length == length
+    assert lazy_stream.read() == eager_stream.read()
 
 
 def test_create_environ():
