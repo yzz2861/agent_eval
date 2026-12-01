@@ -10,6 +10,8 @@ __all__ = (
     "TLRUCache",
     "TTLCache",
     "cached",
+    "cachedbatch",
+    "cachedbatchmethod",
     "cachedmethod",
 )
 
@@ -874,6 +876,22 @@ def cached(cache, key=keys.hashkey, lock=None, condition=None, info=False):
     return decorator
 
 
+def cachedbatch(wrapper):
+    """Decorate a batch function sharing a cached function's state."""
+
+    from ._cachedbatch import _wrapper
+
+    if not callable(wrapper) or not hasattr(wrapper, "cache"):
+        raise TypeError("cachedbatch() requires a cached function wrapper")
+
+    def decorator(func):
+        if not callable(func):
+            raise TypeError("Cannot decorate a non-callable object with @cachedbatch")
+        return _wrapper(func, wrapper)
+
+    return decorator
+
+
 def cachedmethod(cache, key=keys.methodkey, lock=None, condition=None, info=False):
     """Decorator to wrap a method with a memoizing callable that saves
     results in a cache.
@@ -893,5 +911,23 @@ def cachedmethod(cache, key=keys.methodkey, lock=None, condition=None, info=Fals
             )
         make_info = CacheInfo._make_info if info else None
         return _wrapper(method, cache, key, lock, condition, make_info)
+
+    return decorator
+
+
+def cachedbatchmethod(wrapper):
+    """Decorate a batch method sharing a cached method's state."""
+
+    from ._cachedbatchmethod import _wrapper
+
+    if not callable(wrapper) or not hasattr(wrapper, "__set_name__"):
+        raise TypeError("cachedbatchmethod() requires a cachedmethod descriptor")
+
+    def decorator(method):
+        if not callable(method):
+            raise TypeError(
+                "Cannot decorate a non-callable object with @cachedbatchmethod"
+            )
+        return _wrapper(method, wrapper)
 
     return decorator

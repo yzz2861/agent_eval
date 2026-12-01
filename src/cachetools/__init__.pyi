@@ -1,5 +1,12 @@
 import random
-from collections.abc import Callable, Iterator, MutableMapping, Sequence
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from contextlib import AbstractContextManager
 from typing import (
     Any,
@@ -25,6 +32,8 @@ __all__: Final = (
     "TLRUCache",
     "TTLCache",
     "cached",
+    "cachedbatch",
+    "cachedbatchmethod",
     "cachedmethod",
 )
 __version__: str
@@ -34,6 +43,8 @@ _Q = ParamSpec("_Q")
 _R = TypeVar("_R")
 _S = TypeVar("_S")
 _T = TypeVar("_T")
+_V = TypeVar("_V")
+_I = TypeVar("_I")
 _KT = TypeVar("_KT")
 _VT = TypeVar("_VT")
 _TT = TypeVar("_TT", default=float)
@@ -201,6 +212,23 @@ class _cached_wrapper_info(_cached_wrapper[_P, _R]):
     ) -> _cached_wrapper_info[_P, _R]: ...
     def cache_info(self) -> CacheInfo: ...
 
+@type_check_only
+class _cachedbatch_wrapper(Generic[_P, _I, _R]):
+    __wrapped__: Callable[[_I], Mapping[Any, _R] | Iterable[tuple[Any, _R]]]
+    __name__: str
+    __qualname__: str
+    __doc__: str | None
+    cache: MutableMapping[Any, Any]
+    cache_key: Callable[..., Any] = ...
+    cache_lock: AbstractContextManager[Any] | None = None
+    cache_condition: _AbstractCondition | None = None
+    def __call__(self, items: _I) -> list[_R]: ...
+    def cache_clear(self) -> None: ...
+
+@type_check_only
+class _cachedbatch_wrapper_info(_cachedbatch_wrapper[_P, _I, _R]):
+    def cache_info(self) -> CacheInfo: ...
+
 @overload
 def cached(
     cache: MutableMapping[_KT, Any],
@@ -218,6 +246,20 @@ def cached(
     condition: _AbstractCondition | None = None,
     info: Literal[False] = ...,
 ) -> Callable[[Callable[_P, _R]], _cached_wrapper[_P, _R]]: ...
+@overload
+def cachedbatch(
+    wrapper: _cached_wrapper_info[_P, Any],
+) -> Callable[
+    [Callable[[_I], Mapping[Any, _V] | Iterable[tuple[Any, _V]]]],
+    _cachedbatch_wrapper_info[_P, _I, _V],
+]: ...
+@overload
+def cachedbatch(
+    wrapper: _cached_wrapper[_P, Any],
+) -> Callable[
+    [Callable[[_I], Mapping[Any, _V] | Iterable[tuple[Any, _V]]]],
+    _cachedbatch_wrapper[_P, _I, _V],
+]: ...
 @overload
 def cached(
     cache: MutableMapping[_KT, Any],
@@ -277,6 +319,48 @@ class _cachedmethod_wrapper_info(_cachedmethod_wrapper[_P, _R]):
     ) -> _cachedmethod_wrapper_info[_P, _R]: ...
     def cache_info(self) -> CacheInfo: ...
 
+@type_check_only
+class _cachedbatchmethod_unbound(Generic[_P, _R]):
+    __wrapped__: Callable[Concatenate[Any, Any], Any]
+    __name__: str
+    __qualname__: str
+    __doc__: str | None
+    @overload
+    def __get__(
+        self, obj: None, objtype: type | None = None
+    ) -> _cachedbatchmethod_unbound[_P, _R]: ...
+    @overload
+    def __get__(
+        self, obj: Any, objtype: type | None = None
+    ) -> _cachedbatchmethod_wrapper[_P, _R]: ...
+    def __call__(self, obj: Any, /, items: Any) -> list[_R]: ...
+
+@type_check_only
+class _cachedbatchmethod_wrapper(Generic[_P, _R]):
+    __wrapped__: Callable[Concatenate[Any, Any], Any]
+    __name__: str
+    __qualname__: str
+    __doc__: str | None
+    cache: MutableMapping[Any, Any]
+    cache_key: Callable[..., Any] = ...
+    cache_lock: AbstractContextManager[Any] | None = None
+    cache_condition: _AbstractCondition | None = None
+    def __set_name__(self, owner: type, name: str) -> None: ...
+    @overload
+    def __get__(
+        self, obj: None, objtype: type | None = None
+    ) -> _cachedbatchmethod_unbound[_P, _R]: ...
+    @overload
+    def __get__(
+        self, obj: Any, objtype: type | None = None
+    ) -> _cachedbatchmethod_wrapper[_P, _R]: ...
+    def __call__(self, items: Any) -> list[_R]: ...
+    def cache_clear(self) -> None: ...
+
+@type_check_only
+class _cachedbatchmethod_wrapper_info(_cachedbatchmethod_wrapper[_P, _R]):
+    def cache_info(self) -> CacheInfo: ...
+
 @overload
 def cachedmethod(
     cache: Callable[[Any], MutableMapping[_KT, Any]],
@@ -287,6 +371,20 @@ def cachedmethod(
     info: Literal[True],
 ) -> Callable[
     [Callable[Concatenate[Any, _P], _R]], _cachedmethod_wrapper_info[_P, _R]
+]: ...
+@overload
+def cachedbatchmethod(
+    wrapper: _cachedmethod_wrapper_info[_P, Any],
+) -> Callable[
+    [Callable[Concatenate[Any, _I], Mapping[Any, _V] | Iterable[tuple[Any, _V]]]],
+    _cachedbatchmethod_wrapper_info[_P, _V],
+]: ...
+@overload
+def cachedbatchmethod(
+    wrapper: _cachedmethod_wrapper[_P, Any],
+) -> Callable[
+    [Callable[Concatenate[Any, _I], Mapping[Any, _V] | Iterable[tuple[Any, _V]]]],
+    _cachedbatchmethod_wrapper[_P, _V],
 ]: ...
 @overload
 def cachedmethod(

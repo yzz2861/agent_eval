@@ -11,6 +11,20 @@ valid combinations of parameters lock, condition and info.
 __all__ = ()
 
 
+class _ConditionState:
+    def __init__(self):
+        from threading import get_ident
+
+        self.get_ident = get_ident
+        self.pending = {}
+
+
+class _InfoState:
+    def __init__(self, info):
+        self.info = info
+        self.hits = self.misses = 0
+
+
 class _BasicMixin:
     def __init__(self, func):
         self.__func = func
@@ -40,8 +54,8 @@ class _LockedMixin:
 
     def __call__(self, /, *args, **kwargs):
         cache = self.cache
-        key = self.cache_key(*args, **kwargs)
         lock = self.cache_lock
+        key = self.cache_key(*args, **kwargs)
 
         with lock:
             try:
@@ -64,22 +78,24 @@ class _LockedMixin:
 
 
 class _ConditionMixin:
-    def __init__(self, func):
-        from threading import get_ident
-
+    def __init__(self, func, condition_state=None):
         self.__func = func
-        self.__get_ident = get_ident
-        self.__pending = {}  # maps keys to the calling thread
+        self.__condition_state = condition_state or _ConditionState()
+
+    def _condition_state(self):
+        return self.__condition_state
 
     def __call__(self, /, *args, **kwargs):
         cache = self.cache
-        key = self.cache_key(*args, **kwargs)
         lock = self.cache_lock
         cond = self.cache_condition
+        key = self.cache_key(*args, **kwargs)
+        pending = self.__condition_state.pending
+        get_ident = self.__condition_state.get_ident
 
         with lock:
-            while key in self.__pending:
-                if self.__pending[key] == self.__get_ident():
+            while key in pending:
+                if pending[key] == get_ident():
                     # A recursive call would wait for its own pending
                     # call forever, so it calls the function again.
                     recursive = True
@@ -89,7 +105,7 @@ class _ConditionMixin:
                 try:
                     return cache[key]
                 except KeyError:
-                    self.__pending[key] = self.__get_ident()
+                    pending[key] = get_ident()
                     recursive = False
         if recursive:
             return self.__func(*args, **kwargs)
@@ -103,7 +119,7 @@ class _ConditionMixin:
                 return val
         finally:
             with lock:
-                del self.__pending[key]
+                del pending[key]
                 cond.notify_all()
 
     def cache_clear(self):
@@ -112,10 +128,12 @@ class _ConditionMixin:
 
 
 class _InfoMixin:
-    def __init__(self, func, info):
+    def __init__(self, func, info, info_state=None):
         self.__func = func
-        self.__info = info
-        self.__hits = self.__misses = 0
+        self.__info_state = info_state or _InfoState(info)
+
+    def _info_state(self):
+        return self.__info_state
 
     def __call__(self, /, *args, **kwargs):
         cache = self.cache
@@ -123,10 +141,10 @@ class _InfoMixin:
 
         try:
             result = cache[key]
-            self.__hits += 1
+            self.__info_state.hits += 1
             return result
         except KeyError:
-            self.__misses += 1
+            self.__info_state.misses += 1
         val = self.__func(*args, **kwargs)
         try:
             cache[key] = val
@@ -136,30 +154,33 @@ class _InfoMixin:
 
     def cache_clear(self):
         self.cache.clear()
-        self.__hits = self.__misses = 0
+        self.__info_state.hits = self.__info_state.misses = 0
 
     def cache_info(self):
-        return self.__info(self.cache, self.__hits, self.__misses)
+        state = self.__info_state
+        return state.info(self.cache, state.hits, state.misses)
 
 
 class _LockedInfoMixin:
-    def __init__(self, func, info):
+    def __init__(self, func, info, info_state=None):
         self.__func = func
-        self.__info = info
-        self.__hits = self.__misses = 0
+        self.__info_state = info_state or _InfoState(info)
+
+    def _info_state(self):
+        return self.__info_state
 
     def __call__(self, /, *args, **kwargs):
         cache = self.cache
-        key = self.cache_key(*args, **kwargs)
         lock = self.cache_lock
+        key = self.cache_key(*args, **kwargs)
 
         with lock:
             try:
                 result = cache[key]
-                self.__hits += 1
+                self.__info_state.hits += 1
                 return result
             except KeyError:
-                self.__misses += 1
+                self.__info_state.misses += 1
         val = self.__func(*args, **kwargs)
         with lock:
             try:
@@ -173,46 +194,51 @@ class _LockedInfoMixin:
     def cache_clear(self):
         with self.cache_lock:
             self.cache.clear()
-            self.__hits = self.__misses = 0
+            self.__info_state.hits = self.__info_state.misses = 0
 
     def cache_info(self):
+        state = self.__info_state
         with self.cache_lock:
-            return self.__info(self.cache, self.__hits, self.__misses)
+            return state.info(self.cache, state.hits, state.misses)
 
 
 class _ConditionInfoMixin:
-    def __init__(self, func, info):
-        from threading import get_ident
-
+    def __init__(self, func, info, condition_state=None, info_state=None):
         self.__func = func
-        self.__info = info
-        self.__hits = self.__misses = 0
-        self.__get_ident = get_ident
-        self.__pending = {}  # maps keys to the calling thread
+        self.__condition_state = condition_state or _ConditionState()
+        self.__info_state = info_state or _InfoState(info)
+
+    def _condition_state(self):
+        return self.__condition_state
+
+    def _info_state(self):
+        return self.__info_state
 
     def __call__(self, /, *args, **kwargs):
         cache = self.cache
-        key = self.cache_key(*args, **kwargs)
         lock = self.cache_lock
         cond = self.cache_condition
+        key = self.cache_key(*args, **kwargs)
+        pending = self.__condition_state.pending
+        get_ident = self.__condition_state.get_ident
 
         with lock:
-            while key in self.__pending:
-                if self.__pending[key] == self.__get_ident():
+            while key in pending:
+                if pending[key] == get_ident():
                     # A recursive call would wait for its own pending
                     # call forever, so it calls the function again.
-                    self.__misses += 1
+                    self.__info_state.misses += 1
                     recursive = True
                     break
                 cond.wait()
             else:
                 try:
                     result = cache[key]
-                    self.__hits += 1
+                    self.__info_state.hits += 1
                     return result
                 except KeyError:
-                    self.__pending[key] = self.__get_ident()
-                    self.__misses += 1
+                    pending[key] = get_ident()
+                    self.__info_state.misses += 1
                     recursive = False
         if recursive:
             return self.__func(*args, **kwargs)
@@ -226,14 +252,15 @@ class _ConditionInfoMixin:
                 return val
         finally:
             with lock:
-                del self.__pending[key]
+                del pending[key]
                 cond.notify_all()
 
     def cache_clear(self):
         with self.cache_lock:
             self.cache.clear()
-            self.__hits = self.__misses = 0
+            self.__info_state.hits = self.__info_state.misses = 0
 
     def cache_info(self):
+        state = self.__info_state
         with self.cache_lock:
-            return self.__info(self.cache, self.__hits, self.__misses)
+            return state.info(self.cache, state.hits, state.misses)

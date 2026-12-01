@@ -607,6 +607,43 @@ often called with the same arguments:
       supported, and now raises a :exc:`TypeError`.
 
 
+.. decorator:: cachedbatch(wrapper)
+
+   Decorate a batch function that shares the cache, key function,
+   lock and condition variable of a function wrapped with
+   :func:`cached`.  The batch function receives the unique cache
+   misses and must return a mapping or an iterable of key-value
+   pairs.  The wrapper returns values in its own input order,
+   including repeated arguments.
+
+   Only keys actually returned by the batch function are cached.
+   If the backend omits a key, the wrapper raises :exc:`KeyError`
+   with that original input key after caching all returned values.
+   Backend exceptions leave the cache unchanged.  With a shared
+   condition variable, batch calls wait for pending single-item and
+   batch calls for the same keys, then request only the remaining
+   misses.  Key functions run outside the cache lock.
+
+   .. doctest::
+
+      >>> cache = LRUCache(maxsize=10)
+      >>> @cached(cache)
+      ... def get_value(n):
+      ...     print(f'fetch {n}')
+      ...     return n * 10
+      ...
+      >>> @cachedbatch(get_value)
+      ... def get_values(ns):
+      ...     print(f'fetch batch {ns}')
+      ...     return {n: n * 10 for n in ns}
+      ...
+      >>> get_values([2, 1, 2])
+      fetch batch [2, 1]
+      [20, 10, 20]
+      >>> get_value(1)
+      10
+
+
 .. decorator:: cachedmethod(cache, key=cachetools.keys.methodkey, lock=None, condition=None, info=False)
 
    Decorator to wrap an instance method with a memoizing callable that
@@ -791,6 +828,16 @@ often called with the same arguments:
       Using :func:`cachedmethod` with an instance that does not
       provide a mutable :attr:`__dict__` attribute is no longer
       supported, and now raises a :exc:`TypeError`.
+
+.. decorator:: cachedbatchmethod(wrapper)
+
+   Decorate a batch instance method that shares the per-instance
+   cache, key function, lock and condition variable of a method
+   wrapped with :func:`cachedmethod`.  The same result ordering and
+   missing-key behavior as with :func:`cachedbatch` apply.  Because
+   the state is looked up through the instance method, separate
+   instances keep separate caches and pending-key state.
+
 
 .. autoclass:: CacheInfo
 
