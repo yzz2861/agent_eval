@@ -3,8 +3,16 @@ This module implements tables, the central place for accessing and manipulating
 data in TinyDB.
 """
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping
+from collections.abc import (
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from typing import (
+    Any,
     NoReturn,
     Optional,
     Union,
@@ -12,11 +20,15 @@ from typing import (
     overload
 )
 
+from .indexes import CompositeIndex, IndexPlan, parse_index_spec, plan_query
 from .queries import QueryLike
 from .storages import Storage
 from .utils import LRUCache
 
 __all__ = ('Document', 'Table')
+
+#: Short alias for the composite index class, re-exported for convenience.
+Index = CompositeIndex
 
 
 class Document(dict):
@@ -96,7 +108,8 @@ class Table:
         storage: Storage,
         name: str,
         cache_size: int = default_query_cache_capacity,
-        persist_empty: bool = False
+        persist_empty: bool = False,
+        indexes: Optional[Iterable[Any]] = None,
     ):
         """
         Create a table instance.
@@ -108,6 +121,20 @@ class Table:
             = self.query_cache_class(capacity=cache_size)
 
         self._next_id: Optional[int] = None
+        # Explicit composite indexes (see ``tinydb.indexes``). They are
+        # in-memory access structures maintained incrementally by
+        # ``_update_table``; an index created on a populated table is built
+        # immediately from the current documents.
+        self._indexes: dict[str, CompositeIndex] = {}
+        self._last_search_stats: dict[str, Any] = {}
+
+        if indexes:
+            for index_spec in indexes:
+                if isinstance(index_spec, CompositeIndex):
+                    self._register_index(index_spec)
+                else:
+                    self.create_index(index_spec)
+
         # Only persist a brand-new empty table. Never clear existing documents
         # when reopen/construct with persist_empty=True (see issue #636).
         if persist_empty and not self._read_table():
@@ -246,7 +273,9 @@ class Table:
 
         return list(iter(self))
 
-    def search(self, cond: QueryLike) -> list[Document]:
+    def search(
+        self, cond: QueryLike, *, use_index: bool = True
+    ) -> list[Document]:
         """
         Search for all documents matching a 'where' cond.
 
@@ -264,16 +293,31 @@ class Table:
         # query
         cached_results = self._query_cache.get(cond)
         if cached_results is not None:
+            self._last_search_stats = {
+                'mode': 'cache',
+                'index': None,
+                'examined': 0,
+                'candidates': len(cached_results),
+                'index_entries_visited': 0,
+                'matched': len(cached_results),
+            }
             return cached_results[:]
 
-        # Perform the search by applying the query to all documents.
-        # Then, only if the document matches the query, convert it
-        # to the document class and document ID class.
-        docs = [
-            self.document_class(doc, self.document_id_class(doc_id))
-            for doc_id, doc in self._read_table().items()
-            if cond(doc)
-        ]
+        # Use an explicit composite index when the optimizer can prove the
+        # query is equivalent to an index access path. Otherwise run the
+        # ordinary full scan (this also covers user-defined conditions and
+        # queries involving unsupported operators).
+        plan = (
+            plan_query(cond, list(self._indexes.values()))
+            if use_index
+            else None
+        )
+        if plan is not None:
+            docs, stats = self._search_with_index(plan, cond)
+        else:
+            docs, stats = self._search_full_scan(cond)
+
+        self._last_search_stats = stats
 
         # Only cache cacheable queries.
         #
@@ -722,6 +766,202 @@ class Table:
 
         self._query_cache.clear()
 
+    # --- Explicit composite indexes ----------------------------------------
+
+    @property
+    def indexes(self) -> dict[str, CompositeIndex]:
+        """The table's explicit composite indexes, keyed by index name."""
+        return self._indexes
+
+    @property
+    def last_search_stats(self) -> dict[str, Any]:
+        """Statistics for the most recent cache-miss search.
+
+        The mapping contains:
+
+        - ``mode``: ``'index'``, ``'scan'`` or ``'cache'``
+        - ``index``: the name of the index used, or ``None``
+        - ``examined``: documents the query predicate was evaluated on
+        - ``candidates``: candidate document ids produced by the index
+        - ``index_entries_visited``: sorted index entries traversed
+        - ``matched``: number of returned documents
+        """
+        return dict(self._last_search_stats)
+
+    #: Alias for :attr:`last_search_stats`.
+    last_query_stats: property = last_search_stats
+
+    def create_index(
+        self,
+        *args: Any,
+        name: Optional[str] = None,
+        fields: Union[str, Sequence[Any], None] = None,
+        range_field: Optional[str] = None,
+    ) -> CompositeIndex:
+        """
+        Create an explicit composite index on this table.
+
+        The fields are ordered: all but the last form the *equality
+        prefix* (queries must constrain them with ``==``), and the last
+        field is the *range field* (queries may use ``<``, ``<=``,
+        ``>``, ``>=`` or point ``==`` on it). For example, for fault
+        records queried by aircraft model and reporting time::
+
+            table.create_index(['aircraft', 'reported_at'])
+            table.search(
+                where('aircraft') == 'A320'
+                & where('reported_at') >= 1700000000
+            )
+
+        The index is built from the current documents and kept up to date
+        by every insert/update/remove operation (including
+        ``insert_multiple`` and callable updates). Documents missing an
+        indexed field or carrying mixed value types are handled without
+        errors.
+
+        Argument styles:
+
+        - ``create_index(['aircraft', 'reported_at'])``
+        - ``create_index('aircraft', 'reported_at')``
+        - ``create_index('faults_model_time', ['aircraft', 'reported_at'])``
+        - ``create_index(name='model_time', fields=['aircraft', 'time'])``
+        - ``create_index(['aircraft'], range_field='reported_at')``
+
+        Creating the same field list again returns the existing index.
+        """
+        paths, resolved_name = parse_index_spec(
+            args, name=name, fields=fields, range_field=range_field
+        )
+        if resolved_name is None:
+            resolved_name = 'idx_' + '__'.join('.'.join(path) for path in paths)
+
+        existing = self._indexes.get(resolved_name)
+        if existing is not None:
+            if existing.paths == paths:
+                return existing
+            raise ValueError(
+                f'Index {resolved_name!r} already exists with different '
+                f'fields: {[field for path in existing.paths for field in path]}'
+            )
+
+        index = CompositeIndex(resolved_name, paths)
+        index.build(self._read_typed_table())
+        self._indexes[resolved_name] = index
+        # A new access path must not leave previously cached scan results
+        # associated with the same queries.
+        self.clear_cache()
+        return index
+
+    #: Convenience aliases for the explicit-index creation entry point.
+    create_composite_index = create_index
+    add_index = create_index
+    index = create_index
+
+    def _register_index(self, index: CompositeIndex) -> CompositeIndex:
+        """Register a pre-built :class:`CompositeIndex` instance."""
+        if index.name in self._indexes:
+            raise ValueError(f'Index {index.name!r} already exists')
+        index.build(self._read_typed_table())
+        self._indexes[index.name] = index
+        return index
+
+    def get_index(
+        self,
+        name: str,
+        default: Optional[CompositeIndex] = None,
+    ) -> Optional[CompositeIndex]:
+        """Return the index with ``name`` or ``default`` if absent."""
+        return self._indexes.get(name, default)
+
+    def drop_index(self, name: str) -> bool:
+        """Remove the index with ``name``. Return whether it existed."""
+        existed = self._indexes.pop(name, None) is not None
+        if existed:
+            self.clear_cache()
+        return existed
+
+    def rebuild_index(self, name: Optional[str] = None) -> None:
+        """Rebuild one index (``name``) or all indexes from the table."""
+        table = self._read_typed_table()
+        if name is None:
+            for index in self._indexes.values():
+                index.rebuild(table)
+        else:
+            self._indexes[name].rebuild(table)
+        self.clear_cache()
+
+    def scan(self, cond: QueryLike) -> list[Document]:
+        """
+        Evaluate ``cond`` against every document, bypassing indexes.
+
+        This is the reference full-scan path used to verify that an
+        index-backed :meth:`search` returns exactly the same documents.
+        """
+        docs, stats = self._search_full_scan(cond)
+        self._last_search_stats = stats
+        return docs
+
+    def _read_typed_table(self) -> dict[Any, Mapping]:
+        """Read the table keyed by ``document_id_class`` instances."""
+        raw_table = self._read_table()
+        return {
+            self.document_id_class(doc_id): doc
+            for doc_id, doc in raw_table.items()
+        }
+
+    def _search_full_scan(
+        self, cond: QueryLike
+    ) -> tuple[list[Document], dict[str, Any]]:
+        """The ordinary full-table traversal used as the fallback."""
+        table = self._read_typed_table()
+        docs: list[Document] = []
+        for doc_id, doc in table.items():
+            if cond(doc):
+                docs.append(
+                    self.document_class(doc, self.document_id_class(doc_id))
+                )
+        stats: dict[str, Any] = {
+            'mode': 'scan',
+            'index': None,
+            'examined': len(table),
+            'candidates': len(table),
+            'index_entries_visited': 0,
+            'matched': len(docs),
+        }
+        return docs, stats
+
+    def _search_with_index(
+        self, plan: IndexPlan, cond: QueryLike
+    ) -> tuple[list[Document], dict[str, Any]]:
+        """Execute a proven index plan and re-check the original query."""
+        index = plan.index
+        table = self._read_typed_table()
+        candidate_ids, entries_visited = index.lookup(plan)
+        candidate_set = set(candidate_ids)
+
+        docs: list[Document] = []
+        examined = 0
+        # Walk the stored table order so the result ordering matches a
+        # full scan exactly; only index candidates reach ``cond``.
+        for doc_id, doc in table.items():
+            if doc_id in candidate_set:
+                examined += 1
+                if cond(doc):
+                    docs.append(
+                        self.document_class(doc, self.document_id_class(doc_id))
+                    )
+
+        index.record_matches(len(docs))
+        stats: dict[str, Any] = {
+            'mode': 'index',
+            'index': index.name,
+            'examined': examined,
+            'candidates': len(candidate_ids),
+            'index_entries_visited': entries_visited,
+            'matched': len(docs),
+        }
+        return docs, stats
+
     def __len__(self):
         """
         Count the total number of documents in this table.
@@ -836,6 +1076,14 @@ class Table:
             for doc_id, doc in raw_table.items()
         }
 
+        # Snapshot index locations before the mutation so every write path
+        # (insert, insert_multiple, update, update_multiple, upsert,
+        # remove, truncate) can reconcile the indexes afterwards.
+        index_snapshots = {
+            index_name: index.snapshot_locations()
+            for index_name, index in self._indexes.items()
+        }
+
         # Perform the table update operation
         updater(table)
 
@@ -849,6 +1097,10 @@ class Table:
 
         # Write the newly updated data back to the storage
         self._storage.write(tables)
+
+        # Bring explicit indexes in line with the mutated table.
+        for index_name, index in self._indexes.items():
+            index.reconcile(table, index_snapshots[index_name])
 
         # Clear the query cache, as the table contents have changed
         self.clear_cache()

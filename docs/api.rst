@@ -92,6 +92,25 @@ details.
     :exclude-members: __weakref__
     :member-order: bysource
 
+``tinydb.indexes``
+------------------
+
+.. autoclass:: tinydb.indexes.CompositeIndex
+    :members:
+    :special-members:
+    :exclude-members: __dict__, __weakref__
+    :member-order: bysource
+
+.. autoclass:: tinydb.indexes.IndexPlan
+    :members:
+    :member-order: bysource
+
+.. autofunction:: tinydb.indexes.plan_query
+
+.. autoclass:: tinydb.indexes.IndexOptimizer
+    :members:
+    :member-order: bysource
+
 ``tinydb.operations``
 ---------------------
 

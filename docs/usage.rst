@@ -254,6 +254,55 @@ Let's review the query operations we've learned:
 | ``(query1) | (query2)``             | Match documents that match at least one of the queries (logical OR) |
 +-------------------------------------+---------------------------------------------------------------------+
 
+Composite indexes
+-----------------
+
+For collections queried repeatedly by a fixed combination of fields -- for
+example fault records looked up by aircraft model and reporting time --
+TinyDB can maintain an explicit composite index instead of traversing every
+document.
+
+Create an index with an ordered list of field paths. All but the last field
+form the *equality prefix* (the query must constrain them with ``==``); the
+last field is the single *range field* (the query may use ``<``, ``<=``,
+``>``, ``>=`` or a point ``==`` on it):
+
+.. code-block:: python
+
+    from tinydb import TinyDB, where
+
+    db = TinyDB('faults.db')
+    faults = db.table('fault_records')
+
+    faults.create_index(['aircraft', 'reported_at'], name='model_time')
+
+    query = (
+        (where('aircraft') == 'A320')
+        & (where('reported_at') >= 1700000000)
+    )
+    faults.search(query)  # uses the index when the query is provably supported
+
+The optimizer only uses an index when the query is a pure conjunction of
+equality predicates on prefix fields and range predicates on the last field
+that it can prove equivalent to a normal ``Query`` evaluation. Queries
+containing user-defined ``test`` functions, regular expressions, ``OR``,
+``NOT`` or predicates on other fields automatically fall back to a full
+scan. The original query is always re-checked against index candidates, so
+indexed and scanned searches return identical documents and ordering.
+
+Indexes are kept consistent by every write path, including ``insert``,
+``insert_multiple``, mapping and callable ``update``, ``update_multiple``,
+``remove`` and ``truncate``. Missing fields and mixed value types (for
+example numeric and string timestamps) are handled without errors. Use
+``table.last_search_stats`` (or ``index.stats`` / ``index.last_lookup``)
+to inspect whether an index was used and how many index entries were
+visited; ``table.scan(query)`` forces the reference full scan for
+comparison, and ``table.search(query, use_index=False)`` bypasses the
+optimizer for a single search.
+
+Indexes are in-memory access structures and are not part of the stored JSON
+data; call ``create_index`` again after reopening a database.
+
 Handling Data
 -------------
 
