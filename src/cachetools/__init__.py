@@ -3,6 +3,7 @@
 __all__ = (
     "Cache",
     "CacheInfo",
+    "Eviction",
     "FIFOCache",
     "LFUCache",
     "LRUCache",
@@ -23,6 +24,9 @@ import random
 import time
 
 from . import keys
+
+
+Eviction = collections.namedtuple("Eviction", "key value count epoch")
 
 
 class Cache(collections.abc.MutableMapping):
@@ -247,19 +251,85 @@ class LFUCache(Cache):
             prev.next = next
             next.prev = prev
 
-    def __init__(self, maxsize, getsizeof=None):
+    def __init__(
+        self,
+        maxsize,
+        getsizeof=None,
+        *,
+        decay=None,
+        epoch=None,
+        timer=time.monotonic,
+        epoch_length=None,
+        on_evict=None,
+    ):
+        if epoch_length is not None:
+            if epoch is not None:
+                raise TypeError("epoch and epoch_length are mutually exclusive")
+            epoch = epoch_length
+        if decay is None and epoch is None and timer is time.monotonic:
+            decay = None
+        else:
+            if decay is None:
+                decay = 0.5
+            if epoch is None:
+                epoch = 1
+            if not 0 <= decay <= 1:
+                raise ValueError("decay must be between 0 and 1")
+            if not callable(epoch) and epoch <= 0:
+                raise ValueError("epoch must be positive")
+            if not callable(timer):
+                raise TypeError("timer must be callable")
+        if on_evict is not None and not callable(on_evict):
+            raise TypeError("on_evict must be callable")
         Cache.__init__(self, maxsize, getsizeof)
         self.__root = root = LFUCache._Link(0)  # sentinel
         root.prev = root.next = root
         self.__links = {}
+        self.__decay = decay
+        self.__epoch = epoch
+        self.__epoch_index = None
+        self.__timer = _TimedCache._Timer(timer)
+        self.__stamps = {} if decay is not None else None
+        self.__stamp = 0
+        self.__on_evict = on_evict
+        if decay is not None or on_evict is not None:
+            self.__evictions = collections.deque(maxlen=64)
+        else:
+            self.__evictions = None
 
     def __getitem__(self, key, cache_getitem=Cache.__getitem__):
+        if self.__decay is not None:
+            with self.__timer as time:
+                self.__advance(time)
+                value = cache_getitem(self, key)
+                if key in self.__links:  # __missing__ may not store the item
+                    self.__touch(key)
+            return value
         value = cache_getitem(self, key)
         if key in self.__links:  # __missing__ may not store the item
             self.__touch(key)
         return value
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        if self.__decay is not None:
+            with self.__timer as time:
+                self.__advance(time)
+                cache_setitem(self, key, value)
+                links = self.__links
+                if key in links:
+                    self.__touch(key)
+                    return
+                self.__stamp_key(key)
+                root = self.__root
+                link = root.next
+                if link.count != 1:
+                    link = LFUCache._Link(1)
+                    link.next = root.next
+                    root.next = link.next.prev = link
+                    link.prev = root
+                link.keys[key] = None
+                links[key] = link
+            return
         cache_setitem(self, key, value)
         if key in self.__links:
             self.__touch(key)
@@ -276,6 +346,8 @@ class LFUCache(Cache):
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
         cache_delitem(self, key)
+        if self.__stamps is not None:
+            self.__stamps.pop(key, None)
         link = self.__links.pop(key)
         del link.keys[key]
         if not link.keys:
@@ -293,6 +365,13 @@ class LFUCache(Cache):
             link.insert(root)
             links.update(dict.fromkeys(link.keys, link))
             curr = curr.next
+        copy.__timer = self.__timer.__copy__()
+        if self.__stamps is not None:
+            copy.__stamps = self.__stamps.copy()
+        if self.__evictions is not None:
+            copy.__evictions = collections.deque(
+                self.__evictions, maxlen=self.__evictions.maxlen
+            )
         return copy
 
     def __setstate__(self, state):
@@ -305,13 +384,26 @@ class LFUCache(Cache):
 
     def popitem(self):
         """Remove and return the `(key, value)` pair least frequently used."""
+        if self.__decay is not None:
+            with self.__timer as time:
+                self.__advance(time)
+                return self.__popitem()
+        return self.__popitem()
+
+    def __popitem(self):
         root = self.__root
         curr = root.next
         if curr is root:
             raise KeyError("%s is empty" % type(self).__name__) from None
         key = next(iter(curr.keys))  # least recently used key with the lowest use count
         value = Cache.__getitem__(self, key)
+        count = curr.count
         del self[key]
+        if self.__evictions is not None:
+            record = Eviction(key, value, count, self.__epoch_index)
+            self.__evictions.append(record)
+            if self.__on_evict is not None:
+                self.__on_evict(record)
         return (key, value)
 
     def clear(self):
@@ -319,9 +411,97 @@ class LFUCache(Cache):
         root = self.__root
         root.prev = root.next = root
         self.__links.clear()
+        if self.__stamps is not None:
+            self.__stamps.clear()
+        self.__stamp = 0
+        self.__epoch_index = None
+
+    @property
+    def decay(self):
+        """The use-count decay factor, or `None` if decay is disabled."""
+        return self.__decay
+
+    @property
+    def epoch(self):
+        """The logical epoch length, or `None` if decay is disabled."""
+        return self.__epoch
+
+    @property
+    def timer(self):
+        """The timer function used for logical epochs."""
+        return self.__timer
+
+    @property
+    def evictions(self):
+        """Recent evictions as `Eviction` records."""
+        if self.__evictions is None:
+            return []
+        return list(self.__evictions)
+
+    def __epoch_of(self, time):
+        if callable(self.__epoch):
+            return self.__epoch(time)
+        return int(time // self.__epoch)
+
+    def __advance(self, time=None):
+        decay = self.__decay
+        if decay is None:
+            return
+        if time is None:
+            time = self.__timer()
+        epoch = self.__epoch_of(time)
+        current = self.__epoch_index
+        if current is None:
+            self.__epoch_index = epoch
+        elif epoch > current:
+            self.__decay_links(epoch - current)
+            self.__epoch_index = epoch
+        elif epoch < current:
+            self.__epoch_index = epoch
+
+    def __decay_links(self, elapsed):
+        decay = self.__decay
+        if decay == 1:
+            return
+        factor = decay**elapsed
+        entries = []
+        root = self.__root
+        curr = root.next
+        stamps = self.__stamps
+        while curr is not root:
+            if factor == 0:
+                count = 1
+            else:
+                count = int(curr.count * factor)
+                if count < 1:
+                    count = 1
+            for key in curr.keys:
+                entries.append((count, stamps[key], key))
+            curr = curr.next
+        entries.sort()
+        root.prev = root.next = root
+        links = self.__links
+        links.clear()
+        index = 0
+        while index < len(entries):
+            count = entries[index][0]
+            link = LFUCache._Link(count)
+            link.insert(root)
+            keys = link.keys
+            while index < len(entries) and entries[index][0] == count:
+                key = entries[index][2]
+                keys[key] = None
+                links[key] = link
+                index += 1
+
+    def __stamp_key(self, key):
+        self.__stamp += 1
+        self.__stamps[key] = self.__stamp
 
     def __touch(self, key):
         """Increment use count."""
+        if self.__stamps is not None:
+            self.__stamp_key(key)
         link = self.__links[key]
         curr = link.next
         if curr.count != link.count + 1:

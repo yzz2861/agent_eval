@@ -18,6 +18,7 @@ from typing import (
 __all__: Final = (
     "Cache",
     "CacheInfo",
+    "Eviction",
     "FIFOCache",
     "LFUCache",
     "LRUCache",
@@ -66,7 +67,34 @@ class Cache(MutableMapping[_KT, _VT]):
     def getsizeof(value: _VT) -> float: ...
 
 class FIFOCache(Cache[_KT, _VT]): ...
-class LFUCache(Cache[_KT, _VT]): ...
+
+class Eviction(NamedTuple):
+    key: Any
+    value: Any
+    count: int
+    epoch: int | None
+
+class LFUCache(Cache[_KT, _VT]):
+    def __init__(
+        self,
+        maxsize: float,
+        getsizeof: Callable[[_VT], float] | None = None,
+        *,
+        decay: float | None = None,
+        epoch: float | Callable[[Any], int] | None = None,
+        timer: Callable[[], Any] = ...,
+        epoch_length: float | None = None,
+        on_evict: Callable[[Eviction], None] | None = None,
+    ) -> None: ...
+    @property
+    def decay(self) -> float | None: ...
+    @property
+    def epoch(self) -> float | Callable[[Any], int] | None: ...
+    @property
+    def timer(self) -> Any: ...
+    @property
+    def evictions(self) -> list[Eviction]: ...
+
 class LRUCache(Cache[_KT, _VT]): ...
 
 class RRCache(Cache[_KT, _VT]):

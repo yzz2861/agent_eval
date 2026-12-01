@@ -98,7 +98,7 @@ inserted into the cache.
    like a re-insertion, i.e. deleting the item followed by an insert,
    and therefore will reset the item's position in the cache.
 
-.. autoclass:: LFUCache(maxsize, getsizeof=None)
+.. autoclass:: LFUCache(maxsize, getsizeof=None, *, decay=None, epoch=None, timer=time.monotonic, epoch_length=None, on_evict=None)
    :members: popitem
 
    This class counts how often an item is retrieved, and discards the
@@ -108,6 +108,30 @@ inserted into the cache.
    Inserting or updating a cache item via :meth:`LFUCache.__setitem__`
    also counts as a use of the item.  An update will increment the
    item's use count.
+
+   Use counts may be aged at logical epoch boundaries by passing
+   `epoch` or `decay`.  `epoch` is the number of `timer` units in one
+   epoch, and defaults to 1.  `decay` is the factor applied to every
+   use count when an epoch boundary is crossed, and defaults to 0.5.
+   `epoch_length` is an alias for `epoch`.  A timer callable may be
+   passed as `timer`, e.g. a fake clock in tests.  An item's count
+   never falls below 1, so unused items eventually share the same
+   frequency and are then discarded by least recent use.
+
+   Aging is lazy.  The cache does not scan its contents on every
+   access.  It only rebuilds its frequency links when the logical
+   epoch advances, so a cache that is accessed repeatedly within one
+   epoch keeps its usual O(1) lookup behavior.  The `currsize`, `len`,
+   and `getsizeof` bookkeeping is unchanged by aging.
+
+   If `on_evict` is set, it is called with an :class:`Eviction`
+   record for every item removed by :meth:`popitem`, including
+   capacity evictions.  The same records are available through the
+   `evictions` property.
+
+   .. versionchanged:: 8.1
+
+      Added optional epoch-based frequency decay and eviction records.
 
    .. versionchanged:: 7.3
 
@@ -791,6 +815,14 @@ often called with the same arguments:
       Using :func:`cachedmethod` with an instance that does not
       provide a mutable :attr:`__dict__` attribute is no longer
       supported, and now raises a :exc:`TypeError`.
+
+.. autoclass:: Eviction
+
+   An :class:`Eviction` named tuple records an item removed from a
+   :class:`LFUCache`.  `key` and `value` identify the item, `count`
+   is its use count at removal, and `epoch` is the logical epoch in
+   which it was removed.  The `epoch` field is :const:`None` when
+   frequency decay is disabled.
 
 .. autoclass:: CacheInfo
 
