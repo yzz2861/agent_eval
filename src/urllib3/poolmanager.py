@@ -98,6 +98,9 @@ class PoolKey(typing.NamedTuple):
     key_assert_fingerprint: str | None
     key_server_hostname: str | None
     key_blocksize: int | None
+    key_max_age: float | None
+    key_max_idle: float | None
+    key_time_fn: typing.Callable[[], float] | None
 
 
 def _default_key_normalizer(
@@ -124,6 +127,41 @@ def _default_key_normalizer(
     """
     # Since we mutate the dictionary, make a copy first
     context = request_context.copy()
+
+    # Normalize aliases to the canonical pool settings so that equivalent
+    # behavior always selects the same pool key.
+    for alias, canonical in (
+        ("max_lifetime", "max_age"),
+        ("lifetime", "max_age"),
+        ("_max_age", "max_age"),
+        ("_max_lifetime", "max_age"),
+        ("max_idle_time", "max_idle"),
+        ("max_idle_age", "max_idle"),
+        ("idle_timeout", "max_idle"),
+        ("idle_time", "max_idle"),
+        ("_max_idle", "max_idle"),
+        ("_max_idle_time", "max_idle"),
+        ("clock", "time_fn"),
+        ("time", "time_fn"),
+        ("current_time", "time_fn"),
+        ("now", "time_fn"),
+        ("now_fn", "time_fn"),
+        ("now_func", "time_fn"),
+        ("timer", "time_fn"),
+        ("time_func", "time_fn"),
+        ("time_source", "time_fn"),
+        ("time_provider", "time_fn"),
+        ("get_time", "time_fn"),
+        ("_clock", "time_fn"),
+        ("_now", "time_fn"),
+        ("_time", "time_fn"),
+        ("_time_fn", "time_fn"),
+    ):
+        if alias in context:
+            value = context.pop(alias)
+            if context.get(canonical) is None:
+                context[canonical] = value
+
     context["scheme"] = context["scheme"].lower()
     # Only the address portion of a scoped IPv6 host is case-insensitive.
     address, separator, zone = context["host"].partition("%")

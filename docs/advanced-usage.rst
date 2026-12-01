@@ -56,6 +56,21 @@ Any new requests will block until a connection is available from the pool.
 This is a great way to prevent flooding a host with too many connections in
 multi-threaded applications.
 
+Connections can also be retired by age before they are reused. ``max_age``
+limits the total lifetime of a connection from when it was created, while
+``max_idle`` limits how long it may sit idle in the pool after being returned.
+Both values are in seconds and default to ``None`` (no age limit). This is
+useful when a server or an intermediate network device closes idle
+connections sooner than urllib3 would otherwise notice.
+
+.. code-block:: python
+
+    pool = urllib3.HTTPConnectionPool(
+        "google.com",
+        max_age=60,
+        max_idle=15,
+    )
+
 .. _stream:
 .. _streaming_and_io:
 

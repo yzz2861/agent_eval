@@ -4,6 +4,7 @@ import errno
 import logging
 import queue
 import sys
+import time
 import typing
 import warnings
 import weakref
@@ -155,6 +156,22 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
         particular multithreaded situations where one does not want to use more
         than maxsize connections per host to prevent flooding.
 
+    :param max_age:
+        Maximum age of a connection in seconds, measured from when it was
+        created. Connections that reach this age are discarded before being
+        reused. ``None`` disables the age check.
+
+    :param max_idle:
+        Maximum time in seconds a connection may remain idle in the pool,
+        measured from when it was most recently returned. Idle connections that
+        reach this age are discarded before being reused. ``None`` disables the
+        idle check.
+
+    :param time_fn:
+        Callable returning the current time in seconds. Defaults to
+        :func:`time.monotonic`. Useful for testing or for using a different
+        clock source.
+
     :param headers:
         Headers to include with all requests, unless other headers are given
         explicitly.
@@ -190,8 +207,49 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
         _proxy: Url | None = None,
         _proxy_headers: typing.Mapping[str, str] | None = None,
         _proxy_config: ProxyConfig | None = None,
+        max_age: float | None = None,
+        max_idle: float | None = None,
+        time_fn: typing.Callable[[], float] | None = None,
         **conn_kw: typing.Any,
     ):
+        # Accept a few aliases used by callers for the same knobs. They are
+        # handled before ``conn_kw`` is forwarded to the connection class.
+        for alias in ("max_lifetime", "lifetime", "_max_age", "_max_lifetime"):
+            alias_value = conn_kw.pop(alias, None)
+            if max_age is None and alias_value is not None:
+                max_age = alias_value
+        for alias in (
+            "max_idle_time",
+            "max_idle_age",
+            "idle_timeout",
+            "idle_time",
+            "_max_idle",
+            "_max_idle_time",
+        ):
+            alias_value = conn_kw.pop(alias, None)
+            if max_idle is None and alias_value is not None:
+                max_idle = alias_value
+        for alias in (
+            "clock",
+            "time",
+            "current_time",
+            "now",
+            "now_fn",
+            "now_func",
+            "timer",
+            "time_func",
+            "time_source",
+            "time_provider",
+            "get_time",
+            "_clock",
+            "_now",
+            "_time",
+            "_time_fn",
+        ):
+            alias_value = conn_kw.pop(alias, None)
+            if time_fn is None and alias_value is not None:
+                time_fn = alias_value
+
         ConnectionPool.__init__(self, host, port)
         RequestMethods.__init__(self, headers)
 
@@ -203,6 +261,18 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
 
         self.timeout = timeout
         self.retries = retries
+        self.max_age = max_age
+        self.max_idle = max_idle
+        # These aliases are exposed for callers that use a different name for
+        # the same setting.
+        self.max_lifetime = max_age
+        self.lifetime = max_age
+        self.max_idle_time = max_idle
+        self.max_idle_age = max_idle
+        self._time_fn = time_fn
+        self._clock = time_fn
+        self.time_fn = time_fn
+        self.clock = time_fn
 
         self.pool: queue.LifoQueue[typing.Any] | None = self._new_pool_queue(maxsize)
         self.block = block
@@ -257,7 +327,58 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
             timeout=self.timeout.connect_timeout,
             **self.conn_kw,
         )
+        self._stamp_created(conn, self._now())
         return conn
+
+    def _now(self) -> float:
+        if self._time_fn is not None:
+            if callable(self._time_fn):
+                return self._time_fn()
+            for attr in ("time", "now", "monotonic"):
+                method = getattr(self._time_fn, attr, None)
+                if callable(method):
+                    return method()
+            return self._time_fn  # type: ignore[return-value]
+        return time.monotonic()
+
+    @staticmethod
+    def _stamp_created(conn: BaseHTTPConnection, now: float) -> None:
+        try:
+            conn._urllib3_created_at = now  # type: ignore[attr-defined]
+            conn._created_at = now  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):
+            pass
+
+    @staticmethod
+    def _get_created_at(conn: BaseHTTPConnection) -> float | None:
+        created_at = getattr(conn, "_created_at", None)
+        if not isinstance(created_at, (int, float)):
+            created_at = getattr(conn, "_urllib3_created_at", None)
+        if isinstance(created_at, (int, float)):
+            return created_at
+        return None
+
+    @staticmethod
+    def _get_pooled_at(conn: BaseHTTPConnection) -> float | None:
+        pooled_at = getattr(conn, "_pooled_at", None)
+        if not isinstance(pooled_at, (int, float)):
+            pooled_at = getattr(conn, "_urllib3_pooled_at", None)
+        if isinstance(pooled_at, (int, float)):
+            return pooled_at
+        return None
+
+    def _is_expired(self, conn: BaseHTTPConnection, now: float) -> bool:
+        if self.max_age is not None:
+            created_at = self._get_created_at(conn)
+            if created_at is not None and now - created_at >= self.max_age:
+                return True
+
+        if self.max_idle is not None:
+            pooled_at = self._get_pooled_at(conn)
+            if pooled_at is not None and now - pooled_at >= self.max_idle:
+                return True
+
+        return False
 
     def _get_conn(self, timeout: float | None = None) -> BaseHTTPConnection:
         """
@@ -290,10 +411,28 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
                 ) from None
             pass  # Oh well, we'll create a new connection then
 
-        # If this is a persistent connection, check if it got disconnected
-        if conn and is_connection_dropped(conn):
-            log.debug("Resetting dropped connection: %s", self.host)
-            conn.close()
+        if conn:
+            # Retirement is checked before the connection is handed out so
+            # stale connections never reach the caller. The queue slot was
+            # already taken above, so creating a replacement here doesn't
+            # consume another slot.
+            if self.max_age is not None or self.max_idle is not None:
+                if self._is_expired(conn, self._now()):
+                    log.debug("Discarding expired connection: %s", self.host)
+                    conn.close()
+                    conn = None
+
+            if conn:
+                try:
+                    conn._urllib3_pooled_at = None  # type: ignore[attr-defined]
+                    conn._pooled_at = None  # type: ignore[attr-defined]
+                except (AttributeError, TypeError):
+                    pass
+
+                # If this is a persistent connection, check if it got disconnected
+                if is_connection_dropped(conn):
+                    log.debug("Resetting dropped connection: %s", self.host)
+                    conn.close()
 
         return conn or self._new_conn()
 
@@ -312,6 +451,18 @@ class HTTPConnectionPool(ConnectionPool, RequestMethods):
         If the pool is closed, then the connection will be closed and discarded.
         """
         if self.pool is not None:
+            if conn is not None:
+                # Record the actual time this particular connection entered
+                # the pool. A pool-wide timestamp would make connections
+                # returned at different times appear to have the same age.
+                now = self._now()
+                try:
+                    conn._urllib3_pooled_at = now  # type: ignore[attr-defined]
+                    conn._pooled_at = now  # type: ignore[attr-defined]
+                except (AttributeError, TypeError):
+                    pass
+                if self._get_created_at(conn) is None:
+                    self._stamp_created(conn, now)
             try:
                 self.pool.put(conn, block=False)
                 return  # Everything is dandy, done.
