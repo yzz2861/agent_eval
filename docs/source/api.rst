@@ -45,6 +45,33 @@ Handshake
 
 .. autofunction:: wsproto.handshake.server_extensions_handshake
 
+Subprotocols
+------------
+
+.. autoclass:: wsproto.subprotocols.Subprotocol
+   :members:
+
+.. autoclass:: wsproto.subprotocols.SubprotocolOffer
+   :members:
+
+.. autoclass:: wsproto.subprotocols.SubprotocolSelector
+   :members:
+
+.. autoclass:: wsproto.subprotocols.SubprotocolSelection
+   :members:
+
+.. autoclass:: wsproto.subprotocols.SubprotocolRejection
+   :members:
+
+.. autoclass:: wsproto.subprotocols.SubprotocolExclusion
+   :members:
+
+.. autoclass:: wsproto.subprotocols.SubprotocolError
+   :members:
+
+.. autoclass:: wsproto.subprotocols.SubprotocolConfigurationError
+   :members:
+
 Events
 ------
 

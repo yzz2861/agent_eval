@@ -6,6 +6,8 @@ Release History
 
 - Require ``event_hint`` when constructing ``RemoteProtocolError``.
   This is an API-breaking change.
+- Add subprotocol offer, selection, priority, exclusion, and handshake event
+  helpers while preserving the client's offered subprotocol order.
 
 1.3.2 (2025-11-20)
 ------------------
