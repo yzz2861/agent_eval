@@ -18,6 +18,16 @@ from .core import (
     UnknownFileWarning,
 )
 from .fanout import FanoutCache
+from .migrate import (
+    MigrationError,
+    MigrationEvent,
+    MigrationInProgress,
+    MigrationPhase,
+    MigrationReport,
+    ShardMigration,
+    migrate_shards,
+    migration_status,
+)
 from .persistent import Deque, Index
 from .recipes import (
     Averager,
@@ -41,14 +51,22 @@ __all__ = [
     'EmptyDirWarning',
     'FanoutCache',
     'Index',
+    'MigrationError',
+    'MigrationEvent',
+    'MigrationInProgress',
+    'MigrationPhase',
+    'MigrationReport',
     'JSONDisk',
     'Lock',
     'RLock',
+    'ShardMigration',
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',
     'barrier',
     'memoize_stampede',
+    'migrate_shards',
+    'migration_status',
     'throttle',
 ]
 

@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
+from .migrate import ShardMigration
 from .persistent import Deque, Index
 
 
@@ -35,11 +36,16 @@ class FanoutCache:
         directory = op.expandvars(directory)
 
         default_size_limit = DEFAULT_SETTINGS['size_limit']
-        size_limit = settings.pop('size_limit', default_size_limit) / shards
+        requested_size_limit = settings.pop(
+            'size_limit', default_size_limit
+        )
+        size_limit = requested_size_limit / shards
 
         self._count = shards
         self._directory = directory
         self._disk = disk
+        self._requested_size_limit = requested_size_limit
+        self._init_settings = dict(settings)
         self._shards = tuple(
             Cache(
                 directory=op.join(directory, '%03d' % num),
@@ -520,6 +526,68 @@ class FanoutCache:
         self._deques.clear()
         self._indexes.clear()
 
+    def migrate_shards(self, new_shards=3, old_shards=None, *,
+                       reopen=True, **options):
+        """Migrate this cache directory to a different shard count.
+
+        Explicit online migration entry point for a shared FanoutCache
+        directory. The migration runs in visible phases (prepare, copy,
+        reconcile, verify, switch, done) with short batches and a durable
+        resumable state file under the directory's .shard-migration folder.
+        See diskcache.migrate.ShardMigration for callbacks and options such
+        as batch_size, callback, on_phase, on_batch and on_key.
+
+        Ordinary get/set/delete traffic against the old layout keeps working
+        while the copy phases run. A failure before the switch leaves the
+        state on disk; calling the entry again reopens and continues.
+
+        When reopen is True (default), this live handle is closed and
+        rebound to the new shard count so the same instance keeps serving
+        get/set/delete against the migrated layout. Other worker processes
+        sharing the directory should be reopened with the new shard count
+        after the switch.
+
+        :param int new_shards: target number of shards (default 3)
+        :param int old_shards: current shard count (defaults to this handle)
+        :param bool reopen: rebind this handle to the new layout
+        :param options: forwarded to ShardMigration
+        :return: MigrationReport
+        """
+        if 'shards' in options:
+            new_shards = options.pop('shards')
+        if 'target_shards' in options:
+            new_shards = options.pop('target_shards')
+
+        old_count = self._count if old_shards is None else int(old_shards)
+        migration = ShardMigration(
+            self._directory,
+            new_shards=int(new_shards),
+            old_shards=old_count,
+            disk=self._disk,
+            **options,
+        )
+        report = migration.run()
+
+        if reopen:
+            timeout = self.timeout
+            self.close()
+            self._count = int(new_shards)
+            self._shards = tuple(
+                Cache(
+                    directory=op.join(self._directory, '%03d' % num),
+                    timeout=timeout,
+                    disk=self._disk,
+                    size_limit=(
+                        self._requested_size_limit / self._count
+                    ),
+                    **self._init_settings,
+                )
+                for num in range(self._count)
+            )
+            self._hash = self._shards[0].disk.hash
+
+        return report
+
     def __enter__(self):
         return self
 
@@ -685,3 +753,11 @@ class FanoutCache:
 
 
 FanoutCache.memoize = Cache.memoize  # type: ignore
+
+# Explicit shard-migration entry point. Imported after the class so the
+# FanoutCache.migrate_shards method and this module-level function coexist.
+from .migrate import migrate_shards  # noqa: E402,F401
+
+# Short aliases for the live-handle entry point.
+FanoutCache.reshard = FanoutCache.migrate_shards
+FanoutCache.migrate = FanoutCache.migrate_shards

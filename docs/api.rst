@@ -23,6 +23,29 @@ Read the :ref:`FanoutCache tutorial <tutorial-fanoutcache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+Shard Migration
+---------------
+
+Online migration of a shared FanoutCache directory from one shard count to
+another (for example 2 shards to 3 after expanding disk capacity). The
+migration runs in explicit, visible phases -- prepare, copy, reconcile,
+verify, switch, done -- uses short batches and per-key transactions instead
+of one long blocking transaction, journals concurrent deletes and updates,
+preserves expiration times and tags, and persists progress so a failure
+before the switch can be reopened and continued. The old shard directories
+are parked under the .shard-migration/backups directory during the cutover
+and a marker records the new layout.
+
+The explicit entry point is diskcache.migrate.migrate_shards (also exported
+as diskcache.migrate_shards) and the FanoutCache.migrate_shards method on a
+live cache. The command line entry point is python -m diskcache.migrate.
+
+.. automodule:: diskcache.migrate
+   :members:
+   :exclude-members: MIGRATION_PHASES, PHASE_PREPARE, PHASE_COPY,
+      PHASE_RECONCILE, PHASE_VERIFY, PHASE_SWITCH, PHASE_DONE,
+      MIGRATION_DIRNAME, STATE_FILENAME, MARKER_FILENAME, LOCK_FILENAME
+
 DjangoCache
 -----------
 
