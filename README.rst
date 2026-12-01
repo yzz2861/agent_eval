@@ -302,6 +302,51 @@ is currently not supported
 by the ``async`` functions.
 
 
+Checkpointing and resuming
+--------------------------
+
+The elements of a top-level array can be consumed incrementally
+while receiving a checkpoint after every complete element.
+Pass ``checkpoints=True`` to ``items``
+to receive ``(item, checkpoint)`` pairs:
+
+.. code-block:: python
+
+  import ijson
+
+  with open("large-array.json", "rb") as f:
+      for item, checkpoint in ijson.items(
+              f, "item", checkpoints=True, source_id="my-import"):
+          process(item)
+          last_checkpoint = checkpoint
+
+The checkpoint is only created after the complete element has been read;
+incomplete nested objects or arrays never produce one.
+Its ``offset`` points immediately after the last committed element,
+and its ``source_id`` records the explicit source identity.
+Resume by passing the checkpoint back together with the same identity:
+
+.. code-block:: python
+
+  with open("large-array.json", "rb") as f:
+      for item in ijson.items(
+              f, "item", checkpoint=last_checkpoint,
+              source_id="my-import"):
+          process(item)
+
+Seekable binary inputs are resumed by seeking directly to the checkpoint,
+so committed elements are not parsed again.  The remaining part of the array
+is still parsed, which means a missing array terminator raises
+``IncompleteJSONError`` instead of being accepted silently.
+A checkpoint cannot be resumed against a different ``source_id``;
+doing so raises ``SourceMismatchError``.
+
+Alternatively, ``checkpoints`` can be a callback (or an object with an
+``append`` or ``send`` method) to receive checkpoints while ``items``
+continues to yield only elements.  The same pairing is available directly
+from ``items_with_checkpoints``.
+
+
 Push interfaces
 ---------------
 

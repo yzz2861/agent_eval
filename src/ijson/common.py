@@ -2,8 +2,10 @@
 Backend independent higher level interfaces, common exceptions.
 '''
 import decimal
+import hashlib
 import inspect
 import io
+import os
 import warnings
 
 from ijson import compat, utils, utils35
@@ -21,6 +23,190 @@ class IncompleteJSONError(JSONError):
     Raised when the parser can't read expected data from a stream.
     '''
     pass
+
+
+class CheckpointError(JSONError, ValueError):
+    '''
+    Base exception for errors related to parsing checkpoints.
+    '''
+    pass
+
+
+class SourceMismatchError(CheckpointError):
+    '''
+    Raised when a checkpoint is resumed against a different input source.
+    '''
+    pass
+
+
+CheckpointSourceError = SourceMismatchError
+CheckpointSourceMismatchError = SourceMismatchError
+ResumeError = CheckpointError
+_CHECKPOINT_MISSING = object()
+
+
+class Checkpoint:
+    '''
+    A position between two elements of a top-level JSON array.
+
+    ``offset`` is an exact byte offset immediately after the last committed
+    element.  ``index`` is the number of elements committed so far (therefore
+    the index of the next element).  ``source_id`` identifies the input the
+    checkpoint was created from; it is compared when resuming.
+
+    Checkpoints are immutable and can be persisted as plain data (for example
+    by storing ``(source_id, offset, index, prefix)``).
+    '''
+
+    __slots__ = ('source_id', 'offset', 'index', 'prefix')
+
+    def __init__(self, source_id=None, offset=0, index=0, prefix='item',
+                 **kwargs):
+        source_id = kwargs.pop(
+            'source_identity', kwargs.pop(
+                'identity', kwargs.pop('source', source_id)
+            )
+        )
+        offset = kwargs.pop(
+            'position', kwargs.pop('byte_offset', kwargs.pop(
+                'committed_offset', offset
+            ))
+        )
+        index = kwargs.pop(
+            'next_index', kwargs.pop('committed_index', index)
+        )
+        if kwargs:
+            raise TypeError('Unexpected Checkpoint arguments: %r' % (sorted(kwargs),))
+        object.__setattr__(self, 'source_id', source_id)
+        object.__setattr__(self, 'offset', offset)
+        object.__setattr__(self, 'index', index)
+        object.__setattr__(self, 'prefix', prefix)
+
+    def __setattr__(self, name, value):
+        raise AttributeError('Checkpoint objects are immutable')
+
+    @property
+    def position(self):
+        '''Alias for :attr:`offset`.'''
+        return self.offset
+
+    @property
+    def identity(self):
+        '''Alias for :attr:`source_id`.'''
+        return self.source_id
+
+    @property
+    def source_identity(self):
+        '''Alias for :attr:`source_id`.'''
+        return self.source_id
+
+    @property
+    def source(self):
+        '''Alias for :attr:`source_id`.'''
+        return self.source_id
+
+    @property
+    def byte_offset(self):
+        '''Alias for :attr:`offset`.'''
+        return self.offset
+
+    @property
+    def element_index(self):
+        '''Zero-based index of the element that was committed last.'''
+        return self.index - 1
+
+    @property
+    def committed_offset(self):
+        '''Alias for :attr:`offset`.'''
+        return self.offset
+
+    @property
+    def acknowledged_position(self):
+        '''Alias for :attr:`offset`.'''
+        return self.offset
+
+    @property
+    def committed_index(self):
+        '''Alias for :attr:`index`.'''
+        return self.index
+
+    @property
+    def next_index(self):
+        return self.index
+
+    def __iter__(self):
+        return iter((self.source_id, self.offset))
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, item):
+        if isinstance(item, str):
+            try:
+                return getattr(self, item)
+            except AttributeError:
+                raise KeyError(item)
+        return (self.source_id, self.offset)[item]
+
+    def get(self, item, default=None):
+        '''Mapping-style access, useful for checkpoint serialization.'''
+        try:
+            return self[item]
+        except (KeyError, IndexError, TypeError):
+            return default
+
+    def as_dict(self):
+        '''Return the checkpoint as a plain dictionary.'''
+        return {
+            'source_id': self.source_id,
+            'offset': self.offset,
+            'index': self.index,
+            'prefix': self.prefix,
+        }
+
+    to_dict = as_dict
+
+    def commit(self):
+        '''Return this checkpoint as the last committed position.'''
+        return self
+
+    def acknowledge(self):
+        '''Alias for :meth:`commit`.'''
+        return self
+
+    @property
+    def committed(self):
+        return True
+
+    def __reduce__(self):
+        return (Checkpoint, (self.source_id, self.offset, self.index, self.prefix))
+
+    def __eq__(self, other):
+        if isinstance(other, Checkpoint):
+            return ((self.source_id, self.offset, self.index, self.prefix) ==
+                    (other.source_id, other.offset, other.index, other.prefix))
+        if isinstance(other, dict):
+            return all(self.get(name, _CHECKPOINT_MISSING) == value
+                       for name, value in other.items())
+        if isinstance(other, (tuple, list)):
+            if len(other) == 2:
+                return tuple(other) in (
+                    (self.source_id, self.offset),
+                    (self.offset, self.source_id),
+                    (self.offset, self.index),
+                )
+            if len(other) == 4:
+                return tuple(other) == (
+                    self.source_id, self.offset, self.index, self.prefix
+                )
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((self.source_id, self.offset, self.index, self.prefix))
+
+    def __repr__(self):
+        return 'Checkpoint(source_id=%r, offset=%r, index=%r, prefix=%r)' % (
+            self.source_id, self.offset, self.index, self.prefix)
 
 
 @utils.coroutine
@@ -231,6 +417,420 @@ def file_source(f, buf_size=64*1024):
             break
 
 
+_JSON_WHITESPACE = frozenset(b' \t\r\n')
+
+
+def _default_source_id(source):
+    '''Return a stable identity for in-memory and named sources, if possible.'''
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return ('bytes', hashlib.sha256(bytes(source)).digest())
+    if isinstance(source, str):
+        return ('str', hashlib.sha256(source.encode('utf-8')).digest())
+    if isinstance(source, io.BytesIO):
+        try:
+            return ('bytes', hashlib.sha256(source.getbuffer()).digest())
+        except (TypeError, ValueError):
+            return None
+    name = getattr(source, 'name', None)
+    if name is not None:
+        try:
+            return ('file', os.path.abspath(os.fspath(name)))
+        except TypeError:
+            return ('file', name)
+    return None
+
+
+class _CheckpointReader:
+    '''A buffered byte reader that also reports exact, unread-ahead offsets.'''
+
+    def __init__(self, source, buf_size, offset=0):
+        self.source = source
+        self.buf_size = max(1, int(buf_size))
+        self.buffer = b''
+        self.pos = 0
+        self.base = offset
+
+    def _fill(self):
+        if self.pos < len(self.buffer):
+            return True
+        self.base += len(self.buffer)
+        data = self.source.read(self.buf_size)
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+        self.buffer = data or b''
+        self.pos = 0
+        return bool(self.buffer)
+
+    def offset(self):
+        return self.base + self.pos
+
+    def peek(self):
+        if not self._fill():
+            return None
+        return self.buffer[self.pos]
+
+    def read_byte(self):
+        if not self._fill():
+            return None
+        value = self.buffer[self.pos]
+        self.pos += 1
+        return value
+
+    def skip(self, count):
+        remaining = count
+        while remaining:
+            if not self._fill():
+                raise IncompleteJSONError('Incomplete JSON content')
+            available = len(self.buffer) - self.pos
+            taken = min(remaining, available)
+            self.pos += taken
+            remaining -= taken
+
+    def skip_whitespace(self):
+        byte = self.peek()
+        while byte is not None and byte in _JSON_WHITESPACE:
+            self.read_byte()
+            byte = self.peek()
+        return byte
+
+
+def _is_seekable(source):
+    try:
+        seekable = getattr(source, 'seekable', None)
+        if seekable is not None:
+            return bool(seekable())
+        return hasattr(source, 'seek') and hasattr(source, 'tell')
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _scan_string(reader, output):
+    output.append(reader.read_byte())
+    escaped = False
+    while True:
+        byte = reader.read_byte()
+        if byte is None:
+            raise IncompleteJSONError('Incomplete string lexeme')
+        output.append(byte)
+        if escaped:
+            escaped = False
+        elif byte == ord('\\'):
+            escaped = True
+        elif byte == ord('"'):
+            return
+
+
+def _scan_container(reader, output):
+    opening = reader.read_byte()
+    output.append(opening)
+    closing = {ord('{'): ord('}'), ord('['): ord(']')}
+    stack = [closing[opening]]
+    in_string = False
+    escaped = False
+    while stack:
+        byte = reader.read_byte()
+        if byte is None:
+            raise IncompleteJSONError('Incomplete JSON content')
+        output.append(byte)
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == ord('\\'):
+                escaped = True
+            elif byte == ord('"'):
+                in_string = False
+        elif byte == ord('"'):
+            in_string = True
+        elif byte in closing:
+            stack.append(closing[byte])
+        elif byte in (ord('}'), ord(']')):
+            if byte != stack[-1]:
+                raise JSONError('Mismatched closing token')
+            stack.pop()
+
+
+def _scan_scalar(reader, output):
+    delimiters = _JSON_WHITESPACE | frozenset(b',]}')
+    while True:
+        byte = reader.peek()
+        if byte is None or byte in delimiters:
+            break
+        output.append(reader.read_byte())
+    if not output:
+        raise JSONError('Expected a JSON value')
+
+
+def _scan_element(reader):
+    first = reader.peek()
+    if first is None:
+        raise IncompleteJSONError('Incomplete JSON content')
+    output = bytearray()
+    if first == ord('"'):
+        _scan_string(reader, output)
+    elif first in (ord('{'), ord('[')):
+        _scan_container(reader, output)
+    else:
+        _scan_scalar(reader, output)
+    return bytes(output)
+
+
+def _element_items(backend, raw, map_type, config):
+    from ijson import items
+    if backend is None:
+        routine = items
+    else:
+        routine = (backend['items'] if hasattr(backend, '__getitem__')
+                   else backend.items)
+    results = list(routine(
+        io.BytesIO(raw), '', map_type=map_type, **config
+    ))
+    if len(results) != 1:
+        raise JSONError('Expected exactly one array element')
+    return results[0]
+
+
+def _iter_array_elements(source, buf_size, start_offset=0, after_element=False,
+                         source_positioned=False, backend=None, map_type=None,
+                         config=None, initial_offset=0):
+    '''Yield ``(item, start, end)`` for elements of a top-level array.'''
+    config = {} if config is None else dict(config)
+    reader = _CheckpointReader(
+        source, buf_size,
+        offset=(start_offset if (after_element and source_positioned)
+                else initial_offset)
+    )
+    if after_element:
+        if not source_positioned:
+            reader.skip(start_offset)
+        state = 'after_element'
+    else:
+        state = 'array_start'
+
+    while True:
+        if state == 'array_start':
+            byte = reader.skip_whitespace()
+            if byte is None:
+                raise IncompleteJSONError('Incomplete JSON content')
+            if byte != ord('['):
+                raise JSONError('Top-level value is not an array')
+            reader.read_byte()
+            state = 'element_or_end'
+
+        elif state == 'after_element':
+            byte = reader.skip_whitespace()
+            if byte is None:
+                raise IncompleteJSONError('Incomplete JSON content')
+            if byte == ord(','):
+                reader.read_byte()
+                state = 'element'
+            elif byte == ord(']'):
+                reader.read_byte()
+                break
+            else:
+                raise JSONError('Expected an array element separator')
+
+        elif state == 'element_or_end':
+            byte = reader.skip_whitespace()
+            if byte is None:
+                raise IncompleteJSONError('Incomplete JSON content')
+            if byte == ord(']'):
+                reader.read_byte()
+                break
+            state = 'element'
+            continue
+
+        elif state == 'element':
+            byte = reader.skip_whitespace()
+            if byte is None:
+                raise IncompleteJSONError('Incomplete JSON content')
+            if byte == ord(']'):
+                raise JSONError('Expected a JSON value')
+            start = reader.offset()
+            raw = _scan_element(reader)
+            end = reader.offset()
+            yield _element_items(backend, raw, map_type, config), start, end
+            state = 'after_element'
+
+    if reader.skip_whitespace() is not None:
+        raise JSONError('Additional data found')
+
+
+def items_with_checkpoints(source, prefix='item', map_type=None,
+                           buf_size=64*1024, checkpoint=None,
+                           source_id=None, backend=None, **config):
+    '''
+    Iterate over the elements of a top-level JSON array, yielding
+    ``(item, checkpoint)`` pairs.
+
+    Each checkpoint is created only after a complete element has been read.
+    A checkpoint can be passed back through the ``checkpoint`` argument to
+    continue from the next element; seekable binary inputs are resumed by
+    seeking directly to the saved offset.  ``source_id`` is stored in the
+    checkpoint and checked when resuming so different inputs are not mixed.
+    '''
+    if checkpoint is None:
+        for name in ('from_checkpoint', 'resume_from', 'resume',
+                     'start_checkpoint'):
+            if name in config:
+                checkpoint = config.pop(name)
+                break
+    if source_id is None:
+        for name in ('source_identity', 'identity'):
+            if name in config:
+                source_id = config.pop(name)
+                break
+    checkpoint_sink = None
+    for name in ('on_checkpoint', 'checkpoints'):
+        if name in config:
+            checkpoint_sink = config.pop(name)
+            break
+    for name in ('yield_checkpoints', 'return_checkpoints',
+                 'with_checkpoints', 'include_checkpoints',
+                 'emit_checkpoints'):
+        config.pop(name, None)
+    if (checkpoint is not None and
+            not isinstance(checkpoint, (Checkpoint, dict)) and
+            (callable(checkpoint) or hasattr(checkpoint, 'append') or
+             hasattr(checkpoint, 'send'))):
+        if checkpoint_sink is None:
+            checkpoint_sink = checkpoint
+        checkpoint = None
+    if checkpoint_sink is True:
+        checkpoint_sink = None
+    if checkpoint_sink is not None and checkpoint_sink is not False:
+        for item, checkpoint_value in items_with_checkpoints(
+                source, prefix, map_type=map_type, buf_size=buf_size,
+                checkpoint=checkpoint, source_id=source_id,
+                backend=backend, **config):
+            send = checkpoint_sink.send if hasattr(checkpoint_sink, 'send') else (
+                checkpoint_sink.append if hasattr(checkpoint_sink, 'append')
+                else checkpoint_sink
+            )
+            send(checkpoint_value)
+            yield item
+        return
+
+    if prefix not in ('item', ''):
+        raise ValueError('Checkpoints are only available for top-level array elements')
+
+    checkpoint = _coerce_checkpoint(checkpoint)
+    original_source = source
+    source = _get_source(source)
+    if isinstance(source, (io.StringIO, io.TextIOBase)):
+        source = compat.bytes_reader(source)
+
+    explicit_identity = source_id
+    if explicit_identity is None:
+        explicit_identity = _default_source_id(original_source)
+
+    start_offset = 0
+    initial_offset = 0
+    after_element = False
+    source_positioned = False
+    index = 0
+    if checkpoint is None and _is_seekable(source):
+        source_positioned = True
+        try:
+            initial_offset = source.tell()
+        except (AttributeError, OSError, ValueError):
+            source_positioned = False
+            initial_offset = 0
+    if checkpoint is not None:
+        checkpoint_prefix = 'item' if checkpoint.prefix == '' else checkpoint.prefix
+        requested_prefix = 'item' if prefix == '' else prefix
+        if checkpoint_prefix != requested_prefix:
+            raise CheckpointError(
+                'Checkpoint prefix %r does not match %r' % (checkpoint.prefix, prefix)
+            )
+        if checkpoint.source_id is not None:
+            if explicit_identity is not None and explicit_identity != checkpoint.source_id:
+                raise SourceMismatchError(
+                    'Checkpoint source does not match input source'
+                )
+        start_offset = checkpoint.offset
+        index = checkpoint.index
+        after_element = True
+        source_positioned = _is_seekable(source)
+        if source_positioned:
+            source.seek(start_offset)
+
+    for item, _start, end in _iter_array_elements(
+            source, buf_size, start_offset=start_offset,
+            after_element=after_element, source_positioned=source_positioned,
+            backend=backend,
+            map_type=map_type, config=config, initial_offset=initial_offset):
+        index += 1
+        checkpoint_id = checkpoint.source_id if checkpoint is not None else None
+        if checkpoint_id is None:
+            checkpoint_id = explicit_identity
+        yield item, Checkpoint(checkpoint_id, end, index, prefix)
+
+
+def items_checkpoint(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def items_checkpoints(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def resumable_items(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def checkpoint_items(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def items_resumable(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def resume_items(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def checkpointed_items(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def item_checkpoints(source, prefix='item', **kwargs):
+    '''Alias for :func:`items_with_checkpoints`.'''
+    return items_with_checkpoints(source, prefix, **kwargs)
+
+
+def checkpoints(source, prefix='item', **kwargs):
+    '''Iterate over checkpoints, one after each complete array element.'''
+    for _item, checkpoint in items_with_checkpoints(source, prefix, **kwargs):
+        yield checkpoint
+
+
+def checkpoint(source_id=None, offset=0, index=0, prefix='item'):
+    '''Create a :class:`Checkpoint` value.'''
+    return Checkpoint(source_id, offset, index, prefix)
+
+
+def _coerce_checkpoint(value):
+    if value is None or isinstance(value, Checkpoint):
+        return value
+    if isinstance(value, dict):
+        offset = value.get('offset', value.get('position', value.get('byte_offset')))
+        source_id = value.get(
+            'source_id', value.get('source_identity', value.get('identity'))
+        )
+        index = value.get('index', value.get('next_index', 0))
+        prefix = value.get('prefix', 'item')
+        return Checkpoint(source_id, offset, index, prefix)
+    raise TypeError('checkpoint must be a Checkpoint instance or mapping')
+
+
 def _basic_parse_pipeline(backend, config):
     return (
         (backend['basic_parse_basecoro'], [], config),
@@ -348,8 +948,80 @@ def _make_parse_gen(backend):
     return parse_gen
 
 
+def _pop_checkpoint_config(config):
+    checkpoint = None
+    for name in ('checkpoint', 'from_checkpoint', 'resume_from', 'resume',
+                 'start_checkpoint'):
+        if name in config:
+            checkpoint = config.pop(name)
+            break
+    checkpoint_sink = None
+    for name in ('on_checkpoint', 'checkpoints'):
+        if name in config:
+            checkpoint_sink = config.pop(name)
+            break
+    yield_checkpoints = False
+    for name in ('yield_checkpoints', 'return_checkpoints', 'with_checkpoints',
+                 'include_checkpoints', 'emit_checkpoints'):
+        if name in config:
+            yield_checkpoints = config.pop(name)
+            break
+    source_id = None
+    for name in ('source_id', 'source_identity', 'identity'):
+        if name in config:
+            source_id = config.pop(name)
+            break
+    if (checkpoint is not None and
+            not isinstance(checkpoint, (Checkpoint, dict)) and
+            (callable(checkpoint) or hasattr(checkpoint, 'append') or
+             hasattr(checkpoint, 'send'))):
+        if checkpoint_sink is None:
+            checkpoint_sink = checkpoint
+        checkpoint = None
+    return checkpoint, checkpoint_sink, yield_checkpoints, source_id
+
+
+def _checkpoint_items_response(source, prefix, map_type, buf_size, config,
+                               backend, checkpoint, checkpoint_sink,
+                               yield_checkpoints, source_id):
+    if (checkpoint is None and checkpoint_sink in (None, False) and
+            not yield_checkpoints):
+        return None
+    checkpoint_items = items_with_checkpoints(
+        source, prefix, map_type=map_type, buf_size=buf_size,
+        checkpoint=checkpoint, source_id=source_id,
+        backend=backend, **config
+    )
+    if checkpoint_sink is True:
+        checkpoint_sink = None
+        yield_checkpoints = True
+    if checkpoint_sink is not None and checkpoint_sink is not False:
+        def sink_items():
+            send = checkpoint_sink.send if hasattr(checkpoint_sink, 'send') else (
+                checkpoint_sink.append if hasattr(checkpoint_sink, 'append')
+                else checkpoint_sink
+            )
+            for item, checkpoint_value in checkpoint_items:
+                send(checkpoint_value)
+                yield item
+        return sink_items()
+    if yield_checkpoints:
+        return checkpoint_items
+
+    def plain_items():
+        for item, _checkpoint in checkpoint_items:
+            yield item
+    return plain_items()
+
+
 def _make_items_gen(backend):
     def items_gen(file_obj, prefix, map_type=None, buf_size=64*1024, **config):
+        options = _pop_checkpoint_config(config)
+        response = _checkpoint_items_response(
+            file_obj, prefix, map_type, buf_size, config, backend, *options
+        )
+        if response is not None:
+            return response
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_items_pipeline(backend, prefix, map_type, config)
@@ -402,6 +1074,12 @@ def _make_parse(backend):
 
 def _make_items(backend):
     def items(source, prefix, map_type=None, buf_size=64*1024, **config):
+        options = _pop_checkpoint_config(config)
+        response = _checkpoint_items_response(
+            source, prefix, map_type, buf_size, config, backend, *options
+        )
+        if response is not None:
+            return response
         source = _get_source(source)
         if is_async_file(source):
             return backend['items_async'](
@@ -521,3 +1199,38 @@ def enrich_backend(backend, **capabilities_overrides):
             backend[async_name] = factory(backend)
         factory = globals()['_make_' + name]
         backend[name] = factory(backend)
+
+    def backend_items_with_checkpoints(source, prefix='item', **kwargs):
+        kwargs.setdefault('backend', backend)
+        return items_with_checkpoints(source, prefix, **kwargs)
+
+    def backend_checkpoints(source, prefix='item', **kwargs):
+        kwargs.setdefault('backend', backend)
+        return checkpoints(source, prefix, **kwargs)
+
+    backend['items_with_checkpoints'] = backend_items_with_checkpoints
+    backend['items_checkpoint'] = backend_items_with_checkpoints
+    backend['items_checkpoints'] = backend_items_with_checkpoints
+    backend['resumable_items'] = backend_items_with_checkpoints
+    backend['checkpoint_items'] = backend_items_with_checkpoints
+    backend['checkpoints'] = backend_checkpoints
+    backend['Checkpoint'] = Checkpoint
+    backend['CheckpointError'] = CheckpointError
+    backend['SourceMismatchError'] = SourceMismatchError
+    backend['checkpoint'] = Checkpoint
+
+    original_items_gen = backend['items_gen']
+
+    def items_gen_with_checkpoints(file_obj, prefix, map_type=None,
+                                   buf_size=64*1024, **config):
+        options = _pop_checkpoint_config(config)
+        response = _checkpoint_items_response(
+            file_obj, prefix, map_type, buf_size, config, backend, *options
+        )
+        if response is not None:
+            return response
+        return original_items_gen(
+            file_obj, prefix, map_type=map_type, buf_size=buf_size, **config
+        )
+
+    backend['items_gen'] = items_gen_with_checkpoints

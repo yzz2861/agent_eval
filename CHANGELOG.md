@@ -2,6 +2,12 @@
 
 ## Development
 
+* Added checkpoint support for top-level array items.  ``ijson.items`` can
+  yield ``(item, checkpoint)`` pairs (or deliver checkpoints to a callback),
+  and a checkpoint can be passed back to resume from the last committed
+  element.  Checkpoints carry an explicit source identity and an exact byte
+  offset; seekable binary inputs resume by seeking, while the remaining array
+  is still validated for completeness.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).
