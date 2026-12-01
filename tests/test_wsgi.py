@@ -6,7 +6,6 @@ import os
 import typing as t
 
 import pytest
-
 from werkzeug import Request
 from werkzeug import wsgi
 from werkzeug.exceptions import BadRequest
@@ -17,6 +16,8 @@ from werkzeug.test import run_wsgi_app
 from werkzeug.wrappers import Response
 from werkzeug.wsgi import _RangeWrapper
 from werkzeug.wsgi import ClosingIterator
+from werkzeug.wsgi import stream_with_context
+from werkzeug.wsgi import StreamScope
 
 
 @pytest.mark.parametrize(
@@ -314,3 +315,195 @@ def test_closing_iterator():
     assert "".join(app_iter) == "some content"
     assert Namespace.got_close
     assert Namespace.got_additional
+
+
+class TrackingResource:
+    def __init__(self, events: list[str], name: str, fail: bool = False) -> None:
+        self.events = events
+        self.name = name
+        self.fail = fail
+
+    def __enter__(self) -> TrackingResource:
+        self.events.append(f"enter {self.name}")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.events.append(f"exit {self.name}")
+
+        if self.fail:
+            raise RuntimeError(f"cleanup {self.name}")
+
+
+class TrackingIterator:
+    def __init__(self, events: list[str], fail_after: int | None = None) -> None:
+        self.events = events
+        self.fail_after = fail_after
+        self.index = 0
+
+    def __iter__(self) -> TrackingIterator:
+        return self
+
+    def __next__(self) -> bytes:
+        if self.fail_after is not None and self.index == self.fail_after:
+            raise RuntimeError("read failure")
+
+        if self.index == 3:
+            raise StopIteration
+
+        value = f"chunk-{self.index}".encode()
+        self.index += 1
+        self.events.append(("byte", value))
+        return value
+
+    def close(self) -> None:
+        self.events.append("close iterator")
+
+
+def test_stream_scope_closes_without_consumption():
+    events: list[str] = []
+    stream = stream_with_context(
+        TrackingIterator(events),
+        TrackingResource(events, "first"),
+        TrackingResource(events, "second"),
+    )
+
+    stream.close()
+    stream.close()
+
+    assert events == [
+        "enter first",
+        "enter second",
+        "close iterator",
+        "exit second",
+        "exit first",
+    ]
+
+
+def test_stream_scope_context_enter_error_closes_iterator():
+    events: list[str] = []
+
+    class FailingResource(TrackingResource):
+        def __enter__(self) -> FailingResource:
+            super().__enter__()
+            raise RuntimeError("enter failure")
+
+    stream = StreamScope(TrackingIterator(events), FailingResource(events, "broken"))
+
+    with pytest.raises(RuntimeError, match="enter failure"):
+        next(stream)
+
+    assert events == ["enter broken", "close iterator"]
+
+
+def test_stream_scope_partial_consumption_close_order():
+    events: list[str | tuple[str, bytes]] = []
+    stream = StreamScope(
+        TrackingIterator(events),
+        TrackingResource(events, "first"),
+        TrackingResource(events, "second"),
+    )
+
+    assert next(stream) == b"chunk-0"
+    assert next(stream) == b"chunk-1"
+    stream.close()
+
+    assert events == [
+        "enter first",
+        "enter second",
+        ("byte", b"chunk-0"),
+        ("byte", b"chunk-1"),
+        "close iterator",
+        "exit second",
+        "exit first",
+    ]
+
+
+def test_stream_scope_exhaustion_closes_resources():
+    events: list[str | tuple[str, bytes]] = []
+    stream = StreamScope(TrackingIterator(events), TrackingResource(events, "resource"))
+
+    assert list(stream) == [b"chunk-0", b"chunk-1", b"chunk-2"]
+
+    assert events == [
+        "enter resource",
+        ("byte", b"chunk-0"),
+        ("byte", b"chunk-1"),
+        ("byte", b"chunk-2"),
+        "close iterator",
+        "exit resource",
+    ]
+
+
+def test_stream_scope_preserves_read_error_with_cleanup_error():
+    events: list[str | tuple[str, bytes]] = []
+    stream = StreamScope(
+        TrackingIterator(events, fail_after=1),
+        TrackingResource(events, "resource", fail=True),
+    )
+
+    assert next(stream) == b"chunk-0"
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        next(stream)
+
+    assert [type(exc).__name__ for exc in exc_info.value.exceptions] == [
+        "RuntimeError",
+        "RuntimeError",
+    ]
+    assert str(exc_info.value.exceptions[0]) == "read failure"
+    assert str(exc_info.value.exceptions[1]) == "cleanup resource"
+    assert events == [
+        "enter resource",
+        ("byte", b"chunk-0"),
+        "close iterator",
+        "exit resource",
+    ]
+
+
+def test_stream_scope_close_cleanup_error():
+    events: list[str] = []
+    stream = StreamScope(
+        TrackingIterator(events),
+        TrackingResource(events, "resource", fail=True),
+    )
+
+    next(stream)
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        stream.close()
+
+    assert len(exc_info.value.exceptions) == 1
+    assert str(exc_info.value.exceptions[0]) == "cleanup resource"
+    assert events == [
+        "enter resource",
+        ("byte", b"chunk-0"),
+        "close iterator",
+        "exit resource",
+    ]
+
+
+def test_stream_scope_multiple_cleanup_errors():
+    events: list[str] = []
+    stream = StreamScope(
+        TrackingIterator(events),
+        TrackingResource(events, "first", fail=True),
+        TrackingResource(events, "second", fail=True),
+    )
+
+    next(stream)
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        stream.close()
+
+    assert [str(exc) for exc in exc_info.value.exceptions] == [
+        "cleanup second",
+        "cleanup first",
+    ]
+    assert events == [
+        "enter first",
+        "enter second",
+        ("byte", b"chunk-0"),
+        "close iterator",
+        "exit second",
+        "exit first",
+    ]

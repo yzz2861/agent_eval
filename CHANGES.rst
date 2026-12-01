@@ -269,6 +269,8 @@ Version 3.2.0
     :issue:`3294`
 -   ``Request.application`` passes type checking when decorating a method.
     :issue:`3295`
+-   Add ``stream_with_context`` to keep request and other resources available
+    while a response iterator is consumed and closed.
 -   Removed the ``DebuggedApplication`` ``request_key`` parameter and attribute.
     :issue:`3297`
 -   ``send_file`` will detect the path, size, and modification time from

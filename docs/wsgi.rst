@@ -17,6 +17,11 @@ iterator and the input stream.
 
 .. autoclass:: ClosingIterator
 
+.. autoclass:: StreamScope
+    :members:
+
+.. autofunction:: stream_with_context
+
 .. autoclass:: FileWrapper
 
 .. autoclass:: LimitedStream

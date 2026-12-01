@@ -25,6 +25,7 @@ from ..utils import cached_property
 from ..wsgi import _FileWrapper
 from ..wsgi import _get_server
 from ..wsgi import _LimitedStream
+from ..wsgi import stream_with_context
 
 T = t.TypeVar("T")
 
@@ -228,13 +229,23 @@ class Request(_SansIORequest):
             # bound method (self, environ, start_response).
             *rest, environ, start_response = args
 
-            with cls(environ) as request:
-                try:
-                    response = f(*rest, request)
-                except HTTPException as e:
-                    response = e.get_response()
+            request = cls(environ)
 
-                return response(request.environ, start_response)
+            try:
+                response = f(*rest, request)
+            except HTTPException as e:
+                response = e.get_response()
+            except BaseException:
+                request.close()
+                raise
+
+            try:
+                app_iter = response(request.environ, start_response)
+            except BaseException:
+                request.close()
+                raise
+
+            return stream_with_context(app_iter, request)
 
         return application
 

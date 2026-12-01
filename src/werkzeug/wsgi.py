@@ -280,6 +280,137 @@ class ClosingIterator:
             callback()
 
 
+class StreamScope:
+    """Bind a response iterator to context managers for its full lifetime.
+
+    The contexts are entered when iteration starts or the scope is closed,
+    then closed when the iterator is exhausted or the scope is closed. If the
+    iterator is closed without being consumed, the contexts are still closed.
+    The underlying iterator's ``close`` method is called before the contexts,
+    in reverse entry order.
+
+    If an error occurs while reading from the iterator, that original error is
+    preserved. A failure while closing resources is grouped with it instead of
+    replacing it.
+    """
+
+    def __init__(
+        self,
+        iterable: t.Iterable[bytes],
+        *contexts: t.ContextManager[t.Any],
+    ) -> None:
+        self._iterator = iter(iterable)
+        self._contexts = contexts
+        self._entered_count = 0
+        self._closed = False
+
+    def __iter__(self) -> StreamScope:
+        self._enter()
+        return self
+
+    def _enter(self) -> None:
+        if self._entered_count == len(self._contexts) or self._closed:
+            return
+
+        try:
+            for context in self._contexts:
+                context.__enter__()
+                self._entered_count += 1
+
+            self._entered_count = len(self._contexts)
+        except BaseException as exc:
+            try:
+                self._cleanup()
+            except BaseException as close_exc:
+                group = self._group("stream setup and cleanup failed", exc, close_exc)
+                raise group from close_exc
+
+            raise
+
+    def _close_iterator(self) -> None:
+        close = getattr(self._iterator, "close", None)
+
+        if close is not None:
+            close()
+
+    def _cleanup(self) -> None:
+        if self._closed:
+            return
+
+        self._closed = True
+        exceptions: list[BaseException] = []
+
+        try:
+            self._close_iterator()
+        except BaseException as exc:
+            exceptions.append(exc)
+
+        for context in reversed(self._contexts[: self._entered_count]):
+            try:
+                context.__exit__(None, None, None)
+            except BaseException as exc:
+                exceptions.append(exc)
+
+        if exceptions:
+            raise ExceptionGroup("stream cleanup failed", exceptions)
+
+    def _group(
+        self,
+        message: str,
+        original: BaseException,
+        cleanup_error: BaseException,
+    ) -> ExceptionGroup:
+        exceptions = [original]
+
+        if isinstance(cleanup_error, ExceptionGroup):
+            exceptions.extend(cleanup_error.exceptions)
+        else:
+            exceptions.append(cleanup_error)
+
+        group = ExceptionGroup(message, exceptions)
+        group.__cause__ = cleanup_error
+        return group
+
+    def __next__(self) -> bytes:
+        self._enter()
+
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException as exc:
+            try:
+                self._cleanup()
+            except BaseException as close_exc:
+                group = self._group(
+                    "stream iteration and cleanup failed", exc, close_exc
+                )
+                raise group from close_exc
+
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+
+        self._enter()
+        self._cleanup()
+
+
+def stream_with_context(
+    iterable: t.Iterable[bytes], *contexts: t.ContextManager[t.Any]
+) -> StreamScope:
+    """Wrap an iterable so context managers remain active while streaming.
+
+    This is useful when a response generator needs the request or another
+    resource that would otherwise be cleaned up before the response is fully
+    sent. The returned iterable must be closed by the WSGI server or test
+    client; WSGI response iterators are required to provide ``close``.
+    """
+    return StreamScope(iterable, *contexts)
+
+
 def _wrap_file(
     environ: wt.WSGIEnvironment, file: t.IO[bytes], buffer_size: int = 128 * 1024
 ) -> t.Iterable[bytes]:

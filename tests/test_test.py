@@ -4,7 +4,6 @@ from functools import partial
 from io import BytesIO
 
 import pytest
-
 from werkzeug.datastructures import Authorization
 from werkzeug.datastructures import FileStorage
 from werkzeug.datastructures import Headers
@@ -695,6 +694,161 @@ def test_run_wsgi_app_closing_iterator():
     assert run_wsgi_app(bar, {}, True)[0] == ["bar"]
 
     assert len(got_close) == 2
+
+
+def test_client_unbuffered_stream_request_scope():
+    events: list[str | tuple[str, bytes]] = []
+
+    @Request.application
+    def app(request):
+        assert request.environ["werkzeug.request"] is request
+
+        def generate():
+            try:
+                events.append(("request", request.path.encode()))
+                events.append(("byte", b"abc"))
+                yield b"abc"
+            finally:
+                events.append("close generator")
+
+        response = Response(generate())
+        response.call_on_close(lambda: events.append("response cleanup"))
+        return response
+
+    response = Client(app).get("/download", buffered=False)
+
+    assert next(response.response) == b"abc"
+    response.close()
+
+    assert events == [
+        ("request", b"/download"),
+        ("byte", b"abc"),
+        "close generator",
+        "response cleanup",
+    ]
+
+
+def test_client_buffered_stream_request_scope():
+    events: list[str | tuple[str, bytes]] = []
+
+    @Request.application
+    def app(request):
+        def generate():
+            try:
+                events.append(("request", request.path.encode()))
+                events.append(("byte", b"abc"))
+                yield b"abc"
+                events.append(("byte", b"def"))
+                yield b"def"
+            finally:
+                events.append("close generator")
+
+        response = Response(generate())
+        response.call_on_close(lambda: events.append("response cleanup"))
+        return response
+
+    response = Client(app).get("/download", buffered=True)
+
+    assert response.data == b"abcdef"
+    assert events == [
+        ("request", b"/download"),
+        ("byte", b"abc"),
+        ("byte", b"def"),
+        "close generator",
+        "response cleanup",
+    ]
+
+
+def test_stream_scope_error_before_start_response():
+    events: list[str] = []
+
+    class Resource:
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            events.append("exit")
+
+    @Request.application
+    def app(request):
+        resource = Resource()
+
+        def generate():
+            with resource:
+                raise RuntimeError("before headers")
+                yield b"unreachable"
+
+        return Response(generate())
+
+    with pytest.raises(RuntimeError, match="before headers"):
+        Client(app).get("/")
+
+    assert events == ["enter", "exit"]
+
+
+def test_stream_scope_error_after_headers_preserves_error():
+    events: list[str | tuple[str, bytes]] = []
+
+    @Request.application
+    def app(request):
+        def generate():
+            events.append(("byte", b"abc"))
+            yield b"abc"
+            raise RuntimeError("original read failure")
+
+        return Response(generate())
+
+    response = Client(app).get("/", buffered=False)
+    assert next(response.response) == b"abc"
+
+    with pytest.raises(RuntimeError, match="original read failure"):
+        next(response.response)
+
+    assert events == [("byte", b"abc")]
+
+
+def test_stream_scope_closes_request_after_read_error():
+    closed = []
+
+    class CloseTrackingRequest(Request):
+        def close(self):
+            closed.append(None)
+            super().close()
+
+    @CloseTrackingRequest.application
+    def app(request):
+        def generate():
+            yield b"abc"
+            raise RuntimeError("original read failure")
+
+        return Response(generate())
+
+    response = Client(app).get("/", buffered=False)
+    assert next(response.response) == b"abc"
+
+    with pytest.raises(RuntimeError, match="original read failure"):
+        next(response.response)
+
+    assert closed == [None]
+
+
+def test_request_application_closes_request_before_response():
+    closed = []
+
+    class CloseTrackingRequest(Request):
+        def close(self):
+            closed.append(None)
+            super().close()
+
+    @CloseTrackingRequest.application
+    def app(request):
+        raise RuntimeError("before response")
+
+    with pytest.raises(RuntimeError, match="before response"):
+        Client(app).get("/")
+
+    assert closed == [None]
 
 
 def iterable_middleware(app):
