@@ -1481,6 +1481,13 @@ class croniter:
         duration_in_second = (to_datetime - from_datetime).total_seconds() + precision_in_seconds
         return (max(tdp, tdt) - min(tdp, tdt)).total_seconds() < duration_in_second
 
+    def intersection(self, other, start, stop, **kwargs):
+        """Yield instants where this schedule and ``other`` both match.
+
+        This is a convenience wrapper around :func:`croniter_intersection`.
+        """
+        return croniter_intersection(start, stop, self, other, **kwargs)
+
 
 def croniter_range(
     start,
@@ -1559,6 +1566,412 @@ def croniter_range(
     except CroniterBadDateError:
         # Stop iteration when this exception is raised; no match found within the given year range
         return
+
+
+def _utc_sort_key(value: datetime.datetime) -> datetime.datetime:
+    """Return an instant that can be compared without wall-clock/fold ambiguity."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC_DT)
+    return value.astimezone(UTC_DT)
+
+
+def _intersection_datetime(value, tzinfo):
+    if tzinfo is None:
+        return value
+    if value.tzinfo is None:
+        return value.replace(tzinfo=tzinfo)
+    return value.astimezone(tzinfo)
+
+
+def _intersection_stream(
+    cron_expr,
+    start_time,
+    direction,
+    croniter_cls,
+    day_or,
+    second_at_beginning,
+    expand_from_start_time,
+    max_years_between_matches,
+    hash_id,
+):
+    """Create a croniter and bind it to the boundary/direction of one stream."""
+    if isinstance(cron_expr, croniter):
+        cron_expr.set_current(start_time, force=True)
+        return cron_expr.get_prev if direction < 0 else cron_expr.get_next
+
+    stream = croniter_cls(
+        cron_expr,
+        start_time,
+        ret_type=datetime.datetime,
+        day_or=day_or,
+        max_years_between_matches=max_years_between_matches,
+        hash_id=hash_id,
+        second_at_beginning=second_at_beginning,
+        expand_from_start_time=expand_from_start_time,
+    )
+    return stream.get_prev if direction < 0 else stream.get_next
+
+
+def _matches_instant(
+    cron_expr,
+    instant,
+    croniter_cls,
+    day_or,
+    second_at_beginning,
+    expand_from_start_time,
+    max_years_between_matches,
+    hash_id,
+):
+    """Return whether an absolute instant is a fire time of the expression.
+
+    The search starts one microsecond before the instant.  Croniter's match()
+    helper compares wall clocks for ambiguous times, which would treat both
+    New York 01:30 values as the same instant; comparing converted UTC values
+    keeps the two fall-back instants distinct.
+    """
+    if isinstance(cron_expr, croniter):
+        # Do not disturb the caller's iterator while testing the endpoint.
+        probe = copy.deepcopy(cron_expr)
+        probe.set_current(instant - datetime.timedelta(microseconds=1), force=True)
+    else:
+        probe = croniter_cls(
+            cron_expr,
+            instant - datetime.timedelta(microseconds=1),
+            ret_type=datetime.datetime,
+            day_or=day_or,
+            max_years_between_matches=max_years_between_matches,
+            hash_id=hash_id,
+            second_at_beginning=second_at_beginning,
+            expand_from_start_time=expand_from_start_time,
+        )
+
+    target = _utc_sort_key(instant)
+    try:
+        while True:
+            candidate = probe.get_next(datetime.datetime)
+            candidate_key = _utc_sort_key(candidate)
+            if candidate_key >= target:
+                return candidate_key == target
+    except CroniterBadDateError:
+        return False
+
+
+def croniter_intersection(
+    start=None,
+    stop=None,
+    expr_a=None,
+    expr_b=None,
+    ret_type=None,
+    day_or=True,
+    exclude_ends=False,
+    _croniter=None,
+    second_at_beginning=False,
+    expand_from_start_time=False,
+    tz_a=None,
+    tz_b=None,
+    include_start=None,
+    include_stop=None,
+    include_ends=None,
+    exclude_start=False,
+    exclude_stop=False,
+    hash_id_a=None,
+    hash_id_b=None,
+    max_years_between_matches=None,
+    output_tz=None,
+    **kwargs,
+):
+    """Yield instants that match both cron expressions inside a finite interval.
+
+    Each expression is evaluated in its own timezone.  Direction, ordering and
+    de-duplication all use UTC instants, so the two real instants produced by a
+    DST fall-back are never confused merely because their local wall clocks
+    carry the same name.
+
+    The interval is inclusive at both ends by default, like
+    :func:`croniter_range`.  ``exclude_ends`` (or ``include_start`` /
+    ``include_stop``) controls the boundaries independently.  Passing a
+    ``start`` greater than ``stop`` walks backwards from ``start``.
+
+    Both cron streams are advanced lazily.  A stream that runs past the finite
+    interval is abandoned, so a missing intersection ends the generator rather
+    than raising or searching indefinitely.
+    """
+    if _croniter is None:
+        _croniter = croniter
+
+    # Aliases keep the helper usable with the natural names from a two-plant
+    # description, and with expression-first call order.
+    if start is None:
+        start = kwargs.pop("start_time", None)
+        if start is None:
+            start = kwargs.pop("from_datetime", None)
+    if stop is None:
+        stop = kwargs.pop("end", None)
+        if stop is None:
+            stop = kwargs.pop("stop_time", None)
+        if stop is None:
+            stop = kwargs.pop("to_datetime", None)
+    expr_utc = kwargs.pop("expr_utc", None)
+    expr_local = kwargs.pop("expr_local", None)
+    if expr_a is None:
+        expr_a = (
+            expr_utc
+            or kwargs.pop("expr1", None)
+            or kwargs.pop("cron_a", None)
+            or kwargs.pop("cron1", None)
+            or kwargs.pop("expr_format1", None)
+            or kwargs.pop("utc_expression", None)
+        )
+    if expr_b is None:
+        expr_b = (
+            expr_local
+            or kwargs.pop("expr2", None)
+            or kwargs.pop("cron_b", None)
+            or kwargs.pop("cron2", None)
+            or kwargs.pop("expr_format2", None)
+            or kwargs.pop("local_expression", None)
+        )
+
+    if tz_a is None:
+        for name in (
+            "tz1",
+            "tzinfo1",
+            "timezone1",
+            "tzinfo_a",
+            "timezone_a",
+            "utc_tz",
+            "tz_utc",
+            "timezone_utc",
+        ):
+            if kwargs.get(name) is not None:
+                tz_a = kwargs.pop(name)
+                break
+    if tz_b is None:
+        for name in (
+            "tz2",
+            "tzinfo2",
+            "timezone2",
+            "tzinfo_b",
+            "timezone_b",
+            "local_tz",
+            "tz_local",
+            "timezone_local",
+        ):
+            if kwargs.get(name) is not None:
+                tz_b = kwargs.pop(name)
+                break
+    if output_tz is None:
+        for name in ("ret_tz", "result_tz", "output_timezone", "tzinfo"):
+            if kwargs.get(name) is not None:
+                output_tz = kwargs.pop(name)
+                break
+    inclusive = kwargs.pop("inclusive", None)
+    if kwargs:
+        unknown = ", ".join(sorted(kwargs))
+        raise TypeError(f"croniter_intersection() got unexpected keyword argument(s): {unknown}")
+
+    # Accept expression-first and (iterator, iterator, start, stop) spellings as
+    # well as the canonical (start, stop, expression_a, expression_b) order.
+    if isinstance(start, croniter) and isinstance(stop, croniter):
+        start, stop, expr_a, expr_b = expr_a, expr_b, start, stop
+    elif isinstance(start, str) and isinstance(stop, str) and not isinstance(expr_a, str):
+        start, stop, expr_a, expr_b = expr_a, expr_b, start, stop
+
+    if start is None or stop is None:
+        raise TypeError("croniter_intersection() requires both start and stop bounds")
+    if expr_a is None or expr_b is None:
+        raise TypeError("croniter_intersection() requires two cron expressions")
+    if expr_a is expr_b and isinstance(expr_a, croniter):
+        expr_b = copy.deepcopy(expr_a)
+
+    # A timezone object in the ret_type/day_or slots means the caller used the
+    # positional ``..., expr_a, expr_b, tz_a, tz_b`` form.
+    if tz_a is None and ret_type is not None and isinstance(ret_type, datetime.tzinfo):
+        tz_a, ret_type = ret_type, None
+    if tz_b is None and isinstance(day_or, datetime.tzinfo):
+        tz_b, day_or = day_or, True
+
+    auto_rt = datetime.datetime
+    if type(start) is not type(stop) and not (
+        isinstance(start, type(stop)) or isinstance(stop, type(start))
+    ):
+        raise CroniterBadTypeRangeError(
+            f"The start and stop must be same type.  {type(start)} != {type(stop)}"
+        )
+    if isinstance(start, (float, int)):
+        start = datetime.datetime.fromtimestamp(start, tz=UTC_DT)
+        stop = datetime.datetime.fromtimestamp(stop, tz=UTC_DT)
+        auto_rt = float
+    if ret_type is None:
+        ret_type = auto_rt
+    if not issubclass(ret_type, (float, datetime.datetime)):
+        raise TypeError("Invalid ret_type, only 'float' or 'datetime' is acceptable.")
+
+    if include_start is None:
+        include_start = not exclude_ends
+    if include_stop is None:
+        include_stop = not exclude_ends
+    if isinstance(inclusive, (tuple, list)) and len(inclusive) == 2:
+        include_start, include_stop = bool(inclusive[0]), bool(inclusive[1])
+    elif inclusive is not None:
+        include_ends = inclusive
+    if include_ends is not None:
+        include_start = include_stop = bool(include_ends)
+    if exclude_start:
+        include_start = False
+    if exclude_stop:
+        include_stop = False
+
+    # A preconfigured iterator carries its own timezone.  Explicit tz_a/tz_b
+    # arguments still win, which lets callers rebind an iterator deliberately.
+    if tz_a is None:
+        if isinstance(expr_a, croniter) and expr_a.tzinfo is not None:
+            tz_a = expr_a.tzinfo
+        elif start.tzinfo is not None:
+            tz_a = start.tzinfo
+    if tz_b is None:
+        if isinstance(expr_b, croniter) and expr_b.tzinfo is not None:
+            tz_b = expr_b.tzinfo
+        elif start.tzinfo is not None:
+            tz_b = start.tzinfo
+        else:
+            tz_b = tz_a
+
+    if output_tz is None:
+        output_tz = start.tzinfo if start.tzinfo is not None else (tz_b or tz_a)
+
+    # Naive bounds have no intrinsic UTC instant.  When the caller supplied a
+    # plant timezone, treat the bounds as wall clock in that zone; this mirrors
+    # croniter_range's naive handling and keeps one boundary instant for both
+    # streams.  A single naive end takes the timezone from the aware end.
+    if start.tzinfo is None and stop.tzinfo is not None:
+        start = start.replace(tzinfo=stop.tzinfo)
+    elif stop.tzinfo is None and start.tzinfo is not None:
+        stop = stop.replace(tzinfo=start.tzinfo)
+    elif start.tzinfo is None and stop.tzinfo is None and (tz_b or tz_a):
+        boundary_tz = tz_b or tz_a
+        start = start.replace(tzinfo=boundary_tz)
+        stop = stop.replace(tzinfo=boundary_tz)
+
+    start_key = _utc_sort_key(start)
+    stop_key = _utc_sort_key(stop)
+    direction = 1 if start_key <= stop_key else -1
+
+    if max_years_between_matches is None:
+        max_years_between_matches = max(1, math.floor(abs(stop_key.year - start_key.year)) + 1)
+
+    def stream_start(tzinfo):
+        return _intersection_datetime(start, tzinfo)
+
+    def materialize(candidate_a):
+        if issubclass(ret_type, float):
+            return datetime_to_timestamp(candidate_a)
+        if output_tz is not None:
+            return _intersection_datetime(candidate_a, output_tz)
+        return candidate_a
+
+    last_key = None
+    yield_start = include_start
+    if yield_start:
+        for cron_expr, stream_tz, hash_id in (
+            (expr_a, tz_a, hash_id_a),
+            (expr_b, tz_b, hash_id_b),
+        ):
+            instant_a = stream_start(stream_tz)
+            if not _matches_instant(
+                cron_expr,
+                instant_a,
+                _croniter,
+                day_or,
+                second_at_beginning,
+                expand_from_start_time,
+                max_years_between_matches,
+                hash_id,
+            ):
+                yield_start = False
+                break
+
+    if yield_start:
+        last_key = start_key
+        yield materialize(stream_start(tz_a))
+
+    stream_a = _intersection_stream(
+        expr_a,
+        stream_start(tz_a),
+        direction,
+        _croniter,
+        day_or,
+        second_at_beginning,
+        expand_from_start_time,
+        max_years_between_matches,
+        hash_id_a,
+    )
+    stream_b = _intersection_stream(
+        expr_b,
+        stream_start(tz_b),
+        direction,
+        _croniter,
+        day_or,
+        second_at_beginning,
+        expand_from_start_time,
+        max_years_between_matches,
+        hash_id_b,
+    )
+
+    def next_candidate(step):
+        while True:
+            try:
+                candidate = step(datetime.datetime)
+            except CroniterBadDateError:
+                return None
+            key = _utc_sort_key(candidate)
+            if direction > 0:
+                if key > stop_key:
+                    return None
+                if key < start_key or (key == start_key and not include_start):
+                    continue
+                if key == stop_key and not include_stop:
+                    return None
+            else:
+                if key < stop_key:
+                    return None
+                if key > start_key or (key == start_key and not include_start):
+                    continue
+                if key == stop_key and not include_stop:
+                    return None
+            return candidate
+
+    candidate_a = next_candidate(stream_a)
+    candidate_b = next_candidate(stream_b)
+
+    while candidate_a is not None and candidate_b is not None:
+        key_a = _utc_sort_key(candidate_a)
+        key_b = _utc_sort_key(candidate_b)
+        if key_a == key_b:
+            if key_a != last_key:
+                last_key = key_a
+                yield materialize(candidate_a)
+            candidate_a = next_candidate(stream_a)
+            candidate_b = next_candidate(stream_b)
+        elif (key_a < key_b) == (direction > 0):
+            candidate_a = next_candidate(stream_a)
+        else:
+            candidate_b = next_candidate(stream_b)
+
+
+def croniter_intersect(*args, **kwargs):
+    """Alias for :func:`croniter_intersection`."""
+    return croniter_intersection(*args, **kwargs)
+
+
+def croniter_range_intersection(*args, **kwargs):
+    """Alias for :func:`croniter_intersection`."""
+    return croniter_intersection(*args, **kwargs)
+
+
+def croniter_intersection_range(*args, **kwargs):
+    """Alias for :func:`croniter_intersection`."""
+    return croniter_intersection(*args, **kwargs)
 
 
 class HashExpander:

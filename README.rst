@@ -452,6 +452,35 @@ List the first Saturday of every month in 2019::
     >>>     print(dt)
 
 
+Intersecting two schedules
+==========================
+Use ``croniter_intersection()`` to find instants that match two cron
+expressions inside a finite interval. Each expression can use its own timezone,
+and candidates are compared and ordered by their UTC instants. The generator
+advances both cron streams lazily and stops when either stream leaves the
+interval, so a missing intersection simply produces no more values.
+
+The interval includes both ends by default. Use ``exclude_ends=True`` to make
+both ends exclusive, or ``include_start`` / ``include_stop`` to choose per end.
+Swap ``start`` and ``stop`` to search backwards.
+
+    >>> from datetime import datetime, timezone
+    >>> from zoneinfo import ZoneInfo
+    >>> from croniter import croniter_intersection
+    >>> plant = ZoneInfo("America/New_York")
+    >>> start = datetime(2021, 11, 7, 0, 0, tzinfo=plant)
+    >>> stop = datetime(2021, 11, 7, 3, 0, tzinfo=plant)
+    >>> list(croniter_intersection(
+    ...     start, stop, "30 5 * * *", "30 1 * * *",
+    ...     tz_a=timezone.utc, tz_b=plant,
+    ... ))
+    [datetime.datetime(2021, 11, 7, 1, 30, tzinfo=zoneinfo.ZoneInfo(key='America/New_York'))]
+
+On the fall-back night New York has two 01:30 instants. The result is the EDT
+one because 05:30 UTC, not 06:30 UTC, is the instant named by the UTC
+expression.
+
+
 Hashed expressions
 ==================
 

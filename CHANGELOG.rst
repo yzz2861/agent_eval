@@ -4,6 +4,9 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+- Added ``croniter_intersection()`` for lazily finding instants that match two
+  cron expressions within a finite UTC-ordered interval, with independent
+  timezones per expression and explicit boundary inclusion control.
 
 7.0.0 (2026-11-08)
 ------------------
@@ -994,4 +997,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-

@@ -15,7 +15,11 @@ from .croniter import (
     CroniterNotAlphaError,
     CroniterUnsupportedSyntaxError,
     croniter,
+    croniter_intersect,
+    croniter_intersection,
+    croniter_intersection_range,
     croniter_range,
+    croniter_range_intersection,
     datetime_to_timestamp,
 )
 
@@ -36,6 +40,10 @@ __all__ = [
     "CroniterUnsupportedSyntaxError",
     "cron_m",
     "croniter",
+    "croniter_intersect",
+    "croniter_intersection",
+    "croniter_intersection_range",
     "croniter_range",
+    "croniter_range_intersection",
     "datetime_to_timestamp",
 ]
