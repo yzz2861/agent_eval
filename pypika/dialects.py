@@ -98,6 +98,7 @@ class MySQLQuery(Query):
 class MySQLQueryBuilder(QueryBuilder):
     QUOTE_CHAR = "`"
     QUERY_CLS = MySQLQuery
+    SUPPORTS_INSERT_DEFAULT = True
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(dialect=Dialects.MYSQL, **kwargs)
@@ -171,6 +172,9 @@ class MySQLQueryBuilder(QueryBuilder):
 
     def _on_duplicate_key_ignore_sql(self) -> str:
         return " ON DUPLICATE KEY IGNORE"
+
+    def _default_values_sql(self, **kwargs: Any) -> str:
+        return " () VALUES ()"
 
     @builder
     def modifier(self, value: str) -> None:
@@ -952,8 +956,12 @@ class SQLLiteQuery(Query):
         return SQLLiteQueryBuilder(**kwargs)
 
 
+SQLiteQuery = SQLLiteQuery
+
+
 class SQLLiteQueryBuilder(QueryBuilder):
     QUERY_CLS = SQLLiteQuery
+    SUPPORTS_INSERT_DEFAULT = False
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(dialect=Dialects.SQLLITE, wrapper_cls=SQLLiteValueWrapper, **kwargs)

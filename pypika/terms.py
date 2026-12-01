@@ -574,6 +574,17 @@ class NullValue(LiteralValue):
         super().__init__("null", alias)
 
 
+class DefaultValue(LiteralValue):
+    """The SQL ``DEFAULT`` keyword, used as a value in an INSERT row."""
+
+    def __init__(self, alias: str | None = None) -> None:
+        super().__init__("DEFAULT", alias)
+
+
+Default = DefaultValue
+DEFAULT = DefaultValue()
+
+
 class SystemTimeValue(LiteralValue):
     def __init__(self, alias: str | None = None) -> None:
         super().__init__("SYSTEM_TIME", alias)

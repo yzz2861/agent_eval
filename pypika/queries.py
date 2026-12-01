@@ -251,6 +251,21 @@ class Table(Selectable):
         """
         return self._query_cls.into(self).insert(*terms)
 
+    def insert_batch(self, rows: Any, **kwargs: Any):
+        """Plan a shape-aware multi-row INSERT into this table."""
+        from pypika.batch import InsertBatchPlan
+
+        return InsertBatchPlan(table=self, rows=rows, query_cls=self._query_cls, **kwargs)
+
+    def insert_rows(self, rows: Any, **kwargs: Any):
+        return self.insert_batch(rows, **kwargs)
+
+    def batch_insert(self, rows: Any, **kwargs: Any):
+        return self.insert_batch(rows, **kwargs)
+
+    def insert_many(self, rows: Any, **kwargs: Any):
+        return self.insert_batch(rows, **kwargs)
+
 
 def make_tables(*names: tuple[str, str] | str, **kwargs: Any) -> list[Table]:
     """
@@ -481,6 +496,29 @@ class Query:
         :return QueryBuilder
         """
         return cls._builder(**kwargs).into(table)
+
+    @classmethod
+    def insert_batch(cls, table: Any, rows: Any = None, **kwargs: Any):
+        """Plan a shape-aware multi-row INSERT into ``table``."""
+        from pypika.batch import InsertBatchPlan
+
+        if isinstance(table, QueryBuilder) and rows is not None:
+            return InsertBatchPlan(rows=rows, builder=table, **kwargs)
+        if rows is None and not isinstance(table, (Table, str)):
+            rows, table = table, kwargs.pop("table", None)
+        return InsertBatchPlan(table=table, rows=rows, query_cls=cls, **kwargs)
+
+    @classmethod
+    def insert_rows(cls, table: Any, rows: Any = None, **kwargs: Any):
+        return cls.insert_batch(table, rows, **kwargs)
+
+    @classmethod
+    def batch_insert(cls, table: Any, rows: Any = None, **kwargs: Any):
+        return cls.insert_batch(table, rows, **kwargs)
+
+    @classmethod
+    def insert_many(cls, table: Any, rows: Any = None, **kwargs: Any):
+        return cls.insert_batch(table, rows, **kwargs)
 
     @classmethod
     def with_(cls, table: str | Selectable, name: str, **kwargs: Any) -> QueryBuilder:
@@ -714,6 +752,7 @@ class QueryBuilder(Selectable, Term):
     ALIAS_QUOTE_CHAR = None
     QUERY_ALIAS_QUOTE_CHAR = None
     QUERY_CLS = Query
+    SUPPORTS_INSERT_DEFAULT = None
 
     def __init__(
         self,
@@ -737,6 +776,7 @@ class QueryBuilder(Selectable, Term):
         self._use_indexes = []
         self._columns = []
         self._values = []
+        self._insert_default_values = False
         self._distinct = False
         self._ignore = False
 
@@ -917,9 +957,33 @@ class QueryBuilder(Selectable, Term):
         self._replace = False
 
     @builder
+    def insert_default_values(self) -> None:
+        """Insert a single row in which every column takes its database default."""
+        if self._insert_table is None:
+            raise AttributeError("'Query' object has no attribute '%s'" % "insert")
+        self._insert_default_values = True
+
+    @builder
     def replace(self, *terms: Any) -> None:
         self._apply_terms(*terms)
         self._replace = True
+
+    def insert_batch(self, rows: Any, **kwargs: Any):
+        """Plan a shape-aware multi-row INSERT for this builder's table."""
+        from pypika.batch import InsertBatchPlan
+
+        if "columns" not in kwargs and "column_order" not in kwargs and self._columns:
+            kwargs["columns"] = list(self._columns)
+        return InsertBatchPlan(rows=rows, builder=self, **kwargs)
+
+    def insert_rows(self, rows: Any, **kwargs: Any):
+        return self.insert_batch(rows, **kwargs)
+
+    def batch_insert(self, rows: Any, **kwargs: Any):
+        return self.insert_batch(rows, **kwargs)
+
+    def insert_many(self, rows: Any, **kwargs: Any):
+        return self.insert_batch(rows, **kwargs)
 
     @builder
     def force_index(self, term: str | Index, *terms: str | Index) -> None:
@@ -1268,7 +1332,7 @@ class QueryBuilder(Selectable, Term):
         self._set_kwargs_defaults(kwargs)
         if not (self._selects or self._insert_table or self._delete_from or self._update_table):
             return ""
-        if self._insert_table and not (self._selects or self._values):
+        if self._insert_table and not (self._selects or self._values or self._insert_default_values):
             return ""
         if self._update_table and not self._updates:
             return ""
@@ -1326,6 +1390,9 @@ class QueryBuilder(Selectable, Term):
 
             if self._values:
                 querystring += self._values_sql(**kwargs)
+                return querystring
+            elif self._insert_default_values:
+                querystring += self._default_values_sql(**kwargs)
                 return querystring
             else:
                 querystring += " " + self._select_sql(**kwargs)
@@ -1454,6 +1521,9 @@ class QueryBuilder(Selectable, Term):
                 ",".join(term.get_sql(with_alias=True, subquery=True, **kwargs) for term in row) for row in self._values
             )
         )
+
+    def _default_values_sql(self, **kwargs: Any) -> str:
+        return " DEFAULT VALUES"
 
     def _into_sql(self, **kwargs: Any) -> str:
         return " INTO {table}".format(
@@ -2261,3 +2331,6 @@ class DropQueryBuilder:
 
     def __repr__(self) -> str:
         return self.__str__()
+
+
+from pypika.batch import DEFAULT, MISSING, InsertBatch, InsertBatchPlan, RowShape, plan_insert_batch  # noqa: E402

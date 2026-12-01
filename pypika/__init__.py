@@ -55,6 +55,7 @@ from pypika.dialects import (
     PostgreSQLQuery,
     RedshiftQuery,
     SQLLiteQuery,
+    SQLiteQuery,
     VerticaQuery,
 )
 
@@ -89,6 +90,8 @@ from pypika.terms import (
     Case,
     Criterion,
     CustomFunction,
+    Default,
+    DefaultValue,
     EmptyCriterion,
     Field,
     FormatParameter,
@@ -104,6 +107,16 @@ from pypika.terms import (
     Rollup,
     SystemTimeValue,
     Tuple,
+)
+from pypika.batch import (
+    MISSING,
+    BatchInsertPlan,
+    InsertBatch,
+    InsertBatchPlan,
+    InsertPlan,
+    RowShape,
+    plan_batch_insert,
+    plan_insert_batch,
 )
 
 # noinspection PyUnresolvedReferences
@@ -122,6 +135,7 @@ __email__ = "theys@kayak.com"
 __version__ = "0.51.1"
 
 NULL = NullValue()
+DEFAULT = DefaultValue()
 SYSTEM_TIME = SystemTimeValue()
 
 __all__ = (
@@ -134,6 +148,7 @@ __all__ = (
     'PostgreSQLQuery',
     'RedshiftQuery',
     'SQLLiteQuery',
+    'SQLiteQuery',
     'VerticaQuery',
     'DatePart',
     'JoinType',
@@ -157,6 +172,8 @@ __all__ = (
     'JSON',
     'Not',
     'NullValue',
+    'DefaultValue',
+    'Default',
     'SystemTimeValue',
     'Parameter',
     'QmarkParameter',
@@ -176,5 +193,14 @@ __all__ = (
     'SetOperationException',
     'FunctionException',
     'NULL',
+    'DEFAULT',
+    'MISSING',
+    'BatchInsertPlan',
+    'InsertBatch',
+    'InsertBatchPlan',
+    'InsertPlan',
+    'RowShape',
+    'plan_batch_insert',
+    'plan_insert_batch',
     'SYSTEM_TIME',
 )

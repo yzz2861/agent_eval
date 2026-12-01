@@ -146,6 +146,7 @@ class Dialects(Enum):
     POSTGRESQL = "postgresql"
     REDSHIFT = "redshift"
     SQLLITE = "sqllite"
+    SQLITE = "sqllite"
     SNOWFLAKE = "snowflake"
 
 

@@ -925,6 +925,28 @@ Multiple rows of data can be inserted either by chaining the ``insert`` function
     q = Query.into(customers).insert((1, 'Jane', 'Doe', 'jane@example.com'),
                                      (2, 'John', 'Doe', 'john@example.com'))
 
+Insert rows with different shapes
+""""""""""""""""""""""""""""""""""
+
+For batches where each row supplies a different set of optional columns, use ``insert_batch``. A missing key takes
+the database default while ``None`` writes an explicit ``NULL``. The returned plan exposes ``queries`` and
+``statements``, and can execute the statements in order against a DB-API connection or cursor.
+
+.. code-block:: python
+
+    rows = [
+        {'id': 1, 'site': 'north', 'temperature': 21.5},
+        {'id': 2, 'temperature': None},
+        {'id': 3},
+    ]
+
+    plan = SQLLiteQuery.into(Table('readings')).insert_batch(rows, primary_key='id')
+    plan.execute(connection)
+
+Dialects which support the ``DEFAULT`` keyword in a VALUES list use one statement over the union of columns.
+Other dialects, such as SQLite, are split by identical row shape. ``max_parameters`` and ``max_rows`` limit the
+size of each statement. Rows which share a primary key are never reordered across one another.
+
 Insert with constraint violation handling
 """""""""""""""""""""""""""""""""""""""""
 
