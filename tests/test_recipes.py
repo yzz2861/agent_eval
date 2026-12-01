@@ -104,3 +104,78 @@ def test_memoize_stampede(cache):
     while (time.time() - start) < 1:
         worker(100)
     assert state['num'] > 0
+
+
+def test_memoize_stampede_graceful_takeover(tmp_path):
+    class Clock:
+        """Controllable clock shared by both workers."""
+
+        def __init__(self):
+            self.value = 100.0
+
+        def __call__(self):
+            return self.value
+
+        def advance(self, seconds):
+            self.value += seconds
+
+    clock = Clock()
+    paused = threading.Event()
+    resume = threading.Event()
+    state = {'calls': 0}
+    state_lock = threading.Lock()
+
+    def query(number):
+        with state_lock:
+            state['calls'] += 1
+            call = state['calls']
+        if call == 2:
+            paused.set()
+            resume.wait(5)
+        return 'result-%d' % call
+
+    options = {
+        'expire': 5,
+        'grace': 5,
+        'timeout': 1,
+        'lease': 2,
+        'clock': clock,
+        'name': 'daily-report',
+        'tag': 'daily',
+    }
+
+    with dc.Cache(str(tmp_path)) as cache_a:
+        with dc.Cache(str(tmp_path)) as cache_b:
+            worker_a = dc.memoize_stampede(cache_a, **options)(query)
+            worker_b = dc.memoize_stampede(cache_b, **options)(query)
+
+            assert worker_a(1) == 'result-1'
+            key = worker_a.__cache_key__(1)
+
+            # Move beyond the grace deadline while worker A owns the lease.
+            clock.advance(12)
+            old_result = {}
+
+            def old_worker():
+                old_result['value'] = worker_a(1)
+
+            thread = threading.Thread(target=old_worker)
+            try:
+                thread.start()
+                assert paused.wait(5)
+
+                # Worker A is still computing, but its lease has expired.
+                clock.advance(3)
+                assert worker_b(1) == 'result-3'
+            finally:
+                resume.set()
+                thread.join(5)
+
+            assert old_result['value'] == 'result-2'
+
+            # Worker A must not publish after worker B took over.
+            record = cache_a.get(key, tag=True)
+            assert record[0][0] == 'result-3'
+            assert record[1] == 'daily'
+            assert worker_a(1) == 'result-3'
+            assert state['calls'] == 3

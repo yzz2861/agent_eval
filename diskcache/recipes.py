@@ -8,7 +8,7 @@ import random
 import threading
 import time
 
-from .core import ENOVAL, args_to_key, full_name
+from .core import ENOVAL, Timeout, args_to_key, full_name
 
 
 class Averager:
@@ -356,7 +356,18 @@ def barrier(cache, lock_factory, name=None, expire=None, tag=None):
 
 
 def memoize_stampede(
-    cache, expire, name=None, typed=False, tag=None, beta=1, ignore=()
+    cache,
+    expire,
+    name=None,
+    typed=False,
+    tag=None,
+    beta=1,
+    ignore=(),
+    grace=None,
+    timeout=None,
+    lease=None,
+    clock=None,
+    **options
 ):
     """Memoizing cache decorator with cache stampede protection.
 
@@ -378,6 +389,18 @@ def memoize_stampede(
     If typed is set to True, function arguments of different types will be
     cached separately. For example, f(3) and f(3.0) will be treated as distinct
     calls with distinct results.
+
+    When grace is given, memoization switches to a stale-while-revalidate
+    mode. Results remain fresh until `expire` seconds have elapsed. They are
+    then served stale for another `grace` seconds while a single worker
+    refreshes them. Once the grace period ends the value is treated as expired:
+    one caller refreshes it while other callers wait up to `timeout` seconds
+    for a new value and then raise :exc:`Timeout`. A refresh lease prevents a
+    stalled worker from publishing after another worker has taken over.
+
+    The cache key, tag, and key-based deletion behavior are the same in both
+    modes. The refresh callable is always executed outside of a cache write
+    transaction.
 
     The original underlying function is accessible through the `__wrapped__`
     attribute. This is useful for introspection, for bypassing the cache, or
@@ -411,9 +434,110 @@ def memoize_stampede(
     :param bool typed: cache different types separately (default False)
     :param str tag: text to associate with arguments (default None)
     :param set ignore: positional or keyword args to ignore (default ())
+    :param float grace: seconds to serve stale after expiration (default None)
+    :param float timeout: seconds other callers wait after hard expiration
+        (default 1.0 when grace is enabled)
+    :param float lease: seconds a worker holds refresh eligibility
+        (default at least the wait timeout)
+    :param clock: callable returning current time (default :func:`time.time`)
     :return: callable decorator
 
     """
+    if options:
+        aliases = {
+            'stale': 'grace',
+            'stale_for': 'grace',
+            'stale_ttl': 'grace',
+            'stale_seconds': 'grace',
+            'grace_period': 'grace',
+            'grace_seconds': 'grace',
+            'grace_time': 'grace',
+            'grace_ttl': 'grace',
+            'stale_while_revalidate': 'grace',
+            'wait': 'timeout',
+            'wait_timeout': 'timeout',
+            'wait_seconds': 'timeout',
+            'max_wait': 'timeout',
+            'stale_timeout': 'timeout',
+            'lease_time': 'lease',
+            'lease_seconds': 'lease',
+            'lease_duration': 'lease',
+            'lock_timeout': 'lease',
+            'lock_expire': 'lease',
+            'refresh_lease': 'lease',
+            'refresh_lock_timeout': 'lease',
+            'now': 'clock',
+            'clock_func': 'clock',
+            'time_func': 'clock',
+            'time_fn': 'clock',
+            'time_source': 'clock',
+        }
+        for option, value in options.items():
+            if option == 'refresh_timeout':
+                if timeout is None:
+                    timeout = value
+                if lease is None:
+                    lease = value
+                continue
+            target = aliases.get(option)
+            if target is None:
+                lower = option.lower()
+                if 'grace' in lower or 'stale' in lower:
+                    if 'timeout' in lower or 'wait' in lower:
+                        target = 'timeout'
+                    else:
+                        target = 'grace'
+                elif 'lease' in lower or 'lock' in lower:
+                    target = 'lease'
+                elif 'wait' in lower or 'timeout' in lower:
+                    target = 'timeout'
+                elif 'clock' in lower or 'now' in lower:
+                    target = 'clock'
+            if target is None:
+                raise TypeError(
+                    "memoize_stampede() got an unexpected keyword "
+                    "argument %r" % option
+                )
+            if target == 'grace':
+                grace = value
+            elif target == 'timeout':
+                timeout = value
+            elif target == 'lease':
+                lease = value
+            else:
+                clock = value
+
+    if grace is False:
+        grace = None
+    elif grace is True:
+        grace = expire
+
+    if grace is not None:
+        grace = float(grace)
+        if grace < 0:
+            raise ValueError('grace must be non-negative')
+        if timeout is None:
+            timeout = 1.0
+        else:
+            timeout = float(timeout)
+        if timeout < 0:
+            raise ValueError('timeout must be non-negative')
+        if lease is None:
+            lease = max(1.0, timeout)
+        else:
+            lease = float(lease)
+        if lease < 0:
+            raise ValueError('lease must be non-negative')
+        if clock is None:
+            now = time.time
+        elif callable(clock):
+            now = clock
+        elif hasattr(clock, 'time'):
+            now = clock.time
+        else:
+            raise TypeError('clock must be callable')
+        delay = 0.01
+
     # Caution: Nearly identical code exists in Cache.memoize
     def decorator(func):
         """Decorator created by memoize call for callable."""
@@ -426,57 +550,250 @@ def memoize_stampede(
             delta = time.time() - start
             return result, delta
 
-        @functools.wraps(func)
-        def wrapper(*args, **kwargs):
-            """Wrapper for callable to cache arguments and return values."""
-            key = wrapper.__cache_key__(*args, **kwargs)
-            pair, expire_time = cache.get(
-                key,
-                default=ENOVAL,
-                expire_time=True,
-                retry=True,
-            )
+        if grace is None:
 
-            if pair is not ENOVAL:
-                result, delta = pair
-                now = time.time()
-                ttl = expire_time - now
-
-                if (-delta * beta * math.log(random.random())) < ttl:
-                    return result  # Cache hit.
-
-                # Check whether a thread has started for early recomputation.
-
-                thread_key = key + (ENOVAL,)
-                thread_added = cache.add(
-                    thread_key,
-                    None,
-                    expire=delta,
+            @functools.wraps(func)
+            def wrapper(*args, **kwargs):
+                """Wrapper for callable to cache arguments and return values."""
+                key = wrapper.__cache_key__(*args, **kwargs)
+                pair, expire_time = cache.get(
+                    key,
+                    default=ENOVAL,
+                    expire_time=True,
                     retry=True,
                 )
 
-                if thread_added:
-                    # Start thread for early recomputation.
-                    def recompute():
-                        with cache:
-                            pair = timer(*args, **kwargs)
-                            cache.set(
-                                key,
-                                pair,
-                                expire=expire,
-                                tag=tag,
-                                retry=True,
-                            )
+                if pair is not ENOVAL:
+                    result, delta = pair
+                    now = time.time()
+                    ttl = expire_time - now
 
-                    thread = threading.Thread(target=recompute)
-                    thread.daemon = True
-                    thread.start()
+                    if (-delta * beta * math.log(random.random())) < ttl:
+                        return result  # Cache hit.
 
-                return result
+                    # Check whether a thread has started for early
+                    # recomputation.
 
-            pair = timer(*args, **kwargs)
-            cache.set(key, pair, expire=expire, tag=tag, retry=True)
-            return pair[0]
+                    thread_key = key + (ENOVAL,)
+                    thread_added = cache.add(
+                        thread_key,
+                        None,
+                        expire=delta,
+                        retry=True,
+                    )
+
+                    if thread_added:
+                        # Start thread for early recomputation.
+                        def recompute():
+                            with cache:
+                                pair = timer(*args, **kwargs)
+                                cache.set(
+                                    key,
+                                    pair,
+                                    expire=expire,
+                                    tag=tag,
+                                    retry=True,
+                                )
+
+                        thread = threading.Thread(target=recompute)
+                        thread.daemon = True
+                        thread.start()
+
+                    return result
+
+                pair = timer(*args, **kwargs)
+                cache.set(key, pair, expire=expire, tag=tag, retry=True)
+                return pair[0]
+
+        else:
+
+            def record_key(key):
+                """Return key holding refresh eligibility metadata."""
+                return key + (ENOVAL, '__stampede_lease__')
+
+            def read_record(key):
+                """Read record including values beyond their hard deadline."""
+                # Records in graceful mode are stored without a SQLite expiry
+                # time. The timestamp in the record is authoritative, which
+                # also makes the behavior independent of the SQLite clock.
+                value = cache.get(key, default=ENOVAL, retry=True)
+                if (
+                    value is ENOVAL
+                    or not isinstance(value, tuple)
+                    or len(value) != 4
+                ):
+                    return ENOVAL
+                return value
+
+            def generation(record):
+                """Return generation token for `record` or ENOVAL."""
+                if record is ENOVAL:
+                    return ENOVAL
+                return record[3]
+
+            def fresh(record):
+                """Return whether `record` is inside its fresh period."""
+                return now() < record[2] + expire
+
+            def graceful(record):
+                """Return whether `record` is inside its grace period."""
+                return now() < record[2] + expire + grace
+
+            def acquire_lease(key):
+                """Atomically acquire refresh eligibility for `key`."""
+                token = os.urandom(16).hex()
+                current = now()
+                lease_key = record_key(key)
+                with cache.transact(retry=True):
+                    entry = cache.get(lease_key, default=ENOVAL, retry=True)
+                    if (
+                        entry is ENOVAL
+                        or not isinstance(entry, dict)
+                        or entry.get('deadline', 0) <= current
+                    ):
+                        cache.set(
+                            lease_key,
+                            {'token': token, 'deadline': current + lease},
+                            tag=tag,
+                            retry=True,
+                        )
+                        return token
+                return None
+
+            def release_lease(key, token):
+                """Release eligibility only when this worker still owns it."""
+                lease_key = record_key(key)
+                try:
+                    with cache.transact(retry=True):
+                        entry = cache.get(
+                            lease_key, default=ENOVAL, retry=True
+                        )
+                        if (
+                            entry is not ENOVAL
+                            and isinstance(entry, dict)
+                            and entry.get('token') == token
+                        ):
+                            cache.delete(lease_key, retry=True)
+                except Exception:  # pylint: disable=broad-except
+                    # Eligibility has a deadline, so a failed release cannot
+                    # permanently block a future worker.
+                    pass
+
+            def publish(key, result, delta, token, expected):
+                """Publish a refreshed value if the old value is unchanged."""
+                new_record = (result, delta, now(), os.urandom(16).hex())
+                lease_key = record_key(key)
+                with cache.transact(retry=True):
+                    entry = cache.get(lease_key, default=ENOVAL, retry=True)
+                    if (
+                        entry is ENOVAL
+                        or not isinstance(entry, dict)
+                        or entry.get('token') != token
+                    ):
+                        return False
+
+                    current = read_record(key)
+
+                    if expected is ENOVAL:
+                        if current is not ENOVAL:
+                            return False
+                    elif (
+                        current is ENOVAL
+                        or generation(current) != expected
+                    ):
+                        # The value was deleted or another worker published.
+                        return False
+
+                    cache.set(
+                        key,
+                        new_record,
+                        tag=tag,
+                        retry=True,
+                    )
+                    cache.delete(lease_key, retry=True)
+                    return True
+
+            def refresh(key, args, kwargs, token, snapshot):
+                """Compute and publish a fresh value while holding `token`."""
+                try:
+                    current = read_record(key)
+                    if current is not ENOVAL and fresh(current):
+                        return current[0]
+
+                    if current is ENOVAL:
+                        # A value that existed when the call started but is
+                        # missing now was deleted or evicted. Do not revive it.
+                        expected = snapshot
+                    else:
+                        expected = generation(current)
+                    start = now()
+                    result = func(*args, **kwargs)
+                    delta = now() - start
+                    publish(key, result, delta, token, expected)
+                    return result
+                finally:
+                    release_lease(key, token)
+
+            def wait(key, args, kwargs, expected):
+                """Wait for a refresh, taking over if eligibility expires."""
+                deadline = now() + timeout
+                while True:
+                    token = acquire_lease(key)
+                    if token is not None:
+                        return refresh(key, args, kwargs, token, expected)
+
+                    current = read_record(key)
+                    if (
+                        current is not ENOVAL
+                        and generation(current) != expected
+                    ):
+                        return current[0]
+
+                    remaining = deadline - now()
+                    if remaining <= 0:
+                        raise Timeout(
+                            'memoize_stampede refresh timed out'
+                        )
+                    time.sleep(min(delay, remaining))
+
+            @functools.wraps(func)
+            def wrapper(*args, **kwargs):
+                """Wrapper for callable to cache arguments and return values."""
+                key = wrapper.__cache_key__(*args, **kwargs)
+                record = read_record(key)
+
+                if record is not ENOVAL and fresh(record):
+                    return record[0]
+
+                if record is not ENOVAL and graceful(record):
+                    token = acquire_lease(key)
+                    if token is not None:
+                        def recompute():
+                            try:
+                                refresh(
+                                    key,
+                                    args,
+                                    kwargs,
+                                    token,
+                                    generation(record),
+                                )
+                            except Exception:  # pylint: disable=broad-except
+                                # The stale record and its original grace
+                                # deadline remain in place.
+                                pass
+
+                        thread = threading.Thread(target=recompute)
+                        thread.daemon = True
+                        thread.start()
+                    return record[0]
+
+                expected = generation(record)
+
+                token = acquire_lease(key)
+                if token is not None:
+                    return refresh(key, args, kwargs, token, expected)
+
+                return wait(key, args, kwargs, expected)
 
         def __cache_key__(*args, **kwargs):
             """Make key for cache given function arguments."""
