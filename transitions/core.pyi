@@ -41,6 +41,10 @@ def listify(obj: Union[None, List[Any], Tuple[Any], EnumMeta, Any]) -> Union[Lis
 
 def _prep_ordered_arg(desired_length: int, arguments: CallbacksArg) -> CallbackList: ...
 
+def side_effect_free(func: CallbackFunc) -> CallbackFunc: ...
+def no_side_effects(func: CallbackFunc) -> CallbackFunc: ...
+def side_effect_free_guard(func: CallbackFunc) -> CallbackFunc: ...
+
 class State:
     dynamic_methods: List[str]
     _name: Union[str, Enum]
@@ -65,8 +69,9 @@ StateConfig =  Union[StateIdentifier, Dict[str, Any], Collection[str]]
 class Condition:
     func: Callback
     target: bool
-    def __init__(self, func: Callback, target: bool = ...) -> None: ...
+    def __init__(self, func: Callback, target: bool = ..., side_effect_free: Optional[bool] = ...) -> None: ...
     def check(self, event_data: EventData) -> bool: ...
+    def check_plan(self, event_data: EventData) -> Optional[bool]: ...
     def __repr__(self) -> str: ...
 
 class Transition:
@@ -120,6 +125,35 @@ class EventData:
     def update(self, state: Union[State, str, Enum]) -> None: ...
     def __repr__(self) -> str: ...
 
+class TransitionPlan:
+    machine: Machine
+    event: str
+    trigger: str
+    trigger_name: str
+    model: object
+    transition: Transition
+    source: str
+    destination: Optional[str]
+    dest: Optional[str]
+    partition: str
+    affected_partition: str
+    partition_path: List[str]
+    source_path: List[str]
+    destination_path: List[str]
+    dest_path: List[str]
+    guards: List[Optional[bool]]
+    condition_results: List[Optional[bool]]
+    guard_results: List[Optional[bool]]
+    actions: List[Any]
+    action_log: List[Any]
+    args: List[Any]
+    kwargs: Dict[str, Any]
+    model_version: int
+    version: int
+    undecided: bool
+    def is_stale(self) -> bool: ...
+    def validate(self) -> None: ...
+
 class Event:
     name: str
     machine: Machine
@@ -149,6 +183,7 @@ class Machine:
     _finalize_event: CallbackList
     _on_exception: CallbackList
     _initial: Optional[str]
+    model_version: int
     states: OrderedDict[str, State]
     events: Dict[str, Event]
     send_event: bool
@@ -218,6 +253,8 @@ class Machine:
                    ignore_invalid_triggers: Optional[bool] = ..., **kwargs: Any) -> None: ...
     def _add_model_to_state(self, state: State, model: object) -> None: ...
     def _checked_assignment(self, model: object, name: str, func: CallbackFunc) -> None: ...
+    def plan_trigger(self, trigger: str, *args: Any, **kwargs: Any) -> Optional[TransitionPlan]: ...
+    def plan(self, trigger: str, *args: Any, **kwargs: Any) -> Optional[TransitionPlan]: ...
     def _add_trigger_to_model(self, trigger: str, model: object) -> None: ...
     def _get_trigger(self, model: object, trigger_name: str, *args: Any, **kwargs: Any) -> bool: ...
     def get_triggers(self, *args: Union[str, Enum, State]) -> List[str]: ...

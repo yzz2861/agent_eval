@@ -91,6 +91,13 @@ class AsyncCondition(Condition):
             return await res == self.target
         return res == self.target
 
+    def check_plan(self, event_data):
+        predicate = event_data.machine.resolve_callable(self.func, event_data)
+        marked = getattr(predicate, 'side_effect_free', False)
+        if not self.side_effect_free and not marked:
+            return None
+        return self.check(event_data)
+
 
 class AsyncTransition(Transition):
     """Representation of an asynchronous transition managed by a ``AsyncMachine`` instance."""
@@ -330,9 +337,16 @@ class AsyncMachine(Machine):
 
     def add_model(self, model, initial=None):
         super().add_model(model, initial)
+        for mod in listify(model):
+            mod = self if mod is self.self_literal else mod
+            self._assign_plan_trigger_to_model(mod)
         if self.has_queue == 'model':
             for mod in listify(model):
                 self._transition_queue_dict[id(self) if mod is self.self_literal else id(mod)] = deque()
+
+    def _assign_plan_trigger_to_model(self, model):
+        self._checked_assignment(model, 'plan_trigger', partial(self._plan_trigger, model))
+        self._checked_assignment(model, 'plan', partial(self._plan_trigger, model))
 
     async def dispatch(self, trigger, *args, **kwargs):
         """Trigger an event on all models assigned to the machine.
@@ -485,6 +499,45 @@ class AsyncMachine(Machine):
                         raise
         return False
 
+    async def _plan_trigger(self, model, trigger, *args, **kwargs):
+        state = self.get_model_state(model)
+        if trigger not in self.events:
+            ignore = state.ignore_invalid_triggers if state.ignore_invalid_triggers is not None \
+                else self.ignore_invalid_triggers
+            if not ignore:
+                raise AttributeError("Do not know event named '%s'." % trigger)
+            return None
+
+        event_data = AsyncEventData(state, self.events[trigger], self, model, args, kwargs)
+        for transition in self.events[trigger].transitions[state.name]:
+            plan = await self._plan_transition(transition, event_data, state.name)
+            if plan is not None:
+                return plan
+        return None
+
+    async def _plan_transition(self, transition, event_data, source, partition=None, source_path=None):
+        try:
+            if transition.dest is not None:
+                self.get_state(transition.dest)
+            else:
+                self.get_state(transition.source)
+        except ValueError:
+            return None
+
+        event_data.transition = transition
+        results = []
+        for condition in transition.conditions:
+            result = condition.check_plan(event_data)
+            if inspect.isawaitable(result):
+                result = await result
+            results.append(result)
+            if result is False:
+                return None
+        return self._create_plan(event_data, transition, source, partition, source_path, results)
+
+    async def plan_trigger(self, trigger, *args, **kwargs):
+        return await self._plan_trigger(self.model, trigger, *args, **kwargs)
+
     def _process(self, trigger):
         raise RuntimeError("AsyncMachine should not call `Machine._process`. Use `Machine._process_async` instead.")
 
@@ -524,6 +577,89 @@ class HierarchicalAsyncMachine(HierarchicalMachine, AsyncMachine):
     state_cls = NestedAsyncState
     transition_cls = NestedAsyncTransition
     event_cls = NestedAsyncEvent
+
+    def _assign_plan_trigger_to_model(self, model):
+        self._checked_assignment(model, 'plan_trigger', partial(self._plan_trigger, model))
+        self._checked_assignment(model, 'plan', partial(self._plan_trigger, model))
+
+    async def plan_trigger(self, trigger, *args, **kwargs):
+        return await self._plan_trigger(self.model, trigger, *args, **kwargs)
+
+    async def _plan_trigger(self, model, trigger, *args, **kwargs):
+        state_tree = self.build_state_tree(getattr(model, self.model_attribute), self.state_cls.separator)
+        event_data = AsyncEventData(None, None, self, model, args, kwargs)
+        with self():
+            plans = await self._plan_trigger_nested(event_data, trigger, state_tree)
+        return plans if plans else None
+
+    async def _plan_trigger_nested(self, event_data, trigger, state_tree):
+        plans = []
+        for key, value in state_tree.items():
+            if value:
+                with self(key):
+                    plans.extend(await self._plan_trigger_nested(event_data, trigger, value))
+            if trigger in self.events:
+                state_path = self.get_global_name(join=False) + [key]
+                event_data.event = self.events[trigger]
+                event_data.state = self.get_state(state_path)
+                event_data.source_name = self.state_cls.separator.join(state_path)
+                event_data.source_path = copy.copy(state_path)
+                plans.extend(await event_data.event.plan_nested(event_data))
+        return plans
+
+    async def _plan_transition(self, transition, event_data, source, partition=None, source_path=None):
+        return await AsyncMachine._plan_transition(
+            self, transition, event_data, source, partition, source_path)
+
+    async def _plan_event_nested(self, event, event_data):
+        machine = event_data.machine
+        plans = []
+        state_tree = machine.build_state_tree(
+            listify(getattr(event_data.model, machine.model_attribute)), machine.state_cls.separator)
+        state_tree = reduce(dict.get, machine.get_global_name(join=False), state_tree)
+        done = set()
+        for state_path in resolve_order(state_tree):
+            state_name = machine.state_cls.separator.join(state_path)
+            if state_name in done:
+                continue
+            partition_name = state_name
+            partition_path = copy.copy(state_path)
+            global_prefix = machine.get_global_name(join=False)
+            if global_prefix:
+                partition_name = machine.state_cls.separator.join(global_prefix + [partition_name])
+                partition_path = global_prefix + partition_path
+            event_data.state = machine.get_state(state_name)
+            event_data.source_name = state_name
+            event_data.source_path = copy.copy(state_path)
+            source_path = copy.copy(state_path)
+            matching_source = False
+            found_plan = False
+            while source_path:
+                source_name = machine.state_cls.separator.join(source_path)
+                if source_name in event.transitions:
+                    matching_source = True
+                for transition in event.transitions.get(source_name, []):
+                    plan = await machine._plan_transition(
+                        transition, event_data, source_name,
+                        partition=partition_name, source_path=copy.copy(source_path))
+                    if plan is not None:
+                        plan.partition_path = copy.copy(partition_path)
+                        plans.append(plan)
+                        found_plan = True
+                        break
+                if found_plan:
+                    elems = copy.copy(state_path)
+                    while elems:
+                        done.add(machine.state_cls.separator.join(elems))
+                        elems.pop()
+                    break
+                source_path.pop(-1)
+            if matching_source:
+                elems = copy.copy(state_path)
+                while elems:
+                    done.add(machine.state_cls.separator.join(elems))
+                    elems.pop()
+        return plans
 
     async def trigger_event(self, model, trigger, *args, **kwargs):
         """Processes events recursively and forwards arguments if suitable events are found.

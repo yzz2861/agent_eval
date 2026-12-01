@@ -39,6 +39,20 @@ _LOGGER.addHandler(logging.NullHandler())
 warnings.filterwarnings(action='default', message=r".*transitions version.*", category=DeprecationWarning)
 
 
+def side_effect_free(func):
+    """Mark a guard callable as safe to evaluate during transition planning."""
+    setattr(func, 'side_effect_free', True)
+    return func
+
+
+def _is_side_effect_free(func):
+    return bool(getattr(func, 'side_effect_free', False))
+
+
+no_side_effects = side_effect_free
+side_effect_free_guard = side_effect_free
+
+
 def listify(obj):
     """Wraps a passed object into a list in case it has not been a list, tuple before.
     Returns an empty list in case ``obj`` is None.
@@ -160,7 +174,7 @@ class Condition(object):
                 and when False, the callback should return False to pass.
     """
 
-    def __init__(self, func, target=True):
+    def __init__(self, func, target=True, side_effect_free=None):
         """
         Args:
             func (str or callable): Name of the condition-checking callable
@@ -175,6 +189,16 @@ class Condition(object):
         """
         self.func = func
         self.target = target
+        if side_effect_free is None:
+            side_effect_free = _is_side_effect_free(func)
+        self.side_effect_free = side_effect_free
+
+    def check_plan(self, event_data):
+        """Evaluate the condition when it has explicitly been marked side effect free."""
+        predicate = event_data.machine.resolve_callable(self.func, event_data)
+        if not self.side_effect_free and not _is_side_effect_free(predicate):
+            return None
+        return self.check(event_data)
 
     def check(self, event_data):
         """Check whether the condition passes.
@@ -242,10 +266,11 @@ class Transition(object):
         self.conditions = []
         if conditions is not None:
             for cond in listify(conditions):
-                self.conditions.append(self.condition_cls(cond))
+                self.conditions.append(cond if isinstance(cond, Condition) else self.condition_cls(cond))
         if unless is not None:
             for cond in listify(unless):
-                self.conditions.append(self.condition_cls(cond, target=False))
+                self.conditions.append(cond if isinstance(cond, Condition)
+                                       else self.condition_cls(cond, target=False))
 
     def _eval_conditions(self, event_data):
         for cond in self.conditions:
@@ -357,6 +382,70 @@ class EventData(object):
     def __repr__(self):
         return "<%s(%s, %s, %s)@%s>" % (type(self).__name__, self.event, self.state,
                                         getattr(self, 'transition'), id(self))
+
+
+class TransitionPlan(object):
+    """A snapshot of a transition that may be submitted by a later event."""
+
+    def __init__(self, machine, event, model, transition, source, destination=None,
+                 partition=None, source_path=None, destination_path=None,
+                 guards=None, args=None, kwargs=None):
+        self.machine = machine
+        self.event = event
+        self.trigger = event
+        self.trigger_name = event
+        self.model = model
+        self.transition = transition
+        self.source = source
+        self.destination = transition.dest if destination is None else destination
+        self.dest = self.destination
+        self.partition = partition if partition is not None else source
+        self.affected_partition = self.partition
+        self.source_path = source_path if source_path is not None else self._split_path(source)
+        self.partition_path = self.source_path
+        self.destination_path = destination_path if destination_path is not None \
+            else self._split_path(self.destination) if self.destination is not None else []
+        self.dest_path = self.destination_path
+        self.guards = guards if guards is not None else []
+        self.condition_results = self.guards
+        self.guard_results = self.guards
+        self.actions = []
+        self.action_log = []
+        self.args = args if args is not None else []
+        self.kwargs = kwargs if kwargs is not None else {}
+        self.model_version = machine.model_version
+        self.version = self.model_version
+
+    @staticmethod
+    def _split_path(value):
+        if value is None:
+            return []
+        return listify(value) if isinstance(value, (list, tuple)) else [value]
+
+    @property
+    def is_undecided(self):
+        return any(result is None for result in self.guards)
+
+    @property
+    def undecided(self):
+        return self.is_undecided
+
+    def is_stale(self):
+        """Return whether the machine changed after this plan was created."""
+        if self.model_version != self.machine.model_version:
+            return True
+        if hasattr(self.machine, '_plan_is_stale'):
+            return self.machine._plan_is_stale(self)
+        current = self.machine.get_transitions(self.event, self.source, self.destination)
+        return self.transition not in current
+
+    def validate(self):
+        if self.is_stale():
+            raise MachineError("Transition plan for event '%s' is stale." % self.event)
+
+    def __repr__(self):
+        return "<%s('%s', '%s', '%s')@%s>" % (type(self).__name__, self.event, self.source,
+                                               self.destination, id(self))
 
 
 class Event(object):
@@ -579,6 +668,7 @@ class Machine(object):
         self._on_exception = []
         self._on_final = []
         self._initial = None
+        self.model_version = 0
 
         self.states = OrderedDict()
         self.events = OrderedDict()
@@ -626,6 +716,8 @@ class Machine(object):
             if mod not in self.models:
                 self._checked_assignment(mod, 'trigger', partial(self._get_trigger, mod))
                 self._checked_assignment(mod, 'may_trigger', partial(self._can_trigger, mod))
+                self._checked_assignment(mod, 'plan_trigger', partial(self._plan_trigger, mod))
+                self._checked_assignment(mod, 'plan', partial(self._plan, mod))
 
                 for trigger in self.events:
                     self._add_trigger_to_model(trigger, mod)
@@ -847,6 +939,7 @@ class Machine(object):
                     state['ignore_invalid_triggers'] = ignore
                 state = self._create_state(**state)
             self.states[state.name] = state
+            self.model_version += 1
             for model in self.models:
                 self._add_model_to_state(state, model)
             if self.auto_transitions:
@@ -921,6 +1014,57 @@ class Machine(object):
                         raise
         return False
 
+    def _plan_trigger(self, model, trigger, *args, **kwargs):
+        state = self.get_model_state(model)
+        if trigger not in self.events:
+            ignore = state.ignore_invalid_triggers if state.ignore_invalid_triggers is not None \
+                else self.ignore_invalid_triggers
+            if not ignore:
+                raise AttributeError("Do not know event named '%s'." % trigger)
+            return None
+
+        event_data = EventData(state, self.events[trigger], self, model, args, kwargs)
+        for transition in self.events[trigger].transitions[state.name]:
+            plan = self._plan_transition(transition, event_data, state.name)
+            if plan is not None:
+                return plan
+        return None
+
+    def _plan_transition(self, transition, event_data, source, partition=None, source_path=None):
+        try:
+            if transition.dest is not None:
+                self.get_state(transition.dest)
+            else:
+                self.get_state(transition.source)
+        except ValueError:
+            return None
+
+        event_data.transition = transition
+        results = []
+        for condition in transition.conditions:
+            result = condition.check_plan(event_data)
+            results.append(result)
+            if result is False:
+                return None
+        return self._create_plan(event_data, transition, source, partition, source_path, results)
+
+    def _create_plan(self, event_data, transition, source, partition, source_path, results):
+        return TransitionPlan(self, event_data.event.name, event_data.model, transition, source,
+                              transition.dest, partition=partition, source_path=source_path,
+                              guards=results, args=list(event_data.args),
+                              kwargs=dict(event_data.kwargs))
+
+    def plan_trigger(self, trigger, *args, **kwargs):
+        """Return a side-effect-free plan for a trigger of the machine model."""
+        return self._plan_trigger(self.model, trigger, *args, **kwargs)
+
+    def _plan(self, model, trigger, *args, **kwargs):
+        return self._plan_trigger(model, trigger, *args, **kwargs)
+
+    def plan(self, trigger, *args, **kwargs):
+        """Alias for :meth:`plan_trigger`."""
+        return self.plan_trigger(trigger, *args, **kwargs)
+
     def _add_may_transition_func_for_trigger(self, trigger, model):
         self._checked_assignment(model, "may_%s" % trigger, partial(self._can_trigger, model, trigger))
 
@@ -992,6 +1136,7 @@ class Machine(object):
         """
         if trigger == self.model_attribute:
             raise ValueError("Trigger name cannot be same as model attribute name.")
+        self.model_version += 1
         if trigger not in self.events:
             self.events[trigger] = self._create_event(trigger, self)
             for model in self.models:
@@ -1137,6 +1282,9 @@ class Machine(object):
             source (str, Enum or State): Limits removal to transitions from a certain state.
             dest (str, Enum or State): Limits removal to transitions to a certain state.
         """
+        self.model_version += 1
+        if trigger not in self.events:
+            return
         if source != "*":
             source = [s.name if hasattr(source, 'name') else s for s in listify(source)]
         if dest != "*":

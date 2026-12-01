@@ -9,8 +9,8 @@ from functools import partial
 from unittest import TestCase, skipIf
 import weakref
 
-from transitions import Machine, MachineError, State, EventData
-from transitions.core import listify, _prep_ordered_arg, Transition
+from transitions import Machine, MachineError, State, EventData, side_effect_free
+from transitions.core import listify, _prep_ordered_arg, Transition, Condition
 
 from .utils import InheritedStuff
 from .utils import Stuff, DummyModel
@@ -42,6 +42,14 @@ class TestTransitions(TestCase):
 
     def tearDown(self):
         pass
+
+    def get_plan(self, machine, *args, **kwargs):
+        plan = machine.plan_trigger(*args, **kwargs)
+        if isinstance(plan, list):
+            return plan[0] if plan else None
+        if plan is not None and not isinstance(plan, list):
+            return plan
+        return plan
 
     def test_init_machine_with_hella_arguments(self):
         states = [
@@ -1337,6 +1345,99 @@ class TestTransitions(TestCase):
         m.add_transition('walk', 'A', 'UNKNOWN')
         assert not d.may_walk()
         assert not d.may_trigger("walk")
+
+    def test_plan_trigger_is_side_effect_free(self):
+        model = DummyModel()
+        machine = self.machine_cls(model=model, states=['A', 'B'], initial='A', auto_transitions=False)
+        machine.add_transition('go', 'A', 'B', prepare='level', before='level', after='level')
+
+        plan = self.get_plan(machine, 'go')
+
+        assert plan.event == 'go'
+        assert plan.source == 'A'
+        assert plan.destination == 'B'
+        assert plan.partition == 'A'
+        assert plan.actions == []
+        assert plan.action_log == []
+        assert model.state == 'A'
+
+    def test_plan_trigger_only_evaluates_marked_guards(self):
+        model = DummyModel()
+        machine = self.machine_cls(model=model, states=['A', 'B', 'C'], initial='A',
+                                   auto_transitions=False)
+        machine.add_transition('go', 'A', 'B', conditions=lambda: False)
+        machine.add_transition('go', 'A', 'C', unless=lambda: True)
+
+        plan = self.get_plan(machine, 'go')
+
+        assert plan.destination == 'B'
+        assert plan.guards == [None]
+        assert plan.undecided is True
+
+        unguarded_unless = self.machine_cls(states=['A', 'B', 'C'], initial='A', auto_transitions=False)
+        unguarded_unless.add_transition('go', 'A', 'B', unless=lambda: True)
+        unguarded_unless.add_transition('go', 'A', 'C')
+
+        plan = self.get_plan(unguarded_unless, 'go')
+
+        assert plan.destination == 'B'
+        assert plan.guards == [None]
+        assert plan.undecided is True
+
+        @side_effect_free
+        def guard_fails():
+            return False
+
+        machine.add_transition('stop', 'A', 'C', conditions=guard_fails)
+        assert self.get_plan(machine, 'stop') is None
+
+    def test_plan_trigger_reuses_condition_order_for_unless(self):
+        @side_effect_free
+        def passes():
+            return True
+
+        machine = self.machine_cls(states=['A', 'B', 'C'], initial='A', auto_transitions=False)
+        machine.add_transition('go', 'A', 'B', unless=passes)
+        machine.add_transition('go', 'A', 'C')
+
+        plan = self.get_plan(machine, 'go')
+
+        assert plan.destination == 'C'
+        assert plan.guards == []
+
+    def test_plan_uses_wildcard_destination(self):
+        machine = self.machine_cls(states=['A', 'B'], initial='A', auto_transitions=False)
+        machine.add_transition('go', '*', 'B')
+
+        plan = self.get_plan(machine, 'go')
+
+        assert plan.source == 'A'
+        assert plan.destination == 'B'
+
+    def test_plan_becomes_stale_after_model_change(self):
+        machine = self.machine_cls(states=['A', 'B'], initial='A', auto_transitions=False)
+        machine.add_transition('go', 'A', 'B')
+        plan = self.get_plan(machine, 'go')
+
+        assert plan.is_stale() is False
+        machine.add_state('C')
+
+        assert plan.is_stale() is True
+        with self.assertRaises(MachineError):
+            plan.validate()
+
+    def test_plan_accepts_prebuilt_side_effect_free_condition(self):
+        @side_effect_free
+        def passes():
+            return True
+
+        machine = self.machine_cls(states=['A', 'B'], initial='A', auto_transitions=False)
+        machine.add_transition('go', 'A', 'B', conditions=Condition(passes))
+
+        plan = self.get_plan(machine, 'go')
+
+        assert plan.guards == [True]
+        assert plan.undecided is False
 
     def test_may_transition_with_exception(self):
         stuff = Stuff(machine_cls=self.machine_cls, extra_kwargs={"send_event": True})

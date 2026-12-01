@@ -62,6 +62,12 @@ class TestAsync(TestTransitions):
         self.machine_cls = AsyncMachine  # type: Type[AsyncMachine]
         self.machine = self.machine_cls(states=['A', 'B', 'C'], transitions=[['go', 'A', 'B']], initial='A')
 
+    def get_plan(self, machine, *args, **kwargs):
+        plan = asyncio.run(machine.plan_trigger(*args, **kwargs))
+        if isinstance(plan, list):
+            return plan[0] if plan else None
+        return plan
+
     def test_new_state_in_enter_callback(self):
         machine = self.machine_cls(states=['A', 'B'], initial='A')
 

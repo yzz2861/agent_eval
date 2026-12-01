@@ -1,5 +1,5 @@
 from ..core import Callback, Condition, Event, EventData, Machine, State, Transition, StateConfig, ModelParameter, \
-    TransitionConfigList
+    TransitionConfigList, TransitionPlan
 from .nesting import HierarchicalMachine, NestedEvent, NestedState, NestedTransition, NestedEventData, \
     NestedStateConfig, NestedStateIdentifier
 from typing import Any, Awaitable, Optional, List, Type, Dict, Deque, Callable, Union, Iterable, DefaultDict, Literal, \
@@ -44,6 +44,7 @@ class NestedAsyncState(NestedState, AsyncState):
 
 class AsyncCondition(Condition):
     async def check(self, event_data: AsyncEventData) -> bool: ...  # type: ignore[override]
+    def check_plan(self, event_data: AsyncEventData) -> Union[Optional[bool], Coroutine[Any, Any, Optional[bool]]]: ...
 
 class AsyncTransition(Transition):
     condition_cls: Type[AsyncCondition]
@@ -76,6 +77,7 @@ class NestedAsyncEvent(NestedEvent):
     transitions: DefaultDict[str, List[NestedAsyncTransition]]  # type: ignore
 
     async def trigger_nested(self, event_data: AsyncEventData) -> bool: ...  # type: ignore[override]
+    async def plan_nested(self, event_data: AsyncEventData) -> List[TransitionPlan]: ...  # type: ignore[override]
     async def _process(self, event_data: AsyncEventData) -> bool: ...  # type: ignore[override]
 
 class AsyncMachine(Machine):
@@ -119,6 +121,8 @@ class AsyncMachine(Machine):
     def get_state(self, state: Union[str, Enum]) -> AsyncState: ...
     async def process_context(self, func: Callable[[], Awaitable[None]], model: object) -> bool: ...
     def remove_model(self, model: object) -> None: ...
+    async def plan_trigger(self, trigger: str, *args: Any, **kwargs: Any) -> Optional[TransitionPlan]: ...  # type: ignore[override]
+    async def plan(self, trigger: str, *args: Any, **kwargs: Any) -> Optional[TransitionPlan]: ...
     async def _process_async(self, trigger: Callable[[], Awaitable[None]], model: object) -> bool: ...
 
 
@@ -139,6 +143,8 @@ class HierarchicalAsyncMachine(HierarchicalMachine, AsyncMachine):  # type: igno
     async def trigger_event(self, model: object, trigger: str,  # type: ignore[override]
                             *args: Any, **kwargs: Any) -> bool: ...
     async def _trigger_event(self, event_data: NestedAsyncEventData, trigger: str) -> bool: ...  # type: ignore[override]
+    async def plan_trigger(self, trigger: str, *args: Any, **kwargs: Any) -> Optional[List[TransitionPlan]]: ...  # type: ignore[override]
+    async def plan(self, trigger: str, *args: Any, **kwargs: Any) -> Optional[List[TransitionPlan]]: ...
 
     def get_state(self, state: Union[str, Enum, List[str]], hint: Optional[List[str]] = ...) -> NestedAsyncState: ...
 

@@ -27,6 +27,7 @@ except ImportError:  # pragma: no cover
 from six import string_types
 
 from ..core import State, Machine, Transition, Event, listify, MachineError, EventData
+from ..core import TransitionPlan
 
 _LOGGER = logging.getLogger(__name__)
 _LOGGER.addHandler(logging.NullHandler())
@@ -151,6 +152,10 @@ class NestedEvent(Event):
             event_data.result = trans.execute(event_data)
             if event_data.result:
                 break
+
+    def plan_nested(self, event_data):
+        """Return plans for this event without executing prepare, transition or state callbacks."""
+        return event_data.machine._plan_event_nested(self, event_data)
 
 
 class NestedEventData(EventData):
@@ -464,6 +469,7 @@ class HierarchicalMachine(Machine):
             else:
                 to_func = partial(self.to_state, mod)
                 setattr(mod, 'to', to_func)
+            self._assign_plan_trigger_to_model(mod)
 
     @property
     def initial(self):
@@ -516,6 +522,7 @@ class HierarchicalMachine(Machine):
                     state = {'name': state, 'children': state.value}
                 elif isinstance(state.value, dict):
                     state = dict(name=state, **state.value)
+            self.model_version += 1
             if isinstance(state, string_types):
                 self._add_string_state(state, on_enter, on_exit, ignore, remap, **kwargs)
             elif isinstance(state, Enum):
@@ -798,6 +805,98 @@ class HierarchicalMachine(Machine):
                 return self._can_trigger_nested(model, trigger, path, *args, **kwargs)
         return False
 
+    def plan_trigger(self, trigger, *args, **kwargs):
+        """Return side-effect-free plans for an event across all nested and parallel states."""
+        return self._plan_trigger(self.model, trigger, *args, **kwargs)
+
+    def _plan_trigger(self, model, trigger, *args, **kwargs):
+        state_tree = self.build_state_tree(getattr(model, self.model_attribute), self.state_cls.separator)
+        event_data = NestedEventData(None, None, self, model, args, kwargs)
+        with self():
+            plans = self._plan_trigger_nested(event_data, trigger, state_tree)
+        return plans if plans else None
+
+    def _plan_trigger_nested(self, event_data, trigger, state_tree):
+        plans = []
+        for key, value in state_tree.items():
+            if value:
+                with self(key):
+                    plans.extend(self._plan_trigger_nested(event_data, trigger, value))
+            if trigger in self.events:
+                state_path = self.get_global_name(join=False) + [key]
+                event_data.event = self.events[trigger]
+                event_data.state = self.get_state(state_path)
+                event_data.source_name = self.state_cls.separator.join(state_path)
+                event_data.source_path = copy.copy(state_path)
+                plans.extend(event_data.event.plan_nested(event_data))
+        return plans
+
+    def _plan_event_nested(self, event, event_data):
+        machine = event_data.machine
+        plans = []
+        state_tree = machine.build_state_tree(
+            listify(getattr(event_data.model, machine.model_attribute)), machine.state_cls.separator)
+        state_tree = reduce(dict.get, machine.get_global_name(join=False), state_tree)
+        done = set()
+        for state_path in resolve_order(state_tree):
+            state_name = machine.state_cls.separator.join(state_path)
+            if state_name in done:
+                continue
+            partition_name = state_name
+            partition_path = copy.copy(state_path)
+            global_prefix = machine.get_global_name(join=False)
+            if global_prefix:
+                partition_name = machine.state_cls.separator.join(global_prefix + [partition_name])
+                partition_path = global_prefix + partition_path
+            event_data.state = machine.get_state(state_name)
+            event_data.source_name = state_name
+            event_data.source_path = copy.copy(state_path)
+            source_path = copy.copy(state_path)
+            matching_source = False
+            found_plan = False
+            while source_path:
+                source_name = machine.state_cls.separator.join(source_path)
+                if source_name in event.transitions:
+                    matching_source = True
+                for transition in event.transitions.get(source_name, []):
+                    plan = machine._plan_transition(
+                        transition, event_data, source_name,
+                        partition=partition_name, source_path=copy.copy(source_path))
+                    if plan is not None:
+                        plan.partition_path = copy.copy(partition_path)
+                        plans.append(plan)
+                        found_plan = True
+                        break
+                if found_plan:
+                    elems = copy.copy(state_path)
+                    while elems:
+                        done.add(machine.state_cls.separator.join(elems))
+                        elems.pop()
+                    break
+                source_path.pop(-1)
+            if matching_source:
+                elems = copy.copy(state_path)
+                while elems:
+                    done.add(machine.state_cls.separator.join(elems))
+                    elems.pop()
+        return plans
+
+    def _create_plan(self, event_data, transition, source, partition, source_path, results):
+        destination_path = transition.dest.split(self.state_cls.separator) if transition.dest is not None else []
+        return TransitionPlan(self, event_data.event.name, event_data.model, transition, source,
+                              transition.dest, partition=partition, source_path=source_path,
+                              destination_path=destination_path, guards=results,
+                              args=list(event_data.args), kwargs=dict(event_data.kwargs))
+
+    def _plan_is_stale(self, plan):
+        if plan.model_version != self.model_version:
+            return True
+        for event in self.events.values():
+            for transitions in event.transitions.values():
+                if plan.transition in transitions:
+                    return False
+        return True
+
     def get_triggers(self, *args):
         """Extends transitions.core.Machine.get_triggers to also include parent state triggers."""
         triggers = []
@@ -1051,6 +1150,10 @@ class HierarchicalMachine(Machine):
                 self._checked_assignment(model, 'to_' + path[0], FunctionWrapper(trig_func))
         else:
             self._checked_assignment(model, trigger, trig_func)
+
+    def _assign_plan_trigger_to_model(self, model):
+        self._checked_assignment(model, 'plan_trigger', partial(self._plan_trigger, model))
+        self._checked_assignment(model, 'plan', partial(self._plan_trigger, model))
 
     def build_state_tree(self, model_states, separator, tree=None):
         """Converts a list of current states into a hierarchical state tree.

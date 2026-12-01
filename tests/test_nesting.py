@@ -11,6 +11,7 @@ from os import unlink
 from functools import partial
 
 from transitions.extensions.nesting import NestedState, HierarchicalMachine
+from transitions import side_effect_free
 from transitions.extensions import HierarchicalGraphMachine
 
 from unittest import skipIf
@@ -538,6 +539,85 @@ class TestNestedTransitions(TestTransitions):
         self.assertTrue(enter_mock.called)
         machine.go()
         self.assertEqual(2, enter_mock.call_count)
+
+    def test_plan_trigger_falls_back_to_parent_transition(self):
+        class Model(object):
+            @side_effect_free
+            def child_guard(self):
+                return False
+
+        model = Model()
+        machine = self.machine_cls(
+            model=model,
+            states=[{'name': 'A', 'children': ['1', '2'], 'initial': '1'}, 'B'],
+            transitions=[
+                {'trigger': 'stop', 'source': 'A_1', 'dest': 'B', 'conditions': 'child_guard'},
+                {'trigger': 'stop', 'source': 'A', 'dest': 'B'},
+            ],
+            initial='A',
+            auto_transitions=False
+        )
+
+        plans = machine.plan_trigger('stop')
+
+        self.assertEqual(1, len(plans))
+        plan = plans[0]
+        self.assertEqual('stop', plan.event)
+        self.assertEqual('A', plan.source)
+        self.assertEqual('A_1', plan.partition)
+        self.assertEqual(['A', '1'], plan.partition_path)
+        self.assertEqual(['A'], plan.source_path)
+        self.assertEqual(['B'], plan.destination_path)
+        self.assertEqual([], plan.action_log)
+        self.assertEqual('A_1', model.state)
+
+    def test_plan_trigger_marks_unguarded_child_condition_undecided(self):
+        machine = self.machine_cls(
+            states=[{'name': 'A', 'children': ['1', '2'], 'initial': '1'}, 'B'],
+            transitions=[
+                {'trigger': 'stop', 'source': 'A_1', 'dest': 'B', 'conditions': lambda: False},
+                {'trigger': 'stop', 'source': 'A', 'dest': 'B'},
+            ],
+            initial='A',
+            auto_transitions=False
+        )
+
+        plan = machine.plan_trigger('stop')[0]
+
+        self.assertEqual('A_1', plan.source)
+        self.assertEqual('A_1', plan.partition)
+        self.assertEqual([None], plan.guards)
+        self.assertTrue(plan.undecided)
+        self.assertEqual([], plan.action_log)
+
+    def test_plan_trigger_returns_parallel_partitions(self):
+        states = ['A', {'name': 'P', 'parallel': [
+            {'name': '1', 'children': ['a', 'b'], 'initial': 'a'},
+            {'name': '2', 'children': ['a', 'b'], 'initial': 'a'}
+        ]}]
+        machine = self.machine_cls(states=states, initial='P', auto_transitions=False)
+        machine.add_transition('go', 'P_1_a', 'P_1_b')
+        machine.add_transition('go', 'P_2_a', 'P_2_b')
+
+        plans = machine.plan_trigger('go')
+
+        self.assertEqual(['P_1_a', 'P_2_a'], [plan.partition for plan in plans])
+        self.assertEqual(['P_1_b', 'P_2_b'], [plan.destination for plan in plans])
+        self.assertEqual([[], []], [plan.action_log for plan in plans])
+        self.assertEqual(['P_1_a', 'P_2_a'], machine.state)
+
+    def test_plan_trigger_keeps_global_partition_for_scoped_event(self):
+        states = [{'name': 'A', 'parallel': [{
+            'name': '1', 'children': ['a', 'b'], 'initial': 'a',
+            'transitions': [['go', 'a', 'b']]
+        }]}]
+        machine = self.machine_cls(states=states, initial='A', auto_transitions=False)
+
+        plan = machine.plan_trigger('go')[0]
+
+        self.assertEqual('a', plan.source)
+        self.assertEqual('A_1_a', plan.partition)
+        self.assertEqual(['A', '1', 'a'], plan.partition_path)
 
     def test_child_condition_persistence(self):
         # even though the transition is invalid for the parent it is valid for the nested child state
