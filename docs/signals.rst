@@ -54,6 +54,11 @@ handler beyond the standard ``(signal, task)`` pair.
    * - ``SIGNAL_EXPIRED``
      - Task's expiration time has passed, so it will not be executed.
      - None
+   * - ``SIGNAL_DEFERRED``
+     - Task was not started because its start window has not opened or no
+       longer has enough time for the estimated duration. It has been added
+       to the schedule for the next window.
+     - None
    * - ``SIGNAL_LOCKED``
      - Task could not acquire its lock (:py:meth:`Huey.lock_task`). The
        task will not be executed.

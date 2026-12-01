@@ -50,6 +50,169 @@ logger = logging.getLogger('huey')
 _sentinel = object()
 
 
+_WINDOW_START_KEYS = ('window_start', 'start_window', 'start_at', 'not_before',
+                      'maintenance_window')
+_WINDOW_END_KEYS = ('window_end', 'end_window', 'end_at', 'not_after')
+_WINDOW_LIST_KEYS = ('windows', 'maintenance_windows')
+_DURATION_KEYS = ('duration', 'estimated_duration', 'expected_duration',
+                  'window_duration', 'estimated_seconds', 'expected_seconds',
+                  'estimated_runtime', 'max_duration')
+_NEXT_WINDOW_KEYS = ('next_window', 'next_window_policy', 'window_policy',
+                     'on_window_miss', 'defer_policy', 'next_window_fn',
+                     'next_window_func', 'next_windows', 'defer_to')
+_REASON_KEYS = ('defer_reason', 'deferred_reason', 'delay_reason',
+                'retry_reason', 'reason')
+_DEFAULT_DEFER_REASONS = (
+    'window-not-started', 'window-closed', 'insufficient-window-time',
+    'window-exhausted')
+
+
+def _as_duration(value):
+    if isinstance(value, datetime.timedelta):
+        return value.total_seconds()
+    return value
+
+
+def _as_window_time(value, utc):
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return normalize_time(eta=value, utc=utc)
+    if isinstance(value, (int, float)):
+        return datetime.datetime.fromtimestamp(value)
+    return value
+
+
+def _unpack_window(value):
+    """Return ``(start, end)`` for the common window representations."""
+    if value is None:
+        return None, None
+    if isinstance(value, dict):
+        start = value.get('start', value.get('start_window'))
+        end = value.get('end', value.get('end_window'))
+        return start, end
+    if isinstance(value, (tuple, list)):
+        if len(value) >= 2:
+            return value[0], value[1]
+        if len(value) == 1:
+            return value[0], None
+        return None, None
+    for start_attr, end_attr in (('start', 'end'), ('begin', 'finish'),
+                                 ('start_time', 'end_time')):
+        if hasattr(value, start_attr):
+            return (getattr(value, start_attr),
+                    getattr(value, end_attr, None))
+    # A single datetime denotes the start of a window.
+    return value, None
+
+
+def _window_settings(start=None, end=None, window=None, duration=None,
+                     next_window=None, defer_reason=None, utc=None):
+    if window is not None:
+        if isinstance(window, dict):
+            if duration is None:
+                duration = window.get('duration')
+            if next_window is None:
+                next_window = window.get('next_window')
+            if defer_reason is None:
+                defer_reason = window.get('reason',
+                                          window.get('defer_reason'))
+        else:
+            if duration is None:
+                duration = getattr(window, 'duration', None)
+            if next_window is None:
+                next_window = getattr(window, 'next_window', None)
+            if defer_reason is None:
+                defer_reason = getattr(window, 'reason',
+                                       getattr(window, 'defer_reason', None))
+        wstart, wend = _unpack_window(window)
+        if start is None:
+            start = wstart
+        if end is None:
+            end = wend
+    else:
+        start, window_end = _unpack_window(start)
+        if end is None:
+            end = window_end
+    if utc is not None:
+        start = _as_window_time(start, utc)
+        end = _as_window_time(end, utc)
+    return {
+        'window_start': start,
+        'window_end': end,
+        'duration': _as_duration(duration),
+        'next_window': next_window,
+        'defer_reason': defer_reason}
+
+
+def _normalize_task_settings(settings, utc=None):
+    """Map window/defer aliases to the canonical task attributes."""
+    settings = dict(settings)
+    found = {}
+    for key in _WINDOW_LIST_KEYS:
+        if key in settings:
+            windows = settings.pop(key)
+            if isinstance(windows, (tuple, list)) and windows:
+                first = windows[0]
+                if isinstance(first, (tuple, list, dict)) or \
+                        hasattr(first, 'start'):
+                    found['window'] = first
+                    found['next_window'] = windows
+                else:
+                    found['window'] = windows
+            break
+    for key in _WINDOW_START_KEYS:
+        if key in settings:
+            found['window'] = settings.pop(key)
+            break
+    if 'window' in settings:
+        found.setdefault('window', settings.pop('window'))
+    for key in _WINDOW_END_KEYS:
+        if key in settings:
+            found['window_end'] = settings.pop(key)
+            break
+    for key in _DURATION_KEYS:
+        if key in settings:
+            found['duration'] = settings.pop(key)
+            break
+    for key in _NEXT_WINDOW_KEYS:
+        if key in settings:
+            found['next_window'] = settings.pop(key)
+            break
+    for key in _REASON_KEYS:
+        if key in settings:
+            found['defer_reason'] = settings.pop(key)
+            break
+    for key in ('deferred_until', 'window_status', 'defer_count',
+                'window_reason'):
+        if key in settings:
+            found[key] = settings.pop(key)
+
+    if found:
+        window = found.pop('window', None)
+        start = found.pop('window_start', None)
+        end = found.pop('window_end', None)
+        duration = found.pop('duration', None)
+        next_window = found.pop('next_window', None)
+        reason = found.pop('defer_reason', None)
+        settings.update(_window_settings(
+            start, end, window, duration, next_window, reason, utc))
+        settings.update(found)
+    return settings
+
+
+def _pop_task_settings(kwargs, utc=None):
+    keys = set(_WINDOW_START_KEYS + _WINDOW_END_KEYS + _DURATION_KEYS +
+               _NEXT_WINDOW_KEYS + _REASON_KEYS + _WINDOW_LIST_KEYS +
+               ('window', 'deferred_until', 'window_status', 'defer_count',
+                'window_reason'))
+    found = {}
+    for key in list(kwargs):
+        if key in keys:
+            found[key] = kwargs.pop(key)
+    return _normalize_task_settings(found, utc)
+
+
 class Huey(object):
     """
     Huey executes tasks by exposing function decorators that cause the function
@@ -422,12 +585,278 @@ class Huey(object):
             self._abort_chord_member(task, SKIPPED)
         elif task.expires_resolved and task.expires_resolved < timestamp:
             logger.info('Task %s expired, not executing.', task)
+            task.window_status = 'expired'
             self._emit(S.SIGNAL_EXPIRED, task)
             self._abort_chord_member(task, SKIPPED)
+        elif self._window_state(task, timestamp) not in ('none', 'open'):
+            self._defer_task(task, timestamp)
         else:
             logger.info('Executing %s', task)
             self._emit(S.SIGNAL_EXECUTING, task)
             return self._execute(task, timestamp)
+
+    def _window_state(self, task, timestamp):
+        """Classify the task's start window at ``timestamp``."""
+        start, end = task.window_start, task.window_end
+        if start is None and end is None:
+            return 'none'
+        if start is not None and timestamp < start:
+            return 'early'
+        if end is not None and timestamp >= end:
+            return 'closed'
+        if end is not None and task.duration is not None:
+            if timestamp + datetime.timedelta(seconds=task.duration) > end:
+                return 'insufficient'
+        return 'open'
+
+    def _call_window_policy(self, policy, task, timestamp, reason):
+        start, end = task.window_start, task.window_end
+        policy_reason = task.defer_reason
+        if not policy_reason or policy_reason in _DEFAULT_DEFER_REASONS:
+            policy_reason = reason
+        values = {
+            'task': task, 'now': timestamp, 'timestamp': timestamp,
+            'at': timestamp, 'current': timestamp, 'when': timestamp,
+            'window': (start, end), 'current_window': (start, end),
+            'start': start, 'window_start': start, 'end': end,
+            'window_end': end, 'duration': task.duration,
+            'reason': policy_reason, 'defer_reason': policy_reason,
+            'old_reason': policy_reason, 'business_reason': task.defer_reason,
+            'huey': self}
+
+        try:
+            sig = inspect.signature(policy)
+        except (TypeError, ValueError):
+            return policy(task, timestamp)
+
+        params = list(sig.parameters.values())
+        if any(p.kind == p.VAR_POSITIONAL for p in params):
+            return policy(task, timestamp)
+        if any(p.kind == p.VAR_KEYWORD for p in params):
+            return policy(**values)
+
+        kwargs = {}
+        unresolved = []
+        for p in params:
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD,
+                          p.KEYWORD_ONLY):
+                if p.name in values:
+                    kwargs[p.name] = values[p.name]
+                elif p.default is p.empty:
+                    unresolved.append(p)
+
+        if not unresolved:
+            return policy(**kwargs)
+
+        # Fall back to positional arguments based on the number of required
+        # parameters, with ``now`` being the most common single argument.
+        required = [p for p in params if p.default is p.empty and
+                    p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        if len(required) == 0:
+            return policy()
+        elif len(required) == 1:
+            return policy(timestamp)
+        else:
+            return policy(task, timestamp)
+
+    def _coerce_next_window(self, task, timestamp, value):
+        old_start, old_end = task.window_start, task.window_end
+        start = end = reason = None
+
+        if isinstance(value, dict):
+            reason = value.get('reason', value.get('defer_reason'))
+            duration = value.get('duration')
+            if 'window' in value:
+                start, end = _unpack_window(value['window'])
+            elif 'start' in value or 'window_start' in value:
+                start = value.get('start', value.get('window_start'))
+                end = value.get('end', value.get('window_end'))
+            elif 'eta' in value or 'when' in value or 'at' in value:
+                start = value.get('eta', value.get('when', value.get('at')))
+            elif 'delay' in value:
+                delay = value['delay']
+                if isinstance(delay, datetime.timedelta):
+                    delay = delay.total_seconds()
+                start = timestamp + datetime.timedelta(seconds=delay)
+            if duration is not None and start is not None and end is None:
+                end = start + datetime.timedelta(
+                    seconds=_as_duration(duration))
+        elif hasattr(value, 'window'):
+            return self._coerce_next_window(task, timestamp, value.window)
+        elif hasattr(value, 'start') or hasattr(value, 'window_start'):
+            start = getattr(value, 'start', getattr(value, 'window_start', None))
+            end = getattr(value, 'end', getattr(value, 'window_end', None))
+            reason = getattr(value, 'reason', getattr(value, 'defer_reason', None))
+        elif isinstance(value, (tuple, list)):
+            if (len(value) == 3 and
+                    isinstance(value[0], datetime.datetime) and
+                    isinstance(value[1], datetime.datetime) and
+                    isinstance(value[2], str)):
+                start, end, reason = value
+            elif (len(value) == 3 and
+                    isinstance(value[0], datetime.datetime) and
+                    isinstance(value[1], datetime.datetime)):
+                start, end = value[0], value[1]
+            else:
+                window_like = (len(value) > 2 or
+                               (len(value) == 2 and
+                                all(isinstance(v, (tuple, list, dict))
+                                    for v in value)))
+                if window_like:
+                    for item in value:
+                        candidate_start, candidate_end = _unpack_window(item)
+                        candidate_start = _as_window_time(candidate_start, self.utc)
+                        candidate_end = _as_window_time(candidate_end, self.utc)
+                        if candidate_end is None or candidate_end > timestamp:
+                            start, end = candidate_start, candidate_end
+                            break
+                elif len(value) == 2:
+                    a, b = value
+                    if isinstance(b, str) and not isinstance(a, str):
+                        start, reason = a, b
+                    elif isinstance(a, datetime.datetime) and isinstance(
+                            b, datetime.datetime):
+                        start, end = a, b
+                    elif isinstance(a, datetime.datetime) and isinstance(
+                            b, (datetime.timedelta, int, float)):
+                        duration = _as_duration(b)
+                        start = a
+                        end = a + datetime.timedelta(seconds=duration)
+                    elif isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                        start = datetime.datetime.fromtimestamp(a)
+                        end = datetime.datetime.fromtimestamp(b)
+                    else:
+                        start, end = _unpack_window(value)
+                else:
+                    start, end = _unpack_window(value)
+        elif isinstance(value, datetime.datetime):
+            start = value
+        elif isinstance(value, datetime.timedelta):
+            start = timestamp + value
+        elif isinstance(value, (int, float)):
+            start = timestamp + datetime.timedelta(seconds=value)
+        else:
+            start, end = _unpack_window(value)
+
+        start = _as_window_time(start, self.utc)
+        end = _as_window_time(end, self.utc)
+
+        if start is not None and end is None:
+            if old_end is not None and start < old_end:
+                end = old_end
+            elif old_start is not None and old_end is not None:
+                end = start + (old_end - old_start)
+            elif task.duration is not None:
+                end = start + datetime.timedelta(seconds=task.duration)
+
+        if start is None and end is not None and task.duration is not None:
+            start = end - datetime.timedelta(seconds=task.duration)
+        if start is None:
+            return None
+        return {'start': start, 'end': end, 'reason': reason}
+
+    def _candidate_fits(self, task, timestamp, start, end):
+        if end is None:
+            return True
+        effective_start = max(start or timestamp, timestamp)
+        if effective_start >= end:
+            return False
+        if task.duration is None:
+            return True
+        return (effective_start + datetime.timedelta(seconds=task.duration)
+                <= end)
+
+    def _next_window(self, task, timestamp, reason):
+        policy = task.next_window
+        if policy is None:
+            policy = (getattr(self, 'next_window', None) or
+                      getattr(self, 'window_policy', None))
+        if policy is None:
+            return None
+
+        policy_now = timestamp
+        candidate = None
+        for _ in range(10):
+            previous_window = (task.window_start, task.window_end)
+            previous_eta = task.eta
+            if callable(policy):
+                raw = self._call_window_policy(policy, task, policy_now, reason)
+            elif isinstance(policy, str):
+                raw = None
+            else:
+                raw = policy
+            if raw is None and (task.window_start, task.window_end) != \
+                    previous_window:
+                raw = (task.window_start, task.window_end)
+            elif raw is None and task.eta != previous_eta:
+                raw = task.eta
+            candidate = self._coerce_next_window(task, policy_now, raw)
+            if candidate is None:
+                return None
+            start, end = candidate['start'], candidate['end']
+            if self._candidate_fits(task, timestamp, start, end):
+                return candidate
+            # Give the policy a chance to move on to the following window.
+            next_policy_now = end or start
+            if next_policy_now <= policy_now:
+                return candidate
+            task.window_start, task.window_end = start, end
+            policy_now = next_policy_now
+        return candidate
+
+    def _defer_task(self, task, timestamp):
+        state = self._window_state(task, timestamp)
+        if state == 'early':
+            start, end = task.window_start, task.window_end
+            candidate = {'start': start, 'end': end, 'reason': None}
+            reason = 'window-not-started'
+        else:
+            reason = ('window-closed' if state == 'closed' else
+                      'insufficient-window-time')
+            candidate = self._next_window(task, timestamp, reason)
+
+        task.window_reason = reason
+        task.defer_count += 1
+
+        if candidate is None:
+            if task.defer_reason is None or \
+                    task.defer_reason in _DEFAULT_DEFER_REASONS:
+                task.defer_reason = 'window-exhausted'
+            task.window_status = 'expired'
+            logger.info('Task %s has no remaining window and expired.', task.id)
+            self._emit(S.SIGNAL_EXPIRED, task)
+            self._abort_chord_member(task, SKIPPED)
+            return
+
+        business_reason = candidate.get('reason')
+        if task.defer_reason is None or \
+                task.defer_reason in _DEFAULT_DEFER_REASONS:
+            task.defer_reason = business_reason or reason
+
+        task.window_start = candidate['start']
+        task.window_end = candidate['end']
+        eta = candidate['start']
+        if eta is None or eta < timestamp:
+            eta = timestamp
+        task.eta = task.deferred_until = eta
+        task.window_status = 'deferred'
+        logger.info('Task %s deferred to %s (%s).', task.id, task.eta,
+                    task.defer_reason)
+        self._emit(S.SIGNAL_DEFERRED, task)
+        self.add_schedule(task)
+
+    def deferred(self, limit=None):
+        return [task for task in self.scheduled(limit)
+                if task.window_status == 'deferred' or task.defer_reason]
+
+    def deferred_count(self):
+        return len(self.deferred())
+
+    def deferred_tasks(self, limit=None):
+        return self.deferred(limit)
+
+    def deferred_items(self, limit=None):
+        return self.deferred(limit)
 
     def _execute(self, task, timestamp):
         if self._pre_execute:
@@ -479,6 +908,15 @@ class Huey(object):
         except RetryTask as exc:
             logger.info('Task %s raised RetryTask, retrying.', task.id)
             task.retries += 1
+            if task.defer_reason is None or \
+                    task.defer_reason in _DEFAULT_DEFER_REASONS:
+                reason = getattr(exc, 'reason', None)
+                if reason is None and exc.args:
+                    reason = exc.args[0]
+                if reason:
+                    task.defer_reason = str(reason)
+            if task.window_reason is None and getattr(exc, 'reason', None):
+                task.window_reason = str(exc.reason)
             if exc.eta or exc.delay is not None:
                 retry_eta = normalize_time(exc.eta, exc.delay, self.utc)
             exception = exc
@@ -793,17 +1231,62 @@ class Huey(object):
 
 
 class Task(object):
+    STATUS_DEFERRED = 'deferred'
+    STATUS_EXPIRED = 'expired'
+    WINDOW_STATUS_DEFERRED = 'deferred'
+    WINDOW_STATUS_EXPIRED = 'expired'
     default_expires = None
     default_priority = None
     default_retries = 0
     default_retry_delay = 0
     default_retry_backoff = 0
     default_timeout = None
+    default_window_start = None
+    default_window_end = None
+    default_duration = None
+    default_next_window = None
+    default_defer_reason = None
 
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
                  on_complete=None, on_error=None, expires_resolved=None,
-                 timeout=None, chord_config=None, retry_backoff=None):
+                 timeout=None, chord_config=None, retry_backoff=None,
+                 window_start=None, window_end=None, duration=None,
+                 next_window=None, defer_reason=None, deferred_until=None,
+                 window_status=None, defer_count=None, window_reason=None,
+                 **options):
+        if options:
+            extra = _normalize_task_settings(options)
+        else:
+            extra = {}
+        window_start = (window_start if window_start is not None else
+                        extra.get('window_start'))
+        window_end = (window_end if window_end is not None else
+                      extra.get('window_end'))
+        duration = duration if duration is not None else extra.get('duration')
+        next_window = (next_window if next_window is not None else
+                       extra.get('next_window'))
+        defer_reason = (defer_reason if defer_reason is not None else
+                        extra.get('defer_reason'))
+        deferred_until = (deferred_until if deferred_until is not None else
+                          extra.get('deferred_until'))
+        window_status = (window_status if window_status is not None else
+                         extra.get('window_status'))
+        defer_count = (defer_count if defer_count is not None else
+                       extra.get('defer_count'))
+        window_reason = (window_reason if window_reason is not None else
+                         extra.get('window_reason'))
+        if window_start is not None and not isinstance(
+                window_start, datetime.datetime):
+            wstart, wend = _unpack_window(window_start)
+            window_start = wstart
+            if window_end is None:
+                window_end = wend
+        if isinstance(window_start, (int, float)):
+            window_start = datetime.datetime.fromtimestamp(window_start)
+        if isinstance(window_end, (int, float)):
+            window_end = datetime.datetime.fromtimestamp(window_end)
+
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
@@ -823,8 +1306,141 @@ class Task(object):
         self.chord_config = chord_config
         self._deadline = None
 
+        cls = type(self)
+        default_start = getattr(cls, 'default_window_start', None)
+        if default_start is None:
+            default_start = getattr(cls, 'window_start', None)
+        default_end = getattr(cls, 'default_window_end', None)
+        if default_end is None:
+            default_end = getattr(cls, 'window_end', None)
+        default_duration = getattr(cls, 'default_duration', None)
+        if default_duration is None:
+            default_duration = getattr(cls, 'duration', None)
+        default_next_window = getattr(cls, 'default_next_window', None)
+        if default_next_window is None:
+            default_next_window = getattr(cls, 'next_window', None)
+        default_reason = getattr(cls, 'default_defer_reason', None)
+        if default_reason is None:
+            default_reason = getattr(cls, 'defer_reason', None)
+        self.window_start = (window_start if window_start is not None else
+                             default_start)
+        self.window_end = (window_end if window_end is not None else
+                           default_end)
+        self.duration = _as_duration(
+            duration if duration is not None else default_duration)
+        self.next_window = (next_window if next_window is not None else
+                            default_next_window)
+        self.defer_reason = (defer_reason if defer_reason is not None else
+                             default_reason)
+        self.deferred_until = deferred_until
+        self.window_status = window_status
+        self.defer_count = defer_count or 0
+        self.window_reason = window_reason
+
         self.on_complete = on_complete
         self.on_error = on_error
+
+    @property
+    def window(self):
+        if self.window_start is None and self.window_end is None:
+            return None
+        return (self.window_start, self.window_end)
+
+    @window.setter
+    def window(self, value):
+        start, end = _unpack_window(value)
+        self.window_start = start
+        self.window_end = end
+
+    @property
+    def start_window(self):
+        return self.window
+
+    @start_window.setter
+    def start_window(self, value):
+        self.window = value
+
+    @property
+    def estimated_duration(self):
+        return self.duration
+
+    @estimated_duration.setter
+    def estimated_duration(self, value):
+        self.duration = _as_duration(value)
+
+    @property
+    def status(self):
+        return self.window_status
+
+    @status.setter
+    def status(self, value):
+        self.window_status = value
+
+    @property
+    def state(self):
+        return self.window_status
+
+    @state.setter
+    def state(self, value):
+        self.window_status = value
+
+    @property
+    def defer_status(self):
+        return self.window_status
+
+    @defer_status.setter
+    def defer_status(self, value):
+        self.window_status = value
+
+    @property
+    def deferred_reason(self):
+        return self.defer_reason
+
+    @deferred_reason.setter
+    def deferred_reason(self, value):
+        self.defer_reason = value
+
+    @property
+    def reason(self):
+        return self.defer_reason or self.window_reason
+
+    @reason.setter
+    def reason(self, value):
+        self.defer_reason = value
+
+    @property
+    def deferred(self):
+        return self.window_status == 'deferred'
+
+    @deferred.setter
+    def deferred(self, value):
+        if value:
+            self.window_status = 'deferred'
+        elif self.window_status == 'deferred':
+            self.window_status = None
+
+    @property
+    def is_deferred(self):
+        return self.window_status == 'deferred'
+
+    @property
+    def not_yet_in_window(self):
+        return self.window_reason == 'window-not-started'
+
+    @property
+    def expired(self):
+        return self.window_status == 'expired'
+
+    @expired.setter
+    def expired(self, value):
+        if value:
+            self.window_status = 'expired'
+        elif self.window_status == 'expired':
+            self.window_status = None
+
+    @property
+    def is_expired(self):
+        return self.window_status == 'expired'
 
     @property
     def data(self):
@@ -943,12 +1559,13 @@ class TaskWrapper(object):
         self.func = func
         self.context = context
         self.name = name
-        self.settings = settings
+        self.settings = _normalize_task_settings(settings, self.huey.utc)
         if task_base is not None:
             self.task_base = task_base
 
         # Dynamically create task class and register with Huey instance.
-        self.task_class = self.create_task(func, context, name, **settings)
+        self.task_class = self.create_task(
+            func, context, name, **self.settings)
         self.huey._registry.register(self.task_class)
 
     @property
@@ -998,7 +1615,8 @@ class TaskWrapper(object):
 
     def schedule(self, args=None, kwargs=None, eta=None, delay=None,
                  priority=None, retries=None, retry_delay=None,
-                 retry_backoff=None, expires=None, timeout=None, id=None):
+                 retry_backoff=None, expires=None, timeout=None, id=None,
+                 **options):
         if eta is None and delay is None:
             if isinstance(args, (int, float)):
                 delay = args
@@ -1014,6 +1632,7 @@ class TaskWrapper(object):
             raise ValueError('schedule() kwargs argument must be a dict.')
 
         eta = normalize_time(eta, delay, self.huey.utc)
+        options = _pop_task_settings(options, self.huey.utc)
         task = self.task_class(
             args or (),
             kwargs or {},
@@ -1024,7 +1643,8 @@ class TaskWrapper(object):
             retry_backoff=retry_backoff,
             priority=priority,
             expires=expires,
-            timeout=timeout)
+            timeout=timeout,
+            **options)
         return self.huey.enqueue(task)
 
     def _apply(self, it):
@@ -1044,6 +1664,7 @@ class TaskWrapper(object):
     def s(self, *args, **kwargs):
         eta = kwargs.pop('eta', None)
         delay = kwargs.pop('delay', None)
+        task_settings = _pop_task_settings(kwargs, self.huey.utc)
         if delay is not None and isinstance(delay, datetime.timedelta):
             delay = delay.total_seconds()
         if eta is not None or delay is not None:
@@ -1057,7 +1678,8 @@ class TaskWrapper(object):
                                retry_backoff=kwargs.pop('retry_backoff', None),
                                priority=kwargs.pop('priority', None),
                                expires=kwargs.pop('expires', None),
-                               timeout=kwargs.pop('timeout', None))
+                               timeout=kwargs.pop('timeout', None),
+                               **task_settings)
 
 
 class TaskLock(object):
@@ -1298,7 +1920,16 @@ class Result(object):
             timeout=self.task.timeout,
             chord_config=self.task.chord_config,
             on_complete=on_complete,
-            on_error=on_error)
+            on_error=on_error,
+            window_start=self.task.window_start,
+            window_end=self.task.window_end,
+            duration=self.task.duration,
+            next_window=self.task.next_window,
+            defer_reason=self.task.defer_reason,
+            deferred_until=self.task.deferred_until,
+            window_status=self.task.window_status,
+            defer_count=self.task.defer_count,
+            window_reason=self.task.window_reason)
         return self.huey.enqueue(task)
 
     def reset(self):

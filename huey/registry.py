@@ -1,4 +1,5 @@
 from collections import namedtuple
+import pickle
 
 from huey.exceptions import HueyException
 from huey.utils import ChordConfig
@@ -7,12 +8,31 @@ from huey.utils import ChordConfig
 Message = namedtuple('Message', ('id', 'name', 'eta', 'retries', 'retry_delay',
                                  'priority', 'args', 'kwargs', 'on_complete',
                                  'on_error', 'expires', 'expires_resolved',
-                                 'timeout', 'chord_config', 'retry_backoff'))
+                                 'timeout', 'chord_config', 'retry_backoff',
+                                 'window_start', 'window_end', 'duration',
+                                 'next_window', 'defer_reason',
+                                 'deferred_until', 'window_status',
+                                 'defer_count', 'window_reason'))
 
 # Automatically set missing parameters to None. This is kind-of a hack, but it
 # allows us to add new parameters while continuing to be able to handle
 # messages enqueued with a smaller-set of arguments.
 Message.__new__.__defaults__ = (None,) * len(Message._fields)
+
+
+# Callable window policies are often defined inside application functions and
+# cannot be pickled. Keep those alongside the task id for same-process
+# consumers; other processes fall back to the task-class default.
+_unpicklable_window_policies = {}
+
+
+def _is_picklable(obj):
+    try:
+        pickle.dumps(obj)
+    except Exception:
+        return False
+    else:
+        return True
 
 
 class Registry(object):
@@ -76,6 +96,11 @@ class Registry(object):
                 task.chord_config.idx,
                 self.create_message(task.chord_config.callback))
 
+        next_window = task.next_window
+        if callable(next_window) and not _is_picklable(next_window):
+            _unpicklable_window_policies[task.id] = next_window
+            next_window = None
+
         return Message(
             task.id,
             task_str,
@@ -91,7 +116,16 @@ class Registry(object):
             task.expires_resolved,
             task.timeout,
             chord_config,
-            task.retry_backoff)
+            task.retry_backoff,
+            task.window_start,
+            task.window_end,
+            task.duration,
+            next_window,
+            task.defer_reason,
+            task.deferred_until,
+            task.window_status,
+            task.defer_count,
+            task.window_reason)
 
     def create_task(self, message):
         TaskClass = self.string_to_task(message.name)
@@ -110,6 +144,10 @@ class Registry(object):
             callback = self.create_task(cb_ser)
             chord_config = ChordConfig(cid, size, idx, callback)
 
+        next_window = message.next_window
+        if next_window is None:
+            next_window = _unpicklable_window_policies.get(message.id)
+
         return TaskClass(
             message.args,
             message.kwargs,
@@ -124,7 +162,16 @@ class Registry(object):
             message.expires_resolved,
             message.timeout,
             chord_config,
-            message.retry_backoff)
+            message.retry_backoff,
+            window_start=message.window_start,
+            window_end=message.window_end,
+            duration=message.duration,
+            next_window=next_window,
+            defer_reason=message.defer_reason,
+            deferred_until=message.deferred_until,
+            window_status=message.window_status,
+            defer_count=message.defer_count,
+            window_reason=message.window_reason)
 
     @property
     def periodic_tasks(self):

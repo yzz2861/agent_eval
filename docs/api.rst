@@ -394,6 +394,18 @@ Huey object
             ``gevent.Timeout``. When using with threads it is necessary to use
             cooperative timeout checking. See :ref:`cooperative-timeout` for
             example.
+        :param window: optional start window, given as ``(start, end)``. The
+            task will not start before ``start``, and the remaining time in
+            the window is checked again immediately before execution.
+        :param duration: estimated number of seconds (or a timedelta) required
+            by the task. If the remaining window is shorter, the task is
+            deferred instead of started.
+        :param next_window: callable (or window value) used to choose the next
+            window when the current window has closed or is too short. It may
+            return a ``(start, end)`` pair, a datetime, or ``None`` when no
+            window remains.
+        :param str defer_reason: caller-supplied business reason for the
+            deferral. It is preserved across retries.
         :param kwargs: arbitrary key/value arguments that are passed to the
             :py:class:`TaskWrapper` instance.
         :returns: a :py:class:`TaskWrapper` that wraps the decorated function
@@ -483,6 +495,14 @@ Huey object
             ``gevent.Timeout``. When using with threads it is necessary to use
             cooperative timeout checking. See :ref:`cooperative-timeout` for
             example.
+        :param window: optional ``(start, end)`` maintenance window. See
+            :py:meth:`~Huey.task`.
+        :param duration: estimated execution time. See
+            :py:meth:`~Huey.task`.
+        :param next_window: strategy for selecting the next window. See
+            :py:meth:`~Huey.task`.
+        :param str defer_reason: business reason preserved across retries. See
+            :py:meth:`~Huey.task`.
         :param kwargs: arbitrary key/value arguments that are passed to the
             :py:class:`TaskWrapper` instance.
         :returns: a :py:class:`TaskWrapper` that wraps the decorated function
@@ -1211,6 +1231,14 @@ Huey object
             ``gevent.Timeout``. When using with threads it is necessary to use
             cooperative timeout checking. See :ref:`cooperative-timeout` for
             example.
+        :param window: optional ``(start, end)`` start window for this
+            scheduled run.
+        :param duration: estimated execution time used to decide whether the
+            remaining window is large enough.
+        :param next_window: callable or window value describing the caller's
+            next-window strategy.
+        :param str defer_reason: business reason stored with a deferred task
+            and preserved across retries.
         :param id: assign the given ``id`` to the Task being scheduled.
         :returns: a :py:class:`Result` handle for the task.
 
@@ -2543,4 +2571,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

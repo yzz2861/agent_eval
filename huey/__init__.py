@@ -18,5 +18,7 @@ from huey.api import crontab
 from huey.api import group
 from huey.exceptions import CancelExecution
 from huey.exceptions import RetryTask
+from huey.exceptions import TaskDeferred
+from huey.exceptions import TaskExpired
 from huey.utils import Error
 from huey.utils import SKIPPED
