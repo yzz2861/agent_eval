@@ -129,12 +129,33 @@ from peewee import NodeList
 from peewee import OP
 from peewee import ValueLiterals
 from peewee import callable_
+from peewee import is_model
 from peewee import sqlite3
 from peewee import _truncate_constraint_name
 try:
     from playhouse.cockroachdb import CockroachDatabase
 except ImportError:
     CockroachDatabase = None
+
+
+class SqliteRekeyError(ValueError):
+    """Base class for errors raised by ``SqliteMigrator.rekey()``."""
+
+
+class IncompleteKeyMappingError(SqliteRekeyError):
+    """The old-to-new key mapping does not cover every stored key."""
+
+
+class PartialRekeyError(SqliteRekeyError):
+    """The database contains a partially-completed rekey operation."""
+
+
+RekeyResult = namedtuple(
+    'RekeyResult', ('status', 'table', 'old_key', 'new_key', 'references'))
+
+REKEY_PENDING = 'pending'
+REKEY_COMPLETE = 'complete'
+REKEY_PARTIAL = 'partial'
 
 
 class Operation(object):
@@ -149,16 +170,19 @@ class Operation(object):
         self.migrator.database.execute(node)
 
     def _handle_result(self, result):
-        if isinstance(result, (Node, Context)):
+        if isinstance(result, RekeyResult):
+            return result
+        elif isinstance(result, (Node, Context)):
             self.execute(result)
         elif isinstance(result, Operation):
-            result.run()
+            return result.run()
         elif isinstance(result, (list, tuple)):
-            for item in result:
-                self._handle_result(item)
+            return [self._handle_result(item) for item in result]
+        return result
 
     def run(self):
-        self._handle_result(self.fn(self.migrator, *self.args, **self.kwargs))
+        return self._handle_result(
+            self.fn(self.migrator, *self.args, **self.kwargs))
 
 
 def operation(fn):
@@ -785,6 +809,1172 @@ class SqliteMigrator(SchemaMigrator):
         finally:
             if fks_enabled:
                 self.database.pragma('foreign_keys', 1)
+
+    # -- Primary-key rekeying -------------------------------------------
+    #
+    # SQLite cannot alter a primary key (or a foreign key that points at one)
+    # with ALTER TABLE. The operation below rebuilds the target table and any
+    # tables that reference it, using a caller-supplied, complete mapping of
+    # old keys to new keys. The whole operation runs in one transaction and
+    # restores the connection's foreign_keys pragma on both success and error.
+
+    rekey_temp_suffix = '__rekey_tmp__'
+    _rekey_map_table = '__peewee_rekey_map__'
+    _constraint_prefixes = ('foreign ', 'primary ', 'constraint ', 'check ',
+                            'unique ')
+    _column_constraint_re = re.compile(
+        r'\s+(?=(?:PRIMARY\s+KEY|NOT\s+NULL|NULL\b|UNIQUE\b|CHECK\s*\(|'
+        r'DEFAULT\b|COLLATE\b|REFERENCES\b|GENERATED\b|CONSTRAINT\b))',
+        re.I)
+
+    @staticmethod
+    def _quote_identifier(name):
+        return '"%s"' % name.replace('"', '""')
+
+    @staticmethod
+    def _is_constraint_definition(definition):
+        return definition.lower().startswith(
+            SqliteMigrator._constraint_prefixes)
+
+    @staticmethod
+    def _definition_name(definition):
+        match = re.match(
+            r'\s*(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|\'([^\']+)\'|'
+            r'([A-Za-z_][\w$]*))', definition)
+        if match is None:
+            return None
+        return next((part for part in match.groups() if part is not None),
+                    None)
+
+    @staticmethod
+    def _strip_inline_primary_key(definition):
+        definition = re.sub(
+            r'\s+PRIMARY\s+KEY(?:\s+(?:ASC|DESC))?'
+            r'(?:\s+ON\s+CONFLICT\s+\w+)?', '', definition, flags=re.I)
+        definition = re.sub(r'\s+AUTOINCREMENT\b', '', definition, flags=re.I)
+        return definition.strip()
+
+    @staticmethod
+    def _strip_inline_references(definition):
+        return re.sub(
+            r'\s+REFERENCES\s+(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|'
+            r'[\w$]+)\s*\([^)]*\)'
+            r'(?:\s+ON\s+(?:DELETE|UPDATE)\s+'
+            r'(?:SET\s+NULL|SET\s+DEFAULT|CASCADE|RESTRICT|NO\s+ACTION))*'
+            r'(?:\s+MATCH\s+\w+)?(?:\s+DEFERRABLE(?:\s+INITIALLY\s+'
+            r'(?:DEFERRED|IMMEDIATE))?)?',
+            '', definition, flags=re.I).strip()
+
+    @staticmethod
+    def _set_not_null(definition, not_null):
+        definition = re.sub(r'\s+NOT\s+NULL\b', '', definition, flags=re.I)
+        definition = re.sub(r'\s+NULL\b', '', definition, flags=re.I)
+        if not_null:
+            definition = '%s NOT NULL' % definition.rstrip()
+        return definition.strip()
+
+    def _table_parts(self, table):
+        row = self._get_create_table(table)
+        if row is None:
+            raise SqliteRekeyError('table "%s" does not exist.' % table)
+        table_name, create_sql = row
+        start = create_sql.find('(')
+        end = create_sql.rfind(')')
+        if start == -1 or end == -1 or end < start:
+            raise SqliteRekeyError('%s has an unexpected CREATE TABLE '
+                                   'statement.' % table)
+        prefix = create_sql[:start].rstrip()
+        body = create_sql[start + 1:end]
+        suffix = create_sql[end + 1:]
+        defs = [part.strip() for part in self.column_split_re.findall(body)
+                if part.strip()]
+        return table_name, prefix, defs, suffix
+
+    def _table_columns(self, table):
+        return dict((column.name.lower(), column)
+                    for column in self.database.get_columns(table))
+
+    def _field_sql(self, field, column_name=None):
+        ctx = self.make_context()
+        if column_name is None or column_name == field.column_name:
+            node = field.ddl(ctx)
+        else:
+            parts = [Entity(column_name), field.ddl_datatype(ctx)]
+            if not field.null:
+                parts.append(SQL('NOT NULL'))
+            if field.constraints:
+                parts.extend(field.constraints)
+            if field.collation:
+                parts.append(SQL('COLLATE %s' % field.collation))
+            node = NodeList(parts)
+        sql, _ = ctx.sql(node).query()
+        return sql
+
+    def _field_type_sql(self, field):
+        ctx = self.make_context()
+        sql, _ = ctx.sql(field.ddl_datatype(ctx)).query()
+        return sql
+
+    def _foreign_key_groups(self, table):
+        sql = ('PRAGMA main.foreign_key_list(%s)' %
+               self._quote_identifier(table))
+        rows = self.database.execute_sql(sql).fetchall()
+        grouped = {}
+        for row in rows:
+            idx = row[0]
+            info = grouped.setdefault(idx, {
+                'id': idx,
+                'dest_table': row[2],
+                'from': [],
+                'to': [],
+                'on_update': row[5],
+                'on_delete': row[6],
+                'match': row[7]})
+            info['from'].append(row[3])
+            info['to'].append(row[4])
+        return [grouped[idx] for idx in sorted(grouped)]
+
+    def _parse_fk_constraint(self, definition):
+        if 'foreign key' not in definition.lower():
+            return None
+        match = re.search(
+            r'FOREIGN\s+KEY\s*\(([^)]*)\)\s*REFERENCES\s+'
+            r'(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([\w$]+))'
+            r'\s*\(([^)]*)\)', definition, re.I | re.S)
+        if match is None:
+            return None
+        from_cols = [self._definition_name(x)
+                     for x in match.group(1).split(',')]
+        dest_table = next((value for value in match.groups()[1:5]
+                           if value is not None), None)
+        dest_cols = [self._definition_name(x)
+                     for x in match.group(6).split(',')]
+        return ([c for c in from_cols if c], dest_table,
+                [c for c in dest_cols if c])
+
+    def _normalize_key(self, value, arity, label):
+        if arity == 1 and not isinstance(value, (tuple, list)):
+            return (value,)
+        if isinstance(value, (tuple, list)):
+            value = tuple(value)
+            if len(value) != arity:
+                raise SqliteRekeyError(
+                    '%s key must contain %d values, got %r.' %
+                    (label, arity, value))
+            return value
+        if arity == 1:
+            return (value,)
+        raise SqliteRekeyError(
+            '%s key must be a sequence of %d values, got %r.' %
+            (label, arity, value))
+
+    def _normalize_mapping(self, mapping, old_arity, new_arity):
+        if hasattr(mapping, 'items'):
+            items = mapping.items()
+        else:
+            try:
+                items = list(mapping)
+            except TypeError:
+                raise SqliteRekeyError('mapping must be a dictionary or an '
+                                       'iterable of (old, new) pairs.')
+        rows = []
+        seen_old = set()
+        seen_new = set()
+        for old, new in items:
+            old = self._normalize_key(old, old_arity, 'old')
+            new = self._normalize_key(new, new_arity, 'new')
+            if old in seen_old:
+                raise IncompleteKeyMappingError(
+                    'duplicate old key in mapping: %r' % (old,))
+            if new in seen_new:
+                raise IncompleteKeyMappingError(
+                    'duplicate new key in mapping: %r' % (new,))
+            if any(value is None for value in new):
+                raise SqliteRekeyError('new keys may not contain NULL: %r' %
+                                       (new,))
+            seen_old.add(old)
+            seen_new.add(new)
+            rows.append((old, new))
+        return rows
+
+    def _resolve_fields(self, table, model, new_key, fields):
+        if is_model(table):
+            if model is None:
+                model = table
+            table = table._meta.table_name
+        elif model is not None and is_model(model):
+            table = model._meta.table_name
+
+        if is_model(fields):
+            model = fields
+            fields = None
+        if is_model(new_key):
+            model = new_key
+            new_key = None
+
+        fields_by_column = {}
+        if fields is not None:
+            if hasattr(fields, 'items'):
+                field_items = list(fields.values())
+            else:
+                field_items = list(fields)
+            for field in field_items:
+                if not isinstance(field, Field):
+                    raise SqliteRekeyError('fields= must contain Field '
+                                           'instances or a model class.')
+                fields_by_column[field.column_name] = field
+
+        if model is not None:
+            if not is_model(model):
+                raise SqliteRekeyError('model= must be a Model class.')
+            model_fields = model._meta.get_primary_keys()
+            for field in model_fields:
+                fields_by_column.setdefault(field.column_name, field)
+            if new_key is None:
+                new_key = list(model_fields)
+
+        if new_key is None:
+            raise SqliteRekeyError('new_key= (or a model with a primary key) '
+                                   'is required.')
+        if isinstance(new_key, CompositeKey):
+            names = list(new_key.field_names)
+        elif isinstance(new_key, (tuple, list)):
+            names = list(new_key)
+        else:
+            names = [new_key]
+
+        new_columns = []
+        new_fields = []
+        for item in names:
+            if isinstance(item, Field):
+                field = item
+                column_name = field.column_name
+            else:
+                column_name = str(item)
+                field = fields_by_column.get(column_name)
+                if field is None and model is not None:
+                    field = (model._meta.fields.get(column_name) or
+                             model._meta.columns.get(column_name))
+            if column_name in new_columns:
+                raise SqliteRekeyError('duplicate new key column: %s' %
+                                       column_name)
+            new_columns.append(column_name)
+            new_fields.append(field)
+        return table, new_columns, new_fields, fields_by_column, model
+
+    def _resolve_reference_columns(self, spec, old_cols, new_columns,
+                                   existing_columns, new_fields):
+        if spec is None:
+            if len(old_cols) == len(new_columns):
+                return list(old_cols), [None] * len(new_columns)
+
+            if len(old_cols) == 1:
+                base = old_cols[0]
+                if base.lower().endswith('_id'):
+                    base = base[:-3]
+            else:
+                base = old_cols[0]
+            names = []
+            for column in new_columns:
+                name = '%s_%s' % (base, column)
+                if name.lower() in existing_columns:
+                    name = '%s_%s_%s' % (base, column, len(names) + 1)
+                names.append(name)
+            return names, list(new_fields)
+
+        if is_model(spec):
+            model_fields = list(spec._meta.sorted_fields)
+            by_column = dict((f.column_name.lower(), f) for f in model_fields)
+            preferred = [by_column.get(c.lower()) for c in new_columns]
+            if all(preferred):
+                return [f.column_name for f in preferred], preferred
+            candidate = [f for f in model_fields
+                         if f.column_name.lower() not in existing_columns]
+            if len(candidate) != len(new_columns):
+                # The model may describe the pre-migration table. Fall back
+                # to deterministic column names rather than rejecting it.
+                return self._resolve_reference_columns(
+                    None, old_cols, new_columns, existing_columns, new_fields)
+            return [f.column_name for f in candidate], candidate
+
+        if isinstance(spec, dict):
+            if 'columns' in spec:
+                spec = spec['columns']
+            elif len(old_cols) == 1 and old_cols[0] in spec:
+                spec = spec[old_cols[0]]
+            else:
+                raise SqliteRekeyError('reference specification must use '
+                                       'columns= or name the old column.')
+
+        if isinstance(spec, (tuple, list)):
+            if len(spec) != len(new_columns):
+                raise SqliteRekeyError(
+                    'reference column list must contain %d columns.' %
+                    len(new_columns))
+            columns = []
+            fields = []
+            for item in spec:
+                if isinstance(item, Field):
+                    columns.append(item.column_name)
+                    fields.append(item)
+                else:
+                    columns.append(str(item))
+                    fields.append(None)
+            return columns, fields
+
+        if len(new_columns) != 1:
+            raise SqliteRekeyError('a single reference column cannot '
+                                   'represent a multi-column key.')
+        return [str(spec)], [None]
+
+    def _lookup_reference_spec(self, references, table_name):
+        if references is None:
+            return None
+        if hasattr(references, 'items'):
+            for key, value in references.items():
+                name = (key._meta.table_name if is_model(key) else str(key))
+                if name.lower() == table_name.lower():
+                    return value
+            return None
+        for item in references:
+            if is_model(item):
+                if item._meta.table_name.lower() == table_name.lower():
+                    return item
+            elif isinstance(item, (tuple, list)) and len(item) == 2:
+                key, value = item
+                name = (key._meta.table_name if is_model(key) else str(key))
+                if name.lower() == table_name.lower():
+                    return value
+            else:
+                raise SqliteRekeyError('references= entries must be model '
+                                       'classes or (table, spec) pairs.')
+        return None
+
+    def _reference_models(self, references, models):
+        accum = []
+        if references is not None and not hasattr(references, 'items'):
+            for item in references:
+                if is_model(item):
+                    accum.append(item)
+                elif isinstance(item, (tuple, list)) and len(item) == 2 \
+                        and is_model(item[0]):
+                    accum.append(item[0])
+        if models is not None:
+            if is_model(models):
+                models = [models]
+            accum.extend([m for m in models if is_model(m)])
+        return accum
+
+    @staticmethod
+    def _mapping_key_arity(mapping):
+        if hasattr(mapping, 'items'):
+            iterator = iter(mapping.items())
+        else:
+            iterator = iter(mapping)
+        try:
+            first = next(iterator)[0]
+        except StopIteration:
+            return None
+        return len(first) if isinstance(first, (tuple, list)) else 1
+
+    def _prepare_rekey(self, table, mapping, new_key=None, old_key=None,
+                       fields=None, references=None, model=None, models=None,
+                       drop_old_key=True, failure_hook=None):
+        table, new_columns, new_fields, fields_by_column, model = \
+            self._resolve_fields(table, model, new_key, fields)
+
+        if not hasattr(mapping, 'items'):
+            mapping = list(mapping)
+
+        current_columns = self.database.get_primary_keys(table)
+        if not current_columns:
+            raise SqliteRekeyError('table "%s" has no primary key.' % table)
+        target_already_new = (
+            len(current_columns) == len(new_columns) and
+            [c.lower() for c in current_columns] ==
+            [c.lower() for c in new_columns])
+        mapping_arity = self._mapping_key_arity(mapping)
+        if target_already_new and mapping_arity is not None and \
+                mapping_arity != len(current_columns):
+            # The target was already rebuilt. The old key columns no longer
+            # exist, but the mapping tells us how wide the old key was.
+            old_columns = ['__old_key_%d' % i for i in range(mapping_arity)]
+        else:
+            old_columns = current_columns
+        if old_key is not None:
+            if isinstance(old_key, (tuple, list)):
+                requested = [c.column_name if isinstance(c, Field) else str(c)
+                             for c in old_key]
+            else:
+                requested = [old_key.column_name if isinstance(old_key, Field)
+                             else str(old_key)]
+            if (not target_already_new and
+                    set(c.lower() for c in requested) !=
+                    set(c.lower() for c in old_columns)):
+                raise SqliteRekeyError('old_key= does not match the table '
+                                       'primary key (%s).' %
+                                       ', '.join(old_columns))
+        rows = self._normalize_mapping(mapping, len(old_columns),
+                                       len(new_columns))
+
+        column_map = self._table_columns(table)
+        for column in new_columns:
+            if (column not in column_map and
+                    new_fields[new_columns.index(column)] is None):
+                raise SqliteRekeyError(
+                    'new key column "%s" does not exist and no Field was '
+                    'provided for it.' % column)
+
+        reference_specs = []
+        all_models = self._reference_models(references, models)
+        model_by_table = dict((m._meta.table_name.lower(), m)
+                              for m in all_models)
+        for candidate in self.database.get_tables():
+            if candidate.lower() == table.lower():
+                continue
+            for group in self._foreign_key_groups(candidate):
+                if group['dest_table'].lower() != table.lower():
+                    continue
+                if len(group['from']) != len(group['to']):
+                    raise SqliteRekeyError(
+                        'malformed foreign key on table "%s".' % candidate)
+                if target_already_new:
+                    column_info = self._table_columns(candidate)
+                    nullable = any(column_info[c.lower()].null
+                                   for c in group['from'])
+                    reference_specs.append({
+                        'table': candidate,
+                        'old_columns': list(group['from']),
+                        'new_columns': list(group['from']),
+                        'new_fields': [None] * len(group['from']),
+                        'on_delete': group['on_delete'],
+                        'on_update': group['on_update'],
+                        'match': group['match'],
+                        'nullable': nullable,
+                        '_partial': [c.lower() for c in group['to']] !=
+                                    [c.lower() for c in new_columns]})
+                    continue
+                if [c.lower() for c in group['to']] == \
+                        [c.lower() for c in new_columns] and \
+                        [c.lower() for c in new_columns] != \
+                        [c.lower() for c in old_columns]:
+                    # A previous attempt switched this referencing table but
+                    # not the target (or not all of the references).
+                    column_info = self._table_columns(candidate)
+                    nullable = any(column_info[c.lower()].null
+                                   for c in group['from'])
+                    reference_specs.append({
+                        'table': candidate,
+                        'old_columns': list(group['from']),
+                        'new_columns': list(group['from']),
+                        'new_fields': [None] * len(group['from']),
+                        'on_delete': group['on_delete'],
+                        'on_update': group['on_update'],
+                        'match': group['match'],
+                        'nullable': nullable,
+                        '_partial': True})
+                    continue
+                dest_columns = set(c.lower() for c in group['to'])
+                old_set = set(c.lower() for c in old_columns)
+                if dest_columns != old_set:
+                    if dest_columns & old_set:
+                        raise SqliteRekeyError(
+                            'foreign key on "%s" references only part of '
+                            'the old primary key (%s).' %
+                            (candidate, ', '.join(group['to'])))
+                    # References some other unique column on the target;
+                    # leave it untouched.
+                    continue
+
+                spec = self._lookup_reference_spec(references, candidate)
+                if spec is None and candidate.lower() in model_by_table:
+                    spec = model_by_table[candidate.lower()]
+                existing = set(self._table_columns(candidate))
+                new_ref_cols, ref_fields = self._resolve_reference_columns(
+                    spec, group['from'], new_columns, existing, new_fields)
+                column_info = self._table_columns(candidate)
+                nullable = any(column_info[c.lower()].null
+                               for c in group['from'])
+                reference_specs.append({
+                    'table': candidate,
+                    'old_columns': list(group['from']),
+                    'new_columns': new_ref_cols,
+                    'new_fields': ref_fields,
+                    'on_delete': group['on_delete'],
+                    'on_update': group['on_update'],
+                    'match': group['match'],
+                    'nullable': nullable})
+
+        for spec in reference_specs:
+            if len(set(c.lower() for c in spec['new_columns'])) != \
+                    len(spec['new_columns']):
+                raise SqliteRekeyError('duplicate reference columns for '
+                                       'table "%s".' % spec['table'])
+
+        self._validate_rekey_metadata(table, model, old_columns, new_columns,
+                                      new_fields, reference_specs)
+        self._validate_rekey_coverage(table, old_columns, rows,
+                                      reference_specs,
+                                      skip_target=target_already_new)
+
+        return {
+            'table': table,
+            'old_columns': old_columns,
+            'new_columns': new_columns,
+            'new_fields': new_fields,
+            'fields_by_column': fields_by_column,
+            'model': model,
+            'mapping': rows,
+            'references': reference_specs,
+            'drop_old_key': drop_old_key,
+            'failure_hook': failure_hook}
+
+    def _validate_rekey_metadata(self, table, model, old_columns, new_columns,
+                                 new_fields, reference_specs):
+        old_lower = set(c.lower() for c in old_columns)
+        new_lower = set(c.lower() for c in new_columns)
+        for field in new_fields:
+            if field is None:
+                continue
+            if field.sequence or getattr(field, 'auto_increment', False):
+                raise SqliteRekeyError(
+                    'auto-incrementing fields cannot be mapped onto an '
+                    'existing primary key.')
+        if model is not None:
+            # A model-declared index that still names a column removed by the
+            # rekey cannot be recreated meaningfully. Database indexes are
+            # checked separately during the rebuild, but model metadata lets
+            # us fail before any DDL is emitted.
+            for index in model._meta.fields_to_index():
+                expressions = getattr(index, '_expressions', ())
+                for expression in expressions:
+                    column = getattr(expression, 'column_name', None)
+                    if column and column.lower() in old_lower and \
+                            column.lower() not in new_lower:
+                        raise SqliteRekeyError(
+                            'model index %s references old key column %s.' %
+                            (getattr(index, '_name', index), column))
+        for spec in reference_specs:
+            if len(spec['old_columns']) != len(spec['new_columns']):
+                for col in spec['new_columns']:
+                    if col.lower() in old_lower:
+                        raise SqliteRekeyError(
+                            'reference column %s on %s is part of the old '
+                            'key and cannot be reused for an expanded key.' %
+                            (col, spec['table']))
+
+    def _fetch_distinct_keys(self, table, columns):
+        quoted = [self._quote_identifier(c) for c in columns]
+        null_test = ' AND '.join('%s IS NULL' % q for q in quoted)
+        sql = ('SELECT DISTINCT %s FROM %s WHERE NOT (%s)' %
+               (', '.join(quoted), self._quote_identifier(table), null_test))
+        return [tuple(row) for row in self.database.execute_sql(sql)]
+
+    def _validate_rekey_coverage(self, table, old_columns, mapping,
+                                 reference_specs, skip_target=False):
+        mapped = set(old for old, _ in mapping)
+        already_mapped = set(new for _, new in mapping)
+
+        def check(values, label):
+            missing = [value for value in values
+                       if tuple(value) not in mapped and
+                       tuple(value) not in already_mapped]
+            if missing:
+                preview = ', '.join(repr(v) for v in missing[:5])
+                if len(missing) > 5:
+                    preview += ', ...'
+                raise IncompleteKeyMappingError(
+                    'mapping does not cover %d key(s) in %s: %s' %
+                    (len(missing), label, preview))
+
+        if not skip_target:
+            check(self._fetch_distinct_keys(table, old_columns), table)
+        for spec in reference_specs:
+            if len(spec['old_columns']) > 1:
+                quoted = [self._quote_identifier(c)
+                          for c in spec['old_columns']]
+                null_test = ' AND '.join('%s IS NULL' % q for q in quoted)
+                any_null = ' OR '.join('%s IS NULL' % q for q in quoted)
+                sql = ('SELECT 1 FROM %s WHERE (%s) AND NOT (%s) LIMIT 1' %
+                       (self._quote_identifier(spec['table']), any_null,
+                        null_test))
+                if self.database.execute_sql(sql).fetchone() is not None:
+                    raise IncompleteKeyMappingError(
+                        'table "%s" has a partially-NULL foreign key.' %
+                        spec['table'])
+            check(self._fetch_distinct_keys(spec['table'],
+                                            spec['old_columns']),
+                  spec['table'])
+
+    def _references_using_new_key(self, spec, plan):
+        target = plan['table'].lower()
+        expected_from = [c.lower() for c in spec['new_columns']]
+        expected_to = [c.lower() for c in plan['new_columns']]
+        found_new = False
+        found_old = False
+        for group in self._foreign_key_groups(spec['table']):
+            if group['dest_table'].lower() != target:
+                continue
+            if [c.lower() for c in group['to']] == expected_to and \
+                    [c.lower() for c in group['from']] == expected_from:
+                found_new = True
+            if [c.lower() for c in group['to']] == \
+                    [c.lower() for c in plan['old_columns']]:
+                found_old = True
+        return found_new, found_old
+
+    @staticmethod
+    def _base_type_name(data_type):
+        data_type = (data_type or '').strip().upper()
+        return re.split(r'[\s(]', data_type, 1)[0]
+
+    def _rekey_state(self, plan):
+        table = plan['table']
+        shadow = table + self.rekey_temp_suffix
+        if self.database.table_exists(shadow):
+            return REKEY_PARTIAL
+        if any(spec.get('_partial') for spec in plan['references']):
+            return REKEY_PARTIAL
+        current_pk = self.database.get_primary_keys(table)
+        old_lower = [c.lower() for c in plan['old_columns']]
+        new_lower = [c.lower() for c in plan['new_columns']]
+        current_lower = [c.lower() for c in current_pk]
+        old_set = set(old for old, _ in plan['mapping'])
+        new_set = set(new for _, new in plan['mapping'])
+
+        target_new = current_lower == new_lower
+        same_columns = old_lower == new_lower
+        target_old = current_lower == old_lower or same_columns
+        if not target_new and not target_old:
+            return REKEY_PARTIAL
+
+        type_mismatch = False
+        if same_columns:
+            column_info = self._table_columns(table)
+            for column, field in zip(plan['new_columns'],
+                                     plan['new_fields']):
+                if field is None:
+                    continue
+                info = column_info.get(column.lower())
+                if info is None:
+                    continue
+                expected = self._base_type_name(self._field_type_sql(field))
+                actual = self._base_type_name(info.full_type or info.data_type)
+                if expected != actual:
+                    type_mismatch = True
+                    break
+
+        key_columns = (plan['new_columns'] if target_new
+                       else plan['old_columns'])
+        values = self._fetch_distinct_keys(table, key_columns)
+        values_any_new = False
+        values_any_old = False
+        for value in values:
+            value = tuple(value)
+            if value in new_set:
+                values_any_new = True
+            elif value in old_set:
+                values_any_old = True
+        values_new = bool(values) and not values_any_old
+        values_old = values_any_old
+        if same_columns and values_any_new and values_any_old:
+            return REKEY_PARTIAL
+        if same_columns and type_mismatch:
+            return REKEY_PENDING
+
+        refs_all_new = True
+        refs_any_new = False
+        refs_any_old = False
+        ref_values_any_new = False
+        ref_values_any_old = False
+        for spec in plan['references']:
+            found_new, found_old = self._references_using_new_key(spec, plan)
+            refs_all_new = refs_all_new and found_new and not found_old
+            refs_any_new = refs_any_new or found_new
+            refs_any_old = refs_any_old or found_old
+            for value in self._fetch_distinct_keys(spec['table'],
+                                                   spec['old_columns']):
+                value = tuple(value)
+                if value in new_set:
+                    ref_values_any_new = True
+                    continue
+                if value in old_set:
+                    ref_values_any_old = True
+
+        if same_columns and ref_values_any_new and ref_values_any_old:
+            return REKEY_PARTIAL
+        if target_new and refs_all_new and (not values or values_new) and \
+                not ref_values_any_old:
+            return REKEY_COMPLETE
+        if target_old and (refs_any_new or not refs_any_old):
+            if values_new and not values_old:
+                return REKEY_COMPLETE
+            return REKEY_PENDING
+        if target_old and refs_any_old and not refs_any_new:
+            return REKEY_PENDING
+        if target_new or refs_any_new:
+            return REKEY_PARTIAL
+        return REKEY_PENDING
+
+    def _coerce_rekey_args(self, table, mapping, new_key, old_key):
+        # Also accept (table, old_key, new_key, mapping) and
+        # (table, new_key, mapping), which read naturally at call sites.
+        if (hasattr(old_key, 'items') and
+                not hasattr(mapping, 'items') and new_key is not None):
+            return table, old_key, new_key, mapping
+        if hasattr(new_key, 'items') and not hasattr(mapping, 'items'):
+            return table, new_key, mapping, old_key
+        return table, mapping, new_key, old_key
+
+    def rekey_status(self, table=None, mapping=None, new_key=None,
+                     old_key=None, fields=None, references=None, model=None,
+                     models=None, drop_old_key=True):
+        """Return ``pending``, ``complete`` or ``partial`` for a rekey."""
+        if table is None:
+            table = model
+        if table is None or mapping is None:
+            raise SqliteRekeyError('table/model and mapping are required.')
+        table, mapping, new_key, old_key = self._coerce_rekey_args(
+            table, mapping, new_key, old_key)
+        plan = self._prepare_rekey(
+            table, mapping, new_key=new_key, old_key=old_key, fields=fields,
+            references=references, model=model, models=models,
+            drop_old_key=drop_old_key)
+        return self._rekey_state(plan)
+
+    def _create_rekey_map(self, plan):
+        old_types = self._table_columns(plan['table'])
+        old_defs = []
+        for idx, column in enumerate(plan['old_columns']):
+            info = old_types.get(column.lower())
+            data_type = info.full_type if info and info.full_type else 'BLOB'
+            old_defs.append('%s %s' %
+                            (self._quote_identifier('__old_%d' % idx),
+                             data_type))
+        new_defs = []
+        for idx, field in enumerate(plan['new_fields']):
+            data_type = self._field_type_sql(field) if field else 'BLOB'
+            new_defs.append('%s %s' %
+                            (self._quote_identifier('__new_%d' % idx),
+                             data_type))
+        definitions = old_defs + new_defs
+        self.database.execute_sql(
+            'DROP TABLE IF EXISTS %s' %
+            self._quote_identifier(self._rekey_map_table))
+        self.database.execute_sql(
+            'CREATE TEMP TABLE %s (%s)' %
+            (self._quote_identifier(self._rekey_map_table),
+             ', '.join(definitions)))
+        placeholders = ', '.join('?' for _ in definitions)
+        insert_sql = 'INSERT INTO %s VALUES (%s)' % (
+            self._quote_identifier(self._rekey_map_table), placeholders)
+        for old, new in plan['mapping']:
+            self.database.execute_sql(insert_sql, old + new)
+
+    def _drop_rekey_map(self):
+        self.database.execute_sql(
+            'DROP TABLE IF EXISTS %s' %
+            self._quote_identifier(self._rekey_map_table))
+
+    def _create_temp_table(self, prefix, table, temp_table, definitions,
+                           suffix):
+        rgx = re.compile(r'([\"`\[]?)%s(\1?)\s*$' %
+                         re.escape(table), re.I)
+        new_prefix, count = rgx.subn(
+            lambda m: '%s%s%s' % (m.group(1) or '"', temp_table,
+                                  m.group(1) or '"'), prefix)
+        if not count:
+            new_prefix = re.sub(
+                r'(?i)(TABLE\s+)(?:IF\s+NOT\s+EXISTS\s+)?.*$',
+                lambda m: '%s%s' % (m.group(1),
+                                    self._quote_identifier(temp_table)),
+                prefix)
+        sql = '%s (%s)%s' % (new_prefix, ', '.join(definitions), suffix)
+        self.database.execute_sql('DROP TABLE IF EXISTS %s' %
+                                  self._quote_identifier(temp_table))
+        self.database.execute_sql(sql)
+
+    def _map_join(self, source_alias, source_columns):
+        conditions = []
+        for idx, column in enumerate(source_columns):
+            conditions.append('%s.%s = _map.%s' %
+                              (source_alias, self._quote_identifier(column),
+                               self._quote_identifier('__old_%d' % idx)))
+        return ' AND '.join(conditions)
+
+    def _rebuild_rekey_target(self, plan):
+        table = plan['table']
+        table_name, prefix, defs, suffix = self._table_parts(table)
+        indexes = self.database.get_indexes(table)
+        temp_table = table + self.rekey_temp_suffix
+        old_columns = plan['old_columns']
+        new_columns = plan['new_columns']
+        old_lower = set(c.lower() for c in old_columns)
+        new_lower = set(c.lower() for c in new_columns)
+        new_fields = dict((c.lower(), f) for c, f in
+                          zip(new_columns, plan['new_fields']))
+        new_defs = []
+        existing = set()
+
+        for definition in defs:
+            if self._is_constraint_definition(definition):
+                if definition.lower().startswith('primary '):
+                    continue
+                new_defs.append(definition)
+                continue
+            name = self._definition_name(definition)
+            if name is None:
+                new_defs.append(definition)
+                continue
+            lower = name.lower()
+            if plan['drop_old_key'] and lower in old_lower and \
+                    lower not in new_lower:
+                continue
+            if lower in new_lower:
+                field = new_fields.get(lower)
+                if field is not None:
+                    definition = self._field_sql(field, name)
+                definition = self._strip_inline_primary_key(definition)
+                definition = self._set_not_null(definition, True)
+            elif lower in old_lower:
+                # Keep the old key column as ordinary data, but do not let it
+                # remain a second primary key on the rebuilt table.
+                definition = self._strip_inline_primary_key(definition)
+            new_defs.append(definition)
+            existing.add(lower)
+
+        for idx, column in enumerate(new_columns):
+            if column.lower() in existing:
+                continue
+            field = plan['new_fields'][idx]
+            if field is None:
+                raise SqliteRekeyError('missing Field metadata for new key '
+                                       'column "%s".' % column)
+            definition = self._field_sql(field, column)
+            definition = self._strip_inline_primary_key(definition)
+            definition = self._set_not_null(definition, True)
+            new_defs.append(definition)
+            existing.add(column.lower())
+
+        pk_columns = ', '.join(self._quote_identifier(c) for c in new_columns)
+        new_defs.append('PRIMARY KEY (%s)' % pk_columns)
+        self._create_temp_table(prefix, table_name, temp_table, new_defs,
+                                suffix)
+
+        all_columns = []
+        for definition in new_defs:
+            if self._is_constraint_definition(definition):
+                continue
+            name = self._definition_name(definition)
+            if name:
+                all_columns.append(name)
+        select_exprs = []
+        new_lower_map = dict((c.lower(), i) for i, c in enumerate(new_columns))
+        old_lower_map = dict((c.lower(), i) for i, c in enumerate(old_columns))
+        for column in all_columns:
+            lower = column.lower()
+            if lower in new_lower_map:
+                idx = new_lower_map[lower]
+                select_exprs.append('_map.%s' %
+                                    self._quote_identifier('__new_%d' % idx))
+            elif lower in old_lower_map:
+                select_exprs.append('_src.%s' %
+                                    self._quote_identifier(column))
+            else:
+                select_exprs.append('_src.%s' %
+                                    self._quote_identifier(column))
+        source_columns = [c for c in old_columns]
+        join = self._map_join('_src', source_columns)
+        sql = ('INSERT INTO %s (%s) SELECT %s FROM %s AS _src '
+               'LEFT JOIN %s AS _map ON %s' %
+               (self._quote_identifier(temp_table),
+                ', '.join(self._quote_identifier(c) for c in all_columns),
+                ', '.join(select_exprs), self._quote_identifier(table),
+                self._quote_identifier(self._rekey_map_table), join))
+        self.database.execute_sql(sql)
+        self.database.execute_sql('DROP TABLE %s' %
+                                  self._quote_identifier(table))
+        self.database.execute_sql('ALTER TABLE %s RENAME TO %s' %
+                                  (self._quote_identifier(temp_table),
+                                   self._quote_identifier(table)))
+        self._recreate_indexes(table, plan, dict(
+            (c.lower(), [c]) for c in old_columns
+            if c.lower() in new_lower), drop=set(
+                c.lower() for c in old_columns
+                if c.lower() not in new_lower), indexes=indexes)
+
+    def _replace_column_type(self, definition, data_type, nullable):
+        name = self._definition_name(definition)
+        if name is None:
+            return definition
+        quoted = self._quote_identifier(name)
+        # Drop the identifier, then find where the old type ends.
+        rest = re.sub(r'^\s*(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|\'[^\']+\'|'
+                      r'[A-Za-z_][\w$]*)', '', definition, count=1).strip()
+        match = self._column_constraint_re.search(' ' + rest)
+        constraints = match.group(0).strip() if match else ''
+        constraints = self._strip_inline_references(constraints)
+        constraints = re.sub(r'\s+DEFAULT\s+(?:\([^)]*\)|\'[^\']*\'|'
+                             r'"[^"]*"|[^\s,]+)', '', constraints,
+                             flags=re.I)
+        result = '%s %s' % (quoted, data_type)
+        if constraints:
+            result = '%s %s' % (result, constraints)
+        return self._set_not_null(result, not nullable)
+
+    def _rebuild_rekey_reference(self, plan, spec):
+        table = spec['table']
+        table_name, prefix, defs, suffix = self._table_parts(table)
+        indexes = self.database.get_indexes(table)
+        temp_table = table + self.rekey_temp_suffix
+        text = spec
+        temp_table = table + self.rekey_temp_suffix
+        old_cols = spec['old_columns']
+        new_cols = spec['new_columns']
+        old_lower = set(c.lower() for c in old_cols)
+        new_lower = set(c.lower() for c in new_cols)
+        target_fields = dict((c.lower(), f) for c, f in
+                             zip(plan['new_columns'], plan['new_fields']))
+        ref_fields = dict((c.lower(), f) for c, f in
+                          zip(new_cols, spec['new_fields']))
+        column_info = self._table_columns(table)
+        new_defs = []
+        existing = set()
+        kept_columns = []
+
+        for definition in defs:
+            if self._is_constraint_definition(definition):
+                parsed = self._parse_fk_constraint(definition)
+                if parsed is not None:
+                    _, dest_table, dest_cols = parsed
+                    if dest_table and dest_table.lower() == \
+                            plan['table'].lower() and \
+                            set(c.lower() for c in dest_cols) == \
+                            set(c.lower() for c in plan['old_columns']):
+                        continue
+                new_defs.append(definition)
+                continue
+            name = self._definition_name(definition)
+            if name is None:
+                new_defs.append(definition)
+                continue
+            lower = name.lower()
+            if lower in old_lower and lower not in new_lower:
+                continue
+            if lower in new_lower:
+                idx = [c.lower() for c in new_cols].index(lower)
+                field = ref_fields.get(lower) or target_fields.get(
+                    plan['new_columns'][idx].lower())
+                if field is not None:
+                    data_type = self._field_type_sql(field)
+                elif lower in column_info:
+                    data_type = column_info[lower].full_type or 'BLOB'
+                else:
+                    data_type = 'BLOB'
+                definition = self._replace_column_type(
+                    definition, data_type, spec['nullable'])
+            new_defs.append(definition)
+            existing.add(lower)
+            kept_columns.append(name)
+
+        for idx, column in enumerate(new_cols):
+            if column.lower() in existing:
+                continue
+            field = ref_fields.get(column.lower()) or target_fields.get(
+                plan['new_columns'][idx].lower())
+            if field is not None:
+                data_type = self._field_type_sql(field)
+            else:
+                data_type = 'BLOB'
+            definition = '%s %s' % (self._quote_identifier(column), data_type)
+            definition = self._set_not_null(definition, not spec['nullable'])
+            new_defs.append(definition)
+            existing.add(column.lower())
+            kept_columns.append(column)
+
+        fk = ['FOREIGN KEY (%s)' %
+              ', '.join(self._quote_identifier(c) for c in new_cols),
+              'REFERENCES %s (%s)' %
+              (self._quote_identifier(plan['table']),
+               ', '.join(self._quote_identifier(c)
+                         for c in plan['new_columns']))]
+        if spec['on_delete'] and spec['on_delete'].upper() != 'NO ACTION':
+            fk.append('ON DELETE %s' % spec['on_delete'])
+        if spec['on_update'] and spec['on_update'].upper() != 'NO ACTION':
+            fk.append('ON UPDATE %s' % spec['on_update'])
+        if spec['match'] and spec['match'].upper() != 'NONE':
+            fk.append('MATCH %s' % spec['match'])
+        new_defs.append(' '.join(fk))
+
+        self._create_temp_table(prefix, table_name, temp_table, new_defs,
+                                suffix)
+        all_columns = kept_columns
+        null_parts = ['_src.%s IS NULL' % self._quote_identifier(c)
+                      for c in old_cols]
+        null_test = ' AND '.join(null_parts)
+        select_exprs = []
+        new_lower_map = dict((c.lower(), i) for i, c in enumerate(new_cols))
+        for column in all_columns:
+            lower = column.lower()
+            if lower in new_lower_map:
+                idx = new_lower_map[lower]
+                value = '_map.%s' % self._quote_identifier('__new_%d' % idx)
+                if spec['nullable']:
+                    value = 'CASE WHEN %s THEN NULL ELSE %s END' % (
+                        null_test, value)
+                select_exprs.append(value)
+            else:
+                select_exprs.append('_src.%s' %
+                                    self._quote_identifier(column))
+        join = self._map_join('_src', old_cols)
+        sql = ('INSERT INTO %s (%s) SELECT %s FROM %s AS _src '
+               'LEFT JOIN %s AS _map ON %s' %
+               (self._quote_identifier(temp_table),
+                ', '.join(self._quote_identifier(c) for c in all_columns),
+                ', '.join(select_exprs), self._quote_identifier(table),
+                self._quote_identifier(self._rekey_map_table), join))
+        self.database.execute_sql(sql)
+        self.database.execute_sql('DROP TABLE %s' %
+                                  self._quote_identifier(table))
+        self.database.execute_sql('ALTER TABLE %s RENAME TO %s' %
+                                  (self._quote_identifier(temp_table),
+                                   self._quote_identifier(table)))
+        replacement = {}
+        for old, new in zip(old_cols, new_cols):
+            replacement[old.lower()] = [new]
+        if len(old_cols) == 1 and len(new_cols) > 1:
+            replacement[old_cols[0].lower()] = list(new_cols)
+        self._recreate_indexes(table, plan, replacement,
+                               drop=set(c.lower() for c in old_cols
+                                        if c.lower() not in new_lower),
+                               indexes=indexes)
+
+    def _recreate_indexes(self, table, plan, replacement, drop,
+                          indexes=None):
+        if indexes is None:
+            indexes = self.database.get_indexes(table)
+        created = set()
+        for index in indexes:
+            if not index.sql:
+                continue
+            columns = [c.lower() for c in index.columns if c]
+            if any(c is None for c in index.columns):
+                if set(columns) & set(replacement):
+                    raise SqliteRekeyError(
+                        'cannot rewrite expression index "%s" on "%s".' %
+                        (index.name, table))
+                self.database.execute_sql(index.sql)
+                continue
+            if not any(c in replacement or c in drop for c in columns):
+                self.database.execute_sql(index.sql)
+                continue
+            if any(c in drop and c not in replacement for c in columns):
+                continue
+            new_columns = []
+            for column in index.columns:
+                lower = column.lower()
+                if lower in replacement:
+                    new_columns.extend(replacement[lower])
+                else:
+                    new_columns.append(column)
+            name = index.name
+            if new_columns != index.columns:
+                name = make_index_name(table, new_columns)
+            base = name
+            counter = 1
+            while name.lower() in created:
+                name = '%s_%d' % (base, counter)
+                counter += 1
+            created.add(name.lower())
+            sql = 'CREATE %sINDEX %s ON %s (%s)' % (
+                'UNIQUE ' if index.unique else '',
+                self._quote_identifier(name), self._quote_identifier(table),
+                ', '.join(self._quote_identifier(c) for c in new_columns))
+            self.database.execute_sql(sql)
+
+    def _execute_rekey(self, plan):
+        database = self.database
+        fks_enabled = bool(database.pragma('foreign_keys'))
+        in_tx = database.in_transaction()
+        connection = database.connection()
+        if getattr(connection, 'in_transaction', False):
+            in_tx = True
+        if fks_enabled and in_tx:
+            raise OperationalError(
+                'cannot rekey while foreign_keys is enabled inside a '
+                'transaction; use migrator.migration_context().')
+        try:
+            if fks_enabled:
+                database.pragma('foreign_keys', 0)
+            with database.atomic():
+                self._create_rekey_map(plan)
+                self._rebuild_rekey_target(plan)
+                if plan['failure_hook'] is not None:
+                    plan['failure_hook']('target')
+                for spec in plan['references']:
+                    self._rebuild_rekey_reference(plan, spec)
+                    if plan['failure_hook'] is not None:
+                        plan['failure_hook']('reference:%s' % spec['table'])
+                violations = database.execute_sql(
+                    'PRAGMA foreign_key_check').fetchall()
+                if violations:
+                    raise IntegrityError(
+                        'foreign key violations after rekey: %r' %
+                        (violations[:5],))
+                self._drop_rekey_map()
+        finally:
+            if fks_enabled:
+                database.pragma('foreign_keys', 1)
+        return RekeyResult('migrated', plan['table'], plan['old_columns'],
+                           plan['new_columns'],
+                           [s['table'] for s in plan['references']])
+
+    @operation
+    def rekey(self, table=None, mapping=None, new_key=None, old_key=None,
+              fields=None,
+              references=None, model=None, models=None, drop_old_key=True,
+              failure_hook=None):
+        """Replace a SQLite primary key and all foreign keys that use it.
+
+        ``mapping`` must contain every old key present in the target table and
+        in the referencing tables. The operation is idempotent: retrying a
+        completed migration is a no-op, while a partially-applied schema
+        raises :class:`PartialRekeyError` instead of guessing.
+        """
+        if table is None:
+            table = model
+        if table is None or mapping is None:
+            raise SqliteRekeyError('table/model and mapping are required.')
+        # Support the convenient form rekey(old_model, new_model, mapping).
+        if is_model(mapping) and hasattr(new_key, 'items'):
+            old_model = table
+            new_model = mapping
+            mapping = new_key
+            table = old_model
+            new_key = None
+            model = new_model
+        table, mapping, new_key, old_key = self._coerce_rekey_args(
+            table, mapping, new_key, old_key)
+        plan = self._prepare_rekey(
+            table, mapping, new_key=new_key, old_key=old_key, fields=fields,
+            references=references, model=model, models=models,
+            drop_old_key=drop_old_key, failure_hook=failure_hook)
+        state = self._rekey_state(plan)
+        if state == REKEY_COMPLETE:
+            return RekeyResult('already-migrated', plan['table'],
+                               plan['old_columns'], plan['new_columns'],
+                               [s['table'] for s in plan['references']])
+        if state == REKEY_PARTIAL:
+            raise PartialRekeyError(
+                'table "%s" contains a partially-applied rekey; inspect '
+                'the target and referencing tables before retrying.' %
+                plan['table'])
+        return self._execute_rekey(plan)
+
+    change_primary_key = rekey
+    remap_primary_key = rekey
+    replace_primary_key = rekey
+    rekey_primary_key = rekey
 
     def _get_create_table(self, table):
         res = self.database.execute_sql(

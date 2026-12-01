@@ -275,6 +275,7 @@ Supported schema-altering operations:
 - Change a column's type or server-side default.
 - Rename or drop a table.
 - Add or drop indexes and constraints.
+- Replace a SQLite primary key and update every foreign key that uses it.
 
 .. seealso:: :ref:`schema`
 
@@ -439,6 +440,42 @@ Peewee appends by default):
 
 ``params`` are bound by the database driver, so the placeholder is the
 driver's own: ``%s`` for postgres and mysql, ``?`` for sqlite.
+
+**Replace a SQLite primary key:**
+
+SQLite cannot alter a primary key, or a foreign key that points at one, with
+``ALTER TABLE``. ``SqliteMigrator.rekey()`` rebuilds the target table and every
+referencing table. The caller supplies a complete mapping of old keys to new
+keys; the operation verifies that every stored key is covered before emitting
+DDL. Composite old and new keys are supported.
+
+.. code-block:: python
+
+   class Device(Model):
+       site = CharField()
+       number = CharField()
+       name = CharField()
+       class Meta:
+           database = db
+           primary_key = CompositeKey('site', 'number')
+
+   mapping = {1: ('north', '0001'), 2: ('south', '0002')}
+   result = migrator.rekey(Device, mapping).run()
+   # result.status is 'migrated' or 'already-migrated'.
+
+   # Optional: name the new columns on a referencing table explicitly.
+   migrator.rekey(
+       Device,
+       mapping,
+       references={'reading': ('device_site', 'device_number')}).run()
+
+The rebuild preserves column defaults, indexes (rewriting indexes that used
+an old foreign-key column), and each foreign key's ``ON DELETE`` / ``ON UPDATE``
+action. Tables with nullable references stay nullable. The whole operation is
+transactional and restores the connection's ``foreign_keys`` pragma to its
+previous value. Re-running a completed migration is a no-op; if a previous
+attempt left a partially-switched schema, ``PartialRekeyError`` is raised
+instead of applying the mapping a second time.
 
 .. note::
    Pass the schema to the migrator when the tables are not in the default
@@ -650,6 +687,19 @@ Migration API
    SQLite is the one backend that does not accept a ``schema``, as the
    table-rebuild path rewrites unqualified DDL read out of ``sqlite_master``.
    ``drop_table()`` still takes one, for attached databases.
+
+   .. method:: rekey(table_or_model, mapping, new_key=None, old_key=None,
+                     references=None, model=None, models=None,
+                     drop_old_key=True)
+
+      Replace a primary key and rebuild every referencing foreign key.
+      ``mapping`` must map every old key to its replacement (scalars for a
+      single-column key, tuples for composite keys). ``new_key`` names the new
+      primary-key columns or fields; alternatively pass a new model as the
+      first argument. ``references`` may map a referencing table or model to
+      explicit new column names. Returns a :class:`RekeyResult`; use
+      :meth:`rekey_status` to inspect ``pending``, ``complete`` or ``partial``
+      without changing anything.
 
 .. class:: MySQLMigrator(database, schema=None)
 

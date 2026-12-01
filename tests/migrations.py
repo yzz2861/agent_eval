@@ -1260,6 +1260,324 @@ class TestFKMigrationRegression(ModelTestCase):
         self.assertEqual(obj.name, 'fb')
 
 
+@requires_sqlite
+class TestSqliteRekey(BaseTestCase):
+    """Primary-key rekeying with cascading and set-null references."""
+
+    def setUp(self):
+        super(TestSqliteRekey, self).setUp()
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, 'rekey.db')
+        self.database = SqliteDatabase(
+            self.path, pragmas={'foreign_keys': 1})
+        self.database.connect()
+        self.migrator = SqliteMigrator(self.database)
+        self._define_models()
+
+    def tearDown(self):
+        try:
+            self.database.close()
+            shutil.rmtree(self.dir)
+        finally:
+            super(TestSqliteRekey, self).tearDown()
+
+    def _define_models(self):
+        db = self.database
+
+        class Device(Model):
+            name = CharField()
+            class Meta:
+                database = db
+                table_name = 'device'
+
+        class Reading(Model):
+            device = ForeignKeyField(Device, backref='readings',
+                                     on_delete='CASCADE')
+            value = IntegerField()
+            status = CharField(default='new')
+            class Meta:
+                database = db
+                table_name = 'reading'
+                indexes = ((('value',), False),)
+
+        class Alarm(Model):
+            device = ForeignKeyField(Device, backref='alarms', null=True,
+                                     on_delete='SET NULL')
+            message = CharField()
+            class Meta:
+                database = db
+                table_name = 'alarm'
+
+        class DeviceV2(Model):
+            site = CharField()
+            number = CharField()
+            name = CharField()
+            class Meta:
+                database = db
+                table_name = 'device'
+                primary_key = CompositeKey('site', 'number')
+
+        self.Device = Device
+        self.Reading = Reading
+        self.Alarm = Alarm
+        self.DeviceV2 = DeviceV2
+        db.create_tables([Device, Reading, Alarm])
+        # Peewee applies defaults in Python, so add a server-side default to
+        # prove it survives the table rebuild.
+        migrate(self.migrator.add_column_default(
+            'reading', 'status', 'new'))
+
+    def _create_data(self):
+        north = self.Device.create(name='north-1')
+        south = self.Device.create(name='south-1')
+        self.Reading.create(device=north, value=10)
+        self.Reading.create(device=south, value=20)
+        self.Alarm.create(device=north, message='hot')
+        self.Alarm.create(device=None, message='unassigned')
+        self.mapping = {north.id: ('north', '001'),
+                        south.id: ('south', '002')}
+
+    def _fk_action(self, table, column):
+        matches = [fk for fk in self.database.get_foreign_keys(table)
+                   if fk.column.lower() == column.lower()]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
+    def test_rekey_success_and_retry(self):
+        self._create_data()
+        self.assertEqual(self.database.pragma('foreign_keys'), 1)
+
+        db = self.database
+
+        class ReadingV2(Model):
+            device_site = CharField()
+            device_number = CharField()
+            value = IntegerField()
+            status = CharField(default='new')
+            class Meta:
+                database = db
+                table_name = 'reading'
+
+        class AlarmV2(Model):
+            device_site = CharField(null=True)
+            device_number = CharField(null=True)
+            message = CharField()
+            class Meta:
+                database = db
+                table_name = 'alarm'
+
+        result = self.migrator.rekey(
+            self.DeviceV2, self.mapping,
+            references=[ReadingV2, AlarmV2]).run()
+        self.assertEqual(result.status, 'migrated')
+        self.assertEqual(self.database.pragma('foreign_keys'), 1)
+        self.assertEqual(self.database.get_primary_keys('device'),
+                         ['site', 'number'])
+
+        devices = (self.database.execute_sql(
+            'SELECT site, number, name FROM device ORDER BY site')
+            .fetchall())
+        self.assertEqual(devices, [('north', '001', 'north-1'),
+                                   ('south', '002', 'south-1')])
+        readings = (self.database.execute_sql(
+            'SELECT device_site, device_number, value, status FROM reading '
+            'ORDER BY id').fetchall())
+        self.assertEqual(readings, [('north', '001', 10, 'new'),
+                                    ('south', '002', 20, 'new')])
+        alarms = (self.database.execute_sql(
+            'SELECT device_site, device_number, message FROM alarm '
+            'ORDER BY id').fetchall())
+        self.assertEqual(alarms, [('north', '001', 'hot'),
+                                  (None, None, 'unassigned')])
+
+        cascade = self._fk_action('reading', 'device_site')
+        self.assertEqual(cascade.on_delete, 'CASCADE')
+        setnull = self._fk_action('alarm', 'device_site')
+        self.assertEqual(setnull.on_delete, 'SET NULL')
+
+        # The old FK index was replaced, the unrelated index was preserved,
+        # and the default on `status` survived the table rewrite.
+        indexes = dict((idx.name, idx.columns)
+                       for idx in self.database.get_indexes('reading'))
+        self.assertEqual(indexes['reading_device_site_device_number'],
+                         ['device_site', 'device_number'])
+        self.assertEqual(indexes['reading_value'], ['value'])
+        reading_sql = self.database.execute_sql(
+            "SELECT sql FROM sqlite_master WHERE name = 'reading'"
+        ).fetchone()[0]
+        self.assertIn("DEFAULT 'new'", reading_sql)
+
+        self.database.execute_sql(
+            'DELETE FROM device WHERE site = ? AND number = ?',
+            ('north', '001'))
+        self.assertEqual(
+            self.database.execute_sql('SELECT id FROM reading').fetchall(),
+            [(2,)])
+        self.assertEqual(
+            self.database.execute_sql(
+                'SELECT device_site, device_number FROM alarm ORDER BY id')
+            .fetchall(),
+            [(None, None), (None, None)])
+
+        status = self.migrator.rekey_status(self.DeviceV2, self.mapping)
+        self.assertEqual(status, 'complete')
+        retry = self.migrator.rekey(self.DeviceV2, self.mapping).run()
+        self.assertEqual(retry.status, 'already-migrated')
+
+    def test_rekey_failure_rolls_back_and_old_models_still_work(self):
+        self._create_data()
+
+        class Boom(Exception):
+            pass
+
+        def fail(step):
+            if step == 'reference:alarm':
+                raise Boom('injected failure after rebuilding two tables')
+
+        with self.assertRaises(Boom):
+            self.migrator.rekey(
+                self.DeviceV2, self.mapping, failure_hook=fail).run()
+
+        self.assertEqual(self.database.pragma('foreign_keys'), 1)
+        self.assertEqual(self.database.get_primary_keys('device'), ['id'])
+        self.assertEqual(
+            self.database.execute_sql('SELECT id, name FROM device '
+                                      'ORDER BY id').fetchall(),
+            [(1, 'north-1'), (2, 'south-1')])
+        self.assertEqual(
+            self.database.execute_sql('SELECT device_id FROM reading '
+                                      'ORDER BY id').fetchall(),
+            [(1,), (2,)])
+
+        # The old models still query and the old on-delete actions still fire.
+        devices = list(self.Device.select().order_by(self.Device.id))
+        self.assertEqual([d.name for d in devices], ['north-1', 'south-1'])
+        self.assertEqual(
+            [r.device_id for r in self.Reading.select().order_by(
+                self.Reading.id)], [1, 2])
+        self.Device.delete_by_id(1)
+        self.assertEqual(
+            [r.id for r in self.Reading.select()], [2])
+        self.assertEqual(
+            [(a.id, a.device_id) for a in self.Alarm.select().order_by(
+                self.Alarm.id)], [(1, None), (2, None)])
+
+        # The failed attempt was fully rolled back: a retry is pending, not
+        # mistaken for a completed migration.
+        self.assertEqual(
+            self.migrator.rekey_status(self.DeviceV2, self.mapping),
+            'pending')
+        result = self.migrator.rekey(self.DeviceV2, self.mapping).run()
+        self.assertEqual(result.status, 'migrated')
+
+    def test_rekey_composite_key_with_composite_references(self):
+        db = self.database
+        db.drop_tables([self.Alarm, self.Reading, self.Device])
+
+        class DeviceOld(Model):
+            site = CharField()
+            number = CharField()
+            name = CharField()
+            class Meta:
+                database = db
+                table_name = 'device'
+                primary_key = CompositeKey('site', 'number')
+
+        class DeviceNew(Model):
+            site_code = CharField()
+            serial = CharField()
+            name = CharField()
+            class Meta:
+                database = db
+                table_name = 'device'
+                primary_key = CompositeKey('site_code', 'serial')
+
+        db.create_tables([DeviceOld])
+        db.execute_sql(
+            'CREATE TABLE reading (id INTEGER NOT NULL PRIMARY KEY, '
+            'device_site VARCHAR(255), device_number VARCHAR(255), '
+            'value INTEGER NOT NULL, FOREIGN KEY (device_site, device_number) '
+            'REFERENCES device (site, number) ON DELETE CASCADE)')
+        db.execute_sql(
+            'CREATE TABLE alarm (id INTEGER NOT NULL PRIMARY KEY, '
+            'device_site VARCHAR(255), device_number VARCHAR(255), '
+            'message VARCHAR(255), FOREIGN KEY (device_site, device_number) '
+            'REFERENCES device (site, number) ON DELETE SET NULL)')
+        DeviceOld.insert_many([
+            ('north', '001', 'n1'),
+            ('south', '002', 's2')]).execute()
+        db.execute_sql("INSERT INTO reading VALUES "
+                       "(1, 'north', '001', 10), (2, 'south', '002', 20)")
+        db.execute_sql("INSERT INTO alarm VALUES "
+                       "(1, 'north', '001', 'hot'), (2, NULL, NULL, 'none')")
+
+        mapping = {('north', '001'): ('N', '1'),
+                   ('south', '002'): ('S', '2')}
+        self.migrator.rekey(DeviceNew, mapping).run()
+        self.assertEqual(db.get_primary_keys('device'),
+                         ['site_code', 'serial'])
+        self.assertEqual(
+            db.execute_sql('SELECT site_code, serial, name FROM device '
+                           'ORDER BY serial').fetchall(),
+            [('N', '1', 'n1'), ('S', '2', 's2')])
+        self.assertEqual(
+            db.execute_sql('SELECT device_site, device_number, value '
+                           'FROM reading ORDER BY id').fetchall(),
+            [('N', '1', 10), ('S', '2', 20)])
+        self.assertEqual(
+            db.execute_sql('SELECT device_site, device_number FROM alarm '
+                           'ORDER BY id').fetchall(),
+            [('N', '1'), (None, None)])
+        cascade = self._fk_action('reading', 'device_site')
+        self.assertEqual(cascade.on_delete, 'CASCADE')
+        setnull = self._fk_action('alarm', 'device_site')
+        self.assertEqual(setnull.on_delete, 'SET NULL')
+
+    def test_rekey_uncovered_key_rejected_before_ddl(self):
+        self._create_data()
+        self.mapping.pop(2)
+        with self.assertRaises(IncompleteKeyMappingError):
+            self.migrator.rekey(self.DeviceV2, self.mapping).run()
+        self.assertEqual(self.database.get_primary_keys('device'), ['id'])
+        self.assertEqual(
+            self.database.execute_sql('SELECT COUNT(*) FROM device')
+            .fetchone()[0], 2)
+
+    def test_rekey_preserves_disabled_foreign_keys_pragma(self):
+        self._create_data()
+        self.database.pragma('foreign_keys', 0)
+        result = self.migrator.rekey(self.DeviceV2, self.mapping).run()
+        self.assertEqual(result.status, 'migrated')
+        self.assertEqual(self.database.pragma('foreign_keys'), 0)
+
+    def test_rekey_detects_partial_schema(self):
+        self._create_data()
+        # Simulate a crash that rebuilt the target but left the references
+        # pointing at the old key. Foreign keys are off so this is possible.
+        self.database.pragma('foreign_keys', 0)
+        try:
+            self.database.execute_sql(
+                'CREATE TABLE device_new (site TEXT NOT NULL, '
+                'number TEXT NOT NULL, name TEXT NOT NULL, '
+                'PRIMARY KEY (site, number))')
+            for name, site, number in (('north-1', 'north', '001'),
+                                       ('south-1', 'south', '002')):
+                self.database.execute_sql(
+                    'INSERT INTO device_new SELECT ?, ?, name FROM device '
+                    'WHERE name = ?', (site, number, name))
+            self.database.execute_sql('DROP TABLE device')
+            self.database.execute_sql(
+                'ALTER TABLE device_new RENAME TO device')
+        finally:
+            self.database.pragma('foreign_keys', 1)
+
+        self.assertEqual(
+            self.migrator.rekey_status(self.DeviceV2, self.mapping),
+            'partial')
+        with self.assertRaises(PartialRekeyError):
+            self.migrator.rekey(self.DeviceV2, self.mapping).run()
+
+
 @requires_postgresql
 class TestMigratorSchema(DatabaseTestCase):
     """Operations are confined to the schema the migrator was given."""
