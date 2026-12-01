@@ -4,6 +4,9 @@ from os.path import getmtime
 import shutil
 import tempfile
 from time import gmtime
+from email.utils import formatdate
+from types import SimpleNamespace
+import gzip
 
 import pytest
 
@@ -108,6 +111,207 @@ class TestFileApp:
         assert isinstance(app_iter, TestWrapper)
         assert bytes_("import this\n") == app_iter.file.read()
         assert static.BLOCK_SIZE == app_iter.block_size
+
+
+class InMemoryFiles:
+    """In-memory stand-in for a small inventory of files.
+
+    Every open() is tracked, so tests can prove that representations
+    which are not selected are never opened and cannot leak handles.
+    """
+
+    def __init__(self, contents, mtimes=None):
+        self.contents = dict(contents)
+        self.mtimes = dict(mtimes or {})
+        self.opened = []
+        self.handles = []
+
+    def stat(self, path):
+        if path not in self.contents:
+            raise FileNotFoundError(path)
+        mtime = self.mtimes.get(path, 1600000000)
+        return SimpleNamespace(
+            st_size=len(self.contents[path]),
+            st_mtime=mtime,
+            st_mtime_ns=int(mtime * 1e9),
+        )
+
+    def open(self, path, mode="rb"):
+        self.stat(path)  # fail like a real open() when the file is missing
+        handle = BytesIO(self.contents[path])
+        self.opened.append(path)
+        self.handles.append(handle)
+        return handle
+
+
+class TestFileAppVariants:
+    """Acceptance tests for explicit representation selection.
+
+    The resource exists in two in-memory representations: a short ASCII
+    original and its pre-compressed (gzip) copy.
+    """
+
+    def setup_method(self, method):
+        self.original = b"hello world\n"
+        self.compressed = gzip.compress(self.original)
+        self.files = InMemoryFiles(
+            {
+                "data.txt": self.original,
+                "data.txt.gz": self.compressed,
+            },
+            mtimes={"data.txt": 1600000000, "data.txt.gz": 1600000060},
+        )
+        self.app = static.FileApp("data.txt", variants={"gzip": "data.txt.gz"})
+        self.app._stat = self.files.stat
+        self.app._open = self.files.open
+
+    def get(self, headers=None, **req_kw):
+        return get_response(self.app, headers=headers or {}, **req_kw)
+
+    def test_identity_served_without_accept_encoding(self):
+        resp = self.get()
+        assert resp.status_code == 200
+        assert resp.body == self.original
+        assert resp.content_encoding is None
+        assert resp.content_length == len(self.original)
+        assert resp.etag is not None
+        assert list(resp.vary) == ["Accept-Encoding"]
+        assert resp.last_modified.timetuple() == gmtime(1600000000)
+        # the gzip variant was never opened
+        assert self.files.opened == ["data.txt"]
+
+    def test_gzip_served_when_accepted(self):
+        resp = self.get({"Accept-Encoding": "gzip"})
+        assert resp.status_code == 200
+        assert resp.content_encoding == "gzip"
+        assert resp.body == self.compressed
+        assert resp.content_length == len(self.compressed)
+        assert resp.etag is not None
+        assert resp.last_modified.timetuple() == gmtime(1600000060)
+        # the identity representation was never opened
+        assert self.files.opened == ["data.txt.gz"]
+
+    def test_variants_do_not_share_cache_tags(self):
+        identity = self.get()
+        gzipped = self.get({"Accept-Encoding": "gzip"})
+        assert identity.etag != gzipped.etag
+
+    def test_same_if_none_match_explains_200_and_304(self):
+        identity_etag = self.get().etag
+        gzip_etag = self.get({"Accept-Encoding": "gzip"}).etag
+
+        # The same If-None-Match header is evaluated against the
+        # representation selected for each request: a tag only matches
+        # the representation it was issued for.
+        resp = self.get(
+            {"Accept-Encoding": "gzip", "If-None-Match": gzip_etag},
+        )
+        assert resp.status_code == 304
+        assert resp.etag == gzip_etag
+        resp = self.get(
+            {"Accept-Encoding": "identity", "If-None-Match": gzip_etag},
+        )
+        assert resp.status_code == 200
+        assert resp.body == self.original
+
+        resp = self.get(
+            {"Accept-Encoding": "identity", "If-None-Match": identity_etag},
+        )
+        assert resp.status_code == 304
+        assert resp.etag == identity_etag
+        resp = self.get(
+            {"Accept-Encoding": "gzip", "If-None-Match": identity_etag},
+        )
+        assert resp.status_code == 200
+        assert resp.body == self.compressed
+
+    def test_if_modified_since_uses_selected_representations_mtime(self):
+        # The gzip copy is newer than the original; the same
+        # If-Modified-Since header therefore validates one representation
+        # but not the other.
+        since = formatdate(1600000030, usegmt=True)
+        resp = self.get({"Accept-Encoding": "gzip", "If-Modified-Since": since})
+        assert resp.status_code == 200
+        resp = self.get(
+            {"Accept-Encoding": "identity", "If-Modified-Since": since},
+        )
+        assert resp.status_code == 304
+
+    def test_range_applies_to_selected_representation(self):
+        resp = self.get({"Accept-Encoding": "gzip"}, range=(0, 4))
+        assert resp.status_code == 206
+        assert tuple(resp.content_range)[:2] == (0, 4)
+        assert resp.content_range.length == len(self.compressed)
+        assert resp.body == self.compressed[:4]
+
+        resp = self.get(range=(0, 5))
+        assert resp.status_code == 206
+        assert resp.content_range.length == len(self.original)
+        assert resp.body == self.original[:5]
+
+    def test_if_range_checked_against_selected_representation(self):
+        gzip_etag = self.get({"Accept-Encoding": "gzip"}).etag
+        identity_etag = self.get().etag
+
+        # If-Range carries the gzip variant's tag: the range applies to
+        # the gzip representation only.
+        resp = self.get(
+            {"Accept-Encoding": "gzip", "If-Range": gzip_etag},
+            range=(0, 4),
+        )
+        assert resp.status_code == 206
+        assert resp.body == self.compressed[:4]
+
+        # A tag from another variant does not match: the full selected
+        # representation is sent instead of a partial one computed
+        # against stale bytes.
+        resp = self.get(
+            {"Accept-Encoding": "gzip", "If-Range": identity_etag},
+            range=(0, 4),
+        )
+        assert resp.status_code == 200
+        assert resp.body == self.compressed
+
+    def test_unavailable_variant_falls_back_to_identity(self):
+        del self.files.contents["data.txt.gz"]
+        resp = self.get({"Accept-Encoding": "gzip"})
+        assert resp.status_code == 200
+        assert resp.content_encoding is None
+        assert resp.body == self.original
+        assert self.files.opened == ["data.txt"]
+
+    def test_identity_refused_selects_variant(self):
+        resp = self.get({"Accept-Encoding": "identity;q=0, gzip"})
+        assert resp.status_code == 200
+        assert resp.content_encoding == "gzip"
+        assert resp.body == self.compressed
+
+    def test_no_acceptable_representation_is_406(self):
+        resp = self.get({"Accept-Encoding": "identity;q=0, gzip;q=0"})
+        assert resp.status_code == 406
+        # nothing was opened
+        assert self.files.opened == []
+
+    def test_conditional_response_does_not_leak_file_handle(self):
+        gzip_etag = self.get({"Accept-Encoding": "gzip"}).etag
+        handle_count = len(self.files.handles)
+
+        environ = environ_from_url("/")
+        environ["HTTP_ACCEPT_ENCODING"] = "gzip"
+        environ["HTTP_IF_NONE_MATCH"] = gzip_etag
+        statuses = []
+
+        def start_response(status, headers, exc_info=None):
+            statuses.append(status)
+
+        app_iter = self.app(environ, start_response)
+        assert statuses == ["304 Not Modified"]
+        # A compliant WSGI server closes the app_iter...
+        app_iter.close()
+        # ...which must release the selected representation's handle.
+        new_handles = self.files.handles[handle_count:]
+        assert len(new_handles) == 1
+        assert new_handles[0].closed
 
 
 class TestFileIter:

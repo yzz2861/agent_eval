@@ -47,6 +47,19 @@ Security Fix
 Feature
 ~~~~~~~
 
+- ``static.FileApp`` now accepts a ``variants`` mapping of content-coding
+  to filename for serving pre-compressed representations of the same
+  resource (e.g. ``{"gzip": "style.css.gz"}``).  The representation is
+  selected explicitly per request from ``Accept-Encoding`` and the
+  representations available on the server, and the response is bound to
+  the selected representation's own ETag, ``Content-Length`` and
+  ``Last-Modified``, so conditional requests and single ``Range``
+  requests are evaluated against the representation actually served and
+  variants never share cache tags.  Only the selected representation's
+  file is opened, and ``static.FileIter`` now closes the underlying file
+  when the response finishes without consuming the body (e.g. a 304 or
+  416 response), so file handles are no longer leaked.
+
 - Rename "master" git branch to "main"
 
 - Add support for Python 3.12.
