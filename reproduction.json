@@ -1,0 +1,521 @@
+{
+  "bottle": {
+    "source": "https://github.com/bottlepy/bottle",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/cbd569c447b3fd53f194cef9a306146ce6a07a59",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q test.test_mount test.test_router test.test_wsgi"
+  },
+  "peewee": {
+    "source": "https://github.com/coleifer/peewee",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/f064da0b639bd9ff23044e1c14126668601a4a6b",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q tests.sqlite.TestFTS5"
+  },
+  "diskcache": {
+    "source": "https://github.com/grantjenks/python-diskcache",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/ebfa37cd99d7ef716ec452ad8af4b4276a8e2233",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_recipes.py"
+  },
+  "marshmallow": {
+    "source": "https://github.com/marshmallow-code/marshmallow",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/7f0792bd7a06f72e393ec866ac1e89e1502ccfe1",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE",
+      "docs/license.rst"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with simplejson python -m pytest -q -o addopts= -p no:cacheprovider tests/test_deserialization.py tests/test_serialization.py tests/test_error_store.py"
+  },
+  "pypika": {
+    "source": "https://github.com/kayak/pypika",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/5e800d83a0f0ae14210410c02fd97e51e2e3f1d5",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q pypika.tests.test_selects.OrderByTests pypika.tests.test_tuples"
+  },
+  "h11": {
+    "source": "https://github.com/python-hyper/h11",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/62c5068c971579d61fa1b55373390e12f25fd856",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider h11/tests/test_connection.py h11/tests/test_io.py"
+  },
+  "wsproto": {
+    "source": "https://github.com/python-hyper/wsproto",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/ee22e9aaf78dba7ffb4a54251733cbd18b8d3375",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "h11"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with h11 python -m pytest -q -o addopts= -p no:cacheprovider tests/test_connection.py tests/test_handshake.py tests/test_permessage_deflate.py"
+  },
+  "werkzeug": {
+    "source": "https://github.com/pallets/werkzeug",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/3048680e44f52533997a6424c5efebf88d1392bb",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.txt",
+      "docs/license.rst"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "markupsafe"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with markupsafe --with ephemeral-port-reserve python -m pytest -q -o addopts= -p no:cacheprovider tests/test_routing.py tests/test_test.py tests/test_http.py"
+  },
+  "jinja": {
+    "source": "https://github.com/pallets/jinja",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/2f97cd4d1633a28f78c49c1af66c60c4a0425449",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.txt",
+      "docs/license.rst"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "markupsafe"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with markupsafe --with trio python -m pytest -q -o addopts= -p no:cacheprovider tests/test_loader.py tests/test_inheritance.py tests/test_async.py"
+  },
+  "ijson": {
+    "source": "https://github.com/ICRAR/ijson",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/72ef5d211b8b51eb740f04ff7f5e8f166531ba29",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+      "IJSON_BACKEND": "python"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_base.py tests/test_basic_parse.py tests/test_parse.py"
+  },
+  "sqlparse": {
+    "source": "https://github.com/andialbrecht/sqlparse",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/84c6e4f4235ac6277aa458cb37f53df831e5750a",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_parse.py tests/test_grouping.py tests/test_split.py"
+  },
+  "pyyaml": {
+    "source": "https://github.com/yaml/pyyaml",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/ca7d390baf1d4bb5e386e9cc1585a3710e470d27",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_merge.py tests/test_dump_load.py"
+  },
+  "dnspython": {
+    "source": "https://github.com/rthalley/dnspython",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/b23b168c23640457e464ebf31ecd9b609e8d369a",
+    "license": "ISC",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with idna python -m pytest -q -o addopts= -p no:cacheprovider tests/test_zone.py tests/test_message.py"
+  },
+  "requests": {
+    "source": "https://github.com/psf/requests",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/0d07948679342d1ca5f18022a7995af1cfbb49e9",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "urllib3",
+      "idna",
+      "certifi",
+      "charset-normalizer"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with urllib3 --with idna --with certifi --with charset-normalizer python -m pytest -q -o addopts= -p no:cacheprovider tests/test_adapters.py tests/test_hooks.py tests/test_structures.py"
+  },
+  "urllib3": {
+    "source": "https://github.com/urllib3/urllib3",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/f4770a65419cf8110c78e17e15920962aee2ca76",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with-editable . python -c 'import gzip, io, urllib3; from urllib3.util import Retry; from urllib3.exceptions import ProtocolError; data=gzip.compress(b\"calibration\"); r=urllib3.HTTPResponse(io.BytesIO(data), headers={\"Content-Encoding\":\"gzip\",\"Content-Length\":str(len(data))}, preload_content=False); assert b\"\".join(r.stream(2)) == b\"calibration\"; initial=Retry(total=2); assert initial.increment(\"GET\",\"/signal\",error=ProtocolError(\"closed\")).total == 1; p=urllib3.PoolManager(); assert p.connection_from_host(\"fixture.invalid\") is p.connection_from_host(\"fixture.invalid\"); p.clear()'"
+  },
+  "starlette": {
+    "source": "https://github.com/Kludex/starlette",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/e804e5408914ed5edb0da06a14dee1786e19361d",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.md"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "anyio"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with anyio --with httpx --with httpx2 --with typing-extensions --with sniffio --with trio --with-editable . python -m pytest -q -o addopts= -p no:cacheprovider -p anyio.pytest_plugin tests/test_routing.py tests/test_testclient.py -k '(test_client or test_reverse_urls or test_streaming_response or test_closing_unfinished_response) and not trio'"
+  },
+  "aiosqlite": {
+    "source": "https://github.com/omnilib/aiosqlite",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/9b127cecc7de843bf4f343b6da63b641866533fb",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q aiosqlite.tests.smoke.SmokeTest"
+  },
+  "cachetools": {
+    "source": "https://github.com/tkem/cachetools",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/d5b558c843c021acb394d6b7155a057763149347",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+      "TOX_OVERRIDE": "testenv.pass_env+=PYTHONPATH;testenv.pass_env+=PYTHONDONTWRITEBYTECODE"
+    },
+    "command": "uv run --no-project --python python3.12 --with tox --with pytest --with pytest-cov --with hatchling tox run -e py -- tests/test_ttl.py tests/test_cached.py tests/test_cachedmethod.py -q"
+  },
+  "tenacity": {
+    "source": "https://github.com/jd/tenacity",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/915dab7b27e97ccfc1afe0f89e867f0f671096fa",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_tenacity.py tests/test_asyncio.py tests/test_after.py"
+  },
+  "transitions": {
+    "source": "https://github.com/pytransitions/transitions",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/63da0bc8e03b350fe2a8a586ba2e572daf93e512",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "six"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with six python -m pytest -q -o addopts= -p no:cacheprovider tests/test_core.py tests/test_nesting.py tests/test_parallel.py"
+  },
+  "huey": {
+    "source": "https://github.com/coleifer/huey",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/3a80fa702ebd13945541331e259d516d353d6490",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q huey.tests.test_crontab huey.tests.test_signals huey.tests.test_sql_huey.TestSqlStorage.test_sql_huey_basic"
+  },
+  "jsonpatch": {
+    "source": "https://github.com/stefankoegl/python-json-patch",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/9022e8610144f897c3ba226c149885efa941feb8",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "jsonpointer"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with jsonpointer python -m unittest -q tests.ApplyPatchTestCase tests.MakePatchTestCase tests.AtomicApplyTests tests.CustomOperationTests"
+  },
+  "croniter": {
+    "source": "https://github.com/pallets-eco/croniter",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/8ca50bbd500740aefeea41ae25861f3257c74c79",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [
+      "python-dateutil"
+    ],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with python-dateutil --with pytz python -m pytest -q -o addopts= -p no:cacheprovider src/croniter/tests/test_croniter_range.py src/croniter/tests/test_croniter_dst_repetition.py src/croniter/tests/test_croniter_hash.py"
+  },
+  "itsdangerous": {
+    "source": "https://github.com/pallets/itsdangerous",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/672971d66a2ef9f85151e53283113f33d642dabd",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.txt",
+      "docs/license.rst"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with freezegun python -m pytest -q -o addopts= -p no:cacheprovider tests/test_itsdangerous/test_timed.py tests/test_itsdangerous/test_serializer.py tests/test_itsdangerous/test_url_safe.py"
+  },
+  "attrs": {
+    "source": "https://github.com/python-attrs/attrs",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/a94c150fae331e2f2f089176016f5baa87b252d6",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE",
+      "docs/license.md"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with hypothesis python -m pytest -q -o addopts= -p no:cacheprovider tests/test_converters.py tests/test_validators.py"
+  },
+  "blinker": {
+    "source": "https://github.com/pallets-eco/blinker",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/c3364059663df1ddce32799d6b1922af89a345f6",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with pytest-asyncio python -m pytest -q -o addopts= -p no:cacheprovider tests/test_signals.py tests/test_context.py -p pytest_asyncio.plugin"
+  },
+  "pluggy": {
+    "source": "https://github.com/pytest-dev/pluggy",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/b7907ffce94e74aeea9c0c514b8824cecf193ce9",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider testing/test_pluginmanager.py testing/test_hookcaller.py testing/test_multicall.py"
+  },
+  "webob": {
+    "source": "https://github.com/Pylons/webob",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/c0d70f985ff6f04dcc59822ca5216cfd0ada666c",
+    "license": "MIT",
+    "license_files": [
+      "docs/license.txt"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_request.py tests/test_response.py tests/test_dec.py tests/test_acceptparse.py"
+  },
+  "tinydb": {
+    "source": "https://github.com/msiemens/tinydb",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/c9c4616e9f4fd94123ed732b72a4afd3a19d78b1",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "dependencies": [],
+    "services": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_tables.py tests/test_queries.py tests/test_middlewares.py"
+  }
+}
