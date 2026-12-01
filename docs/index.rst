@@ -334,12 +334,53 @@ event loop the following example can be used:
    await sig.send(_async_wrapper=wrapper)
 
 
-Call receivers in order of registration
+Receiver ordering and registration
 ---------------------------------------
 
-It can be advantageous to call a signal's receivers in the order they
-were registered. To achieve this the storage class for receivers should
-be changed from an (unordered) set to an ordered set,
+Receivers are dispatched in a deterministic order. Receivers without
+ordering constraints are called in the order they were connected, so the
+order does not depend on the unordered set used internally for the sender
+buckets.
+
+When a receiver must run relative to another receiver regardless of
+registration order -- for example a persistence listener that must run
+before an alert listener even though plugins are loaded in an arbitrary
+order -- pass ``before`` or ``after`` to :meth:`Signal.connect`. Each
+argument is a receiver callable or an iterable of receiver callables::
+
+    signal = blinker.Signal()
+
+    def persist(sender):
+        save_result(sender)
+
+    def alert(sender):
+        notify(sender)
+
+    # The alert plugin may be connected first, but persist always runs first.
+    signal.connect(alert)
+    signal.connect(persist, before=alert)
+
+The equivalent declaration from the other side is
+``signal.connect(alert, after=persist)``. Constraints may reference
+receivers that have not been connected yet, which is useful when plugin
+load order is not known ahead of time.
+
+Constraints are resolved over the merged set of receivers connected to
+the current sender and to :data:`ANY`, so a sender-specific receiver and
+an ``ANY`` receiver are ordered together. Duplicate subscriptions do not
+cause a receiver to be called more than once. Weakly referenced
+receivers that have been garbage collected are removed and skipped before
+the order is computed.
+
+If the constraints contain a cycle, for example two receivers each
+declaring that they run before the other, :class:`OrderingError` (a
+:class:`ValueError` subclass) is raised when the conflicting connection is
+made. The rejected connection is not recorded, so a failed dependency
+leaves no partial subscription or ordering state.
+
+The internal bucket storage can still be customized through
+:attr:`Signal.set_class`, for example with the third-party ``ordered_set``
+package, but it no longer determines dispatch order:
 
 .. code-block:: python
 

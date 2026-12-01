@@ -9,6 +9,11 @@ from contextlib import contextmanager
 from functools import cached_property
 from inspect import iscoroutinefunction
 
+from ._ordering import add_constraint_edges
+from ._ordering import constraint_target_ids
+from ._ordering import cycle_path
+from ._ordering import OrderingError
+from ._ordering import sort_receiver_ids
 from ._utilities import make_id
 from ._utilities import make_ref
 from ._utilities import Symbol
@@ -32,8 +37,10 @@ class Signal:
 
     set_class: type[set[t.Any]] = set
     """The set class to use for tracking connected receivers and senders.
-    Python's ``set`` is unordered. If receivers must be dispatched in the order
-    they were connected, an ordered set implementation can be used.
+    Python's ``set`` is unordered. Dispatch order is resolved separately from
+    these buckets: receivers without ``before``/``after`` constraints are
+    dispatched in registration order, and constraints take precedence. This
+    class only changes the container used for the internal index sets.
 
     .. versionadded:: 1.7
     """
@@ -88,7 +95,24 @@ class Signal:
         self._by_sender: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._weak_senders: dict[t.Any, weakref.ref[t.Any]] = {}
 
-    def connect(self, receiver: F, sender: t.Any = ANY, weak: bool = True) -> F:
+        # Registration sequence of each receiver id, used as the stable
+        # tie-breaker when no before/after constraint orders two receivers.
+        self._receiver_sequence: dict[t.Any, int] = {}
+        self._next_sequence: int = 0
+        # Directed ordering edges (receiver id -> receiver ids that must run
+        # later). Constraints may reference receivers not connected yet, so
+        # endpoint ids are not required to exist in ``self.receivers``.
+        self._order_edges: dict[t.Any, set[t.Any]] = {}
+
+    def connect(
+        self,
+        receiver: F,
+        sender: t.Any = ANY,
+        weak: bool = True,
+        *,
+        before: t.Any = None,
+        after: t.Any = None,
+    ) -> F:
         """Connect ``receiver`` to be called when the signal is sent by
         ``sender``.
 
@@ -103,9 +127,51 @@ class Signal:
             be automatically disconnected when it is garbage collected. When
             connecting a receiver defined within a function, set to ``False``,
             otherwise it will be disconnected when the function scope ends.
+        :param before: A receiver callable, or an iterable of receiver
+            callables, that must be dispatched *after* ``receiver``. The
+            constraint is honored together with the receivers connected for
+            both ``sender`` and :data:`ANY`, and may reference receivers that
+            are connected later.
+        :param after: A receiver callable, or an iterable of receiver
+            callables, that must be dispatched *before* ``receiver``.
+        :raises OrderingError: if the ``before``/``after`` constraints would
+            form a cycle. The connection is rejected atomically, so no receiver
+            or ordering record is left behind.
+
+        Receivers without ordering constraints are dispatched in the order
+        they were connected. Constraints are resolved into a stable topological
+        order when the signal is sent.
         """
         receiver_id = make_id(receiver)
         sender_id = ANY_ID if sender is ANY else make_id(sender)
+
+        before_ids = constraint_target_ids(before)
+        after_ids = constraint_target_ids(after)
+
+        # Validate the prospective constraint graph before mutating any
+        # connection state. A failed dependency (a cycle) must not leave a
+        # half-created connection or ordering record.
+        prospective_edges = {
+            node: set(targets) for node, targets in self._order_edges.items()
+        }
+        add_constraint_edges(prospective_edges, receiver_id, before_ids, after_ids)
+        cycle = cycle_path(prospective_edges)
+        if cycle is not None:
+            cycle_labels: list[str] = []
+
+            for node_id in cycle:
+                if node_id == receiver_id:
+                    name = getattr(receiver, "__name__", None)
+                    cycle_labels.append(
+                        name if isinstance(name, str) and name else repr(receiver)
+                    )
+                else:
+                    cycle_labels.append(self._order_label(node_id))
+
+            raise OrderingError(
+                "Cannot connect receiver with cyclic before/after constraints: "
+                f"{' -> '.join(cycle_labels)}"
+            )
 
         if weak:
             self.receivers[receiver_id] = make_ref(
@@ -126,6 +192,11 @@ class Signal:
             except TypeError:
                 pass
 
+        if receiver_id not in self._receiver_sequence:
+            self._receiver_sequence[receiver_id] = self._next_sequence
+            self._next_sequence += 1
+
+        add_constraint_edges(self._order_edges, receiver_id, before_ids, after_ids)
         if "receiver_connected" in self.__dict__ and self.receiver_connected.receivers:
             try:
                 self.receiver_connected.send(
@@ -138,7 +209,14 @@ class Signal:
 
         return receiver
 
-    def connect_via(self, sender: t.Any, weak: bool = False) -> c.Callable[[F], F]:
+    def connect_via(
+        self,
+        sender: t.Any,
+        weak: bool = False,
+        *,
+        before: t.Any = None,
+        after: t.Any = None,
+    ) -> c.Callable[[F], F]:
         """Connect the decorated function to be called when the signal is sent
         by ``sender``.
 
@@ -159,7 +237,7 @@ class Signal:
         """
 
         def decorator(fn: F) -> F:
-            self.connect(fn, sender, weak)
+            self.connect(fn, sender, weak, before=before, after=after)
             return fn
 
         return decorator
@@ -217,8 +295,11 @@ class Signal:
         argument along with any extra keyword arguments. Return a list of
         ``(receiver, return value)`` tuples.
 
-        The order receivers are called is undefined, but can be influenced by
-        setting :attr:`set_class`.
+        Receivers are called in a deterministic order: explicit ``before``/
+        ``after`` constraints are honored first, and unconstrained receivers
+        follow their registration order. The storage class used for the
+        underlying sender buckets can still be changed via :attr:`set_class`,
+        but it does not override the resolved dispatch order.
 
         If a receiver raises an exception, that exception will propagate up.
         This makes debugging straightforward, with an assumption that correctly
@@ -268,8 +349,9 @@ class Signal:
         argument along with any extra keyword arguments. Return a list of
         ``(receiver, return value)`` tuples.
 
-        The order receivers are called is undefined, but can be influenced by
-        setting :attr:`set_class`.
+        Receivers are awaited in a deterministic order: explicit ``before``/
+        ``after`` constraints are honored first, and unconstrained receivers
+        follow their registration order.
 
         If a receiver raises an exception, that exception will propagate up.
         This makes debugging straightforward, with an assumption that correctly
@@ -330,6 +412,11 @@ class Signal:
         to be called for :data:`ANY`. Weakly referenced receivers that are not
         live will be disconnected and skipped.
 
+        Receivers connected specifically to ``sender`` and those connected to
+        :data:`ANY` are merged and ordered together: explicit ``before``/
+        ``after`` constraints take precedence, and unconstrained receivers
+        keep their registration order.
+
         :param sender: Yield receivers connected to this sender, in addition
             to those connected to :data:`ANY`.
         """
@@ -344,7 +431,25 @@ class Signal:
         else:
             ids = self._by_sender[ANY_ID].copy()
 
+        live_ids: list[t.Any] = []
         for receiver_id in ids:
+            receiver = self.receivers.get(receiver_id)
+
+            if receiver is None:
+                continue
+
+            if isinstance(receiver, weakref.ref) and receiver() is None:
+                # The weakly referenced receiver has been garbage collected.
+                self._disconnect(receiver_id, ANY_ID)
+                continue
+
+            live_ids.append(receiver_id)
+
+        ordered_ids = sort_receiver_ids(
+            live_ids, self._receiver_sequence, self._order_edges
+        )
+
+        for receiver_id in ordered_ids:
             receiver = self.receivers.get(receiver_id)
 
             if receiver is None:
@@ -360,6 +465,23 @@ class Signal:
                 yield strong
             else:
                 yield receiver
+
+    def _order_label(self, receiver_id: t.Any) -> str:
+        """Return a human-readable label for an ordering graph node."""
+        receiver = self.receivers.get(receiver_id)
+
+        if isinstance(receiver, weakref.ref):
+            receiver = receiver()
+
+        if receiver is None:
+            return f"receiver#{receiver_id!r}"
+
+        name = getattr(receiver, "__name__", None)
+
+        if isinstance(name, str) and name:
+            return name
+
+        return repr(receiver)
 
     def disconnect(self, receiver: c.Callable[..., t.Any], sender: t.Any = ANY) -> None:
         """Disconnect ``receiver`` from being called when the signal is sent by
@@ -391,10 +513,19 @@ class Signal:
                 for bucket in self._by_sender.values():
                     bucket.discard(receiver_id)
 
+            self._drop_ordering(receiver_id)
             self.receivers.pop(receiver_id, None)
         else:
             self._by_sender[sender_id].discard(receiver_id)
             self._by_receiver[receiver_id].discard(sender_id)
+
+    def _drop_ordering(self, receiver_id: c.Hashable) -> None:
+        """Remove a receiver's registration sequence and constraint edges."""
+        self._receiver_sequence.pop(receiver_id, None)
+        self._order_edges.pop(receiver_id, None)
+
+        for targets in self._order_edges.values():
+            targets.discard(receiver_id)
 
     def _make_cleanup_receiver(
         self, receiver_id: c.Hashable
@@ -459,6 +590,9 @@ class Signal:
         self.receivers.clear()
         self._by_sender.clear()
         self._by_receiver.clear()
+        self._receiver_sequence.clear()
+        self._next_sequence = 0
+        self._order_edges.clear()
 
 
 class NamedSignal(Signal):

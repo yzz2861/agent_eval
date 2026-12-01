@@ -3,6 +3,13 @@ Version 1.10.0
 
 Unreleased
 
+-   ``Signal.connect`` accepts ``before`` and ``after`` keyword arguments
+    that declare explicit receiver ordering constraints. Constraints are
+    resolved together for sender-specific and ``ANY`` receivers, unconstrained
+    receivers keep their registration order, cycles raise
+    :class:`~blinker.OrderingError` without recording the failed connection,
+    and dead weakly referenced receivers are pruned before ordering.
+
 
 Version 1.9.0
 -------------
