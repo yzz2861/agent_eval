@@ -8,6 +8,7 @@ from typing import (
     List,
     Optional,
     overload,
+    Set,
     Tuple,
     Type,
     Union,
@@ -23,17 +24,30 @@ from ._events import (
     Response,
 )
 from ._headers import get_comma_header, has_expect_100_continue, set_comma_header
-from ._readers import READERS, ReadersType
+from ._readers import (
+    ChunkedReader,
+    ContentLengthReader,
+    expect_nothing,
+    Http10Reader,
+    maybe_read_from_IDLE_client,
+    maybe_read_from_SEND_RESPONSE_server,
+    READERS,
+    ReadersType,
+)
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
     _SWITCH_CONNECT,
     _SWITCH_UPGRADE,
     CLIENT,
+    CLOSED,
     ConnectionState,
     DONE,
     ERROR,
+    IDLE,
     MIGHT_SWITCH_PROTOCOL,
+    MUST_CLOSE,
     SEND_BODY,
+    SEND_RESPONSE,
     SERVER,
     SWITCHED_PROTOCOL,
 )
@@ -42,10 +56,37 @@ from ._util import (  # Import the internal things we need
     RemoteProtocolError,
     Sentinel,
 )
-from ._writers import WRITERS, WritersType
+from ._version import __version__
+from ._writers import (
+    ChunkedWriter,
+    ContentLengthWriter,
+    Http10Writer,
+    write_any_response,
+    write_request,
+    WRITERS,
+    WritersType,
+)
 
 # Everything in __all__ gets re-exported as part of the h11 public API.
-__all__ = ["Connection", "NEED_DATA", "PAUSED"]
+__all__ = [
+    "Connection",
+    "ConnectionSnapshot",
+    "ConnectionSnapshotError",
+    "NEED_DATA",
+    "PAUSED",
+    "RESUME_READING_BODY",
+    "RESUME_READING_CHUNK",
+    "RESUME_POINTS",
+    "RESUME_SENDING_BODY",
+    "RESUME_UPGRADE_PROPOSED",
+    "RESUME_WAITING_FOR_RESPONSE",
+    "SNAPSHOT_FORMAT",
+    "SNAPSHOT_FORMAT_VERSION",
+    "SNAPSHOT_REPRESENTATION_VERSION",
+    "SNAPSHOT_VERSION",
+    "SnapshotError",
+    "UnsupportedSnapshotState",
+]
 
 
 class NEED_DATA(Sentinel, metaclass=Sentinel):
@@ -54,6 +95,644 @@ class NEED_DATA(Sentinel, metaclass=Sentinel):
 
 class PAUSED(Sentinel, metaclass=Sentinel):
     pass
+
+
+# Snapshots are intended to be a stable data format, independent of the
+# internal Python objects used to implement a Connection. Bump this whenever
+# the meaning or layout of the serialized data changes.
+SNAPSHOT_VERSION = 1
+SNAPSHOT_REPRESENTATION_VERSION = 1
+SNAPSHOT_FORMAT_VERSION = SNAPSHOT_VERSION
+SNAPSHOT_FORMAT = "h11.Connection"
+_SNAPSHOT_VERSION_VALUE = SNAPSHOT_VERSION
+_SNAPSHOT_REPRESENTATION_VERSION_VALUE = SNAPSHOT_REPRESENTATION_VERSION
+
+# The named points at which a connection snapshot is known to be resumable.
+RESUME_WAITING_FOR_RESPONSE = "waiting_for_response"
+RESUME_READING_CHUNK = "reading_chunk"
+RESUME_UPGRADE_PROPOSED = "upgrade_proposed"
+# Additional safe, but less specific, points.
+RESUME_READING_BODY = "reading_body"
+RESUME_SENDING_BODY = "sending_body"
+RESUME_IDLE = "idle"
+RESUME_DONE = "done"
+RESUME_OTHER = "other"
+
+# Backwards/forwards friendly aliases for the three points that are part of
+# the documented snapshot contract.
+SNAPSHOT_RESUME_WAITING_FOR_RESPONSE = RESUME_WAITING_FOR_RESPONSE
+SNAPSHOT_RESUME_READING_CHUNK = RESUME_READING_CHUNK
+SNAPSHOT_RESUME_UPGRADE_PROPOSED = RESUME_UPGRADE_PROPOSED
+
+RESUME_POINTS = (
+    RESUME_WAITING_FOR_RESPONSE,
+    RESUME_READING_CHUNK,
+    RESUME_UPGRADE_PROPOSED,
+)
+_RESUME_POINTS_VALUE = RESUME_POINTS
+
+_SUPPORTED_RESUME_POINTS = frozenset(
+    [
+        RESUME_WAITING_FOR_RESPONSE,
+        RESUME_READING_CHUNK,
+        RESUME_UPGRADE_PROPOSED,
+        RESUME_READING_BODY,
+        RESUME_SENDING_BODY,
+        RESUME_IDLE,
+        RESUME_DONE,
+        RESUME_OTHER,
+    ]
+)
+
+
+class ConnectionSnapshotError(LocalProtocolError, ValueError):
+    """A connection snapshot is malformed, incompatible, or not resumable.
+
+    This inherits from both :exc:`LocalProtocolError` (because a snapshot is
+    local state, not peer input) and :exc:`ValueError` (because callers often
+    treat invalid snapshot data as a value error).
+    """
+
+
+# Short aliases that are convenient for callers.
+SnapshotError = ConnectionSnapshotError
+UnsupportedSnapshotState = ConnectionSnapshotError
+
+
+class ConnectionSnapshot(Dict[str, Any]):
+    """A versioned snapshot mapping returned by :meth:`Connection.snapshot`.
+
+    It behaves exactly like the underlying data dictionary (and is therefore
+    easy to pickle or enqueue for another worker), with a few read-only
+    convenience attributes.
+    """
+
+    VERSION = SNAPSHOT_VERSION
+    FORMAT_VERSION = SNAPSHOT_FORMAT_VERSION
+    REPRESENTATION_VERSION = SNAPSHOT_REPRESENTATION_VERSION
+
+    @property
+    def version(self) -> int:
+        return cast(int, self["version"])
+
+    @property
+    def role(self) -> str:
+        return cast(str, self["our_role"])
+
+    @property
+    def resume_point(self) -> str:
+        return cast(str, self["resume_point"])
+
+
+_ROLES: Tuple[Type[Sentinel], ...] = (CLIENT, SERVER)
+_ROLE_BY_NAME: Dict[str, Type[Sentinel]] = {role.__name__: role for role in _ROLES}
+_STATE_VALUES: Tuple[Type[Sentinel], ...] = (
+    IDLE,
+    SEND_RESPONSE,
+    SEND_BODY,
+    DONE,
+    MUST_CLOSE,
+    CLOSED,
+    ERROR,
+    MIGHT_SWITCH_PROTOCOL,
+    SWITCHED_PROTOCOL,
+)
+_STATE_BY_NAME: Dict[str, Type[Sentinel]] = {
+    state.__name__: state for state in _STATE_VALUES
+}
+_SWITCH_VALUES: Tuple[Type[Sentinel], ...] = (_SWITCH_UPGRADE, _SWITCH_CONNECT)
+_SWITCH_BY_NAME: Dict[str, Type[Sentinel]] = {
+    switch.__name__: switch for switch in _SWITCH_VALUES
+}
+
+_READER_FUNCTIONS: Dict[str, Callable[..., Any]] = {
+    maybe_read_from_IDLE_client.__name__: maybe_read_from_IDLE_client,
+    maybe_read_from_SEND_RESPONSE_server.__name__: maybe_read_from_SEND_RESPONSE_server,
+    expect_nothing.__name__: expect_nothing,
+}
+_WRITER_FUNCTIONS: Dict[str, Callable[..., Any]] = {
+    write_request.__name__: write_request,
+    write_any_response.__name__: write_any_response,
+}
+
+
+def _coerce_role(value: Any, *, field: str) -> Type[Sentinel]:
+    if value is CLIENT or value is SERVER:
+        return cast(Type[Sentinel], value)
+    if isinstance(value, str):
+        try:
+            return _ROLE_BY_NAME[value.upper()]
+        except KeyError:
+            pass
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: unknown {} {!r}".format(field, value)
+    )
+
+
+def _coerce_state(value: Any, *, field: str) -> Type[Sentinel]:
+    for state in _STATE_VALUES:
+        if value is state:
+            return state
+    if isinstance(value, str):
+        try:
+            return _STATE_BY_NAME[value.upper()]
+        except KeyError:
+            pass
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: unknown {} {!r}".format(field, value)
+    )
+
+
+def _coerce_switch(value: Any) -> Type[Sentinel]:
+    for switch in _SWITCH_VALUES:
+        if value is switch:
+            return switch
+    if isinstance(value, str):
+        try:
+            return _SWITCH_BY_NAME[value.upper()]
+        except KeyError:
+            pass
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: unknown protocol switch proposal {!r}".format(
+            value
+        )
+    )
+
+
+def _coerce_bytes_or_none(value: Any, *, field: str) -> Optional[bytes]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            return value.encode("ascii")
+        except UnicodeEncodeError:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: {} is not ASCII".format(field)
+            ) from None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: {} must be bytes or None".format(field)
+    )
+
+
+def _state_from_key(key: Any) -> Optional[Type[Sentinel]]:
+    if key is CLIENT or key is SERVER:
+        return cast(Type[Sentinel], key)
+    if isinstance(key, str):
+        try:
+            return _ROLE_BY_NAME[key.upper()]
+        except KeyError:
+            pass
+    return None
+
+
+def _snapshot_reader(reader: Optional[Callable[..., Any]]) -> Any:
+    if reader is None:
+        return None
+    if type(reader) is ContentLengthReader:
+        reader = cast(ContentLengthReader, reader)
+        return {
+            "type": "ContentLengthReader",
+            "length": reader._length,
+            "remaining": reader._remaining,
+        }
+    if type(reader) is ChunkedReader:
+        reader = cast(ChunkedReader, reader)
+        return {
+            "type": "ChunkedReader",
+            "bytes_in_chunk": reader._bytes_in_chunk,
+            "bytes_to_discard": bytes(reader._bytes_to_discard),
+            "reading_trailer": reader._reading_trailer,
+        }
+    if type(reader) is Http10Reader:
+        return {"type": "Http10Reader"}
+    name = getattr(reader, "__name__", None)
+    if name in _READER_FUNCTIONS:
+        return {"type": "function", "name": name}
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: unsupported reader {!r}".format(reader)
+    )
+
+
+def _snapshot_writer(writer: Optional[Callable[..., Any]]) -> Any:
+    if writer is None:
+        return None
+    if type(writer) is ContentLengthWriter:
+        writer = cast(ContentLengthWriter, writer)
+        return {"type": "ContentLengthWriter", "length": writer._length}
+    if type(writer) is ChunkedWriter:
+        return {"type": "ChunkedWriter"}
+    if type(writer) is Http10Writer:
+        return {"type": "Http10Writer"}
+    name = getattr(writer, "__name__", None)
+    if name in _WRITER_FUNCTIONS:
+        return {"type": "function", "name": name}
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: unsupported writer {!r}".format(writer)
+    )
+
+
+def _restore_reader(spec: Any) -> Optional[Callable[..., Any]]:
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: reader must be a mapping or None"
+        )
+    kind = spec.get("type")
+    if kind == "ContentLengthReader":
+        try:
+            length = spec["length"]
+            remaining = spec["remaining"]
+        except KeyError as exc:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: ContentLengthReader missing {}".format(
+                    exc.args[0]
+                )
+            ) from None
+        if not isinstance(length, int) or not isinstance(remaining, int):
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: ContentLengthReader progress must be integers"
+            )
+        if remaining < 0 or remaining > length:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: invalid ContentLengthReader progress"
+            )
+        reader = ContentLengthReader(length)
+        reader._remaining = remaining
+        return reader
+    if kind == "ChunkedReader":
+        try:
+            bytes_in_chunk = spec["bytes_in_chunk"]
+            bytes_to_discard = spec["bytes_to_discard"]
+            reading_trailer = spec["reading_trailer"]
+        except KeyError as exc:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: ChunkedReader missing {}".format(
+                    exc.args[0]
+                )
+            ) from None
+        if not isinstance(bytes_in_chunk, int) or bytes_in_chunk < 0:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: invalid ChunkedReader chunk progress"
+            )
+        if not isinstance(bytes_to_discard, (bytes, bytearray, memoryview)):
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: invalid ChunkedReader footer"
+            )
+        if not isinstance(reading_trailer, bool):
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: invalid ChunkedReader trailer flag"
+            )
+        reader = ChunkedReader()
+        reader._bytes_in_chunk = bytes_in_chunk
+        reader._bytes_to_discard = bytes(bytes_to_discard)
+        reader._reading_trailer = reading_trailer
+        return reader
+    if kind == "Http10Reader":
+        return Http10Reader()
+    if kind == "function":
+        name = spec.get("name")
+        if name in _READER_FUNCTIONS:
+            return _READER_FUNCTIONS[cast(str, name)]
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: unknown reader function {!r}".format(name)
+        )
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: unsupported reader type {!r}".format(kind)
+    )
+
+
+def _restore_writer(spec: Any) -> Optional[Callable[..., Any]]:
+    if spec is None:
+        return None
+    if not isinstance(spec, dict):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: writer must be a mapping or None"
+        )
+    kind = spec.get("type")
+    if kind == "ContentLengthWriter":
+        length = spec.get("length")
+        if not isinstance(length, int) or length < 0:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: invalid ContentLengthWriter progress"
+            )
+        return ContentLengthWriter(length)
+    if kind == "ChunkedWriter":
+        return ChunkedWriter()
+    if kind == "Http10Writer":
+        return Http10Writer()
+    if kind == "function":
+        name = spec.get("name")
+        if name in _WRITER_FUNCTIONS:
+            return _WRITER_FUNCTIONS[cast(str, name)]
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: unknown writer function {!r}".format(name)
+        )
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: unsupported writer type {!r}".format(kind)
+    )
+
+
+def _default_reader(
+    their_role: Type[Sentinel], state: Type[Sentinel]
+) -> Optional[Callable[..., Any]]:
+    if state is MIGHT_SWITCH_PROTOCOL:
+        return None
+    reader = READERS.get((their_role, state))
+    if callable(reader) and not isinstance(reader, dict):
+        return cast(Callable[..., Any], reader)
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: reader is required when their state is {}".format(
+            state.__name__
+        )
+    )
+
+
+def _default_writer(
+    our_role: Type[Sentinel], state: Type[Sentinel]
+) -> Optional[Callable[..., Any]]:
+    if state in (DONE, MUST_CLOSE, MIGHT_SWITCH_PROTOCOL):
+        return None
+    writer = WRITERS.get((our_role, state))
+    if callable(writer):
+        return cast(Callable[..., Any], writer)
+    raise ConnectionSnapshotError(
+        "invalid connection snapshot: writer is required when our state is {}".format(
+            state.__name__
+        )
+    )
+
+
+def _parse_snapshot(snapshot: Any) -> Dict[str, Any]:
+    """Validate and normalize a serialized connection snapshot.
+
+    All validation happens here, before an existing Connection is touched, so
+    a rejected restore leaves the target connection unchanged.
+    """
+    if not isinstance(snapshot, dict):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: expected a mapping, got {}".format(
+                type(snapshot).__name__
+            )
+        )
+
+    snapshot_format = snapshot.get("format")
+    if snapshot_format is not None and snapshot_format != SNAPSHOT_FORMAT:
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: unknown format {!r}".format(snapshot_format)
+        )
+
+    version_keys = (
+        "version",
+        "snapshot_version",
+        "representation_version",
+        "format_version",
+        "repr_version",
+        "schema_version",
+    )
+    versions = [(key, snapshot[key]) for key in version_keys if key in snapshot]
+    if not versions:
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: missing representation version"
+        )
+    for key, version in versions:
+        if type(version) is not int or version != SNAPSHOT_VERSION:
+            raise ConnectionSnapshotError(
+                "unsupported connection snapshot {} {!r} (expected {})".format(
+                    key, version, SNAPSHOT_VERSION
+                )
+            )
+
+    role_values = []
+    for key in ("our_role", "role"):
+        if key in snapshot:
+            role_values.append(_coerce_role(snapshot[key], field=key))
+    if not role_values:
+        raise ConnectionSnapshotError("invalid connection snapshot: missing our_role")
+    our_role = role_values[0]
+    if any(role is not our_role for role in role_values[1:]):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: role fields disagree"
+        )
+    their_role = SERVER if our_role is CLIENT else CLIENT
+
+    raw_states = snapshot.get("states")
+    if raw_states is None:
+        if "our_state" not in snapshot or "their_state" not in snapshot:
+            raise ConnectionSnapshotError("invalid connection snapshot: missing states")
+        raw_states = {
+            our_role: snapshot["our_state"],
+            their_role: snapshot["their_state"],
+        }
+    if not isinstance(raw_states, dict):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: states must be a mapping"
+        )
+
+    states: Dict[Type[Sentinel], Type[Sentinel]] = {}
+    for key, value in raw_states.items():
+        state_role = _state_from_key(key)
+        if state_role is None:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: unknown state role {!r}".format(key)
+            )
+        if state_role in states:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: duplicate state for {}".format(
+                    state_role.__name__
+                )
+            )
+        states[state_role] = _coerce_state(
+            value, field="state for " + state_role.__name__
+        )
+    if CLIENT not in states or SERVER not in states or len(states) != 2:
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: both CLIENT and SERVER states are required"
+        )
+
+    # Cross-check the convenience our_state/their_state fields if present.
+    if (
+        "our_state" in snapshot
+        and _coerce_state(snapshot["our_state"], field="our_state")
+        is not states[our_role]
+    ):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: our_state disagrees with states"
+        )
+    if (
+        "their_state" in snapshot
+        and _coerce_state(snapshot["their_state"], field="their_state")
+        is not states[their_role]
+    ):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: their_state disagrees with states"
+        )
+
+    for role, state in states.items():
+        if state in (ERROR, CLOSED, SWITCHED_PROTOCOL):
+            raise ConnectionSnapshotError(
+                "unsupported connection snapshot state: {} is {}".format(
+                    role.__name__, state.__name__
+                )
+            )
+
+    resume_point = snapshot.get("resume_point", RESUME_OTHER)
+    if resume_point not in _SUPPORTED_RESUME_POINTS:
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: unsupported resume point {!r}".format(
+                resume_point
+            )
+        )
+
+    pending_raw = snapshot.get("pending_switch_proposals", [])
+    if isinstance(pending_raw, (str, bytes)):
+        pending_raw = [pending_raw]
+    if not isinstance(pending_raw, (list, tuple, set, frozenset)):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: pending_switch_proposals must be a sequence"
+        )
+    pending_switch_proposals: Set[Type[Sentinel]] = set()
+    for item in pending_raw:
+        if isinstance(item, bytes):
+            try:
+                item = item.decode("ascii")
+            except UnicodeDecodeError:
+                raise ConnectionSnapshotError(
+                    "invalid connection snapshot: non-ASCII switch proposal"
+                ) from None
+        pending_switch_proposals.add(_coerce_switch(item))
+
+    buffer_data: bytes
+    trailing_closed = False
+    if "receive_buffer" in snapshot:
+        parsed_buffer = _coerce_bytes_or_none(
+            snapshot["receive_buffer"], field="receive_buffer"
+        )
+        assert parsed_buffer is not None
+        buffer_data = parsed_buffer
+    elif "receive_buffer_hex" in snapshot:
+        try:
+            buffer_data = bytes.fromhex(snapshot["receive_buffer_hex"])
+        except (TypeError, ValueError):
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: malformed receive_buffer_hex"
+            ) from None
+    elif "trailing_data" in snapshot:
+        trailing_data = snapshot["trailing_data"]
+        if not isinstance(trailing_data, (tuple, list)) or len(trailing_data) != 2:
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: malformed trailing_data"
+            )
+        parsed_buffer = _coerce_bytes_or_none(
+            trailing_data[0], field="trailing_data bytes"
+        )
+        assert parsed_buffer is not None
+        buffer_data = parsed_buffer
+        if not isinstance(trailing_data[1], bool):
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: malformed trailing_data close flag"
+            )
+        trailing_closed = trailing_data[1]
+    else:
+        buffer_data = b""
+
+    search = snapshot.get("receive_buffer_search", {})
+    if not isinstance(search, dict):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: receive_buffer_search must be a mapping"
+        )
+    next_line_search = search.get("next_line", search.get("next_line_search", 0))
+    multiple_lines_search = search.get(
+        "multiple_lines", search.get("multiple_lines_search", 0)
+    )
+    for name, value in (
+        ("next_line_search", next_line_search),
+        ("multiple_lines_search", multiple_lines_search),
+    ):
+        if type(value) is not int or value < 0 or value > len(buffer_data):
+            raise ConnectionSnapshotError(
+                "invalid connection snapshot: invalid {}".format(name)
+            )
+
+    receive_buffer_closed = snapshot.get("receive_buffer_closed", trailing_closed)
+    if not isinstance(receive_buffer_closed, bool):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: receive_buffer_closed must be a bool"
+        )
+
+    reader_spec = snapshot.get("reader", Ellipsis)
+    if reader_spec is Ellipsis:
+        reader = _default_reader(their_role, states[their_role])
+    else:
+        reader = _restore_reader(reader_spec)
+
+    writer_spec = snapshot.get("writer", Ellipsis)
+    if writer_spec is Ellipsis:
+        writer = _default_writer(our_role, states[our_role])
+    else:
+        writer = _restore_writer(writer_spec)
+
+    if reader is None and states[their_role] is not MIGHT_SWITCH_PROTOCOL:
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: no reader for their state {}".format(
+                states[their_role].__name__
+            )
+        )
+    if writer is None and states[our_role] not in (
+        DONE,
+        MUST_CLOSE,
+        MIGHT_SWITCH_PROTOCOL,
+    ):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: no writer for our state {}".format(
+                states[our_role].__name__
+            )
+        )
+
+    keep_alive = snapshot.get("keep_alive", True)
+    if not isinstance(keep_alive, bool):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: keep_alive must be a bool"
+        )
+
+    waiting_for_100 = snapshot.get("client_is_waiting_for_100_continue", False)
+    if not isinstance(waiting_for_100, bool):
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: client_is_waiting_for_100_continue must be a bool"
+        )
+
+    max_size = snapshot.get(
+        "max_incomplete_event_size", DEFAULT_MAX_INCOMPLETE_EVENT_SIZE
+    )
+    if type(max_size) is not int or max_size < 0:
+        raise ConnectionSnapshotError(
+            "invalid connection snapshot: invalid max_incomplete_event_size"
+        )
+
+    return {
+        "role": our_role,
+        "states": states,
+        "reader": reader,
+        "writer": writer,
+        "receive_buffer": {
+            "data": buffer_data,
+            "next_line_search": next_line_search,
+            "multiple_lines_search": multiple_lines_search,
+        },
+        "receive_buffer_closed": receive_buffer_closed,
+        "pending_switch_proposals": pending_switch_proposals,
+        "keep_alive": keep_alive,
+        "their_http_version": _coerce_bytes_or_none(
+            snapshot.get("their_http_version"), field="their_http_version"
+        ),
+        "request_method": _coerce_bytes_or_none(
+            snapshot.get("request_method"), field="request_method"
+        ),
+        "client_is_waiting_for_100_continue": waiting_for_100,
+        "max_incomplete_event_size": max_size,
+    }
 
 
 # If we ever have this much buffered without it making a complete parseable
@@ -164,6 +843,13 @@ class Connection:
 
     """
 
+    # The snapshot format is versioned separately from the h11 release.
+    SNAPSHOT_VERSION = _SNAPSHOT_VERSION_VALUE
+    SNAPSHOT_FORMAT_VERSION = _SNAPSHOT_VERSION_VALUE
+    SNAPSHOT_REPRESENTATION_VERSION = _SNAPSHOT_REPRESENTATION_VERSION_VALUE
+    snapshot_version = _SNAPSHOT_VERSION_VALUE
+    RESUME_POINTS = _RESUME_POINTS_VALUE
+
     def __init__(
         self,
         our_role: Type[Sentinel],
@@ -202,6 +888,239 @@ class Connection:
         # This is pure flow-control and doesn't at all affect the set of legal
         # transitions, so no need to bother ConnectionState with it:
         self.client_is_waiting_for_100_continue = False
+
+    @property
+    def resume_point(self) -> str:
+        """The named point at which this connection can currently be saved.
+
+        The three points that are explicitly part of the snapshot contract are
+        :data:`RESUME_WAITING_FOR_RESPONSE`, :data:`RESUME_READING_CHUNK`, and
+        :data:`RESUME_UPGRADE_PROPOSED`. Other safe points use a less specific
+        name.
+        """
+        states = self._cstate.states
+        client_state = states[CLIENT]
+        if client_state is MIGHT_SWITCH_PROTOCOL or (
+            self._cstate.pending_switch_proposals and client_state in (DONE, MUST_CLOSE)
+        ):
+            return RESUME_UPGRADE_PROPOSED
+        if self.their_state is SEND_BODY and type(self._reader) is ChunkedReader:
+            reader = cast(ChunkedReader, self._reader)
+            if (
+                reader._bytes_in_chunk
+                or reader._bytes_to_discard
+                or reader._reading_trailer
+            ):
+                return RESUME_READING_CHUNK
+        if self.their_state is SEND_RESPONSE:
+            return RESUME_WAITING_FOR_RESPONSE
+        if self.their_state is SEND_BODY:
+            return RESUME_READING_BODY
+        if self.our_state is SEND_BODY:
+            return RESUME_SENDING_BODY
+        if self.our_state is IDLE and self.their_state is IDLE:
+            return RESUME_IDLE
+        if self.our_state is DONE or self.their_state is DONE:
+            return RESUME_DONE
+        return RESUME_OTHER
+
+    def snapshot(self) -> ConnectionSnapshot:
+        """Return a versioned, detached snapshot of this connection.
+
+        The snapshot contains all incremental state needed to resume parsing
+        and writing, including body-reader/writer progress and unprocessed
+        receive bytes. Continuing to use this :class:`Connection` after taking
+        the snapshot does not modify the returned data.
+
+        Raises:
+            ConnectionSnapshotError: If this connection is in a state that
+                cannot be resumed (notably ``ERROR``, ``CLOSED``, or
+                ``SWITCHED_PROTOCOL``).
+        """
+        return self._snapshot()
+
+    def _snapshot(self) -> ConnectionSnapshot:
+        states = dict(self._cstate.states)
+        for role, state in states.items():
+            if state in (ERROR, CLOSED, SWITCHED_PROTOCOL):
+                raise ConnectionSnapshotError(
+                    "unsupported connection snapshot state: {} is {}".format(
+                        role.__name__, state.__name__
+                    )
+                )
+        if self._reader is None and self.their_state is not MIGHT_SWITCH_PROTOCOL:
+            raise ConnectionSnapshotError(
+                "unsupported connection snapshot: no reader for their state {}".format(
+                    self.their_state.__name__
+                )
+            )
+
+        buffer_snapshot = self._receive_buffer._snapshot()
+        role_name = self.our_role.__name__
+        state_names = {
+            CLIENT.__name__: states[CLIENT].__name__,
+            SERVER.__name__: states[SERVER].__name__,
+        }
+        return ConnectionSnapshot(
+            {
+                "format": SNAPSHOT_FORMAT,
+                "version": SNAPSHOT_VERSION,
+                "snapshot_version": SNAPSHOT_VERSION,
+                "representation_version": SNAPSHOT_REPRESENTATION_VERSION,
+                "format_version": SNAPSHOT_FORMAT_VERSION,
+                "repr_version": SNAPSHOT_REPRESENTATION_VERSION,
+                "h11_version": __version__,
+                "our_role": role_name,
+                "role": role_name,
+                "states": state_names,
+                "states_by_role": {
+                    "client": state_names[CLIENT.__name__],
+                    "server": state_names[SERVER.__name__],
+                },
+                "our_state": state_names[role_name],
+                "their_state": state_names[self.their_role.__name__],
+                "resume_point": self.resume_point,
+                "max_incomplete_event_size": self._max_incomplete_event_size,
+                "receive_buffer": buffer_snapshot["data"],
+                "receive_buffer_hex": buffer_snapshot["data"].hex(),
+                "receive_buffer_search": {
+                    "next_line": buffer_snapshot["next_line_search"],
+                    "multiple_lines": buffer_snapshot["multiple_lines_search"],
+                },
+                "receive_buffer_closed": self._receive_buffer_closed,
+                "trailing_data": (
+                    buffer_snapshot["data"],
+                    self._receive_buffer_closed,
+                ),
+                "keep_alive": self._cstate.keep_alive,
+                "pending_switch_proposals": sorted(
+                    switch.__name__ for switch in self._cstate.pending_switch_proposals
+                ),
+                "their_http_version": self.their_http_version,
+                "request_method": self._request_method,
+                "client_is_waiting_for_100_continue": self.client_is_waiting_for_100_continue,
+                "reader": _snapshot_reader(self._reader),
+                "writer": _snapshot_writer(self._writer),
+            }
+        )
+
+    def _apply_snapshot(self, parsed: Dict[str, Any]) -> None:
+        self.our_role = parsed["role"]
+        self.their_role = SERVER if self.our_role is CLIENT else CLIENT
+        self._max_incomplete_event_size = parsed["max_incomplete_event_size"]
+        self._cstate.states = dict(parsed["states"])
+        self._cstate.keep_alive = parsed["keep_alive"]
+        self._cstate.pending_switch_proposals = set(parsed["pending_switch_proposals"])
+        self._receive_buffer = ReceiveBuffer._from_snapshot(parsed["receive_buffer"])
+        self._receive_buffer_closed = parsed["receive_buffer_closed"]
+        self.their_http_version = parsed["their_http_version"]
+        self._request_method = parsed["request_method"]
+        self.client_is_waiting_for_100_continue = parsed[
+            "client_is_waiting_for_100_continue"
+        ]
+        self._reader = parsed["reader"]
+        self._writer = parsed["writer"]
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        snapshot: Dict[str, Any],
+        our_role: Optional[Type[Sentinel]] = None,
+    ) -> "Connection":
+        """Build a new :class:`Connection` from :meth:`snapshot` output.
+
+        ``our_role`` is optional; if supplied it must match the role recorded
+        in the snapshot. The snapshot itself is never modified or retained,
+        so the restored connection and the snapshot have independent state.
+        """
+        parsed = _parse_snapshot(snapshot)
+        if our_role is not None:
+            expected_role = _coerce_role(our_role, field="our_role")
+            if expected_role is not parsed["role"]:
+                raise ConnectionSnapshotError(
+                    "connection snapshot role is {}, not {}".format(
+                        parsed["role"].__name__, expected_role.__name__
+                    )
+                )
+        conn = cls(parsed["role"], parsed["max_incomplete_event_size"])
+        conn._apply_snapshot(parsed)
+        return conn
+
+    def restore_snapshot(
+        self, snapshot: Any = None, our_role: Optional[Type[Sentinel]] = None
+    ) -> "Connection":
+        """Restore this connection from :meth:`snapshot` output.
+
+        This can also be called on the class as
+        ``Connection.restore_snapshot(snapshot)``, in which case it returns a
+        newly allocated connection. For an instance, the snapshot role must
+        match :attr:`our_role`. All validation is completed before any state
+        is changed, so a failed restore leaves this object untouched.
+        """
+        if snapshot is None:
+            # Support Connection.restore_snapshot(snapshot) as a shorthand for
+            # Connection.from_snapshot(snapshot).
+            return Connection.from_snapshot(cast(Any, self), our_role=our_role)
+
+        parsed = _parse_snapshot(snapshot)
+        if parsed["role"] is not self.our_role:
+            raise ConnectionSnapshotError(
+                "connection snapshot role is {}, but this connection is {}".format(
+                    parsed["role"].__name__, self.our_role.__name__
+                )
+            )
+        if our_role is not None:
+            expected_role = _coerce_role(our_role, field="our_role")
+            if expected_role is not parsed["role"]:
+                raise ConnectionSnapshotError(
+                    "connection snapshot role is {}, not {}".format(
+                        parsed["role"].__name__, expected_role.__name__
+                    )
+                )
+        self._apply_snapshot(parsed)
+        return self
+
+    # Convenient spelling variants. They all use the same versioned snapshot.
+    def save_snapshot(self) -> ConnectionSnapshot:
+        return self.snapshot()
+
+    def to_snapshot(self) -> ConnectionSnapshot:
+        return self.snapshot()
+
+    def load_snapshot(
+        self,
+        snapshot: Any = None,
+        our_role: Optional[Type[Sentinel]] = None,
+    ) -> "Connection":
+        if snapshot is None:
+            return Connection.from_snapshot(cast(Any, self), our_role=our_role)
+        return self.restore_snapshot(snapshot, our_role=our_role)
+
+    def restore(
+        self,
+        snapshot: Any = None,
+        our_role: Optional[Type[Sentinel]] = None,
+    ) -> "Connection":
+        return self.restore_snapshot(snapshot, our_role=our_role)
+
+    def to_dict(self) -> ConnectionSnapshot:
+        return self.snapshot()
+
+    @classmethod
+    def load(
+        cls,
+        snapshot: Dict[str, Any],
+        our_role: Optional[Type[Sentinel]] = None,
+    ) -> "Connection":
+        return cls.from_snapshot(snapshot, our_role=our_role)
+
+    @classmethod
+    def from_dict(
+        cls,
+        snapshot: Dict[str, Any],
+        our_role: Optional[Type[Sentinel]] = None,
+    ) -> "Connection":
+        return cls.from_snapshot(snapshot, our_role=our_role)
 
     @property
     def states(self) -> Dict[Type[Sentinel], Type[Sentinel]]:

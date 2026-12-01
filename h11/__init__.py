@@ -6,7 +6,24 @@
 # semantics to check that what you're asking to write to the wire is sensible,
 # but at least it gets you out of dealing with the wire itself.
 
-from h11._connection import Connection, NEED_DATA, PAUSED
+from h11._connection import (
+    Connection,
+    ConnectionSnapshot,
+    ConnectionSnapshotError,
+    NEED_DATA,
+    PAUSED,
+    RESUME_POINTS,
+    RESUME_READING_BODY,
+    RESUME_READING_CHUNK,
+    RESUME_SENDING_BODY,
+    RESUME_UPGRADE_PROPOSED,
+    RESUME_WAITING_FOR_RESPONSE,
+    SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_REPRESENTATION_VERSION,
+    SNAPSHOT_VERSION,
+    SnapshotError,
+    UnsupportedSnapshotState,
+)
 from h11._events import (
     ConnectionClosed,
     Data,
@@ -37,6 +54,8 @@ PRODUCT_ID = "python-h11/" + __version__
 
 __all__ = (
     "Connection",
+    "ConnectionSnapshot",
+    "ConnectionSnapshotError",
     "NEED_DATA",
     "PAUSED",
     "ConnectionClosed",
@@ -59,4 +78,15 @@ __all__ = (
     "ProtocolError",
     "LocalProtocolError",
     "RemoteProtocolError",
+    "RESUME_POINTS",
+    "RESUME_READING_BODY",
+    "RESUME_READING_CHUNK",
+    "RESUME_SENDING_BODY",
+    "RESUME_UPGRADE_PROPOSED",
+    "RESUME_WAITING_FOR_RESPONSE",
+    "SNAPSHOT_FORMAT_VERSION",
+    "SNAPSHOT_REPRESENTATION_VERSION",
+    "SNAPSHOT_VERSION",
+    "SnapshotError",
+    "UnsupportedSnapshotState",
 )

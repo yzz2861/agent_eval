@@ -1,6 +1,6 @@
 import re
 import sys
-from typing import List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 __all__ = ["ReceiveBuffer"]
 
@@ -56,6 +56,23 @@ class ReceiveBuffer:
 
     def __bool__(self) -> bool:
         return bool(len(self))
+
+    def _snapshot(self) -> Dict[str, Any]:
+        # The search offsets are only an optimization, but they are part of
+        # the incremental parsing state, so preserve them as well.
+        return {
+            "data": bytes(self._data),
+            "next_line_search": self._next_line_search,
+            "multiple_lines_search": self._multiple_lines_search,
+        }
+
+    @classmethod
+    def _from_snapshot(cls, snapshot: Dict[str, Any]) -> "ReceiveBuffer":
+        out = cls()
+        out._data = bytearray(snapshot["data"])
+        out._next_line_search = snapshot["next_line_search"]
+        out._multiple_lines_search = snapshot["multiple_lines_search"]
+        return out
 
     def __len__(self) -> int:
         return len(self._data)

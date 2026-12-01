@@ -401,6 +401,9 @@ The Connection object
    .. automethod:: send_failed
 
    .. automethod:: start_next_cycle
+   .. automethod:: snapshot
+   .. automethod:: restore_snapshot
+   .. automethod:: from_snapshot
 
    .. attribute:: our_role
 
@@ -444,6 +447,53 @@ The Connection object
       :attr:`client_is_waiting_for_100_continue`.
 
    .. autoattribute:: trailing_data
+
+
+.. _connection-snapshots:
+
+Connection snapshots
+--------------------
+
+A :class:`Connection` can be saved at a safe point and resumed in another
+worker process. :meth:`~Connection.snapshot` returns a versioned
+:class:`ConnectionSnapshot` mapping. The snapshot is detached from the source
+object: continuing to use the original connection never changes previously
+returned snapshot data.
+
+.. autoclass:: ConnectionSnapshot
+.. autoexception:: ConnectionSnapshotError
+
+.. autoattribute:: Connection.resume_point
+
+Three resume points are explicitly supported by the snapshot contract:
+
+.. data:: RESUME_WAITING_FOR_RESPONSE
+          RESUME_READING_CHUNK
+          RESUME_UPGRADE_PROPOSED
+
+* :data:`RESUME_WAITING_FOR_RESPONSE` -- a response or informational response
+  may be read next.
+* :data:`RESUME_READING_CHUNK` -- a chunked body reader is part-way through a
+  chunk (including its footer or trailer).
+* :data:`RESUME_UPGRADE_PROPOSED` -- the client has proposed CONNECT or
+  Upgrade and the server has not yet answered the proposal.
+
+Snapshots include incremental state that cannot be recovered from
+:attr:`~Connection.states` alone, such as unprocessed receive bytes,
+body-reader progress, body-writer progress, keep-alive/switch proposals, and
+the request method and peer HTTP version used for framing.
+
+Use :meth:`Connection.from_snapshot` to allocate a new connection, or
+:meth:`Connection.restore_snapshot` to replace the state of an existing one.
+Before any state is changed, the role and representation version are checked;
+malformed snapshots and running states that cannot be resumed (``ERROR``,
+``CLOSED``, and ``SWITCHED_PROTOCOL``) are rejected with
+:exc:`ConnectionSnapshotError` (a :exc:`LocalProtocolError` and
+:exc:`ValueError`).
+
+The restored connection consumes exactly the same remaining input bytes as the
+continuous connection would have, produces the same events and values, and can
+call :meth:`~Connection.start_next_cycle` normally when the cycle completes.
 
 
 .. _error-handling:
