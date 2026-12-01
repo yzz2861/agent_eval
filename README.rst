@@ -81,6 +81,73 @@ connections.  Cursors are similarly proxies to the real cursors, and provide
 async iterators to query results.
 
 
+Read sessions
+-------------
+
+When several requests belong to one dashboard page and must all see the same
+WAL snapshot, use :class:`aiosqlite.ReadSessionPool`.  The application supplies
+its own identity in the ``session_id`` field.  Leases with the same identity
+share one read-only connection and one open read transaction, so they keep the
+same snapshot while a separate writer connection continues committing.
+
+.. code-block:: python
+
+    writer = await aiosqlite.connect("app.db")
+    await writer.execute("PRAGMA journal_mode=WAL")
+
+    pool = aiosqlite.ReadSessionPool("app.db", max_connections=2)
+    async with pool.session("dashboard-2026-12-02") as session:
+        version = await session.fetchall("SELECT version FROM dashboard")
+
+        await writer.execute("UPDATE dashboard SET version = 2")
+        await writer.commit()
+
+        # Still the original snapshot.
+        again = await session.fetchall("SELECT version FROM dashboard")
+
+    # A new session id gets the next free connection and a fresh snapshot.
+
+With two read connections and one writer, an old session can read version 1
+twice on either side of a commit, while a new session pinned afterwards reads
+version 2.  Returning the rows themselves (rather than only a connection-local
+``PRAGMA data_version``) is what lets the application prove which database
+version it received.
+
+Behavior and return values:
+
+- ``session_id`` is a hashable, application-generated identity.  Repeated
+  leases with the same id share the snapshot; distinct ids never do.  Each
+  handle exposes a ``snapshot_id`` so callers can assert which snapshot they
+  received; rows reveal the database version visible inside that snapshot.
+  Sharing is scoped to one pool instance (one event loop); separately created
+  pools do not exchange snapshots even if they use the same ``session_id``.
+- Reads inside one session are **serialized**, not parallel.  Python's
+  ``sqlite3`` exposes connections rather than snapshot handles, and a SQLite
+  connection cannot run concurrent statements.  Use distinct session ids for
+  distinct connections, accepting that they may observe different commits.
+  Asking for ``parallel_reads=True`` raises ``ReadSessionUnsupportedError``.
+- A connection is not handed to a new session until every lease for the old
+  snapshot is released.  Its old read transaction is rolled back first, so the
+  next session's ``BEGIN`` pins a new snapshot.
+- ``await session.close()`` releases one lease and returns ``None``.  It is
+  idempotent; the snapshot closes when the last lease is released.  If the
+  close task is cancelled, cleanup still finishes and ``CancelledError`` is
+  re-raised.
+- If all connections are leased, ``acquire(session_id, timeout=...)`` waits and
+  then raises ``ReadSessionCapacityError``; ``try_acquire()`` returns ``None``
+  immediately instead.  Cancelling a waiting ``acquire()`` propagates
+  ``CancelledError`` and takes no lease.
+- Cancelling an in-flight read propagates ``CancelledError``; the statement
+  already queued on the connection's worker thread may still finish, but the
+  session and its snapshot stay usable.
+- ``await pool.close()`` returns ``None``, stops new sessions and closes idle
+  connections.  Waiting acquires raise ``ReadSessionClosedError``; already
+  leased sessions finish normally and their connections close on release.
+- A live lease pins WAL frames.  Keep page-level sessions short-lived and
+  release them promptly so checkpointing can advance and the WAL file does not
+  grow without bound; the snapshot ends only when its last lease is released.
+
+
 License
 -------
 
