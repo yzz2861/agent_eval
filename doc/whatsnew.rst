@@ -6,6 +6,17 @@ What's New in dnspython
 2.10.0 (in development)
 -----------------------
 
+* Add :mod:`dns.paired` for offline planning of paired forward (A/AAAA) and
+  reverse (PTR) changes.  ``plan_paired_changes()`` consumes the observed
+  forward/reverse records, the target device state, and the forward and
+  reverse origins, and returns a :class:`~dns.paired.PairedPlan` with one
+  prerequisite-bearing :class:`dns.update.UpdateMessage` per zone, precise
+  per-RR deletes that never remove another device's PTR, occupancy conflict
+  reasons, ordered execution against in-memory :class:`dns.zone.Zone`
+  objects, and compensating updates with completed/needs-review reporting.
+  :meth:`dns.zone.Zone.apply_update` applies an Update message offline with
+  prerequisite checking.
+
 * Add `dnssec_tool.py` example tool for DNSSEC operations.
 
 * ``dns.grange.from_text()`` now raises ``dns.exception.SyntaxError`` for every

@@ -18,3 +18,7 @@ The following constants may be used to specify sections in the
 .. autodata:: dns.update.PREREQ
 .. autodata:: dns.update.UPDATE
 .. autodata:: dns.update.ADDITIONAL
+
+For planning synchronized forward (A/AAAA) and reverse (PTR) changes with
+observed-state prerequisites, occupancy conflict reasons, and compensating
+rollback across the two zones, see :doc:`paired`.

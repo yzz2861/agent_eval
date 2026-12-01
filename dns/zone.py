@@ -465,6 +465,41 @@ class Zone(dns.transaction.TransactionManager):
         node = self.find_node(name, True)
         node.replace_rdataset(replacement)
 
+    def apply_update(
+        self,
+        update: Any,
+        *,
+        check_preconditions: bool = True,
+    ) -> Any:
+        """Apply a DNS Dynamic Update message to this zone offline.
+
+        This is the in-memory execution counterpart of sending an
+        :class:`dns.update.UpdateMessage` with ``dns.query``.  The update's
+        prerequisite section is evaluated against the current zone contents
+        first; if any prerequisite fails and *check_preconditions* is true,
+        no update-section operation is applied and a
+        :class:`dns.paired.PreconditionFailed` exception is raised.
+
+        The interpretation of update-section RRsets follows RFC 2136:
+        ``ANY/ANY`` deletes a whole name, ``CLASS=ANY`` with a concrete type
+        deletes a whole RRset, ``CLASS=NONE`` with rdata deletes exactly those
+        RRs, and ordinary RRsets add their rdata.
+
+        :param update: A :class:`dns.update.UpdateMessage` (or a
+            :class:`dns.paired.PlanStep`).
+        :param bool check_preconditions: Evaluate prerequisites before
+            mutating the zone (the default).
+        :rtype: :class:`dns.paired.UpdateApplyResult`
+        """
+        import dns.paired
+
+        return dns.paired.apply_update_to_zone(
+            self,
+            update,
+            check_preconditions=check_preconditions,
+            raise_on_failure=True,
+        )
+
     def find_rrset(
         self,
         name: dns.name.Name | str,

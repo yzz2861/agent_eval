@@ -39,6 +39,8 @@ __all__ = [
     "name",
     "namedict",
     "node",
+    "paired",
+    "pairing",
     "opcode",
     "query",
     "quic",
