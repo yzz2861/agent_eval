@@ -6,6 +6,7 @@
     top_level
     marshmallow.schema
     marshmallow.fields
+    marshmallow.patch
     marshmallow.decorators
     marshmallow.validate
     marshmallow.utils
