@@ -177,6 +177,28 @@ async def app(scope, receive, send):
 
 Have in mind that <a href="https://docs.python.org/3/glossary.html#term-file-like-object" target="_blank">file-like</a> objects (like those created by `open()`) are normal iterators. So, you can return them directly in a `StreamingResponse`.
 
+#### Prefetching the first item
+
+Sometimes the status code and headers cannot be chosen until the upstream stream has produced its first item. For example, a file generation service may only learn from the first record that the credentials have expired or that the file is empty. `StreamingResponse.prefetch_first` pulls the first item out of the stream *before* sending `http.response.start`, and hands it to a `decide` callable that returns the `(status_code, headers)` pair to use. The prefetched item is then sent as the first body chunk, exactly once, followed by the rest of the stream.
+
+Errors raised while prefetching propagate before the response has started, so exception middleware can turn them into an error response as usual. Errors raised by later items behave like any other `StreamingResponse` failure mid-stream. If the client disconnects while the first item is being awaited, the prefetch is cancelled and the underlying generator is closed.
+
+```python
+from starlette.responses import StreamingResponse
+
+
+async def app(scope, receive, send):
+    assert scope['type'] == 'http'
+
+    def decide(first_item):
+        if first_item is None:  # The stream was empty.
+            return 204, {}
+        return 200, {'content-type': 'application/octet-stream'}
+
+    response = StreamingResponse.prefetch_first(generate_file(), decide)
+    await response(scope, receive, send)
+```
+
 ### FileResponse
 
 Asynchronously streams a file as the response.

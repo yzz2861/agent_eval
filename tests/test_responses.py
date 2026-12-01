@@ -188,6 +188,157 @@ def test_sync_streaming_response(test_client_factory: TestClientFactory) -> None
     assert response.text == "1, 2, 3, 4, 5"
 
 
+@pytest.mark.anyio
+async def test_streaming_response_prefetch_first_item_sent_once() -> None:
+    sent: list[Message] = []
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"first"
+        yield b"second"
+
+    def decide(first_item: Any) -> tuple[int, dict[str, str]]:
+        assert first_item == b"first"
+        return 200, {"x-stream": "ready"}
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    app = StreamingResponse.prefetch_first(stream(), decide)
+    with anyio.fail_after(5):
+        await app({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+    assert sent == [
+        {"type": "http.response.start", "status": 200, "headers": [(b"x-stream", b"ready")]},
+        {"type": "http.response.body", "body": b"first", "more_body": True},
+        {"type": "http.response.body", "body": b"second", "more_body": True},
+        {"type": "http.response.body", "body": b"", "more_body": False},
+    ]
+
+
+@pytest.mark.anyio
+async def test_streaming_response_prefetch_first_empty_stream() -> None:
+    sent: list[Message] = []
+
+    async def stream() -> AsyncIterator[bytes]:
+        return
+        yield  # pragma: no cover
+
+    def decide(first_item: Any) -> tuple[int, None]:
+        assert first_item is None
+        return 204, None
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    app = StreamingResponse.prefetch_first(stream(), decide)
+    with anyio.fail_after(5):
+        await app({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+    assert sent == [
+        {"type": "http.response.start", "status": 204, "headers": []},
+        {"type": "http.response.body", "body": b"", "more_body": False},
+    ]
+
+
+@pytest.mark.anyio
+async def test_streaming_response_prefetch_first_client_disconnect() -> None:
+    sent: list[Message] = []
+    prefetch_started = anyio.Event()
+    generator_closed = False
+
+    async def stream() -> AsyncIterator[bytes]:
+        nonlocal generator_closed
+        try:
+            prefetch_started.set()
+            await anyio.sleep_forever()
+            yield b"never"  # pragma: no cover
+        finally:
+            generator_closed = True
+
+    def decide(first_item: Any) -> tuple[int, None]:  # pragma: no cover
+        pytest.fail("The decider should not be called after a disconnect")
+
+    async def receive() -> Message:
+        await prefetch_started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    app = StreamingResponse.prefetch_first(stream(), decide)
+    with anyio.fail_after(5):
+        await app({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+    assert sent == []
+    assert generator_closed
+
+
+@pytest.mark.anyio
+async def test_streaming_response_prefetch_first_error_propagates() -> None:
+    sent: list[Message] = []
+    error = RuntimeError("credentials expired")
+
+    async def stream() -> AsyncIterator[bytes]:
+        raise error
+        yield  # pragma: no cover
+
+    def decide(first_item: Any) -> tuple[int, None]:  # pragma: no cover
+        pytest.fail("The decider should not be called when prefetching fails")
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    app = StreamingResponse.prefetch_first(stream(), decide)
+    with anyio.fail_after(5), pytest.raises(RuntimeError) as exc_info:
+        await app({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+    assert exc_info.value is error
+    assert sent == []
+
+
+@pytest.mark.anyio
+async def test_streaming_response_prefetch_first_error_after_start() -> None:
+    sent: list[Message] = []
+    error = RuntimeError("upstream failed mid-stream")
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"first"
+        raise error
+
+    def decide(first_item: Any) -> tuple[int, None]:
+        assert first_item == b"first"
+        return 200, None
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError  # pragma: no cover
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    app = StreamingResponse.prefetch_first(stream(), decide)
+    with anyio.fail_after(5), pytest.raises(RuntimeError) as exc_info:
+        await app({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+    assert exc_info.value is error
+    assert sent == [
+        {"type": "http.response.start", "status": 200, "headers": []},
+        {"type": "http.response.body", "body": b"first", "more_body": True},
+    ]
+
+
 def test_response_headers(test_client_factory: TestClientFactory) -> None:
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         headers = {"x-header-1": "123", "x-header-2": "456"}

@@ -222,6 +222,15 @@ Content = str | bytes | memoryview
 SyncContentStream = Iterable[Content]
 AsyncContentStream = AsyncIterable[Content]
 ContentStream = AsyncContentStream | SyncContentStream
+PrefetchDecider = Callable[[Content | None], tuple[int, Mapping[str, str] | None]]
+
+_NO_FIRST_ITEM: Any = object()
+
+
+async def _chain_first_item(first_item: Content, rest: AsyncContentStream) -> AsyncIterator[Content]:
+    yield first_item
+    async for chunk in rest:
+        yield chunk
 
 
 class StreamingResponse(Response):
@@ -243,6 +252,27 @@ class StreamingResponse(Response):
         self.media_type = self.media_type if media_type is None else media_type
         self.background = background
         self.init_headers(headers)
+        self._prefetch_decide: PrefetchDecider | None = None
+
+    @classmethod
+    def prefetch_first(
+        cls,
+        content: ContentStream,
+        decide: PrefetchDecider,
+        media_type: str | None = None,
+        background: BackgroundTask | None = None,
+    ) -> StreamingResponse:
+        """Create a response that prefetches the first item before choosing a status and headers.
+
+        The first item is pulled from the content stream before the response starts, and
+        'decide' is called with that item (or None when the stream is empty) to produce the
+        (status_code, headers) pair. Errors raised while prefetching propagate before the
+        response starts, so exception middleware can handle them as usual. If the client
+        disconnects while prefetching, the prefetch is cancelled and the generator is closed.
+        """
+        response = cls(content, media_type=media_type, background=background)
+        response._prefetch_decide = decide
+        return response
 
     async def listen_for_disconnect(self, receive: Receive) -> None:
         while True:
@@ -251,6 +281,10 @@ class StreamingResponse(Response):
                 break
 
     async def stream_response(self, send: Send) -> None:
+        if self._prefetch_decide is not None:
+            await self._stream_response_with_prefetch(send)
+            return
+
         await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
         async for chunk in self.body_iterator:
             if isinstance(chunk, memoryview):
@@ -260,6 +294,36 @@ class StreamingResponse(Response):
             await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
         await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def _stream_response_with_prefetch(self, send: Send) -> None:
+        assert self._prefetch_decide is not None
+        iterator = self.body_iterator.__aiter__()
+        try:
+            try:
+                first_item: Any = await iterator.__anext__()
+            except StopAsyncIteration:
+                first_item = _NO_FIRST_ITEM
+            self.status_code, headers = self._prefetch_decide(None if first_item is _NO_FIRST_ITEM else first_item)
+            self.init_headers(headers)
+            if first_item is _NO_FIRST_ITEM:
+                stream: AsyncContentStream = iterator
+            else:
+                stream = _chain_first_item(first_item, iterator)
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            async for chunk in stream:
+                if isinstance(chunk, memoryview):
+                    chunk = chunk.cast("B") if chunk.c_contiguous else chunk.tobytes()
+                elif not isinstance(chunk, bytes):
+                    chunk = chunk.encode(self.charset)
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                # Closing must finish even when the streaming is cancelled.
+                with anyio.CancelScope(shield=True):
+                    await aclose()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
