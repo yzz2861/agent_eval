@@ -1120,6 +1120,17 @@ coffee.
 
     r = requests.get('https://github.com', timeout=None)
 
+Use ``deadline`` to set an overall wall-clock budget for the complete
+operation, including connection attempts, waiting for response headers,
+redirects, and streamed response reads::
+
+    r = requests.get('https://github.com', stream=True, deadline=0.3)
+
+The remaining deadline is recalculated before each network and streaming read.
+Unlike ``timeout``, it is not restarted for each redirect. If the deadline is
+exhausted, Requests raises :class:`requests.exceptions.DeadlineExceeded` with
+the current URL and processing stage.
+
 .. note:: The connect timeout applies to each connection attempt to an IP address.
           If multiple addresses exist for a domain name, the underlying ``urllib3`` will
           try each address sequentially until one successfully connects.

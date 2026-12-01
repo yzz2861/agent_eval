@@ -30,6 +30,7 @@ from requests.compat import (
     urlparse,
 )
 from requests.cookies import cookiejar_from_dict, morsel_to_cookie
+from requests.deadline import DeadlineContext, DeadlineExceeded
 from requests.exceptions import (
     ChunkedEncodingError,
     ConnectionError,
@@ -1524,6 +1525,41 @@ class TestRequests:
         with pytest.raises(TypeError):
             chunks = r.iter_content("1024")
 
+    def test_partial_iter_content_close_releases_response(self):
+        class ReleasableBytesIO(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.released = False
+
+            def stream(self, chunk_size, decode_content=True):
+                data = self.getvalue()
+                for offset in range(0, len(data), chunk_size):
+                    yield data[offset : offset + chunk_size]
+
+            def release_conn(self):
+                self.released = True
+
+        response = requests.Response()
+        response.raw = ReleasableBytesIO(b"the content")
+        chunks = response.iter_content(4)
+
+        assert next(chunks) == b"the "
+        response.close()
+
+        assert response.raw.closed
+        assert response.raw.released
+
+        response = requests.Response()
+        response.raw = ReleasableBytesIO(b"the content")
+
+        def failing_close():
+            raise OSError("close failed")
+
+        response.raw.close = failing_close
+        with pytest.raises(OSError):
+            response.close()
+        assert response.raw.released
+
     @pytest.mark.parametrize(
         "exception, args, expected",
         (
@@ -2534,6 +2570,172 @@ class TestMorselToCookieMaxAge:
 
 
 class TestTimeout:
+    @pytest.mark.parametrize("deadline", (0, -1, True, "soon"))
+    def test_invalid_deadline(self, deadline):
+        with pytest.raises((ValueError, TypeError)):
+            requests.get("http://example.test", deadline=deadline)
+
+    def test_deadline_context_is_retained_when_adapter_changes(self):
+        class FakeAdapter:
+            def __init__(self, url):
+                self.url = url
+                self.received_deadline = None
+
+            def send(self, request, deadline=None, **kwargs):
+                self.received_deadline = deadline
+                response = requests.Response()
+                response.request = request
+                response.url = request.url
+                response.raw = io.BytesIO(b"")
+                response._deadline = deadline
+                return response
+
+            def close(self):
+                pass
+
+        session = requests.Session()
+        first_adapter = FakeAdapter("http://first.test")
+        second_adapter = FakeAdapter("http://second.test")
+        session.mount("http://first.test", first_adapter)
+        session.mount("http://second.test", second_adapter)
+        prepared = requests.Request("GET", "http://first.test").prepare()
+        context = DeadlineContext(deadline=1.0, started_at=0.0, clock=lambda: 0.0)
+
+        session.send(prepared, deadline=context)
+
+        redirected = requests.Request("GET", "http://second.test").prepare()
+        session.send(redirected, deadline=context)
+
+        assert first_adapter.received_deadline is context
+        assert second_adapter.received_deadline is context
+
+    def test_deadline_covers_redirects_and_streamed_reads(self):
+        class FakeClock:
+            def __init__(self):
+                self.now = 0.0
+
+            def __call__(self):
+                return self.now
+
+            def advance(self, seconds):
+                self.now += seconds
+
+        class FakeConnection:
+            def __init__(self):
+                self.timeout = None
+                self.closed = False
+
+        class FakeRaw:
+            def __init__(self, clock, chunks, connection):
+                self.clock = clock
+                self.chunks = list(chunks)
+                self.connection = connection
+                self.closed = False
+                self.released = False
+
+            def stream(self, chunk_size, decode_content=True):
+                for chunk in self.chunks:
+                    self.clock.advance(0.04)
+                    yield chunk
+
+            def read(self, decode_content=False):
+                return b""
+
+            def close(self):
+                self.closed = True
+
+            def release_conn(self):
+                self.released = True
+
+        class FakeAdapter:
+            def __init__(self, clock):
+                self.clock = clock
+                self.calls = []
+
+            def send(self, request, timeout=None, deadline=None, **kwargs):
+                self.calls.append(
+                    {
+                        "url": request.url,
+                        "timeout": timeout,
+                        "deadline": deadline,
+                    }
+                )
+                assert deadline is not None
+                deadline.begin_stage(request.url, "awaiting response")
+                self.clock.advance(0.07)
+
+                response = requests.Response()
+                response.request = request
+                response.url = request.url
+                response.connection = self
+                response._deadline = deadline
+
+                if request.url.startswith("https://"):
+                    response.raw = FakeRaw(
+                        self.clock,
+                        [b"first", b"second", b"third"],
+                        FakeConnection(),
+                    )
+                else:
+                    response.status_code = 302
+                    location = (
+                        "https://example.test/final"
+                        if request.url.endswith("/next")
+                        else request.url + "/next"
+                    )
+                    response.headers = CaseInsensitiveDict({"Location": location})
+                    response.raw = FakeRaw(self.clock, [], FakeConnection())
+
+                return response
+
+            def close(self):
+                pass
+
+        clock = FakeClock()
+        http_adapter = FakeAdapter(clock)
+        https_adapter = FakeAdapter(clock)
+        session = requests.Session()
+        session.mount("http://", http_adapter)
+        session.mount("https://", https_adapter)
+        prepared = requests.Request("GET", "http://example.test/start").prepare()
+
+        response = session.send(
+            prepared,
+            stream=True,
+            timeout=10,
+            deadline=DeadlineContext(
+                deadline=0.3,
+                started_at=0.0,
+                current_url=prepared.url,
+                clock=clock,
+            ),
+        )
+
+        chunks = response.iter_content()
+        assert next(chunks) == b"first"
+        assert next(chunks) == b"second"
+
+        with pytest.raises(DeadlineExceeded) as exc_info:
+            next(chunks)
+
+        assert "https://example.test/final" in str(exc_info.value)
+        assert "streaming response body" in str(exc_info.value)
+        assert exc_info.value.response is response
+        assert exc_info.value.request is response.request
+        assert response.raw.closed
+        assert response.raw.released
+        assert len(http_adapter.calls) == 2
+        assert len(https_adapter.calls) == 1
+        calls = http_adapter.calls + https_adapter.calls
+        assert all(call["timeout"] == 10 for call in calls)
+        assert all(isinstance(call["deadline"], DeadlineContext) for call in calls)
+        assert [call["url"] for call in calls] == [
+            "http://example.test/start",
+            "http://example.test/start/next",
+            "https://example.test/final",
+        ]
+        assert https_adapter.calls[0]["deadline"] is http_adapter.calls[0]["deadline"]
+
     def test_stream_timeout(self, httpbin):
         try:
             requests.get(httpbin("delay/10"), timeout=2.0)

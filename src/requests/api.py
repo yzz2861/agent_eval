@@ -45,6 +45,9 @@ def request(
         before giving up, as a float, or a :ref:`(connect timeout, read
         timeout) <timeouts>` tuple.
     :type timeout: float or tuple
+    :param deadline: (optional) Total wall-clock budget, in seconds, including
+        connection time, redirects, response waiting, and streamed reads.
+    :type deadline: float
     :param allow_redirects: (optional) Boolean. Enable/disable GET/OPTIONS/POST/PUT/PATCH/DELETE/HEAD redirection. Defaults to ``True``.
     :type allow_redirects: bool
     :param proxies: (optional) Dictionary mapping protocol to the URL of the proxy.

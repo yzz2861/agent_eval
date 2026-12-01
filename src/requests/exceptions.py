@@ -99,6 +99,10 @@ class ReadTimeout(Timeout):
     """The server did not send any data in the allotted amount of time."""
 
 
+class DeadlineExceeded(Timeout):
+    """The overall wall-clock deadline for a complete request was exceeded."""
+
+
 class URLRequired(RequestException):
     """A valid URL is required to make a request."""
 

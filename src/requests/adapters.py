@@ -36,6 +36,7 @@ from urllib3.util.retry import Retry
 from .auth import _basic_auth_str
 from .compat import basestring, urlparse
 from .cookies import extract_cookies_to_jar
+from .deadline import DeadlineContext, DeadlineExceeded
 from .exceptions import (
     ConnectionError,
     ConnectTimeout,
@@ -130,6 +131,7 @@ class BaseAdapter:
         request: PreparedRequest,
         stream: bool = False,
         timeout: _t.TimeoutType = None,
+        deadline: DeadlineContext | None = None,
         verify: _t.VerifyType = True,
         cert: _t.CertType = None,
         proxies: dict[str, str] | None = None,
@@ -142,6 +144,7 @@ class BaseAdapter:
             data before giving up, as a float, or a :ref:`(connect timeout,
             read timeout) <timeouts>` tuple.
         :type timeout: float or tuple
+        :param deadline: (optional) Shared wall-clock deadline context.
         :param verify: (optional) Either a boolean, in which case it controls whether we verify
             the server's TLS certificate, or a string, in which case it must be a path
             to a CA bundle to use
@@ -636,6 +639,7 @@ class HTTPAdapter(BaseAdapter):
         request: PreparedRequest,
         stream: bool = False,
         timeout: _t.TimeoutType = None,
+        deadline: DeadlineContext | None = None,
         verify: _t.VerifyType = True,
         cert: _t.CertType = None,
         proxies: dict[str, str] | None = None,
@@ -648,6 +652,7 @@ class HTTPAdapter(BaseAdapter):
             data before giving up, as a float, or a :ref:`(connect timeout,
             read timeout) <timeouts>` tuple.
         :type timeout: float or tuple or urllib3 Timeout object
+        :param deadline: (optional) Shared wall-clock deadline context.
         :param verify: (optional) Either a boolean, in which case it controls whether
             we verify the server's TLS certificate, or a string, in which case it
             must be a path to a CA bundle to use
@@ -657,6 +662,9 @@ class HTTPAdapter(BaseAdapter):
         """
 
         assert _is_prepared(request)
+
+        if deadline is not None:
+            deadline.begin_stage(request.url, "establishing connection")
 
         try:
             conn = self.get_connection_with_tls_context(
@@ -681,16 +689,31 @@ class HTTPAdapter(BaseAdapter):
         if isinstance(timeout, tuple):
             try:
                 connect, read = timeout
-                resolved_timeout = TimeoutSauce(connect=connect, read=read)
+                timeout_kwargs = {"connect": connect, "read": read}
             except ValueError:
                 raise ValueError(
                     f"Invalid timeout {timeout}. Pass a (connect, read) timeout tuple, "
                     f"or a single float to set both timeouts to the same value."
                 )
         elif isinstance(timeout, TimeoutSauce):
-            resolved_timeout = timeout
+            timeout_kwargs = {
+                "connect": TimeoutSauce.resolve_default_timeout(timeout._connect),
+                "read": TimeoutSauce.resolve_default_timeout(timeout._read),
+                "total": timeout.total,
+            }
         else:
-            resolved_timeout = TimeoutSauce(connect=timeout, read=timeout)
+            timeout_kwargs = {"connect": timeout, "read": timeout}
+
+        if deadline is not None:
+            remaining = deadline.remaining()
+            if remaining <= 0:
+                raise DeadlineExceeded(deadline.timeout_message(), request=request)
+            timeout_kwargs["total"] = remaining
+
+        resolved_timeout = TimeoutSauce(**timeout_kwargs)
+
+        if deadline is not None:
+            deadline.begin_stage(request.url, "awaiting response")
 
         try:
             resp = conn.urlopen(
@@ -714,6 +737,10 @@ class HTTPAdapter(BaseAdapter):
             if isinstance(e.reason, ConnectTimeoutError):
                 # TODO: Remove this in 3.0.0: see #2811
                 if not isinstance(e.reason, NewConnectionError):
+                    if deadline is not None and deadline.remaining() <= 0:
+                        raise DeadlineExceeded(
+                            deadline.timeout_message(), request=request
+                        ) from e
                     raise ConnectTimeout(e, request=request)
 
             if isinstance(e.reason, ResponseError):
@@ -739,10 +766,17 @@ class HTTPAdapter(BaseAdapter):
                 # This branch is for urllib3 versions earlier than v1.22
                 raise SSLError(e, request=request)
             elif isinstance(e, ReadTimeoutError):
+                if deadline is not None and deadline.remaining() <= 0:
+                    raise DeadlineExceeded(
+                        deadline.timeout_message(), request=request
+                    ) from e
                 raise ReadTimeout(e, request=request)
             elif isinstance(e, _InvalidHeader):
                 raise InvalidHeader(e, request=request)
             else:
                 raise
 
-        return self.build_response(request, resp)
+        response = self.build_response(request, resp)
+        if deadline is not None:
+            response._deadline = deadline
+        return response

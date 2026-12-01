@@ -138,6 +138,7 @@ if TYPE_CHECKING:
     )
 
     TimeoutType: TypeAlias = float | tuple[float | None, float | None] | None
+    DeadlineType: TypeAlias = float | None
     ProxiesType: TypeAlias = MutableMapping[str, str]
     HooksType: TypeAlias = dict[str, list[HookType]] | None
     VerifyType: TypeAlias = bool | str
@@ -155,6 +156,7 @@ if TYPE_CHECKING:
     # TypedDicts for Unpack kwargs (PEP 692)
 
     class BaseRequestKwargs(TypedDict, total=False):
+        deadline: DeadlineType
         headers: HeadersType
         cookies: RequestsCookieJar | CookieJar | dict[str, str] | None
         files: FilesType

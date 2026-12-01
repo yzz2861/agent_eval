@@ -172,6 +172,7 @@ from .api import delete, get, head, options, patch, post, put, request
 from .exceptions import (
     ConnectionError,
     ConnectTimeout,
+    DeadlineExceeded,
     FileModeWarning,
     HTTPError,
     JSONDecodeError,
@@ -188,6 +189,7 @@ from .status_codes import codes
 __all__ = (
     "ConnectionError",
     "ConnectTimeout",
+    "DeadlineExceeded",
     "HTTPError",
     "JSONDecodeError",
     "PreparedRequest",

@@ -54,10 +54,12 @@ from .cookies import (
     cookiejar_from_dict,
     get_cookie_header,
 )
+from .deadline import DeadlineContext
 from .exceptions import (
     ChunkedEncodingError,
     ConnectionError,
     ContentDecodingError,
+    DeadlineExceeded,
     HTTPError,
     InvalidJSONError,
     InvalidURL,
@@ -89,6 +91,7 @@ if TYPE_CHECKING:
 
     from .adapters import HTTPAdapter
     from .cookies import RequestsCookieJar
+    from .deadline import DeadlineContext
 
 #: The set of HTTP status codes that indicate an automatically
 #: processable redirect.
@@ -737,6 +740,7 @@ class Response:
     _content: bytes | Literal[False] | None
     _content_consumed: bool
     _next: PreparedRequest | None
+    _deadline: DeadlineContext | None
     status_code: int
     headers: CaseInsensitiveDict[str]
     raw: Any
@@ -766,6 +770,7 @@ class Response:
         self._content = False
         self._content_consumed = False
         self._next = None
+        self._deadline: DeadlineContext | None = None
 
         #: Integer Code of responded HTTP Status, e.g. 404 or 200.
         self.status_code = None  # type: ignore[assignment]
@@ -933,27 +938,60 @@ class Response:
         """
 
         def generate() -> Generator[bytes, None, None]:
-            # Special case for urllib3.
-            if hasattr(self.raw, "stream"):
-                try:
-                    yield from self.raw.stream(chunk_size, decode_content=True)
-                except ProtocolError as e:
-                    raise ChunkedEncodingError(e)
-                except DecodeError as e:
-                    raise ContentDecodingError(e)
-                except ReadTimeoutError as e:
-                    raise ConnectionError(e)
-                except SSLError as e:
-                    raise RequestsSSLError(e)
-            else:
-                # Standard file-like object.
-                while True:
-                    chunk = self.raw.read(chunk_size)
-                    if not chunk:
-                        break
-                    yield chunk
+            try:
+                # Special case for urllib3.
+                if hasattr(self.raw, "stream"):
+                    try:
+                        if self._deadline is None:
+                            yield from self.raw.stream(chunk_size, decode_content=True)
+                        else:
+                            with self._deadline.stream_stage(self.url):
+                                stream = self.raw.stream(
+                                    chunk_size, decode_content=True
+                                )
+                                while True:
+                                    self._apply_deadline_to_connection()
+                                    try:
+                                        chunk = next(stream)
+                                    except StopIteration:
+                                        break
+                                    self._raise_if_deadline_expired()
+                                    yield chunk
+                    except ProtocolError as e:
+                        raise ChunkedEncodingError(e)
+                    except DecodeError as e:
+                        raise ContentDecodingError(e)
+                    except ReadTimeoutError as e:
+                        if (
+                            self._deadline is not None
+                            and self._deadline.remaining() <= 0
+                        ):
+                            raise DeadlineExceeded(
+                                self._deadline.timeout_message(),
+                                request=self.request,
+                                response=self,
+                            ) from e
+                        raise ConnectionError(e)
+                    except SSLError as e:
+                        raise RequestsSSLError(e)
+                else:
+                    # Standard file-like object.
+                    while True:
+                        if self._deadline is not None:
+                            self._deadline.begin_stage(
+                                self.url, "streaming response body"
+                            )
+                        chunk = self.raw.read(chunk_size)
+                        if not chunk:
+                            break
+                        if self._deadline is not None:
+                            self._raise_if_deadline_expired()
+                        yield chunk
 
-            self._content_consumed = True
+                self._content_consumed = True
+            except BaseException:
+                self.close()
+                raise
 
         if self._content_consumed and isinstance(self._content, bool):
             raise StreamConsumedError()
@@ -975,6 +1013,23 @@ class Response:
             chunks = stream_decode_response_unicode(chunks, self)
 
         return chunks
+
+    def _apply_deadline_to_connection(self) -> None:
+        if self._deadline is None:
+            return
+
+        self._deadline.raise_if_expired()
+        connection = getattr(self.raw, "connection", None)
+        if connection is not None and hasattr(connection, "timeout"):
+            connection.timeout = self._deadline.remaining()
+
+    def _raise_if_deadline_expired(self) -> None:
+        if self._deadline is not None and self._deadline.remaining() <= 0:
+            raise DeadlineExceeded(
+                self._deadline.timeout_message(),
+                request=self.request,
+                response=self,
+            )
 
     @overload
     def iter_lines(
@@ -1176,9 +1231,13 @@ class Response:
 
         *Note: Should not normally need to be called explicitly.*
         """
-        if not self._content_consumed:
-            self.raw.close()
+        if self.raw is None:
+            return
 
-        release_conn = getattr(self.raw, "release_conn", None)
-        if release_conn is not None:
-            release_conn()
+        try:
+            if not self._content_consumed:
+                self.raw.close()
+        finally:
+            release_conn = getattr(self.raw, "release_conn", None)
+            if release_conn is not None:
+                release_conn()

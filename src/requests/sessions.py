@@ -27,6 +27,7 @@ from .cookies import (
     extract_cookies_to_jar,
     merge_cookies,
 )
+from .deadline import DeadlineContext
 from .exceptions import (
     ChunkedEncodingError,
     ContentDecodingError,
@@ -193,6 +194,7 @@ class SessionRedirectMixin:
         cert: _t.CertType = None,
         proxies: dict[str, str] | None = None,
         yield_requests: bool = False,
+        deadline: DeadlineContext | None = None,
         **adapter_kwargs: Any,
     ) -> Generator[Response, None, None]:
         """Receives a Response. Returns a generator of Responses or Requests."""
@@ -202,6 +204,9 @@ class SessionRedirectMixin:
         url = self.get_redirect_target(resp)
         previous_fragment = urlparse(req.url).fragment
         while url:
+            if deadline is not None:
+                deadline.begin_stage(url, "preparing redirect")
+
             prepared_request = req.copy()
 
             # Update history and keep track of redirects.
@@ -211,7 +216,11 @@ class SessionRedirectMixin:
             try:
                 resp.content  # Consume socket so it can be released
             except (ChunkedEncodingError, ContentDecodingError, RuntimeError):
-                resp.raw.read(decode_content=False)
+                try:
+                    resp.raw.read(decode_content=False)
+                except BaseException:
+                    pass
+                resp.close()
 
             if len(resp.history) >= self.max_redirects:
                 raise TooManyRedirects(
@@ -289,6 +298,10 @@ class SessionRedirectMixin:
             if yield_requests:
                 yield req  # type: ignore[misc]  # Internal use only, returns PreparedRequest
             else:
+                if deadline is not None:
+                    deadline.begin_stage(
+                        prepared_request.url, "awaiting redirect response"
+                    )
                 resp = self.send(
                     req,
                     stream=stream,
@@ -297,6 +310,7 @@ class SessionRedirectMixin:
                     cert=cert,
                     proxies=proxies,
                     allow_redirects=False,
+                    deadline=deadline,
                     **adapter_kwargs,
                 )
 
@@ -565,6 +579,7 @@ class Session(SessionRedirectMixin):
         files: _t.FilesType = None,
         auth: _t.AuthType = None,
         timeout: _t.TimeoutType = None,
+        deadline: _t.DeadlineType = None,
         allow_redirects: bool = True,
         proxies: dict[str, str] | None = None,
         hooks: _t.HooksInputType | None = None,
@@ -596,6 +611,9 @@ class Session(SessionRedirectMixin):
             data before giving up, as a float, or a :ref:`(connect timeout,
             read timeout) <timeouts>` tuple.
         :type timeout: float or tuple
+        :param deadline: (optional) Total wall-clock budget for the complete
+            request, including redirects and streamed content, in seconds.
+        :type deadline: float
         :param allow_redirects: (optional) Set to True by default.
         :type allow_redirects: bool
         :param proxies: (optional) Dictionary mapping protocol or protocol and
@@ -646,6 +664,7 @@ class Session(SessionRedirectMixin):
         send_kwargs = {
             "timeout": timeout,
             "allow_redirects": allow_redirects,
+            "deadline": deadline,
         }
         send_kwargs.update(settings)
         resp = self.send(prep, **send_kwargs)
@@ -773,6 +792,32 @@ class Session(SessionRedirectMixin):
         allow_redirects = kwargs.pop("allow_redirects", True)
         stream = kwargs.get("stream")
         hooks = request.hooks
+        deadline_value = kwargs.pop("deadline", None)
+
+        if isinstance(deadline_value, DeadlineContext):
+            deadline = deadline_value
+        elif deadline_value is not None:
+            if isinstance(deadline_value, bool) or not isinstance(
+                deadline_value, (int, float)
+            ):
+                raise TypeError(
+                    "Deadline must be an int, float, or None, not "
+                    f"{type(deadline_value).__name__}."
+                )
+            if deadline_value <= 0:
+                raise ValueError("Deadline must be greater than zero.")
+            deadline = DeadlineContext(
+                deadline=deadline_value,
+                started_at=preferred_clock(),
+                current_url=request.url,
+                clock=preferred_clock,
+            )
+        else:
+            deadline = None
+
+        if deadline is not None:
+            deadline.begin_stage(request.url, "sending request")
+            kwargs["deadline"] = deadline
 
         # Get the appropriate adapter to use
         adapter = self.get_adapter(url=request.url)
@@ -782,6 +827,7 @@ class Session(SessionRedirectMixin):
 
         # Send the request
         r = adapter.send(request, **kwargs)
+        kwargs.pop("deadline", None)
 
         # Total elapsed time of the request (approximately)
         elapsed = preferred_clock() - start
@@ -801,7 +847,7 @@ class Session(SessionRedirectMixin):
         # Resolve redirects if allowed.
         if allow_redirects:
             # Redirect resolving generator.
-            gen = self.resolve_redirects(r, request, **kwargs)
+            gen = self.resolve_redirects(r, request, deadline=deadline, **kwargs)
             history = [resp for resp in gen]
         else:
             history = []
@@ -818,13 +864,23 @@ class Session(SessionRedirectMixin):
         if not allow_redirects:
             try:
                 r._next = next(  # type: ignore[assignment]  # yield_requests=True returns PreparedRequest
-                    self.resolve_redirects(r, request, yield_requests=True, **kwargs)
+                    self.resolve_redirects(
+                        r,
+                        request,
+                        yield_requests=True,
+                        deadline=deadline,
+                        **kwargs,
+                    )
                 )
             except StopIteration:
                 pass
 
         if not stream:
-            r.content
+            try:
+                r.content
+            except BaseException:
+                r.close()
+                raise
 
         return r
 
