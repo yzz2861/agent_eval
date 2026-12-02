@@ -6,6 +6,13 @@ from .ctx import after_this_request as after_this_request
 from .ctx import copy_current_request_context as copy_current_request_context
 from .ctx import has_app_context as has_app_context
 from .ctx import has_request_context as has_request_context
+from .dispatch import ContentTypeDispatcher as ContentTypeDispatcher
+from .dispatch import DispatchError as DispatchError
+from .dispatch import DispatchRule as DispatchRule
+from .dispatch import DispatchStage as DispatchStage
+from .dispatch import RequestBodyDispatcher as RequestBodyDispatcher
+from .dispatch import RequestDispatcher as RequestDispatcher
+from .dispatch import sample_request_body as sample_request_body
 from .globals import current_app as current_app
 from .globals import g as g
 from .globals import request as request

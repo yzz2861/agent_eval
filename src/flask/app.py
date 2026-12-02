@@ -30,6 +30,8 @@ from werkzeug.wrappers import Response as BaseResponse
 from . import cli
 from . import typing as ft
 from .ctx import AppContext
+from .dispatch import DispatchRule
+from .dispatch import RequestDispatcher
 from .globals import _cv_app
 from .globals import app_ctx
 from .globals import g
@@ -41,6 +43,7 @@ from .helpers import get_flashed_messages
 from .helpers import get_load_dotenv
 from .helpers import send_from_directory
 from .sansio.app import App
+from .sansio.scaffold import _endpoint_from_view_func
 from .sessions import SecureCookieSessionInterface
 from .sessions import SessionInterface
 from .signals import appcontext_tearing_down
@@ -331,6 +334,10 @@ class Flask(App):
             root_path=root_path,
         )
 
+        #: Dispatchers for URL rules that select a handler from the request
+        #: body. Multiple rules with the same URL share one dispatcher.
+        self._request_dispatchers: dict[tuple[t.Any, ...], RequestDispatcher] = {}
+
         #: The Click command group for registering CLI commands for this
         #: object. The commands are available from the ``flask`` command
         #: once the application has been discovered and blueprints have
@@ -359,6 +366,110 @@ class Flask(App):
                 host=static_host,
                 view_func=lambda **kw: self_ref().send_static_file(**kw),  # type: ignore
             )
+
+    def add_url_rule(
+        self,
+        rule: str,
+        endpoint: str | None = None,
+        view_func: ft.RouteCallable | None = None,
+        provide_automatic_options: bool | None = None,
+        **options: t.Any,
+    ) -> None:
+        """Register a URL rule, optionally dispatching by request body.
+
+        In addition to the normal URL rule options, ``content_type`` (or
+        ``content_types``), ``form_fields``, and ``file_fields`` may be set.
+        Rules with the same URL share one dispatcher. A handler is selected
+        only when the request method, media type, and required body fields all
+        match.
+
+        This is useful when an endpoint keeps one URL while different client
+        generations send different body formats.
+        """
+        dispatch_options = options.pop("dispatch", None)
+
+        if isinstance(dispatch_options, dict):
+            for name, value in dispatch_options.items():
+                options.setdefault(name, value)
+
+        content_type = options.pop(
+            "content_type", options.pop("media_type", options.pop("mimetype", None))
+        )
+        content_types = options.pop("content_types", None)
+        form_fields = options.pop(
+            "form_fields",
+            options.pop(
+                "required_form_fields",
+                options.pop("required_fields", options.pop("fields", None)),
+            ),
+        )
+        file_fields = options.pop(
+            "file_fields",
+            options.pop(
+                "required_file_fields",
+                options.pop("required_files", options.pop("files", None)),
+            ),
+        )
+
+        if (
+            content_type is None
+            and content_types is None
+            and form_fields is None
+            and file_fields is None
+        ):
+            super().add_url_rule(
+                rule,
+                endpoint,
+                view_func,
+                provide_automatic_options=provide_automatic_options,
+                **options,
+            )
+            return
+
+        if view_func is None:
+            raise TypeError(
+                "A view_func is required when body dispatch options are used."
+            )
+
+        if endpoint is None:
+            endpoint = _endpoint_from_view_func(view_func)
+
+        methods = options.get("methods")
+        if methods is None:
+            methods = getattr(view_func, "methods", None) or ("GET",)
+
+        key = (
+            rule,
+            options.get("host"),
+            options.get("subdomain"),
+        )
+        dispatcher = self._request_dispatchers.get(key)
+
+        if dispatcher is None:
+            dispatcher = RequestDispatcher()
+            self._request_dispatchers[key] = dispatcher
+
+        dispatcher.rules.append(
+            DispatchRule.create(
+                view_func,
+                endpoint=endpoint,
+                methods=methods,
+                content_type=content_type,
+                content_types=content_types,
+                form_fields=form_fields,
+                file_fields=file_fields,
+            )
+        )
+
+        options["methods"] = methods
+
+        super().add_url_rule(
+            rule,
+            endpoint,
+            dispatcher,
+            provide_automatic_options=provide_automatic_options,
+            **options,
+        )
 
     def get_send_file_max_age(self, filename: str | None) -> int | None:
         """Used by :func:`send_file` to determine the ``max_age`` cache

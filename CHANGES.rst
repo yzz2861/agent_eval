@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add request body dispatch options to ``add_url_rule`` and blueprint
+    routes. Rules can select a handler by ``content_type``,
+    ``form_fields``, and ``file_fields``, while sharing one URL. The body is
+    sampled once, and unmatched requests report the failing stage through
+    ``DispatchError.stage``.
 
 
 Version 3.1.3

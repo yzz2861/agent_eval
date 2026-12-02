@@ -23,6 +23,53 @@ Blueprint Objects
    :members:
    :inherited-members:
 
+Request Body Dispatch
+---------------------
+
+Routes can share one URL while selecting a handler from the request body.
+Pass ``content_type`` and the required ``form_fields`` or ``file_fields`` to
+:meth:`~flask.Flask.add_url_rule`, or use the same options with a blueprint's
+``route`` decorator. Form values and uploaded files are matched separately,
+so a file part named ``photo`` will not satisfy a required form field named
+``photo``.
+
+.. code-block:: python
+
+    bp = Blueprint("rescue", __name__)
+
+    @bp.route(
+        "/upload",
+        methods=["POST"],
+        content_type="multipart/form-data",
+        form_fields=["device_id", "photo"],
+    )
+    def new_upload():
+        ...
+
+    @bp.route(
+        "/upload",
+        methods=["POST"],
+        content_type="multipart/form-data",
+        file_fields=["photo"],
+    )
+    def old_upload():
+        ...
+
+The body is sampled once per request. If no handler matches, a
+:class:`~flask.DispatchError` is raised with a ``stage`` attribute and the
+missing field names. The response is ``415`` for a Content-Type mismatch and
+``400`` for missing fields.
+
+.. autoclass:: RequestDispatcher
+    :members:
+
+.. autoclass:: DispatchRule
+    :members:
+
+.. autoclass:: DispatchError
+
+.. autoclass:: DispatchStage
+
 Incoming Request Data
 ---------------------
 
