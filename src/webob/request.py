@@ -823,6 +823,48 @@ class BaseRequest:
 
         return vars
 
+    def iter_form(
+        self,
+        *,
+        charset=None,
+        errors="strict",
+        chunk_size=8192,
+        spool_max_size=1024 * 1024,
+        spool_dir=None,
+        close_stream=True,
+    ):
+        """
+        Continuously consume the request body as an HTML form.
+
+        This is the streaming counterpart of :attr:`POST`.  It handles both
+        ``application/x-www-form-urlencoded`` (legacy devices) and
+        ``multipart/form-data`` (new devices) without buffering the whole
+        body, and yields :class:`webob.streamform.FormItem` instances in wire
+        order, preserving the relative order of repeated field names.
+
+        After each item is yielded the caller can persist it with
+        ``item.spool()`` (a disk-backed temporary file) or release it with
+        ``item.discard()``.  The returned reader is a one-shot iterator and
+        context manager; closing it before exhaustion -- including via the
+        context-manager protocol -- closes the borrowed ``wsgi.input``
+        stream when ``close_stream`` is true.
+        """
+        from webob.streamform import StreamFormReader
+
+        return StreamFormReader(
+            self.body_file_raw,
+            self.environ.get("CONTENT_TYPE", ""),
+            charset=charset or self.charset or "utf-8",
+            errors=errors,
+            chunk_size=chunk_size,
+            spool_max_size=spool_max_size,
+            spool_dir=spool_dir,
+            close_stream=close_stream,
+        )
+
+    # Descriptive alias for callers that prefer the stream_* naming.
+    stream_form = iter_form
+
     @property
     def GET(self):
         """

@@ -10,12 +10,16 @@ from webob.datetime_utils import (
 )
 from webob.request import BaseRequest, Request
 from webob.response import Response
+from webob.streamform import FormItem, StreamFormReader, iter_form
 from webob.util import html_escape
 
 __all__ = [
     "BaseRequest",
     "Request",
     "Response",
+    "FormItem",
+    "StreamFormReader",
+    "iter_form",
     "UTC",
     "day",
     "week",

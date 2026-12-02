@@ -65,6 +65,16 @@ Feature
   See https://github.com/Pylons/webob/pull/376 and
   https://github.com/Pylons/webob/pull/379
 
+- Add ``webob.streamform`` (with a ``webob.form`` alias module) providing a
+  continuous, pull-based form receiver: ``webob.iter_form`` /
+  ``webob.streamform.StreamFormReader`` and ``Request.iter_form``. It accepts
+  both ``application/x-www-form-urlencoded`` and ``multipart/form-data``
+  streams, yields one ``FormItem`` at a time while preserving the relative
+  order of repeated field names, lets the caller spool a completed item to a
+  temporary file (``FormItem.spool``) or discard it (``FormItem.discard``),
+  exposes the borrowed stream read position, and closes the borrowed stream
+  on early stop through ``close()`` or the context-manager protocol.
+
 Compatibility
 ~~~~~~~~~~~~~
 

@@ -1,0 +1,8 @@
+:mod:`webob.streamform` -- Streaming form reception
+======================================================================
+
+.. automodule:: webob.streamform
+   :members:
+   :undoc-members:
+
+The short :mod:`webob.form` module re-exports the same public API.
