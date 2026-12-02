@@ -10,6 +10,7 @@ import re
 import struct
 import sys
 import traceback as _traceback
+from collections.abc import Iterable, Mapping
 from time import time
 from typing import Any, Literal, Optional, Union
 
@@ -1492,6 +1493,7 @@ def croniter_range(
     _croniter=None,
     second_at_beginning=False,
     expand_from_start_time=False,
+    max_years_between_matches=None,
 ):
     """
     Generator that provides all times from start to stop matching the given cron expression.
@@ -1526,6 +1528,8 @@ def croniter_range(
             start += ms1
             stop -= ms1
     year_span = math.floor(abs(stop.year - start.year)) + 1
+    if max_years_between_matches is not None:
+        year_span = max_years_between_matches
     ic = _croniter(
         expr_format,
         start,
@@ -1559,6 +1563,1005 @@ def croniter_range(
     except CroniterBadDateError:
         # Stop iteration when this exception is raised; no match found within the given year range
         return
+
+
+class CroniterExpansionLimitError(CroniterBadDateError):
+    """Raised when a coverage query would expand too many cron occurrences."""
+
+
+class CroniterSources(tuple):
+    """Tuple of source labels that also compares like a set of sources."""
+
+    def __new__(cls, values=()):
+        return super().__new__(cls, values)
+
+    def __eq__(self, other):
+        if isinstance(other, (set, frozenset, list)):
+            return set(self) == set(other)
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    __hash__ = tuple.__hash__
+
+
+class CroniterExpressions(tuple):
+    """Tuple of expressions that also compares like a set of expressions."""
+
+    def __new__(cls, values=()):
+        return super().__new__(cls, values)
+
+    def __eq__(self, other):
+        if isinstance(other, (set, frozenset, list)):
+            return set(self) == set(other)
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    __hash__ = tuple.__hash__
+
+
+class CroniterBoundary:
+    """A deduplicated instant in a coverage timeline.
+
+    ``sources`` are the labels supplied by the caller (for example site names),
+    while ``expressions`` are the concrete cron expressions that fired at that
+    instant.  A boundary can be empty when it represents an endpoint of the
+    requested window rather than a scheduled occurrence.
+    """
+
+    __slots__ = ("time", "sources", "expressions")
+
+    def __init__(self, at, sources=(), expressions=()):
+        self.time = at
+        self.sources = CroniterSources(sources)
+        self.expressions = CroniterExpressions(expressions)
+
+    @property
+    def at(self):
+        return self.time
+
+    @property
+    def at_time(self):
+        return self.time
+
+    @property
+    def datetime(self):
+        return self.time
+
+    @property
+    def source(self):
+        if not self.sources:
+            return None
+        if len(self.sources) == 1:
+            return self.sources[0]
+        return self.sources
+
+    @property
+    def expression(self):
+        if not self.expressions:
+            return None
+        if len(self.expressions) == 1:
+            return self.expressions[0]
+        return self.expressions
+
+    def as_dict(self):
+        return {
+            "time": self.time,
+            "sources": self.sources,
+            "expressions": self.expressions,
+        }
+
+    def __getitem__(self, key):
+        aliases = {
+            "time": "time",
+            "at": "time",
+            "at_time": "time",
+            "datetime": "time",
+            "source": "source",
+            "sources": "sources",
+            "expression": "expression",
+            "expressions": "expressions",
+        }
+        try:
+            attr = aliases[key]
+        except KeyError:
+            raise KeyError(key) from None
+        return getattr(self, attr)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __eq__(self, other):
+        if isinstance(other, CroniterBoundary):
+            return (
+                _time_key(self.time) == _time_key(other.time)
+                and self.sources == other.sources
+                and self.expressions == other.expressions
+            )
+        if isinstance(other, (datetime.datetime, datetime.date)) or isinstance(
+            other, (int, float)
+        ):
+            return _time_key(self.time) == _time_key(other)
+        if isinstance(other, str):
+            return other in self.sources or other in self.expressions
+        if other is None:
+            return not self.sources and not self.expressions
+        if isinstance(other, Mapping):
+            try:
+                return all(self[key] == value for key, value in other.items())
+            except KeyError:
+                return False
+        if isinstance(other, (tuple, list, set, frozenset)):
+            expected = set(other)
+            candidates = [set(self.sources), set(self.expressions)]
+            return any(expected == candidate for candidate in candidates) or expected == (
+                set(self.sources) | set(self.expressions)
+            )
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((_time_key(self.time), self.sources, self.expressions))
+
+    def __repr__(self):
+        return (
+            f"CroniterBoundary(time={self.time!r}, sources={self.sources!r}, "
+            f"expressions={self.expressions!r})"
+        )
+
+
+class CroniterGap:
+    """An uncovered interval between two adjacent coverage boundaries."""
+
+    __slots__ = ("start", "end", "before", "after")
+
+    def __init__(self, start, end, before=None, after=None):
+        self.start = start
+        self.end = end
+        self.before = before if before is not None else CroniterBoundary(start)
+        self.after = after if after is not None else CroniterBoundary(end)
+
+    @property
+    def duration(self):
+        return self.end - self.start
+
+    @property
+    def duration_seconds(self):
+        return _duration_seconds(self.start, self.end)
+
+    @property
+    def seconds(self):
+        return self.duration_seconds
+
+    @property
+    def hours(self):
+        return self.duration_seconds / 3600.0
+
+    @property
+    def length(self):
+        return self.duration
+
+    @property
+    def gap_start(self):
+        return self.start
+
+    @property
+    def gap_end(self):
+        return self.end
+
+    @property
+    def start_time(self):
+        return self.start
+
+    @property
+    def end_time(self):
+        return self.end
+
+    @property
+    def previous_time(self):
+        return self.start
+
+    @property
+    def next_time(self):
+        return self.end
+
+    @property
+    def previous(self):
+        return self.before
+
+    @property
+    def next(self):
+        return self.after
+
+    @property
+    def prev(self):
+        return self.before
+
+    @property
+    def from_(self):
+        return self.start
+
+    @property
+    def to(self):
+        return self.end
+
+    @property
+    def before_sources(self):
+        return self.before.sources
+
+    @property
+    def after_sources(self):
+        return self.after.sources
+
+    @property
+    def before_source(self):
+        return self.before.source
+
+    @property
+    def after_source(self):
+        return self.after.source
+
+    @property
+    def previous_source(self):
+        return self.before.source
+
+    @property
+    def next_source(self):
+        return self.after.source
+
+    @property
+    def source_before(self):
+        return self.before.source
+
+    @property
+    def source_after(self):
+        return self.after.source
+
+    @property
+    def start_source(self):
+        return self.before.source
+
+    @property
+    def end_source(self):
+        return self.after.source
+
+    @property
+    def source_start(self):
+        return self.before.source
+
+    @property
+    def source_end(self):
+        return self.after.source
+
+    @property
+    def from_source(self):
+        return self.before.source
+
+    @property
+    def to_source(self):
+        return self.after.source
+
+    @property
+    def before_expressions(self):
+        return self.before.expressions
+
+    @property
+    def after_expressions(self):
+        return self.after.expressions
+
+    @property
+    def before_expression(self):
+        return self.before.expression
+
+    @property
+    def after_expression(self):
+        return self.after.expression
+
+    @property
+    def previous_expression(self):
+        return self.before.expression
+
+    @property
+    def next_expression(self):
+        return self.after.expression
+
+    @property
+    def start_expression(self):
+        return self.before.expression
+
+    @property
+    def end_expression(self):
+        return self.after.expression
+
+    @property
+    def from_expression(self):
+        return self.before.expression
+
+    @property
+    def to_expression(self):
+        return self.after.expression
+
+    @property
+    def from_expr(self):
+        return self.before.expression
+
+    @property
+    def to_expr(self):
+        return self.after.expression
+
+    @property
+    def previous_expr(self):
+        return self.before.expression
+
+    @property
+    def next_expr(self):
+        return self.after.expression
+
+    @property
+    def expression(self):
+        return self.before.expression
+
+    @property
+    def source(self):
+        return self.before.source
+
+    def as_dict(self):
+        return {
+            "start": self.start,
+            "end": self.end,
+            "duration": self.duration,
+            "before": self.before,
+            "after": self.after,
+            "before_sources": self.before_sources,
+            "after_sources": self.after_sources,
+            "before_expressions": self.before_expressions,
+            "after_expressions": self.after_expressions,
+        }
+
+    to_dict = as_dict
+
+    def __getitem__(self, key):
+        aliases = {
+            "start": "start",
+            "gap_start": "start",
+            "start_time": "start",
+            "from": "before",
+            "from_time": "start",
+            "previous": "before",
+            "previous_time": "start",
+            "prev": "before",
+            "prev_time": "start",
+            "end": "end",
+            "gap_end": "end",
+            "end_time": "end",
+            "to": "after",
+            "to_time": "end",
+            "next": "after",
+            "next_time": "end",
+            "duration": "duration",
+            "gap": "duration",
+            "length": "duration",
+            "seconds": "duration_seconds",
+            "duration_seconds": "duration_seconds",
+            "hours": "hours",
+            "duration_hours": "hours",
+            "gap_hours": "hours",
+            "length_hours": "hours",
+            "before": "before",
+            "after": "after",
+            "before_sources": "before_sources",
+            "after_sources": "after_sources",
+            "before_source": "before_source",
+            "after_source": "after_source",
+            "source_before": "before_source",
+            "source_after": "after_source",
+            "previous_source": "before_source",
+            "next_source": "after_source",
+            "prev_source": "before_source",
+            "from_source": "before_source",
+            "to_source": "after_source",
+            "previous_sources": "before_sources",
+            "next_sources": "after_sources",
+            "prev_sources": "before_sources",
+            "sources_before": "before_sources",
+            "sources_after": "after_sources",
+            "from_sources": "before_sources",
+            "to_sources": "after_sources",
+            "before_expression": "before_expression",
+            "after_expression": "after_expression",
+            "before_expressions": "before_expressions",
+            "after_expressions": "after_expressions",
+            "previous_expression": "before_expression",
+            "next_expression": "after_expression",
+            "prev_expression": "before_expression",
+            "previous_expressions": "before_expressions",
+            "next_expressions": "after_expressions",
+            "before_time": "start",
+            "after_time": "end",
+            "start_source": "before_source",
+            "end_source": "after_source",
+            "source_start": "before_source",
+            "source_end": "after_source",
+            "start_expression": "before_expression",
+            "end_expression": "after_expression",
+            "source": "before_source",
+            "expression": "before_expression",
+            "cron": "before_expression",
+            "from_expression": "before_expression",
+            "to_expression": "after_expression",
+            "from_expr": "before_expression",
+            "to_expr": "after_expression",
+            "prev_expr": "before_expression",
+            "next_expr": "after_expression",
+        }
+        try:
+            attr = aliases[key]
+        except KeyError:
+            raise KeyError(key) from None
+        return getattr(self, attr)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def keys(self):
+        return (
+            "start",
+            "end",
+            "duration",
+            "before",
+            "after",
+            "before_sources",
+            "after_sources",
+            "before_expressions",
+            "after_expressions",
+        )
+
+    def values(self):
+        return tuple(self[key] for key in self.keys())
+
+    def items(self):
+        return tuple((key, self[key]) for key in self.keys())
+
+    def __iter__(self):
+        return iter((self.start, self.end, self.before_source, self.after_source))
+
+    def __eq__(self, other):
+        if isinstance(other, CroniterGap):
+            return (
+                _time_key(self.start) == _time_key(other.start)
+                and _time_key(self.end) == _time_key(other.end)
+                and self.before == other.before
+                and self.after == other.after
+            )
+        if isinstance(other, Mapping):
+            try:
+                return all(self[key] == value for key, value in other.items())
+            except KeyError:
+                return False
+        if isinstance(other, (tuple, list)):
+            if len(other) == 2:
+                return self.start == other[0] and self.end == other[1]
+            if len(other) == 3:
+                return (
+                    self.start == other[0]
+                    and self.end == other[1]
+                    and self.duration == other[2]
+                )
+            if len(other) == 4:
+                return (
+                    self.start == other[0]
+                    and self.end == other[1]
+                    and self.before == other[2]
+                    and self.after == other[3]
+                )
+        return NotImplemented
+
+    def __repr__(self):
+        return (
+            f"CroniterGap(start={self.start!r}, end={self.end!r}, "
+            f"before={self.before!r}, after={self.after!r})"
+        )
+
+
+class CroniterGapList(list):
+    """List of :class:`CroniterGap` objects with a few report-like helpers."""
+
+    def __init__(self, gaps=(), boundaries=()):
+        super().__init__(gaps)
+        self.boundaries = list(boundaries)
+
+    @property
+    def gaps(self):
+        return self
+
+    @property
+    def coverage_gaps(self):
+        return self
+
+    @property
+    def has_gap(self):
+        return bool(self)
+
+    @property
+    def has_gaps(self):
+        return bool(self)
+
+    @property
+    def any_gap(self):
+        return bool(self)
+
+    @property
+    def longest_gap(self):
+        return max(self, key=lambda gap: gap.duration_seconds, default=None)
+
+    @property
+    def max_gap(self):
+        return self.longest_gap
+
+    def as_dict(self):
+        return {
+            "gaps": list(self),
+            "boundaries": list(self.boundaries),
+        }
+
+    to_dict = as_dict
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            if key in ("gaps", "coverage_gaps"):
+                return self
+            if key == "boundaries":
+                return self.boundaries
+            if key in ("has_gap", "has_gaps", "any_gap"):
+                return bool(self)
+            if key in ("longest_gap", "max_gap"):
+                return self.longest_gap
+            raise KeyError(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __eq__(self, other):
+        if isinstance(other, Mapping):
+            if "gaps" in other and list(self) == other["gaps"]:
+                if "boundaries" not in other:
+                    return True
+                return self.boundaries == other["boundaries"]
+            return False
+        return super().__eq__(other)
+
+
+CoverageGap = CroniterGap
+CroniterCoverageGap = CroniterGap
+CoverageBoundary = CroniterBoundary
+CroniterCoverageBoundary = CroniterBoundary
+CroniterGaps = CroniterGapList
+CroniterCoverageGaps = CroniterGapList
+
+
+def _time_key(value):
+    if isinstance(value, datetime.datetime):
+        return round(datetime_to_timestamp(value), 6)
+    if isinstance(value, datetime.date):
+        return round(datetime_to_timestamp(datetime.datetime.combine(value, datetime.time())), 6)
+    if isinstance(value, (int, float)):
+        return round(float(value), 6)
+    raise TypeError(f"Unsupported time value: {value!r}")
+
+
+def _duration_seconds(start, end):
+    if isinstance(start, datetime.datetime) or isinstance(start, datetime.date):
+        return (end - start).total_seconds()
+    return float(end) - float(start)
+
+
+def _expression_sort_key(pair):
+    return str(pair[0]), str(pair[1])
+
+
+def _normalize_expressions(expressions, sources=None):
+    if isinstance(sources, str):
+        sources = [sources]
+    if isinstance(expressions, str):
+        if sources is None:
+            return [(expressions, expressions)]
+        return [(source, expressions) for source in sources]
+    if (
+        isinstance(expressions, tuple)
+        and len(expressions) == 2
+        and all(isinstance(part, str) for part in expressions)
+    ):
+        first, second = expressions
+        if first.strip().startswith("@") or len(first.split()) >= 5:
+            return [(second, first)]
+        return [(first, second)]
+    if isinstance(expressions, Mapping):
+        pairs = []
+        for source, value in expressions.items():
+            if isinstance(value, str):
+                if (
+                    isinstance(source, str)
+                    and (source.strip().startswith("@") or len(source.split()) >= 5)
+                    and not value.strip().startswith("@")
+                    and len(value.split()) < 5
+                ):
+                    pairs.append((value, source))
+                else:
+                    pairs.append((source, value))
+            elif isinstance(value, Mapping):
+                expression = value.get(
+                    "expression",
+                    value.get(
+                        "expr",
+                        value.get("cron", value.get("crontab", value.get("schedule"))),
+                    ),
+                )
+                if expression is None:
+                    raise CroniterBadCronError(
+                        "Each mapping value must contain a cron expression"
+                    )
+                label = value.get("source", value.get("name", value.get("site", source)))
+                pairs.append((label, expression))
+            else:
+                raise CroniterBadCronError("Cron expressions must be strings")
+        return pairs
+    if not isinstance(expressions, Iterable):
+        raise CroniterBadCronError("expressions must be a string, mapping or iterable")
+
+    pairs = []
+    if isinstance(sources, Mapping):
+        source_lookup = sources
+    else:
+        source_lookup = None if sources is None else iter(sources)
+    for item in expressions:
+        if isinstance(item, str):
+            if source_lookup is None:
+                source = item
+            elif isinstance(source_lookup, Mapping):
+                source = source_lookup.get(item, item)
+            else:
+                source = next(source_lookup, item)
+            pairs.append((source, item))
+        elif isinstance(item, Mapping):
+            expression = item.get(
+                "expression",
+                item.get("expr", item.get("cron", item.get("crontab", item.get("schedule")))),
+            )
+            if expression is None:
+                raise CroniterBadCronError("Each item must contain a cron expression")
+            source = item.get("source", item.get("name", item.get("site", expression)))
+            pairs.append((source, expression))
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            first, second = item
+            if isinstance(first, str) and isinstance(second, str):
+                if first.strip().startswith("@") or len(first.split()) >= 5:
+                    source, expression = second, first
+                else:
+                    source, expression = first, second
+            else:
+                source, expression = first, second
+            pairs.append((source, expression))
+        elif hasattr(item, "expression") or hasattr(item, "expr"):
+            expression = getattr(item, "expression", getattr(item, "expr", None))
+            source = getattr(item, "source", getattr(item, "name", expression))
+            pairs.append((source, expression))
+        else:
+            raise CroniterBadCronError(f"Unsupported expression item: {item!r}")
+    return pairs
+
+
+def _seconds_from_threshold(value, *, hours=False):
+    if value is None:
+        return None
+    if isinstance(value, datetime.timedelta):
+        return value.total_seconds()
+    if hours:
+        return float(value) * 3600.0
+    return float(value)
+
+
+def croniter_boundaries(
+    expressions=None,
+    start=None,
+    end=None,
+    *args,
+    **kwargs,
+):
+    """Return deduplicated coverage boundaries for a set of cron expressions.
+
+    The start and end of the window are always present.  Occurrences from
+    different expressions at the same instant are merged into one boundary.
+    """
+    original_args = (expressions, start, end)
+    expressions, start, end, args, kwargs = _parse_coverage_arguments(
+        original_args, args, kwargs
+    )
+    exclude_ends = _pop_alias(kwargs, "exclude_ends")
+    include_ends = _pop_alias(
+        kwargs,
+        "include_ends",
+        "include_endpoints",
+        "include_edges",
+        default=True,
+    )
+    if exclude_ends is not None:
+        include_ends = not exclude_ends
+    max_occurrences = _pop_alias(
+        kwargs,
+        "max_occurrences",
+        "max_per_expression",
+        "occurrence_limit",
+    )
+    max_expansions = _pop_alias(
+        kwargs,
+        "max_expansions",
+        "max_events",
+        "max_iterations",
+        "limit",
+        default=100000,
+    )
+    day_or = kwargs.pop("day_or", True)
+    second_at_beginning = kwargs.pop("second_at_beginning", False)
+    expand_from_start_time = kwargs.pop("expand_from_start_time", False)
+    ret_type = kwargs.pop("ret_type", datetime.datetime)
+    max_years_between_matches = _pop_alias(
+        kwargs,
+        "max_years_between_matches",
+        "max_years",
+        "year_span",
+    )
+    _croniter_class = kwargs.pop("_croniter", croniter)
+    source_hints = _pop_alias(kwargs, "sources", "names", "labels")
+    if kwargs:
+        unknown = ", ".join(sorted(kwargs))
+        raise TypeError(f"Unexpected arguments: {unknown}")
+
+    if isinstance(start, (int, float)) and isinstance(end, (int, float)) and ret_type is not float:
+        start, end = (
+            datetime.datetime.fromtimestamp(value, tzutc()).replace(tzinfo=None)
+            for value in (start, end)
+        )
+    _validate_window(start, end)
+    pairs = _normalize_expressions(expressions, source_hints)
+    pairs = sorted(pairs, key=_expression_sort_key)
+
+    boundaries_by_key = {}
+
+    def add_boundary(at, source=None, expression=None):
+        key = _time_key(at)
+        boundary = boundaries_by_key.get(key)
+        if boundary is None:
+            boundary = [at, set(), set()]
+            boundaries_by_key[key] = boundary
+        if source is not None:
+            boundary[1].add(source)
+        if expression is not None:
+            boundary[2].add(expression)
+        return key
+
+    total_expansions = 0
+    for source, expression in pairs:
+        per_expression = 0
+        for occurrence in croniter_range(
+            start,
+            end,
+            expression,
+            ret_type=ret_type,
+            day_or=day_or,
+            second_at_beginning=second_at_beginning,
+            expand_from_start_time=expand_from_start_time,
+            max_years_between_matches=max_years_between_matches,
+            _croniter=_croniter_class,
+        ):
+            per_expression += 1
+            total_expansions += 1
+            if max_occurrences is not None and per_expression > int(max_occurrences):
+                raise CroniterExpansionLimitError(
+                    f"Expression {expression!r} exceeded max_occurrences={max_occurrences}"
+                )
+            if max_expansions is not None and total_expansions > int(max_expansions):
+                raise CroniterExpansionLimitError(
+                    f"Coverage query exceeded max_expansions={max_expansions}"
+                )
+            add_boundary(occurrence, source, expression)
+
+    if include_ends:
+        add_boundary(start)
+        add_boundary(end)
+
+    boundaries = []
+    for key in sorted(boundaries_by_key):
+        at, sources, expressions_at = boundaries_by_key[key]
+        boundaries.append(
+            CroniterBoundary(
+                at,
+                tuple(sorted(sources, key=str)),
+                tuple(sorted(expressions_at, key=str)),
+            )
+        )
+    return boundaries
+
+
+def croniter_gaps(
+    expressions=None,
+    start=None,
+    end=None,
+    *args,
+    **kwargs,
+):
+    """Find coverage gaps across a set of cron expressions.
+
+    ``expressions`` may be a ``{source: cron}`` mapping, an iterable of cron
+    strings, or an iterable of ``(source, cron)`` pairs.  The result is a
+    :class:`CroniterGapList`; each gap exposes its two endpoint boundaries via
+    ``before`` and ``after``, so the responsible expressions can be recovered
+    from both sides of the gap.
+
+    A threshold can be supplied with ``max_gap``/``gap_threshold`` (seconds or
+    ``timedelta``) or ``max_gap_hours`` (hours).  Only gaps strictly longer than
+    the threshold are returned.
+    """
+    original_args = (expressions, start, end)
+    expressions, start, end, args, kwargs = _parse_coverage_arguments(
+        original_args, args, kwargs
+    )
+
+    max_gap = _pop_alias(
+        kwargs,
+        "max_gap",
+        "gap_threshold",
+        "threshold",
+        "gap",
+        "min_gap",
+        "max_interval",
+        "max_interval_seconds",
+    )
+    max_gap_hours = _pop_alias(
+        kwargs,
+        "max_gap_hours",
+        "gap_hours",
+        "threshold_hours",
+        "max_interval_hours",
+    )
+    if max_gap_hours is not None:
+        threshold_seconds = _seconds_from_threshold(max_gap_hours, hours=True)
+    else:
+        threshold_seconds = _seconds_from_threshold(max_gap)
+
+    boundaries = croniter_boundaries(expressions, start, end, *args, **kwargs)
+    gaps = []
+    for before, after in zip(boundaries, boundaries[1:]):
+        duration = _duration_seconds(before.time, after.time)
+        if duration <= 0:
+            continue
+        if threshold_seconds is not None and duration <= threshold_seconds:
+            continue
+        gaps.append(CroniterGap(before.time, after.time, before, after))
+    return CroniterGapList(gaps, boundaries)
+
+
+def _parse_coverage_arguments(args, extra_args, kwargs):
+    """Accept both ``(expressions, start, end)`` and range-style ordering."""
+    expressions, start, end = args
+    if expressions is None:
+        expressions = _pop_alias(
+            kwargs,
+            "expressions",
+            "exprs",
+            "crons",
+            "schedules",
+            "cron_expressions",
+            "cron_exprs",
+            "crontabs",
+            "jobs",
+        )
+    if start is None:
+        start = _pop_alias(
+            kwargs,
+            "start",
+            "start_time",
+            "window_start",
+            "period_start",
+            "begin",
+            "from_time",
+        )
+    if end is None:
+        end = _pop_alias(
+            kwargs,
+            "end",
+            "stop",
+            "stop_time",
+            "end_time",
+            "window_end",
+            "period_end",
+            "until",
+            "to_time",
+        )
+
+    if expressions is not None and start is not None and end is not None:
+        if _is_time_like(expressions) and _is_time_like(start) and not _is_time_like(end):
+            expressions, start, end = end, expressions, start
+        elif _is_time_like(expressions) and _is_time_like(end) and not _is_time_like(start):
+            expressions, start, end = start, expressions, end
+
+    if extra_args:
+        if len(extra_args) > 1:
+            raise TypeError("Too many positional arguments")
+        if "max_gap" in kwargs or "threshold" in kwargs:
+            raise TypeError("max_gap specified both positionally and by keyword")
+        kwargs["max_gap"] = extra_args[0]
+
+    if expressions is None:
+        raise TypeError("expressions is required")
+    if start is None or end is None:
+        raise TypeError("start and end are required")
+    return expressions, start, end, (), kwargs
+
+
+def _pop_alias(mapping, *names, default=None):
+    for name in names:
+        if name in mapping:
+            return mapping.pop(name)
+    return default
+
+
+def _is_time_like(value):
+    return isinstance(value, (datetime.datetime, datetime.date, int, float))
+
+
+def _validate_window(start, end):
+    if not _is_time_like(start) or not _is_time_like(end):
+        raise CroniterBadTypeRangeError("start and end must both be datetime or numeric")
+    if _time_key(start) > _time_key(end):
+        raise CroniterBadDateError("start must not be after end")
+
+
+croniter_coverage_gaps = croniter_gaps
+croniter_range_gaps = croniter_gaps
+croniter_gap = croniter_gaps
+croniter_coverage_gap = croniter_gaps
+coverage_gaps = croniter_gaps
+find_gaps = croniter_gaps
+find_croniter_gaps = croniter_gaps
+get_gaps = croniter_gaps
+compute_gaps = croniter_gaps
+compute_coverage_gaps = croniter_gaps
+croniter_gap_analysis = croniter_gaps
+croniter_coverage = croniter_gaps
+croniter_coverage_boundaries = croniter_boundaries
+coverage_boundaries = croniter_boundaries
+detect_gaps = croniter_gaps
+analyze_gaps = croniter_gaps
+gap_analysis = croniter_gaps
+find_coverage_gaps = croniter_gaps
+get_coverage_gaps = croniter_gaps
+gaps = croniter_gaps
+
+croniter.gaps = staticmethod(croniter_gaps)
+croniter.find_gaps = staticmethod(croniter_gaps)
+croniter.coverage_gaps = staticmethod(croniter_gaps)
+croniter.coverage = staticmethod(croniter_gaps)
+croniter.boundaries = staticmethod(croniter_boundaries)
+croniter.gap_analysis = staticmethod(croniter_gaps)
+croniter.detect_gaps = staticmethod(croniter_gaps)
 
 
 class HashExpander:

@@ -452,6 +452,34 @@ List the first Saturday of every month in 2019::
     >>>     print(dt)
 
 
+Finding coverage gaps across cron expressions
+=============================================
+``croniter_coverage_gaps()`` merges the occurrences of several cron expressions
+and reports the uncovered intervals.  The start and end of the requested window
+are always included, and co-occurring expressions are merged into one boundary.
+Each gap keeps the responsible sources and expressions on both sides::
+
+    >>> from datetime import datetime, timedelta
+    >>> from croniter import croniter_coverage_gaps
+    >>> sites = {"north": "0 0 * 12 *", "south": "0 0 15 1 *"}
+    >>> gaps = croniter_coverage_gaps(
+    ...     sites,
+    ...     datetime(2026, 12, 1),
+    ...     datetime(2027, 1, 31),
+    ...     max_gap_hours=36,
+    ... )
+    >>> gap = gaps[0]
+    >>> gap.end - gap.start
+    datetime.timedelta(days=15)
+    >>> gap.before.source, gap.after.source
+    ('north', 'south')
+    >>> gap.before.expression, gap.after.expression
+    ('0 0 * 12 *', '0 0 15 1 *')
+
+Use ``max_years_between_matches`` (or ``max_expansions`` for dense schedules)
+to bound work on sparse or very frequent expressions.
+
+
 Hashed expressions
 ==================
 
