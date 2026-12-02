@@ -90,7 +90,14 @@ from .payload import (
     payload_type,
 )
 from .resolver import AsyncResolver, DefaultResolver, ThreadedResolver
-from .streams import EMPTY_PAYLOAD, DataQueue, EofStream, StreamReader
+from .streams import (
+    EMPTY_PAYLOAD,
+    DataQueue,
+    EofStream,
+    RateLimit,
+    RateLimiter,
+    StreamReader,
+)
 from .tracing import (
     TraceConfig,
     TraceConnectionCreateEndParams,
@@ -215,6 +222,8 @@ __all__: tuple[str, ...] = (
     "DataQueue",
     "EMPTY_PAYLOAD",
     "EofStream",
+    "RateLimit",
+    "RateLimiter",
     "StreamReader",
     # tracing
     "TraceConfig",

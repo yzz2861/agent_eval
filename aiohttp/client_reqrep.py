@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Sequence
 from hashlib import md5, sha1, sha256
 from http.cookies import BaseCookie, SimpleCookie
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, TypedDict
 
 from multidict import CIMultiDict, CIMultiDictProxy, MultiDict, MultiDictProxy
 from yarl import URL, Query
@@ -61,7 +61,7 @@ from .http import (
     HttpVersion11,
     StreamWriter,
 )
-from .streams import EMPTY_PAYLOAD, StreamReader
+from .streams import EMPTY_PAYLOAD, RateLimit, RateLimiter, StreamReader
 from .typedefs import DEFAULT_JSON_DECODER, JSONDecoder, RawHeaders
 
 try:
@@ -245,6 +245,8 @@ class ResponseParams(TypedDict):
     max_line_size: int
     max_field_size: int
     max_headers: int
+    read_rate_limit: NotRequired[RateLimit | None]
+    write_rate_limit: NotRequired[RateLimit | None]
 
 
 # Unflushed checkpoints kept before forcing a refresh in _add_bytes.
@@ -1114,7 +1116,14 @@ class ClientRequestBase:
         )
 
     def _create_writer(self, protocol: BaseProtocol) -> StreamWriter:
-        return StreamWriter(protocol, self.loop)
+        rate_limiter = getattr(protocol, "write_rate_limiter", None)
+        if not isinstance(rate_limiter, RateLimiter):
+            rate_limiter = None
+        return StreamWriter(
+            protocol,
+            self.loop,
+            rate_limiter=rate_limiter,
+        )
 
     def _should_write(self, protocol: BaseProtocol) -> bool:
         return protocol.writing_paused
@@ -1614,9 +1623,13 @@ class ClientRequest(ClientRequestBase):
         )
 
     def _create_writer(self, protocol: BaseProtocol) -> StreamWriter:
+        protocol_limiter = getattr(protocol, "write_rate_limiter", None)
+        if not isinstance(protocol_limiter, RateLimiter):
+            protocol_limiter = None
         writer = StreamWriter(
             protocol,
             self.loop,
+            rate_limiter=protocol_limiter,
             on_chunk_sent=(
                 functools.partial(self._on_chunk_request_sent, self.method, self.url)
                 if self._traces

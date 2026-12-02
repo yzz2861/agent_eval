@@ -21,6 +21,53 @@ Streaming API
    :attr:`aiohttp.ClientResponse.content` properties for accessing raw
    BODY data.
 
+
+Rate limiting
+-------------
+
+.. class:: RateLimit(rate, *, burst=None, clock=time.monotonic)
+   :canonical: aiohttp.streams.RateLimit
+
+   An explicit byte-rate limit.  *rate* is measured in bytes per second;
+   ``0`` disables throttling.  *burst* is the token bucket size in bytes and
+   defaults to one second of traffic.  *clock* is the callable used to
+   refill the bucket; a manually advanced clock can be supplied for
+   deterministic tests.
+
+   .. versionadded:: 4.0
+
+.. class:: RateLimiter(rate, *, burst=None, clock=None, loop=None, on_event=None)
+   :canonical: aiohttp.streams.RateLimiter
+
+   A cancellable token bucket shared by stream operations.  Waiters are
+   served in FIFO order.  A single read or write larger than *burst* is not
+   split: the bucket temporarily grows to that chunk's size, so every stream
+   API keeps its normal chunk boundaries.
+
+   When a waiting read or write is cancelled, it is removed from the queue
+   and the remaining waiters are re-evaluated immediately.  This also applies
+   when one transfer is cancelled while another transfer shares the same
+   quota.
+
+   If *on_event* is provided, it receives ``("wait", size)``,
+   ``("release", size)`` and ``("cancel", size)`` notifications.  It can be
+   used to record the exact order of those events without relying on real
+   network bandwidth.
+
+   When using an injected clock, call :meth:`RateLimiter.notify` after
+   advancing it so queued waiters are re-evaluated.
+
+   .. versionadded:: 4.0
+
+.. method:: StreamReader.set_rate_limiter(rate_limiter)
+
+   Attach a :class:`RateLimiter` to asynchronous reads, or pass ``None`` to
+   remove it.  The limiter is charged before bytes leave the buffer, so
+   :meth:`read`, :meth:`readany`, :meth:`readuntil`, :meth:`readline`,
+   :meth:`readchunk`, :meth:`readexactly`, and the asynchronous iterators
+   keep returning the same chunks as without a limit.  ``read_nowait``
+   remains non-blocking and is not metered.
+
 Reading Attributes and Methods
 ------------------------------
 

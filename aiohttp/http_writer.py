@@ -13,6 +13,7 @@ from .base_protocol import BaseProtocol
 from .client_exceptions import ClientConnectionResetError
 from .compression_utils import ZLibCompressor
 from .helpers import NO_EXTENSIONS
+from .streams import RateLimiter
 
 __all__ = ("StreamWriter", "HttpVersion", "HttpVersion10", "HttpVersion11")
 
@@ -61,6 +62,7 @@ class StreamWriter(AbstractStreamWriter):
         loop: asyncio.AbstractEventLoop,
         on_chunk_sent: _T_OnChunkSent = None,
         on_headers_sent: _T_OnHeadersSent = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self._protocol = protocol
         self.loop = loop
@@ -68,6 +70,7 @@ class StreamWriter(AbstractStreamWriter):
         self._on_headers_sent: _T_OnHeadersSent = on_headers_sent
         self._headers_buf: bytes | None = None
         self._headers_written: bool = False
+        self._rate_limiter = rate_limiter
         self.on_body_write = None
 
     @property
@@ -85,6 +88,13 @@ class StreamWriter(AbstractStreamWriter):
         self, encoding: str = "deflate", strategy: int | None = None
     ) -> None:
         self._compress = ZLibCompressor(encoding=encoding, strategy=strategy)
+
+    @property
+    def rate_limiter(self) -> RateLimiter | None:
+        return self._rate_limiter
+
+    def set_rate_limiter(self, rate_limiter: RateLimiter | None) -> None:
+        self._rate_limiter = rate_limiter
 
     def _raise_compress_cancelled(self) -> NoReturn:
         # The executor can't be interrupted, so the compressor may have
@@ -184,6 +194,10 @@ class StreamWriter(AbstractStreamWriter):
         writer can't be used after write_eof() method being called.
         write() return drain future.
         """
+        if chunk and self._rate_limiter is not None:
+            size = chunk.nbytes if isinstance(chunk, memoryview) else len(chunk)
+            await self._rate_limiter.acquire(size)
+
         if self._on_chunk_sent is not None:
             await self._on_chunk_sent(chunk)
 
@@ -299,6 +313,9 @@ class StreamWriter(AbstractStreamWriter):
     async def write_eof(self, chunk: bytes = b"") -> None:
         if self._eof:
             return
+
+        if chunk and self._rate_limiter is not None:
+            await self._rate_limiter.acquire(len(chunk))
 
         if chunk and self._on_chunk_sent is not None:
             await self._on_chunk_sent(chunk)

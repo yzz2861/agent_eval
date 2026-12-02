@@ -102,6 +102,7 @@ from .helpers import (
 )
 from .http import WS_KEY, HttpVersion, WebSocketReader, WebSocketWriter
 from .http_websocket import WSHandshakeError, ws_ext_gen, ws_ext_parse
+from .streams import RateLimit
 from .tracing import Trace, TraceConfig
 from .typedefs import (
     JSONBytesEncoder,
@@ -212,6 +213,8 @@ class _RequestOptions(TypedDict, total=False):
     max_headers: int | None
     middlewares: Sequence[ClientMiddlewareType] | None
     upload_tracker: UploadTracker | None
+    read_rate_limit: "RateLimit | None | _SENTINEL"
+    write_rate_limit: "RateLimit | None | _SENTINEL"
 
 
 class _WSConnectOptions(TypedDict, total=False):
@@ -339,6 +342,8 @@ class ClientSession:
         "_default_ssl",
         "_retry_connection",
         "_middlewares",
+        "_read_rate_limit",
+        "_write_rate_limit",
     )
 
     def __init__(
@@ -372,6 +377,8 @@ class ClientSession:
         fallback_charset_resolver: _CharsetResolver = lambda r, b: "utf-8",
         middlewares: Sequence[ClientMiddlewareType] = (),
         ssl_shutdown_timeout: _SENTINEL | None | float = sentinel,
+        read_rate_limit: RateLimit | None = None,
+        write_rate_limit: RateLimit | None = None,
     ) -> None:
         # We initialise _connector to None immediately, as it's referenced in __del__()
         # and could cause issues if an exception occurs during initialisation.
@@ -445,6 +452,8 @@ class ClientSession:
         self._max_line_size = max_line_size
         self._max_field_size = max_field_size
         self._max_headers = max_headers
+        self._read_rate_limit = read_rate_limit
+        self._write_rate_limit = write_rate_limit
 
         # Convert to list of tuples
         if headers:
@@ -539,6 +548,8 @@ class ClientSession:
         proxy_headers: LooseHeaders | None = None,
         trace_request_ctx: object = None,
         read_bufsize: int | None = None,
+        read_rate_limit: RateLimit | None | _SENTINEL = sentinel,
+        write_rate_limit: RateLimit | None | _SENTINEL = sentinel,
         auto_decompress: bool | None = None,
         max_line_size: int | None = None,
         max_field_size: int | None = None,
@@ -641,6 +652,12 @@ class ClientSession:
 
             if read_bufsize is None:
                 read_bufsize = self._read_bufsize
+
+            if read_rate_limit is sentinel:
+                read_rate_limit = self._read_rate_limit
+
+            if write_rate_limit is sentinel:
+                write_rate_limit = self._write_rate_limit
 
             if auto_decompress is None:
                 auto_decompress = self._auto_decompress
@@ -746,6 +763,8 @@ class ClientSession:
                         "max_line_size": max_line_size,
                         "max_field_size": max_field_size,
                         "max_headers": max_headers,
+                        "read_rate_limit": read_rate_limit,
+                        "write_rate_limit": write_rate_limit,
                     }
 
                     req = self._request_class(

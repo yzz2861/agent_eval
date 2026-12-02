@@ -1,0 +1,8 @@
+Added explicit ``RateLimit``/``RateLimiter`` byte-rate throttling for
+``StreamReader`` and ``StreamWriter``.  ``ClientSession`` accepts
+``read_rate_limit`` and ``write_rate_limit`` defaults, and individual
+requests can override them.  Read and write quotas are independent and
+waiters are served in FIFO order; a cancelled transfer releases the next
+waiter.  All asynchronous read APIs keep their existing chunk boundaries,
+and the limiter can use an injected clock for deterministic scheduling
+-- by :user:`codex`.

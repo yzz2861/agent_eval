@@ -23,7 +23,7 @@ from .helpers import (
 )
 from .http import HttpResponseParser, RawResponseMessage, WebSocketReader
 from .http_exceptions import HttpProcessingError
-from .streams import EMPTY_PAYLOAD, DataQueue, StreamReader
+from .streams import EMPTY_PAYLOAD, DataQueue, RateLimit, RateLimiter, StreamReader
 
 
 class _Payload(ErrorableProtocol, Protocol):
@@ -51,6 +51,11 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
 
         self._read_timeout: float | None = None
         self._read_timeout_handle: asyncio.TimerHandle | None = None
+
+        self._read_rate_limit: RateLimit | None = None
+        self._write_rate_limit: RateLimit | None = None
+        self._read_rate_limiter: RateLimiter | None = None
+        self._write_rate_limiter: RateLimiter | None = None
 
         self._timeout_ceil_threshold: float | None = 5
 
@@ -257,11 +262,15 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
         max_line_size: int = 8190,
         max_field_size: int = 8190,
         max_headers: int = 128,
+        read_rate_limit: RateLimit | None = None,
+        write_rate_limit: RateLimit | None = None,
     ) -> None:
         self._skip_payload = skip_payload
 
         self._read_bufsize = read_bufsize
         self._read_timeout = read_timeout
+
+        self._set_rate_limits(read_rate_limit, write_rate_limit)
 
         self._timeout_ceil_threshold = timeout_ceil_threshold
 
@@ -280,6 +289,38 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
         )
 
         self._drain_tail()
+
+    @property
+    def read_rate_limiter(self) -> RateLimiter | None:
+        """Limiter shared by responses on this connection."""
+        return self._read_rate_limiter
+
+    @property
+    def write_rate_limiter(self) -> RateLimiter | None:
+        """Limiter shared by request bodies on this connection."""
+        return self._write_rate_limiter
+
+    def _set_rate_limits(
+        self, read_rate_limit: RateLimit | None, write_rate_limit: RateLimit | None
+    ) -> None:
+        if read_rate_limit is None:
+            self._read_rate_limit = None
+            self._read_rate_limiter = None
+        elif (
+            self._read_rate_limit != read_rate_limit or self._read_rate_limiter is None
+        ):
+            self._read_rate_limit = read_rate_limit
+            self._read_rate_limiter = read_rate_limit.make_limiter(loop=self._loop)
+
+        if write_rate_limit is None:
+            self._write_rate_limit = None
+            self._write_rate_limiter = None
+        elif (
+            self._write_rate_limit != write_rate_limit
+            or self._write_rate_limiter is None
+        ):
+            self._write_rate_limit = write_rate_limit
+            self._write_rate_limiter = write_rate_limit.make_limiter(loop=self._loop)
 
     def _drop_timeout(self) -> None:
         if self._read_timeout_handle is not None:
@@ -391,6 +432,7 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
             if self._skip_payload or message.code in EMPTY_BODY_STATUS_CODES:
                 self.feed_data((message, EMPTY_PAYLOAD))
             else:
+                payload.set_rate_limiter(self._read_rate_limiter)
                 self.feed_data((message, payload))
 
         if payload is not None:

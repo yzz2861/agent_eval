@@ -268,6 +268,15 @@ streamed to a file::
         async for chunk in resp.content.iter_chunked(chunk_size):
             fd.write(chunk)
 
+Reads and uploads can be metered independently.  A request limit overrides
+the session default; ``None`` disables the default for that request::
+
+    from aiohttp import ClientSession, RateLimit
+
+    session = ClientSession(read_rate_limit=RateLimit(2**20, burst=2**18))
+    async with session.get(url, read_rate_limit=RateLimit(2**30, burst=2**30)):
+        ...
+
 It is not possible to use :meth:`~ClientResponse.read`,
 :meth:`~ClientResponse.json` and :meth:`~ClientResponse.text` after
 explicit reading from :attr:`~ClientResponse.content`.

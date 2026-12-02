@@ -1,8 +1,10 @@
 import asyncio
 import collections
 import sys
+import time
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
 from typing import Final, Generic, TypeVar
 
 from .base_protocol import BaseProtocol
@@ -20,6 +22,8 @@ from .log import internal_logger
 __all__ = (
     "EMPTY_PAYLOAD",
     "EofStream",
+    "RateLimit",
+    "RateLimiter",
     "StreamReader",
     "DataQueue",
 )
@@ -29,6 +33,215 @@ _T = TypeVar("_T")
 
 class EofStream(Exception):
     """eof stream indication."""
+
+
+_RateTrace = Callable[[str, int], None]
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimit:
+    """A byte-rate limit for a stream.
+
+    ``rate`` is measured in bytes per second.  ``burst`` is the size of the
+    token bucket in bytes and therefore the amount that may be read or
+    written immediately after an idle period.  It defaults to one second of
+    traffic.  A rate of zero disables throttling.
+
+    ``clock`` is the time source used to refill the bucket.  Tests can pass a
+    manually advanced callable together with :meth:`RateLimiter.notify` for
+    deterministic scheduling.
+    """
+
+    rate: float
+    burst: float | None = None
+    clock: Callable[[], float] = time.monotonic
+
+    def __post_init__(self) -> None:
+        if self.rate < 0:
+            raise ValueError("rate must be non-negative")
+        if self.burst is not None and self.burst < 0:
+            raise ValueError("burst must be non-negative")
+        if not callable(self.clock):
+            raise TypeError("clock must be callable")
+
+    def make_limiter(
+        self,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+        on_event: _RateTrace | None = None,
+    ) -> "RateLimiter | None":
+        """Build a limiter, or return ``None`` when the limit is disabled."""
+        if not self.rate:
+            return None
+        return RateLimiter(
+            self.rate,
+            burst=self.burst,
+            clock=self.clock,
+            loop=loop,
+            on_event=on_event,
+        )
+
+
+class RateLimiter:
+    """A cancellable token bucket shared by stream operations.
+
+    The bucket is refilled from ``clock`` and starts full.  Waiters are
+    served in FIFO order.  Cancelling an ``acquire()`` removes only that
+    waiter and immediately re-evaluates the queue, so a cancelled transfer
+    cannot leave the stream or the next transfer stuck behind a dead waiter.
+
+    ``on_event`` receives ``("wait", size)`` when a caller has to wait,
+    ``("release", size)`` when it may proceed, and ``("cancel", size)``
+    when its wait is cancelled.  This makes the ordering observable without
+    measuring wall-clock bandwidth.
+    """
+
+    __slots__ = (
+        "_burst",
+        "_clock",
+        "_loop",
+        "_on_event",
+        "_rate",
+        "_timer",
+        "_tokens",
+        "_updated",
+        "_waiters",
+    )
+
+    def __init__(
+        self,
+        rate: float,
+        *,
+        burst: float | None = None,
+        clock: Callable[[], float] | None = None,
+        loop: asyncio.AbstractEventLoop | None = None,
+        on_event: _RateTrace | None = None,
+    ) -> None:
+        if rate <= 0:
+            raise ValueError("rate must be positive")
+        if burst is None:
+            burst = rate
+        if burst < 0:
+            raise ValueError("burst must be non-negative")
+        self._rate = float(rate)
+        self._burst = float(burst)
+        self._clock = clock or time.monotonic
+        self._loop = loop
+        self._tokens = self._burst
+        self._updated = self._clock()
+        self._waiters: list[tuple[int, asyncio.Future[None]]] = []
+        self._timer: asyncio.TimerHandle | None = None
+        self._on_event = on_event
+
+    def __repr__(self) -> str:
+        return (
+            f"<{self.__class__.__name__} rate={self._rate:g} "
+            f"burst={self._burst:g} tokens={self._tokens:g} "
+            f"waiters={len(self._waiters)}>"
+        )
+
+    @property
+    def pending(self) -> int:
+        """Number of transfers waiting for tokens."""
+        return len(self._waiters)
+
+    def _get_loop(self) -> asyncio.AbstractEventLoop:
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
+        return self._loop
+
+    def _emit(self, event: str, size: int) -> None:
+        if self._on_event is not None:
+            try:
+                self._on_event(event, size)
+            except Exception:
+                internal_logger.exception("Exception in rate limiter trace callback")
+
+    def _refill(self, ceiling: int | None = None) -> None:
+        now = self._clock()
+        elapsed = now - self._updated
+        if elapsed > 0:
+            limit = self._burst if ceiling is None else max(self._burst, ceiling)
+            self._tokens = min(limit, self._tokens + elapsed * self._rate)
+            self._updated = now
+        elif elapsed < 0:
+            # A clock is allowed to be wound back between tests.  Rebase
+            # instead of crediting or debiting the move.
+            self._updated = now
+
+    def _cancel_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _schedule(self, delay: float) -> None:
+        self._cancel_timer()
+        self._timer = self._get_loop().call_later(max(delay, 0.0), self._wake)
+
+    def _wake(self) -> None:
+        self._timer = None
+        self._drain()
+
+    def _drain(self) -> None:
+        if self._waiters and not self._waiters[0][1].done():
+            self._refill(self._waiters[0][0])
+        else:
+            self._refill()
+        while self._waiters:
+            size, waiter = self._waiters[0]
+            if waiter.done():
+                self._waiters.pop(0)
+                continue
+            # A single read or write may be larger than the burst.  Let the
+            # bucket fill to that temporary ceiling so such a chunk can pass
+            # without splitting its semantics.
+            self._refill(size)
+            if self._tokens >= size:
+                self._waiters.pop(0)
+                self._tokens -= size
+                set_result(waiter, None)
+                self._emit("release", size)
+                continue
+            self._schedule((size - self._tokens) / self._rate)
+            return
+        self._cancel_timer()
+
+    def _remove_waiter(self, waiter: asyncio.Future[None]) -> bool:
+        for index, (_, current) in enumerate(self._waiters):
+            if current is waiter:
+                self._waiters.pop(index)
+                return True
+        return False
+
+    async def acquire(self, size: int) -> None:
+        """Wait until ``size`` bytes fit in the shared bucket."""
+        if size < 0:
+            raise ValueError("size must be non-negative")
+        if not size:
+            return
+
+        self._refill()
+        if not self._waiters and self._tokens >= size:
+            self._tokens -= size
+            self._emit("release", size)
+            return
+
+        waiter = self._get_loop().create_future()
+        self._waiters.append((size, waiter))
+        self._emit("wait", size)
+        self._drain()
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            if self._remove_waiter(waiter):
+                self._emit("cancel", size)
+                self._drain()
+            raise
+
+    def notify(self) -> None:
+        """Re-evaluate waiters after an injected clock has been advanced."""
+        self._cancel_timer()
+        self._drain()
 
 
 class AsyncStreamIterator(Generic[_T]):
@@ -102,6 +315,7 @@ class StreamReader:
         "_eof_callbacks",
         "_eof_counter",
         "_on_chunk_received",
+        "_rate_limiter",
         "total_bytes",
         "total_compressed_bytes",
     )
@@ -113,6 +327,7 @@ class StreamReader:
         *,
         timer: BaseTimerContext | None = None,
         loop: asyncio.AbstractEventLoop,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self._protocol = protocol
         self._low_water = limit
@@ -138,6 +353,7 @@ class StreamReader:
         self._on_chunk_received: (
             Callable[[bytes], Coroutine[None, None, None]] | None
         ) = None
+        self._rate_limiter = rate_limiter
         self.total_bytes = 0
         self.total_compressed_bytes: int | None = None
 
@@ -183,6 +399,19 @@ class StreamReader:
         if n > self._low_water:
             self._low_water = n
             self._high_water = n * 2
+
+    @property
+    def rate_limiter(self) -> RateLimiter | None:
+        """The byte-rate limiter applied to asynchronous reads."""
+        return self._rate_limiter
+
+    def set_rate_limiter(self, rate_limiter: RateLimiter | None) -> None:
+        """Attach or detach the limiter used by asynchronous reads."""
+        self._rate_limiter = rate_limiter
+
+    async def _acquire_rate(self, size: int) -> None:
+        if self._rate_limiter is not None and size:
+            await self._rate_limiter.acquire(size)
 
     def exception(self) -> type[BaseException] | BaseException | None:
         return self._exception
@@ -411,6 +640,11 @@ class StreamReader:
                     if ichar != -1:
                         n = ichar - offset + seplen
                 # Read from current offset to found separator or to the end.
+                if n == -1:
+                    amount = len(self._buffer[0]) - offset
+                else:
+                    amount = n
+                await self._acquire_rate(amount)
                 data = self._read_nowait_chunk(n)
                 chunk += data
                 chunk_size += len(data)
@@ -456,6 +690,8 @@ class StreamReader:
         while not self._buffer and not self._eof:
             await self._wait("read")
 
+        if self._rate_limiter is not None and (amount := min(n, self._size)):
+            await self._acquire_rate(amount)
         chunk = self._read_nowait(n)
         if chunk and self._on_chunk_received is not None:
             await self._fire_chunk_received(chunk)
@@ -471,7 +707,9 @@ class StreamReader:
         while not self._buffer and not self._eof:
             await self._wait("readany")
 
-        chunk = self._read_nowait(-1)
+        amount = self._size
+        await self._acquire_rate(amount)
+        chunk = self._read_nowait(amount)
         if chunk and self._on_chunk_received is not None:
             await self._fire_chunk_received(chunk)
         return chunk
@@ -493,7 +731,9 @@ class StreamReader:
                 if pos == self._cursor:
                     return (b"", True)
                 if pos > self._cursor:
-                    chunk = self._read_nowait(pos - self._cursor)
+                    amount = pos - self._cursor
+                    await self._acquire_rate(amount)
+                    chunk = self._read_nowait(amount)
                     if chunk and self._on_chunk_received is not None:
                         await self._fire_chunk_received(chunk)
                     return (chunk, True)
@@ -503,6 +743,8 @@ class StreamReader:
                 )
 
             if self._buffer:
+                amount = len(self._buffer[0]) - self._buffer_offset
+                await self._acquire_rate(amount)
                 chunk = self._read_nowait_chunk(-1)
                 if chunk and self._on_chunk_received is not None:
                     await self._fire_chunk_received(chunk)
@@ -612,6 +854,7 @@ class EmptyStreamReader(StreamReader):  # lgtm [py/missing-call-to-init]
 
     def __init__(self) -> None:
         self._read_eof_chunk = False
+        self._rate_limiter = None
         self.total_bytes = 0
 
     # Shadow the inherited slot with a property so the EMPTY_PAYLOAD singleton

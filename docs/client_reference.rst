@@ -60,6 +60,8 @@ The client session supports the context manager protocol for self closing.
                          max_field_size=8190, \
                          max_headers=128, \
                          fallback_charset_resolver=lambda r, b: "utf-8", \
+                         read_rate_limit=None, \
+                         write_rate_limit=None, \
                          ssl_shutdown_timeout=0)
    :canonical: aiohttp.client.ClientSession
 
@@ -236,6 +238,21 @@ The client session supports the context manager protocol for self closing.
 
       .. versionadded:: 3.7
 
+   :param RateLimit read_rate_limit: Default download limit shared by
+      responses on a connection.  ``None`` (default) leaves reads unlimited.
+      A request can override it with ``read_rate_limit``; a shared limit
+      throttles every chunk returned by that stream while preserving the
+      chunk semantics of all read APIs.
+
+      .. versionadded:: 4.0
+
+   :param RateLimit write_rate_limit: Default upload limit shared by
+      request bodies on a connection.  ``None`` (default) leaves writes
+      unlimited.  Read and write quotas are independent, so a slow download
+      does not starve an upload on the same connection.
+
+      .. versionadded:: 4.0
+
    :param int max_line_size: Maximum allowed size of lines in responses.
 
    :param int max_field_size: Maximum allowed size of header name and value combined in responses.
@@ -407,6 +424,8 @@ The client session supports the context manager protocol for self closing.
                          trace_request_ctx=None, \
                          middlewares=None, \
                          read_bufsize=None, \
+                         read_rate_limit=None, \
+                         write_rate_limit=None, \
                          auto_decompress=None, \
                          max_line_size=None, \
                          max_field_size=None, \
@@ -576,6 +595,18 @@ The client session supports the context manager protocol for self closing.
                               it means that the session global value is used.
 
           .. versionadded:: 3.7
+
+      :param RateLimit read_rate_limit: Download limit for this request.
+         Overrides the session default.  ``None`` disables the limit for
+         this request.  When omitted, the session value is used.
+
+         .. versionadded:: 4.0
+
+      :param RateLimit write_rate_limit: Upload limit for this request.
+         Overrides the session default.  ``None`` disables the limit for
+         this request.  When omitted, the session value is used.
+
+         .. versionadded:: 4.0
 
       :param bool auto_decompress: Automatically decompress response body.
          Overrides :attr:`ClientSession.auto_decompress`.
@@ -912,6 +943,8 @@ certification chaining.
                         proxy_headers=None, \
                         trace_request_ctx=None, \
                         read_bufsize=None, \
+                        read_rate_limit=None, \
+                        write_rate_limit=None, \
                         auto_decompress=None, \
                         max_line_size=None, \
                         max_field_size=None, \
