@@ -1,6 +1,26 @@
 import re
 
-__all__ = ["Range", "ContentRange"]
+__all__ = [
+    "Range",
+    "ContentRange",
+    # Receiver-side 206 fragment assembly (see webob.range_assembly).
+    "AssemblyError",
+    "AssemblyIncomplete",
+    "AssemblyIssue",
+    "AssemblyReport",
+    "Fragment",
+    "FragmentParseError",
+    "LengthMismatch",
+    "MissingRange",
+    "OverlapConflict",
+    "RangeAssembler",
+    "Span",
+    "VersionAssembly",
+    "VersionMismatch",
+    "assemble_responses",
+    "assemble_fragments",
+    "build_complete_body",
+]
 
 _rx_range = re.compile(r"bytes *= *(\d*) *- *(\d*)", flags=re.I)
 _rx_content_range = re.compile(r"bytes (?:(\d+)-(\d+)|[*])/(?:(\d+)|[*])")
@@ -155,3 +175,26 @@ def _is_content_range_valid(start, stop, length, response=False):
         return False
     else:
         return 0 <= start < length
+
+
+# Receiver-side local assembly of 206 fragments.  Imported at the bottom so
+# that ``range_assembly`` can reuse the ContentRange parser defined above
+# without an import cycle.
+from webob.range_assembly import (  # noqa: E402
+    AssemblyError,
+    AssemblyIncomplete,
+    AssemblyIssue,
+    AssemblyReport,
+    Fragment,
+    FragmentParseError,
+    LengthMismatch,
+    MissingRange,
+    OverlapConflict,
+    RangeAssembler,
+    Span,
+    VersionAssembly,
+    VersionMismatch,
+    assemble_fragments,
+    assemble_responses,
+    build_complete_body,
+)
