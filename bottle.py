@@ -70,7 +70,7 @@ if __name__ == '__main__':
 
 import base64, calendar, email.utils, functools, hmac, itertools, \
     mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib
-
+from contextlib import contextmanager
 from types import FunctionType
 from datetime import date as datedate, datetime, timedelta
 from tempfile import NamedTemporaryFile
@@ -645,7 +645,9 @@ class Bottle:
 
             before_request
                 Executed once before each request. The request context is
-                available, but no routing has happened yet.
+                available, but no routing has happened yet. A ``before_request``
+                callback may return a context manager or cleanup callback. The
+                cleanup is called once when the response iterator is closed.
             after_request
                 Executed once after each request regardless of its outcome.
             app_reset
@@ -665,6 +667,45 @@ class Bottle:
     def trigger_hook(self, __name, *args, **kwargs):
         """ Trigger a hook and return a list of results. """
         return [hook(*args, **kwargs) for hook in self._hooks[__name][:]]
+
+    @staticmethod
+    def _add_request_step(result, steps):
+        if result is None:
+            return
+        if inspect.isgenerator(result):
+            result = contextmanager(lambda: result)()
+        if hasattr(result, '__enter__') and hasattr(result, '__exit__'):
+            result.__enter__()
+            steps.add_context(result)
+        elif callable(result):
+            steps.add_callback(result)
+        elif hasattr(result, 'close'):
+            steps.add_callback(result.close)
+        else:
+            raise TypeError(
+                'Request step must return a context manager or cleanup callback.'
+            )
+
+    def _trigger_before_request_hooks(self, environ, steps=None):
+        for hook in self._hooks['before_request'][:]:
+            result = hook()
+            if result is None:
+                continue
+            if steps is None:
+                steps = _RequestSteps()
+                environ['bottle.request.steps'] = steps
+            self._add_request_step(result, steps)
+        return steps
+
+    def _before_request_apps(self, route=None):
+        if route is None:
+            return (self,)
+        apps = []
+        app = route.app
+        while app is not None and app not in apps:
+            apps.append(app)
+            app = app.config.get('_mount.app')
+        return tuple(reversed(apps))
 
     def hook(self, name):
         """ Return a decorator that attaches a callback to a hook. See
@@ -948,11 +989,16 @@ class Bottle:
         request.bind(environ)
         response.bind()
         out = None
+        route = None
+        steps = None
 
         try:
             try:
-                self.trigger_hook('before_request')
+                steps = self._trigger_before_request_hooks(environ)
                 route, args = self.router.match(environ)
+                for app in self._before_request_apps(route):
+                    if app is not self:
+                        steps = app._trigger_before_request_hooks(environ, steps)
                 environ['route.handle'] = route
                 environ['bottle.route'] = route
                 environ['route.url_args'] = args
@@ -968,6 +1014,10 @@ class Bottle:
                     out = E
                     out.apply(response)
         except (KeyboardInterrupt, SystemExit, MemoryError):
+            _try_close(out)
+            steps = environ.get('bottle.request.steps')
+            if steps is not None:
+                steps.close()
             raise
         except Exception as E:
             _try_close(out)
@@ -1034,6 +1084,7 @@ class Bottle:
         except HTTPResponse as E:
             first = E
         except (KeyboardInterrupt, SystemExit, MemoryError):
+            _try_close(out)
             raise
         except Exception as error:
             _try_close(out)
@@ -1066,15 +1117,20 @@ class Bottle:
                or environ['REQUEST_METHOD'] == 'HEAD':
                 if hasattr(out, 'close'): out.close()
                 out = []
+            out = _attach_request_steps(out, environ)
             exc_info = environ.get('bottle.exc_info')
             if exc_info is not None:
                 del environ['bottle.exc_info']
             start_response(response._wsgi_status_line(), response.headerlist, exc_info)
             return out
         except (KeyboardInterrupt, SystemExit, MemoryError):
+            steps = environ.get('bottle.request.steps')
+            if steps is not None:
+                steps.close()
             raise
         except Exception as E:
             _try_close(out)
+            _try_close(environ.get('bottle.request.steps'))
             if not self.catchall: raise
             err = '<h1>Critical error while processing request: %s</h1>' \
                   % html_escape(environ.get('PATH_INFO', '/'))
@@ -2541,6 +2597,55 @@ class _closeiter:
     def close(self):
         for func in self.close_callbacks:
             func()
+
+
+class _RequestSteps:
+    def __init__(self):
+        self._steps = []
+        self._closed = False
+
+    def add_callback(self, callback):
+        self._steps.append(('callback', callback))
+
+    def add_context(self, context):
+        self._steps.append(('context', context))
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        while self._steps:
+            kind, resource = self._steps.pop()
+            if kind == 'context':
+                _try_close_context(resource)
+            else:
+                try:
+                    resource()
+                except Exception:
+                    pass
+
+
+def _try_close_context(context):
+    try:
+        context.__exit__(None, None, None)
+    except Exception:
+        pass
+
+
+def _attach_request_steps(out, environ):
+    steps = environ.get('bottle.request.steps')
+    if steps is None:
+        return out
+    iterator = iter(out)
+    if hasattr(out, 'close'):
+        def close():
+            try:
+                _try_close(out)
+            finally:
+                steps.close()
+    else:
+        close = steps.close
+    return _closeiter(iterator, close)
 
 
 def _try_close(obj):

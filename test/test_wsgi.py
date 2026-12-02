@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 from __future__ import with_statement
+from contextlib import contextmanager
+import wsgiref.util
+import wsgiref.validate
 import bottle
 from .tools import ServerTestBase, chdir
-from bottle import tob, touni, HTTPResponse
+from bottle import Bottle, tob, touni, HTTPResponse
 
 class TestWsgi(ServerTestBase):
     ''' Tests for WSGI functionality, routing and output casting (decorators) '''
@@ -241,6 +244,212 @@ class TestCloseable(ServerTestBase):
             self.assertClosed(["CRASH"], open_args={'crash': 'start_response'})
         except RuntimeError:
             pass
+
+
+class TestRequestSteps(ServerTestBase):
+    def test_cleanup_callbacks_run_after_buffered_response(self):
+        resources = {'active': 0, 'closed': 0}
+
+        def acquire():
+            resources['active'] += 1
+            def release():
+                resources['active'] -= 1
+                resources['closed'] += 1
+            return release
+
+        @self.app.hook('before_request')
+        def register_step():
+            return acquire()
+
+        @self.app.hook('before_request')
+        def register_context_step():
+            @contextmanager
+            def step():
+                resources['active'] += 1
+                try:
+                    yield
+                finally:
+                    resources['active'] -= 1
+                    resources['closed'] += 1
+            return step()
+
+        @self.app.route('/')
+        def callback():
+            self.assertEqual(2, resources['active'])
+            return 'ok'
+
+        self.assertBody('ok', '/')
+        self.assertEqual(0, resources['active'])
+        self.assertEqual(2, resources['closed'])
+
+    def test_cleanup_runs_when_admission_is_rejected(self):
+        resources = {'active': 0}
+
+        @self.app.hook('before_request')
+        def register_step():
+            resources['active'] += 1
+            def cleanup():
+                resources['active'] -= 1
+            return cleanup
+
+        @self.app.hook('before_request')
+        def reject():
+            bottle.abort(403, 'denied')
+
+        self.assertStatus(403, '/')
+        self.assertEqual(0, resources['active'])
+
+    def test_generator_step_cleanup_runs_after_rejection(self):
+        resources = {'active': 0}
+
+        @self.app.hook('before_request')
+        def register_generator_step():
+            resources['active'] += 1
+            try:
+                yield
+            finally:
+                resources['active'] -= 1
+
+        @self.app.hook('before_request')
+        def reject():
+            bottle.abort(403, 'denied')
+
+        self.assertStatus(403, '/')
+        self.assertEqual(0, resources['active'])
+
+    def test_failing_cleanup_does_not_block_other_steps(self):
+        cleanup_events = []
+
+        @self.app.hook('before_request')
+        def outer_step():
+            return lambda: cleanup_events.append('outer')
+
+        @self.app.hook('before_request')
+        def failing_step():
+            def cleanup():
+                cleanup_events.append('failing')
+                raise RuntimeError('cleanup failed')
+            return cleanup
+
+        @self.app.route('/')
+        def callback():
+            return 'ok'
+
+        self.assertBody('ok', '/')
+        self.assertEqual(['failing', 'outer'], cleanup_events)
+
+    def test_cleanup_runs_after_callback_exception(self):
+        resources = {'active': 0}
+
+        @self.app.hook('before_request')
+        def register_step():
+            resources['active'] += 1
+            def cleanup():
+                resources['active'] -= 1
+            return cleanup
+
+        @self.app.route('/')
+        def callback():
+            raise RuntimeError('callback failed')
+
+        self.assertStatus(500, '/')
+        self.assertEqual(0, resources['active'])
+
+    def test_cleanup_runs_when_fatal_exception_is_reraised(self):
+        resources = {'active': 0}
+
+        @self.app.hook('before_request')
+        def register_step():
+            resources['active'] += 1
+            def cleanup():
+                resources['active'] -= 1
+            return cleanup
+
+        @self.app.route('/')
+        def callback():
+            raise SystemExit
+
+        with self.assertRaises(SystemExit):
+            self.urlopen('/')
+        self.assertEqual(0, resources['active'])
+
+    def test_cleanup_runs_when_iterator_is_closed_early(self):
+        resources = {'active': 0}
+
+        @self.app.hook('before_request')
+        def register_step():
+            resources['active'] += 1
+            def cleanup():
+                resources['active'] -= 1
+            return cleanup
+
+        @self.app.route('/')
+        def callback():
+            yield b'first'
+            yield b'second'
+
+        env = {}
+        wsgiref.util.setup_testing_defaults(env)
+        env['QUERY_STRING'] = ''
+        env['REQUEST_METHOD'] = 'GET'
+        env['PATH_INFO'] = '/'
+        response_iter = self.wsgiapp(
+            env, lambda status, headers, exc_info=None: None
+        )
+        self.assertEqual(b'first', next(iter(response_iter)))
+        response_iter.close()
+        self.assertEqual(0, resources['active'])
+
+    def test_mounted_child_reuses_parent_steps_with_own_rejection(self):
+        parent = Bottle()
+        child = Bottle()
+        resources = {'active': 0, 'parent': 0, 'child': 0}
+        callback_ran = []
+
+        @parent.hook('before_request')
+        def parent_step():
+            resources['active'] += 1
+            def cleanup():
+                resources['active'] -= 1
+                resources['parent'] += 1
+            return cleanup
+
+        @child.hook('before_request')
+        def child_step():
+            resources['active'] += 1
+            def cleanup():
+                resources['active'] -= 1
+                resources['child'] += 1
+            return cleanup
+
+        @child.hook('before_request')
+        def reject_child():
+            bottle.abort(403, 'child denied')
+
+        @child.route('/')
+        def callback():
+            callback_ran.append(True)
+            return 'ok'
+
+        parent.mount('/child/', child)
+        validator = wsgiref.validate.validator(parent)
+        env = {}
+        wsgiref.util.setup_testing_defaults(env)
+        env['QUERY_STRING'] = ''
+        env['REQUEST_METHOD'] = 'GET'
+        env['PATH_INFO'] = '/child/'
+        status = {}
+        def start_response(value, headers, exc_info=None):
+            status['code'] = int(value.split()[0])
+        response_iter = validator(env, start_response)
+        list(response_iter)
+        response_iter.close()
+
+        self.assertEqual(403, status['code'])
+        self.assertFalse(callback_ran)
+        self.assertEqual(0, resources['active'])
+        self.assertEqual(1, resources['parent'])
+        self.assertEqual(1, resources['child'])
 
 
 class TestRouteDecorator(ServerTestBase):

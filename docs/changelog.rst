@@ -54,6 +54,11 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* ``before_request`` hooks may return a context manager or cleanup callback.
+  Bottle stores completed admission steps per request, runs mounted application
+  hooks through their application chain, and releases all completed steps when
+  the response iterator is closed, including responses stopped early by the
+  client.
 
 
 Release 0.13
@@ -272,4 +277,3 @@ This is an incomplete list of new features and improved functionality.
 * New :func:`get`, :func:`post`, :func:`put` and :func:`delete` decorators.
 * The :class:`SimpleTemplate` engine got full unicode support.
 * Lots of non-critical bugfixes.
-
