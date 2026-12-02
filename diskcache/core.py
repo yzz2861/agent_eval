@@ -50,6 +50,7 @@ DEFAULT_SETTINGS = {
     'tag_index': 0,  # False
     'eviction_policy': 'least-recently-stored',
     'size_limit': 2**30,  # 1gb
+    'tenant_size_limit': None,  # unlimited per-tenant bytes
     'cull_limit': 10,
     'sqlite_auto_vacuum': 1,  # FULL
     'sqlite_cache_size': 2**13,  # 8,192 pages
@@ -464,6 +465,24 @@ class Cache:
         except sqlite3.OperationalError:
             current_settings = {}
 
+        tenant_config = ENOVAL
+
+        for name in (
+            'tenant_size_limit',
+            'tenant_byte_limit',
+            'tenant_quota',
+            'tenant_limit',
+        ):
+            value = settings.pop(name, ENOVAL)
+
+            if value is not ENOVAL:
+                tenant_config = value
+
+        if isinstance(tenant_config, dict):
+            settings['tenant_size_limit'] = None
+        elif tenant_config is not ENOVAL:
+            settings['tenant_size_limit'] = tenant_config
+
         sets = DEFAULT_SETTINGS.copy()
         sets.update(current_settings)
         sets.update(settings)
@@ -499,6 +518,9 @@ class Cache:
             sql(query, (key, value))
             self.reset(key, value)
 
+        if isinstance(tenant_config, dict):
+            self.tenant_size_limit = tenant_config
+
         for key, value in METADATA.items():
             query = 'INSERT OR IGNORE INTO Settings VALUES (?, ?)'
             sql(query, (key, value))
@@ -521,7 +543,39 @@ class Cache:
             ' size INTEGER DEFAULT 0,'
             ' mode INTEGER DEFAULT 0,'
             ' filename TEXT,'
-            ' value BLOB)'
+            ' value BLOB,'
+            ' tenant TEXT,'
+            ' tenant_size INTEGER DEFAULT 0)'
+        )
+
+        # Upgrade databases created before tenant accounting was added. Old
+        # rows keep a NULL tenant and are therefore ignored by tenant quotas.
+
+        columns = {
+            row[1] for row in sql('PRAGMA table_info(Cache)').fetchall()
+        }
+
+        if 'tenant' not in columns:
+            try:
+                sql('ALTER TABLE Cache ADD COLUMN tenant TEXT')
+            except sqlite3.OperationalError as error:
+                if 'duplicate column name' not in str(error):
+                    raise
+
+        if 'tenant_size' not in columns:
+            try:
+                sql(
+                    'ALTER TABLE Cache ADD COLUMN'
+                    ' tenant_size INTEGER DEFAULT 0'
+                )
+            except sqlite3.OperationalError as error:
+                if 'duplicate column name' not in str(error):
+                    raise
+
+        sql(
+            'CREATE TABLE IF NOT EXISTS Tenant ('
+            ' tenant TEXT NOT NULL PRIMARY KEY,'
+            ' size INTEGER NOT NULL DEFAULT 0)'
         )
 
         sql(
@@ -575,6 +629,42 @@ class Cache:
             ' AFTER DELETE ON Cache FOR EACH ROW BEGIN'
             ' UPDATE Settings SET value = value - OLD.size'
             ' WHERE key = "size"; END'
+        )
+
+        # Keep tenant sizes exactly in sync with the rows that are stored.
+        # The triggers make accounting durable across re-open and concurrent
+        # writers without requiring a separate scan or cache-local state.
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Tenant_size_insert'
+            ' AFTER INSERT ON Cache FOR EACH ROW'
+            ' WHEN NEW.tenant IS NOT NULL BEGIN'
+            ' INSERT OR IGNORE INTO Tenant(tenant, size) VALUES'
+            ' (NEW.tenant, 0);'
+            ' UPDATE Tenant SET size = size + NEW.tenant_size'
+            ' WHERE tenant = NEW.tenant; END'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Tenant_size_update'
+            ' AFTER UPDATE ON Cache FOR EACH ROW'
+            ' WHEN OLD.tenant IS NOT NULL OR NEW.tenant IS NOT NULL BEGIN'
+            ' UPDATE Tenant SET size = size - OLD.tenant_size'
+            ' WHERE tenant = OLD.tenant AND OLD.tenant IS NOT NULL;'
+            ' DELETE FROM Tenant WHERE tenant = OLD.tenant AND size <= 0;'
+            ' INSERT OR IGNORE INTO Tenant(tenant, size) SELECT NEW.tenant, 0'
+            ' WHERE NEW.tenant IS NOT NULL;'
+            ' UPDATE Tenant SET size = size + NEW.tenant_size'
+            ' WHERE tenant = NEW.tenant AND NEW.tenant IS NOT NULL; END'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Tenant_size_delete'
+            ' AFTER DELETE ON Cache FOR EACH ROW'
+            ' WHEN OLD.tenant IS NOT NULL BEGIN'
+            ' UPDATE Tenant SET size = size - OLD.tenant_size'
+            ' WHERE tenant = OLD.tenant;'
+            ' DELETE FROM Tenant WHERE tenant = OLD.tenant AND size <= 0; END'
         )
 
         # Create tag index if requested.
@@ -746,7 +836,17 @@ class Cache:
                 if name is not None:
                     _disk_remove(name)
 
-    def set(self, key, value, expire=None, read=False, tag=None, retry=False):
+    def set(
+        self,
+        key,
+        value,
+        expire=None,
+        read=False,
+        tag=None,
+        retry=False,
+        tenant=None,
+        tenant_size_limit=None,
+    ):
         """Set `key` and `value` item in cache.
 
         When `read` is `True`, `value` should be a file-like object opened
@@ -762,6 +862,8 @@ class Cache:
         :param bool read: read value as bytes from file (default False)
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant owning the item (default None)
+        :param int tenant_size_limit: optional byte limit for the tenant
         :return: True if item was set
         :raises Timeout: if database timeout occurs
 
@@ -771,6 +873,9 @@ class Cache:
         expire_time = None if expire is None else now + expire
         size, mode, filename, db_value = self._disk.store(value, read, key=key)
         columns = (expire_time, tag, size, mode, filename, db_value)
+        tenant_size = self._tenant_item_size(
+            db_key, size, mode, filename, db_value
+        )
 
         # The order of SELECT, UPDATE, and INSERT is important below.
         #
@@ -803,11 +908,21 @@ class Cache:
             if rows:
                 ((rowid, old_filename),) = rows
                 cleanup(old_filename)
-                self._row_update(rowid, now, columns)
+                self._row_update(
+                    rowid, now, columns, tenant, tenant_size
+                )
             else:
-                self._row_insert(db_key, raw, now, columns)
+                self._row_insert(
+                    db_key, raw, now, columns, tenant, tenant_size
+                )
 
-            self._cull(now, sql, cleanup)
+            self._cull(
+                now,
+                sql,
+                cleanup,
+                tenant=tenant,
+                tenant_size_limit=tenant_size_limit,
+            )
 
             return True
 
@@ -822,7 +937,9 @@ class Cache:
         """
         self.set(key, value, retry=True)
 
-    def _row_update(self, rowid, now, columns):
+    def _row_update(
+        self, rowid, now, columns, tenant=None, tenant_size=0
+    ):
         sql = self._sql
         expire_time, tag, size, mode, filename, value = columns
         sql(
@@ -835,7 +952,9 @@ class Cache:
             ' size = ?,'
             ' mode = ?,'
             ' filename = ?,'
-            ' value = ?'
+            ' value = ?,'
+            ' tenant = ?,'
+            ' tenant_size = ?'
             ' WHERE rowid = ?',
             (
                 now,  # store_time
@@ -847,18 +966,23 @@ class Cache:
                 mode,
                 filename,
                 value,
+                tenant,
+                tenant_size,
                 rowid,
             ),
         )
 
-    def _row_insert(self, key, raw, now, columns):
+    def _row_insert(
+        self, key, raw, now, columns, tenant=None, tenant_size=0
+    ):
         sql = self._sql
         expire_time, tag, size, mode, filename, value = columns
         sql(
             'INSERT INTO Cache('
             ' key, raw, store_time, expire_time, access_time,'
-            ' access_count, tag, size, mode, filename, value'
-            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' access_count, tag, size, mode, filename, value,'
+            ' tenant, tenant_size'
+            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 key,
                 raw,
@@ -871,13 +995,93 @@ class Cache:
                 mode,
                 filename,
                 value,
+                tenant,
+                tenant_size,
             ),
         )
 
-    def _cull(self, now, sql, cleanup, limit=None):
+    @staticmethod
+    def _byte_length(value):
+        """Return the number of bytes represented by a stored value."""
+        if value is None:
+            return 0
+        if isinstance(value, memoryview):
+            return value.nbytes
+        if isinstance(value, (bytes, bytearray)):
+            return len(value)
+        if isinstance(value, str):
+            return len(value.encode('utf-8'))
+        if isinstance(value, (int, float)):
+            return 8
+        return len(value)
+
+    def _tenant_item_size(self, db_key, size, mode, filename, db_value):
+        """Return bytes charged to a tenant for a stored item.
+
+        The same values are written to the ``tenant_size`` column and used by
+        the tenant accounting triggers, so usage reported to callers always
+        matches the bytes that were actually retained by the cache.
+        """
+        total = self._byte_length(db_key)
+
+        if filename is not None:
+            return total + size
+
+        return total + self._byte_length(db_value)
+
+    def _tenant_limit(self, tenant, override=None):
+        """Return byte limit for `tenant`, or None when unlimited."""
+        limit = getattr(self, 'tenant_size_limit', None)
+
+        if limit is None:
+            for name in ('tenant_limit', 'tenant_byte_limit', 'tenant_quota'):
+                limit = getattr(self, name, None)
+
+                if limit is not None:
+                    break
+
+        if override is not None:
+            limit = override
+
+        if isinstance(limit, dict):
+            limit = limit.get(tenant, limit.get(None))
+
+        return limit
+
+    def _tenant_usage(self, tenant, sql=None):
+        """Return current retained bytes for `tenant` from accounting."""
+        if tenant is None:
+            return 0
+
+        sql = self._sql if sql is None else sql
+        rows = sql(
+            'SELECT size FROM Tenant WHERE tenant = ?', (tenant,)
+        ).fetchall()
+        return rows[0][0] if rows else 0
+
+    def _cull(
+        self,
+        now,
+        sql,
+        cleanup,
+        limit=None,
+        tenant=None,
+        tenant_size_limit=None,
+    ):
         cull_limit = self.cull_limit if limit is None else limit
 
         if cull_limit == 0:
+            return
+
+        if tenant is not None:
+            self._cull_tenant(
+                now,
+                sql,
+                cleanup,
+                cull_limit,
+                tenant,
+                tenant_size_limit,
+            )
             return
 
         # Evict expired keys.
@@ -924,6 +1128,103 @@ class Cache:
             for (filename,) in rows:
                 cleanup(filename)
 
+    def _cull_tenant(
+        self, now, sql, cleanup, cull_limit, tenant, tenant_size_limit
+    ):
+        """Expire and evict items owned only by `tenant`."""
+        select_expired_template = (
+            'SELECT %s FROM Cache'
+            ' WHERE tenant = ? AND expire_time IS NOT NULL'
+            ' AND expire_time < ? ORDER BY expire_time LIMIT ?'
+        )
+
+        select_expired = select_expired_template % 'filename'
+        rows = sql(select_expired, (tenant, now, cull_limit)).fetchall()
+
+        if rows:
+            delete_expired = 'DELETE FROM Cache WHERE rowid IN (%s)' % (
+                select_expired_template % 'rowid'
+            )
+            sql(delete_expired, (tenant, now, cull_limit))
+
+            for (filename,) in rows:
+                cleanup(filename)
+
+            cull_limit -= len(rows)
+
+            if cull_limit == 0:
+                return
+
+        select_policy = EVICTION_POLICY[self.eviction_policy]['cull']
+
+        if select_policy is None:
+            return
+
+        limit = self._tenant_limit(tenant, tenant_size_limit)
+
+        if limit is None:
+            return
+
+        select_tenant = select_policy.replace(
+            'FROM Cache', 'FROM Cache WHERE tenant = ?', 1
+        )
+
+        while cull_limit > 0 and self._tenant_usage(tenant, sql) > limit:
+            rows = sql(
+                select_tenant.format(fields='filename', now=now),
+                (tenant, 1),
+            ).fetchall()
+
+            if not rows:
+                break
+
+            cull_limit -= 1
+            delete = (
+                'DELETE FROM Cache WHERE rowid IN (%s)'
+                % select_tenant.format(fields='rowid', now=now)
+            )
+            sql(delete, (tenant, 1))
+
+            for (filename,) in rows:
+                cleanup(filename)
+
+    def _evict_tenant_rows(self, tenant, retry=False, limit=None):
+        """Evict a batch of rows for `tenant` without a shard quota check."""
+        count = self.cull_limit if limit is None else limit
+
+        if count == 0:
+            return 0
+
+        select_policy = EVICTION_POLICY[self.eviction_policy]['cull']
+
+        if select_policy is None:
+            return 0
+
+        now = time.time()
+        select_tenant = select_policy.replace(
+            'FROM Cache', 'FROM Cache WHERE tenant = ?', 1
+        )
+
+        with self._transact(retry) as (sql, cleanup):
+            rows = sql(
+                select_tenant.format(fields='filename', now=now),
+                (tenant, count),
+            ).fetchall()
+
+            if not rows:
+                return 0
+
+            delete = (
+                'DELETE FROM Cache WHERE rowid IN (%s)'
+                % select_tenant.format(fields='rowid', now=now)
+            )
+            sql(delete, (tenant, count))
+
+            for (filename,) in rows:
+                cleanup(filename)
+
+            return len(rows)
+
     def touch(self, key, expire=None, retry=False):
         """Touch `key` in cache and update `expire` time.
 
@@ -961,7 +1262,17 @@ class Cache:
 
         return False
 
-    def add(self, key, value, expire=None, read=False, tag=None, retry=False):
+    def add(
+        self,
+        key,
+        value,
+        expire=None,
+        read=False,
+        tag=None,
+        retry=False,
+        tenant=None,
+        tenant_size_limit=None,
+    ):
         """Add `key` and `value` item to cache.
 
         Similar to `set`, but only add to cache if key not present.
@@ -982,6 +1293,8 @@ class Cache:
         :param bool read: read value as bytes from file (default False)
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant owning the item (default None)
+        :param int tenant_size_limit: optional byte limit for the tenant
         :return: True if item was added
         :raises Timeout: if database timeout occurs
 
@@ -991,6 +1304,9 @@ class Cache:
         expire_time = None if expire is None else now + expire
         size, mode, filename, db_value = self._disk.store(value, read, key=key)
         columns = (expire_time, tag, size, mode, filename, db_value)
+        tenant_size = self._tenant_item_size(
+            db_key, size, mode, filename, db_value
+        )
 
         with self._transact(retry, filename) as (sql, cleanup):
             rows = sql(
@@ -1007,15 +1323,25 @@ class Cache:
                     return False
 
                 cleanup(old_filename)
-                self._row_update(rowid, now, columns)
+                self._row_update(
+                    rowid, now, columns, tenant, tenant_size
+                )
             else:
-                self._row_insert(db_key, raw, now, columns)
+                self._row_insert(
+                    db_key, raw, now, columns, tenant, tenant_size
+                )
 
-            self._cull(now, sql, cleanup)
+            self._cull(
+                now,
+                sql,
+                cleanup,
+                tenant=tenant,
+                tenant_size_limit=tenant_size_limit,
+            )
 
             return True
 
-    def incr(self, key, delta=1, default=0, retry=False):
+    def incr(self, key, delta=1, default=0, retry=False, tenant=None):
         """Increment value by delta for item with key.
 
         If key is missing and default is None then raise KeyError. Else if key
@@ -1035,6 +1361,7 @@ class Cache:
         :param int delta: amount to increment (default 1)
         :param int default: value if key is missing (default 0)
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant owning the item (default None)
         :return: new value for item
         :raises KeyError: if key is not found and default is None
         :raises Timeout: if database timeout occurs
@@ -1058,8 +1385,11 @@ class Cache:
                 columns = (None, None) + self._disk.store(
                     value, False, key=key
                 )
-                self._row_insert(db_key, raw, now, columns)
-                self._cull(now, sql, cleanup)
+                tenant_size = self._tenant_item_size(db_key, *columns[2:])
+                self._row_insert(
+                    db_key, raw, now, columns, tenant, tenant_size
+                )
+                self._cull(now, sql, cleanup, tenant=tenant)
                 return value
 
             ((rowid, expire_time, filename, value),) = rows
@@ -1072,7 +1402,10 @@ class Cache:
                 columns = (None, None) + self._disk.store(
                     value, False, key=key
                 )
-                self._row_update(rowid, now, columns)
+                tenant_size = self._tenant_item_size(db_key, *columns[2:])
+                self._row_update(
+                    rowid, now, columns, tenant, tenant_size
+                )
                 self._cull(now, sql, cleanup)
                 cleanup(filename)
                 return value
@@ -1090,7 +1423,7 @@ class Cache:
 
             return value
 
-    def decr(self, key, delta=1, default=0, retry=False):
+    def decr(self, key, delta=1, default=0, retry=False, tenant=None):
         """Decrement value by delta for item with key.
 
         If key is missing and default is None then raise KeyError. Else if key
@@ -1113,12 +1446,13 @@ class Cache:
         :param int delta: amount to decrement (default 1)
         :param int default: value if key is missing (default 0)
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant owning the item (default None)
         :return: new value for item
         :raises KeyError: if key is not found and default is None
         :raises Timeout: if database timeout occurs
 
         """
-        return self.incr(key, -delta, default, retry)
+        return self.incr(key, -delta, default, retry, tenant=tenant)
 
     def get(
         self,
@@ -2098,7 +2432,43 @@ class Cache:
         args = [0, now or time.time(), 100]
         return self._select_delete(select, args, row_index=1, retry=retry)
 
-    def cull(self, retry=False):
+    def _enforce_tenant_limits(self, tenant=None, retry=False, batch=10):
+        """Evict tenant rows until each requested tenant is under its limit."""
+        if tenant is None:
+            configured = getattr(self, 'tenant_size_limit', None)
+
+            if configured is None:
+                return 0
+
+            rows = self._sql('SELECT tenant FROM Tenant').fetchall()
+            tenants = [row[0] for row in rows]
+        else:
+            tenants = [tenant]
+
+        count = 0
+
+        try:
+            for name in tenants:
+                limit = self._tenant_limit(name)
+
+                if limit is None:
+                    continue
+
+                while self._tenant_usage(name) > limit:
+                    removed = self._evict_tenant_rows(
+                        name, retry=retry, limit=batch
+                    )
+
+                    if removed == 0:
+                        break
+
+                    count += removed
+        except Timeout:
+            raise Timeout(count) from None
+
+        return count
+
+    def cull(self, retry=False, tenant=None):
         """Cull items from cache until volume is less than size limit.
 
         Removing items is an iterative process. In each iteration, a subset of
@@ -2112,10 +2482,14 @@ class Cache:
         `False` (default).
 
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant to cull (default None, all)
         :return: count of items removed
         :raises Timeout: if database timeout occurs
 
         """
+        if tenant is not None:
+            return self._enforce_tenant_limits(tenant, retry=retry, batch=10)
+
         now = time.time()
 
         # Remove expired items.
@@ -2151,7 +2525,7 @@ class Cache:
         except Timeout:
             raise Timeout(count) from None
 
-        return count
+        return count + self._enforce_tenant_limits(retry=retry, batch=10)
 
     def clear(self, retry=False):
         """Remove all items from cache.
@@ -2327,12 +2701,98 @@ class Cache:
 
         return result
 
-    def volume(self):
+    def tenant_usage(self, tenant=None, retry=False):
+        """Return retained bytes for a tenant.
+
+        When `tenant` is None, a mapping of every accounted tenant to its
+        retained bytes is returned in a single query.
+
+        :param str tenant: tenant name (default None, all tenants)
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: byte count or mapping of tenant to byte count
+
+        """
+        while True:
+            try:
+                if tenant is None:
+                    rows = self._sql(
+                        'SELECT tenant, size FROM Tenant'
+                    ).fetchall()
+                    return {name: size for name, size in rows}
+
+                return self._tenant_usage(tenant)
+            except sqlite3.OperationalError:
+                if not retry:
+                    raise
+                time.sleep(0.001)
+
+    def tenant_size(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_bytes(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_volume(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def get_tenant_usage(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def get_tenant_bytes(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_usage_bytes(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_stats(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def usage(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def set_tenant_size_limit(self, tenant, limit):
+        """Set the byte limit for `tenant`.
+
+        Passing None removes the limit for the tenant.
+
+        """
+        current = getattr(self, 'tenant_size_limit', None)
+
+        if isinstance(current, dict):
+            limits = dict(current)
+        elif current is None:
+            limits = {}
+        else:
+            limits = {None: current}
+
+        if limit is None:
+            limits.pop(tenant, None)
+        else:
+            limits[tenant] = limit
+
+        self.tenant_size_limit = limits
+        return limit
+
+    def volume(self, tenant=None):
         """Return estimated total size of cache on disk.
 
+        If `tenant` is given, return the retained bytes accounted to it.
+
+        :param str tenant: optional tenant name (default None)
         :return: size in bytes
 
         """
+        if tenant is not None:
+            return self.tenant_usage(tenant)
+
         ((page_count,),) = self._sql('PRAGMA page_count').fetchall()
         total_size = self._page_size * page_count + self.reset('size')
         return total_size
@@ -2398,6 +2858,15 @@ class Cache:
         :raises Timeout: if database timeout occurs
 
         """
+        if key in (
+            'tenant_size_limit',
+            'tenant_byte_limit',
+            'tenant_quota',
+            'tenant_limit',
+        ) and isinstance(value, dict):
+            setattr(self, 'tenant_size_limit', value)
+            return value
+
         sql = self._sql
         sql_retry = self._sql_retry
 

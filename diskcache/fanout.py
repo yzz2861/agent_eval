@@ -37,6 +37,22 @@ class FanoutCache:
         default_size_limit = DEFAULT_SETTINGS['size_limit']
         size_limit = settings.pop('size_limit', default_size_limit) / shards
 
+        tenant_size_limit = settings.pop(
+            'tenant_size_limit', DEFAULT_SETTINGS['tenant_size_limit']
+        )
+        tenant_byte_limit = settings.pop('tenant_byte_limit', None)
+        tenant_quota = settings.pop('tenant_quota', None)
+        tenant_limit = settings.pop('tenant_limit', None)
+
+        if tenant_byte_limit is not None:
+            tenant_size_limit = tenant_byte_limit
+
+        if tenant_quota is not None:
+            tenant_size_limit = tenant_quota
+
+        if tenant_limit is not None:
+            tenant_size_limit = tenant_limit
+
         self._count = shards
         self._directory = directory
         self._disk = disk
@@ -54,6 +70,117 @@ class FanoutCache:
         self._caches = {}
         self._deques = {}
         self._indexes = {}
+
+        # Tenant quotas are enforced across all shards instead of dividing the
+        # quota by the shard count. A shard only ever deletes rows owned by the
+        # tenant that triggered the write.
+        self._tenant_size_limit = tenant_size_limit
+
+    @property
+    def tenant_size_limit(self):
+        """Optional per-tenant byte limit, or mapping of tenant to limit."""
+        return self._tenant_size_limit
+
+    @tenant_size_limit.setter
+    def tenant_size_limit(self, value):
+        self._tenant_size_limit = value
+
+    @property
+    def tenant_byte_limit(self):
+        """Alias for :attr:`tenant_size_limit`."""
+        return self._tenant_size_limit
+
+    @tenant_byte_limit.setter
+    def tenant_byte_limit(self, value):
+        self._tenant_size_limit = value
+
+    @property
+    def tenant_quota(self):
+        """Alias for :attr:`tenant_size_limit`."""
+        return self._tenant_size_limit
+
+    @tenant_quota.setter
+    def tenant_quota(self, value):
+        self._tenant_size_limit = value
+
+    @property
+    def tenant_limit(self):
+        """Alias for :attr:`tenant_size_limit`."""
+        return self._tenant_size_limit
+
+    @tenant_limit.setter
+    def tenant_limit(self, value):
+        self._tenant_size_limit = value
+
+    def set_tenant_size_limit(self, tenant, limit):
+        """Set the byte limit for `tenant`.
+
+        Passing None removes the limit for the tenant.
+
+        """
+        current = self._tenant_size_limit
+
+        if isinstance(current, dict):
+            limits = dict(current)
+        elif current is None:
+            limits = {}
+        else:
+            limits = {None: current}
+
+        if limit is None:
+            limits.pop(tenant, None)
+        else:
+            limits[tenant] = limit
+
+        self._tenant_size_limit = limits
+        return limit
+
+    def _tenant_limit_for(self, tenant):
+        """Return byte limit for `tenant`, or None when unlimited."""
+        limit = self._tenant_size_limit
+
+        if isinstance(limit, dict):
+            limit = limit.get(tenant, limit.get(None))
+
+        return limit
+
+    def _enforce_tenant_quota(
+        self, tenant, tenant_size_limit=None, retry=False, auto=False
+    ):
+        """Evict only `tenant` rows until its global quota is satisfied."""
+        if tenant is None:
+            return 0
+
+        if auto and self.cull_limit == 0:
+            return 0
+
+        limit = self._tenant_limit_for(tenant)
+
+        if tenant_size_limit is not None:
+            limit = tenant_size_limit
+
+        if limit is None:
+            return 0
+
+        count = 0
+
+        while self.tenant_usage(tenant, retry=retry) > limit:
+            removed = 0
+
+            for shard in self._shards:
+                removed = shard._evict_tenant_rows(
+                    tenant, retry=retry, limit=1
+                )
+
+                if removed:
+                    break
+
+            if removed == 0:
+                break
+
+            count += removed
+
+        return count
 
     @property
     def directory(self):
@@ -99,7 +226,17 @@ class FanoutCache:
                 stack.enter_context(shard_transaction)
             yield
 
-    def set(self, key, value, expire=None, read=False, tag=None, retry=False):
+    def set(
+        self,
+        key,
+        value,
+        expire=None,
+        read=False,
+        tag=None,
+        retry=False,
+        tenant=None,
+        tenant_size_limit=None,
+    ):
         """Set `key` and `value` item in cache.
 
         When `read` is `True`, `value` should be a file-like object opened
@@ -115,15 +252,27 @@ class FanoutCache:
         :param bool read: read value as raw bytes from file (default False)
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant owning the item (default None)
+        :param int tenant_size_limit: optional byte limit for the tenant
         :return: True if item was set
 
         """
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.set(key, value, expire, read, tag, retry)
+            result = shard.set(
+                key, value, expire, read, tag, retry, tenant=tenant
+            )
         except Timeout:
             return False
+
+        if result and tenant is not None:
+            self._enforce_tenant_quota(
+                tenant, tenant_size_limit=tenant_size_limit, retry=retry,
+                auto=True
+            )
+
+        return result
 
     def __setitem__(self, key, value):
         """Set `key` and `value` item in cache.
@@ -158,7 +307,17 @@ class FanoutCache:
         except Timeout:
             return False
 
-    def add(self, key, value, expire=None, read=False, tag=None, retry=False):
+    def add(
+        self,
+        key,
+        value,
+        expire=None,
+        read=False,
+        tag=None,
+        retry=False,
+        tenant=None,
+        tenant_size_limit=None,
+    ):
         """Add `key` and `value` item to cache.
 
         Similar to `set`, but only add to cache if key not present.
@@ -179,17 +338,29 @@ class FanoutCache:
         :param bool read: read value as bytes from file (default False)
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant owning the item (default None)
+        :param int tenant_size_limit: optional byte limit for the tenant
         :return: True if item was added
 
         """
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.add(key, value, expire, read, tag, retry)
+            result = shard.add(
+                key, value, expire, read, tag, retry, tenant=tenant
+            )
         except Timeout:
             return False
 
-    def incr(self, key, delta=1, default=0, retry=False):
+        if result and tenant is not None:
+            self._enforce_tenant_quota(
+                tenant, tenant_size_limit=tenant_size_limit, retry=retry,
+                auto=True
+            )
+
+        return result
+
+    def incr(self, key, delta=1, default=0, retry=False, tenant=None):
         """Increment value by delta for item with key.
 
         If key is missing and default is None then raise KeyError. Else if key
@@ -209,6 +380,7 @@ class FanoutCache:
         :param int delta: amount to increment (default 1)
         :param int default: value if key is missing (default 0)
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant owning the item (default None)
         :return: new value for item on success else None
         :raises KeyError: if key is not found and default is None
 
@@ -216,11 +388,16 @@ class FanoutCache:
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.incr(key, delta, default, retry)
+            result = shard.incr(key, delta, default, retry, tenant=tenant)
         except Timeout:
             return None
 
-    def decr(self, key, delta=1, default=0, retry=False):
+        if result is not None and tenant is not None:
+            self._enforce_tenant_quota(tenant, retry=retry, auto=True)
+
+        return result
+
+    def decr(self, key, delta=1, default=0, retry=False, tenant=None):
         """Decrement value by delta for item with key.
 
         If key is missing and default is None then raise KeyError. Else if key
@@ -250,9 +427,14 @@ class FanoutCache:
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.decr(key, delta, default, retry)
+            result = shard.decr(key, delta, default, retry, tenant=tenant)
         except Timeout:
             return None
+
+        if result is not None and tenant is not None:
+            self._enforce_tenant_quota(tenant, retry=retry, auto=True)
+
+        return result
 
     def get(
         self,
@@ -453,17 +635,26 @@ class FanoutCache:
         """
         return self._remove('evict', args=(tag,), retry=retry)
 
-    def cull(self, retry=False):
+    def cull(self, retry=False, tenant=None):
         """Cull items from cache until volume is less than size limit.
 
         If database timeout occurs then fails silently unless `retry` is set to
         `True` (default `False`).
 
         :param bool retry: retry if database timeout occurs (default False)
+        :param str tenant: optional tenant to cull (default None, all)
         :return: count of items removed
 
         """
-        return self._remove('cull', retry=retry)
+        if tenant is not None:
+            return self._enforce_tenant_quota(tenant, retry=retry)
+
+        total = self._remove('cull', retry=retry)
+
+        for name in self.tenant_usage(retry=retry):
+            total += self._enforce_tenant_quota(name, retry=retry)
+
+        return total
 
     def clear(self, retry=False):
         """Remove all items from cache.
@@ -504,12 +695,75 @@ class FanoutCache:
         total_misses = sum(misses for _, misses in results)
         return total_hits, total_misses
 
-    def volume(self):
+    def tenant_usage(self, tenant=None, retry=False):
+        """Return retained bytes for a tenant across all shards.
+
+        When `tenant` is None, a mapping of all tenants to retained bytes is
+        returned. The query is a single pass over each shard's accounting.
+
+        :param str tenant: tenant name (default None, all tenants)
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: byte count or mapping of tenant to byte count
+
+        """
+        if tenant is None:
+            result = {}
+
+            for shard in self._shards:
+                for name, size in shard.tenant_usage(retry=retry).items():
+                    result[name] = result.get(name, 0) + size
+
+            return result
+
+        return sum(
+            shard.tenant_usage(tenant, retry=retry)
+            for shard in self._shards
+        )
+
+    def tenant_size(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_bytes(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_volume(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def get_tenant_usage(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def get_tenant_bytes(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_usage_bytes(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def tenant_stats(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def usage(self, tenant=None, retry=False):
+        """Alias for :meth:`tenant_usage`."""
+        return self.tenant_usage(tenant, retry)
+
+    def volume(self, tenant=None):
         """Return estimated total size of cache on disk.
 
+        If `tenant` is given, return the retained bytes accounted to it.
+
+        :param str tenant: optional tenant name (default None)
         :return: size in bytes
 
         """
+        if tenant is not None:
+            return self.tenant_usage(tenant)
+
         return sum(shard.volume() for shard in self._shards)
 
     def close(self):
@@ -564,6 +818,16 @@ class FanoutCache:
         :return: updated value for item
 
         """
+        if key in (
+            'tenant_size_limit',
+            'tenant_byte_limit',
+            'tenant_quota',
+            'tenant_limit',
+        ):
+            if value is not ENOVAL:
+                self._tenant_size_limit = value
+            return self._tenant_size_limit
+
         for shard in self._shards:
             while True:
                 try:
