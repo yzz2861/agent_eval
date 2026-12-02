@@ -12,6 +12,8 @@ Connection
 .. autoclass:: Connection
     :special-members: __aenter__, __aexit__, __await__
 
+.. autoclass:: SQLCheckResult
+
 Cursors
 -------
 
@@ -48,4 +50,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

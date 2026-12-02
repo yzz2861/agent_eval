@@ -381,6 +381,114 @@ class SmokeTest(IsolatedAsyncioTestCase):
             with self.assertRaises(sqlite3.DatabaseError):
                 await db.execute("CREATE TABLE test_exception (id INTEGER)")
 
+    async def test_check_sql_tracks_main_and_attached_schema_versions(self):
+        attached_db = self.db.with_name("attached.db")
+        other_main = sqlite3.connect(self.db)
+        other_attached = sqlite3.connect(attached_db)
+        self.addCleanup(other_main.close)
+        self.addCleanup(other_attached.close)
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("CREATE TABLE shared (id INTEGER, label TEXT)")
+            await db.execute(
+                "ATTACH DATABASE ? AS session", (str(attached_db),)
+            )
+            await db.execute(
+                "CREATE TABLE session.shared (id INTEGER, label TEXT)"
+            )
+            await db.executemany(
+                "INSERT INTO shared VALUES (?, ?)",
+                [(1, "main old"), (2, "main keep")],
+            )
+            await db.executemany(
+                "INSERT INTO session.shared VALUES (?, ?)",
+                [(1, "session old"), (2, "session keep")],
+            )
+            await db.commit()
+
+            check = await db.check_sql(
+                "SELECT label FROM shared WHERE id = ?", (1,)
+            )
+            self.assertIsInstance(check, aiosqlite.SQLCheckResult)
+            self.assertEqual(
+                check.schema_versions, {"main": 1, "session": 1}
+            )
+            self.assertFalse(await check.is_stale(db))
+
+            other_main.execute("ALTER TABLE shared RENAME COLUMN label TO name")
+            other_main.commit()
+
+            self.assertTrue(await check.is_stale(db))
+            self.assertEqual(
+                await check.stale_schemas(db), {"main": (1, 2)}
+            )
+
+            main_check = await db.check_sql(
+                "SELECT name FROM shared WHERE id = ?", (1,)
+            )
+            other_attached.execute(
+                "ALTER TABLE shared RENAME COLUMN label TO session_name"
+            )
+            other_attached.commit()
+
+            self.assertEqual(
+                await main_check.stale_schemas(db),
+                {"session": (1, 2)},
+            )
+
+            async with db.execute(
+                "SELECT name FROM shared WHERE id = ?", (1,)
+            ) as cursor:
+                self.assertEqual(await cursor.fetchall(), [("main old",)])
+
+            session_check = await db.check_sql(
+                "SELECT session_name FROM session.shared WHERE id = ?", (1,)
+            )
+            async with db.execute(
+                "SELECT session_name FROM session.shared WHERE id = ?", (1,)
+            ) as cursor:
+                self.assertEqual(await cursor.fetchall(), [("session old",)])
+            self.assertFalse(await session_check.is_stale(db))
+
+    async def test_check_sql_does_not_execute_sql(self):
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE checked (id INTEGER)")
+
+            await db.check_sql("INSERT INTO checked VALUES (?)", (1,))
+
+            async with db.execute("SELECT COUNT(*) FROM checked") as cursor:
+                self.assertEqual(await cursor.fetchone(), (0,))
+
+    async def test_check_sql_becomes_stale_after_ddl(self):
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE preview (id INTEGER)")
+            check = await db.check_sql("SELECT * FROM preview WHERE id = ?", (1,))
+
+            await db.execute("ALTER TABLE preview RENAME COLUMN id TO value")
+            await db.commit()
+
+            self.assertEqual(await check.stale_schemas(db), {"main": (1, 2)})
+            async with db.execute(
+                "SELECT * FROM preview WHERE value = ?", (1,)
+            ) as cursor:
+                self.assertEqual(await cursor.fetchall(), [])
+
+    async def test_check_sql_only_runs_on_worker_thread(self):
+        db = await aiosqlite.connect(":memory:")
+        self.addAsyncCleanup(db.close)
+
+        def call_from_event_loop_thread():
+            return db._check_sql("SELECT ?", (1,))
+
+        with self.assertRaisesRegex(
+            RuntimeError, "SQL checks must run on the connection worker thread"
+        ):
+            call_from_event_loop_thread()
+
+        check = await db.check_sql("SELECT ?", (1,))
+        self.assertEqual(check.sql, "SELECT ?")
+        self.assertEqual(check.parameters, (1,))
+
     async def test_connect_error(self):
         bad_db = Path("/something/that/shouldnt/exist.db")
         with self.assertRaisesRegex(OperationalError, "unable to open database"):

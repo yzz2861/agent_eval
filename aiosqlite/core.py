@@ -9,17 +9,18 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncIterator, Generator, Iterable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
-from threading import Thread
+from threading import current_thread, Thread
 from typing import Any, Callable, Literal, Optional, Union
 from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = ["connect", "Connection", "Cursor", "SQLCheckResult"]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -27,6 +28,39 @@ LOG = logging.getLogger("aiosqlite")
 
 
 IsolationLevel = Optional[Literal["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]]
+
+
+@dataclass(frozen=True)
+class SQLCheckResult:
+    """Result of a safe SQL check and the schema versions available at that time."""
+
+    sql: str
+    parameters: Any
+    schema_versions: dict[str, int]
+
+    def _current_versions(self, connection: "Connection") -> dict[str, int]:
+        return connection._schema_versions()
+
+    async def stale_schemas(
+        self, connection: "Connection"
+    ) -> dict[str, tuple[int, int]]:
+        """Return changed or removed schemas as ``name: (old_version, new_version)``."""
+        current_versions = await connection._execute(self._current_versions, connection)
+        changed: dict[str, tuple[int, int]] = {}
+
+        schema_names = self.schema_versions.keys() | current_versions.keys()
+
+        for schema_name in schema_names:
+            old_version = self.schema_versions.get(schema_name, 0)
+            current_version = current_versions.get(schema_name)
+            if current_version != old_version:
+                changed[schema_name] = (old_version, current_version or 0)
+
+        return changed
+
+    async def is_stale(self, connection: "Connection") -> bool:
+        """Return whether any schema version changed after the SQL check."""
+        return bool(await self.stale_schemas(connection))
 
 
 def set_result(fut: asyncio.Future, result: Any) -> None:
@@ -147,6 +181,38 @@ class Connection:
         cursor = self._conn.execute(sql, parameters)
         return cursor.fetchall()
 
+    def _assert_worker_thread(self) -> None:
+        if current_thread() is not self._thread:
+            raise RuntimeError("SQL checks must run on the connection worker thread")
+
+    def _schema_versions(self) -> dict[str, int]:
+        self._assert_worker_thread()
+
+        schema_versions = {}
+        for _, schema_name, _ in self._conn.execute("PRAGMA database_list"):
+            if schema_name == "temp":
+                continue
+
+            quoted_name = schema_name.replace('"', '""')
+            row = self._conn.execute(
+                f'PRAGMA "{quoted_name}".schema_version'
+            ).fetchone()
+            schema_versions[schema_name] = row[0]
+
+        return schema_versions
+
+    def _check_sql(self, sql: str, parameters: Any) -> "SQLCheckResult":
+        self._assert_worker_thread()
+
+        cursor = self._conn.execute(f"EXPLAIN {sql}", parameters)
+        cursor.close()
+
+        return SQLCheckResult(
+            sql=sql,
+            parameters=parameters,
+            schema_versions=self._schema_versions(),
+        )
+
     async def _execute(self, fn, *args, **kwargs):
         """Queue a function with the given arguments for execution."""
         if not self._running or not self._connection:
@@ -222,6 +288,14 @@ class Connection:
             parameters = []
         cursor = await self._execute(self._conn.execute, sql, parameters)
         return Cursor(self, cursor)
+
+    async def check_sql(
+        self, sql: str, parameters: Optional[Iterable[Any]] = None
+    ) -> SQLCheckResult:
+        """Check SQL without executing it and record the current schema versions."""
+        if parameters is None:
+            parameters = ()
+        return await self._execute(self._check_sql, sql, parameters)
 
     @contextmanager
     async def execute_insert(
