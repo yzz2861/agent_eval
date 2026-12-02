@@ -146,6 +146,46 @@ routes = [
 app = Starlette(routes=routes)
 ```
 
+### Mount state
+
+A mount can provide state for the application below it. The mount state is
+merged over the state inherited from the outer application, so nested mappings
+only need to declare the keys they override. Requests still read the final value
+from `request.state`.
+
+```python
+shared_app = Starlette(routes=[Route("/", limits_endpoint)])
+
+app = Starlette(
+    lifespan=lifespan,
+    routes=[
+        Mount(
+            "/sorting",
+            app=shared_app,
+            state={"limits": {"attachments": 4}},
+            state_write_scope={"limits": {"attachments": True}},
+        ),
+        Mount(
+            "/preview",
+            app=shared_app,
+            state={"limits": {"previews": 7}},
+        ),
+    ],
+)
+```
+
+The state received by the mounted application is built per request. Changes to
+the state, including changes to nested dictionaries, lists, and sets, stay local
+to that request and are not written back to the mount state or outer lifespan
+state. Set `state_inherit=False` to start the mounted state from an empty
+mapping instead of inheriting the outer state. `state_inherit` can also be a
+collection or mapping of keys, which restricts inheritance to those entries.
+
+`state_write_scope` limits which keys the mount may override. A collection limits
+top-level keys, while a mapping can describe the allowed keys at each nesting
+level. Dotted strings and tuples identify nested keys. When omitted, all keys in
+`state` may override inherited values.
+
 ## Reverse URL lookups
 
 You'll often want to be able to generate the URL for a particular route,

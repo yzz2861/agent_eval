@@ -7,7 +7,7 @@ import re
 import traceback
 import types
 import warnings
-from collections.abc import Awaitable, Callable, Collection, Generator, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, asynccontextmanager
 from enum import Enum
 from re import Pattern
@@ -88,6 +88,151 @@ def websocket_session(
 
 def get_name(endpoint: Callable[..., Any]) -> str:
     return getattr(endpoint, "__name__", endpoint.__class__.__name__)
+
+
+_STATE_OPTION_ALIASES = {
+    "inherit": "inherit_state",
+    "inherit_state": "inherit_state",
+    "state_inherit": "inherit_state",
+    "state_inheritance": "inherit_state",
+    "state_write": "write_scope",
+    "state_writes": "write_scope",
+    "writable": "write_scope",
+    "writable_state": "write_scope",
+    "write": "write_scope",
+    "writes": "write_scope",
+    "write_scope": "write_scope",
+    "state_write_scope": "write_scope",
+}
+
+
+def _state_items(state: Any) -> list[tuple[str, Any]]:
+    if isinstance(state, Mapping):
+        return list(state.items())
+    try:
+        return [(key, state[key]) for key in state]
+    except TypeError:
+        raise TypeError("State overrides must be a mapping.") from None
+
+
+def _copy_state_value(value: Any, memo: dict[int, Any]) -> Any:
+    if isinstance(value, dict):
+        if id(value) in memo:
+            return memo[id(value)]
+        copied: dict[Any, Any] = {}
+        memo[id(value)] = copied
+        for key, item in value.items():
+            copied[key] = _copy_state_value(item, memo)
+        return copied
+    if isinstance(value, list):
+        if id(value) in memo:
+            return memo[id(value)]
+        copied_list: list[Any] = []
+        memo[id(value)] = copied_list
+        copied_list.extend(_copy_state_value(item, memo) for item in value)
+        return copied_list
+    if isinstance(value, set):
+        if id(value) in memo:
+            return memo[id(value)]
+        copied_set: set[Any] = set()
+        memo[id(value)] = copied_set
+        for item in value:
+            copied_set.add(_copy_state_value(item, memo))
+        return copied_set
+    if isinstance(value, tuple):
+        return tuple(_copy_state_value(item, memo) for item in value)
+    return value
+
+
+def _is_collection(value: Any) -> bool:
+    return isinstance(value, Collection) and not isinstance(value, (str, bytes, Mapping))
+
+
+def _collection_to_scope(entries: Collection[Any]) -> dict[str, Any]:
+    scope: dict[str, Any] = {}
+    for entry in entries:
+        parts = (
+            entry.split(".") if isinstance(entry, str) else list(entry) if isinstance(entry, (tuple, list)) else [entry]
+        )
+        if not parts or not all(isinstance(part, str) for part in parts):
+            continue
+        node = scope
+        for part in parts[:-1]:
+            child = node.setdefault(part, {})
+            if not isinstance(child, dict):
+                break
+            node = child
+        else:
+            node[parts[-1]] = True
+    return scope
+
+
+def _filter_state_override(state: Any, write_scope: Any) -> dict[str, Any]:
+    if state is None:
+        return {}
+    items = _state_items(state)
+    if write_scope is None or write_scope is True:
+        return dict(items)
+    if write_scope is False:
+        return {}
+
+    if isinstance(write_scope, str):
+        write_scope = {write_scope: True}
+    if _is_collection(write_scope):
+        write_scope = _collection_to_scope(write_scope)
+
+    if isinstance(write_scope, Mapping):
+        scope_items = write_scope.items()
+        filtered: dict[str, Any] = {}
+        allowed_by_key = dict(scope_items)
+        for key, value in items:
+            allowed = allowed_by_key.get(key, False)
+            if allowed is False or allowed is None:
+                continue
+            if isinstance(allowed, Mapping) and isinstance(value, Mapping):
+                filtered[key] = _filter_state_override(value, allowed)
+            elif _is_collection(allowed) and isinstance(value, Mapping):
+                filtered[key] = _filter_state_override(value, allowed)
+            else:
+                filtered[key] = value
+        return filtered
+
+    allowed_keys = {key for key in write_scope if isinstance(key, str)}
+    return {key: value for key, value in items if key in allowed_keys}
+
+
+def _merge_state(base: Any, override: Mapping[str, Any]) -> dict[str, Any]:
+    memo: dict[int, Any] = {}
+    if isinstance(base, Mapping):
+        merged: dict[str, Any] = _copy_state_value(dict(base), memo)
+    else:
+        merged = {}
+    for key, value in override.items():
+        inherited = merged.get(key)
+        if isinstance(inherited, dict) and isinstance(value, Mapping):
+            merged[key] = _merge_state(inherited, value)
+        else:
+            merged[key] = _copy_state_value(value, memo)
+    return merged
+
+
+def _build_mount_state(
+    inherited_state: Any,
+    state: Any,
+    *,
+    inherit: Any,
+    write_scope: Any,
+) -> dict[str, Any]:
+    override = _filter_state_override(state, write_scope)
+    if inherit is True:
+        base = inherited_state
+    elif inherit is False or inherit is None:
+        base = {}
+    elif isinstance(inherited_state, Mapping):
+        base = _filter_state_override(inherited_state, inherit)
+    else:
+        base = {}
+    return _merge_state(base, override)
 
 
 def replace_params(
@@ -379,10 +524,32 @@ class Mount(BaseRoute):
         *,
         middleware: Sequence[Middleware] | None = None,
         max_body_size: int | None = None,
+        state: Mapping[str, Any] | None = None,
+        state_inherit: Any = True,
+        state_write_scope: Any = None,
+        **state_options: Any,
     ) -> None:
         assert path == "" or path.startswith("/"), "Routed paths must start with '/'"
         assert app is not None or routes is not None, "Either 'app=...', or 'routes=' must be specified"
+        for option, value in state_options.items():
+            if option == "state_scope":
+                if isinstance(value, bool):
+                    state_inherit = value
+                else:
+                    state_write_scope = value
+                continue
+            try:
+                normalized_option = _STATE_OPTION_ALIASES[option]
+            except KeyError:
+                raise TypeError(f"Unknown state option: {option!r}") from None
+            if normalized_option == "inherit_state":
+                state_inherit = value
+            else:
+                state_write_scope = value
         self.path = path.rstrip("/")
+        self.state = state
+        self.state_inherit = state_inherit
+        self.state_write_scope = state_write_scope
         if app is not None:
             self._base_app: ASGIApp = app
         else:
@@ -430,6 +597,13 @@ class Mount(BaseRoute):
                     "root_path": root_path + matched_path,
                     "endpoint": self.app,
                 }
+                if self.state is not None or not self.state_inherit or self.state_write_scope is not None:
+                    child_scope["state"] = _build_mount_state(
+                        scope.get("state", {}),
+                        self.state,
+                        inherit=self.state_inherit,
+                        write_scope=self.state_write_scope,
+                    )
                 return Match.FULL, child_scope
         return Match.NONE, {}
 
@@ -737,8 +911,26 @@ class Router:
     def __eq__(self, other: Any) -> bool:
         return isinstance(other, Router) and self.routes == other.routes
 
-    def mount(self, path: str, app: ASGIApp, name: str | None = None) -> None:  # pragma: no cover
-        route = Mount(path, app=app, name=name)
+    def mount(
+        self,
+        path: str,
+        app: ASGIApp,
+        name: str | None = None,
+        *,
+        state: Mapping[str, Any] | None = None,
+        state_inherit: Any = True,
+        state_write_scope: Any = None,
+        **state_options: Any,
+    ) -> None:  # pragma: no cover
+        route = Mount(
+            path,
+            app=app,
+            name=name,
+            state=state,
+            state_inherit=state_inherit,
+            state_write_scope=state_write_scope,
+            **state_options,
+        )
         self.routes.append(route)
 
     def host(self, host: str, app: ASGIApp, name: str | None = None) -> None:  # pragma: no cover

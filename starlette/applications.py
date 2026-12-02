@@ -95,8 +95,26 @@ class Starlette:
             self.middleware_stack = self.build_middleware_stack()
         await self.middleware_stack(scope, receive, send)
 
-    def mount(self, path: str, app: ASGIApp, name: str | None = None) -> None:
-        self.router.mount(path, app=app, name=name)  # pragma: no cover
+    def mount(
+        self,
+        path: str,
+        app: ASGIApp,
+        name: str | None = None,
+        *,
+        state: Mapping[str, Any] | None = None,
+        state_inherit: Any = True,
+        state_write_scope: Any = None,
+        **state_options: Any,
+    ) -> None:
+        self.router.mount(
+            path,
+            app=app,
+            name=name,
+            state=state,
+            state_inherit=state_inherit,
+            state_write_scope=state_write_scope,
+            **state_options,
+        )  # pragma: no cover
 
     def host(self, host: str, app: ASGIApp, name: str | None = None) -> None:
         self.router.host(host, app=app, name=name)  # pragma: no cover

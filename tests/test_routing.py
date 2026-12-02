@@ -763,6 +763,70 @@ def test_lifespan_state_async_cm(test_client_factory: TestClientFactory) -> None
     assert shutdown_complete
 
 
+def test_mount_state_inherits_and_isolates_nested_values(
+    test_client_factory: TestClientFactory,
+) -> None:
+    defaults = {"limits": {"attachments": 10, "previews": 2}}
+    sorting_limits = {"limits": {"attachments": 4}, "feature": "sorting"}
+    preview_limits = {"limits": {"previews": 7}, "feature": "preview"}
+
+    async def limits_endpoint(request: Request) -> JSONResponse:
+        limits = request.state["limits"]
+        limits["attachments"] += 1
+        return JSONResponse({"limits": limits, "feature": request.state["feature"]})
+
+    shared_app = Starlette(routes=[Route("/", limits_endpoint)])
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[dict[str, dict[str, int]]]:
+        yield defaults
+
+    app = Starlette(
+        lifespan=lifespan,
+        routes=[
+            Mount("/sorting", app=shared_app, state=sorting_limits),
+            Mount("/preview", app=shared_app, state=preview_limits),
+        ],
+    )
+
+    with test_client_factory(app) as client:
+        sorting_response = client.get("/sorting/")
+        preview_response = client.get("/preview/")
+
+    assert sorting_response.json() == {
+        "limits": {"attachments": 5, "previews": 2},
+        "feature": "sorting",
+    }
+    assert preview_response.json() == {
+        "limits": {"attachments": 11, "previews": 7},
+        "feature": "preview",
+    }
+    assert defaults == {"limits": {"attachments": 10, "previews": 2}}
+    assert sorting_limits == {"limits": {"attachments": 4}, "feature": "sorting"}
+    assert preview_limits == {"limits": {"previews": 7}, "feature": "preview"}
+
+
+def test_mount_state_write_scope_limits_overrides(
+    test_client_factory: TestClientFactory,
+) -> None:
+    async def state_endpoint(request: Request) -> JSONResponse:
+        return JSONResponse(dict(request.state["settings"]))
+
+    app = Starlette(
+        routes=[
+            Mount(
+                "/sorting",
+                routes=[Route("/", state_endpoint)],
+                state={"settings": {"attachments": 4, "retention": 1}},
+                state_write_scope={"settings": {"attachments": True}},
+            )
+        ]
+    )
+
+    response = test_client_factory(app).get("/sorting/")
+    assert response.json() == {"attachments": 4}
+
+
 def test_raise_on_startup(test_client_factory: TestClientFactory) -> None:
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[Never]:
