@@ -321,6 +321,7 @@ class Request:
 
         self.stream = env['wsgi.input']
         self._bounded_stream: BoundedStream | None = None  # Lazy wrapping
+        self._stream_pos = self._get_stream_position()
 
         # PERF(kgriffs): Technically, we should spend a few more
         # cycles and parse the content type for real, but
@@ -472,6 +473,79 @@ class Request:
             self._bounded_stream = self._get_wrapped_wsgi_input()
 
         return self._bounded_stream
+
+    @property
+    def body_consumed(self) -> int:
+        """Number of request body bytes consumed by the application so far.
+
+        The value is passive: accessing this property does not read from the
+        request stream. It includes bytes read via :attr:`bounded_stream`, as
+        well as any bytes that were read directly from a seekable native WSGI
+        input stream.
+        """
+        if self.is_websocket:
+            return 0
+
+        consumed = self.bounded_stream.tell()
+
+        # NOTE(vytas): WSGI apps may also read directly from req.stream. When
+        #   the native stream supports tell(), use its position as a fallback
+        #   so that this status remains accurate in that case too.
+        position = self._get_stream_position()
+        start = getattr(self, '_stream_pos', None)
+        if position is not None and start is not None:
+            consumed = max(consumed, position - start)
+
+        return consumed
+
+    @property
+    def body_remaining(self) -> int | None:
+        """Number of request body bytes that have not been consumed yet.
+
+        Returns ``None`` when the body length is unknown and the stream has
+        not yet reached EOF. For an empty body, this property returns ``0``.
+        """
+        if self.is_websocket:
+            return 0
+
+        content_length = self.content_length
+        if content_length is None:
+            return 0 if self.bounded_stream.eof else None
+
+        return max(content_length - self.body_consumed, 0)
+
+    @property
+    def body_complete(self) -> bool:
+        """Whether the application has consumed the entire request body.
+
+        This property only inspects already-known stream state; it never reads
+        from the request stream in order to determine completion. When this
+        property is ``False``, the caller is responsible for draining the
+        remainder (or intentionally leaving it to the server).
+        """
+        if self.is_websocket:
+            return True
+
+        if self.bounded_stream.eof:
+            return True
+
+        content_length = self.content_length
+        return content_length is not None and self.body_consumed >= content_length
+
+    @property
+    def body_bytes_consumed(self) -> int:
+        """Alias for :attr:`body_consumed`."""
+        return self.body_consumed
+
+    @property
+    def body_bytes_remaining(self) -> int | None:
+        """Alias for :attr:`body_remaining`."""
+        return self.body_remaining
+
+    @property
+    def body_completed(self) -> bool:
+        """Alias for :attr:`body_complete`."""
+        return self.body_complete
 
     @property
     def date(self) -> datetime | None:
@@ -2872,6 +2946,27 @@ class Request:
     # ------------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------------
+
+    def _get_stream_position(self) -> int | None:
+        """Return the native input stream position, if it can be determined."""
+        stream: Any = self.stream
+        visited: set[int] = set()
+
+        while stream is not None and id(stream) not in visited:
+            visited.add(id(stream))
+
+            tell = getattr(stream, 'tell', None)
+            if tell is not None:
+                try:
+                    return int(tell())
+                except (OSError, ValueError):
+                    return None
+
+            # NOTE(vytas): wsgiref.validate.InputWrapper exposes the wrapped
+            #   stream via its 'input' attribute, but does not implement tell().
+            stream = getattr(stream, 'input', None)
+
+        return None
 
     def _get_wrapped_wsgi_input(self) -> BoundedStream:
         try:

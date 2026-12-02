@@ -141,6 +141,8 @@ async def test_tell_with_preloaded_body(content_length, read_method):
     expected = b'abcdefg'[:content_length]
 
     assert stream.tell() == 0
+    assert stream.bytes_consumed == 0
+    assert stream.bytes_read == 0
     assert await stream.read(0) == b''
     assert stream.tell() == 0
 
@@ -157,6 +159,8 @@ async def test_tell_with_preloaded_body(content_length, read_method):
         await stream.exhaust()
 
     assert stream.tell() == len(expected)
+    assert stream.bytes_consumed == len(expected)
+    assert stream.bytes_read == len(expected)
     assert await stream.read() == b''
     assert stream.tell() == len(expected)
     assert stream.eof

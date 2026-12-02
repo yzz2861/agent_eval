@@ -52,12 +52,35 @@ class BoundedStream(io.IOBase):
         self.stream_len = stream_len
 
         self._bytes_remaining = self.stream_len
+        self._bytes_read = 0
+        self._stream_pos = self._get_underlying_position()
+
+    def _get_underlying_position(self) -> int | None:
+        stream: object | None = self.stream
+        visited: set[int] = set()
+
+        while stream is not None and id(stream) not in visited:
+            visited.add(id(stream))
+
+            tell = getattr(stream, 'tell', None)
+            if tell is not None:
+                try:
+                    return int(tell())
+                except (OSError, ValueError):
+                    return None
+
+            stream = getattr(stream, 'input', None)
+
+        return None
 
     def __iter__(self) -> BoundedStream:
         return self
 
     def __next__(self) -> bytes:
-        return next(self.stream)
+        chunk = next(self.stream)
+        self._bytes_read += len(chunk)
+        self._bytes_remaining = max(self._bytes_remaining - len(chunk), 0)
+        return chunk
 
     next = __next__
 
@@ -84,8 +107,22 @@ class BoundedStream(io.IOBase):
         if size is None or size == -1 or size > self._bytes_remaining:
             size = self._bytes_remaining
 
-        self._bytes_remaining -= size
-        return target(size)
+        result = target(size)
+
+        if isinstance(result, list):
+            num_bytes = sum(len(chunk) for chunk in result)
+        else:
+            num_bytes = len(result)
+
+        self._bytes_read += num_bytes
+        self._bytes_remaining -= num_bytes
+
+        # NOTE(vytas): A short read may simply mean that the underlying
+        #   stream reached EOF before the Content-Length was satisfied.
+        if num_bytes == 0 and size > 0:
+            self._bytes_remaining = 0
+
+        return result
 
     def readable(self) -> bool:
         """Return ``True`` always."""
@@ -159,6 +196,24 @@ class BoundedStream(io.IOBase):
             chunk = self.read(chunk_size)
             if not chunk:
                 break
+
+    def tell(self) -> int:
+        """Return the number of bytes read from the stream so far."""
+        position = self._get_underlying_position()
+        if position is not None and self._stream_pos is not None:
+            return max(self._bytes_read, position - self._stream_pos)
+
+        return self._bytes_read
+
+    @property
+    def bytes_consumed(self) -> int:
+        """Number of bytes read from the stream so far."""
+        return self.tell()
+
+    @property
+    def bytes_read(self) -> int:
+        """Alias for :attr:`bytes_consumed`."""
+        return self.tell()
 
     @property
     def eof(self) -> bool:

@@ -101,6 +101,26 @@ class TestRequestBody:
 
         assert req.bounded_stream is req.stream
 
+    async def test_body_status_with_unknown_length(self):
+        body = b'declared-later'
+        scope = testing.create_scope()
+        req_event_emitter = testing.ASGIRequestEventEmitter(body)
+        req = falcon.asgi.Request(scope, req_event_emitter)
+
+        assert req.body_consumed == 0
+        assert req.body_remaining is None
+        assert not req.body_complete
+
+        assert await req.stream.read(4) == body[:4]
+        assert req.body_consumed == 4
+        assert req.body_remaining is None
+        assert not req.body_complete
+
+        assert await req.stream.read() == body[4:]
+        assert req.body_consumed == len(body)
+        assert req.body_remaining == 0
+        assert req.body_complete
+
     def test_request_repr(self):
         scope = testing.create_scope()
         req_event_emitter = testing.ASGIRequestEventEmitter(b'', disconnect_at=0)

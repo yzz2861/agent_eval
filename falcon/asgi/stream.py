@@ -205,6 +205,16 @@ class BoundedStream:
         return self._pos
 
     @property
+    def bytes_consumed(self) -> int:
+        """Number of bytes read from the stream so far."""
+        return self._pos
+
+    @property
+    def bytes_read(self) -> int:
+        """Alias for :attr:`bytes_consumed`."""
+        return self._pos
+
+    @property
     def closed(self) -> bool:
         return self._closed
 
@@ -400,8 +410,8 @@ class BoundedStream:
                     #   expecting. This *should* never happen, but better
                     #   safe than sorry.
                     chunks.append(next_chunk[: self._bytes_remaining])
-                    self._bytes_remaining = 0
                     num_bytes_available += self._bytes_remaining
+                    self._bytes_remaining = 0
 
             # NOTE(kgriffs): This also handles the case of receiving
             #   the event: {'type': 'http.disconnect'}

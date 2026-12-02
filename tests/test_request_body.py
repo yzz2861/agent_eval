@@ -95,6 +95,34 @@ class TestRequestBody:
         data = bounded_stream.read()
         assert len(data) == 0
 
+    def test_body_status_empty_body(self):
+        req = falcon.Request(testing.create_environ())
+
+        assert req.body_consumed == 0
+        assert req.body_remaining == 0
+        assert req.body_complete
+        assert req.body_bytes_consumed == 0
+        assert req.body_bytes_remaining == 0
+        assert req.body_completed
+
+    def test_body_status_websocket(self):
+        req = falcon.Request(testing.create_environ())
+        req.is_websocket = True
+
+        assert req.body_consumed == 0
+        assert req.body_remaining == 0
+        assert req.body_complete
+
+    def test_stream_position_unavailable(self):
+        class Stream:
+            def tell(self):
+                raise OSError('position unavailable')
+
+        req = falcon.Request(testing.create_environ())
+        req.stream = Stream()
+
+        assert req._get_stream_position() is None
+
     def test_body_stream_wrapper(self):
         data = testing.rand_string(SIZE_1_KB // 2, SIZE_1_KB)
         expected_body = data.encode('utf-8')
