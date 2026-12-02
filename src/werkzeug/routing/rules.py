@@ -487,21 +487,29 @@ class Rule(RuleFactory):
         self.alias = alias
         self.websocket = websocket
 
+        self.methods: set[str] | None
+        self.declared_methods: frozenset[str] | None
+
         if methods is not None:
             if isinstance(methods, str):
                 raise TypeError("'methods' should be a list of strings.")
 
-            methods = {x.upper() for x in methods}
+            declared_methods = frozenset(method.upper() for method in methods)
+            self.declared_methods = declared_methods
 
-            if "HEAD" not in methods and "GET" in methods:
-                methods.add("HEAD")
+            effective_methods = set(declared_methods)
 
-            if websocket and methods - {"GET", "HEAD", "OPTIONS"}:
+            if "HEAD" not in effective_methods and "GET" in effective_methods:
+                effective_methods.add("HEAD")
+
+            if websocket and effective_methods - {"GET", "HEAD", "OPTIONS"}:
                 raise ValueError(
                     "WebSocket rules can only use 'GET', 'HEAD', and 'OPTIONS' methods."
                 )
-
-        self.methods = methods
+            self.methods = effective_methods
+        else:
+            self.declared_methods = None
+            self.methods = None
         self.endpoint: t.Any = endpoint
         self.redirect_to = redirect_to
 
@@ -542,7 +550,9 @@ class Rule(RuleFactory):
         return dict(
             defaults=defaults,
             subdomain=self.subdomain,
-            methods=self.methods,
+            methods=self.declared_methods
+            if self.declared_methods is not None
+            else None,
             build_only=self.build_only,
             endpoint=self.endpoint,
             strict_slashes=self.strict_slashes,

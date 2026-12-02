@@ -65,6 +65,36 @@ or :exc:`~werkzeug.exceptions.RequestRedirect`.  For more details about those
 exceptions have a look at the documentation of the :meth:`MapAdapter.match` method.
 
 
+Operation Manifests
+===================
+
+A gateway that renders a readable ``405 Method Not Allowed`` page can query a
+bound adapter with :meth:`MapAdapter.describe_operations`:
+
+.. code-block:: python
+
+    manifest = adapter.describe_operations("/items")
+    print(manifest.status, manifest.methods)
+
+    for operation in manifest.operations:
+        print(operation.method, operation.source, operation.reason)
+
+For ``methods=["GET"]``, Werkzeug adds ``HEAD`` while constructing the rule.
+The manifest reports that ``HEAD`` operation as ``implicit_head``. An
+explicitly declared ``HEAD`` is reported as ``declared``. ``OPTIONS`` supplied
+by an upper framework, or added to the effective rule methods, is reported as
+``upper_automatic_options``. Pass ``automatic_options=True`` when the gateway
+itself provides automatic ``OPTIONS`` handling for GET rules.
+
+HTTP and WebSocket rules that share a path must be queried separately with
+``websocket=False`` and ``websocket=True``, or together with
+:meth:`MapAdapter.manifests_by_protocol`. Each manifest contains only the
+methods for its own protocol. Redirects and missing paths use distinct
+``status`` values and include the redirect destination or a not-found reason.
+Use :meth:`RouteManifest.to_dict` for JSON data and :meth:`RouteManifest.render`
+for a plain-text checklist.
+
+
 Rule Format
 ===========
 
@@ -161,6 +191,15 @@ Maps, Rules and Adapters
       instead.
 
 .. autoclass:: MapAdapter
+   :members:
+
+.. autoclass:: RouteManifest
+   :members:
+
+.. autoclass:: RouteOperation
+   :members:
+
+.. autoclass:: RouteRedirect
    :members:
 
 .. autoclass:: Rule

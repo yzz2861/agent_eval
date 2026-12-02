@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections.abc as cabc
+import re
 import typing as t
 import warnings
 import wsgiref.types as wt
@@ -27,6 +28,9 @@ from .exceptions import RequestAliasRedirect
 from .exceptions import RequestPath
 from .exceptions import RequestRedirect
 from .exceptions import WebsocketMismatch
+from .manifest import build_route_manifest
+from .manifest import describe_both_protocols
+from .manifest import RouteManifest
 from .matcher import StateMachineMatcher
 from .rules import _simple_rule_re
 from .rules import Rule
@@ -692,11 +696,15 @@ class MapAdapter:
         except RequestPath as e:
             # safe = https://url.spec.whatwg.org/#url-path-segment-string
             new_path = quote(e.path_info, safe="!$&'()*+,/:;=@")
-            raise RequestRedirect(
-                self.make_redirect_url(new_path, query_args)
-            ) from None
+            redirect = RequestRedirect(self.make_redirect_url(new_path, query_args))
+            normalized_path = re.sub(r"/{2,}", "/", path_part)
+            if normalized_path != path_part and e.path_info != f"{path_part}/":
+                redirect.reason_code = "merge_slashes_redirect"
+            else:
+                redirect.reason_code = "trailing_slash_redirect"
+            raise redirect from None
         except RequestAliasRedirect as e:
-            raise RequestRedirect(
+            redirect = RequestRedirect(
                 self.make_alias_redirect_url(
                     f"{domain_part}|{path_part}",
                     e.endpoint,
@@ -704,7 +712,9 @@ class MapAdapter:
                     method,
                     query_args,
                 )
-            ) from None
+            )
+            redirect.reason_code = "alias_redirect"
+            raise redirect from None
         except NoMatch as e:
             if e.have_match_for:
                 raise MethodNotAllowed(valid_methods=list(e.have_match_for)) from None
@@ -719,7 +729,11 @@ class MapAdapter:
             if self.map.redirect_defaults:
                 redirect_url = self.get_default_redirect(rule, method, rv, query_args)
                 if redirect_url is not None:
-                    raise RequestRedirect(redirect_url)
+                    redirect = RequestRedirect(redirect_url)
+                    redirect.reason_code = "default_redirect"
+                    redirect.endpoint = rule.endpoint
+                    redirect.rule = rule.rule
+                    raise redirect
 
             if rule.redirect_to is not None:
                 if isinstance(rule.redirect_to, str):
@@ -737,12 +751,16 @@ class MapAdapter:
                 else:
                     netloc = self.server_name
 
-                raise RequestRedirect(
+                redirect = RequestRedirect(
                     urljoin(
                         f"{self.url_scheme or 'http'}://{netloc}{self.script_name}",
                         redirect_url,
                     )
                 )
+                redirect.reason_code = "rule_redirect"
+                redirect.endpoint = rule.endpoint
+                redirect.rule = rule.rule
+                raise redirect
 
             if return_rule:
                 return rule, rv
@@ -766,18 +784,77 @@ class MapAdapter:
             return False
         return True
 
-    def allowed_methods(self, path_info: str | None = None) -> t.Iterable[str]:
+    def allowed_methods(
+        self,
+        path_info: str | None = None,
+        *,
+        websocket: bool | None = None,
+    ) -> t.Iterable[str]:
         """Returns the valid methods that match for a given path.
 
         .. versionadded:: 0.7
         """
-        try:
-            self.match(path_info, method="--")
-        except MethodNotAllowed as e:
-            return e.valid_methods
-        except HTTPException:
-            pass
-        return []
+        return self.describe_operations(path_info, websocket=websocket).methods
+
+    def describe_operations(
+        self,
+        path_info: str | None = None,
+        *,
+        method: str | None = None,
+        protocol: str | None = None,
+        websocket: bool | None = None,
+        automatic_options: str | bool = "detect",
+        query_args: t.Mapping[str, t.Any] | str | None = None,
+    ) -> RouteManifest:
+        """Return a readable operation manifest for one path.
+
+        The manifest contains the methods that the bound adapter can dispatch
+        for the selected protocol, along with each method's source and match
+        reason.  Pass ``websocket=False`` for HTTP rules and ``websocket=True``
+        for WebSocket rules; the two protocol manifests are kept separate.
+
+        ``automatic_options="detect"`` reports OPTIONS only when it is in the
+        effective rule methods or marked by an upper layer.  Pass ``True`` when
+        the gateway itself provides automatic OPTIONS handling for GET rules.
+
+        .. versionadded:: 3.2
+        """
+        return build_route_manifest(
+            self,
+            path_info,
+            method=method,
+            protocol=protocol,
+            websocket=websocket,
+            automatic_options=automatic_options,
+            query_args=query_args,
+        )
+
+    def manifests_by_protocol(
+        self,
+        path_info: str | None = None,
+        *,
+        method: str | None = None,
+        automatic_options: str | bool = "detect",
+        query_args: t.Mapping[str, t.Any] | str | None = None,
+    ) -> dict[str, RouteManifest]:
+        """Return separate HTTP and WebSocket manifests for one shared path.
+
+        .. versionadded:: 3.2
+        """
+        return describe_both_protocols(
+            self,
+            path_info,
+            method=method,
+            automatic_options=automatic_options,
+            query_args=query_args,
+        )
+
+    route_manifest = describe_operations
+    operation_manifest = describe_operations
+    operations = describe_operations
+    describe = describe_operations
+    describe_path = describe_operations
+    inspect_route = describe_operations
 
     def get_host(self, domain_part: str | None) -> str:
         """Figures out the full host name for the given domain part.  The

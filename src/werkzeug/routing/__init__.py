@@ -121,6 +121,12 @@ from .exceptions import RequestPath as RequestPath
 from .exceptions import RequestRedirect as RequestRedirect
 from .exceptions import RoutingException as RoutingException
 from .exceptions import WebsocketMismatch as WebsocketMismatch
+from .manifest import build_route_manifest as build_route_manifest
+from .manifest import describe_both_protocols as describe_both_protocols
+from .manifest import RouteManifest as RouteManifest
+from .manifest import RouteOperation as RouteOperation
+from .manifest import RouteRedirect as RouteRedirect
+from .manifest import RouteRuleManifest as RouteRuleManifest
 from .map import Map as Map
 from .map import MapAdapter as MapAdapter
 from .matcher import StateMachineMatcher as StateMachineMatcher

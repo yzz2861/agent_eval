@@ -19,6 +19,19 @@ class SlashRequired(Exception):
 
 
 @dataclass
+class PathInspection:
+    """All rules reachable for one concrete path through the state machine.
+
+    The lists are intentionally not filtered by method or protocol so that
+    callers can produce separate HTTP and WebSocket manifests.
+    """
+
+    exact_rules: list[Rule] = field(default_factory=list)
+    trailing_slash_rules: list[Rule] = field(default_factory=list)
+    extra_slash_rules: list[Rule] = field(default_factory=list)
+
+
+@dataclass
 class State:
     """A representation of a rule state.
 
@@ -95,10 +108,10 @@ class StateMachineMatcher:
             # extracted.
             if parts == []:
                 for rule in state.rules:
-                    if rule.methods is not None and method not in rule.methods:
-                        have_match_for.update(rule.methods)
-                    elif rule.websocket != websocket:
+                    if rule.websocket != websocket:
                         websocket_mismatch = True
+                    elif rule.methods is not None and method not in rule.methods:
+                        have_match_for.update(rule.methods)
                     else:
                         return rule, values
 
@@ -163,10 +176,10 @@ class StateMachineMatcher:
                 for rule in state.rules:
                     if rule.strict_slashes:
                         continue
-                    if rule.methods is not None and method not in rule.methods:
-                        have_match_for.update(rule.methods)
-                    elif rule.websocket != websocket:
+                    if rule.websocket != websocket:
                         websocket_mismatch = True
+                    elif rule.methods is not None and method not in rule.methods:
+                        have_match_for.update(rule.methods)
                     else:
                         return rule, values
 
@@ -207,3 +220,62 @@ class StateMachineMatcher:
             return rule, result
 
         raise NoMatch(have_match_for, websocket_mismatch)
+
+    def inspect_path(self, domain: str, path: str) -> PathInspection:
+        """Collect every rule that can structurally match ``domain`` and ``path``.
+
+        Unlike :meth:`match`, this does not choose the first successful
+        transition or filter by method/protocol. It is used by routing
+        introspection to report all operations for a path.
+        """
+        inspection = PathInspection()
+        seen: set[tuple[str, int]] = set()
+
+        def add(rules: list[Rule], rule: Rule, category: str) -> None:
+            key = (category, id(rule))
+            if key not in seen:
+                seen.add(key)
+                rules.append(rule)
+
+        def visit(state: State, parts: list[str]) -> None:
+            if parts == []:
+                for rule in state.rules:
+                    add(inspection.exact_rules, rule, "exact")
+
+                if "" in state.static:
+                    for rule in state.static[""].rules:
+                        add(
+                            inspection.trailing_slash_rules,
+                            rule,
+                            "trailing_slash",
+                        )
+                return
+
+            part = parts[0]
+
+            if part in state.static:
+                visit(state.static[part], parts[1:])
+
+            for test_part, new_state in state.dynamic:
+                target = part
+                remaining = parts[1:]
+
+                if test_part.final:
+                    target = "/".join(parts)
+                    remaining = []
+
+                match = re.compile(test_part.content).match(target)
+                if match is not None:
+                    if test_part.suffixed:
+                        suffix = match.groups()[-1]
+                        if suffix == "/":
+                            remaining = [""]
+
+                    visit(new_state, remaining)
+
+            if parts == [""]:
+                for rule in state.rules:
+                    add(inspection.extra_slash_rules, rule, "extra_slash")
+
+        visit(self._root, [domain, *path.split("/")])
+        return inspection

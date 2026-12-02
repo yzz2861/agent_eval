@@ -221,6 +221,10 @@ Version 3.2.0
     :pr:`3101`
 -   Raise a ``DuplicateRuleError`` when attempting to add a rule to a map with
     an equal rule. :issue:`3037`
+-   Added ``MapAdapter.describe_operations`` and
+    ``MapAdapter.manifests_by_protocol`` to return readable, protocol-separated
+    route operation manifests. The manifests distinguish explicit ``HEAD`` from
+    the automatic ``GET`` fallback and report redirect versus missing paths.
 -   Add ``Request.sec_fetch_site``, ``sec_fetch_mode``, ``sec_fetch_user``, and
     ``sec_fetch_dest`` header properties. :pr:`3082`
 -   ``Response.apply_conditions`` sets the ``Accept-Ranges`` header even if it
