@@ -1,0 +1,586 @@
+{
+  "aiohttp": {
+    "source": "https://github.com/aio-libs/aiohttp",
+    "upstream_sha": "9817ce7bff72e60da36e67a2f6f7f88ca16b1790",
+    "tree_sha": "2fca2b5f42242f1e2d2150af66558cbe761a9b76",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/187541af169c764722752187469ee542266b7855",
+    "license": "Apache-2.0 AND MIT",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "aiohappyeyeballs >= 2.5.0",
+      "aiosignal >= 1.4.0",
+      "frozenlist >= 1.1.1",
+      "multidict >= 4.5, < 8.0",
+      "propcache >= 0.2.0",
+      "typing_extensions >= 4.4 ; python_version < '3.13'",
+      "yarl >= 1.25.1, < 2.0"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+      "AIOHTTP_NO_EXTENSIONS": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'aiohappyeyeballs >= 2.5.0' --with 'aiosignal >= 1.4.0' --with 'frozenlist >= 1.1.1' --with 'multidict >= 4.5, < 8.0' --with 'propcache >= 0.2.0' --with 'typing_extensions >= 4.4 ; python_version < '\"'\"'3.13'\"'\"'' --with 'yarl >= 1.25.1, < 2.0' python -c 'from aiohttp import web; from aiohttp.test_utils import TestClient, TestServer; import asyncio; exec(\"async def f():\\n app=web.Application()\\n async def home(req): return web.json_response({'\"'\"'ok'\"'\"':True})\\n app.router.add_get('\"'\"'/'\"'\"',home)\\n async with TestClient(TestServer(app)) as c:\\n  async with c.get('\"'\"'/'\"'\"') as r: assert await r.json() == {'\"'\"'ok'\"'\"':True}\\n\"); asyncio.run(f()); print(\"aiohttp localhost request passed\")'",
+    "services": [],
+    "baseline_wall_seconds": 4.822
+  },
+  "aiosmtpd": {
+    "source": "https://github.com/aio-libs/aiosmtpd",
+    "upstream_sha": "0aef6a19bf3c43ebded54ee943aaacbff93d68bf",
+    "tree_sha": "b5d6e528452870947f813491ffe68b5a8e475648",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/4e9a73e407bd695a92b69f8999378cb1be85d543",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "atpublic",
+      "attrs"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with atpublic --with attrs python -c 'import asyncio, smtplib\nfrom aiosmtpd.controller import UnthreadedController\nfrom aiosmtpd.handlers import Sink\nfrom aiosmtpd.smtp import SMTP\nasync def verify():\n    loop=asyncio.get_running_loop()\n    server=await loop.create_server(lambda: SMTP(Sink()),\"127.0.0.1\",0)\n    async with server:\n        port=server.sockets[0].getsockname()[1]\n        def send():\n            with smtplib.SMTP(\"127.0.0.1\",port,timeout=2) as client:\n                return client.sendmail(\"a@local\",\"b@local\",\"Subject: smoke\\n\\nOK\")\n        assert await asyncio.to_thread(send)=={}\nasyncio.run(verify())\nprint(\"local SMTP envelope and DATA passed\")'",
+    "services": [],
+    "baseline_wall_seconds": 0.253
+  },
+  "aiosqlite": {
+    "source": "https://github.com/omnilib/aiosqlite",
+    "upstream_sha": "9b127cecc7de843bf4f343b6da63b641866533fb",
+    "tree_sha": "174ab1e03801b4ea9ff1f12497b418313009261b",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/9b127cecc7de843bf4f343b6da63b641866533fb",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q aiosqlite.tests.smoke.SmokeTest",
+    "services": [],
+    "baseline_wall_seconds": 0.494
+  },
+  "alembic": {
+    "source": "https://github.com/sqlalchemy/alembic",
+    "upstream_sha": "c3adae98ecb16b1c4dc2b0aecd2ed0febcdf6557",
+    "tree_sha": "5dc35e65ecd5d4b82ab1b6f468e5d9a626c77eaf",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/106dc384805eb37ad029ed207be1f3a8070d4be8",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "SQLAlchemy>=2.0",
+      "Mako",
+      "typing-extensions>=4.12",
+      "tomli;python_version<'3.11'"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'SQLAlchemy>=2.0' --with Mako --with 'typing-extensions>=4.12' --with 'tomli;python_version<'\"'\"'3.11'\"'\"'' python -c 'from sqlalchemy import create_engine, Column, Integer, inspect; from alembic.migration import MigrationContext; from alembic.operations import Operations; e=create_engine(\"sqlite://\"); exec(\"with e.begin() as c:\\n op=Operations(MigrationContext.configure(c))\\n op.create_table('\"'\"'probe'\"'\"', Column('\"'\"'id'\"'\"', Integer, primary_key=True))\\n with op.batch_alter_table('\"'\"'probe'\"'\"', recreate='\"'\"'always'\"'\"') as b: b.add_column(Column('\"'\"'site'\"'\"',Integer))\\n assert [x['\"'\"'name'\"'\"'] for x in inspect(c).get_columns('\"'\"'probe'\"'\"')] == ['\"'\"'id'\"'\"','\"'\"'site'\"'\"']\\n\"); print(\"SQLite batch operation passed\")'",
+    "services": [],
+    "baseline_wall_seconds": 5.736
+  },
+  "apscheduler": {
+    "source": "https://github.com/agronholm/apscheduler",
+    "upstream_sha": "a37e6c970419a29588818dd91bd2052776849b2b",
+    "tree_sha": "105f3d3c078a82482933fa49c6832e374f0fda85",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/754c47c677af9071774110e21439cc2f2cff5374",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "anyio ~= 4.0",
+      "attrs >= 22.1",
+      "tenacity >= 8.0, < 10.0",
+      "tzlocal >= 3.0"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'anyio ~= 4.0' --with 'attrs >= 22.1' --with 'tenacity >= 8.0, < 10.0' --with 'tzlocal >= 3.0' python -c 'from datetime import datetime, timezone; from apscheduler import Scheduler; from apscheduler.triggers.date import DateTrigger; exec(\"def work(): return 7\\nwith Scheduler() as s:\\n assert s.add_schedule(work, DateTrigger(datetime.now(timezone.utc)), id='\"'\"'sample'\"'\"') == '\"'\"'sample'\"'\"'\\n assert s.get_schedule('\"'\"'sample'\"'\"').id == '\"'\"'sample'\"'\"'\\n s.start_in_background()\\n assert s.run_job(work) == 7\\n\"); print(\"memory datastore and scheduler passed\")'",
+    "services": [],
+    "baseline_wall_seconds": 1.729
+  },
+  "bottle": {
+    "source": "https://github.com/bottlepy/bottle",
+    "upstream_sha": "cbd569c447b3fd53f194cef9a306146ce6a07a59",
+    "tree_sha": "ff4cca7a990ca2c04222464e65d68fb5e404dbbc",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/cbd569c447b3fd53f194cef9a306146ce6a07a59",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q test.test_mount test.test_router test.test_wsgi",
+    "services": [],
+    "baseline_wall_seconds": 0.169
+  },
+  "croniter": {
+    "source": "https://github.com/pallets-eco/croniter",
+    "upstream_sha": "d409aa546f8305740c7f107fe1d28fa785c12fc7",
+    "tree_sha": "41387e1051846dc78cb0d008e853224b913f1d98",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/8ca50bbd500740aefeea41ae25861f3257c74c79",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "python-dateutil"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with python-dateutil --with pytz python -m pytest -q -o addopts= -p no:cacheprovider src/croniter/tests/test_croniter_range.py src/croniter/tests/test_croniter_dst_repetition.py src/croniter/tests/test_croniter_hash.py",
+    "services": [],
+    "baseline_wall_seconds": 0.982
+  },
+  "diskcache": {
+    "source": "https://github.com/grantjenks/python-diskcache",
+    "upstream_sha": "ebfa37cd99d7ef716ec452ad8af4b4276a8e2233",
+    "tree_sha": "69f2b96c3c4a22e1a1bdfaf3ac446d2f53e57b76",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/ebfa37cd99d7ef716ec452ad8af4b4276a8e2233",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_recipes.py",
+    "services": [],
+    "baseline_wall_seconds": 1.912
+  },
+  "dogpile-cache": {
+    "source": "https://github.com/sqlalchemy/dogpile.cache",
+    "upstream_sha": "dc9f42331aeb796694c0d04b9a8cd01cbaa4e09d",
+    "tree_sha": "0b74d75b6dbd08cccb073dd6da707f2bfb601a3e",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/134ffcd1050adb13707db67b6089d1dbbeceb72e",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "decorator>=4.0.0",
+      "stevedore>=3.0.0",
+      "typing_extensions>=4.0.1;python_version<'3.11'"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'decorator>=4.0.0' --with 'stevedore>=3.0.0' --with 'typing_extensions>=4.0.1;python_version<'\"'\"'3.11'\"'\"'' --with pytest --with mako python -m pytest -q -o addopts= -p no:cacheprovider -o filterwarnings=default -m 'not time_intensive' tests/cache/test_memory_backend.py tests/cache/test_region.py -k 'test_set_get_value or test_multi_creator or test_should_cache_fn or test_should_set_multiple_values or test_get_value_metadata or test_replace_backend_config'",
+    "services": [],
+    "baseline_wall_seconds": 1.326
+  },
+  "dramatiq": {
+    "source": "https://github.com/Bogdanp/dramatiq",
+    "upstream_sha": "f9fa7da726262619e7d9d4569c5275d555ef5912",
+    "tree_sha": "d8b86b827d4245f6aeb0c297d6d32c42b35974f4",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/ba4bf1789c8e80319a30feb731dfcffa2edf90af",
+    "license": "LGPL-3.0-or-later",
+    "license_files": [
+      "COPYING",
+      "COPYING.LESSER"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with prometheus-client python -c 'import dramatiq\nfrom dramatiq.brokers.stub import StubBroker\nb=StubBroker()\ndone=[]\n@dramatiq.actor(broker=b)\ndef stage(x):\n    done.append(x)\nw=dramatiq.Worker(b,worker_timeout=25,worker_threads=1)\nw.start()\ntry:\n    stage.send(42)\n    b.join(stage.queue_name,timeout=2000)\n    assert done==[42]\nfinally:\n    w.stop(timeout=2000)\n    b.close()\nprint(\"in-memory actor round trip passed\")'",
+    "services": [],
+    "baseline_wall_seconds": 0.238
+  },
+  "fakeredis": {
+    "source": "https://github.com/cunla/fakeredis-py",
+    "upstream_sha": "af7e9cf82fd9391a4f9495d14a965e8abca18738",
+    "tree_sha": "7a9a494965bd43feffcf93c54a35ab58223596be",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/ecccb4c9e94eff1211d32bdd452ef09c13d77dae",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "redis>=4.3",
+      "sortedcontainers>=2",
+      "typing-extensions>=4.7 ; python_version < '3.11'"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'redis>=4.3' --with 'sortedcontainers>=2' --with 'typing-extensions>=4.7 ; python_version < '\"'\"'3.11'\"'\"'' --with-editable . python -c 'from fakeredis import FakeRedis,FakeServer\ns=FakeServer()\na,b=FakeRedis(server=s),FakeRedis(server=s)\nkey=a.xadd(\"work\",{\"file\":\"a\"})\na.xgroup_create(\"work\",\"operators\",id=0)\nassert b.xreadgroup(\"operators\",\"first\",{\"work\":\">\"})[0][1][0][0]==key\nassert a.xack(\"work\",\"operators\",key)==1\nassert a.xpending(\"work\",\"operators\")[\"pending\"]==0\nwith a.pipeline(transaction=True) as p:\n    assert p.set(\"result\",1).incr(\"result\").execute()==[True,2]\nassert b.get(\"result\")==b\"2\"\nprint(\"in-memory stream group and transaction passed\")'",
+    "services": [],
+    "baseline_wall_seconds": 1.33
+  },
+  "falcon": {
+    "source": "https://github.com/falconry/falcon",
+    "upstream_sha": "5fd985e8e46841254c116bb6f1b5fb2c136ed579",
+    "tree_sha": "fa62907741cc5582bd88c9e1cd3e04d5b14657e4",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/eb86a57a484f407e13b1ed3d6c509aa0af593a43",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with python-mimeparse --with ddt --with msgpack --with packaging --with httpx --with pytest-asyncio --with PyYAML --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_middleware.py tests/test_response.py tests/test_app_initializers.py",
+    "services": [],
+    "baseline_wall_seconds": 4.171
+  },
+  "flask": {
+    "source": "https://github.com/pallets/flask",
+    "upstream_sha": "49943b5a94413a530761350f04e896f76e8d620e",
+    "tree_sha": "6751ab7eae06e6f97a157860470fd588920a734b",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/2bb297837b81e29d4529e6c33a43d8d1331b5075",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "blinker>=1.9.0",
+      "click>=8.1.3",
+      "itsdangerous>=2.2.0",
+      "jinja2>=3.1.2",
+      "markupsafe>=2.1.1",
+      "werkzeug>=3.1.0"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'blinker>=1.9.0' --with 'click>=8.1.3' --with 'itsdangerous>=2.2.0' --with 'jinja2>=3.1.2' --with 'markupsafe>=2.1.1' --with 'werkzeug>=3.1.0' --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_basic.py tests/test_blueprints.py tests/test_reqctx.py",
+    "services": [],
+    "baseline_wall_seconds": 4.489
+  },
+  "huey": {
+    "source": "https://github.com/coleifer/huey",
+    "upstream_sha": "7ea73730b9b6d413effdd67880970eb3e674974c",
+    "tree_sha": "1c94bfb633948eecdec514662e054acc62d934d2",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/3a80fa702ebd13945541331e259d516d353d6490",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q huey.tests.test_crontab huey.tests.test_signals huey.tests.test_sql_huey.TestSqlStorage.test_sql_huey_basic",
+    "services": [],
+    "baseline_wall_seconds": 0.145
+  },
+  "marshmallow": {
+    "source": "https://github.com/marshmallow-code/marshmallow",
+    "upstream_sha": "7f0792bd7a06f72e393ec866ac1e89e1502ccfe1",
+    "tree_sha": "8e018b3750b17339cda01c07be6adeba37dbcd91",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/7f0792bd7a06f72e393ec866ac1e89e1502ccfe1",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE",
+      "docs/license.rst"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with simplejson python -m pytest -q -o addopts= -p no:cacheprovider tests/test_deserialization.py tests/test_serialization.py tests/test_error_store.py",
+    "services": [],
+    "baseline_wall_seconds": 0.713
+  },
+  "peewee": {
+    "source": "https://github.com/coleifer/peewee",
+    "upstream_sha": "f064da0b639bd9ff23044e1c14126668601a4a6b",
+    "tree_sha": "8b2d1641ffdb6c7daeae3d260914a234be1993f5",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/f064da0b639bd9ff23044e1c14126668601a4a6b",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q tests.sqlite.TestFTS5",
+    "services": [],
+    "baseline_wall_seconds": 0.42
+  },
+  "pypika": {
+    "source": "https://github.com/kayak/pypika",
+    "upstream_sha": "5e800d83a0f0ae14210410c02fd97e51e2e3f1d5",
+    "tree_sha": "a044143b103f9616a55a0bf68d1576686cf1dad9",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/5e800d83a0f0ae14210410c02fd97e51e2e3f1d5",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python3.12 -m unittest -q pypika.tests.test_selects.OrderByTests pypika.tests.test_tuples",
+    "services": [],
+    "baseline_wall_seconds": 0.067
+  },
+  "referencing": {
+    "source": "https://github.com/python-jsonschema/referencing",
+    "upstream_sha": "45e3c7f0b8191f6f433417d26a59e1e2857f0fcb",
+    "tree_sha": "3e345b7f951c1a31e92863e5d7d916b690d096e1",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/10fdf799e65de7d1a5a8122425085c54c5d2a329",
+    "license": "MIT",
+    "license_files": [
+      "COPYING"
+    ],
+    "python": "Python 3.13.13",
+    "runtime_dependencies": [
+      "attrs>=22.2.0",
+      "rpds-py>=0.7.0"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.13 --with 'attrs>=22.2.0' --with 'rpds-py>=0.7.0' --with pytest python -m pytest -q -o addopts= -p no:cacheprovider referencing/tests/test_core.py referencing/tests/test_jsonschema.py referencing/tests/test_retrieval.py",
+    "services": [],
+    "baseline_wall_seconds": 2.015
+  },
+  "schedule": {
+    "source": "https://github.com/dbader/schedule",
+    "upstream_sha": "82a43db1b938d8fdf60103bd41f329e06c8d3651",
+    "tree_sha": "113c0a93af441e26f0d7736ff48c5f1e60e03762",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/6ba44d969688154460a3e55772c9dc9ed18b59b2",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE.txt"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytz python -m unittest -q test_schedule",
+    "services": [],
+    "baseline_wall_seconds": 0.572
+  },
+  "sqlite-utils": {
+    "source": "https://github.com/simonw/sqlite-utils",
+    "upstream_sha": "74c0b6cdce3e9234cdbcc0e3fcb339d950f04f19",
+    "tree_sha": "7d20cd6d8616aaa1dae9894f88ba3b27a524c76d",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/7e091c7fd7714d2c80f28277cd0679a715437d57",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "click>=8.3.1",
+      "click-default-group>=1.2.3",
+      "pluggy",
+      "python-dateutil",
+      "sqlite-fts4",
+      "tabulate",
+      "pip"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'click>=8.3.1' --with 'click-default-group>=1.2.3' --with pluggy --with python-dateutil --with sqlite-fts4 --with tabulate --with pip --with pytest-httpx --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_atomic.py tests/test_foreign_keys.py tests/test_create.py",
+    "services": [],
+    "baseline_wall_seconds": 3.102
+  },
+  "starlette": {
+    "source": "https://github.com/Kludex/starlette",
+    "upstream_sha": "f921737aae354097d45aa95d3fbad0c1b2af0447",
+    "tree_sha": "44e7d8d8ae7be9a95f45d19fb896c73c24d36cc6",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/e804e5408914ed5edb0da06a14dee1786e19361d",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.md"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "anyio",
+      "typing_extensions>=4.10.0 (Python 3.12)"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with anyio --with httpx --with httpx2 --with typing-extensions --with sniffio --with trio --with-editable . python -m pytest -q -o addopts= -p no:cacheprovider -p anyio.pytest_plugin tests/test_routing.py tests/test_testclient.py -k '(test_client or test_reverse_urls or test_streaming_response or test_closing_unfinished_response) and not trio'",
+    "services": [],
+    "baseline_wall_seconds": 0.891
+  },
+  "transitions": {
+    "source": "https://github.com/pytransitions/transitions",
+    "upstream_sha": "bd42b38f3627e6bca7274fb4d9af2e105f75da7c",
+    "tree_sha": "6c6ca86a938b6ee92345325d831437372528ac2d",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/63da0bc8e03b350fe2a8a586ba2e572daf93e512",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "six"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with six python -m pytest -q -o addopts= -p no:cacheprovider tests/test_core.py tests/test_nesting.py tests/test_parallel.py",
+    "services": [],
+    "baseline_wall_seconds": 0.832
+  },
+  "webob": {
+    "source": "https://github.com/Pylons/webob",
+    "upstream_sha": "c0d70f985ff6f04dcc59822ca5216cfd0ada666c",
+    "tree_sha": "6d4b4191bbfc8e8d36bf0069375e8ed96afeae44",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/c0d70f985ff6f04dcc59822ca5216cfd0ada666c",
+    "license": "MIT",
+    "license_files": [
+      "docs/license.txt"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_request.py tests/test_response.py tests/test_dec.py tests/test_acceptparse.py",
+    "services": [],
+    "baseline_wall_seconds": 1.309
+  },
+  "webtest": {
+    "source": "https://github.com/Pylons/webtest",
+    "upstream_sha": "938524c6162aeee147cf0bf5ab1b6b929e2cc21d",
+    "tree_sha": "4fa597df57b57a49266e60382f64a47ac3ac7b94",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/b544deeb08d9e9da1117fdc5e934b5295aaaf58e",
+    "license": "MIT",
+    "license_files": [
+      "license.rst"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "WebOb>=1.2",
+      "waitress>=3.0.2",
+      "beautifulsoup4"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with 'WebOb>=1.2' --with 'waitress>=3.0.2' --with beautifulsoup4 --with six --with PasteDeploy --with WSGIProxy2 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_app.py tests/test_forms.py tests/test_response.py -k 'not TestFileUpload and not lxml and not pyquery'",
+    "services": [],
+    "baseline_wall_seconds": 1.197
+  },
+  "werkzeug": {
+    "source": "https://github.com/pallets/werkzeug",
+    "upstream_sha": "0f43c6ebd426039e4b99ec22535c2c8a2ec2f69f",
+    "tree_sha": "4b3acc56108129ca17e4e2ca930870f667120e58",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/3048680e44f52533997a6424c5efebf88d1392bb",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE.txt",
+      "docs/license.rst"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [
+      "markupsafe"
+    ],
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest --with markupsafe --with ephemeral-port-reserve python -m pytest -q -o addopts= -p no:cacheprovider tests/test_routing.py tests/test_test.py tests/test_http.py",
+    "services": [],
+    "baseline_wall_seconds": 1.844
+  },
+  "zipstream-ng": {
+    "source": "https://github.com/pR0Ps/zipstream-ng",
+    "upstream_sha": "34dbfb743fd46e70706544a818994f55e62c8f99",
+    "tree_sha": "0ca2b61757c3a2ad86e331ff98ae7357090905f1",
+    "initial_snapshot": "https://github.com/yzz2861/agent_eval/commit/784cd7b950808ab1a41515c1a01d6c2a0f54aeb8",
+    "license": "LGPL-3.0-only",
+    "license_files": [
+      "LICENSE"
+    ],
+    "python": "Python 3.12.13",
+    "runtime_dependencies": [],
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "uv run --no-project --python python3.12 --with pytest python -m pytest -q -o addopts= -p no:cacheprovider tests/test_zipstream.py -k 'not zip64'",
+    "services": [],
+    "baseline_wall_seconds": 0.622
+  }
+}
