@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from functools import wraps
 from inspect import iscoroutinefunction
+from inspect import Parameter
+from inspect import signature
 from typing import IO, Literal, Optional, overload, Union
 
 from falcon import util
@@ -65,6 +68,111 @@ AsyncPreparedMiddlewareResult = tuple[
     tuple[APResource, ...],
     tuple[APResponse, ...],
 ]
+
+
+_CONTEXT_ARG_NAMES = frozenset(
+    {
+        'ctx',
+        'context',
+        'lifecycle',
+        'lifecycle_context',
+        'middleware_context',
+        'middleware_state',
+        'phase',
+        'phase_context',
+        'request_context',
+        'request_state',
+        'req_context',
+        'stage',
+        'stage_context',
+        'state',
+    }
+)
+
+
+def _find_context_arg(method: object, expected: int) -> Parameter | None:
+    """Find an optional middleware stage-context parameter."""
+
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return None
+
+    for extra in parameters[expected:]:
+        if extra.kind in (Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD):
+            continue
+
+        name = extra.name.lower()
+        if name in _CONTEXT_ARG_NAMES or any(
+            token in name for token in ('context', 'ctx', 'stage', 'phase')
+        ):
+            return extra
+
+    return None
+
+
+def _wrap_middleware_method(
+    method: object,
+    context_arg: Parameter | None,
+    *,
+    asgi: bool,
+) -> object:
+    """Wrap a prepared method to accept the shared stage context."""
+
+    wrapped = getattr(method, '__wrapped__', method)
+    owner = getattr(wrapped, '__self__', None)
+    method_name = getattr(method, '__name__', None)
+
+    if asgi:
+
+        @wraps(method)  # type: ignore[arg-type]
+        async def wrapper(*args: object) -> object:
+            context = args[-1]
+            call_args = args[:-1]
+            if context_arg is None:
+                return await method(*call_args)  # type: ignore[operator]
+            if context_arg.kind != Parameter.POSITIONAL_ONLY:
+                return await method(
+                    *call_args, **{context_arg.name: context}
+                )  # type: ignore[operator]
+            return await method(*call_args, context)  # type: ignore[operator]
+
+    else:
+
+        @wraps(method)  # type: ignore[arg-type]
+        def wrapper(*args: object) -> object:
+            context = args[-1]
+            call_args = args[:-1]
+            if context_arg is None:
+                return method(*call_args)  # type: ignore[operator]
+            if context_arg.kind != Parameter.POSITIONAL_ONLY:
+                kwargs = {context_arg.name: context}
+                return method(*call_args, **kwargs)  # type: ignore[operator]
+            return method(*call_args, context)  # type: ignore[operator]
+
+    wrapper._falcon_middleware_context = True  # type: ignore[attr-defined]
+    wrapper._falcon_middleware_owner = owner  # type: ignore[attr-defined]
+    wrapper._falcon_middleware_method = method_name  # type: ignore[attr-defined]
+
+    return wrapper
+
+
+def middleware_uses_context(prepared: PreparedMiddlewareResult) -> bool:
+    """Return whether any prepared middleware method is stage-context aware."""
+
+    request_mw, resource_mw, response_mw = prepared
+    methods: list[object | None] = list(resource_mw) + list(response_mw)
+    for entry in request_mw:
+        if isinstance(entry, tuple):
+            methods.extend(entry)
+        else:
+            methods.append(entry)
+
+    return any(
+        getattr(method, '_falcon_middleware_context', False)
+        for method in methods
+        if method is not None
+    )
 
 
 @overload
@@ -118,16 +226,18 @@ def prepare_middleware(
         tuple: A tuple of prepared middleware method tuples
     """
 
-    # PERF(kgriffs): do getattr calls once, in advance, so we don't
-    # have to do them every time in the request path.
-    request_mw: (
-        list[PRequest]
-        | list[tuple[PRequest | None, PResource | None]]
-        | list[APRequest]
-        | list[tuple[APRequest | None, APResource | None]]
-    ) = []
-    resource_mw: list[APResource] | list[PResource] = []
-    response_mw: list[APResponse] | list[PResponse] = []
+    prepared_components: list[
+        tuple[
+            object,
+            object | None,
+            object | None,
+            object | None,
+            Parameter | None,
+            Parameter | None,
+            Parameter | None,
+        ]
+    ] = []
+    uses_context = False
 
     for component in middleware:
         # NOTE(kgriffs): Middleware that supports both WSGI and ASGI can
@@ -204,6 +314,67 @@ def prepare_middleware(
 
             msg = '{0} must implement at least one middleware method'
             raise TypeError(msg.format(component))
+
+        context_request = (
+            _find_context_arg(process_request, 2) if process_request else None
+        )
+        context_resource = (
+            _find_context_arg(process_resource, 4) if process_resource else None
+        )
+        context_response = (
+            _find_context_arg(process_response, 4) if process_response else None
+        )
+        uses_context = uses_context or bool(
+            context_request or context_resource or context_response
+        )
+
+        prepared_components.append(
+            (
+                component,
+                process_request,
+                process_resource,
+                process_response,
+                context_request,
+                context_resource,
+                context_response,
+            )
+        )
+
+    request_mw: (
+        list[PRequest]
+        | list[tuple[PRequest | None, PResource | None]]
+        | list[APRequest]
+        | list[tuple[APRequest | None, APResource | None]]
+    ) = []
+    resource_mw: list[APResource] | list[PResource] = []
+    response_mw: list[APResponse] | list[PResponse] = []
+
+    # NOTE(vytas): When at least one middleware method opts in to the stage
+    #   context, wrap every prepared method so that the request path can
+    #   uniformly pass the shared context without inspecting signatures per
+    #   request. Apps that do not use this feature keep the unwrapped fast path.
+    for (
+        _component,
+        process_request,
+        process_resource,
+        process_response,
+        context_request,
+        context_resource,
+        context_response,
+    ) in prepared_components:
+        if uses_context:
+            if process_request:
+                process_request = _wrap_middleware_method(
+                    process_request, context_request, asgi=asgi
+                )
+            if process_resource:
+                process_resource = _wrap_middleware_method(
+                    process_resource, context_resource, asgi=asgi
+                )
+            if process_response:
+                process_response = _wrap_middleware_method(
+                    process_response, context_response, asgi=asgi
+                )
 
         # NOTE: depending on whether we want to execute middleware
         # independently, we group response and request middleware either

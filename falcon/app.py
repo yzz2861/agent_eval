@@ -60,6 +60,7 @@ from falcon.errors import HTTPInternalServerError
 from falcon.http_error import HTTPError
 from falcon.http_status import HTTPStatus
 from falcon.middleware import CORSMiddleware
+from falcon.middleware import MiddlewareContext
 from falcon.request import Request
 from falcon.request import RequestOptions
 from falcon.response import Response
@@ -244,6 +245,7 @@ class App(Generic[_ReqT, _RespT]):
         '_error_handlers',
         '_independent_middleware',
         '_middleware',
+        '_middleware_context_enabled',
         '_report_error',
         '_request_type',
         '_response_type',
@@ -263,6 +265,7 @@ class App(Generic[_ReqT, _RespT]):
     _error_handlers: dict[type[Exception], ErrorHandler[_ReqT, _RespT]]
     _independent_middleware: bool
     _middleware: helpers.PreparedMiddlewareResult
+    _middleware_context_enabled: bool
     _report_error: ErrorReporter[_ReqT] | None
     _request_type: type[_ReqT]
     _response_type: type[_RespT]
@@ -379,6 +382,7 @@ class App(Generic[_ReqT, _RespT]):
 
         self._unprepared_middleware = []
         self._independent_middleware = independent_middleware
+        self._middleware_context_enabled = False
         self.add_middleware(middleware or [])
         if cors_enable:
             self.add_middleware([CORSMiddleware()])
@@ -428,6 +432,11 @@ class App(Generic[_ReqT, _RespT]):
         resource: object | None = None
         params: dict[str, Any] = {}
 
+        mw_context: MiddlewareContext | None = None
+        if self._middleware_context_enabled:
+            mw_context = MiddlewareContext(req, resp)
+            mw_context._attach(req, resp)
+
         dependent_mw_resp_stack: list[ProcessResponseMethod] = []
         mw_req_stack, mw_rsrc_stack, mw_resp_stack = self._middleware
 
@@ -445,13 +454,39 @@ class App(Generic[_ReqT, _RespT]):
             # response middleware after request middleware succeeds.
             if self._independent_middleware:
                 for process_request in mw_req_stack:
-                    process_request(req, resp)  # type: ignore[operator]
+                    if mw_context is None:
+                        process_request(req, resp)  # type: ignore[operator]
+                    else:
+                        event = mw_context._begin('process_request', process_request)
+                        try:
+                            process_request(
+                                req, resp, mw_context
+                            )  # type: ignore[operator]
+                        except Exception as ex:
+                            mw_context._end(event, ex)
+                            raise
+                        else:
+                            mw_context._end(event)
                     if resp.complete:
                         break
             else:
                 for process_request, process_response in mw_req_stack:  # type: ignore[assignment,misc]
                     if process_request and not resp.complete:
-                        process_request(req, resp)  # type: ignore[operator]
+                        if mw_context is None:
+                            process_request(req, resp)  # type: ignore[operator]
+                        else:
+                            event = mw_context._begin(
+                                'process_request', process_request
+                            )
+                            try:
+                                process_request(
+                                    req, resp, mw_context
+                                )  # type: ignore[operator]
+                            except Exception as ex:
+                                mw_context._end(event, ex)
+                                raise
+                            else:
+                                mw_context._end(event)
                     if process_response:
                         dependent_mw_resp_stack.insert(0, process_response)  # type: ignore[arg-type]
 
@@ -465,6 +500,8 @@ class App(Generic[_ReqT, _RespT]):
                 # HTTP exception signalling the problem, e.g. a 404.
                 responder: ResponderCallable
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
+                if mw_context is not None:
+                    mw_context._route_completed(resource, params, req.uri_template)
         except Exception as ex:
             if not self._handle_exception(req, resp, ex, params):
                 raise
@@ -479,12 +516,36 @@ class App(Generic[_ReqT, _RespT]):
                 if resource:
                     # Call process_resource middleware methods.
                     for process_resource in mw_rsrc_stack:
-                        process_resource(req, resp, resource, params)
+                        if mw_context is None:
+                            process_resource(req, resp, resource, params)
+                        else:
+                            event = mw_context._begin(
+                                'process_resource', process_resource
+                            )
+                            try:
+                                process_resource(
+                                    req, resp, resource, params, mw_context
+                                )  # type: ignore[operator]
+                            except Exception as ex:
+                                mw_context._end(event, ex)
+                                raise
+                            else:
+                                mw_context._end(event)
                         if resp.complete:
                             break
 
                 if not resp.complete:
-                    responder(req, resp, **params)
+                    if mw_context is None:
+                        responder(req, resp, **params)
+                    else:
+                        event = mw_context._responder_begin(responder)
+                        try:
+                            responder(req, resp, **params)
+                        except Exception as ex:
+                            mw_context._responder_end(event, ex)
+                            raise
+                        else:
+                            mw_context._responder_end(event)
 
                 req_succeeded = True
             except Exception as ex:
@@ -492,14 +553,40 @@ class App(Generic[_ReqT, _RespT]):
                     raise
 
         # Call process_response middleware methods.
+        if mw_context is not None:
+            mw_context.response_started = True
+            mw_context.cleanup_started = True
+            mw_context.complete = resp.complete
         for process_response in mw_resp_stack or dependent_mw_resp_stack:
+            if mw_context is None:
+                event = None
+            else:
+                event = mw_context._begin('process_response', process_response)
+                mw_context.req_succeeded = req_succeeded
             try:
-                process_response(req, resp, resource, req_succeeded)
+                if mw_context is None:
+                    process_response(req, resp, resource, req_succeeded)
+                else:
+                    process_response(
+                        req, resp, resource, req_succeeded, mw_context
+                    )  # type: ignore[call-arg]
             except Exception as ex:
+                if mw_context is not None and event is not None:
+                    mw_context._end(event, ex)
+                    mw_context._cleanup_error(ex)
                 if not self._handle_exception(req, resp, ex, params):
                     raise
 
                 req_succeeded = False
+            else:
+                if mw_context is not None and event is not None:
+                    mw_context._end(event)
+
+        if mw_context is not None:
+            mw_context.response_completed = True
+            mw_context.cleanup_completed = True
+            mw_context.req_succeeded = req_succeeded
+            mw_context.complete = resp.complete
 
         body: Iterable[bytes]
         length: int | None
@@ -1201,9 +1288,11 @@ class App(Generic[_ReqT, _RespT]):
         middleware: list[SyncMiddleware[_ReqT, _RespT]],
         independent_middleware: bool = False,
     ) -> helpers.PreparedMiddlewareResult:
-        return helpers.prepare_middleware(
+        prepared = helpers.prepare_middleware(
             middleware=middleware, independent_middleware=independent_middleware
         )
+        self._middleware_context_enabled = helpers.middleware_uses_context(prepared)
+        return prepared
 
     def _get_responder(
         self, req: _ReqT

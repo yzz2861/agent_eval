@@ -50,6 +50,7 @@ from falcon._typing import SinkPrefix
 import falcon.app
 from falcon.app_helpers import AsyncPreparedMiddlewareResult
 from falcon.app_helpers import AsyncPreparedMiddlewareWsResult
+from falcon.app_helpers import middleware_uses_context
 from falcon.app_helpers import prepare_middleware
 from falcon.app_helpers import prepare_middleware_ws
 from falcon.asgi_spec import AsgiRequestScope
@@ -63,6 +64,7 @@ from falcon.errors import WebSocketDisconnected
 from falcon.http_error import HTTPError
 from falcon.http_status import HTTPStatus
 from falcon.media.multipart import MultipartFormHandler
+from falcon.middleware import MiddlewareContext
 from falcon.util.deprecation import DeprecatedWarning
 from falcon.util.misc import _has_arg_name
 from falcon.util.misc import is_python_func
@@ -522,6 +524,11 @@ class App(falcon.app.App[_ReqT, _RespT]):
         resource: Resource | None = None
         params: dict[str, Any] = {}
 
+        mw_context: MiddlewareContext | None = None
+        if self._middleware_context_enabled:
+            mw_context = MiddlewareContext(req, resp)
+            mw_context._attach(req, resp)
+
         dependent_mw_resp_stack: list[Any] = []
         mw_req_stack, mw_rsrc_stack, mw_resp_stack = self._middleware
 
@@ -539,14 +546,40 @@ class App(falcon.app.App[_ReqT, _RespT]):
             # response middleware after request middleware succeeds.
             if self._independent_middleware:
                 for process_request in mw_req_stack:
-                    await process_request(req, resp)  # type: ignore[operator]
+                    if mw_context is None:
+                        await process_request(req, resp)  # type: ignore[operator]
+                    else:
+                        event = mw_context._begin('process_request', process_request)
+                        try:
+                            await process_request(
+                                req, resp, mw_context
+                            )  # type: ignore[operator]
+                        except Exception as ex:
+                            mw_context._end(event, ex)
+                            raise
+                        else:
+                            mw_context._end(event)
 
                     if resp.complete:
                         break
             else:
                 for process_request, process_response in mw_req_stack:  # type: ignore[misc, assignment]
                     if process_request and not resp.complete:
-                        await process_request(req, resp)  # type: ignore[operator]
+                        if mw_context is None:
+                            await process_request(req, resp)  # type: ignore[operator]
+                        else:
+                            event = mw_context._begin(
+                                'process_request', process_request
+                            )
+                            try:
+                                await process_request(
+                                    req, resp, mw_context
+                                )  # type: ignore[operator]
+                            except Exception as ex:
+                                mw_context._end(event, ex)
+                                raise
+                            else:
+                                mw_context._end(event)
 
                     if process_response:
                         dependent_mw_resp_stack.insert(0, process_response)
@@ -561,6 +594,8 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 # HTTP exception signaling the problem, e.g. a 404.
                 responder: AsgiResponderCallable
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
+                if mw_context is not None:
+                    mw_context._route_completed(resource, params, req.uri_template)
 
         except Exception as ex:
             if not await self._handle_exception(req, resp, ex, params):
@@ -577,13 +612,37 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 if resource:
                     # Call process_resource middleware methods.
                     for process_resource in mw_rsrc_stack:
-                        await process_resource(req, resp, resource, params)
+                        if mw_context is None:
+                            await process_resource(req, resp, resource, params)
+                        else:
+                            event = mw_context._begin(
+                                'process_resource', process_resource
+                            )
+                            try:
+                                await process_resource(
+                                    req, resp, resource, params, mw_context
+                                )  # type: ignore[operator]
+                            except Exception as ex:
+                                mw_context._end(event, ex)
+                                raise
+                            else:
+                                mw_context._end(event)
 
                         if resp.complete:
                             break
 
                 if not resp.complete:
-                    await responder(req, resp, **params)
+                    if mw_context is None:
+                        await responder(req, resp, **params)
+                    else:
+                        event = mw_context._responder_begin(responder)
+                        try:
+                            await responder(req, resp, **params)
+                        except Exception as ex:
+                            mw_context._responder_end(event, ex)
+                            raise
+                        else:
+                            mw_context._responder_end(event)
 
                 req_succeeded = True
 
@@ -592,15 +651,41 @@ class App(falcon.app.App[_ReqT, _RespT]):
                     raise
 
         # Call process_response middleware methods.
+        if mw_context is not None:
+            mw_context.response_started = True
+            mw_context.cleanup_started = True
+            mw_context.complete = resp.complete
         for process_response in mw_resp_stack or dependent_mw_resp_stack:
+            if mw_context is None:
+                event = None
+            else:
+                event = mw_context._begin('process_response', process_response)
+                mw_context.req_succeeded = req_succeeded
             try:
-                await process_response(req, resp, resource, req_succeeded)
+                if mw_context is None:
+                    await process_response(req, resp, resource, req_succeeded)
+                else:
+                    await process_response(
+                        req, resp, resource, req_succeeded, mw_context
+                    )  # type: ignore[call-arg]
 
             except Exception as ex:
+                if mw_context is not None and event is not None:
+                    mw_context._end(event, ex)
+                    mw_context._cleanup_error(ex)
                 if not await self._handle_exception(req, resp, ex, params):
                     raise
 
                 req_succeeded = False
+            else:
+                if mw_context is not None and event is not None:
+                    mw_context._end(event)
+
+        if mw_context is not None:
+            mw_context.response_completed = True
+            mw_context.cleanup_completed = True
+            mw_context.req_succeeded = req_succeeded
+            mw_context.complete = resp.complete
 
         data: bytes | None = b''
 
@@ -1298,11 +1383,15 @@ class App(falcon.app.App[_ReqT, _RespT]):
     ) -> AsyncPreparedMiddlewareResult:
         self._middleware_ws = prepare_middleware_ws(middleware)
 
-        return prepare_middleware(
+        prepared = prepare_middleware(
             middleware=middleware,
             independent_middleware=independent_middleware,
             asgi=True,
         )
+        self._middleware_context_enabled = middleware_uses_context(
+            prepared  # type: ignore[arg-type]
+        )
+        return prepared
 
     async def _http_status_handler(  # type: ignore[override]
         self,

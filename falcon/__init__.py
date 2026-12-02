@@ -33,6 +33,14 @@ __all__ = (
     'before',
     'BoundedStream',
     'CORSMiddleware',
+    'MiddlewareContext',
+    'MiddlewareEvent',
+    'MiddlewarePhase',
+    'MiddlewareStage',
+    'MiddlewareStageContext',
+    'RequestStageContext',
+    'Stage',
+    'StageContext',
     'HTTPError',
     'HTTPStatus',
     'HTTPFound',
@@ -414,6 +422,14 @@ from falcon.hooks import before
 from falcon.http_error import HTTPError
 from falcon.http_status import HTTPStatus
 from falcon.middleware import CORSMiddleware
+from falcon.middleware import MiddlewareContext
+from falcon.middleware import MiddlewareEvent
+from falcon.middleware import MiddlewarePhase
+from falcon.middleware import MiddlewareStage
+from falcon.middleware import MiddlewareStageContext
+from falcon.middleware import RequestStageContext
+from falcon.middleware import Stage
+from falcon.middleware import StageContext
 from falcon.redirects import HTTPFound
 from falcon.redirects import HTTPMovedPermanently
 from falcon.redirects import HTTPPermanentRedirect

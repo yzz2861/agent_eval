@@ -317,8 +317,55 @@ passed as ``[mob1, mob2, mob3]``, the order of execution is as follows::
                         mob3.process_resource
                 <route to resource responder method>
             mob3.process_response
-        mob2.process_response
+    mob2.process_response
     mob1.process_response
+
+Stage Context
+-------------
+
+Middleware methods may opt in to receiving a shared per-request
+:class:`~falcon.MiddlewareContext` by declaring an additional ``context``
+parameter. The same context object is passed to every context-aware method,
+including *process_response*, so records written while descending the stack
+remain visible while it unwinds. The context is also exposed to responders as
+``req.middleware_context``.
+
+.. code:: python
+
+    class ZoneMiddleware:
+        def process_request(self, req, resp, context):
+            context.records['zone'] = req.get_param('zone')
+
+        def process_response(self, req, resp, resource, req_succeeded, context):
+            # This is still visible even if a later layer short-circuited.
+            log.info('zone=%s responder=%s', context.records['zone'],
+                     context.responder_called)
+
+The framework maintains the following stage information independently of
+user records:
+
+* ``context.stage`` and ``context.phase`` identify the current stage.
+* ``context.routed`` is set once routing completes, while
+  ``context.resource``, ``context.params``, and ``context.uri_template``
+  contain the routing result.
+* ``context.responder_called`` (also available as ``context.responder_ran``)
+  is set only when the routed responder is actually invoked. It remains
+  ``False`` when middleware short-circuits before the responder is reached,
+  even though ``req_succeeded`` may still be ``True`` because no exception
+  was raised.
+* ``context.responder_succeeded`` is set only when the responder returns
+  normally. A responder exception therefore leaves ``responder_called``
+  ``True`` and ``responder_succeeded`` ``False``.
+* ``context.cleanup_errors`` collects exceptions raised by response
+  middleware. The framework continues unwinding the remaining response
+  middleware after handling such an exception.
+* ``context.events`` is a chronological list of
+  :class:`~falcon.MiddlewareEvent` objects recording the actual invocation
+  order of middleware methods and the responder.
+
+The extra context parameter is optional per method, and is detected once when
+the app's middleware is prepared. Middleware that does not declare it simply
+continues to use its original signature.
 
 Note that each component need not implement all `process_*`
 methods; in the case that one of the three methods is missing,
@@ -415,3 +462,9 @@ or the routed ``on_*`` responder method itself raises an error, the
 exception will be handled in a similar manner as above. Then,
 the framework will execute any remaining middleware on the
 stack.
+
+.. autoclass:: falcon.MiddlewareContext
+    :members:
+
+.. autoclass:: falcon.MiddlewareEvent
+    :members:
