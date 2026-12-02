@@ -1,0 +1,4 @@
+Added :meth:`aiohttp.ClientResponse.drain` to discard a bounded amount of an
+unread response body and release the connection back to the pool when EOF is
+reached; the connection is closed if the limit is exceeded or EOF is not
+reached.

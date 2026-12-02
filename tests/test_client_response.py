@@ -32,6 +32,35 @@ def session() -> mock.Mock:
     return mock.Mock()
 
 
+def make_drain_response(
+    event_loop: asyncio.AbstractEventLoop, session: ClientSession
+) -> tuple[ClientResponse, mock.MagicMock, aiohttp.StreamReader]:
+    url = URL("http://def-cl-resp.org")
+    response = ClientResponse(
+        "get",
+        url,
+        writer=WriterMock(),
+        continue100=None,
+        timer=TimerNoop(),
+        traces=[],
+        loop=event_loop,
+        session=session,
+        request_headers=CIMultiDict[str](),
+        original_url=url,
+        stream_writer=mock.create_autospec(
+            AbstractStreamWriter, spec_set=True, instance=True
+        ),
+    )
+    response._closed = False
+    connection = mock.MagicMock()
+    response._connection = connection
+    content = aiohttp.StreamReader(
+        mock.Mock(_reading_paused=False), 16, loop=event_loop
+    )
+    response.content = content
+    return response, connection, content
+
+
 async def test_http_processing_error(session: ClientSession) -> None:
     loop = mock.Mock()
     url = URL("http://del-cl-resp.org")
@@ -316,6 +345,88 @@ async def test_release(session: ClientSession) -> None:
     content.readany.return_value = fut
 
     response.release()
+    assert response._connection is None
+
+
+async def test_drain_releases_connection(session: ClientSession) -> None:
+    loop = asyncio.get_running_loop()
+    response, connection, content = make_drain_response(loop, session)
+    content.feed_data(b"tail")
+    content.feed_eof()
+
+    await response.drain(4)
+
+    connection.release.assert_called_once_with()
+    assert response._connection is None
+
+
+async def test_drain_with_zero_limit_releases_empty_payload(
+    session: ClientSession,
+) -> None:
+    loop = asyncio.get_running_loop()
+    response, connection, content = make_drain_response(loop, session)
+    content.feed_eof()
+
+    await response.drain(0)
+
+    connection.release.assert_called_once_with()
+    assert response._connection is None
+
+
+async def test_drain_closes_connection_when_limit_exceeded(
+    session: ClientSession,
+) -> None:
+    loop = asyncio.get_running_loop()
+    response, connection, content = make_drain_response(loop, session)
+    content.feed_data(b"tail")
+    content.feed_eof()
+
+    with pytest.raises(aiohttp.ClientPayloadError):
+        await response.drain(3)
+
+    connection.close.assert_called_once_with()
+    assert response._connection is None
+
+
+async def test_drain_rejects_negative_limit(session: ClientSession) -> None:
+    loop = asyncio.get_running_loop()
+    response, connection, content = make_drain_response(loop, session)
+    content.feed_eof()
+
+    with pytest.raises(ValueError, match="non-negative"):
+        await response.drain(-1)
+
+    connection.close.assert_called_once_with()
+    assert response._connection is None
+
+
+async def test_drain_closes_connection_on_payload_error(
+    session: ClientSession,
+) -> None:
+    loop = asyncio.get_running_loop()
+    response, connection, content = make_drain_response(loop, session)
+    content.set_exception(aiohttp.ClientPayloadError("broken payload"))
+
+    with pytest.raises(aiohttp.ClientPayloadError):
+        await response.drain(4)
+
+    connection.close.assert_called_once_with()
+    assert response._connection is None
+
+
+async def test_drain_closes_connection_on_timeout(session: ClientSession) -> None:
+    loop = asyncio.get_running_loop()
+    response, connection, content = make_drain_response(loop, session)
+    content.feed_data(b"tailx")
+    loop.call_later(
+        0.01,
+        lambda: content.set_exception(aiohttp.SocketTimeoutError("stalled")),
+    )
+
+    with pytest.raises(aiohttp.ServerTimeoutError):
+        await response.drain(6)
+
+    connection.close.assert_called_once_with()
     assert response._connection is None
 
 

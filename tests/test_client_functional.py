@@ -123,6 +123,123 @@ async def test_keepalive_two_requests_success(aiohttp_client: AiohttpClient) -> 
     assert 1 == len(client._session.connector._conns)
 
 
+class CountingHttpServer(asyncio.Protocol):
+    accepted_connections = 0
+    stall_first_response = False
+
+    def __init__(self) -> None:
+        self.transport: asyncio.Transport | None = None
+        self.request_count = 0
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        assert isinstance(transport, asyncio.Transport)
+        self.transport = transport
+        type(self).accepted_connections += 1
+
+    def data_received(self, data: bytes) -> None:
+        assert self.transport is not None
+        self.request_count += 1
+
+        if self.request_count == 1 and self.stall_first_response:
+            self.transport.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Length: 12\r\n"
+                b"Connection: keep-alive\r\n\r\n"
+                b"prefix-"
+            )
+            return
+
+        body = b"done" if self.stall_first_response else b"prefix-tail"
+        connection = b"close" if self.stall_first_response else b"keep-alive"
+        self.transport.write(
+            b"HTTP/1.1 200 OK\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode()
+            + b"Connection: "
+            + connection
+            + b"\r\n\r\n"
+            + body
+        )
+        if self.request_count == 2 or self.stall_first_response:
+            self.transport.close()
+
+
+async def start_counting_http_server() -> (
+    tuple[asyncio.Server, type[CountingHttpServer]]
+):
+    CountingHttpServer.accepted_connections = 0
+    CountingHttpServer.stall_first_response = False
+    server = await asyncio.start_server(CountingHttpServer, "127.0.0.1", 0)
+    return server, CountingHttpServer
+
+
+async def test_drain_releases_connection_after_consuming_remaining_body() -> None:
+    server, http_server = await start_counting_http_server()
+    port = server.sockets[0].getsockname()[1]
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"http://127.0.0.1:{port}/") as response:
+                assert await response.content.read(7) == b"prefix-"
+                await response.drain(5)
+
+            assert http_server.accepted_connections == 1
+
+            async with session.get(f"http://127.0.0.1:{port}/") as response:
+                assert await response.read() == b"prefix-tail"
+
+            assert http_server.accepted_connections == 1
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_drain_closes_connection_when_remaining_body_exceeds_limit() -> None:
+    server, http_server = await start_counting_http_server()
+    port = server.sockets[0].getsockname()[1]
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            with pytest.raises(aiohttp.ClientPayloadError):
+                async with session.get(f"http://127.0.0.1:{port}/") as response:
+                    assert await response.content.read(7) == b"prefix-"
+                    await response.drain(4)
+
+            assert http_server.accepted_connections == 1
+
+            async with session.get(f"http://127.0.0.1:{port}/") as response:
+                assert await response.read() == b"prefix-tail"
+
+            assert http_server.accepted_connections == 2
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+async def test_drain_closes_connection_when_eof_does_not_arrive() -> None:
+    server, http_server = await start_counting_http_server()
+    http_server.stall_first_response = True
+    port = server.sockets[0].getsockname()[1]
+
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(sock_read=0.05)
+        ) as session:
+            with pytest.raises(aiohttp.ServerTimeoutError):
+                async with session.get(f"http://127.0.0.1:{port}/") as response:
+                    assert await response.content.read(7) == b"prefix-"
+                    await response.drain(5)
+
+            assert http_server.accepted_connections == 1
+
+            async with session.get(f"http://127.0.0.1:{port}/") as response:
+                assert await response.read() == b"done"
+
+            assert http_server.accepted_connections == 2
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
 async def test_keepalive_after_head_requests_success(
     aiohttp_client: AiohttpClient,
 ) -> None:

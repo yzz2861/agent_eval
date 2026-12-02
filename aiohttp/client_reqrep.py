@@ -29,6 +29,7 @@ from .base_protocol import BaseProtocol
 from .client_exceptions import (
     ClientConnectionError,
     ClientOSError,
+    ClientPayloadError,
     ClientResponseError,
     ContentTypeError,
     InvalidURL,
@@ -791,6 +792,33 @@ class ClientResponse(HeadersMixin):
 
         self._cleanup_writer()
         self._release_connection()
+
+    async def drain(self, limit: int) -> None:
+        """Discard the remaining payload and release a reusable connection.
+
+        At most *limit* bytes are consumed from the response. The connection
+        is returned to the connector only when the complete payload reaches
+        EOF without exceeding that limit. A limit breach, timeout, or payload
+        failure closes the connection instead.
+        """
+        try:
+            if limit < 0:
+                raise ValueError("limit must be non-negative")
+            remaining = limit
+            content = self.content
+            while not content.at_eof():
+                chunk = await content.read(max(remaining, 1))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                if remaining == 0 and not content.at_eof():
+                    raise ClientPayloadError("Response payload exceeds drain limit")
+            await content.wait_eof()
+        except BaseException:
+            self.close()
+            raise
+
+        self.release()
 
     @property
     def ok(self) -> bool:

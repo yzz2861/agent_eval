@@ -1646,6 +1646,18 @@ Response object
       underlying connection automatically returns back to pool. If the
       payload is not fully read, the connection is closed
 
+   .. method:: drain(limit)
+      :async:
+
+      Discard the remaining response payload without returning its bytes.
+
+      At most *limit* remaining bytes are consumed. If the complete payload
+      reaches EOF within that limit, the underlying connection is released
+      back to the connector for reuse. If the limit is exceeded, reading
+      fails, or EOF does not arrive before the request's socket read timeout,
+      the connection is closed instead. Exceptions from this method do not
+      prevent subsequent requests on the same session.
+
    .. method:: raise_for_status()
 
       Raise an :exc:`aiohttp.ClientResponseError` if the response
