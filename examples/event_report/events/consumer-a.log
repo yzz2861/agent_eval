@@ -1,0 +1,22 @@
+2026-12-03T09:00:05.720000+00:00 consumer=consumer-a queue=course_export task_id=export-course-biology-004 task=course_export.jobs.export_biology signal=executing attempt=1 retries=1
+2026-12-03T09:00:00.220000+00:00 consumer=consumer-a queue=course_export task_id=export-course-math-001 task=course_export.jobs.export_math signal=executing attempt=1 retries=0
+2026-12-03T09:00:03.740000+00:00 consumer=consumer-a queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=retrying retries=1
+2026-12-03T09:00:01.540000+00:00 consumer=consumer-a queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=enqueued retries=1
+# consumer-a course_export consumer signal export
+2026-12-03T09:00:00.880000+00:00 consumer=consumer-a queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=executing attempt=1 retries=1
+2026-12-03T09:00:01.320000+00:00 consumer=consumer-a queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=retrying retries=1
+2026-12-03T09:00:06.820000+00:00 consumer=consumer-a queue=course_export task_id=export-course-history-005 task=course_export.jobs.export_history signal=revoked retries=0
+2026-12-03T09:00:03.960000+00:00 consumer=consumer-a queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=enqueued retries=1
+2026-12-03T09:00:03.300000+00:00 consumer=consumer-a queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=executing attempt=1 retries=1
+2026-12-03T09:00:05.940000+00:00 consumer=consumer-a queue=course_export task_id=export-course-biology-004 task=course_export.jobs.export_biology signal=error retries=1 error="ExportRenderError('object storage timeout after 30s')"
+2026-12-03T09:00:09.680000+00:00 consumer=consumer-a queue=course_export task_id=export-course-english-009 task=course_export.jobs.export_english signal=enqueued retries=0
+2026-12-03T09:00:03.520000+00:00 consumer=consumer-a queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=error retries=1 error="ExportRenderError('course asset bundle missing: chem-lab.zip')"
+2026-12-03T09:00:00+00:00 [INFO] huey.consumer: Huey consumer started with 4 workers, PID 8123 at 2026-12-03 09:00:00
+2026-12-03T09:00:09.020000+00:00 consumer=consumer-a queue=course_export task_id=export-course-english-009 task=course_export.jobs.export_english signal=executing attempt=1 retries=0
+2026-12-03T09:00:09.460000+00:00 consumer=consumer-a queue=course_export task_id=export-course-english-009 task=course_export.jobs.export_english signal=retrying retries=0
+2026-12-03T09:00:02+00:00 [WARNING] huey.consumer: Worker 2 died, restarting.
+2026-12-03T09:00:06.380000+00:00 consumer=consumer-a queue=course_export task_id=export-course-biology-004 task=course_export.jobs.export_biology signal=scheduled retries=1
+2026-12-03T09:00:06.160000+00:00 consumer=consumer-a queue=course_export task_id=export-course-biology-004 task=course_export.jobs.export_biology signal=retrying retries=1
+2026-12-03T09:00:09.240000+00:00 consumer=consumer-a queue=course_export task_id=export-course-english-009 task=course_export.jobs.export_english signal=error retries=0 error="ExportRenderError('pdf worker pool busy')"
+2026-12-03T09:00:00.440000+00:00 consumer=consumer-a queue=course_export task_id=export-course-math-001 task=course_export.jobs.export_math signal=complete retries=0
+2026-12-03T09:00:01.100000+00:00 consumer=consumer-a queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=error retries=1 error="ExportRenderError('upstream render service returned 503')"

@@ -1,0 +1,9 @@
+2026-12-03T09:00:03.080000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=enqueued retries=2
+2026-12-03T09:00:07.700000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-art-007 task=course_export.jobs.export_art signal=enqueued retries=0
+2026-12-03T09:00:08.360000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-music-008 task=course_export.jobs.export_music signal=enqueued retries=0
+2026-12-03T09:00:05.500000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-biology-004 task=course_export.jobs.export_biology signal=enqueued retries=2
+2026-12-03T09:00:06.600000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-history-005 task=course_export.jobs.export_history signal=enqueued retries=0
+2026-12-03T09:00:08.800000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-english-009 task=course_export.jobs.export_english signal=enqueued retries=1
+2026-12-03T09:00:00.000000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-math-001 task=course_export.jobs.export_math signal=enqueued retries=0
+# api-node-1 course_export producer events
+2026-12-03T09:00:00.660000+00:00 consumer=api-node-1 queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=enqueued retries=2

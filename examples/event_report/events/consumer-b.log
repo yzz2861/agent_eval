@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+2026-12-03T09:00:02.200000+00:00 consumer=consumer-b queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=retrying retries=0
+2026-12-03T09:00:01.760000+00:00 consumer=consumer-b queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=executing attempt=2 retries=0
+2026-12-03T09:00:04.180000+00:00 consumer=consumer-b queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=executing attempt=2 retries=0
+2026-12-03T09:00:04.400000+00:00 consumer=consumer-b queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=error retries=0 error="ExportRenderError('course asset bundle missing: chem-lab.zip')"
+2026-12-03T09:00:10.120000+00:00 consumer=consumer-b queue=course_export task_id=export-course-english-009 task=course_export.jobs.export_english signal=complete retries=0
+2026-12-03T09:00:04.840000+00:00 consumer=consumer-b queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=enqueued retries=0
+2026-12-03T09:00:02.420000+00:00 consumer=consumer-b queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=enqueued retries=0
+2026-12-03T09:00:01.980000+00:00 consumer=consumer-b queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=error retries=0 error="ExportRenderError('upstream render service returned 503')"
+  File "/srv/course_export/jobs.py", line 77, in export_chemistry
+2026-12-03T09:00:09.900000+00:00 consumer=consumer-b queue=course_export task_id=export-course-english-009 task=course_export.jobs.export_english signal=executing attempt=2 retries=0
+course_export.errors.RenderError: course asset bundle missing
+2026-12-03T09:00:04.620000+00:00 consumer=consumer-b queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=retrying retries=0
+# consumer-b course_export consumer signal export

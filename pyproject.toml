@@ -19,6 +19,7 @@ classifiers = [
 
 [project.scripts]
 huey_consumer = "huey.bin.huey_consumer:consumer_main"
+huey-event-report = "huey.event_report:main"
 
 [project.urls]
 Repository = "https://github.com/coleifer/huey"

@@ -1,0 +1,11 @@
+2026-12-03T09:00:05.060000+00:00 consumer=consumer-c queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=executing attempt=3 retries=0
+2026-12-03T09:00:07.920000+00:00 consumer=consumer-c queue=course_export task_id=export-course-art-007 task=course_export.jobs.export_art signal=executing attempt=1 retries=0
+2026-12-03T09:00:05.280000+00:00 consumer=consumer-c queue=course_export task_id=export-course-chemistry-003 task=course_export.jobs.export_chemistry signal=error retries=0 error="ExportRenderError('course asset bundle missing: chem-lab.zip')"
+2026-12-03T09:00:07.260000+00:00 consumer=consumer-c queue=course_export task_id=export-course-geography-006 task=course_export.jobs.export_geography signal=executing attempt=1 retries=0
+2026-12-03T09:00:02.860000+00:00 consumer=consumer-c queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=complete retries=0
+# consumer-c course_export consumer signal export
+2026-12-03T09:00:08.580000+00:00 consumer=consumer-c queue=course_export task_id=export-course-music-008 task=course_export.jobs.export_music signal=executing attempt=1 retries=0
+2026-12-03T09:00:05+00:00 [INFO] huey.consumer: Scheduler runs every 1 second(s).
+2026-12-03T09:00:08.180+00:00 [INFO] huey course_export.jobs.export_art: export-course-art-007 executed in 0.041s
+2026-12-03T09:00:02.640000+00:00 consumer=consumer-c queue=course_export task_id=export-course-physics-002 task=course_export.jobs.export_physics signal=executing attempt=3 retries=0
+2026-12-03T09:00:07.480000+00:00 consumer=consumer-c queue=course_export task_id=export-course-geography-006 task=course_export.jobs.export_geography signal=complete retries=0

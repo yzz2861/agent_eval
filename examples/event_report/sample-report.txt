@@ -1,0 +1,44 @@
+Huey 消费者事件装配报告
+========================================================================
+事件来源: examples/event_report/events/api-node-1.log, examples/event_report/events/consumer-a.log, examples/event_report/events/consumer-b.log, examples/event_report/events/consumer-c.log
+汇总: 任务 9 个 | 有效事件 46 行 | 未识别 6 行 | 乱序任务 4 个
+判定分布: 待自动重试 1；缺终止信号·待确认 1；失败终态·无后续 1；已终止·无后续 1；已完成·欠信号 2；已完成 3
+可自动重试: 1 个 | 已无后续: 7 个 | 欠信号任务: 3 个 (共欠 3 项)
+
+任务ID                      | 队列来源      | 消费者                 | 尝试 | 末次信号  | 判定              | 自动重试 | 欠记录信号           | 说明                                                        
+----------------------------+---------------+------------------------+------+-----------+-------------------+----------+----------------------+-------------------------------------------------------------
+export-course-biology-004   | course_export | api-node-1,consumer-a  | 1    | scheduled | 待自动重试        | 是       | —                    | 重试已按退避/延迟调度（scheduled），到期后自动执行          
+export-course-music-008     | course_export | api-node-1,consumer-c  | 1    | executing | 缺终止信号·待确认 | 否       | complete/error[终止] | 执行已开始但无终止记录，不能判定为失败                      
+export-course-chemistry-003 | course_export | api-node-1,consumer-a… | 3    | error     | 失败终态·无后续   | 否       | —                    | 末次错误: ExportRenderError('course asset bundle missing: c…
+export-course-history-005   | course_export | api-node-1,consumer-a  | 0    | revoked   | 已终止·无后续     | 否       | —                    | 任务已被撤销（revoked），未执行，无后续重试                 
+export-course-geography-006 | course_export | consumer-c             | 1    | complete  | 已完成·欠信号     | 否       | enqueued[起始]       | 业务已完成；存在欠记录信号: enqueued                        
+export-course-art-007       | course_export | api-node-1,consumer-c  | 1    | complete  | 已完成·欠信号     | 否       | complete[终止]       | 业务已完成，但 complete 信号记录欠采                        
+export-course-math-001      | course_export | api-node-1,consumer-a  | 1    | complete  | 已完成            | 否       | —                    |                                                             
+export-course-physics-002   | course_export | api-node-1,consumer-a… | 3    | complete  | 已完成            | 否       | —                    | 经 3 次执行尝试后成功（自动重试生效）                       
+export-course-english-009   | course_export | api-node-1,consumer-a… | 2    | complete  | 已完成            | 否       | —                    | 经 2 次执行尝试后成功（自动重试生效）                       
+
+欠信号明细（标出缺的是哪项）:
+  - export-course-music-008 | 欠 complete/error(终止) | 缺终止信号（complete/error/timeout/...） — 最后一条信号为 executing，未见本次尝试结束记录；任务可能仍在执行，也可能终止信号未采集，需值班确认
+  - export-course-geography-006 | 欠 enqueued(起始) | 缺起始信号 enqueued（入队/队列来源记录） — 未采集到 enqueued 行；任务仍由其余信号关联，队列来源取自有 queue 字段的事件
+  - export-course-art-007 | 欠 complete(终止) | 缺显式终止信号 complete（业务已完成） — 未采集到 signal=complete 记录；消费者成功日志（executed in 秒级耗时） 佐证业务照常完成
+
+仍可自动重试:
+  - export-course-biology-004 | 已尝试 1 次 | 末次信号 scheduled | 重试已按退避/延迟调度（scheduled），到期后自动执行
+
+已无后续（需人工介入）:
+  - export-course-chemistry-003 | 失败终态·无后续 | 尝试 3 次 | 末次错误: ExportRenderError('course asset bundle missing: chem-lab.zip')
+  - export-course-history-005 | 已终止·无后续 | 尝试 0 次 | 任务已被撤销（revoked），未执行，无后续重试
+
+装配提示:
+  ! 任务 export-course-chemistry-003 的事件在文本中乱序（5 对逆序），已按时间戳/生命周期重排
+  ! 任务 export-course-biology-004 的事件在文本中乱序（1 对逆序），已按时间戳/生命周期重排
+  ! 任务 export-course-english-009 的事件在文本中乱序（5 对逆序），已按时间戳/生命周期重排
+  ! 任务 export-course-physics-002 的事件在文本中乱序（8 对逆序），已按时间戳/生命周期重排
+
+未识别行（不计入事件，前 10 行）:
+  ? examples/event_report/events/consumer-a.log:14 2026-12-03T09:00:00+00:00 [INFO] huey.consumer: Huey consum…
+  ? examples/event_report/events/consumer-a.log:17 2026-12-03T09:00:02+00:00 [WARNING] huey.consumer: Worker 2…
+  ? examples/event_report/events/consumer-b.log:1 Traceback (most recent call last):
+  ? examples/event_report/events/consumer-b.log:10   File "/srv/course_export/jobs.py", line 77, in export_che…
+  ? examples/event_report/events/consumer-b.log:12 course_export.errors.RenderError: course asset bundle missi…
+  ? examples/event_report/events/consumer-c.log:8 2026-12-03T09:00:05+00:00 [INFO] huey.consumer: Scheduler r…
