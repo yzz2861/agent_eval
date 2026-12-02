@@ -512,7 +512,7 @@ class Machine(object):
                  ordered_transitions=False, ignore_invalid_triggers=None,
                  before_state_change=None, after_state_change=None, name=None,
                  queued=False, prepare_event=None, finalize_event=None, model_attribute='state', model_override=False,
-                 on_exception=None, on_final=None, **kwargs):
+                 on_exception=None, on_final=None, timeout_clock=None, timeout_scheduler=None, **kwargs):
         """
         Args:
             model (object or list): The object(s) whose states we want to manage. If set to `Machine.self_literal`
@@ -562,6 +562,14 @@ class Machine(object):
             **kwargs additional arguments passed to next class in MRO. This can be ignored in most cases.
         """
 
+        # Timeout state features accept clock/scheduler injection per state
+        # configuration or as machine-level defaults. Consume the bare names
+        # here so they do not leak into the cooperative MRO super() call.
+        if timeout_clock is None:
+            timeout_clock = kwargs.pop('clock', None)
+        if timeout_scheduler is None:
+            timeout_scheduler = kwargs.pop('scheduler', None)
+
         # calling super in case `Machine` is used as a mix in
         # all keyword arguments should be consumed by now if this is not the case
         try:
@@ -599,6 +607,11 @@ class Machine(object):
 
         if states is not None:
             self.add_states(states)
+            if timeout_clock is not None or timeout_scheduler is not None:
+                for state in self.states.values():
+                    configure_timeout = getattr(state, 'configure_timeout', None)
+                    if callable(configure_timeout):
+                        configure_timeout(clock=timeout_clock, scheduler=timeout_scheduler)
 
         if initial is not None:
             self.initial = initial

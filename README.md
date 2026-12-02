@@ -2164,6 +2164,10 @@ Currently, transitions comes equipped with the following state features:
   - keyword: `on_timeout` (string/callable, optional) -- will be called when timeout time has been reached
   - will raise an `AttributeError` when `timeout` is set but `on_timeout` is not
   - Note: A timeout is triggered in a thread. This implies several limitations (e.g. catching Exceptions raised in timeouts). Consider an event queue for more sophisticated applications.
+  - keyword: `clock` (optional) -- inject a time source (`Clock`/`ManualClock`, an object with `now()` or a zero-argument callable); defaults to a monotonic clock
+  - keyword: `scheduler` (optional) -- inject a planned executor (`Scheduler`/`ManualScheduler`, an object with `schedule(delay, callback)` or a callable with that signature); defaults to a daemon `threading.Timer` scheduler
+  - Each state entry keeps a generation record (`state.get_entry(model)`); a queued timeout callback is ignored when it no longer belongs to the current entry (for example after leaving the state or legally re-entering the same state name to start a new countdown). `Timeout.pause(model)` and `Timeout.resume(model)` pause and resume the countdown with the remaining time.
+  - The same injection can be configured machine-wide with `Machine(..., timeout_clock=clock, timeout_scheduler=scheduler)` (or `clock=`/`scheduler=`); explicit per-state configuration takes precedence.
 
 - **Tags** -- adds tags to states
 
@@ -2178,6 +2182,54 @@ Currently, transitions comes equipped with the following state features:
 - **Volatile** -- initialises an object every time a state is entered
   - keyword: `volatile` (class, optional) -- every time the state is entered an object of type class will be assigned to the model. The attribute name is defined by `hook`. If omitted, an empty VolatileObject will be created instead
   - keyword: `hook` (string, default='scope') -- The model's attribute name for the temporal object.
+
+Timeout clocks and schedulers can be injected to make timeout behaviour deterministic in tests (no `sleep` needed):
+
+```python
+from transitions import Machine
+from transitions.extensions.states import (
+    add_state_features, Timeout, ManualClock, ManualScheduler)
+
+@add_state_features(Timeout)
+class InspectionMachine(Machine):
+    pass
+
+clock = ManualClock()
+scheduler = ManualScheduler(clock)
+machine = InspectionMachine(states=[
+    'idle',
+    {'name': 'waiting', 'timeout': 10, 'on_timeout': 'escalate',
+     'clock': clock, 'scheduler': scheduler},
+    'done',
+], transitions=[
+    ['leave', 'waiting', 'idle'],
+    ['restart', 'waiting', 'waiting'],  # legal same-name re-entry starts a new timer
+    ['escalate', 'waiting', 'done'],
+], initial='idle')
+
+machine.to_waiting()
+clock.advance(10)          # reach the deadline without real time passing
+scheduler.run_due()        # deliver the queued timeout callback
+assert machine.is_done()
+
+# Same simulated moment: leave first, then deliver the earlier queued callback.
+machine.to_waiting()
+clock.advance(10)
+queued = scheduler.jobs[-1]
+machine.leave()            # exit deactivates the current entry record
+queued.run()               # stale callback is received but recognized as old
+assert machine.is_idle()
+
+# Pause the countdown and resume it with the remaining time.
+machine.to_waiting()
+clock.advance(4)
+machine.get_state('waiting').pause(machine)
+clock.advance(100)
+machine.get_state('waiting').resume(machine)
+clock.advance(6)
+scheduler.run_due()
+assert machine.is_done()
+```
 
 You can write your own `State` extensions and add them the same way. Just note that `add_state_features` expects _Mixins_. This means your extension should always call the overridden methods `__init__`, `enter` and `exit`. Your extension may inherit from _State_ but will also work without it.
 Using `@add_state_features` has a drawback which is that decorated machines cannot be pickled (more precisely, the dynamically generated `CustomState` cannot be pickled).

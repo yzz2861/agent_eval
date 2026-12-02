@@ -2,6 +2,7 @@
 
 ## 0.9.4 ()
 
+- Feature: `Timeout` state now accepts injectable `clock` and `scheduler` (plus `time_source`/`executor`/`timer_factory` aliases) and ships `ManualClock`/`ManualScheduler` test doubles; every state entry keeps a generation/arm record so queued callbacks from superseded entries (e.g. after a same-name re-entry or pause/resume) are recognized as stale and ignored. Added `Timeout.pause`/`Timeout.resume` for remaining-time countdown pausing and machine-level `timeout_clock`/`timeout_scheduler` injection.
 - Bug #688: `Machine.remove_transitions` did not work with `State` and `Enum` even though the signature implied this (thanks @hookokoko)
 - PR #696: Improve handling of `StrEnum` which were previously confused as string (thanks @jbrocher)
 - Bug #697: An empty string as a destination made a transition internal but only `dest=None` should do this (thanks @rudy-lath-vizio)
