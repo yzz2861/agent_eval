@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import sys
+from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -288,6 +289,207 @@ class StreamingResponse(Response):
 
         if self.background is not None:
             await self.background()
+
+
+class ServerSentEvent:
+    def __init__(
+        self,
+        data: str,
+        *,
+        id: str | None = None,
+        event: str | None = None,
+        retry: int | None = None,
+    ) -> None:
+        self.data = data
+        self.id = id
+        self.event = event
+        self.retry = retry
+
+    def render(self) -> bytes:
+        lines: list[str] = []
+        if self.event is not None:
+            if "\n" in self.event or "\r" in self.event:
+                raise ValueError("event must not contain line breaks")
+            lines.append(f"event: {self.event}")
+        if self.id is not None:
+            if "\n" in self.id or "\r" in self.id:
+                raise ValueError("id must not contain line breaks")
+            lines.append(f"id: {self.id}")
+        if self.retry is not None:
+            if self.retry < 0:
+                raise ValueError("retry must be non-negative")
+            lines.append(f"retry: {self.retry}")
+        normalized_data = self.data.replace("\r\n", "\n").replace("\r", "\n")
+        lines.extend(f"data: {line}" for line in normalized_data.split("\n"))
+        return ("\n".join(lines) + "\n\n").encode("utf-8")
+
+
+class EventWindow:
+    def __init__(self, *, max_events: int = 100) -> None:
+        if max_events <= 0:
+            raise ValueError("max_events must be greater than zero")
+        self.max_events = max_events
+        self._events: deque[tuple[str, bytes]] = deque(maxlen=max_events)
+
+    def add(self, event: ServerSentEvent) -> bytes:
+        if event.id is None:
+            raise ValueError("events stored in an EventWindow must have an id")
+        frame = event.render()
+        self._events.append((event.id, frame))
+        return frame
+
+    def backfill(self, last_event_id: str | None) -> list[bytes] | None:
+        if not self._events:
+            return []
+        if last_event_id is None:
+            return [frame for _, frame in self._events]
+
+        for index, (event_id, _) in enumerate(self._events):
+            if event_id == last_event_id:
+                return [frame for _, frame in list(self._events)[index + 1 :]]
+        return None
+
+    @property
+    def oldest_id(self) -> str | None:
+        return self._events[0][0] if self._events else None
+
+    @property
+    def latest_id(self) -> str | None:
+        return self._events[-1][0] if self._events else None
+
+
+SSEEventStream = AsyncIterable[ServerSentEvent | str]
+
+
+class EventSourceResponse(Response):
+    media_type = "text/event-stream"
+    resync_event = "resync"
+    resync_reason = "cursor_outside_window"
+    _scope: Scope
+
+    def __init__(
+        self,
+        content: SSEEventStream,
+        *,
+        window: EventWindow | None = None,
+        replay: bool = True,
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+        background: BackgroundTask | None = None,
+    ) -> None:
+        self.event_iterator = content
+        self.window = window
+        self.replay = replay
+        super().__init__(content=None, status_code=status_code, headers=headers, background=background)
+        self.raw_headers = [header for header in self.raw_headers if header[0] != b"content-length"]
+        if not any(header[0] == b"cache-control" for header in self.raw_headers):
+            self.raw_headers.insert(0, (b"cache-control", b"no-cache"))
+
+    def _header(self, scope: Scope, name: str) -> str | None:
+        name_bytes = name.encode("latin-1")
+        for key, value in scope.get("headers", []):
+            if key == name_bytes:
+                return value.decode("latin-1")
+        return None
+
+    async def listen_for_disconnect(self, receive: Receive) -> None:
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                break
+
+    def _render_event(self, event: ServerSentEvent | str) -> bytes:
+        if isinstance(event, str):
+            event = ServerSentEvent(event)
+        if self.window is not None:
+            return self.window.add(event)
+        return event.render()
+
+    def _resync_frame(self) -> bytes:
+        payload = {
+            "reason": self.resync_reason,
+            "oldest_id": self.window.oldest_id if self.window else None,
+            "latest_id": self.window.latest_id if self.window else None,
+        }
+        return ServerSentEvent(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            event=self.resync_event,
+        ).render()
+
+    async def stream_events(self, send: Send) -> None:
+        last_event_id = self._header(self._scope, "last-event-id")
+        if self.replay and self.window is not None:
+            backfill = self.window.backfill(last_event_id)
+            if backfill is None:
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": self._resync_frame(),
+                        "more_body": True,
+                    }
+                )
+                backfill = self.window.backfill(None)
+            for frame in backfill:
+                await send({"type": "http.response.body", "body": frame, "more_body": True})
+
+        try:
+            async for event in self.event_iterator:
+                frame = self._render_event(event)
+                await send({"type": "http.response.body", "body": frame, "more_body": True})
+        finally:
+            aclose = getattr(self.event_iterator, "aclose", None)
+            if aclose is not None:
+                with anyio.CancelScope(shield=True):
+                    await aclose()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self._scope = scope
+        if scope["type"] == "websocket":
+            send = self._wrap_websocket_denial_send(send)
+            try:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": self.status_code,
+                        "headers": self.raw_headers,
+                    }
+                )
+                await self.stream_events(send)
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            finally:
+                if self.background is not None:
+                    await self.background()
+            return
+
+        spec_version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+
+            if spec_version >= (2, 4):
+                try:
+                    await self.stream_events(send)
+                except OSError:
+                    raise ClientDisconnect()
+            else:
+                async with create_collapsing_task_group() as task_group:
+
+                    async def wrap(func: Callable[[], Awaitable[None]]) -> None:
+                        await func()
+                        task_group.cancel_scope.cancel()
+
+                    task_group.start_soon(wrap, partial(self.stream_events, send))
+                    await wrap(partial(self.listen_for_disconnect, receive))
+
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            if self.background is not None:
+                await self.background()
 
 
 class MalformedRangeHeader(Exception):

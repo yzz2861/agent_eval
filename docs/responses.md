@@ -209,8 +209,28 @@ range unit is supported.
 If the request includes a `Range` header, and the file exists, the response will be a `206 Partial Content` response
 with the requested range of bytes. If the range is invalid, the response will be a `416 Range Not Satisfiable` response.
 
-## Third party responses
+### EventSourceResponse
 
-#### [EventSourceResponse](https://github.com/sysid/sse-starlette)
+`EventSourceResponse` streams [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+and can replay events from a bounded in-memory window when the browser reconnects with `Last-Event-ID`.
 
-A response class that implements [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html). It enables event streaming from the server to the client without the complexity of websockets.
+```python
+from starlette.responses import EventSourceResponse, EventWindow, ServerSentEvent
+
+
+window = EventWindow(max_events=100)
+
+
+async def transport_events():
+    yield ServerSentEvent('arrived', id='event-1')
+
+
+async def app(scope, receive, send):
+    response = EventSourceResponse(transport_events(), window=window)
+    await response(scope, receive, send)
+```
+
+When the requested cursor is no longer inside the window, the response first sends a recognizable `resync` event whose
+JSON data contains the string `"reason":"cursor_outside_window"`, then sends the events currently available in the
+window.
+Multi-line event data is emitted as multiple `data:` fields so the browser combines it into one message.

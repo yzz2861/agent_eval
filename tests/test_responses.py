@@ -20,7 +20,16 @@ from starlette import status
 from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
-from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.responses import (
+    EventSourceResponse,
+    EventWindow,
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    ServerSentEvent,
+    StreamingResponse,
+)
 from starlette.testclient import TestClient
 from starlette.types import Message, Receive, Scope, Send
 from tests.types import TestClientFactory
@@ -904,6 +913,276 @@ async def test_streaming_response_runs_background_on_websocket_scope() -> None:
         "websocket.http.response.body",
         "websocket.http.response.body",
     ]
+
+
+@pytest.mark.anyio
+async def test_event_source_response_replays_windowed_multiline_events() -> None:
+    window = EventWindow(max_events=2)
+    window.add(ServerSentEvent("first", id="1"))
+    window.add(ServerSentEvent("状态\n第二行", id="2"))
+
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        yield ServerSentEvent("third", id="3")
+
+    response = EventSourceResponse(events(), window=window)
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await response({"type": "http", "headers": [(b"last-event-id", b"1")]}, receive, send)
+
+    assert sent[0]["headers"] == [
+        (b"cache-control", b"no-cache"),
+        (b"content-type", b"text/event-stream; charset=utf-8"),
+    ]
+    body = b"".join(message["body"] for message in sent[1:-1])
+    assert body == ("id: 2\ndata: 状态\ndata: 第二行\n\n".encode() + b"id: 3\ndata: third\n\n")
+
+
+@pytest.mark.anyio
+async def test_event_source_response_streams_without_window() -> None:
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        yield ServerSentEvent("hello", event="status")
+
+    response = EventSourceResponse(events())
+    bodies: list[bytes] = []
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            bodies.append(message["body"])
+
+    await response({"type": "http"}, receive, send)
+
+    assert b"".join(bodies) == b"event: status\ndata: hello\n\n"
+    assert not any(key == b"content-length" for key, _ in response.raw_headers)
+
+
+@pytest.mark.anyio
+async def test_event_source_response_preserves_custom_cache_control() -> None:
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        if False:
+            yield
+
+    response = EventSourceResponse(events(), headers={"Cache-Control": "no-store"})
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await response({"type": "http"}, receive, send)
+
+    assert sent[0]["headers"] == [
+        (b"cache-control", b"no-store"),
+        (b"content-type", b"text/event-stream; charset=utf-8"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_event_source_response_maps_send_failure_to_client_disconnect() -> None:
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        yield ServerSentEvent("hello")
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            raise OSError
+
+    response = EventSourceResponse(events())
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+
+
+@pytest.mark.anyio
+async def test_event_source_response_denies_websocket_scope() -> None:
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        yield ServerSentEvent("denied")
+
+    sent: list[Message] = []
+
+    async def receive() -> Message:
+        return {}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    await EventSourceResponse(events())({"type": "websocket"}, receive, send)
+
+    assert [message["type"] for message in sent] == [
+        "websocket.http.response.start",
+        "websocket.http.response.body",
+        "websocket.http.response.body",
+    ]
+
+
+def test_event_window_is_bounded_and_renders_multiline_data() -> None:
+    window = EventWindow(max_events=2)
+    window.add(ServerSentEvent("one", id="1"))
+    window.add(ServerSentEvent("two", id="2"))
+    window.add(ServerSentEvent("three", id="3"))
+
+    assert window.oldest_id == "2"
+    assert window.backfill("1") is None
+    assert ServerSentEvent("line one\r\nline two\rline three\nline four", id="4").render() == (
+        b"id: 4\ndata: line one\ndata: line two\ndata: line three\ndata: line four\n\n"
+    )
+    assert window.backfill("3") == []
+
+
+@pytest.mark.parametrize(
+    ("event", "message"),
+    [
+        (ServerSentEvent("data", id="bad\nid"), "id must not contain line breaks"),
+        (ServerSentEvent("data", event="bad\nevent"), "event must not contain line breaks"),
+        (ServerSentEvent("data", retry=-1), "retry must be non-negative"),
+    ],
+)
+def test_server_sent_event_rejects_invalid_fields(event: ServerSentEvent, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        event.render()
+
+
+@pytest.mark.anyio
+async def test_event_source_response_indicates_resync_for_stale_cursor() -> None:
+    window = EventWindow(max_events=1)
+    window.add(ServerSentEvent("old", id="1"))
+    window.add(ServerSentEvent("current", id="2"))
+
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        if False:
+            yield  # pragma: no cover
+
+    response = EventSourceResponse(events(), window=window)
+    bodies: list[bytes] = []
+
+    async def receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            bodies.append(message["body"])
+
+    await response({"type": "http", "headers": [(b"last-event-id", b"1")]}, receive, send)
+
+    assert b"".join(bodies) == (
+        b"event: resync\n"
+        b'data: {"reason":"cursor_outside_window","oldest_id":"2","latest_id":"2"}\n\n'
+        b"id: 2\ndata: current\n\n"
+    )
+
+
+@pytest.mark.anyio
+async def test_event_source_response_cancels_blocked_producer_on_disconnect() -> None:
+    window = EventWindow(max_events=2)
+    producer_finished = anyio.Event()
+    disconnected = anyio.Event()
+    sent: list[bytes] = []
+
+    async def receive() -> Message:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] != "http.response.body":
+            return
+        body = message["body"]
+        if not body:
+            return
+        if b"id: 2" in body:
+            partial_body = body[: body.index("中".encode()) + 1]
+            sent.append(partial_body)
+            disconnected.set()
+            raise OSError
+        sent.append(body)
+
+    async def produce_events() -> AsyncIterator[ServerSentEvent]:
+        try:
+            yield ServerSentEvent("first", id="1")
+            yield ServerSentEvent("中文事件", id="2")
+        finally:
+            producer_finished.set()
+
+    response = EventSourceResponse(produce_events(), window=window)
+
+    with anyio.move_on_after(1) as cancel_scope:
+        with pytest.raises(OSError):
+            await response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+
+    assert not cancel_scope.cancel_called
+    assert producer_finished.is_set()
+    assert sent[0] == b"id: 1\ndata: first\n\n"
+    assert sent[1].endswith("中".encode()[:1])
+    assert ServerSentEvent("中文事件", id="2").render().startswith(sent[1])
+    assert window.backfill("1") == [ServerSentEvent("中文事件", id="2").render()]
+
+    async def no_more_events() -> AsyncIterator[ServerSentEvent]:
+        if False:
+            yield
+
+    reconnected_bodies: list[bytes] = []
+
+    async def reconnected_receive() -> Message:
+        await anyio.sleep_forever()
+        raise NotImplementedError
+
+    async def reconnected_send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            reconnected_bodies.append(message["body"])
+
+    reconnected_response = EventSourceResponse(no_more_events(), window=window)
+    await reconnected_response(
+        {"type": "http", "headers": [(b"last-event-id", b"1")]},
+        reconnected_receive,
+        reconnected_send,
+    )
+
+    assert b"".join(reconnected_bodies) == ServerSentEvent("中文事件", id="2").render()
+
+
+@pytest.mark.anyio
+async def test_event_source_response_stops_producer_after_disconnect_message() -> None:
+    producer_finished = anyio.Event()
+    disconnected = anyio.Event()
+
+    async def receive() -> Message:
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            disconnected.set()
+
+    async def events() -> AsyncIterator[ServerSentEvent]:
+        try:
+            yield ServerSentEvent("one", id="1")
+            await anyio.sleep_forever()
+        finally:
+            producer_finished.set()
+
+    response = EventSourceResponse(events())
+
+    with anyio.move_on_after(1) as cancel_scope:
+        await response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send)
+
+    assert not cancel_scope.cancel_called
+    assert producer_finished.is_set()
 
 
 README = """\
