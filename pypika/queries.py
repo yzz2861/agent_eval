@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Generic, TypeVar
 from pypika.enums import Dialects, JoinType, ReferenceOption, SetOperation
 from pypika.terms import (
     ArithmeticExpression,
+    BasicCriterion,
+    BetweenCriterion,
     Criterion,
     EmptyCriterion,
     Field,
@@ -352,6 +354,81 @@ class PeriodFor:
 
 # for typing in Query's methods
 _TableClass = Table
+
+
+class WindowFilter:
+    """
+    A composable post-window filter.
+
+    Window filters are evaluated after the window functions in the SELECT clause, mirroring the semantics of the
+    ``QUALIFY`` clause. Dialects without native ``QUALIFY`` support (e.g. SQLite) can instead wrap the query in an
+    outer query which filters on the window term's temporary column.
+
+    :param term:
+        The window (analytic) term being filtered, e.g. ``RowNumber().over(...).orderby(...)``. The term is added to
+        the SELECT list and, when an outer query is required, is materialized as a temporary column named
+        ``alias``.
+    :param criterion:
+        The criterion applied to the window term. The term should appear on the left-hand side, e.g.
+        ``row_number <= 3``.
+    :param alias:
+        Name of the temporary column used to materialize the window term in the outer-query fallback.
+    :param expose:
+        Whether the temporary ranking column is part of the final projection. When ``False`` the column is only used
+        internally for filtering and is hidden from the outer SELECT.
+    """
+
+    def __init__(self, term: Term, criterion: Criterion, alias: str, expose: bool = False) -> None:
+        self.term = term
+        self.criterion = criterion
+        self.alias = alias
+        self.expose = expose
+        self.materialized_alias = alias
+
+    def materialized_term(self, materialized_alias: str | None = None) -> Term:
+        """The window term projected as a temporary column inside the inner query."""
+        return self.term.as_(materialized_alias or self.materialized_alias)
+
+    def outer_criterion(self, subquery: Selectable, materialized_alias: str | None = None) -> Criterion:
+        """
+        Rewrites the filter so that the window term is replaced by a reference to the temporary column exposed by the
+        inner subquery.
+        """
+        ranking_field = Field(materialized_alias or self.materialized_alias, table=subquery)
+        term_sql = self.term.get_sql()
+        return _replace_window_term(self.criterion, term_sql, ranking_field)
+
+
+def _replace_window_term(criterion: Term, source_sql: str, target: Term) -> Term:
+    """Return a copy of ``criterion`` in which the window term rendered as ``source_sql`` is swapped for ``target``."""
+    if getattr(criterion, "get_sql", None) and criterion.get_sql() == source_sql:
+        return target
+
+    if isinstance(criterion, BasicCriterion):
+        return BasicCriterion(
+            criterion.comparator,
+            _replace_window_term(criterion.left, source_sql, target),
+            _replace_window_term(criterion.right, source_sql, target),
+            criterion.alias,
+        )
+
+    if isinstance(criterion, (ArithmeticExpression,)):
+        return ArithmeticExpression(
+            criterion.operator,
+            _replace_window_term(criterion.left, source_sql, target),
+            _replace_window_term(criterion.right, source_sql, target),
+            criterion.alias,
+        )
+
+    if isinstance(criterion, BetweenCriterion):
+        return BetweenCriterion(
+            _replace_window_term(criterion.term, source_sql, target),
+            criterion.start,
+            criterion.end,
+            criterion.alias,
+        )
+
+    return criterion
 
 
 class Query:
@@ -714,6 +791,7 @@ class QueryBuilder(Selectable, Term):
     ALIAS_QUOTE_CHAR = None
     QUERY_ALIAS_QUOTE_CHAR = None
     QUERY_CLS = Query
+    SUPPORTS_QUALIFY = True
 
     def __init__(
         self,
@@ -748,6 +826,7 @@ class QueryBuilder(Selectable, Term):
         self._with_totals = False
         self._havings = None
         self._qualifys = None
+        self._window_filters: list[WindowFilter] = []
         self._orderbys = []
         self._joins = []
         self._unions = []
@@ -785,6 +864,7 @@ class QueryBuilder(Selectable, Term):
         newone._values = copy(self._values)
         newone._groupbys = copy(self._groupbys)
         newone._orderbys = copy(self._orderbys)
+        newone._window_filters = copy(self._window_filters)
         newone._joins = copy(self._joins)
         newone._unions = copy(self._unions)
         newone._updates = copy(self._updates)
@@ -848,6 +928,15 @@ class QueryBuilder(Selectable, Term):
         self._groupbys = [groupby.replace_table(current_table, new_table) for groupby in self._groupbys]
         self._havings = self._havings.replace_table(current_table, new_table) if self._havings else None
         self._qualifys = self._qualifys.replace_table(current_table, new_table) if self._qualifys else None
+        self._window_filters = [
+            WindowFilter(
+                window_filter.term.replace_table(current_table, new_table),
+                window_filter.criterion.replace_table(current_table, new_table),
+                window_filter.alias,
+                window_filter.expose,
+            )
+            for window_filter in self._window_filters
+        ]
         self._orderbys = [
             (orderby[0].replace_table(current_table, new_table), orderby[1]) for orderby in self._orderbys
         ]
@@ -991,6 +1080,37 @@ class QueryBuilder(Selectable, Term):
             self._qualifys &= criterion
         else:
             self._qualifys = criterion
+
+    @builder
+    def window_filter(
+        self,
+        term: Term,
+        criterion: Criterion,
+        alias: str | None = None,
+        expose: bool = False,
+    ) -> "QueryBuilder":
+        """
+        Adds a composable filter evaluated after the window functions, equivalent to a ``QUALIFY`` clause.
+
+        The same builder can render either native ``QUALIFY`` SQL or, for dialects without ``QUALIFY`` support such as
+        SQLite, an outer query which filters on a temporary ranking column.
+
+        :param term:
+            The window (analytic) term participating in the ranking, e.g.
+            ``RowNumber().over(table.locale).orderby(table.duration, order=Order.desc)``.
+        :param criterion:
+            The post-window criterion, with ``term`` on the left-hand side, e.g. ``row_number <= 3``.
+        :param alias:
+            Optional name for the temporary column materializing ``term`` in the outer-query fallback. Defaults to
+            the term's own alias or ``window_rank`` when the term has no alias.
+        :param expose:
+            When ``True`` the temporary ranking column is kept in the final projection; when ``False`` (default) it is
+            used only for filtering and hidden from the result.
+        :returns:
+            A copy of the query with the window filter added.
+        """
+        column_alias = alias or term.alias or "window_rank"
+        self._window_filters.append(WindowFilter(term, criterion, column_alias, expose))
 
     @builder
     def groupby(self, *terms: str | int | Term) -> None:
@@ -1272,6 +1392,30 @@ class QueryBuilder(Selectable, Term):
             return ""
         if self._update_table and not self._updates:
             return ""
+
+        if (
+            self._window_filters
+            and not kwargs.get("_skip_window_filters")
+            and not self._insert_table
+            and not self._update_table
+            and not self._delete_from
+        ):
+            querystring = (
+                self._native_window_filter_sql(**kwargs)
+                if self.SUPPORTS_QUALIFY
+                else self._outer_window_filter_sql(**kwargs)
+            )
+
+            if subquery:
+                querystring = "({query})".format(query=querystring)
+
+            if with_alias:
+                kwargs["alias_quote_char"] = (
+                    self.ALIAS_QUOTE_CHAR if self.QUERY_ALIAS_QUOTE_CHAR is None else self.QUERY_ALIAS_QUOTE_CHAR
+                )
+                return format_alias_sql(querystring, self.alias, **kwargs)
+
+            return querystring
 
         has_joins = bool(self._joins)
         has_multiple_from_clauses = 1 < len(self._from)
@@ -1559,6 +1703,143 @@ class QueryBuilder(Selectable, Term):
 
     def _qualify_sql(self, quote_char: str | None = None, **kwargs: Any) -> str:
         return " QUALIFY {qualify}".format(qualify=self._qualifys.get_sql(quote_char=quote_char, **kwargs))
+
+    def _native_window_filter_sql(self, **kwargs: Any) -> str:
+        """
+        Renders window filters using the native ``QUALIFY`` clause. Exposed window terms are added to the SELECT list
+        while hidden terms are only referenced inside ``QUALIFY``.
+        """
+        query = self
+        for window_filter in self._window_filters:
+            if window_filter.expose:
+                query = query.select(window_filter.materialized_term())
+                query = query.qualify(
+                    _replace_window_term(
+                        window_filter.criterion, window_filter.term.get_sql(), Field(window_filter.alias)
+                    )
+                )
+            else:
+                query = query.qualify(window_filter.criterion)
+
+        return query.get_sql(_skip_window_filters=True, **kwargs)
+
+    def _outer_window_filter_sql(self, **kwargs: Any) -> str:
+        """
+        Renders window filters for dialects without ``QUALIFY`` support. The original query becomes an inner
+        subquery which materializes every window term as a temporary column, and an outer query applies the filters
+        and the unified LIMIT/OFFSET truncation.
+        """
+        subquery, projection_aliases, materialized_aliases = self._window_filter_inner_query()
+        subquery.alias = "sq%d" % self._subquery_count
+
+        outer = self.QUERY_CLS
+        for clause in self._with:
+            outer = outer.with_(clause.query, clause.name)
+        outer = outer.from_(subquery)
+
+        if self._select_star or not self._selects:
+            outer = outer.select(subquery.star)
+        else:
+            for column_alias in projection_aliases:
+                outer = outer.select(Field(column_alias, table=subquery))
+
+        for window_filter, materialized_alias in zip(self._window_filters, materialized_aliases):
+            if window_filter.expose:
+                exposed_alias = window_filter.alias
+                if self._select_star and materialized_alias != window_filter.alias:
+                    # With a star projection the requested alias is already taken by a base column, so expose the
+                    # deduplicated ranking column under its own materialized name.
+                    exposed_alias = materialized_alias
+                outer = outer.select(Field(exposed_alias, table=subquery))
+            outer = outer.where(window_filter.outer_criterion(subquery, materialized_alias))
+
+        available_columns = set(projection_aliases) | set(materialized_aliases)
+        for field, direction in self._orderbys:
+            order_field = self._outer_order_term(field, subquery)
+            if isinstance(order_field, Field) and order_field.name in available_columns:
+                outer = outer.orderby(order_field, order=direction)
+
+        if self._limit is not None:
+            outer = outer.limit(self._limit)
+        if self._offset:
+            outer = outer.offset(self._offset)
+
+        return outer.get_sql(**kwargs)
+
+    def _window_filter_inner_query(self) -> tuple["QueryBuilder", list[str], list[str]]:
+        """Builds the inner subquery: the original query plus the temporary ranking columns and no outer truncation.
+
+        Returns the inner query, the user-facing projection aliases and the deduplicated ranking column aliases.
+        """
+        query = copy(self)
+        query.immutable = False
+        query.alias = None
+        query._from = copy(self._from)
+        query._with = []
+        query._select_star = self._select_star
+        query._select_star_tables = copy(self._select_star_tables)
+        query._distinct = self._distinct
+        query._wheres = self._wheres
+        query._prewheres = self._prewheres
+        query._groupbys = copy(self._groupbys)
+        query._havings = self._havings
+        query._joins = copy(self._joins)
+        query._using = copy(self._using)
+        query._force_indexes = copy(self._force_indexes)
+        query._use_indexes = copy(self._use_indexes)
+        query._foreign_table = self._foreign_table
+        query._subquery_count = self._subquery_count
+        query._window_filters = []
+        query._orderbys = copy(self._orderbys)
+        query._limit = None
+        query._offset = None
+
+        query._selects = []
+        projection_aliases: list[str] = []
+        used_aliases: set[str] = set()
+        auto_alias_index = 0
+        for selected in self._selects:
+            if isinstance(selected, Star):
+                query._selects.append(selected)
+                continue
+
+            column_alias = selected.alias
+            if column_alias is None:
+                if isinstance(selected, Field):
+                    column_alias = selected.name
+                else:
+                    column_alias = "window_projection_%d" % auto_alias_index
+                    auto_alias_index += 1
+                    selected = selected.as_(column_alias)
+
+            query._selects.append(selected)
+            projection_aliases.append(column_alias)
+            used_aliases.add(column_alias)
+
+        materialized_aliases: list[str] = []
+        for window_filter in self._window_filters:
+            materialized_alias = window_filter.alias
+            if self._select_star or materialized_alias in used_aliases:
+                # A star expands to all base-table columns (whose names are not known statically) and an explicit
+                # projection may already use the same name, so the temporary column gets a unique materialized name.
+                materialized_alias = "%s_window_rank" % materialized_alias
+                suffix = 1
+                while materialized_alias in used_aliases:
+                    materialized_alias = "%s_window_rank_%d" % (window_filter.alias, suffix)
+                    suffix += 1
+            used_aliases.add(materialized_alias)
+            materialized_aliases.append(materialized_alias)
+            query._selects.append(window_filter.materialized_term(materialized_alias))
+
+        return query, projection_aliases, materialized_aliases
+
+    @staticmethod
+    def _outer_order_term(field: Term, subquery: Selectable) -> Term:
+        if isinstance(field, Field) and field.name != "*":
+            return Field(field.alias or field.name, table=subquery)
+        if getattr(field, "alias", None):
+            return Field(field.alias, table=subquery)
+        return field
 
     def _offset_sql(self) -> str:
         return f" OFFSET {self._offset}"

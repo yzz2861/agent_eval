@@ -414,6 +414,54 @@ when you want to filter after window functions have been evaluated.
 
     SELECT * FROM "events" QUALIFY RANK() OVER(PARTITION BY "user_id" ORDER BY "created_at")=1
 
+The ``window_filter`` builder offers the same post-window semantics as a composable step while letting the caller
+decide whether the ranking column is exposed in the result. Dialects with native ``QUALIFY`` support render the
+clause directly.
+
+.. code-block:: python
+
+    from pypika import Order, Query, Table, analytics as an
+
+    voice = Table('voice_samples')
+    row_number = an.RowNumber().over(voice.locale).orderby(voice.duration, order=Order.desc)
+
+    top_three = (
+        Query.from_(voice)
+        .select(voice.id, voice.locale, voice.duration)
+        .where(voice.tag == 'billing')
+        .window_filter(row_number, row_number <= 3, alias='rn')
+        .orderby(voice.locale, voice.id)
+        .limit(10)
+    )
+
+.. code-block:: sql
+
+    SELECT "id","locale","duration" FROM "voice_samples" WHERE "tag"='billing'
+    QUALIFY ROW_NUMBER() OVER(PARTITION BY "locale" ORDER BY "duration" DESC)<=3
+    ORDER BY "locale","id" LIMIT 10
+
+Pass ``expose=True`` to keep the temporary ranking column in the projection. SQLite has no ``QUALIFY`` clause, so
+``SQLLiteQuery`` automatically degrades to an outer query that filters on the materialized ranking column. The
+final ``LIMIT``/``OFFSET`` truncation is applied on the outer query after the ranking filter.
+
+.. code-block:: python
+
+    from pypika.dialects import SQLLiteQuery
+
+    row_number = an.RowNumber().over(voice.locale).orderby(voice.duration, order=Order.desc)
+
+    fallback = (
+        SQLLiteQuery.from_(voice)
+        .select(voice.id, voice.locale, voice.duration)
+        .window_filter(row_number, row_number <= 3, alias='rn', expose=True)
+    )
+
+.. code-block:: sql
+
+    SELECT "sq0"."id","sq0"."locale","sq0"."duration","sq0"."rn" FROM
+    (SELECT "id","locale","duration",ROW_NUMBER() OVER(PARTITION BY "locale" ORDER BY "duration" DESC) "rn"
+    FROM "voice_samples") "sq0" WHERE "sq0"."rn"<=3
+
 GROUP BY Modifiers
 """"""""""""""""""
 
