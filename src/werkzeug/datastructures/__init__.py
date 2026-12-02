@@ -24,8 +24,17 @@ from .range import Range as Range
 from .set import HeaderSet as HeaderSet
 from .structures import CallbackDict as CallbackDict
 from .structures import CombinedMultiDict as CombinedMultiDict
+from .structures import compare_merge_order as compare_merge_order
+from .structures import diff_merges as diff_merges
 from .structures import ImmutableMultiDict as ImmutableMultiDict
 from .structures import iter_multi_items as iter_multi_items
+from .structures import layered_merge as layered_merge
+from .structures import LayeredMultiDict as LayeredMultiDict
+from .structures import merge_diff as merge_diff
+from .structures import merge_layers as merge_layers
+from .structures import merge_multidicts as merge_multidicts
+from .structures import MergedMultiDict as MergedMultiDict
+from .structures import MergeMultiDict as MergeMultiDict
 from .structures import MultiDict as MultiDict
 
 if not t.TYPE_CHECKING:

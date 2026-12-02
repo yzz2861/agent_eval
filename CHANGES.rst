@@ -3,6 +3,11 @@
 Version 3.2.0
 -------------
 
+-   Add opt-in layered merging for ``MultiDict`` with per-field ``replace``,
+    ``append``, and ``delete`` policies, plus per-value source tracking.
+    ``MultiDict.merge`` returns a ``LayeredMultiDict`` snapshot. Existing
+    first-value reads are unchanged. ``CombinedMultiDict`` accepts the same
+    optional policies and sources.
 -   Drop support for Python 3.9 and 3.10. :pr:`3098`
 -   Remove previous deprecated code: :pr:`3099`
 

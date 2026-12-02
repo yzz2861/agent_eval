@@ -13,6 +13,9 @@ MultiDict
 
 .. autoclass:: CombinedMultiDict
 
+.. autoclass:: LayeredMultiDict
+    :members:
+
 
 .. _http-datastructures:
 

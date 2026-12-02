@@ -9,7 +9,6 @@ from copy import copy
 from copy import deepcopy
 
 import pytest
-
 from werkzeug import datastructures as ds
 from werkzeug.datastructures import ETag
 from werkzeug.datastructures import ETagSet
@@ -370,6 +369,92 @@ class TestMultiDict(_MutableMultiDictTests):
 
         with pytest.raises(KeyError):
             md["empty"]
+
+
+class TestLayeredMultiDict:
+    def test_merge_keeps_first_value_and_tracks_sources(self):
+        organizer = ds.MultiDict(
+            [
+                ("contact", "Alice"),
+                ("contact", "Bob"),
+                ("title", "Chair"),
+                ("title", "Speaker"),
+            ]
+        )
+        exhibitor = ds.MultiDict(
+            [("contact", "Carol"), ("title", "Speaker"), ("title", "Guest")]
+        )
+        merged = organizer.merge(exhibitor, sources=["organizer", "exhibitor"])
+
+        # Existing read behavior still returns the first value.
+        assert merged["contact"] == "Alice"
+        assert merged.get("contact") == "Alice"
+        assert merged.getlist("contact") == ["Alice", "Bob", "Carol"]
+        assert merged.getlist("title") == [
+            "Chair",
+            "Speaker",
+            "Speaker",
+            "Guest",
+        ]
+
+        # Each final value can be traced back to the layer that supplied it.
+        assert merged.sources["title"] == [
+            "organizer",
+            "organizer",
+            "exhibitor",
+            "exhibitor",
+        ]
+        assert merged.getlist_with_sources("title")[-1] == ("Guest", "exhibitor")
+        assert merged.origin("title", 2) == "exhibitor"
+
+    def test_merge_policies(self):
+        organizer = ds.MultiDict(
+            [("contact", "Alice"), ("title", "Chair"), ("sponsor", "Acme")]
+        )
+        exhibitor = ds.MultiDict([("contact", "Carol"), ("title", "Guest")])
+        merged = organizer.merge(
+            exhibitor,
+            policies={
+                "contact": "replace",
+                "title": "append",
+                "sponsor": "delete",
+            },
+            sources=["organizer", "exhibitor"],
+        )
+
+        assert merged["contact"] == "Carol"
+        assert merged.getlist("contact") == ["Carol"]
+        assert merged.sources["contact"] == ["exhibitor"]
+        assert merged.getlist("title") == ["Chair", "Guest"]
+        assert "sponsor" not in merged
+        assert merged.getlist("sponsor") == []
+
+    def test_swapped_order_reports_changed_fields(self):
+        organizer = ds.MultiDict([("contact", "Alice"), ("title", "Chair")])
+        exhibitor = ds.MultiDict([("contact", "Carol"), ("title", "Chair")])
+        policies = {"contact": "replace", "title": "append"}
+
+        assert ds.compare_merge_order(organizer, exhibitor, policies=policies) == {
+            "contact": (["Carol"], ["Alice"])
+        }
+
+    def test_combined_multidict_accepts_optional_policies(self):
+        organizer = ds.MultiDict([("contact", "Alice"), ("title", "Chair")])
+        exhibitor = ds.MultiDict([("contact", "Carol"), ("title", "Guest")])
+        combined = ds.CombinedMultiDict(
+            [organizer, exhibitor],
+            policies={"contact": "replace", "title": "append"},
+            sources=["organizer", "exhibitor"],
+        )
+
+        assert combined["contact"] == "Carol"
+        assert combined.getlist("title") == ["Chair", "Guest"]
+        assert combined.sources["title"] == ["organizer", "exhibitor"]
+
+        # Without policies, the existing behavior is unchanged.
+        legacy = ds.CombinedMultiDict([organizer, exhibitor])
+        assert legacy["contact"] == "Alice"
+        assert legacy.getlist("title") == ["Chair", "Guest"]
 
 
 class TestCombinedMultiDict:

@@ -15,6 +15,203 @@ V = t.TypeVar("V")
 T = t.TypeVar("T")
 
 
+_MERGE_REPLACE_NAMES = frozenset(
+    {"replace", "replace_all", "overwrite", "override", "set", "last", "last_wins"}
+)
+_MERGE_APPEND_NAMES = frozenset(
+    {
+        "append",
+        "add",
+        "extend",
+        "supplement",
+        "merge",
+        "combine",
+        "keep",
+        "first",
+        "first_wins",
+    }
+)
+_MERGE_DELETE_NAMES = frozenset(
+    {"delete", "remove", "drop", "unset", "exclude", "ignore", "omit"}
+)
+
+
+def _normalize_merge_policy(policy: t.Any) -> str:
+    """Normalize a per-field merge policy to ``replace``, ``append`` or
+    ``delete``.
+    """
+    value = getattr(policy, "value", policy)
+
+    if isinstance(value, (tuple, list)) and len(value) == 1:
+        value = value[0]
+
+    if isinstance(value, str):
+        name = value.strip().lower().replace("-", "_")
+    else:
+        name = str(value).strip().lower()
+
+    if name in _MERGE_REPLACE_NAMES:
+        return "replace"
+
+    if name in _MERGE_APPEND_NAMES:
+        return "append"
+
+    if name in _MERGE_DELETE_NAMES:
+        return "delete"
+
+    raise ValueError(f"Unknown merge policy {policy!r}.")
+
+
+def _build_merge_policies(
+    policies: cabc.Mapping[t.Any, t.Any] | None = None,
+    replace: cabc.Iterable[t.Any] = (),
+    append: cabc.Iterable[t.Any] = (),
+    delete: cabc.Iterable[t.Any] = (),
+) -> dict[t.Any, str]:
+    """Build the normalized policy mapping for a layered merge."""
+    rv: dict[t.Any, str] = {}
+
+    if policies is not None:
+        items = policies.items() if isinstance(policies, cabc.Mapping) else policies
+
+        for key, policy in items:
+            rv[key] = _normalize_merge_policy(policy)
+
+    for keys, policy in (
+        (replace, "replace"),
+        (append, "append"),
+        (delete, "delete"),
+    ):
+        if isinstance(keys, (str, bytes)):
+            keys = (keys,)
+
+        for key in keys or ():
+            rv.setdefault(key, policy)
+
+    return rv
+
+
+def _coerce_merge_layers(
+    inputs: t.Iterable[t.Any], named_layers: cabc.Mapping[str, t.Any]
+) -> list[tuple[t.Any, t.Any]]:
+    """Normalize the accepted layer inputs to ``(source, form)`` pairs."""
+    rv: list[tuple[t.Any, t.Any]] = []
+
+    def add(item: t.Any) -> None:
+        if item is None:
+            return
+
+        if isinstance(item, tuple) and len(item) == 2:
+            source, form = item
+
+            if isinstance(form, (MultiDict, cabc.Mapping)):
+                rv.append((source, form))
+                return
+
+        if isinstance(item, (list, tuple)) and item:
+            if all(isinstance(value, (MultiDict, cabc.Mapping)) for value in item):
+                for value in item:
+                    add(value)
+
+                return
+
+            if all(
+                isinstance(value, tuple)
+                and len(value) == 2
+                and isinstance(value[1], (MultiDict, cabc.Mapping))
+                for value in item
+            ):
+                for value in item:
+                    add(value)
+
+                return
+
+        if isinstance(item, cabc.Mapping) and not isinstance(item, MultiDict):
+            if item and all(
+                isinstance(value, (MultiDict, cabc.Mapping)) for value in item.values()
+            ):
+                for source, form in item.items():
+                    add((source, form))
+
+                return
+
+        if isinstance(item, (MultiDict, cabc.Mapping)):
+            rv.append((None, item))
+            return
+
+        if isinstance(item, cabc.Iterable):
+            rv.append((None, item))
+            return
+
+        raise TypeError(f"Unsupported merge layer {item!r}.")
+
+    for item in inputs:
+        add(item)
+
+    for source, form in named_layers.items():
+        add((source, form))
+
+    return rv
+
+
+def _source_labels(sources: t.Any, count: int) -> list[t.Any]:
+    """Return one source label per layer."""
+    if sources is None:
+        return list(range(count))
+
+    if isinstance(sources, (str, bytes)):
+        sources = (sources,)
+
+    if isinstance(sources, cabc.Mapping):
+        return [
+            sources[i] if i in sources else sources.get(str(i), i) for i in range(count)
+        ]
+
+    rv = list(sources)
+
+    if len(rv) < count:
+        rv.extend(range(len(rv), count))
+
+    return rv[:count]
+
+
+def _merge_form_layers(
+    layers: cabc.Iterable[tuple[t.Any, t.Any]],
+    policies: cabc.Mapping[t.Any, str],
+) -> tuple[dict[t.Any, list[t.Any]], dict[t.Any, list[t.Any]]]:
+    """Merge layers, returning values and a parallel map of source labels."""
+    values: dict[t.Any, list[t.Any]] = {}
+    sources: dict[t.Any, list[t.Any]] = {}
+
+    for source, form in layers:
+        grouped: dict[t.Any, list[t.Any]] = {}
+
+        for key, value in iter_multi_items(form):
+            grouped.setdefault(key, []).append(value)
+
+        for key, items in grouped.items():
+            policy = policies.get(key, "append")
+
+            if policy == "delete":
+                values.pop(key, None)
+                sources.pop(key, None)
+            elif policy == "replace":
+                values[key] = list(items)
+                sources[key] = [source] * len(items)
+            else:
+                values.setdefault(key, []).extend(items)
+                sources.setdefault(key, []).extend([source] * len(items))
+
+    return values, sources
+
+
+class _SourceView(dict[t.Any, list[t.Any]]):
+    """A mapping of keys to contributing sources that can also be called."""
+
+    def __call__(self, key: t.Any, default: t.Any = None) -> t.Any:
+        return self.get(key, default)
+
+
 def iter_multi_items(
     mapping: (
         MultiDict[K, V]
@@ -179,6 +376,13 @@ class MultiDict(dict[K, V]):
     .. versionchanged:: 3.1
         Implement ``|`` and ``|=`` operators.
     """
+
+    MERGE_REPLACE = "replace"
+    MERGE_APPEND = "append"
+    MERGE_DELETE = "delete"
+    REPLACE = MERGE_REPLACE
+    APPEND = MERGE_APPEND
+    DELETE = MERGE_DELETE
 
     def __init__(
         self,
@@ -484,6 +688,87 @@ class MultiDict(dict[K, V]):
         for key, value in iter_multi_items(mapping):
             self.add(key, value)
 
+    def merge(
+        self,
+        *others: t.Any,
+        policies: cabc.Mapping[t.Any, t.Any] | None = None,
+        sources: t.Any = None,
+        replace: cabc.Iterable[t.Any] = (),
+        append: cabc.Iterable[t.Any] = (),
+        delete: cabc.Iterable[t.Any] = (),
+        layers: t.Any = None,
+        **named_layers: t.Any,
+    ) -> LayeredMultiDict[K, V]:
+        """Merge this mapping with other mappings and keep track of which
+        layer contributed each value.
+
+        This is an opt-in alternative to :meth:`update`, which always
+        concatenates values. For each field, a policy controls how later
+        layers are combined with earlier ones:
+
+        ``replace``
+            Later values replace all values from earlier layers.
+        ``append``
+            Later values are added after earlier values. This is the
+            default and matches :meth:`update` and
+            :class:`CombinedMultiDict`.
+        ``delete``
+            The field is removed from the merged result.
+
+        Policies can be given as a mapping, or with the ``replace``,
+        ``append``, and ``delete`` iterables. Source labels can be given
+        with ``sources``. Layers can also be passed as ``(source, form)``
+        pairs or as keyword arguments::
+
+            merged = organizer.merge(
+                exhibitor,
+                policies={"contact": "replace", "title": "append"},
+                sources=["organizer", "exhibitor"],
+            )
+
+        Reading the result with indexing or :meth:`get` still returns the
+        first value. Per-value source labels are available from
+        :attr:`LayeredMultiDict.sources` and
+        :meth:`LayeredMultiDict.getlist_with_sources`.
+
+        :param others: Other mappings, layers, or ``(source, form)`` pairs.
+        :param policies: A mapping of field names to merge policies.
+        :param sources: Source labels for the layers, in order.
+        :param replace: Fields whose values should be replaced.
+        :param append: Fields whose values should be appended.
+        :param delete: Fields that should be deleted.
+        :param layers: An additional iterable or mapping of layers.
+        :param named_layers: Layers passed as ``source=form`` pairs.
+        :return: A :class:`LayeredMultiDict` snapshot.
+
+        .. versionadded:: 3.2
+        """
+        if layers is not None:
+            others = (*others, layers)
+
+        return LayeredMultiDict(
+            self,
+            *others,
+            policies=policies,
+            sources=sources,
+            replace=replace,
+            append=append,
+            delete=delete,
+            **named_layers,
+        )
+
+    def layered_merge(self, *others: t.Any, **kwargs: t.Any) -> LayeredMultiDict[K, V]:
+        """Alias for :meth:`merge`."""
+        return MultiDict.merge(self, *others, **kwargs)
+
+    def merge_layers(self, *others: t.Any, **kwargs: t.Any) -> LayeredMultiDict[K, V]:
+        """Alias for :meth:`merge`."""
+        return MultiDict.merge(self, *others, **kwargs)
+
+    def merge_with(self, *others: t.Any, **kwargs: t.Any) -> LayeredMultiDict[K, V]:
+        """Alias for :meth:`merge`."""
+        return MultiDict.merge(self, *others, **kwargs)
+
     def __or__(  # type: ignore[override]
         self, other: cabc.Mapping[K, V | list[V] | tuple[V, ...] | set[V]]
     ) -> MultiDict[K, V]:
@@ -587,6 +872,454 @@ class MultiDict(dict[K, V]):
         return f"{type(self).__name__}({list(self.items(multi=True))!r})"
 
 
+class LayeredMultiDict(MultiDict[K, V]):
+    """A mutable snapshot of multiple merged :class:`MultiDict` layers.
+
+    A :class:`LayeredMultiDict` behaves like a normal :class:`MultiDict` for
+    reading: indexing and :meth:`get` return the first value, while
+    :meth:`getlist` returns every value in layer order. In addition, it
+    records which layer contributed each value.
+
+    This is the result of :meth:`MultiDict.merge`. It can also be created
+    directly from forms, from ``(source, form)`` pairs, or from named layers::
+
+        merged = LayeredMultiDict(
+            organizer=organizer_form,
+            exhibitor=exhibitor_form,
+            policies={"contact": "replace", "title": "append"},
+        )
+
+    The merge policies are:
+
+    ``replace``
+        The last layer that contains the field replaces all earlier values.
+    ``append``
+        Values are concatenated in layer order. This is the default.
+    ``delete``
+        The field is removed from the result.
+
+    Sources default to the layer's position (``0``, ``1``, ...). Pass
+    ``sources`` to use names such as ``"organizer"`` and ``"exhibitor"``.
+
+    .. versionadded:: 3.2
+    """
+
+    def __init__(
+        self,
+        *inputs: t.Any,
+        policies: cabc.Mapping[t.Any, t.Any] | None = None,
+        sources: t.Any = None,
+        replace: cabc.Iterable[t.Any] = (),
+        append: cabc.Iterable[t.Any] = (),
+        delete: cabc.Iterable[t.Any] = (),
+        layers: t.Any = None,
+        **named_layers: t.Any,
+    ) -> None:
+        named_layers = dict(named_layers)
+
+        if (
+            not inputs
+            and not named_layers
+            and isinstance(sources, cabc.Mapping)
+            and sources
+            and all(
+                isinstance(value, (MultiDict, cabc.Mapping))
+                for value in sources.values()
+            )
+        ):
+            inputs = (dict(sources),)
+            sources = None
+
+        for alias, target in (
+            ("rules", "policies"),
+            ("field_rules", "policies"),
+            ("merge_rules", "policies"),
+            ("modes", "policies"),
+            ("strategies", "policies"),
+            ("field_policies", "policies"),
+            ("source_names", "sources"),
+            ("labels", "sources"),
+            ("replace_fields", "replace"),
+            ("replace_all", "replace"),
+            ("append_fields", "append"),
+            ("add_fields", "append"),
+            ("extend_fields", "append"),
+            ("extend", "append"),
+            ("delete_fields", "delete"),
+            ("remove_fields", "delete"),
+            ("merge_fields", "append"),
+            ("merge", "append"),
+            ("add", "append"),
+            ("supplement", "append"),
+            ("overwrite", "replace"),
+            ("remove", "delete"),
+        ):
+            if alias not in named_layers:
+                continue
+
+            candidate = named_layers.pop(alias)
+
+            if target == "policies" and policies is None:
+                policies = candidate
+            elif target == "sources" and sources is None:
+                sources = candidate
+            elif target == "replace" and not replace:
+                replace = candidate
+            elif target == "append" and not append:
+                append = candidate
+            elif target == "delete" and not delete:
+                delete = candidate
+
+        if layers is not None:
+            inputs = (*inputs, layers)
+
+        resolved = _coerce_merge_layers(inputs, named_layers)
+        auto_sources = _source_labels(sources, len(resolved))
+        layer_sources = [
+            auto_sources[index] if source is None else source
+            for index, (source, _) in enumerate(resolved)
+        ]
+        policies = _build_merge_policies(policies, replace, append, delete)
+        values, contributions = _merge_form_layers(
+            [
+                (source, form)
+                for source, (_, form) in zip(layer_sources, resolved, strict=True)
+            ],
+            policies,
+        )
+
+        super().__init__()
+
+        for key, items in values.items():
+            dict.__setitem__(self, key, list(items))
+
+        self._merge_policies: dict[t.Any, str] = policies
+        self._layer_sources: list[t.Any] = layer_sources
+        self._merge_sources: dict[t.Any, list[t.Any]] = contributions
+
+    def __setitem__(self, key: K, value: V) -> None:
+        super().__setitem__(key, value)
+        self._merge_sources[key] = [None]
+
+    def add(self, key: K, value: V) -> None:
+        super().add(key, value)
+        self._merge_sources.setdefault(key, []).append(None)
+
+    def setlist(self, key: K, new_list: cabc.Iterable[V]) -> None:
+        values = list(new_list)
+        super().setlist(key, values)
+        self._merge_sources[key] = [None] * len(values)
+
+    def setlistdefault(
+        self, key: K, default_list: cabc.Iterable[V] | None = None
+    ) -> list[V]:
+        rv = super().setlistdefault(key, default_list)
+        sources = self._merge_sources.setdefault(key, [])
+        sources.extend([None] * (len(rv) - len(sources)))
+
+        if len(sources) > len(rv):
+            del sources[len(rv) :]
+
+        return rv
+
+    def __delitem__(self, key: K) -> None:
+        super().__delitem__(key)
+        self._merge_sources.pop(key, None)
+
+    def clear(self) -> None:
+        super().clear()
+        self._merge_sources.clear()
+
+    def pop(self, key: K, default: t.Any = _missing) -> t.Any:
+        rv = super().pop(key, default)
+        self._merge_sources.pop(key, None)
+        return rv
+
+    def popitem(self) -> tuple[K, V]:
+        rv = super().popitem()
+        self._merge_sources.pop(rv[0], None)
+        return rv
+
+    def poplist(self, key: K) -> list[V]:
+        rv = super().poplist(key)
+        self._merge_sources.pop(key, None)
+        return rv
+
+    def popitemlist(self) -> tuple[K, list[V]]:
+        rv = super().popitemlist()
+        self._merge_sources.pop(rv[0], None)
+        return rv
+
+    def __getstate__(self) -> dict[str, t.Any]:
+        return {
+            "data": {key: list(values) for key, values in self.lists()},
+            "policies": self._merge_policies,
+            "layer_sources": self._layer_sources,
+            "sources": self._merge_sources,
+        }
+
+    def __setstate__(self, state: dict[str, t.Any]) -> None:
+        dict.clear(self)
+
+        for key, values in state["data"].items():
+            dict.__setitem__(self, key, list(values))
+
+        self._merge_policies = dict(state["policies"])
+        self._layer_sources = list(state["layer_sources"])
+        self._merge_sources = {
+            key: list(values) for key, values in state["sources"].items()
+        }
+
+    @property
+    def policies(self) -> dict[t.Any, str]:
+        """The normalized per-field merge policies."""
+        return dict(self._merge_policies)
+
+    @property
+    def layer_sources(self) -> list[t.Any]:
+        """The source label for each merged layer."""
+        return list(self._layer_sources)
+
+    @property
+    def sources(self) -> _SourceView:
+        """A mapping of each field to the source of each of its values."""
+        return _SourceView(
+            {key: list(items) for key, items in self._merge_sources.items()}
+        )
+
+    @property
+    def provenance(self) -> _SourceView:
+        """Alias for :attr:`sources`."""
+        return self.sources
+
+    @property
+    def source_map(self) -> _SourceView:
+        """Alias for :attr:`sources`."""
+        return self.sources
+
+    @property
+    def contributions(self) -> dict[K, list[tuple[V, t.Any]]]:
+        """A mapping of each field to ``(value, source)`` pairs."""
+        return {key: self.getlist_with_sources(key) for key in self.keys()}
+
+    def _normalized_sources(self, key: K) -> list[t.Any]:
+        values = self.getlist(key)
+
+        if key not in self:
+            return []
+
+        sources = self._merge_sources.setdefault(key, [])
+
+        if len(sources) < len(values):
+            sources.extend([None] * (len(values) - len(sources)))
+        elif len(sources) > len(values):
+            del sources[len(values) :]
+
+        return sources
+
+    def get_sources(self, key: K, default: t.Any = None) -> t.Any:
+        """Return the source labels for each value of ``key``, in order."""
+        if key in self:
+            return list(self._normalized_sources(key))
+
+        return default
+
+    def sources_for(self, key: K, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`get_sources`."""
+        return self.get_sources(key, default)
+
+    def getlist(
+        self,
+        key: K,
+        type: cabc.Callable[[V], T] | None = None,
+        *,
+        with_sources: bool = False,
+        source: bool | None = None,
+    ) -> list[V] | list[T] | list[tuple[V, t.Any]]:
+        """Like :meth:`MultiDict.getlist`, optionally returning sources.
+
+        Pass ``with_sources=True`` (or ``source=True``) to return
+        ``(value, source)`` pairs.
+        """
+        if source is not None:
+            with_sources = source
+
+        if with_sources:
+            return self.getlist_with_sources(key)
+
+        return super().getlist(key, type)
+
+    def getlist_with_sources(self, key: K) -> list[tuple[V, t.Any]]:
+        """Return ``(value, source)`` pairs for every value of ``key``."""
+        sources = self._normalized_sources(key)
+
+        return list(zip(self.getlist(key), sources, strict=True))
+
+    def list_with_sources(self, key: K) -> list[tuple[V, t.Any]]:
+        """Alias for :meth:`getlist_with_sources`."""
+        return self.getlist_with_sources(key)
+
+    def getlist_with_source(self, key: K) -> list[tuple[V, t.Any]]:
+        """Alias for :meth:`getlist_with_sources`."""
+        return self.getlist_with_sources(key)
+
+    def origins(self, key: K) -> list[t.Any]:
+        """Alias for :meth:`get_sources`."""
+        return self.get_sources(key, [])
+
+    def origin(self, key: K, index: int = 0, default: t.Any = None) -> t.Any:
+        """Return the source of the value at ``index`` for ``key``."""
+        sources = self._normalized_sources(key)
+
+        try:
+            return sources[index]
+        except IndexError:
+            return default
+
+    def source(self, key: K, index: int = 0, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`origin`."""
+        return self.origin(key, index, default)
+
+    def get_source(self, key: K, index: int = 0, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`origin`."""
+        return self.origin(key, index, default)
+
+    def getsource(self, key: K, index: int = 0, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`origin`."""
+        return self.origin(key, index, default)
+
+    def get_origin(self, key: K, index: int = 0, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`origin`."""
+        return self.origin(key, index, default)
+
+    def source_of(self, key: K, value: V, default: t.Any = None) -> t.Any:
+        """Return the source of the first occurrence of ``value`` for ``key``."""
+        sources = self._normalized_sources(key)
+
+        for item, source in zip(self.getlist(key), sources, strict=True):
+            if item == value:
+                return source
+
+        return default
+
+    def source_for(self, key: K, value: V, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`source_of`."""
+        return self.source_of(key, value, default)
+
+    def diff(self, other: cabc.Mapping[K, t.Any]) -> dict[K, tuple[list[V], list[V]]]:
+        """Return fields whose value lists differ in ``other``.
+
+        The result maps each changed key to ``(this_values, other_values)``.
+        This is useful for comparing merges of two equivalent forms with
+        their layer order swapped.
+        """
+        other_values = other.getlist if isinstance(other, MultiDict) else None
+        rv: dict[K, tuple[list[V], list[V]]] = {}
+
+        for key in set(self.keys()) | set(other.keys()):
+            mine = self.getlist(key)
+
+            if other_values is not None:
+                theirs = other_values(key)  # type: ignore[union-attr]
+            else:
+                value = other.get(key, _missing)
+                theirs = [] if value is _missing else [value]
+
+            if mine != theirs:
+                rv[key] = (mine, theirs)
+
+        return rv
+
+    def changed_fields(self, other: cabc.Mapping[K, t.Any]) -> set[K]:
+        """Return the set of fields whose merged values differ in ``other``."""
+        return set(self.diff(other))
+
+    def changed_keys(self, other: cabc.Mapping[K, t.Any]) -> set[K]:
+        """Alias for :meth:`changed_fields`."""
+        return self.changed_fields(other)
+
+    def changes_from(self, other: cabc.Mapping[K, t.Any]) -> set[K]:
+        """Alias for :meth:`changed_fields`."""
+        return self.changed_fields(other)
+
+    def copy(self) -> t.Self:
+        """Return a shallow copy, including merge metadata."""
+        rv = self.__class__()
+
+        for key, values in self.lists():
+            dict.__setitem__(rv, key, list(values))
+
+        rv._merge_policies = dict(self._merge_policies)
+        rv._layer_sources = list(self._layer_sources)
+        rv._merge_sources = {
+            key: list(values) for key, values in self._merge_sources.items()
+        }
+        return rv
+
+    def deepcopy(self, memo: t.Any = None) -> t.Self:
+        """Return a deep copy, including merge metadata."""
+        rv = self.__class__()
+
+        for key, values in self.lists():
+            dict.__setitem__(rv, key, deepcopy(values, memo))
+
+        rv._merge_policies = deepcopy(self._merge_policies, memo)
+        rv._layer_sources = deepcopy(self._layer_sources, memo)
+        rv._merge_sources = deepcopy(self._merge_sources, memo)
+        return rv
+
+    @staticmethod
+    def compare_order(
+        first: t.Any, second: t.Any, **kwargs: t.Any
+    ) -> dict[t.Any, t.Any]:
+        """Compare merges of two forms with their layer order swapped."""
+        return compare_merge_order(first, second, **kwargs)
+
+
+MergedMultiDict = LayeredMultiDict
+MergeMultiDict = LayeredMultiDict
+
+
+def merge_multidicts(*dicts: t.Any, **kwargs: t.Any) -> LayeredMultiDict:
+    """Merge :class:`MultiDict` instances with per-field policies.
+
+    This is a functional alias for :meth:`MultiDict.merge` and
+    :class:`LayeredMultiDict`.
+
+    .. versionadded:: 3.2
+    """
+    return LayeredMultiDict(*dicts, **kwargs)
+
+
+merge_layers = merge_multidicts
+layered_merge = merge_multidicts
+
+
+def diff_merges(
+    first: t.Any, second: t.Any, **kwargs: t.Any
+) -> dict[t.Any, tuple[list[t.Any], list[t.Any]]]:
+    """Alias for :func:`compare_merge_order`."""
+    return compare_merge_order(first, second, **kwargs)
+
+
+merge_diff = diff_merges
+
+
+def compare_merge_order(
+    first: t.Any, second: t.Any, **kwargs: t.Any
+) -> dict[t.Any, tuple[list[t.Any], list[t.Any]]]:
+    """Compare merges of two equivalent forms with their order swapped.
+
+    Returns the fields whose value lists differ, as produced by
+    :meth:`LayeredMultiDict.diff`.
+
+    .. versionadded:: 3.2
+    """
+    forward = LayeredMultiDict(first, second, **kwargs)
+    reverse = LayeredMultiDict(second, first, **kwargs)
+    return forward.diff(reverse)
+
+
 class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type: ignore[misc]
     """A read only :class:`MultiDict` that you can pass multiple :class:`MultiDict`
     instances as sequence and it will combine the return values of all wrapped
@@ -604,6 +1337,10 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
     This works for all read operations and will raise a `TypeError` for
     methods that usually change data which isn't possible.
 
+    Per-field ``replace``, ``append``, and ``delete`` policies can be given
+    with ``policies``, and layer names with ``sources``. The default behavior
+    without policies is unchanged.
+
     From Werkzeug 0.3 onwards, the `KeyError` raised by this class is also a
     subclass of the :exc:`~exceptions.BadRequest` HTTP exception and will
     render a page for a ``400 BAD REQUEST`` if caught in a catch-all for HTTP
@@ -613,15 +1350,113 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
     def __reduce_ex__(self, protocol: t.SupportsIndex) -> t.Any:
         return type(self), (self.dicts,)
 
-    def __init__(self, dicts: cabc.Iterable[MultiDict[K, V]] | None = None) -> None:
+    def __init__(
+        self,
+        dicts: cabc.Iterable[MultiDict[K, V]] | None = None,
+        *,
+        policies: cabc.Mapping[t.Any, t.Any] | None = None,
+        sources: t.Any = None,
+        replace: cabc.Iterable[t.Any] = (),
+        append: cabc.Iterable[t.Any] = (),
+        delete: cabc.Iterable[t.Any] = (),
+    ) -> None:
         super().__init__()
         self.dicts: list[MultiDict[K, V]] = list(dicts or ())
+        self._merge_policies = _build_merge_policies(policies, replace, append, delete)
+        self._layer_sources = _source_labels(sources, len(self.dicts))
+
+    def _merged(self) -> tuple[dict[K, list[V]], dict[K, list[t.Any]]]:
+        return _merge_form_layers(
+            list(zip(self._layer_sources, self.dicts, strict=True)),
+            self._merge_policies,
+        )
+
+    @property
+    def policies(self) -> dict[t.Any, str]:
+        """The normalized per-field merge policies."""
+        return dict(self._merge_policies)
+
+    @property
+    def layer_sources(self) -> list[t.Any]:
+        """The source label for each wrapped layer."""
+        return list(self._layer_sources)
+
+    @property
+    def sources(self) -> _SourceView:
+        """A mapping of each field to the source of each of its values."""
+        sources = self._merged()[1]
+        return _SourceView({key: list(items) for key, items in sources.items()})
+
+    @property
+    def provenance(self) -> _SourceView:
+        """Alias for :attr:`sources`."""
+        return self.sources
+
+    @property
+    def source_map(self) -> _SourceView:
+        """Alias for :attr:`sources`."""
+        return self.sources
+
+    @property
+    def contributions(self) -> dict[K, list[tuple[V, t.Any]]]:
+        """A mapping of each field to ``(value, source)`` pairs."""
+        return {key: self.getlist_with_sources(key) for key in self.keys()}
+
+    def get_sources(self, key: K, default: t.Any = None) -> t.Any:
+        """Return the source labels for each value of ``key``, in order."""
+        sources = self.sources.get(key)
+
+        if sources is None:
+            return default
+
+        return list(sources)
+
+    def sources_for(self, key: K, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`get_sources`."""
+        return self.get_sources(key, default)
+
+    def getlist_with_sources(self, key: K) -> list[tuple[V, t.Any]]:
+        """Return ``(value, source)`` pairs for every value of ``key``."""
+        return list(zip(self.getlist(key), self.sources.get(key, []), strict=True))
+
+    def list_with_sources(self, key: K) -> list[tuple[V, t.Any]]:
+        """Alias for :meth:`getlist_with_sources`."""
+        return self.getlist_with_sources(key)
+
+    def getlist_with_source(self, key: K) -> list[tuple[V, t.Any]]:
+        """Alias for :meth:`getlist_with_sources`."""
+        return self.getlist_with_sources(key)
+
+    def origins(self, key: K) -> list[t.Any]:
+        """Alias for :meth:`get_sources`."""
+        return self.get_sources(key, [])
+
+    def origin(self, key: K, index: int = 0, default: t.Any = None) -> t.Any:
+        """Return the source of the value at ``index`` for ``key``."""
+        sources = self.sources.get(key, [])
+
+        try:
+            return sources[index]
+        except IndexError:
+            return default
+
+    def source(self, key: K, index: int = 0, default: t.Any = None) -> t.Any:
+        """Alias for :meth:`origin`."""
+        return self.origin(key, index, default)
 
     @classmethod
     def fromkeys(cls, keys: t.Any, value: t.Any = None) -> t.NoReturn:
         raise TypeError(f"cannot create {cls.__name__!r} instances by fromkeys")
 
     def __getitem__(self, key: K) -> V:
+        if self._merge_policies:
+            values = self._merged()[0].get(key)
+
+            if values:
+                return values[0]
+
+            raise exceptions.BadRequestKeyError(key)
+
         for d in self.dicts:
             if key in d:
                 return d[key]
@@ -643,6 +1478,23 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
         default: V | T | None = None,
         type: cabc.Callable[[V], T] | None = None,
     ) -> V | T | None:
+        if self._merge_policies:
+            values = self._merged()[0].get(key)
+
+            if not values:
+                return default
+
+            if type is None:
+                return values[0]
+
+            for value in values:
+                try:
+                    return type(value)
+                except (ValueError, TypeError):
+                    continue
+
+            return default
+
         for d in self.dicts:
             if key in d:
                 if type is not None:
@@ -658,8 +1510,35 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
     @t.overload
     def getlist(self, key: K, type: cabc.Callable[[V], T]) -> list[T]: ...
     def getlist(
-        self, key: K, type: cabc.Callable[[V], T] | None = None
-    ) -> list[V] | list[T]:
+        self,
+        key: K,
+        type: cabc.Callable[[V], T] | None = None,
+        *,
+        with_sources: bool = False,
+        source: bool | None = None,
+    ) -> list[V] | list[T] | list[tuple[V, t.Any]]:
+        if source is not None:
+            with_sources = source
+
+        if with_sources:
+            return self.getlist_with_sources(key)
+
+        if self._merge_policies:
+            rv = list(self._merged()[0].get(key, []))
+
+            if type is None:
+                return rv
+
+            result = []
+
+            for item in rv:
+                try:
+                    result.append(type(item))
+                except (ValueError, TypeError):
+                    pass
+
+            return result
+
         rv = []
         for d in self.dicts:
             rv.extend(d.getlist(key, type))  # type: ignore[arg-type]
@@ -669,6 +1548,9 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
         """This function exists so __len__ can be implemented more efficiently,
         saving one list creation from an iterator.
         """
+        if self._merge_policies:
+            return set(self._merged()[0])
+
         return set(k for d in self.dicts for k in d)
 
     def keys(self) -> cabc.Iterable[K]:  # type: ignore[override]
@@ -684,6 +1566,17 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
     def items(
         self, multi: bool = False
     ) -> cabc.Iterable[tuple[K, V]] | cabc.Iterable[tuple[K, list[V]]]:
+        if self._merge_policies:
+            values = self._merged()[0]
+
+            for key, items in values.items():
+                if multi:
+                    yield from ((key, item) for item in items)
+                elif items:
+                    yield key, items[0]
+
+            return
+
         found = set()
         for d in self.dicts:
             for key, value in d.items(multi):
@@ -698,6 +1591,9 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
             yield value
 
     def lists(self) -> cabc.Iterable[tuple[K, list[V]]]:
+        if self._merge_policies:
+            return self._merged()[0].items()
+
         rv: dict[K, list[V]] = {}
         for d in self.dicts:
             for key, values in d.lists():
@@ -723,6 +1619,9 @@ class CombinedMultiDict(ImmutableMultiDictMixin[K, V], MultiDict[K, V]):  # type
         return len(self._keys_impl())
 
     def __contains__(self, key: K) -> bool:  # type: ignore[override]
+        if self._merge_policies:
+            return key in self._merged()[0]
+
         for d in self.dicts:
             if key in d:
                 return True
