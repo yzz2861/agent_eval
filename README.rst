@@ -561,6 +561,57 @@ Example of a correlated subquery in the `SELECT`
     FROM "customers"
 
 
+Column-to-Row Relations
+^^^^^^^^^^^^^^^^^^^^^^^
+
+``UnpivotRelation`` (also exported as ``Unpivot`` and
+``column_to_row``) expands fixed metric columns into a joinable
+``metric_name`` / ``metric_value`` relation. It supports a
+table alias, composite site key columns, custom output column names, and arbitrary value
+expressions. Use ``keep_nulls=True`` to retain NULL indicator rows; the default
+excludes them.
+
+SQLite and other dialects without the ``UNPIVOT`` primitive render an
+equivalent parenthesized ``UNION ALL`` relation. Dialects with native support
+render ``UNPIVOT`` directly; pass ``use_native=False`` to
+force the portable relation.
+
+.. code-block:: python
+
+    from pypika import Query, Table
+    from pypika import UnpivotRelation
+
+    reports = Table("water_quality_report", alias="r")
+    metric_rows = UnpivotRelation(
+        reports,
+        {
+            "ph": reports.ph,
+            "dissolved_oxygen": reports.do,
+            "cod": reports.cod,
+        },
+        key_columns=[reports.site_id, reports.site_code],
+        name_column="metric_name",
+        value_column="metric_value",
+        alias="metric_rows",
+        keep_nulls=True,
+    )
+
+    sites = Table("monitoring_site", alias="s")
+    query = (
+        Query.from_(sites)
+        .join(metric_rows)
+        .on(
+            (sites.site_id == metric_rows.site_id)
+            & (sites.site_code == metric_rows.site_code)
+        )
+        .select(sites.site_name, metric_rows.metric_name, metric_rows.metric_value)
+        .where(metric_rows.metric_value.isnotnull())
+    )
+
+A runnable SQLite demonstration using a row with two equal values and one NULL is available at
+``examples/water_quality_unpivot_demo.py``.
+
+
 Unions
 """"""
 

@@ -10,6 +10,7 @@ pypika package
    pypika.pseudocolumns
    pypika.queries
    pypika.terms
+   pypika.unpivot
    pypika.utils
 
 Module contents

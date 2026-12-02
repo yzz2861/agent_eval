@@ -105,6 +105,17 @@ from pypika.terms import (
     SystemTimeValue,
     Tuple,
 )
+from pypika.unpivot import (
+    ColumnToRow,
+    ColumnToRowRelation,
+    ColumnToRows,
+    ColumnToRowMetric,
+    Unpivot,
+    UnpivotMetric,
+    UnpivotRelation,
+    column_to_row,
+    unpivot,
+)
 
 # noinspection PyUnresolvedReferences
 from pypika.utils import (
@@ -167,6 +178,15 @@ __all__ = (
     'Rollup',
     'Tuple',
     'CustomFunction',
+    'Unpivot',
+    'UnpivotRelation',
+    'UnpivotMetric',
+    'ColumnToRowMetric',
+    'ColumnToRow',
+    'ColumnToRowRelation',
+    'ColumnToRows',
+    'column_to_row',
+    'unpivot',
     'CaseException',
     'GroupingException',
     'JiraQuery',
