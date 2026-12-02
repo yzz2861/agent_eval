@@ -8447,6 +8447,108 @@ class OrderItem(TestModel):
     quantity = IntegerField(default=1)
 
 
+class TestWindowRankUpdate(ModelTestCase):
+    def _create_reading(self):
+        class Reading(TestModel):
+            station = TextField(null=True)
+            received_at = IntegerField()
+            serial = IntegerField()
+            valid = BooleanField()
+            status = TextField(default='new')
+
+            class Meta:
+                database = db
+                table_name = 'reading_window_rank'
+                primary_key = CompositeKey('received_at', 'serial')
+
+        Reading.create_table()
+        data = [
+            ('A', 1, 10, True),
+            ('A', 1, 11, True),
+            ('A', 1, 12, True),
+            ('A', 2, 13, False),
+            ('B', 1, 20, True),
+            ('B', 1, 21, True),
+            ('B', 2, 22, True),
+            (None, 1, 30, True),
+            (None, 1, 31, True),
+            (None, 2, 32, True),
+        ]
+        fields = [Reading.station, Reading.received_at, Reading.serial,
+                  Reading.valid]
+        Reading.insert_many(data, fields=fields).execute()
+        return Reading
+
+    def _ranked_query(self, Reading):
+        rank = fn.ROW_NUMBER().over(
+            partition_by=[Reading.station],
+            order_by=[Reading.received_at.desc(), Reading.serial.desc()])
+        return (Reading
+                .select(Reading.received_at, Reading.serial,
+                        rank.alias('rn'))
+                .where(Reading.valid == True))
+
+    def _expected_pending(self):
+        return {('A', 1, 11), ('A', 1, 12), ('B', 1, 21),
+                ('B', 2, 22), (None, 1, 31), (None, 2, 32)}
+
+    def _assert_pending(self, Reading, expected):
+        actual = set(Reading
+                     .select(Reading.station, Reading.received_at,
+                             Reading.serial)
+                     .where(Reading.status == 'pending')
+                     .tuples())
+        self.assertEqual(actual, expected)
+
+    @skip_if(IS_MYSQL or IS_CRDB)
+    def test_update_from_window_subquery(self):
+        Reading = self._create_reading()
+        try:
+            ranked = self._ranked_query(Reading)
+            subq = ranked.alias('ranked')
+            before = ranked.sql()
+            query = (Reading
+                     .update(status='pending')
+                     .from_(subq)
+                     .where((Reading.received_at == subq.c.received_at) &
+                            (Reading.serial == subq.c.serial) &
+                            (subq.c.rn <= 2) &
+                            (Reading.status == 'new')))
+            self.assertEqual(query.execute(), 6)
+            self._assert_pending(Reading, self._expected_pending())
+
+            # The ranking query retains its original projection and is still
+            # usable as a SELECT after being used as an UPDATE source.
+            self.assertEqual(ranked.sql(), before)
+            sql, _ = ranked.sql()
+            self.assertIn('ROW_NUMBER()', sql)
+            self.assertIn('AS "rn"', sql)
+            self.assertIn('"received_at"', sql)
+        finally:
+            Reading.drop_table()
+
+    @skip_unless(IS_SQLITE)
+    def test_update_from_window_cte_rowcount(self):
+        Reading = self._create_reading()
+        try:
+            ranked = self._ranked_query(Reading)
+            before = ranked.sql()
+            cte = ranked.cte('ranked_readings')
+            query = (Reading
+                     .update(status='pending')
+                     .from_(cte)
+                     .where((Reading.received_at == cte.c.received_at) &
+                            (Reading.serial == cte.c.serial) &
+                            (cte.c.rn <= 2) &
+                            (Reading.status == 'new'))
+                     .with_cte(cte))
+            self.assertEqual(query.execute(), 6)
+            self._assert_pending(Reading, self._expected_pending())
+            self.assertEqual(ranked.sql(), before)
+        finally:
+            Reading.drop_table()
+
+
 @skip_unless(IS_SQLITE or IS_POSTGRESQL or IS_MYSQL_ADVANCED_FEATURES)
 class TestAnalyticalQueries(ModelTestCase):
     requires = [Customer, Prod, Order, OrderItem]

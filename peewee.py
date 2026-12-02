@@ -4314,6 +4314,27 @@ class SqliteDatabase(Database):
         if row:
             return row[0]
 
+    def rows_affected(self, cursor):
+        # sqlite3 reports -1 for statements prefixed with a WITH clause (e.g.
+        # data-modifying CTEs), even though the statement was executed
+        # successfully. Fall back to changes() for the current connection.
+        rowcount = getattr(cursor, 'rowcount', None)
+        if rowcount is None and hasattr(cursor, 'cursor'):
+            rowcount = getattr(cursor.cursor, 'rowcount', None)
+        if rowcount is not None and rowcount < 0:
+            conn = getattr(cursor, 'connection', None)
+            if conn is None and hasattr(cursor, 'cursor'):
+                conn = getattr(cursor.cursor, 'connection', None)
+            if conn is not None:
+                changes = conn.execute('SELECT changes()')
+                try:
+                    row = changes.fetchone()
+                finally:
+                    changes.close()
+                if row is not None:
+                    return row[0]
+        return super(SqliteDatabase, self).rows_affected(cursor)
+
     cache_size = __pragma__('cache_size')
     foreign_keys = __pragma__('foreign_keys')
     journal_mode = __pragma__('journal_mode')

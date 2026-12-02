@@ -7,6 +7,8 @@ https://github.com/coleifer/peewee/releases
 
 ## master
 
+* Fix SQLite `rows_affected()` for data-modifying CTEs (statements prefixed
+  with `WITH`), which the driver reports as `-1`. Fall back to `changes()`.
 * Don't cache ``None`` on unselected FK join trees, see #3083.
 * Some fixes for edge-cases around non-unique aliases and unicode aliases,
   see #3081 and #3078.
