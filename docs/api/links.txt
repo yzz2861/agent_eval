@@ -1,0 +1,15 @@
+:mod:`webob.links` -- Parsing and relocating Link headers
+=========================================================
+
+.. automodule:: webob.links
+
+.. autoclass:: webob.links.Link
+   :members:
+
+.. autofunction:: webob.links.parse_link_header
+
+.. autofunction:: webob.links.serialize_link_header
+
+.. autofunction:: webob.links.relocate_link_header
+
+.. autofunction:: webob.links.relocate_response_links

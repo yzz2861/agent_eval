@@ -1,6 +1,17 @@
 Unreleased
 ----------
 
+Feature
+~~~~~~~
+
+- Add a new ``webob.links`` module with an explicit entry point for
+  relocating RFC 8288 ``Link`` headers when an API moves to a new entry
+  point.  Each link-value is resolved against its own effective context
+  (its ``anchor`` parameter when present, the response's base URL
+  otherwise) and re-emitted so it identifies the same resource through
+  the new entry point.  Only link-values whose relation matches the
+  requested ``rels`` are rewritten; all others are preserved unchanged.
+
 Security Fix
 ~~~~~~~~~~~~
 
