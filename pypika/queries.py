@@ -627,6 +627,32 @@ class _SetOperation(Selectable, Term):
     def __str__(self) -> str:
         return self.get_sql()
 
+    def column_lineage(self, column: Any = None, **kwargs: Any):
+        """Return structured column lineage for this set operation."""
+        from pypika.lineage import column_lineage
+
+        return column_lineage(self, column, **kwargs)
+
+    def lineage(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def trace_column(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def get_lineage(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def get_column_lineage(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def lineage_of(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
     def get_sql(self, with_alias: bool = False, subquery: bool = False, **kwargs: Any) -> str:
         set_operation_template = " {type} {query_string}"
 
@@ -1178,6 +1204,35 @@ class QueryBuilder(Selectable, Term):
     def fields_(self) -> list[Field]:
         # Don't return anything here. Subqueries have their own fields.
         return []
+
+    def column_lineage(self, column: Any = None, **kwargs: Any):
+        """Return structured column lineage for this query.
+
+        This is a read-only operation; the builder is not copied or mutated.
+        """
+        from pypika.lineage import column_lineage
+
+        return column_lineage(self, column, **kwargs)
+
+    def lineage(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def trace_column(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def get_lineage(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def get_column_lineage(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
+
+    def lineage_of(self, column: Any = None, **kwargs: Any):
+        """Alias for :meth:`column_lineage`."""
+        return self.column_lineage(column, **kwargs)
 
     def do_join(self, join: Join) -> None:
         base_tables = self._from + [self._update_table] + self._with
@@ -2261,3 +2316,20 @@ class DropQueryBuilder:
 
     def __repr__(self) -> str:
         return self.__str__()
+
+
+def column_lineage(query: "QueryBuilder", column: Any = None, **kwargs: Any):
+    """Module-level convenience wrapper for :func:`pypika.lineage.column_lineage`."""
+    from pypika.lineage import column_lineage as _column_lineage
+
+    return _column_lineage(query, column, **kwargs)
+
+
+def get_column_lineage(query: "QueryBuilder", column: Any = None, **kwargs: Any):
+    """Alias for :func:`column_lineage`."""
+    return column_lineage(query, column, **kwargs)
+
+
+def trace_column(query: "QueryBuilder", column: Any = None, **kwargs: Any):
+    """Alias for :func:`column_lineage`."""
+    return column_lineage(query, column, **kwargs)

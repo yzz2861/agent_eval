@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New Features
+
+- **Structured column lineage** - `QueryBuilder.lineage()` / `column_lineage()` trace output aliases, CTEs, subqueries and window clauses to base-table columns, with bounded recursive expansion, unknown-source markers, aggregate/order roles, and read-only builder reuse.
+
 ## v0.50.0 (2025-01-14)
 
 ### New Features

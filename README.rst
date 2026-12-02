@@ -1732,6 +1732,46 @@ Jira Query Language (JQL)
 
 JQL fields support ``isempty()`` and ``notempty()`` methods for checking empty/non-empty values.
 
+Column Lineage
+^^^^^^^^^^^^^^
+
+``QueryBuilder.lineage()`` (also available as ``column_lineage()``, ``get_lineage()`` and
+``trace_column()``) returns a structured, read-only trace for an output column.  The trace
+follows column aliases, CTEs, subqueries and analytic window clauses back to their base
+table columns.  Recursive CTE/subquery expansion is bounded by ``max_depth`` and stops in a
+marked unknown source instead of looping forever.
+
+.. code-block:: python
+
+    from pypika import AliasedQuery, Field, Query, Table
+
+    rates = Table("rates")
+    priced = Query.from_(rates).select(
+        rates.amount,
+        rates.tax_rate.as_("tax"),
+        rates.discount.as_("discount_rate"),
+    )
+    p = AliasedQuery("priced")
+    query = Query.with_(priced, "priced").from_(p).select(
+        (Field("amount", table=p) * (1 - Field("tax", table=p)) * Field("discount_rate", table=p)).as_(
+            "final_total"
+        )
+    )
+
+    lineage = query.lineage("final_total")
+    print([(source.table, source.column) for source in lineage.sources])
+    # [('rates', 'amount'), ('rates', 'tax_rate'), ('rates', 'discount')]
+
+The result exposes ``sources``, ``aggregate_sources``, ``order_by_sources``,
+``order_only_sources``, ``unknown_sources``, ``truncated`` and ``tree``.  Each source has a
+``role``/``roles`` field, so a source that feeds an aggregate can be distinguished from a
+column that is only used by ``ORDER BY``.  ``lineage.to_dict()`` produces a JSON-friendly
+structure, including the nested ``tree`` and its child nodes.
+
+The analyzer never calls a builder method on the supplied query.  Reusing a builder before
+or after a trace therefore produces exactly the same SQL and keeps the original structure
+intact.
+
 .. _advanced_end:
 
 Chaining Functions

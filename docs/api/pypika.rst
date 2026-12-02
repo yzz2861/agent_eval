@@ -7,6 +7,7 @@ pypika package
    pypika.dialects
    pypika.enums
    pypika.functions
+   pypika.lineage
    pypika.pseudocolumns
    pypika.queries
    pypika.terms
