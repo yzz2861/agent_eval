@@ -69,6 +69,26 @@ class BaseStorage(object):
         """
         raise NotImplementedError
 
+    def merge_enqueue(self, key, data, merge, priority=None):
+        """
+        Given an opaque chunk of data and a merge-key, add it to the queue,
+        merging it with any not-yet-dequeued task sharing the same merge-key.
+
+        :param key: Hashable merge-key identifying tasks that may coalesce.
+        :param bytes data: Task data.
+        :param merge: Callable accepting (pending_data, new_data) and
+                      returning the merged task data. Only called when a
+                      pending task with the same merge-key exists.
+        :param float priority: Priority, higher priorities processed first.
+        :return: True if the data was merged into a pending task, False if it
+                 was enqueued as a new entry.
+
+        Once a task has been dequeued by a worker, its merge-key is released
+        and subsequent tasks with the same key are enqueued as new entries.
+        """
+        raise NotImplementedError('merge_enqueue() is not implemented by '
+                                  'this storage backend.')
+
     def dequeue(self):
         """
         Atomically remove data from the queue. If no data is available, no data
@@ -310,6 +330,7 @@ class BaseStorage(object):
 
 class BlackHoleStorage(BaseStorage):
     def enqueue(self, data, priority=None): pass
+    def merge_enqueue(self, key, data, merge, priority=None): return False
     def dequeue(self): pass
     def queue_size(self): return 0
     def enqueued_items(self, limit=None): return []
@@ -337,6 +358,8 @@ class MemoryStorage(BaseStorage):
         super(MemoryStorage, self).__init__(*args, **kwargs)
         self._c = 0  # Counter to ensure FIFO behavior for queue.
         self._queue = []
+        self._merge_keys = {}  # Merge-key -> queue counter.
+        self._counter_keys = {}  # Queue counter -> merge-key.
         self._results = {}
         self._schedule = []
         self._counters = {}
@@ -348,13 +371,38 @@ class MemoryStorage(BaseStorage):
             priority = 0 if priority is None else -priority
             heapq.heappush(self._queue, (priority, self._c, data))
 
+    def merge_enqueue(self, key, data, merge, priority=None):
+        with self._lock:
+            counter = self._merge_keys.get(key)
+            merged = counter is not None
+            if merged:
+                # Replace the not-yet-dequeued entry sharing this merge-key.
+                for i, (_, c, old_data) in enumerate(self._queue):
+                    if c == counter:
+                        del self._queue[i]
+                        heapq.heapify(self._queue)
+                        break
+                data = merge(old_data, data)
+
+            self._c += 1
+            priority = 0 if priority is None else -priority
+            heapq.heappush(self._queue, (priority, self._c, data))
+            self._merge_keys[key] = self._c
+            self._counter_keys[self._c] = key
+            return merged
+
     def dequeue(self):
         with self._lock:
             try:
-                _, _, data = heapq.heappop(self._queue)
+                _, counter, data = heapq.heappop(self._queue)
             except IndexError:
                 pass
             else:
+                key = self._counter_keys.pop(counter, None)
+                if key is not None:
+                    # Release the merge-key so tasks enqueued while this one
+                    # is being processed start a new queue entry.
+                    self._merge_keys.pop(key, None)
                 return data
 
     def queue_size(self):
@@ -368,6 +416,8 @@ class MemoryStorage(BaseStorage):
 
     def flush_queue(self):
         self._queue = []
+        self._merge_keys = {}
+        self._counter_keys = {}
 
     def add_to_schedule(self, data, ts):
         with self._lock:

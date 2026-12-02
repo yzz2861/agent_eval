@@ -169,7 +169,8 @@ class Huey(object):
         return Consumer(self, **options)
 
     def task(self, retries=0, retry_delay=0, retry_backoff=0, priority=None,
-             context=False, name=None, expires=None, timeout=None, **kwargs):
+             context=False, name=None, expires=None, timeout=None,
+             merge_key=None, merge=None, **kwargs):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             return TaskWrapper(
@@ -183,12 +184,15 @@ class Huey(object):
                 default_priority=priority,
                 default_expires=expires,
                 default_timeout=timeout,
+                default_merge_key=merge_key,
+                default_merge=merge,
                 **kwargs)
         return decorator
 
     def periodic_task(self, validate_datetime, retries=0, retry_delay=0,
                       retry_backoff=0, priority=None, context=False, name=None,
-                      expires=None, timeout=None, **kwargs):
+                      expires=None, timeout=None, merge_key=None, merge=None,
+                      **kwargs):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             def method_validate(self, timestamp):
@@ -205,6 +209,8 @@ class Huey(object):
                 default_priority=priority,
                 default_expires=expires,
                 default_timeout=timeout,
+                default_merge_key=merge_key,
+                default_merge=merge,
                 validate_datetime=method_validate,
                 task_base=PeriodicTask,
                 **kwargs)
@@ -316,13 +322,28 @@ class Huey(object):
         if self._immediate:
             self.execute(task)
         else:
-            self.storage.enqueue(self.serialize_task(task), task.priority)
+            data = self.serialize_task(task)
+            merge_key = task.get_merge_key()
+            if merge_key is not None:
+                merge = partial(self._merge_task_data, type(task))
+                if self.storage.merge_enqueue(merge_key, data, merge,
+                                              task.priority):
+                    logger.info('Task %s merged into pending task with '
+                                'merge-key %r', task.id, merge_key)
+            else:
+                self.storage.enqueue(data, task.priority)
 
         if not self.results:
             return
 
         results = self._pipeline_results(task)
         return ResultGroup(results) if len(results) > 1 else results[0]
+
+    def _merge_task_data(self, task_class, pending_data, new_data):
+        pending = self.deserialize_task(pending_data)
+        new = self.deserialize_task(new_data)
+        merged = task_class.merge_task(pending, new)
+        return self.serialize_task(merged)
 
     def _enqueue_chord(self, chord_obj):
         cid = str(uuid.uuid4())
@@ -794,6 +815,8 @@ class Huey(object):
 
 class Task(object):
     default_expires = None
+    default_merge = None
+    default_merge_key = None
     default_priority = None
     default_retries = 0
     default_retry_delay = 0
@@ -829,6 +852,35 @@ class Task(object):
     @property
     def data(self):
         return (self.args, self.kwargs)
+
+    def get_merge_key(self):
+        """
+        Return the merge-key for this task, or None if the task does not
+        coalesce with other pending tasks. The declared merge-key may be a
+        hashable value or a callable invoked with the task's arguments.
+        """
+        # Access via the class to avoid binding a callable as a method.
+        key = type(self).default_merge_key
+        if callable(key):
+            return key(*self.args, **self.kwargs)
+        return key
+
+    @classmethod
+    def merge_task(cls, pending, new):
+        """
+        Merge a newly-enqueued task into a not-yet-dequeued task that shares
+        the same merge-key. Returns the task to keep in the queue.
+
+        The default implementation coalesces duplicates: the pending task is
+        kept, but the earliest scheduled time (eta) of the two is retained.
+        A custom merge function can be declared with the task decorator's
+        merge= argument to additionally combine the tasks' arguments.
+        """
+        if cls.default_merge is not None:
+            return cls.default_merge(pending, new)
+        if new.eta is not None and (pending.eta is None or new.eta < pending.eta):
+            pending.eta = new.eta
+        return pending
 
     def __repr__(self):
         rep = '%s.%s: %s' % (self.__module__, self.name, self.id)

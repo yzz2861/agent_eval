@@ -108,6 +108,50 @@ What happens when we schedule a task?
 
 For more details, see the :py:meth:`~TaskWrapper.schedule` API documentation.
 
+Merging pending tasks
+---------------------
+
+Tasks that represent a refresh or invalidation signal often do not need to
+run once per signal -- it is sufficient to run once for a whole burst of
+signals. To support this, a task can declare a ``merge_key`` and, optionally,
+a ``merge`` function:
+
+.. code-block:: python
+
+    def merge_refresh(pending, new):
+        # Keep the earliest scheduled time and combine the segments that
+        # still need to be processed.
+        pending.kwargs['segments'] = sorted(set(
+            pending.kwargs['segments']) | set(new.kwargs['segments']))
+        return pending
+
+    @huey.task(merge_key=lambda track_id, **kw: track_id, merge=merge_refresh)
+    def refresh_track(track_id, segments=None):
+        recompute(track_id, segments)
+
+When a task is enqueued and a not-yet-dequeued task with the same merge-key
+is already in the queue, the two are combined by the ``merge`` function
+instead of adding a second entry. The ``merge`` function receives the pending
+task and the newly-enqueued task (as :py:class:`Task` instances) and returns
+the task to keep in the queue. If no ``merge`` function is declared, the
+pending task is kept but the earliest ``eta`` of the two is retained.
+
+The merge-key may be a hashable value or a callable, which will be invoked
+with the task's arguments. Once a worker has dequeued a task, its merge-key
+is released: changes that arrive while that task is being processed are
+enqueued as a new entry, so they are still computed after the in-flight task
+finishes.
+
+.. note::
+    Task merging is currently only supported by the ``MemoryStorage``
+    backend. Other backends raise :py:exc:`NotImplementedError` when a task
+    with a merge-key is enqueued.
+
+.. note::
+    When a task is merged into a pending task, only the kept task is
+    executed, so the :py:class:`Result` handle of an absorbed task will not
+    resolve.
+
 Periodic tasks
 --------------
 
