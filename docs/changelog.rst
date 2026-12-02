@@ -53,6 +53,8 @@ Release 0.14 (in development)
 
 .. rubric:: New features
 
+* HEAD requests reuse the matched GET route plugins and error mapping while avoiding reads of an unknown first body chunk. HEAD metadata closes the response body once, uses an explicit response or route content_length, and derives automatic length only from complete byte bodies. Added the Bottle.head shortcut and module-level bottle.head wrapper.
+
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
 
 

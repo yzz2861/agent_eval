@@ -113,3 +113,34 @@ In fact, any :class:`Bottle` instance routing can be configured same way::
     app = Bottle()
     setup_routing(app)
 
+
+HEAD requests and metadata
+--------------------------------------------------------------------------------
+
+A HEAD request uses the same routing, plugins, hooks, response conversion and
+error mapping as the matching GET route. An explicit HEAD route registered with
+Bottle.head has priority over the automatic GET fallback.
+
+Bottle never consumes an unknown streaming body while preparing a HEAD
+response. The body resource returned by the route is closed exactly once and
+the WSGI response body is empty. Content-Length is used from an existing
+response or HTTPResponse header first. A route may also declare its length with
+the content_length route option. Without an explicit value, Bottle derives a
+length only from a complete in-memory byte body (bytes-like values, encoded
+strings, or a complete list of byte/string chunks). Unknown iterators and
+file-like objects omit Content-Length instead of reading or guessing it.
+
+For example, a price-tag stream can declare its known size for CDN probes while
+still generating the full body for GET requests::
+
+    @app.get('/price-tags/<store>', content_length=price_tag_size)
+    def price_tag(store):
+        return PriceTagStream(store)
+
+A dedicated metadata route can set headers directly and return an empty body::
+
+    @app.head('/price-tags/<store>')
+    def price_tag_head(store):
+        response['Content-Length'] = str(price_tag_size(store))
+        return b''
+

@@ -899,6 +899,10 @@ class Bottle:
         """ Equals :meth:`route`. """
         return self.route(path, method, **options)
 
+    def head(self, path=None, method='HEAD', **options):
+        """ Equals route() with a HEAD method parameter. """
+        return self.route(path, method, **options)
+
     def post(self, path=None, method='POST', **options):
         """ Equals :meth:`route` with a ``POST`` method parameter. """
         return self.route(path, method, **options)
@@ -981,15 +985,23 @@ class Bottle:
 
         return out
 
-    def _cast(self, out, peek=None):
+    def _cast(self, out, peek=None, head=False):
         """ Try to convert the parameter into something WSGI compatible and set
             correct HTTP headers when possible.
             Support: False, bytes/bytearray, str, dict, HTTPResponse, HTTPError,
             file-like, iterable of bytes/bytearray or str instances.
+
+            In HEAD mode the same conversion and error mapping run, but an
+            unknown response body is never iterated. Complete in-memory byte
+            bodies still provide Content-Length; unknown bodies omit it unless
+            the response or route declares a length.
         """
 
         # Empty output is done here
         if not out:
+            if head:
+                self._set_head_content_length(b'')
+                return []
             if 'Content-Length' not in response:
                 response['Content-Length'] = 0
             return []
@@ -1001,6 +1013,9 @@ class Bottle:
             out = out.encode(response.charset)
         # Byte Strings are just returned
         if isinstance(out, bytes):
+            if head:
+                self._set_head_content_length(out)
+                return []
             if 'Content-Length' not in response:
                 response['Content-Length'] = len(out)
             return [out]
@@ -1010,17 +1025,27 @@ class Bottle:
             out.apply(response)
             out = self.error_handler.get(out.status_code,
                                          self.default_error_handler)(out)
-            return self._cast(out)
+            return self._cast(out, head=head)
         if isinstance(out, HTTPResponse):
             out.apply(response)
-            return self._cast(out.body)
+            return self._cast(out.body, head=head)
 
         # File-like objects.
         if hasattr(out, 'read'):
+            if head:
+                self._set_head_content_length(out)
+                _try_close(out)
+                return []
             if 'wsgi.file_wrapper' in request.environ:
                 return request.environ['wsgi.file_wrapper'](out)
             elif hasattr(out, 'close') or not hasattr(out, '__iter__'):
                 return WSGIFileWrapper(out)
+
+        # Do not peek at the first chunk while building HEAD metadata.
+        if head:
+            self._set_head_content_length(out)
+            _try_close(out)
+            return []
 
         # Handle Iterables. We peek into them to detect their inner type.
         try:
@@ -1060,7 +1085,10 @@ class Bottle:
         """ The bottle WSGI-interface. """
         out = None
         try:
-            out = self._cast(self._handle(environ))
+            out = self._cast(
+                self._handle(environ),
+                head=environ['REQUEST_METHOD'].upper() == 'HEAD'
+            )
             # rfc2616 section 4.3
             if response._status_code in (100, 101, 204, 304) \
                or environ['REQUEST_METHOD'] == 'HEAD':
@@ -1091,6 +1119,36 @@ class Bottle:
     def __call__(self, environ, start_response):
         """ Each instance of :class:'Bottle' is a WSGI application. """
         return self.wsgi(environ, start_response)
+
+    def _head_declared_content_length(self):
+        """ Return a route-declared HEAD content length, if one exists. """
+        route = request.environ.get('bottle.route')
+        if route is None:
+            return None
+        for key in ('head_content_length', 'head_length', 'content_length'):
+            value = route.config.get(key)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                length = int(value)
+            except (TypeError, ValueError):
+                continue
+            if length >= 0:
+                return length
+        head_option = route.config.get('head')
+        if isinstance(head_option, int) and not isinstance(head_option, bool):
+            return head_option if head_option >= 0 else None
+        return None
+
+    def _set_head_content_length(self, body):
+        """ Set Content-Length from an explicit value or a complete byte body. """
+        if 'Content-Length' in response:
+            return
+        length = self._head_declared_content_length()
+        if length is None:
+            length = _complete_byte_length(body, response.charset)
+        if length is not None:
+            response['Content-Length'] = str(length)
 
     def __enter__(self):
         """ Use this application as default for all module-level shortcuts. """
@@ -2552,6 +2610,15 @@ def _try_close(obj):
         pass
 
 
+def _complete_byte_length(body, charset='utf-8'):
+    """ Return the exact byte length of a complete in-memory body, or None. """
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        return len(body)
+    if isinstance(body, str):
+        return len(body.encode(charset or 'utf-8'))
+    return None
+
+
 class ResourceManager:
     """ This class manages a list of search paths and helps to find and open
         application-bound resources (files).
@@ -3100,6 +3167,7 @@ def make_default_app_wrapper(name):
 
 
 route = make_default_app_wrapper('route')
+head = make_default_app_wrapper('head')
 get = make_default_app_wrapper('get')
 post = make_default_app_wrapper('post')
 put = make_default_app_wrapper('put')
