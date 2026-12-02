@@ -281,7 +281,11 @@ class ClosingIterator:
 
 
 def _wrap_file(
-    environ: wt.WSGIEnvironment, file: t.IO[bytes], buffer_size: int = 128 * 1024
+    environ: wt.WSGIEnvironment,
+    file: t.IO[bytes],
+    buffer_size: int = 128 * 1024,
+    offset: int = 0,
+    length: int | None = None,
 ) -> t.Iterable[bytes]:
     """Wrap a file with the ``wsgi.file_wrapper`` provided by the WSGI server.
     The WSGI server provides this if it has a way to send file data more
@@ -296,9 +300,16 @@ def _wrap_file(
 
     :param file: A file-like object in ``rb`` mode.
     :param buffer_size: Number of bytes to read for each iteration.
+    :param offset: Seek to this byte in the file before iterating, so the
+        logical entity starts there rather than at the file's current
+        position.
+    :param length: Yield at most this many bytes from the offset.
 
     .. deprecated:: 3.2
         Will be removed in Werkzeug 4.0. Use ``Request.wrap_file`` instead.
+
+    .. versionchanged:: 3.2
+        Added the ``offset`` and ``length`` parameters.
 
     .. versionchanged:: 3.2
         Increase default ``buffer_size`` from 8 KiB to 128 KiB.
@@ -306,7 +317,19 @@ def _wrap_file(
     .. versionadded:: 0.5
     """
     cls: wt.FileWrapper = environ.get("wsgi.file_wrapper", _FileWrapper)
-    return cls(file, buffer_size)
+
+    if cls is _FileWrapper:
+        return _FileWrapper(file, buffer_size, offset=offset, length=length)
+
+    if offset:
+        file.seek(offset)
+
+    out: t.Iterable[bytes] = cls(file, buffer_size)
+
+    if length is not None:
+        out = _RangeWrapper(out, 0, length)
+
+    return out
 
 
 class _FileWrapper:
@@ -316,9 +339,17 @@ class _FileWrapper:
 
     :param file: A file in ``rb`` mode.
     :param buffer_size: Number of bytes to read for each iteration.
+    :param offset: Seek to this byte in the file before iterating, so the
+        logical entity starts there rather than at the file's current
+        position.
+    :param length: Yield at most this many bytes from the offset.
 
     .. deprecated:: 3.2
         Will be removed in Werkzeug 4.0. Use ``wrap_file`` instead.
+
+    .. versionchanged:: 3.2
+        Added the ``offset`` and ``length`` parameters, and the
+        ``set_range`` method.
 
     .. versionchanged:: 3.2
         Increase default ``buffer_size`` from 8 KiB to 128 KiB.
@@ -326,9 +357,38 @@ class _FileWrapper:
     .. versionadded:: 0.5
     """
 
-    def __init__(self, file: t.IO[bytes], buffer_size: int = 128 * 1024) -> None:
+    def __init__(
+        self,
+        file: t.IO[bytes],
+        buffer_size: int = 128 * 1024,
+        offset: int = 0,
+        length: int | None = None,
+    ) -> None:
         self.file = file
         self.buffer_size = buffer_size
+        self.offset = offset
+        self.length = length
+        self._remaining = length
+
+        if offset:
+            # Position the file at the start of the logical entity right
+            # away, so iteration does not depend on the file's current
+            # position, even if it was moved by a previous attempt.
+            file.seek(offset)
+
+    def set_range(self, start: int, length: int) -> None:
+        """Seek directly to ``start``, relative to the wrapper's
+        ``offset``, and yield at most ``length`` bytes. This allows a
+        range request to position a seekable file immediately instead of
+        reading and discarding the preceding data.
+
+        :param start: Byte to seek to, relative to ``offset``.
+        :param length: Number of bytes to yield from ``start``.
+
+        .. versionadded:: 3.2
+        """
+        self.file.seek(self.offset + start)
+        self._remaining = length
 
     def close(self) -> None:
         try:
@@ -340,7 +400,18 @@ class _FileWrapper:
         return self
 
     def __next__(self) -> bytes:
-        if data := self.file.read(self.buffer_size):
+        buffer_size = self.buffer_size
+
+        if self._remaining is not None:
+            if self._remaining <= 0:
+                raise StopIteration()
+
+            buffer_size = min(buffer_size, self._remaining)
+
+        if data := self.file.read(buffer_size):
+            if self._remaining is not None:
+                self._remaining -= len(data)
+
             return data
 
         raise StopIteration()

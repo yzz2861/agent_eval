@@ -13,6 +13,7 @@ from ..http import _generate_etag
 from ..sansio.response import Response as SansIOResponse
 from ..urls import iri_to_uri
 from ..utils import cached_property
+from ..wsgi import _FileWrapper
 from ..wsgi import _RangeWrapper
 from ..wsgi import ClosingIterator
 
@@ -962,6 +963,13 @@ class Response(SansIOResponse):
         :raises .RequestedRangeNotSatisfiable: If the range is valid but cannot
             be satisfied for the content length.
 
+        .. versionchanged:: 3.2
+            If the response body is a wrapped seekable file, it is seeked to
+            the start of the range immediately instead of reading and
+            discarding the preceding data. If ``If-Range`` does not match,
+            the file is left at its initial position and the complete entity
+            is sent.
+
         .. versionadded:: 3.2
         """
         from ..exceptions import RequestedRangeNotSatisfiable
@@ -988,11 +996,25 @@ class Response(SansIOResponse):
         self.content_length = content_length
         self.content_range = content_range
         self.status_code = 206
-        self.response = _RangeWrapper(
-            self.response,  # type: ignore[arg-type]
-            content_range.start,  # type: ignore[arg-type]
-            content_length,
-        )
+
+        if (
+            isinstance(self.response, _FileWrapper)
+            and hasattr(self.response.file, "seekable")
+            and self.response.file.seekable()
+        ):
+            # A wrapped seekable file can be positioned at the start of the
+            # range immediately, instead of reading and discarding the
+            # preceding data.
+            self.response.set_range(
+                content_range.start,  # type: ignore[arg-type]
+                content_length,
+            )
+        else:
+            self.response = _RangeWrapper(
+                self.response,  # type: ignore[arg-type]
+                content_range.start,  # type: ignore[arg-type]
+                content_length,
+            )
 
     def make_conditional(
         self,

@@ -15,6 +15,7 @@ from werkzeug.test import create_environ
 from werkzeug.test import EnvironBuilder
 from werkzeug.test import run_wsgi_app
 from werkzeug.wrappers import Response
+from werkzeug.wsgi import _FileWrapper
 from werkzeug.wsgi import _RangeWrapper
 from werkzeug.wsgi import ClosingIterator
 
@@ -282,6 +283,67 @@ def test_range_wrapper():
         assert next(range_wrapper) == b"UND\n"
         with pytest.raises(StopIteration):
             next(range_wrapper)
+
+
+def test_file_wrapper_offset_length() -> None:
+    # A non-zero initial offset positions the file as soon as it is wrapped.
+    file = io.BytesIO(b"0123456789")
+    wrapper = _FileWrapper(file, buffer_size=3, offset=2, length=4)
+    assert file.tell() == 2
+    assert list(wrapper) == [b"234", b"5"]
+
+    # Re-wrapping positions the file again, even if a previous attempt
+    # moved it.
+    file.seek(9)
+    wrapper = _FileWrapper(file, buffer_size=3, offset=2, length=4)
+    assert list(wrapper) == [b"234", b"5"]
+
+
+def test_file_wrapper_set_range() -> None:
+    # The range start is relative to the wrapper's offset, reads are
+    # clamped to the range length.
+    file = io.BytesIO(b"xx0123456789")
+    wrapper = _FileWrapper(file, buffer_size=3, offset=2)
+    wrapper.set_range(4, 5)
+    assert file.tell() == 6
+    assert list(wrapper) == [b"456", b"78"]
+
+
+def test_request_wrap_file_offset_length() -> None:
+    request = Request(create_environ())
+    file = io.BytesIO(b"0123456789")
+    wrapped = request.wrap_file(file, buffer_size=4, offset=2, length=5)
+    assert file.tell() == 2
+    assert b"".join(wrapped) == b"23456"
+
+
+def test_wrap_file_custom_wrapper_offset_length() -> None:
+    # A server-provided wrapper only takes (file, buffer_size), offset and
+    # length are applied around it.
+    calls = []
+
+    class CustomWrapper:
+        def __init__(self, file, buffer_size):
+            calls.append((file, buffer_size))
+            self.file = file
+            self.buffer_size = buffer_size
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if data := self.file.read(self.buffer_size):
+                return data
+
+            raise StopIteration()
+
+    environ = create_environ()
+    environ["wsgi.file_wrapper"] = CustomWrapper
+    file = io.BytesIO(b"0123456789")
+    wrapped = wsgi._wrap_file(environ, file, buffer_size=4, offset=2, length=3)
+    assert file.tell() == 2
+    assert b"".join(wrapped) == b"234"
+    assert calls == [(file, 4)]
 
 
 def test_closing_iterator():

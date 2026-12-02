@@ -119,6 +119,13 @@ Version 3.2.0
     instead. :issue:`3301` :issue:`3281`
 -   ``wrap_file`` ``buffer_size`` defaults to 128 KiB instead of 8 KiB, for a 3x
     speed improvement. :issue:`3301`
+-   ``Request.wrap_file`` and the deprecated ``wrap_file`` accept ``offset``
+    and ``length`` parameters to send a slice of a seekable file. When
+    ``Response.apply_range`` applies a range to a response wrapping a
+    seekable file, the file is seeked to the start of the range immediately
+    instead of reading and discarding the preceding data. If ``If-Range``
+    does not match, the file is left at its initial position and the
+    complete entity is sent.
 -   ``Response.make_conditional`` is deprecated. It is split into
     ``apply_conditions`` and ``apply_ranges``. Preconditions apply to all
     methods, are checked in the correct order and use the correct comparisons,

@@ -22,9 +22,9 @@ from ..formparser import _FormDataParser
 from ..formparser import _make_stream_factory
 from ..sansio.request import Request as _SansIORequest
 from ..utils import cached_property
-from ..wsgi import _FileWrapper
 from ..wsgi import _get_server
 from ..wsgi import _LimitedStream
+from ..wsgi import _wrap_file
 
 T = t.TypeVar("T")
 
@@ -922,7 +922,11 @@ class Request(_SansIORequest):
         )
 
     def wrap_file(
-        self, file: t.IO[bytes], buffer_size: int = 128 * 1024
+        self,
+        file: t.IO[bytes],
+        buffer_size: int = 128 * 1024,
+        offset: int = 0,
+        length: int | None = None,
     ) -> cabc.Iterable[bytes]:
         """Wrap a file with ``environ["wsgi.file_wrapper"]``, to be sent in a
         :class:`.Response`. The WSGI server provides this if it has a way to
@@ -938,8 +942,14 @@ class Request(_SansIORequest):
         :param file: A file-like object in ``rb`` mode.
         :param buffer_size: Number of bytes to read for each iteration. Defaults
             to 128 KiB.
+        :param offset: Seek to this byte in the file before iterating, so the
+            logical entity starts there rather than at the file's current
+            position.
+        :param length: Yield at most this many bytes from the offset.
 
         .. versionadded:: 3.2
+
+        .. versionchanged:: 3.2
+            Added the ``offset`` and ``length`` parameters.
         """
-        cls: wt.FileWrapper = self.environ.get("wsgi.file_wrapper", _FileWrapper)
-        return cls(file, buffer_size)
+        return _wrap_file(self.environ, file, buffer_size, offset=offset, length=length)

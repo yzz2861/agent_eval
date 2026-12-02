@@ -200,3 +200,57 @@ def test_max_age_callable():
     # This is a private API, it should only be used by Flask.
     with send_file(txt_path, environ, max_age=lambda p: 10) as rv:
         assert rv.cache_control.max_age == 10
+
+
+class FileDouble:
+    """A seekable file stand-in that records ``seek`` and ``read`` calls so
+    tests can see exactly where the stream was positioned and read.
+    """
+
+    def __init__(self, data: bytes) -> None:
+        self._file = io.BytesIO(data)
+        self.records: list[tuple[str, t.Any, ...]] = []
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        self.records.append(("seek", offset, whence))
+        return self._file.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._file.tell()
+
+    def read(self, size: int = -1) -> bytes:
+        self.records.append(("read", size))
+        return self._file.read(size)
+
+    def fileno(self) -> int:
+        raise OSError("not a real file")
+
+    def close(self) -> None:
+        pass
+
+
+def test_conditional_range_seeks_file() -> None:
+    """A 206 response positions a seekable file at the start of the range
+    instead of reading and discarding the preceding data.
+    """
+    file = FileDouble(b"0123456789")
+    env = create_environ()
+    env["HTTP_RANGE"] = "bytes=4-7"
+
+    with send_file(file, env, conditional=True, etag=True) as rv:
+        assert rv.status_code == 206
+        assert rv.headers["Content-Range"] == "bytes 4-7/10"
+        rv.direct_passthrough = False
+        assert rv.data == b"4567"
+
+    # send_file probed the size, then the range seeked directly to the
+    # start of the range.
+    seeks = [tuple(args) for name, *args in file.records if name == "seek"]
+    assert seeks == [(0, 2), (0, 0), (4, 0)]
+    # Only the range bytes were read, nothing was read and discarded from
+    # the beginning of the file.
+    reads = [tuple(args) for name, *args in file.records if name == "read"]
+    assert reads == [(4,)]
