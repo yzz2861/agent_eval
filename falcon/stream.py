@@ -52,16 +52,25 @@ class BoundedStream(io.IOBase):
         self.stream_len = stream_len
 
         self._bytes_remaining = self.stream_len
+        self._pos = 0
 
     def __iter__(self) -> BoundedStream:
         return self
 
     def __next__(self) -> bytes:
-        return next(self.stream)
+        line = self.readline()
+        if not line:
+            raise StopIteration
+        return line
 
     next = __next__
 
-    def _read(self, size: int | None, target: Callable[[int], Result]) -> Result:
+    def _read(
+        self,
+        size: int | None,
+        target: Callable[[int], Result],
+        target_size: int | None = None,
+    ) -> Result:
         """Proxy reads to the underlying stream.
 
         Args:
@@ -84,12 +93,22 @@ class BoundedStream(io.IOBase):
         if size is None or size == -1 or size > self._bytes_remaining:
             size = self._bytes_remaining
 
-        self._bytes_remaining -= size
-        return target(size)
+        result = target(target_size if target_size is not None else size)
+        result_size = len(result)
+        if result_size > size:
+            result = result[:size]  # type: ignore[assignment]
+            result_size = size
+        self._bytes_remaining -= result_size
+        self._pos += result_size
+        return result
 
     def readable(self) -> bool:
         """Return ``True`` always."""
         return True
+
+    def tell(self) -> int:
+        """Return the number of bytes read from the stream so far."""
+        return self._pos
 
     def seekable(self) -> bool:
         """Return ``False`` always."""
@@ -113,11 +132,11 @@ class BoundedStream(io.IOBase):
 
         return self._read(size, self.stream.read)
 
-    def readline(self, limit: int | None = None) -> bytes:
+    def readline(self, size: int | None = -1) -> bytes:
         """Read a line from the stream.
 
         Args:
-            limit (int): Maximum number of bytes/characters to read.
+            size (int): Maximum number of bytes/characters to read.
                 Defaults to reading until EOF.
 
         Returns:
@@ -125,9 +144,12 @@ class BoundedStream(io.IOBase):
 
         """
 
-        return self._read(limit, self.stream.readline)
+        if size is None or size < 0:
+            return self._read(None, self.stream.readline, -1)
 
-    def readlines(self, hint: int | None = None) -> list[bytes]:
+        return self._read(size, self.stream.readline, size)
+
+    def readlines(self, hint: int | None = -1) -> list[bytes]:
         """Read lines from the stream.
 
         Args:
@@ -139,7 +161,20 @@ class BoundedStream(io.IOBase):
 
         """
 
-        return self._read(hint, self.stream.readlines)
+        lines = []
+        total_size = 0
+
+        while True:
+            line = self.readline()
+            if not line:
+                break
+
+            lines.append(line)
+            total_size += len(line)
+            if hint is not None and hint >= 0 and total_size >= hint:
+                break
+
+        return lines
 
     def write(self, data: bytes) -> None:
         """Raise OSError always; writing is not supported."""

@@ -5,6 +5,8 @@ from .handlers import Handlers
 from .handlers import MissingDependencyHandler
 from .json import JSONHandler
 from .json import JSONHandlerWS
+from .jsonl import JSONLinesHandler
+from .jsonl import MediaParseResult
 from .msgpack import MessagePackHandler
 from .msgpack import MessagePackHandlerWS
 from .multipart import MultipartFormHandler
@@ -17,6 +19,8 @@ __all__ = (
     'Handlers',
     'JSONHandler',
     'JSONHandlerWS',
+    'JSONLinesHandler',
+    'MediaParseResult',
     'MessagePackHandler',
     'MessagePackHandlerWS',
     'MissingDependencyHandler',

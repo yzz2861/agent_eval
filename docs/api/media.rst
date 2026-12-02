@@ -156,6 +156,38 @@ is passed to the ``default_when_empty`` attribute of the current invocation.
 
 External handlers should update their logic to align to the internal Falcon handlers.
 
+JSON Lines
+----------
+
+The optional :class:`falcon.media.JSONLinesHandler` provides explicit
+diagnostics for line-delimited JSON request bodies. It is not enabled by
+default. Register it for :attr:`falcon.MEDIA_JSON_LINES` when an endpoint
+accepts JSON Lines:
+
+.. code:: python
+
+    import falcon
+    from falcon import media
+
+
+    app = falcon.App()
+    app.req_options.media_handlers[
+        falcon.MEDIA_JSON_LINES
+    ] = media.JSONLinesHandler()
+
+Each non-empty line is parsed as one JSON value. If a line can not be parsed,
+the handler stops at that point and returns a :class:`falcon.media.MediaParseResult`
+containing the values parsed successfully, the underlying parsing error, the
+one-based line number, and the zero-based byte offset of the first invalid
+line. A valid body returns the same result type with ``complete`` set to
+``True`` and no error position.
+
+As with other media handlers, :meth:`Request.get_media` caches the result. A
+middleware component and the responder therefore share one parsed result and
+do not consume the request stream more than once. The JSON Lines handler also
+exhausts any remaining request bytes after parsing so that connection reuse is
+not affected by stopping at an invalid line.
+
 .. _custom_media_handlers:
 
 Replacing the Default Handlers
@@ -238,6 +270,12 @@ Supported Handler Types
 .. autoclass:: falcon.media.JSONHandler
     :no-members:
 
+.. autoclass:: falcon.media.JSONLinesHandler
+    :no-members:
+
+.. autoclass:: falcon.media.MediaParseResult
+    :members:
+
 .. autoclass:: falcon.media.MessagePackHandler
     :no-members:
 
@@ -294,6 +332,7 @@ common media type strings, including the following:
 .. code:: python
 
     falcon.MEDIA_JSON
+    falcon.MEDIA_JSON_LINES
     falcon.MEDIA_MSGPACK
     falcon.MEDIA_MULTIPART
     falcon.MEDIA_URLENCODED

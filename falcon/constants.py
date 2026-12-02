@@ -15,6 +15,7 @@ __all__ = (
     'MEDIA_JPEG',
     'MEDIA_JS',
     'MEDIA_JSON',
+    'MEDIA_JSON_LINES',
     'MEDIA_MSGPACK',
     'MEDIA_MULTIPART',
     'MEDIA_PNG',
@@ -115,6 +116,8 @@ COMBINED_METHODS = (
 # and indeed, other charsets should not be specified to ensure
 # maximum interoperability.
 MEDIA_JSON = 'application/json'
+
+MEDIA_JSON_LINES = 'application/jsonl'
 
 # NOTE(kgriffs): An internet media type for MessagePack has not
 # yet been registered. 'application/x-msgpack' is commonly used,
