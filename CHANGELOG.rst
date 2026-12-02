@@ -7,6 +7,13 @@ Changelog
 Features:
 
 - Simplify `get_value` to match actual usage (:pr:`3024`).
+- Add per-dump ``only``, ``exclude``, and ``projection`` rules to
+  `Schema.dump <marshmallow.Schema.dump>`. Rules may be dotted paths, nested
+  mappings, or callables evaluated for each object, and are applied recursively
+  through bound `Nested <marshmallow.fields.Nested>` and
+  `Pluck <marshmallow.fields.Pluck>` fields without mutating the schema.
+  `Method <marshmallow.fields.Method>` fields can declare ``depends`` so a
+  trimmed projection does not call a method that would read a hidden attribute.
 
 Bug fixes:
 

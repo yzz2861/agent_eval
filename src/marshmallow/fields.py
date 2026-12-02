@@ -620,14 +620,22 @@ class Nested(Field):
             if field.startswith(nested_field)
         ]
 
-    def _serialize(self, nested_obj, attr, obj, **kwargs):
+    def _serialize(self, nested_obj, attr, obj, _projection=None, **kwargs):
         # Load up the schema first. This allows a RegistryError to be raised
         # if an invalid schema name was passed
         schema = self.schema
         if nested_obj is None:
             return None
         many = schema.many or self.many
-        return schema.dump(nested_obj, many=many)
+        if _projection is None:
+            return schema.dump(nested_obj, many=many)
+        child_only, child_exclude = _projection
+        return schema.dump(
+            nested_obj,
+            many=many,
+            only=child_only,
+            exclude=child_exclude or (),
+        )
 
     def _test_collection(self, value: typing.Any) -> None:
         many = self.schema.many or self.many
@@ -2010,6 +2018,11 @@ class Method(Field):
     :param deserialize: Optional name of the Schema method for deserializing
         a value. The method must take a single argument ``value``, which is the
         value to deserialize.
+    :param depends: Optional field paths that the serialization method reads from
+        the object. A per-dump projection omits this field when any declared
+        dependency is not visible, so a trimmed projection cannot trigger a
+        hidden read through the method.
+    :param depends_on: Alias for ``depends``.
 
     .. versionchanged:: 3.0.0
         Removed ``method_name`` parameter.
@@ -2021,6 +2034,9 @@ class Method(Field):
         self,
         serialize: str | None = None,
         deserialize: str | None = None,
+        *,
+        depends: types.StrSequenceOrSet = (),
+        depends_on: types.StrSequenceOrSet | None = None,
         **kwargs: Unpack[_BaseFieldKwargs],  # FIXME: Omit dump_only and load_only
     ):
         # Set dump_only and load_only based on arguments
@@ -2029,10 +2045,30 @@ class Method(Field):
         super().__init__(**kwargs)
         self.serialize_method_name = serialize
         self.deserialize_method_name = deserialize
+        if depends_on is not None:
+            depends = depends_on
+        if isinstance(depends, str):
+            depends = (depends,)
+        if not utils.is_collection(depends):
+            raise StringNotCollectionError(
+                '"depends" should be a collection of strings.'
+            )
+        self.depends = tuple(depends)
+        self.depends_on = self.depends
         self._serialize_method = None
         self._deserialize_method = None
 
     def _bind_to_schema(self, field_name, parent):
+        if not self.depends:
+            declared_depends = self.metadata.get(
+                "depends",
+                self.metadata.get("depends_on", self.metadata.get("requires")),
+            )
+            if declared_depends is not None:
+                if isinstance(declared_depends, str):
+                    declared_depends = (declared_depends,)
+                self.depends = tuple(declared_depends)
+                self.depends_on = self.depends
         if self.serialize_method_name:
             self._serialize_method = utils.callable_or_raise(
                 getattr(parent, self.serialize_method_name)

@@ -92,6 +92,39 @@ You may not need to output all declared fields every time you use a schema. You 
 
 You can also exclude fields by passing in the ``exclude`` parameter.
 
+Per-dump projection
++++++++++++++++++++
+
+Pass ``only`` or ``exclude`` to :meth:`dump <marshmallow.Schema.dump>` when the
+visible fields depend on the object being serialized. A rule may be a collection
+of dotted paths, a nested mapping, or a callable that receives each object. For
+collections, the callable is evaluated separately for every item. The schema
+itself is not modified.
+
+.. code-block:: python
+
+    class ContractSchema(Schema):
+        name = fields.Str()
+        salary = fields.Int()
+        contact = fields.Nested(ContactSchema)
+        manager = fields.Pluck(ContactSchema, "name")
+        salary_band = fields.Method("get_salary_band", depends=("salary",))
+
+        def get_salary_band(self, obj):
+            return obj.salary + 1
+
+
+    schema = ContractSchema()
+    schema.dump(record, only={"name", "contact.email", "manager.name"})
+    schema.dump(records, many=True, only=lambda record: record.public_fields)
+
+Nested fields receive the matching part of the rule, and ``Pluck`` applies the
+same visibility check to the child field it would return. Fields that are not
+selected are never read, so lazy or slow attributes are not fetched. If a
+``Method`` field declares ``depends``, it is omitted whenever one of those
+dependencies is outside the projection; this prevents a method from accessing a
+hidden attribute behind the projection.
+
 
 Deserializing objects ("loading")
 ---------------------------------

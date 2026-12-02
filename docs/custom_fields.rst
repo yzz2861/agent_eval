@@ -59,6 +59,21 @@ A :class:`Method <marshmallow.fields.Method>` field will serialize to the value 
         def get_days_since_created(self, obj):
             return dt.datetime.now().day - obj.created_at.day
 
+When a schema uses per-dump projections, a ``Method`` field can declare the
+fields or attributes its serialization method reads with ``depends``. If any
+dependency is trimmed from the projection, the field is omitted and the method
+is not called.
+
+.. code-block:: python
+
+    class UserSchema(Schema):
+        name = fields.String()
+        score = fields.Integer()
+        score_label = fields.Method("get_score_label", depends=("score",))
+
+        def get_score_label(self, obj):
+            return "excellent" if obj.score >= 90 else "good"
+
 Function fields
 ---------------
 

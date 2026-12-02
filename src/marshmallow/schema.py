@@ -43,6 +43,83 @@ if typing.TYPE_CHECKING:
     from marshmallow.fields import Field
 
 
+# Sentinel used for a projection entry that selects every child field.
+_PROJECTION_ALL = object()
+
+
+def _resolve_projection_rule(rule, obj):
+    """Evaluate a projection rule for one object."""
+    return rule(obj) if callable(rule) else rule
+
+
+def _build_projection_tree(value, *, option, allow_string=False):
+    """Normalize a per-dump ``only``/``exclude`` rule to a nested dict.
+
+    A nested dict maps a field name to either :data:`_PROJECTION_ALL` or the
+    projection for that nested field.  Strings may contain dotted child paths.
+    """
+    if value is None:
+        return None
+    if value is _PROJECTION_ALL:
+        return _PROJECTION_ALL
+    if isinstance(value, bytes):
+        raise StringNotCollectionError(f'"{option}" should be a collection of strings.')
+    if isinstance(value, str):
+        if not allow_string:
+            raise StringNotCollectionError(
+                f'"{option}" should be a collection of strings.'
+            )
+        value = [value]
+    if isinstance(value, Mapping):
+        tree = {}
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise TypeError(f'"{option}" field names must be strings.')
+            if child is False:
+                continue
+            if child is True or child is None:
+                tree[key] = _PROJECTION_ALL
+                continue
+            child_tree = _build_projection_tree(child, option=option, allow_string=True)
+            tree[key] = _PROJECTION_ALL if child_tree is None else child_tree
+        return tree
+    if is_collection(value):
+        tree = {}
+        for item in value:
+            if not isinstance(item, str):
+                raise TypeError(f'"{option}" paths must be strings.')
+            parts = item.split(".")
+            if not all(parts):
+                raise ValueError(f'Invalid empty path in "{option}": {item!r}.')
+            node = tree
+            for part in parts[:-1]:
+                current = node.get(part)
+                if current is _PROJECTION_ALL:
+                    # An explicit descendant path restricts a parent path
+                    # that was selected without children.
+                    current = {}
+                    node[part] = current
+                elif current is None:
+                    current = {}
+                    node[part] = current
+                node = current
+            if parts[-1] not in node:
+                node[parts[-1]] = _PROJECTION_ALL
+        return tree
+    raise TypeError(
+        f'"{option}" must be a collection of field paths, a mapping, a callable, '
+        "or None."
+    )
+
+
+def _is_nested_field(field_obj) -> bool:
+    if isinstance(field_obj, ma_fields.Nested):
+        return True
+    return isinstance(field_obj, ma_fields.List) and isinstance(
+        field_obj.inner, ma_fields.Nested
+    )
+
+
 def _get_fields(attrs) -> list[tuple[str, Field]]:
     """Get fields from a class
 
@@ -527,31 +604,180 @@ class Schema(metaclass=SchemaMeta):
             return error.valid_data or missing
         return value
 
-    def _serialize(self, obj: typing.Any, *, many: bool = False):
+    def _projection_attribute_map(self) -> dict[str, str]:
+        """Map internal attribute names back to their declared field names."""
+        return {
+            field_obj.attribute or field_name: field_name
+            for field_name, field_obj in self.fields.items()
+        }
+
+    def _validate_projection_tree(self, tree, *, option: str) -> None:
+        """Reject projection entries that do not name a dumpable field."""
+        if tree is None:
+            return
+        invalid = set(tree) - set(self.dump_fields)
+        if invalid:
+            raise ValueError(f'Invalid fields for "{option}": {invalid}.')
+
+    def _projection_allows(
+        self,
+        path: str,
+        only_tree,
+        exclude_tree,
+        attribute_map: Mapping[str, str],
+    ) -> bool:
+        """Return whether the projection allows reading ``path``."""
+        parts = path.split(".")
+
+        def normalize(part: str) -> str:
+            return part if part in self.dump_fields else attribute_map.get(part, part)
+
+        if only_tree is not None:
+            node = only_tree
+            allowed_by_only = False
+            for index, part in enumerate(parts):
+                if node is _PROJECTION_ALL:
+                    allowed_by_only = True
+                    break
+                key = normalize(part) if index == 0 else part
+                child = node.get(key)
+                if child is None:
+                    return False
+                node = child
+            else:
+                allowed_by_only = True
+            if not allowed_by_only:
+                return False
+
+        if exclude_tree is not None:
+            node = exclude_tree
+            for index, part in enumerate(parts):
+                if node is _PROJECTION_ALL:
+                    return False
+                key = normalize(part) if index == 0 else part
+                child = node.get(key)
+                if child is None:
+                    break
+                if child is _PROJECTION_ALL:
+                    return False
+                node = child
+        return True
+
+    def _projection_dependencies_met(self, field_obj, only_tree, exclude_tree) -> bool:
+        """Check declared ``Method`` dependencies against the projection."""
+        depends = getattr(field_obj, "depends", ())
+        if not depends:
+            return True
+        attribute_map = self._projection_attribute_map()
+        return all(
+            self._projection_allows(path, only_tree, exclude_tree, attribute_map)
+            for path in depends
+        )
+
+    def _field_projection(self, name, field_obj, only_tree, exclude_tree):
+        """Resolve the projection for a single bound field."""
+        if only_tree is not None and name not in only_tree:
+            return False, None, None
+        only_spec = only_tree.get(name) if only_tree is not None else _PROJECTION_ALL
+        exclude_spec = exclude_tree.get(name) if exclude_tree is not None else None
+        if exclude_spec is _PROJECTION_ALL:
+            return False, None, None
+        is_nested = _is_nested_field(field_obj)
+        if only_spec is not _PROJECTION_ALL and not is_nested:
+            raise ValueError(f'Invalid nested projection for scalar field "{name}".')
+        if isinstance(exclude_spec, Mapping) and not is_nested:
+            raise ValueError(f'Invalid nested exclusion for scalar field "{name}".')
+
+        child_only = (
+            only_spec if is_nested and only_spec is not _PROJECTION_ALL else None
+        )
+        child_exclude = (
+            exclude_spec if is_nested and isinstance(exclude_spec, Mapping) else None
+        )
+
+        pluck = field_obj if isinstance(field_obj, ma_fields.Pluck) else None
+        if pluck is None and isinstance(field_obj, ma_fields.List):
+            inner = field_obj.inner
+            if isinstance(inner, ma_fields.Pluck):
+                pluck = inner
+        if pluck is not None:
+            if child_only is not None and pluck.field_name not in child_only:
+                return False, None, None
+            if (
+                child_exclude is not None
+                and child_exclude.get(pluck.field_name) is _PROJECTION_ALL
+            ):
+                return False, None, None
+        return True, child_only, child_exclude
+
+    def _serialize(self, obj: typing.Any, *, many: bool = False, only=None, exclude=()):
         """Serialize ``obj``.
 
         :param obj: The object(s) to serialize.
         :param many: `True` if ``obj`` should be serialized as a collection.
+        :param only: Fields allowed in this serialization. May be a collection
+            of dotted paths, a nested mapping, or a callable evaluated per item.
+        :param exclude: Fields disallowed in this serialization. Accepts the same
+            forms as ``only``.
         :return: A dictionary of the serialized data
         """
         if many and obj is not None:
-            return [self._serialize(d, many=False) for d in obj]
+            return [
+                self._serialize(d, many=False, only=only, exclude=exclude) for d in obj
+            ]
+        only_tree = _build_projection_tree(
+            _resolve_projection_rule(only, obj), option="only"
+        )
+        exclude_tree = _build_projection_tree(
+            _resolve_projection_rule(exclude, obj), option="exclude"
+        )
+        self._validate_projection_tree(only_tree, option="only")
+        self._validate_projection_tree(exclude_tree, option="exclude")
         ret = self.dict_class()
         for attr_name, field_obj in self.dump_fields.items():
-            value = field_obj.serialize(attr_name, obj, accessor=self.get_attribute)
+            include, child_only, child_exclude = self._field_projection(
+                attr_name, field_obj, only_tree, exclude_tree
+            )
+            if not include:
+                continue
+            if not self._projection_dependencies_met(
+                field_obj, only_tree, exclude_tree
+            ):
+                continue
+            kwargs = {}
+            if child_only is not None or child_exclude is not None:
+                kwargs["_projection"] = (child_only, child_exclude)
+            value = field_obj.serialize(
+                attr_name, obj, accessor=self.get_attribute, **kwargs
+            )
             if value is missing:
                 continue
             key = field_obj.data_key if field_obj.data_key is not None else attr_name
             ret[key] = value
         return ret
 
-    def dump(self, obj: typing.Any, *, many: bool | None = None):
+    def dump(
+        self,
+        obj: typing.Any,
+        *,
+        many: bool | None = None,
+        only=None,
+        exclude=(),
+        projection=None,
+    ):
         """Serialize an object to native Python data types according to this
         Schema's fields.
 
         :param obj: The object to serialize.
         :param many: Whether to serialize `obj` as a collection. If `None`, the value
             for `self.many` is used.
+        :param only: Optional field projection for this dump. May be a collection
+            of dotted paths, a nested mapping, or a callable taking the object and
+            returning either form. Per-item callables let a collection use a
+            different projection for each record. Does not mutate the schema.
+        :param exclude: Optional fields to remove from this dump. Accepts the same
+            forms as ``only`` and is applied after it.
+        :param projection: Alias for ``only``. Passing both is an error.
         :return: Serialized data
 
         .. versionchanged:: 3.0.0b7
@@ -560,7 +786,14 @@ class Schema(metaclass=SchemaMeta):
             if ``obj`` is invalid.
         .. versionchanged:: 3.0.0rc9
             Validation no longer occurs upon serialization.
+        .. versionchanged:: 4.4.0
+            Add per-dump ``only``, ``exclude``, and ``projection`` rules with
+            support for per-item callables.
         """
+        if projection is not None:
+            if only is not None:
+                raise TypeError("Pass either 'only' or 'projection', not both.")
+            only = projection
         many = self.many if many is None else bool(many)
         if self._hooks[PRE_DUMP]:
             processed_obj = self._invoke_dump_processors(
@@ -569,7 +802,7 @@ class Schema(metaclass=SchemaMeta):
         else:
             processed_obj = obj
 
-        result = self._serialize(processed_obj, many=many)
+        result = self._serialize(processed_obj, many=many, only=only, exclude=exclude)
 
         if self._hooks[POST_DUMP]:
             result = self._invoke_dump_processors(
