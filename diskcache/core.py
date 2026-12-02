@@ -1603,6 +1603,144 @@ class Cache:
         else:
             return key, value
 
+    def move(
+        self,
+        start,
+        stop=None,
+        side='front',
+        prefix=None,
+        retry=False,
+        to=None,
+    ):
+        """Move a range of queue items to the front or back of the queue.
+
+        The range is specified with start and stop indexes using normal
+        Python slice semantics. Negative indexes are relative to the back of
+        the queue and out-of-range indexes are clamped. When stop is omitted
+        the range extends to the back of the queue.
+
+        Items in the moved range keep their relative order. Items outside the
+        range also keep their relative order. Only the moved rows have their
+        queue keys changed.
+
+        The entire move is committed as a single transaction. Another process
+        reading the queue will observe either the state before the move or the
+        state after the move, never a partially moved range. If the process
+        exits before the transaction commits, SQLite rolls the move back when
+        the cache is next opened.
+
+        When prefix is None, integer keys are used. Otherwise, string keys
+        are used in the format "prefix-integer", matching push and pull.
+
+        Raises Timeout error when database timeout occurs and retry is
+        False (default).
+
+        :param int start: index of first item in range
+        :param int stop: index after last item in range (default None)
+        :param str side: either 'front' or 'back' (default 'front')
+        :param str prefix: key prefix (default None, key is integer)
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: None
+        :raises Timeout: if database timeout occurs
+
+        """
+        if to is not None:
+            side = to
+
+        side = {
+            'front': 'front',
+            'left': 'front',
+            'back': 'back',
+            'right': 'back',
+        }.get(side)
+
+        if side is None:
+            raise ValueError("side must be 'front' or 'back'")
+
+        if prefix is None:
+            min_key = 0
+            max_key = 999999999999999
+        else:
+            min_key = prefix + '-000000000000000'
+            max_key = prefix + '-999999999999999'
+
+        select = (
+            'SELECT rowid, key FROM Cache'
+            ' WHERE ? < key AND key < ? AND raw = 1'
+            ' ORDER BY key ASC'
+        )
+
+        def make_key(number):
+            if prefix is None:
+                return number
+            return '{0}-{1:015d}'.format(prefix, number)
+
+        def number_from_key(key):
+            if prefix is None:
+                return key
+            return int(key[(key.rfind('-') + 1) :])
+
+        with self._transact(retry) as (sql, _):
+            rows = sql(select, (min_key, max_key)).fetchall()
+            count = len(rows)
+            start, stop, _ = slice(start, stop).indices(count)
+
+            if start >= stop:
+                return
+            if side == 'front' and start == 0:
+                return
+            if side == 'back' and stop == count:
+                return
+
+            moved = rows[start:stop]
+            width = len(moved)
+
+            if side == 'front':
+                base = number_from_key(rows[0][1]) - width
+            else:
+                base = number_from_key(rows[-1][1]) + 1
+
+            if base >= 0 and base + width - 1 <= 999999999999999:
+                for offset, (rowid, _) in enumerate(moved):
+                    sql(
+                        'UPDATE Cache SET key = ? WHERE rowid = ? AND raw = 1',
+                        (make_key(base + offset), rowid),
+                    )
+                return
+
+            # The moved rows no longer fit in the integer key range at the
+            # requested end. Renumber the whole queue instead. The temporary
+            # (key, raw) pairs avoid unique-index collisions while complete.
+            if side == 'front':
+                order = moved + rows[:start] + rows[stop:]
+            else:
+                order = rows[:start] + rows[stop:] + moved
+
+            for rowid, _ in rows:
+                sql(
+                    'UPDATE Cache SET key = ?, raw = 2 WHERE rowid = ?',
+                    (rowid, rowid),
+                )
+
+            base = 500000000000000 - len(rows) // 2
+
+            for offset, (rowid, _) in enumerate(order):
+                sql(
+                    'UPDATE Cache SET key = ?, raw = 1 WHERE rowid = ?',
+                    (make_key(base + offset), rowid),
+                )
+
+    def move_range(
+        self,
+        start,
+        stop=None,
+        side='front',
+        prefix=None,
+        retry=False,
+    ):
+        """Alias for :meth:`move`."""
+        return self.move(start, stop, side, prefix, retry)
+
     def peek(
         self,
         prefix=None,

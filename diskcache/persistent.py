@@ -643,6 +643,63 @@ class Deque(Sequence):
                 else:
                     self._append(value)
 
+    def move(self, start, stop=None, side='front', to=None):
+        """Move a range of items to the front or back of the deque.
+
+        start and stop use Python slice semantics. Negative indexes are
+        relative to the back of the deque and out-of-range indexes are
+        clamped. When stop is omitted the range extends to the back of the
+        deque. A slice object may also be passed as start.
+
+        Items in the moved range and items outside the range both keep their
+        relative order. The move is atomic: another process reading the deque
+        sees either the order before the move or the order after the move.
+
+        >>> deque = Deque(range(10))
+        >>> deque.move(3, 6)
+        >>> list(deque)
+        [3, 4, 5, 0, 1, 2, 6, 7, 8, 9]
+        >>> deque.move(slice(-2, None), side='front')
+        >>> list(deque)
+        [8, 9, 3, 4, 5, 0, 1, 2, 6, 7]
+
+        :param start: index of first item or slice object
+        :param stop: index after last item (default None)
+        :param str side: either 'front' or 'back' (default 'front')
+        :return: None
+
+        """
+        if to is not None:
+            side = to
+
+        if isinstance(start, slice):
+            if start.step not in (None, 1):
+                raise ValueError('move slice step must be 1')
+            if stop is not None:
+                if not isinstance(stop, str):
+                    raise TypeError('stop not allowed with slice start')
+                side = stop
+            start, stop = start.start, start.stop
+
+        self._cache.move(start, stop, side=side, retry=True)
+
+    def move_range(self, start, stop=None, side='front'):
+        """Alias for move."""
+        return self.move(start, stop, side)
+
+    def move_to_front(self, start, stop=None):
+        """Move range to front of deque. See move."""
+        return self.move(start, stop, side='front')
+
+    def move_to_back(self, start, stop=None):
+        """Move range to back of deque. See move."""
+        return self.move(start, stop, side='back')
+
+    def move_to_end(self, start, stop=None, last=True):
+        """Move range to front or back of deque. See move."""
+        side = 'back' if last else 'front'
+        return self.move(start, stop, side=side)
+
     __hash__ = None  # type: ignore
 
     @contextmanager

@@ -304,6 +304,65 @@ def test_rotate_indexerror_negative(deque):
         deque.rotate(-1)
 
 
+def test_move_front(deque):
+    deque += 'abcdef'
+    deque.move(2, 5)
+    assert deque == 'cdeabf'
+
+
+def test_move_back(deque):
+    deque += 'abcdef'
+    deque.move(1, 4, side='back')
+    assert deque == 'aefbcd'
+
+
+def test_move_negative(deque):
+    deque += 'abcdef'
+    deque.move(-4, -2, side='front')
+    assert deque == 'cdabef'
+    deque.move(slice(-2, None), side='front')
+    assert deque == 'efcdab'
+
+
+def test_move_noop(deque):
+    deque += 'abcdef'
+    deque.move(0, 2, side='front')
+    deque.move(-2, None, side='back')
+    assert deque == 'abcdef'
+
+
+def test_move_sideerror(deque):
+    with pytest.raises(ValueError):
+        deque.move(0, 2, side='middle')
+
+
+def test_move_prefix():
+    cache = dc.Cache()
+    for value in range(6):
+        cache.push(value, prefix='jobs')
+
+    cache.move(1, 4, side='back', prefix='jobs')
+
+    values = [cache[key] for key in cache.iterkeys()]
+    assert values == [0, 4, 5, 1, 2, 3]
+
+    cache.close()
+    rmdir(cache.directory)
+
+
+def test_move_renumber_fallback():
+    cache = dc.Cache()
+    cache[1] = 'zero'
+    deque = dc.Deque.fromcache(cache, 'abc')
+
+    deque.move(-3, None, side='front')
+
+    assert deque == ['a', 'b', 'c', 'zero']
+
+    cache.close()
+    rmdir(cache.directory)
+
+
 def test_peek(deque):
     value = b'x' * 100_000
     deque.append(value)
