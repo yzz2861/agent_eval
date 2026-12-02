@@ -4,6 +4,16 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+- Add ``locate()``/``locate_occurrence()`` for resolving a stored UTC reading
+  against a cron schedule without moving an iterator's normal cursor.  The
+  report includes the matched occurrence, previous/next occurrences, missed
+  and skipped occurrences, the occurrence index and distance from a supplied
+  previous occurrence, and an optional every-N batch/deep marker.  DST folds
+  remain distinct because occurrences are compared as instants.  Bounded
+  searches raise ``CroniterLookupBoundError`` naming the exact upper bound.
+- ``get_next()`` and ``get_prev()`` called with ``update_current=False`` no
+  longer move the cursor when ``start_time`` is supplied, so the same APIs can
+  preview arbitrary look-ahead or look-behind positions.
 
 7.0.0 (2026-11-08)
 ------------------
@@ -994,4 +1004,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-

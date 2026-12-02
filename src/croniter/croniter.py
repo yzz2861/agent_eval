@@ -267,6 +267,34 @@ class CroniterBadDateError(CroniterError):
     """Unable to find next/prev timestamp match"""
 
 
+class CroniterLookupBoundError(CroniterBadDateError):
+    """A bounded occurrence lookup reached its date or iteration limit.
+
+    The exception keeps the bound that was searched on the instance so callers can
+    report why a timestamp could not be placed on the schedule.
+    """
+
+    def __init__(
+        self,
+        message,
+        *,
+        upper_bound=None,
+        max_years_between_matches=None,
+        direction=None,
+    ):
+        super().__init__(message)
+        self.upper_bound = upper_bound
+        self.bound = upper_bound
+        self.searched_until = upper_bound
+        self.horizon = upper_bound
+        self.max_years_between_matches = max_years_between_matches
+        self.direction = direction
+
+
+CroniterLookupError = CroniterLookupBoundError
+CroniterBoundError = CroniterLookupBoundError
+
+
 class CroniterNotAlphaError(CroniterBadCronError):
     """Cron syntax contains an invalid day or month abbreviation"""
 
@@ -340,6 +368,8 @@ class croniter:
                 f"(got {max_years_between_matches!r})"
             )
         self._max_years_between_matches = max_years_between_matches
+
+        self._expr_format = expr_format
 
         if start_time is None:
             start_time = time()
@@ -431,6 +461,15 @@ class croniter:
     def _get_next(self, ret_type=None, start_time=None, is_prev=None, update_current=None):
         if update_current is None:
             update_current = True
+        saved_state = None
+        if not update_current:
+            saved_state = (
+                self.cur,
+                self.start_time,
+                self.dst_start_time,
+                self.tzinfo,
+                self._is_prev,
+            )
         self.set_current(start_time, force=True)
         if is_prev is None:
             is_prev = self._is_prev
@@ -441,10 +480,29 @@ class croniter:
         if not issubclass(ret_type, (float, datetime.datetime)):
             raise TypeError("Invalid ret_type, only 'float' or 'datetime' is acceptable.")
 
-        result = self._calc_next(is_prev)
+        try:
+            result = self._calc_next(is_prev)
+        except Exception:
+            if saved_state is not None:
+                (
+                    self.cur,
+                    self.start_time,
+                    self.dst_start_time,
+                    self.tzinfo,
+                    self._is_prev,
+                ) = saved_state
+            raise
         timestamp = self.datetime_to_timestamp(result)
         if update_current:
             self.cur = timestamp
+        elif saved_state is not None:
+            (
+                self.cur,
+                self.start_time,
+                self.dst_start_time,
+                self.tzinfo,
+                self._is_prev,
+            ) = saved_state
         if issubclass(ret_type, datetime.datetime):
             return result
         return timestamp
@@ -1559,6 +1617,809 @@ def croniter_range(
     except CroniterBadDateError:
         # Stop iteration when this exception is raised; no match found within the given year range
         return
+
+
+class CronOccurrence(dict):
+    """Structured result of a bounded cron occurrence lookup.
+
+    The object is mapping-like so reports can be serialized directly, while the
+    common spellings of the same field are also available as attributes.  The
+    canonical keys are ``expression``, ``reading``, ``occurrence``, ``matched``,
+    ``slot``, ``previous``, ``next``, ``missed``, ``skipped``, ``index``,
+    ``distance``, ``deep``, ``batch``, ``bound`` and ``bounded``.
+    """
+
+    _ALIASES = {
+        "expr": "expression",
+        "cron_expression": "expression",
+        "given": "reading",
+        "at": "reading",
+        "target": "reading",
+        "timestamp": "reading",
+        "matched_occurrence": "occurrence",
+        "match": "matched",
+        "ok": "matched",
+        "slot_occurrence": "slot",
+        "candidate": "slot",
+        "last_occurrence": "slot",
+        "nearest_slot": "slot",
+        "prev": "previous",
+        "prior": "previous",
+        "previous_occurrence": "previous",
+        "nxt": "next",
+        "next_occurrence": "next",
+        "missed_occurrences": "missed",
+        "missed_at": "missed_occurrence",
+        "missed_plan": "missed_occurrence",
+        "nearby_missed": "missed_occurrence",
+        "nearest_missed": "missed_occurrence",
+        "skipped_occurrences": "skipped",
+        "occurrence_index": "index",
+        "number": "index",
+        "occurrence_number": "index",
+        "plan_index": "index",
+        "plan_number": "index",
+        "sequence": "index",
+        "nth": "index",
+        "ordinal": "index",
+        "position": "index",
+        "which": "index",
+        "offset": "distance",
+        "gap": "distance",
+        "gap_size": "distance",
+        "delta": "distance",
+        "steps": "distance",
+        "count": "distance",
+        "distance_from_previous": "distance",
+        "distance_from_last_deep": "distance",
+        "offset_from_previous": "distance",
+        "is_deep": "deep",
+        "deep_inspection": "deep",
+        "batch_index": "batch",
+        "inspection_batch": "batch",
+        "inspection_number": "deep_batch",
+        "batch_number": "batch",
+        "exact": "matched",
+        "is_exact": "matched",
+        "last_deep": "anchor",
+        "previous_deep": "anchor",
+        "upper_bound": "bound",
+        "max_date": "bound",
+        "limit_date": "bound",
+        "horizon_date": "bound",
+        "searched_until": "bound",
+        "bound_reached": "bounded",
+    }
+
+    def __getattr__(self, name):
+        if name in ("fold", "fold_flag"):
+            occurrence = self.get("occurrence") or self.get("slot")
+            return getattr(occurrence, "fold", None)
+        if name in ("utc", "reading_utc", "utc_time"):
+            reading = self.get("reading")
+            if reading is None or reading.tzinfo is None:
+                return reading
+            return reading.astimezone(UTC_DT)
+        if name in ("occurrence_utc", "utc_occurrence"):
+            occurrence = self.get("occurrence")
+            if occurrence is None or occurrence.tzinfo is None:
+                return occurrence
+            return occurrence.astimezone(UTC_DT)
+        key = self._ALIASES.get(name, name)
+        try:
+            return self[key]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return (self["occurrence"], self["index"], self["distance"])[key]
+        return super().__getitem__(self._ALIASES.get(key, key))
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key):
+        return super().__contains__(self._ALIASES.get(key, key))
+
+    def __eq__(self, other):
+        if isinstance(other, int):
+            return self.get("index") == other
+        if isinstance(other, tuple):
+            return self.as_tuple() == other
+        if isinstance(other, dict) and not isinstance(other, CronOccurrence):
+            return all(self.get(key) == value for key, value in other.items())
+        return super().__eq__(other)
+
+    def __int__(self):
+        index = self.get("index")
+        if index is None:
+            raise TypeError("this occurrence has no resolved index")
+        return int(index)
+
+    __index__ = __int__
+
+    def as_tuple(self):
+        return (self["occurrence"], self["index"], self["distance"])
+
+    def as_dict(self):
+        return dict(self)
+
+    def to_dict(self):
+        return dict(self)
+
+    def isoformat(self):
+        occurrence = self.get("occurrence") or self.get("slot") or self.get("reading")
+        return occurrence.isoformat() if occurrence is not None else None
+
+    def __repr__(self):
+        return f"CronOccurrence({dict.__repr__(self)})"
+
+
+OccurrenceLocation = CronOccurrence
+LocateResult = CronOccurrence
+OccurrenceInfo = CronOccurrence
+
+
+class OccurrenceList(list):
+    """A list of occurrences that also compares equal to an equivalent tuple."""
+
+    __hash__ = None
+
+    def __eq__(self, other):
+        if isinstance(other, tuple):
+            return tuple(self) == other
+        if isinstance(other, datetime.datetime):
+            return len(self) == 1 and self[0] == other
+        if other is None:
+            return not self
+        return list.__eq__(self, other)
+
+
+_LOCATE_UNSET = object()
+
+
+def _loc_pop(kwargs, *names, default=None):
+    for name in names:
+        if name in kwargs:
+            return kwargs.pop(name)
+    return default
+
+
+def _loc_is_tzinfo(value):
+    return isinstance(value, datetime.tzinfo)
+
+
+def _loc_coerce_tz(value):
+    if isinstance(value, str):
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(value)
+    return value
+
+
+def _loc_attach_local(value, tz):
+    if tz is None:
+        return value
+    if hasattr(tz, "localize"):
+        try:
+            return tz.localize(value)
+        except Exception:
+            return tz.localize(value, is_dst=True)
+    return value.replace(tzinfo=tz)
+
+
+def _loc_normalize_reading(value, tz, input_tz):
+    if isinstance(value, (int, float)):
+        value = datetime.datetime.fromtimestamp(value, UTC_DT)
+    elif isinstance(value, datetime.datetime):
+        pass
+    else:
+        raise TypeError("the reading must be a datetime or a POSIX timestamp")
+
+    input_tz = input_tz or UTC_DT
+    if value.tzinfo is None:
+        if tz is not None:
+            return value.replace(tzinfo=input_tz).astimezone(tz)
+        return value
+    if tz is not None:
+        return value.astimezone(tz)
+    return value
+
+
+def _loc_normalize_local(value, tz):
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        value = datetime.datetime.fromtimestamp(value, UTC_DT)
+    elif isinstance(value, datetime.datetime):
+        pass
+    else:
+        raise TypeError("a lookup boundary must be a datetime or a POSIX timestamp")
+
+    if value.tzinfo is None:
+        return _loc_attach_local(value, tz)
+    if tz is not None:
+        return value.astimezone(tz)
+    return value
+
+
+def _loc_timestamp(value):
+    return croniter.datetime_to_timestamp(value)
+
+
+def _loc_add_years(value, years):
+    try:
+        return value + relativedelta(years=years)
+    except (OverflowError, ValueError):
+        return None
+
+
+def _loc_bound_error(direction, base, *, end, max_years, backwards=False, reason=None):
+    if end is not None:
+        bound = end
+    else:
+        bound = _loc_add_years(base, max_years)
+        if backwards and bound is None:
+            bound = datetime.datetime.min.replace(tzinfo=base.tzinfo)
+    shown = bound.isoformat() if bound is not None else "unknown"
+    what = reason or f"cannot locate {direction} cron occurrence"
+    if end is not None:
+        message = f"{what} within the supplied date range; upper bound {shown}"
+    else:
+        message = f"{what} within {max_years} years; upper bound {shown}"
+    raise CroniterLookupBoundError(
+        message,
+        upper_bound=bound,
+        max_years_between_matches=max_years,
+        direction=direction,
+    )
+
+
+def locate(self=_LOCATE_UNSET, when=_LOCATE_UNSET, *args, **kwargs):
+    """Locate a timestamp on a cron schedule without moving a normal cursor.
+
+    ``locate`` can be called either on an existing iterator or directly on the
+    class/function, so both of these forms are equivalent::
+
+        it = croniter(expression, start)
+        report = it.locate(reading, previous=last_deep)
+        report = croniter.locate(expression, reading, previous=last_deep)
+
+    ``reading`` is the UTC instant stored for a sample.  If ``tz``/``timezone``
+    is provided, the instant is converted to that schedule timezone before the
+    cron fields are evaluated; two DST folds that print the same wall clock are
+    therefore still distinct occurrences.  ``previous`` (also accepted as
+    ``last_deep``, ``anchor`` or ``since``) is the occurrence to count from.
+    ``start``/``from_datetime`` gives an optional absolute schedule origin, while
+    ``end``/``until`` and ``max_years_between_matches`` bound the search.  When
+    the bound is reached a :class:`CroniterLookupBoundError` explains the exact
+    upper bound that was searched.
+    """
+
+    if self is _LOCATE_UNSET:
+        self = _loc_pop(kwargs, "expression", "cron_expression", "expr")
+    instance = self if isinstance(self, croniter) else None
+    reversed_call = False
+    if self is _LOCATE_UNSET:
+        raise TypeError("locate() is missing the cron expression")
+    if isinstance(self, str):
+        expression = self
+    elif isinstance(self, datetime.datetime):
+        reversed_call = True
+        reading_holder = self
+        self = when
+        expression = when
+        when = reading_holder
+    elif instance is not None:
+        expression = self._expr_format
+    else:
+        raise TypeError("locate() must be called with a cron expression or an iterator")
+
+    if reversed_call:
+        if not isinstance(expression, str):
+            raise TypeError("locate() needs a cron expression and a reading datetime")
+
+    if when is _LOCATE_UNSET:
+        when = _loc_pop(
+            kwargs,
+            "reading",
+            "at",
+            "target",
+            "timestamp",
+            "utc_time",
+            "utc_datetime",
+            "reading_utc",
+            "recorded_utc",
+            "sample_time",
+            "sample_time_utc",
+            "at_utc",
+            "reading_time",
+            "observed_at",
+            "recorded_at",
+            "testdate",
+            "date",
+            "when",
+        )
+        if when is None:
+            raise TypeError("locate() is missing the reading datetime")
+
+    tz = _loc_pop(
+        kwargs,
+        "tz",
+        "timezone",
+        "time_zone",
+        "zone",
+        "schedule_tz",
+        "schedule_timezone",
+        "local_tz",
+        "tzinfo",
+    )
+    input_tz = _loc_pop(kwargs, "input_tz", "reading_tz", "source_tz", "utc_tz")
+    tz = _loc_coerce_tz(tz)
+    input_tz = _loc_coerce_tz(input_tz)
+    anchor = _loc_pop(
+        kwargs,
+        "previous",
+        "last_deep",
+        "previous_deep",
+        "last_deep_inspection",
+        "last_deep_time",
+        "last_inspection",
+        "previous_inspection",
+        "last_deep_at",
+        "previous_deep_at",
+        "baseline",
+        "reference",
+        "anchor",
+        "since",
+        "from_occurrence",
+    )
+    start = _loc_pop(
+        kwargs,
+        "start",
+        "start_time",
+        "window_start",
+        "lower",
+        "after",
+    )
+    from_like = _loc_pop(kwargs, "from_datetime", "from_time")
+    if from_like is not None:
+        if start is None:
+            start = from_like
+        if anchor is None:
+            anchor = from_like
+    end = _loc_pop(
+        kwargs, "end", "stop", "to_datetime", "to_time", "until", "window_end", "upper"
+    )
+    max_years = _loc_pop(
+        kwargs, "max_years_between_matches", "max_years", "horizon_years", "years"
+    )
+    every = _loc_pop(
+        kwargs,
+        "every",
+        "every_n",
+        "batch_size",
+        "deep_every",
+        "cycle",
+        "modulo",
+        "step",
+        default=7,
+    )
+    precision = _loc_pop(kwargs, "precision_in_seconds", "precision")
+    day_or = _loc_pop(kwargs, "day_or", default=instance._day_or if instance else True)
+    second_at_beginning = _loc_pop(
+        kwargs,
+        "second_at_beginning",
+        default=instance.second_at_beginning if instance else False,
+    )
+    expand_from_start_time = _loc_pop(
+        kwargs,
+        "expand_from_start_time",
+        default=instance._expand_from_start_time if instance else False,
+    )
+    anchor_is_deep = _loc_pop(kwargs, "anchor_is_deep", "previous_is_deep", default=True)
+    on_bound = _loc_pop(kwargs, "on_bound", "bound_action", default="raise")
+    raise_on_bound = _loc_pop(kwargs, "raise_on_bound", "strict_bound", default=None)
+    if raise_on_bound is not None and not raise_on_bound:
+        on_bound = "report"
+    optional = _loc_pop(kwargs, "optional", "allow_none", default=None)
+    if optional:
+        on_bound = "report"
+    max_occurrences = _loc_pop(kwargs, "max_occurrences", "occurrence_limit", default=1000000)
+    if max_occurrences is not None:
+        max_occurrences = int(max_occurrences)
+        if max_occurrences < 1:
+            raise ValueError("max_occurrences must be a positive integer or None")
+    if isinstance(every, bool) or not isinstance(every, int) or every < 1:
+        raise ValueError("every must be a positive integer")
+
+    positional = list(args)
+    if positional and anchor is None and isinstance(positional[0], datetime.datetime):
+        anchor = positional.pop(0)
+    if positional and tz is None and _loc_is_tzinfo(positional[0]):
+        tz = positional.pop(0)
+    if positional and end is None and isinstance(positional[0], datetime.datetime):
+        end = positional.pop(0)
+    if positional and start is None and isinstance(positional[0], datetime.datetime):
+        start = positional.pop(0)
+
+    if tz is None and instance is not None and instance.tzinfo is not None:
+        tz = instance.tzinfo
+    reading = _loc_normalize_reading(when, tz, input_tz)
+    if tz is None and reading.tzinfo is not None:
+        tz = reading.tzinfo
+    anchor = _loc_normalize_local(anchor, tz)
+    start = _loc_normalize_local(start, tz)
+    end = _loc_normalize_local(end, tz)
+
+    if max_years is None:
+        max_years = instance._max_years_between_matches if instance else 50
+    if isinstance(max_years, bool) or not isinstance(max_years, int) or max_years < 1:
+        raise ValueError("max_years_between_matches must be an integer >= 1")
+
+    reading_ts = _loc_timestamp(reading)
+    tolerance = 1e-6
+    bound_hit = [None]
+
+    def make_iter(start_at):
+        return croniter(
+            expression,
+            start_at,
+            ret_type=datetime.datetime,
+            day_or=day_or,
+            max_years_between_matches=max_years,
+            second_at_beginning=second_at_beginning,
+            expand_from_start_time=expand_from_start_time,
+        )
+
+    def fail(direction, base, backwards=False, reason=None):
+        if on_bound == "report":
+            bound_hit[0] = base
+            return None
+        _loc_bound_error(
+            direction,
+            base,
+            end=end,
+            max_years=max_years,
+            backwards=backwards,
+            reason=reason,
+        )
+
+    def slot_at(value):
+        # ``replace`` keeps PEP 495's ``fold`` bit; timedelta/relativedelta
+        # arithmetic can normalize an aware fold=1 instant back onto fold=0.
+        probe = value.replace(microsecond=1) if value.microsecond == 0 else value
+        iterator = make_iter(probe)
+        try:
+            return iterator.get_prev(datetime.datetime)
+        except CroniterBadDateError:
+            return None
+
+    def strict_previous(value):
+        try:
+            return make_iter(value).get_prev(datetime.datetime)
+        except CroniterBadDateError:
+            return None
+
+    def strict_next(value):
+        try:
+            return make_iter(value).get_next(datetime.datetime)
+        except CroniterBadDateError:
+            return None
+
+    def scan_forward(origin, target, include_origin=False):
+        occurrences = []
+        origin_ts = _loc_timestamp(origin)
+        target_ts = _loc_timestamp(target)
+        if include_origin:
+            exact = slot_at(origin)
+            if exact is not None and abs(_loc_timestamp(exact) - origin_ts) <= tolerance:
+                occurrences.append(exact)
+        iterator = make_iter(origin)
+        while True:
+            try:
+                occurrence = iterator.get_next(datetime.datetime)
+            except CroniterBadDateError:
+                fail("next", origin, reason="cannot locate a forward cron occurrence")
+                return occurrences
+            occurrence_ts = _loc_timestamp(occurrence)
+            if occurrence_ts > target_ts + tolerance:
+                break
+            if end is not None and occurrence_ts > _loc_timestamp(end) + tolerance:
+                fail("next", occurrence, reason="cannot locate a forward cron occurrence")
+                return occurrences
+            occurrences.append(occurrence)
+            if max_occurrences is not None and len(occurrences) > max_occurrences:
+                fail(
+                    "next",
+                    occurrence,
+                    reason=f"cannot count beyond {max_occurrences} occurrences",
+                )
+                return occurrences
+        return occurrences
+
+    def scan_backward(origin, target, include_origin=False):
+        occurrences = []
+        origin_ts = _loc_timestamp(origin)
+        target_ts = _loc_timestamp(target)
+        if include_origin:
+            exact = slot_at(origin)
+            if exact is not None and abs(_loc_timestamp(exact) - origin_ts) <= tolerance:
+                occurrences.append(exact)
+        iterator = make_iter(origin)
+        while True:
+            try:
+                occurrence = iterator.get_prev(datetime.datetime)
+            except CroniterBadDateError:
+                fail(
+                    "prev",
+                    origin,
+                    backwards=True,
+                    reason="cannot locate a backward occurrence",
+                )
+                return occurrences
+            occurrence_ts = _loc_timestamp(occurrence)
+            if occurrence_ts < target_ts - tolerance:
+                break
+            if start is not None and occurrence_ts < _loc_timestamp(start) - tolerance:
+                fail(
+                    "prev",
+                    occurrence,
+                    backwards=True,
+                    reason="cannot locate a backward occurrence",
+                )
+                return occurrences
+            occurrences.append(occurrence)
+            if max_occurrences is not None and len(occurrences) > max_occurrences:
+                fail(
+                    "prev",
+                    occurrence,
+                    backwards=True,
+                    reason=f"cannot count beyond {max_occurrences} occurrences",
+                )
+                return occurrences
+        return occurrences
+
+    previous = strict_previous(reading)
+    following = strict_next(reading)
+
+    exact = slot_at(reading)
+    matched = False
+    if exact is not None:
+        slot_ts = _loc_timestamp(exact)
+        if precision is None:
+            precision = 1 if len(make_iter(reading).expanded) > UNIX_CRON_LEN else 60
+        if slot_ts <= reading_ts + tolerance and reading_ts - slot_ts < max(precision, tolerance):
+            matched = True
+
+    if end is not None and reading_ts > _loc_timestamp(end) + tolerance:
+        fail("any", end, reason="the reading lies after the supplied date range")
+
+    occurrence = exact if matched else None
+    slot = occurrence
+    if not matched:
+        if previous is not None and _loc_timestamp(previous) <= reading_ts + tolerance:
+            slot = previous
+        else:
+            slot = None
+
+    missed = OccurrenceList([slot]) if (not matched and slot is not None) else OccurrenceList()
+    missed_occurrence = slot if (not matched and slot is not None) else None
+    bounded = end is not None
+    bound = end if end is not None else _loc_add_years(reading, max_years)
+
+    if occurrence is None and previous is None and following is None:
+        fail("any", reading, reason="the schedule has no occurrence in the bounded window")
+
+    distance = None
+    skipped = OccurrenceList()
+    if anchor is not None and slot is not None:
+        anchor_ts = _loc_timestamp(anchor)
+        slot_ts = _loc_timestamp(slot)
+        if slot_ts >= anchor_ts - tolerance:
+            scanned = scan_forward(anchor, slot, include_origin=False)
+            distance = len(scanned)
+            skipped = OccurrenceList(scanned[:-1])
+        else:
+            scanned = scan_backward(anchor, slot, include_origin=False)
+            distance = -len(scanned)
+            skipped = OccurrenceList(scanned[:-1])
+
+    index = None
+    if start is not None and slot is not None:
+        start_ts = _loc_timestamp(start)
+        slot_ts = _loc_timestamp(slot)
+        if slot_ts >= start_ts - tolerance:
+            index = len(scan_forward(start, slot, include_origin=True))
+        else:
+            index = -len(scan_backward(start, slot, include_origin=True))
+    elif distance is not None:
+        index = distance
+
+    deep = None
+    batch = None
+    if index is not None:
+        if index >= 1:
+            deep = index % every == 0
+            if start is not None:
+                batch = (index - 1) // every + 1
+            elif distance is not None and distance >= 0:
+                batch = distance // every + 1
+            else:
+                batch = (index - 1) // every + 1
+        elif index == 0:
+            deep = bool(anchor_is_deep)
+            batch = 1 if anchor_is_deep else 0
+        else:
+            deep = False
+    elif distance is not None and distance >= 0:
+        deep = bool(anchor_is_deep and distance % every == 0)
+        batch = distance // every + 1
+
+    return CronOccurrence(
+        expression=expression,
+        reading=reading,
+        anchor=anchor,
+        occurrence=occurrence,
+        matched=matched,
+        slot=slot,
+        previous=previous,
+        next=following,
+        missed=missed,
+        missed_occurrence=missed_occurrence,
+        skipped=skipped,
+        index=index,
+        distance=distance,
+        deep=deep,
+        batch=batch,
+        deep_batch=batch if deep else None,
+        every=every,
+        bound=bound,
+        bounded=bounded or bound_hit[0] is not None,
+        resolved=bound_hit[0] is None,
+        complete=bound_hit[0] is None,
+    )
+
+
+def count_occurrences(expression, start, end=_LOCATE_UNSET, **kwargs):
+    """Count cron occurrences in ``(start, end]`` by default.
+
+    Pass ``include_start=True`` or ``include_end=False`` for the other common
+    interval conventions.  All schedule and boundary options accepted by
+    :func:`locate` are forwarded.
+    """
+
+    instance = expression if isinstance(expression, croniter) else None
+    if instance is not None:
+        expression = instance._expr_format
+    if end is _LOCATE_UNSET:
+        end = kwargs.pop("stop", None) or kwargs.pop("to_datetime", None)
+    if isinstance(end, str) and not isinstance(expression, str):
+        expression, start, end = end, expression, start
+    elif isinstance(start, str) and not isinstance(expression, str):
+        expression, start = start, expression
+    include_start = _loc_pop(kwargs, "include_start", "inclusive_start", default=False)
+    include_end = _loc_pop(kwargs, "include_end", "inclusive_end", default=True)
+    inclusive = _loc_pop(kwargs, "inclusive", "closed", default=None)
+    if inclusive is not None:
+        include_start = bool(inclusive)
+        include_end = bool(inclusive)
+    tz = _loc_pop(kwargs, "tz", "timezone", "schedule_tz", "local_tz", "tzinfo")
+    input_tz = _loc_pop(kwargs, "input_tz", "reading_tz", "source_tz", "utc_tz")
+    tz = _loc_coerce_tz(tz)
+    input_tz = _loc_coerce_tz(input_tz)
+    if tz is None and instance is not None and instance.tzinfo is not None:
+        tz = instance.tzinfo
+    start_dt = _loc_normalize_local(start, tz)
+    end_dt = _loc_normalize_local(end, tz)
+    if start_dt is None or end_dt is None:
+        raise TypeError("count_occurrences() needs both start and end datetimes")
+
+    report = locate(
+        expression,
+        end_dt,
+        tz=tz,
+        input_tz=input_tz,
+        start=start_dt,
+        **kwargs,
+    )
+    if report.index is None:
+        return 0
+    count = report.index
+    if not include_start:
+        start_report = locate(
+            expression,
+            start_dt,
+            tz=tz,
+            input_tz=input_tz,
+            **kwargs,
+        )
+        if start_report.matched:
+            count -= 1
+    if not include_end and report.matched:
+        count -= 1
+    return max(count, 0)
+
+
+croniter.locate = locate
+croniter.locate_occurrence = locate
+croniter.find_occurrence = locate
+croniter.get_occurrence = locate
+croniter.occurrence = locate
+croniter.resolve = locate
+croniter.resolve_occurrence = locate
+croniter.lookup = locate
+croniter.lookup_occurrence = locate
+croniter.identify = locate
+croniter.occurrence_info = locate
+croniter.get_occurrence_info = locate
+croniter.locate_position = locate
+croniter.find_position = locate
+croniter.count_occurrences = count_occurrences
+croniter.count_between = count_occurrences
+croniter.count = count_occurrences
+
+locate_occurrence = locate
+find_occurrence = locate
+get_occurrence = locate
+occurrence = locate
+resolve = locate
+resolve_occurrence = locate
+lookup = locate
+lookup_occurrence = locate
+identify = locate
+occurrence_info = locate
+get_occurrence_info = locate
+locate_position = locate
+find_position = locate
+count_between = count_occurrences
+count = count_occurrences
+
+
+def occurrence_index(expression, when=_LOCATE_UNSET, **kwargs):
+    """Return only the resolved occurrence ordinal from :func:`locate`."""
+
+    return locate(expression, when, **kwargs).index
+
+
+def get_occurrence_index(expression, when=_LOCATE_UNSET, **kwargs):
+    return occurrence_index(expression, when, **kwargs)
+
+
+def get_index(expression, when=_LOCATE_UNSET, **kwargs):
+    return occurrence_index(expression, when, **kwargs)
+
+
+croniter.get_occurrence_index = get_occurrence_index
+croniter.occurrence_index = occurrence_index
+croniter.get_index = get_index
+
+
+def get_batch(expression, when=_LOCATE_UNSET, **kwargs):
+    """Return only the resolved batch number from :func:`locate`."""
+
+    return locate(expression, when, **kwargs).batch
+
+
+croniter.get_batch = get_batch
+
+
+def find_missed(expression, when=_LOCATE_UNSET, **kwargs):
+    """Return the missed occurrences reported by :func:`locate`."""
+
+    return locate(expression, when, **kwargs).missed
+
+
+def get_missed(expression, when=_LOCATE_UNSET, **kwargs):
+    return find_missed(expression, when, **kwargs)
+
+
+croniter.find_missed = find_missed
+croniter.get_missed = get_missed
 
 
 class HashExpander:

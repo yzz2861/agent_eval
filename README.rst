@@ -412,6 +412,28 @@ Test for a match_range with (>=2.0.3)::
 
 The ``precision_in_seconds`` parameter is also available on ``match_range``.
 
+Locating a stored reading
+=========================
+``locate`` resolves a timestamp back to its schedule occurrence without moving
+an existing iterator's cursor (>=7.0.1)::
+
+    >>> from datetime import datetime, timezone
+    >>> from zoneinfo import ZoneInfo
+    >>> tz = ZoneInfo("Europe/Berlin")
+    >>> previous = datetime(2025, 10, 25, 2, 30, tzinfo=tz)
+    >>> reading = datetime(2025, 10, 26, 1, 30, tzinfo=timezone.utc)
+    >>> located = croniter.locate("30 2 * * *", reading, tz=tz, previous=previous)
+    >>> located.occurrence.isoformat(), located.distance
+    ('2025-10-26T02:30:00+01:00', 2)
+
+The report also carries ``previous``, ``next``, ``missed``, ``skipped``,
+``index``, and optional ``deep``/``batch`` markers controlled by ``every=``.
+Pass ``start=`` for an absolute occurrence index or ``max_years_between_matches``/
+``end=`` to bound a sparse search; an unresolvable lookup raises
+``CroniterLookupBoundError`` with its ``upper_bound``.  DST folds that repeat the
+same wall clock are separate occurrences because comparisons use their UTC
+instants.  ``count_occurrences`` counts matches in an interval.
+
 Gaps between date matches
 =========================
 For performance reasons, croniter limits the amount of CPU cycles spent attempting to find the next match.
