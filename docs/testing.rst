@@ -239,6 +239,13 @@ session once the block ends.
         response = client.get("/users/me")
         assert response.json["username"] == "flask"
 
+When login and business functionality are served by separate applications,
+create one test client for each application. Each client keeps its own cookie
+jar, so session cookies with the same name remain associated with their host.
+Step between the clients to simulate redirects manually, including redirects
+across hosts. Use ``session_transaction`` with the appropriate ``base_url`` to
+inspect or set each application's session independently.
+
 
 .. _testing-cli:
 

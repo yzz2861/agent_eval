@@ -5,9 +5,12 @@ import pytest
 
 import flask
 from flask import appcontext_popped
+from flask import redirect
+from flask import session
 from flask.cli import ScriptInfo
 from flask.globals import _cv_app
 from flask.json import jsonify
+from flask.sessions import SecureCookieSessionInterface
 from flask.testing import EnvironBuilder
 from flask.testing import FlaskCliRunner
 
@@ -209,6 +212,148 @@ def test_session_transaction_needs_cookies(app):
     with pytest.raises(TypeError, match="Cookies are disabled."):
         with c.session_transaction():
             pass
+
+
+def test_separate_clients_keep_same_named_session_cookies():
+    auth_app = flask.Flask("auth")
+    auth_app.config.update(TESTING=True, SECRET_KEY="auth key")
+    business_app = flask.Flask("business")
+    business_app.config.update(TESTING=True, SECRET_KEY="business key")
+
+    @auth_app.post("/login")
+    def login():
+        session["user"] = "finance"
+        return ""
+
+    @business_app.get("/dashboard")
+    def dashboard():
+        session["tenant"] = "finance"
+        return flask.request.host
+
+    auth_client = auth_app.test_client()
+    business_client = business_app.test_client()
+
+    with auth_client, business_client:
+        response = auth_client.post("/login", base_url="http://auth.example")
+        assert response.status_code == 200
+        assert session["user"] == "finance"
+
+        response = business_client.get("/dashboard", base_url="http://business.example")
+        assert response.status_code == 200
+        assert response.text == "business.example"
+        assert "Cookie" not in response.request.headers
+        assert session["tenant"] == "finance"
+
+    with auth_client.session_transaction(
+        base_url="http://auth.example"
+    ) as auth_session:
+        assert auth_session == {"user": "finance"}
+
+    with business_client.session_transaction(
+        base_url="http://business.example"
+    ) as business_session:
+        assert business_session == {"tenant": "finance"}
+
+    assert auth_client.get_cookie("session", "auth.example").domain == "auth.example"
+    assert (
+        business_client.get_cookie("session", "business.example").domain
+        == "business.example"
+    )
+
+
+def test_separate_clients_step_through_cross_host_redirect():
+    auth_app = flask.Flask("auth")
+    auth_app.config.update(TESTING=True, SECRET_KEY="auth key")
+    business_app = flask.Flask("business")
+    business_app.config.update(TESTING=True, SECRET_KEY="business key")
+
+    @auth_app.post("/login")
+    def login():
+        session["user"] = "finance"
+        return redirect("http://business.example/dashboard")
+
+    @business_app.get("/dashboard")
+    def dashboard():
+        session["return_url"] = flask.request.host_url
+        return redirect("http://auth.example/complete")
+
+    @auth_app.get("/complete")
+    def complete():
+        return session["user"]
+
+    auth_client = auth_app.test_client()
+    business_client = business_app.test_client()
+
+    response = auth_client.post("/login", base_url="http://auth.example")
+    assert response.status_code == 303
+    assert response.location == "http://business.example/dashboard"
+
+    response = business_client.get(
+        response.location, base_url="http://business.example"
+    )
+    assert response.status_code == 303
+    assert response.location == "http://auth.example/complete"
+
+    response = auth_client.get(
+        response.location, base_url="http://auth.example"
+    )
+    assert response.status_code == 200
+    assert response.text == "finance"
+
+    with auth_client.session_transaction(
+        base_url="http://auth.example"
+    ) as auth_session:
+        assert auth_session == {"user": "finance"}
+
+    with business_client.session_transaction(
+        base_url="http://business.example"
+    ) as business_session:
+        assert business_session == {
+            "return_url": "http://business.example/"
+        }
+
+
+def test_failed_session_write_does_not_block_other_client():
+    class FailingSessionInterface(SecureCookieSessionInterface):
+        def save_session(self, app, sess, response):
+            raise RuntimeError("session write failed")
+
+    auth_app = flask.Flask("auth")
+    auth_app.config.update(TESTING=True, SECRET_KEY="auth key")
+    auth_app.session_interface = FailingSessionInterface()
+    business_app = flask.Flask("business")
+    business_app.config.update(TESTING=True, SECRET_KEY="business key")
+
+    @auth_app.post("/login")
+    def login():
+        session["user"] = "finance"
+        return ""
+
+    @business_app.get("/dashboard")
+    def dashboard():
+        session["user"] = "business"
+        return ""
+
+    auth_client = auth_app.test_client()
+    business_client = business_app.test_client()
+
+    with pytest.raises(RuntimeError, match="session write failed"):
+        with auth_client:
+            auth_client.post("/login", base_url="http://auth.example")
+
+    assert _cv_app.get(None) is None
+
+    response = business_client.get(
+        "/dashboard", base_url="http://business.example"
+    )
+    assert response.status_code == 200
+
+    with business_client.session_transaction(
+        base_url="http://business.example"
+    ) as business_session:
+        assert business_session == {"user": "business"}
+
+    assert auth_client.get_cookie("session", "auth.example") is None
 
 
 def test_test_client_context_binding(app, client):
