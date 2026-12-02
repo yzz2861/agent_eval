@@ -23,6 +23,7 @@ PathLike = Union[str, "os.PathLike[str]"]
 class NotModifiedResponse(Response):
     NOT_MODIFIED_HEADERS = (
         "cache-control",
+        "content-language",
         "content-location",
         "date",
         "etag",
@@ -185,12 +186,11 @@ class StaticFiles:
         scope: Scope,
         status_code: int = 200,
     ) -> Response:
-        request_headers = Headers(scope=scope)
-
-        response = FileResponse(full_path, status_code=status_code, stat_result=stat_result)
-        if self.is_not_modified(response.headers, request_headers):
-            return NotModifiedResponse(response.headers)
-        return response
+        # Conditional matching is intentionally deferred to the response
+        # commit point.  A transform such as compression may select a different
+        # representation (and therefore a different validator) before the first
+        # ASGI message is sent.
+        return FileResponse(full_path, status_code=status_code, stat_result=stat_result)
 
     async def check_config(self) -> None:
         """

@@ -6,6 +6,7 @@ from typing import NoReturn
 import anyio.lowlevel
 import anyio.to_thread
 
+from starlette._commit import ResponseCommit, derive_variant_etag, get_response_commit
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -98,10 +99,37 @@ class IdentityResponder:
         self.content_encoding_set = False
         self.content_type_is_excluded = False
         self.partial_response = False
+        self.commit: ResponseCommit | None = None
+        self._initial_message_sent = False
+        self._body_suppressed = False
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         self.send = send
-        await self.app(scope, receive, self.send_with_compression)
+        self.commit = get_response_commit(scope)
+        with self.commit.defer():
+            await self.app(scope, receive, self.send_with_compression)
+
+    async def _send_initial_message(self) -> None:
+        if self._initial_message_sent:
+            return
+        if self.commit is not None:
+            self.initial_message = await self.commit.commit(self.initial_message)
+        self._initial_message_sent = True
+        await self.send(self.initial_message)
+        if self.commit is not None and self.commit.not_modified:
+            self._body_suppressed = True
+            if not self.commit.body_finished:
+                await self.send({"type": "http.response.body", "body": b"", "more_body": False})
+                self.commit.body_finished = True
+
+    def _configure_representation(self, headers: MutableHeaders, body: bytes, original_body: bytes) -> None:
+        headers.add_vary_header("Accept-Encoding")
+        content_encoding = getattr(self, "content_encoding", "")
+        if body != original_body and content_encoding:
+            headers["Content-Encoding"] = content_encoding
+            etag = headers.get("etag")
+            if etag is not None:
+                headers["etag"] = derive_variant_etag(etag, content_encoding)
 
     async def send_with_compression(self, message: Message) -> None:
         message_type = message["type"]
@@ -119,50 +147,59 @@ class IdentityResponder:
                 media_types.add("application/grpc")
             self.content_type_is_excluded = not media_types.isdisjoint(self.exclude_content_types)
             if self.content_encoding_set or self.partial_response or self.content_type_is_excluded:
-                await self.send(self.initial_message)
+                await self._send_initial_message()
         elif message_type in ("http.response.body", "http.response.pathsend") and (
             self.content_encoding_set or self.partial_response or self.content_type_is_excluded
         ):
-            await self.send(message)
+            if not self._body_suppressed:
+                await self.send(message)
         elif message_type == "http.response.body" and not self.started:
             self.started = True
+            if self._body_suppressed:
+                return
             body = message.get("body", b"")
             more_body = message.get("more_body", False)
             if len(body) < self.minimum_size and not more_body:
                 # Don't apply compression to small outgoing responses.
-                await self.send(self.initial_message)
+                await self._send_initial_message()
+                if self._body_suppressed:
+                    return
                 await self.send(message)
             elif not more_body:
                 # Standard response.
                 body = await self.apply_compression(body, more_body=False)
 
                 headers = MutableHeaders(raw=self.initial_message["headers"])
-                headers.add_vary_header("Accept-Encoding")
+                self._configure_representation(headers, body, message["body"])
                 if body != message["body"]:
-                    headers["Content-Encoding"] = self.content_encoding
                     if self.initial_message.get("trailers", False):
                         del headers["Content-Length"]
                     else:
                         headers["Content-Length"] = str(len(body))
                     message["body"] = body
 
-                await self.send(self.initial_message)
+                await self._send_initial_message()
+                if self._body_suppressed:
+                    return
                 await self.send(message)
             else:
                 # Initial body in streaming response.
                 body = await self.apply_compression(body, more_body=True)
 
                 headers = MutableHeaders(raw=self.initial_message["headers"])
-                headers.add_vary_header("Accept-Encoding")
+                self._configure_representation(headers, body, message["body"])
                 if body != message["body"]:
-                    headers["Content-Encoding"] = self.content_encoding
                     del headers["Content-Length"]
                     message["body"] = body
 
-                await self.send(self.initial_message)
+                await self._send_initial_message()
+                if self._body_suppressed:
+                    return
                 await self.send(message)
         elif message_type == "http.response.body":
             # Remaining body in streaming response.
+            if self._body_suppressed:
+                return
             body = message.get("body", b"")
             more_body = message.get("more_body", False)
 
@@ -173,8 +210,9 @@ class IdentityResponder:
             await self.send(message)
         elif message_type == "http.response.pathsend":  # pragma: no branch
             # Don't apply GZip to pathsend responses
-            await self.send(self.initial_message)
-            await self.send(message)
+            await self._send_initial_message()
+            if not self._body_suppressed:
+                await self.send(message)
 
     async def apply_compression(self, body: bytes, *, more_body: bool) -> bytes:
         """Apply compression on the response body.

@@ -68,6 +68,47 @@ For cross-site requests, use `samesite="none"`.
     Browsers reject the expiration header if it includes `Partitioned` without `Secure`.
 
 
+#### Response Commit Transforms
+
+Conditional requests must be evaluated against the representation that is
+actually sent, not an earlier source representation. Response transforms
+register on the request's response commit channel before the application runs,
+then finalize the entity tag and `Vary` headers immediately before the first
+ASGI message is sent. Conditional matching is only performed when the final
+response has a stable entity tag.
+
+Transform callbacks receive mutable headers and may derive a representation
+validator from the source entity tag. Registering a transform on the scope's
+commit channel keeps the source response unchanged until all layers, such as
+localization and compression, have made their decision.
+
+```python
+from starlette.commit import derive_variant_etag, get_response_commit
+
+
+class LocalizationMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        commit = get_response_commit(scope)
+
+        def localize(headers):
+            language = headers.get("content-language", "en")
+            etag = headers.get("etag")
+            if etag is not None:
+                headers["etag"] = derive_variant_etag(etag, language)
+            commit.add_vary("Accept-Language")
+
+        commit.register(localize)
+        await self.app(scope, receive, send)
+```
+
+The same API is available from `starlette.responses`, and responses can register
+transforms directly with `response.register_transform(...)`, `response.set_etag(...)`,
+and `response.add_vary(...)`.
+
+
 ### HTMLResponse
 
 Takes some text or bytes and returns an HTML response.

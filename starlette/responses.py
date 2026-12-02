@@ -19,6 +19,20 @@ from urllib.parse import quote
 import anyio
 import anyio.to_thread
 
+from starlette._commit import (
+    RESPONSE_COMMIT_SCOPE_KEY as RESPONSE_COMMIT_SCOPE_KEY,
+    CommitChannel as CommitChannel,
+    ResponseCommit as ResponseCommit,
+    ResponseCommitChannel as ResponseCommitChannel,
+    ResponseMetadata as ResponseMetadata,
+    ResponseTransform as ResponseTransform,
+    close_async_iterator as close_async_iterator,
+    derive_variant_etag as derive_variant_etag,
+    get_commit_channel as get_commit_channel,
+    get_response_commit as get_response_commit,
+    register_response_transform as register_response_transform,
+    variant_etag as variant_etag,
+)
 from starlette._utils import create_collapsing_task_group
 from starlette.background import BackgroundTask
 from starlette.concurrency import iterate_in_threadpool
@@ -43,8 +57,56 @@ class Response:
         if media_type is not None:
             self.media_type = media_type
         self.background = background
+        self._response_transforms: list[ResponseTransform] = []
+        self._response_vary: list[str] = []
+        self._response_etag: str | None = None
+        self._response_etag_stable: bool | None = None
         self.body = self.render(content)
         self.init_headers(headers)
+
+    def register_transform(self, transform: ResponseTransform) -> ResponseTransform:
+        """Register a transform that finalizes this response before it is committed."""
+        self._response_transforms.append(transform)
+        return transform
+
+    add_transform = register_transform
+
+    def set_etag(self, etag: str | None, *, stable: bool | None = None) -> None:
+        """Set the validator sent with this response."""
+        self._response_etag = etag
+        self._response_etag_stable = stable
+        if etag is None:
+            if "etag" in self.headers:
+                del self.headers["etag"]
+        else:
+            self.headers["etag"] = etag
+
+    def add_vary(self, *values: str) -> None:
+        """Add one or more values to the response's ``Vary`` header."""
+        for value in values:
+            for item in value.split(","):
+                item = item.strip()
+                if item and item.lower() not in {existing.lower() for existing in self._response_vary}:
+                    self._response_vary.append(item)
+                    self.headers.add_vary_header(item)
+
+    add_vary_header = add_vary
+
+    def _response_commit(self, scope: Scope) -> ResponseCommit:
+        commit = get_response_commit(scope)
+        for transform in getattr(self, "_response_transforms", ()):
+            commit.register(transform)
+        commit.add_vary(*getattr(self, "_response_vary", ()))
+        etag = getattr(self, "_response_etag", None)
+        etag_stable = getattr(self, "_response_etag_stable", None)
+        if etag is not None or etag_stable is False:
+            commit.set_etag(etag, stable=etag_stable)
+        return commit
+
+    async def _finish_not_modified(self, send: Send, commit: ResponseCommit) -> None:
+        if not commit.body_finished:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            commit.body_finished = True
 
     def render(self, content: Any) -> bytes | memoryview:
         if content is None:
@@ -168,8 +230,17 @@ class Response:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
             send = self._wrap_websocket_denial_send(send)
-        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
-        await send({"type": "http.response.body", "body": self.body})
+        commit = self._response_commit(scope)
+        start = await commit.prepare_start(
+            {"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers}
+        )
+        await send(start)
+        if commit.not_modified:
+            await self._finish_not_modified(send, commit)
+        else:
+            await send({"type": "http.response.body", "body": self.body})
+
+        await commit.aclose()
 
         if self.background is not None:
             await self.background()
@@ -242,6 +313,11 @@ class StreamingResponse(Response):
         self.status_code = status_code
         self.media_type = self.media_type if media_type is None else media_type
         self.background = background
+        self._response_transforms = []
+        self._response_vary = []
+        self._response_etag = None
+        self._response_etag_stable = None
+        self._streaming_commit: ResponseCommit | None = None
         self.init_headers(headers)
 
     async def listen_for_disconnect(self, receive: Receive) -> None:
@@ -251,17 +327,37 @@ class StreamingResponse(Response):
                 break
 
     async def stream_response(self, send: Send) -> None:
-        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
-        async for chunk in self.body_iterator:
-            if isinstance(chunk, memoryview):
-                chunk = chunk.cast("B") if chunk.c_contiguous else chunk.tobytes()
-            elif not isinstance(chunk, bytes):
-                chunk = chunk.encode(self.charset)
-            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        commit = self._streaming_commit
+        assert commit is not None
+        iterator = self.body_iterator.__aiter__()
+        try:
+            start = await commit.prepare_start(
+                {"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers}
+            )
+            await send(start)
+            if commit.not_modified:
+                await self._finish_not_modified(send, commit)
+                return
 
-        await send({"type": "http.response.body", "body": b"", "more_body": False})
+            async for chunk in iterator:
+                if isinstance(chunk, memoryview):
+                    chunk = chunk.cast("B") if chunk.c_contiguous else chunk.tobytes()
+                elif not isinstance(chunk, bytes):
+                    chunk = chunk.encode(self.charset)
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                if commit.not_modified:
+                    break
+        finally:
+            await close_async_iterator(iterator)
+            await commit.aclose()
+
+        if commit.not_modified:
+            await self._finish_not_modified(send, commit)
+        else:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self._streaming_commit = self._response_commit(scope)
         if scope["type"] == "websocket":
             send = self._wrap_websocket_denial_send(send)
             await self.stream_response(send)
@@ -347,6 +443,7 @@ class FileResponse(Response):
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope["type"]
+        commit = self._response_commit(scope)
         send_header_only = scope_type == "http" and scope["method"].upper() == "HEAD"
         send_pathsend = scope_type == "http" and "http.response.pathsend" in scope.get("extensions", {})
         if scope_type == "websocket":
@@ -375,7 +472,7 @@ class FileResponse(Response):
             or (scope_type == "http" and scope["method"].upper() not in ("GET", "HEAD"))
             or (http_if_range is not None and not self._should_use_range(http_if_range))
         ):
-            send_file = partial(self._handle_simple, send, send_header_only, send_pathsend)
+            send_file = partial(self._handle_simple, send, send_header_only, send_pathsend, commit)
         else:
             try:
                 ranges = self._parse_range_header(http_range, stat_result.st_size)
@@ -386,13 +483,17 @@ class FileResponse(Response):
                 return await response(scope, receive, send)
 
             if len(ranges) == 0:
-                send_file = partial(self._handle_simple, send, send_header_only, send_pathsend)
+                send_file = partial(self._handle_simple, send, send_header_only, send_pathsend, commit)
             elif len(ranges) == 1:
                 start, end = ranges[0]
-                send_file = partial(self._handle_single_range, send, start, end, stat_result.st_size, send_header_only)
+                send_file = partial(
+                    self._handle_single_range, send, start, end, stat_result.st_size, send_header_only, commit
+                )
                 send_pathsend = False
             else:
-                send_file = partial(self._handle_multiple_ranges, send, ranges, stat_result.st_size, send_header_only)
+                send_file = partial(
+                    self._handle_multiple_ranges, send, ranges, stat_result.st_size, send_header_only, commit
+                )
                 send_pathsend = False
 
         spec_version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
@@ -411,6 +512,7 @@ class FileResponse(Response):
                         task_group.cancel_scope.cancel()
                         break
 
+        await commit.aclose()
         if self.background is not None:
             await self.background()
 
@@ -425,8 +527,19 @@ class FileResponse(Response):
             with anyio.CancelScope(shield=True):
                 await file.aclose()
 
-    async def _handle_simple(self, send: Send, send_header_only: bool, send_pathsend: bool) -> None:
-        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+    async def _send_start(
+        self, send: Send, status_code: int, headers: list[tuple[bytes, bytes]], commit: ResponseCommit
+    ) -> None:
+        message = await commit.prepare_start({"type": "http.response.start", "status": status_code, "headers": headers})
+        await send(message)
+
+    async def _handle_simple(
+        self, send: Send, send_header_only: bool, send_pathsend: bool, commit: ResponseCommit
+    ) -> None:
+        await self._send_start(send, self.status_code, self.raw_headers, commit)
+        if commit.not_modified:
+            await self._finish_not_modified(send, commit)
+            return
         if send_header_only:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         elif send_pathsend:
@@ -438,14 +551,27 @@ class FileResponse(Response):
                     chunk = await file.read(self.chunk_size)
                     more_body = len(chunk) == self.chunk_size
                     await send({"type": "http.response.body", "body": chunk, "more_body": more_body})
+                    if commit.not_modified:
+                        break
+                if commit.not_modified:
+                    await self._finish_not_modified(send, commit)
 
     async def _handle_single_range(
-        self, send: Send, start: int, end: int, file_size: int, send_header_only: bool
+        self,
+        send: Send,
+        start: int,
+        end: int,
+        file_size: int,
+        send_header_only: bool,
+        commit: ResponseCommit,
     ) -> None:
         headers = MutableHeaders(raw=list(self.raw_headers))
         headers["content-range"] = f"bytes {start}-{end - 1}/{file_size}"
         headers["content-length"] = str(end - start)
-        await send({"type": "http.response.start", "status": 206, "headers": headers.raw})
+        await self._send_start(send, 206, headers.raw, commit)
+        if commit.not_modified:
+            await self._finish_not_modified(send, commit)
+            return
         if send_header_only:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         else:
@@ -464,6 +590,7 @@ class FileResponse(Response):
         ranges: list[tuple[int, int]],
         file_size: int,
         send_header_only: bool,
+        commit: ResponseCommit,
     ) -> None:
         # In firefox and chrome, they use boundary with 95-96 bits entropy (that's roughly 13 bytes).
         boundary = token_hex(13)
@@ -473,7 +600,10 @@ class FileResponse(Response):
         headers = MutableHeaders(raw=list(self.raw_headers))
         headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
         headers["content-length"] = str(content_length)
-        await send({"type": "http.response.start", "status": 206, "headers": headers.raw})
+        await self._send_start(send, 206, headers.raw, commit)
+        if commit.not_modified:
+            await self._finish_not_modified(send, commit)
+            return
         if send_header_only:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         else:
