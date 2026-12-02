@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import AsyncIterable
+from collections.abc import Iterable
 import io
 
 from falcon._typing import DeserializeSync
@@ -86,6 +88,60 @@ class BaseHandler(metaclass=abc.ABCMeta):
         """
         return self.serialize(media, content_type)
 
+    def serialize_stream(self, media: object, content_type: str) -> Iterable[bytes]:
+        """Serialize media into a stream of byte chunks for WSGI responses.
+
+        Override this optional method to declare that the handler supports
+        streaming response output. The framework calls it while preparing
+        the response and pulls the first chunk before the WSGI
+        start_response call commits the status and headers. If producing
+        the first sample or chunk raises, the exception is routed through
+        Falcon's regular error handling, so the client receives the standard
+        error structure.
+
+        Once the first chunk has been produced and the response headers have
+        been committed, a later exception terminates iteration; the client
+        observes a truncated body and is responsible for detecting the
+        incomplete stream. The returned iterable may implement close() to
+        release precomputed resources; the WSGI server and Falcon's test
+        harness invoke it when iteration is exhausted, fails, or is abandoned.
+
+        The default implementation raises NotImplementedError; handlers that
+        only support buffered serialization need not override this method.
+
+        Args:
+            media (object): A serializable object.
+            content_type (str): Type of response content.
+
+        Returns:
+            Iterable[bytes]: An iterable yielding response body chunks.
+        """
+        raise NotImplementedError()
+
+    async def serialize_async_stream(
+        self, media: object, content_type: str
+    ) -> AsyncIterable[bytes]:
+        """Serialize media into an async byte-chunk stream for ASGI.
+
+        This is the asynchronous counterpart of serialize_stream. The
+        framework primes the first chunk by awaiting __anext__ before sending
+        http.response.start; a failure while producing the first chunk is
+        handled as a regular error response, whereas a failure after a chunk
+        has been sent leaves the client with a truncated body. The returned
+        async iterable may provide aclose() or a coroutine close() to release
+        resources, which the ASGI integration invokes in a finally block.
+
+        The default implementation raises NotImplementedError.
+
+        Args:
+            media (object): A serializable object.
+            content_type (str): Type of response content.
+
+        Returns:
+            AsyncIterable[bytes]: An async iterable yielding body chunks.
+        """
+        raise NotImplementedError()
+
     def deserialize(
         self,
         stream: ReadableIO,
@@ -170,6 +226,25 @@ class BaseHandler(metaclass=abc.ABCMeta):
     consume the whole stream, but the deserialized media object is complete and
     does not involve further streaming.
     """
+
+
+def handler_supports_streaming(handler: BaseHandler, *, asynchronous: bool) -> bool:
+    """Check whether a handler overrides a streaming serialization hook.
+
+    A media handler declares streaming output by overriding
+    serialize_stream for WSGI or serialize_async_stream for ASGI.
+
+    Args:
+        handler: The resolved media handler instance.
+        asynchronous: True to inspect the ASGI hook, False for WSGI.
+
+    Returns:
+        True if the corresponding streaming method is overridden.
+    """
+    method_name = 'serialize_async_stream' if asynchronous else 'serialize_stream'
+    hook = getattr(handler, method_name)
+    base_hook = getattr(BaseHandler, method_name)
+    return getattr(hook, '__func__', hook) is not base_hook
 
 
 class TextBaseHandlerWS(metaclass=abc.ABCMeta):

@@ -276,6 +276,46 @@ See the :ref:`note above<note_json_handler>` for more details.
     See also: :ref:`custom_media_handlers`.
 
 
+
+.. _streaming_media_handlers:
+
+Streaming Media Handlers
+------------------------
+
+A media handler may declare streaming output by overriding
+:meth:`~falcon.media.BaseHandler.serialize_stream` for WSGI or
+:meth:`~falcon.media.BaseHandler.serialize_async_stream` for ASGI. The hook
+returns an iterable (or async iterable) of byte chunks, allowing the framework
+to emit a media response without buffering the whole serialized body.
+
+The framework treats the first pull from the stream as a preparation phase:
+the first chunk is produced and primed before the WSGI start_response call or
+the ASGI http.response.start event commits the status and headers. If the
+encoder fails while producing the first sample or chunk (for example, because
+the first record is invalid), the exception is routed through Falcon regular
+error handling and the client receives the standard error structure, such as a
+JSON 500 response. Once the first chunk has been sent, the response is
+committed; a later exception can no longer change the status or headers and is
+observed by the client as a truncated body that the caller must detect (for
+example, a missing terminal chunk or a parse failure).
+
+The returned stream may implement close for WSGI or aclose / a coroutine close
+for ASGI to release precomputed resources. Falcon calls the close hook from the
+response iteration finally block, and WSGI servers additionally call close on
+the returned iterable per :pep:`3333`. A stream that yields no chunks is
+finalized as an empty body: Content-Length 0 on WSGI and a terminal empty
+http.response.body event on ASGI.
+
+The runnable recipe below encodes device inspection records as JSON Lines
+chunks and records the actual WSGI and ASGI send events for the two failure
+points (generator raises before the first chunk, or after yielding one chunk):
+
+.. literalinclude:: ../../examples/recipes/streaming_media_handler.py
+    :language: python
+    :start-after: # -- streaming-handler-snippet --
+    :end-before: # -- evidence-recorders --
+
+
 Handlers Mapping
 ----------------
 

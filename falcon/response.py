@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Mapping
 from datetime import datetime
 from datetime import timezone
@@ -38,6 +39,7 @@ from falcon.constants import _DEFAULT_STATIC_MEDIA_TYPES
 from falcon.constants import DEFAULT_MEDIA_TYPE
 from falcon.errors import HeaderNotSupported
 from falcon.media import Handlers
+from falcon.media.base import handler_supports_streaming
 from falcon.response_helpers import _format_content_disposition
 from falcon.response_helpers import _format_etag_header
 from falcon.response_helpers import _format_header_value_list
@@ -61,6 +63,44 @@ if TYPE_CHECKING:
 
 _RESERVED_CROSSORIGIN_VALUES = frozenset({'anonymous', 'use-credentials'})
 _RESERVED_SAMESITE_VALUES = frozenset({'lax', 'strict', 'none'})
+
+
+class _PrimedSyncStream:
+    """WSGI body iterator replaying a pre-fetched first media chunk.
+
+    The first chunk is pulled while the response is being prepared, before
+    the WSGI start_response call commits the status and headers. Replaying
+    the primed chunk preserves chunk boundaries while subsequent chunks are
+    read from the media handler's stream.
+    """
+
+    __slots__ = ('_iterator', '_head')
+
+    def __init__(self, iterator: Iterator[bytes], head: bytes) -> None:
+        self._iterator = iterator
+        self._head: bytes | None = head
+
+    def __iter__(self) -> _PrimedSyncStream:
+        return self
+
+    def __next__(self) -> bytes:
+        head = self._head
+        if head is not None:
+            self._head = None
+            return head
+
+        return next(self._iterator)
+
+    def close(self) -> None:
+        """Release the underlying media stream when the server closes us."""
+        _close_sync_media_iterator(self._iterator)
+
+
+def _close_sync_media_iterator(iterator: Any) -> None:
+    """Close a sync media stream iterator when it exposes close()."""
+    close = getattr(iterator, 'close', None)
+    if callable(close):
+        close()
 
 
 class Response:
@@ -311,6 +351,50 @@ class Response:
                 data = text  # type: ignore[assignment]
 
         return data
+
+    def _prepare_media_stream(
+        self,
+    ) -> tuple[Iterable[bytes], int | None] | None:
+        """Prepare a streaming media response for the WSGI transport.
+
+        When the resolved media handler overrides serialize_stream, invoke
+        it and pull the first chunk as the preparation phase. The primed
+        chunk is replayed by a closeable wrapper, so an error raised while
+        producing the first sample propagates before start_response and is
+        handled by the app regular error machinery. An empty stream is
+        finalized as an empty body with a zero length.
+
+        Returns:
+            A tuple of body iterable and optional content length for a
+            streaming response, or None when the regular render_body path
+            should be used.
+        """
+        if self.text is not None or self._data is not None or self._media is None:
+            return None
+
+        if not self.content_type:
+            self.content_type = self.options.default_media_type
+
+        handler, _, _ = self.options.media_handlers._resolve(
+            self.content_type, self.options.default_media_type
+        )
+
+        if not handler_supports_streaming(handler, asynchronous=False):
+            return None
+
+        stream = handler.serialize_stream(self._media, self.content_type)
+        iterator = iter(stream)
+
+        try:
+            first_chunk = next(iterator)
+        except StopIteration:
+            _close_sync_media_iterator(iterator)
+            return [], 0
+        except Exception:
+            _close_sync_media_iterator(iterator)
+            raise
+
+        return _PrimedSyncStream(iterator, first_chunk), None
 
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__}: {self.status}>'

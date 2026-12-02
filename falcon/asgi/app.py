@@ -616,25 +616,35 @@ class App(falcon.app.App[_ReqT, _RespT]):
                     data = resp._data
 
                     if data is None and resp._media is not None:
-                        # NOTE(kgriffs): We use a special _UNSET singleton since
-                        #   None is ambiguous (the media handler might return None).
-                        if resp._media_rendered is _UNSET:
-                            opt = resp.options
-                            if not resp.content_type:
-                                resp.content_type = opt.default_media_type
-
-                            handler, serialize_sync, _ = opt.media_handlers._resolve(
-                                resp.content_type, opt.default_media_type
-                            )
-
-                            if serialize_sync:
-                                resp._media_rendered = serialize_sync(resp._media)
+                        prepared_stream = await resp._prepare_media_stream()
+                        if prepared_stream is not None:
+                            prepared_body, _prepared_length = prepared_stream
+                            if isinstance(prepared_body, bytes):
+                                data = prepared_body
                             else:
-                                resp._media_rendered = await handler.serialize_async(
-                                    resp._media, resp.content_type
+                                resp.stream = prepared_body
+                                data = None
+                        else:
+                            # NOTE(kgriffs): We use a special _UNSET singleton since
+                            #   None is ambiguous (the media handler might return None).
+                            if resp._media_rendered is _UNSET:
+                                opt = resp.options
+                                handler, serialize_sync, _ = (
+                                    opt.media_handlers._resolve(
+                                        resp.content_type, opt.default_media_type
+                                    )
                                 )
 
-                        data = resp._media_rendered
+                                if serialize_sync:
+                                    resp._media_rendered = serialize_sync(resp._media)
+                                else:
+                                    resp._media_rendered = (
+                                        await handler.serialize_async(
+                                            resp._media, resp.content_type
+                                        )
+                                    )
+
+                            data = resp._media_rendered
                 else:
                     try:
                         # NOTE(kgriffs): Normally we expect text to be a string
@@ -645,13 +655,27 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
             else:
                 # NOTE(vytas): Custom response type.
-                data = await resp.render_body()
+                prepared_stream = await resp._prepare_media_stream()
+                if prepared_stream is not None:
+                    prepared_body, _prepared_length = prepared_stream
+                    if isinstance(prepared_body, bytes):
+                        data = prepared_body
+                    else:
+                        resp.stream = prepared_body
+                        data = None
+                else:
+                    data = await resp.render_body()
 
         except Exception as ex:
             if not await self._handle_exception(req, resp, ex, params):
                 raise
 
             req_succeeded = False
+
+            # Render the composed error response so that a preparation phase
+            # failure before http.response.start is delivered as the regular
+            # error structure (status, headers, and serialized error body).
+            data = await resp.render_body()
 
         try:
             resp_status: int = resp.status_code

@@ -510,11 +510,15 @@ class App(Generic[_ReqT, _RespT]):
             if not self._handle_exception(req, resp, ex, params):
                 raise
 
-            # PERF(vytas): Initialize body & length only here, because
-            #   otherwise these are already set from self._get_body(...).
-            body = []
-            length = 0
             req_succeeded = False
+
+            # NOTE: _handle_exception() composes a regular error response on
+            #   the same resp object, including its serialized body. Re-run
+            #   body preparation so that a failure during the media streaming
+            #   preparation phase (for example an illegal first sample) is
+            #   delivered to the client as the standard error structure rather
+            #   than an empty response.
+            body, length = self._get_body(resp, env.get('wsgi.file_wrapper'))
 
         try:
             resp_status: str = code_to_http_status(resp.status)
@@ -1466,6 +1470,10 @@ class App(Generic[_ReqT, _RespT]):
                 * Otherwise, returns ([], 0)
 
         """
+
+        prepared_stream = resp._prepare_media_stream()
+        if prepared_stream is not None:
+            return prepared_stream
 
         data: bytes | None = resp.render_body()
         if data is not None:

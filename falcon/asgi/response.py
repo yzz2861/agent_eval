@@ -18,9 +18,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
+from inspect import isawaitable
 from inspect import iscoroutine
 from inspect import iscoroutinefunction
 from typing import (
+    Any,
     Callable,
     Literal,
 )
@@ -28,12 +30,57 @@ from typing import (
 from falcon import response
 from falcon._typing import _UNSET
 from falcon._typing import ResponseCallbacks
+from falcon.media.base import handler_supports_streaming
 from falcon.typing import AsyncReadableIO
 from falcon.typing import SSEEmitter
 from falcon.util.misc import _encode_items_to_latin1
 from falcon.util.misc import is_python_func
 
 __all__ = ('Response',)
+
+
+class _PrimedAsyncStream:
+    """ASGI async iterator replaying a pre-fetched first media chunk.
+
+    The first chunk is awaited during response preparation, before the
+    http.response.start event is sent. The primed chunk is replayed first;
+    subsequent chunks are pulled from the media handler's async stream.
+    """
+
+    __slots__ = ('_iterator', '_head')
+
+    def __init__(self, iterator: AsyncIterator[bytes], head: bytes) -> None:
+        self._iterator = iterator
+        self._head: bytes | None = head
+
+    def __aiter__(self) -> _PrimedAsyncStream:
+        return self
+
+    async def __anext__(self) -> bytes:
+        head = self._head
+        if head is not None:
+            self._head = None
+            return head
+
+        return await self._iterator.__anext__()
+
+    async def close(self) -> None:
+        """Release the underlying async media stream in a finally block."""
+        await _close_async_media_iterator(self._iterator)
+
+
+async def _close_async_media_iterator(iterator: Any) -> None:
+    """Close an async media stream via aclose() or a coroutine close()."""
+    aclose = getattr(iterator, 'aclose', None)
+    if callable(aclose):
+        await aclose()
+        return
+
+    close = getattr(iterator, 'close', None)
+    if callable(close):
+        result = close()
+        if isawaitable(result):
+            await result
 
 
 class Response(response.Response):
@@ -230,6 +277,51 @@ class Response(response.Response):
                 data = text  # type: ignore[assignment]
 
         return data
+
+    async def _prepare_media_stream(
+        self,
+    ) -> tuple[AsyncIterator[bytes] | bytes, int | None] | None:
+        """Prepare a streaming media response for the ASGI transport.
+
+        When the resolved media handler overrides serialize_async_stream,
+        invoke it and await the first chunk as the preparation phase. The
+        primed chunk is replayed by a closeable async wrapper, so an error
+        raised while producing the first sample propagates before
+        http.response.start and is handled by the app regular error
+        machinery. An empty stream is returned as an empty byte string so
+        that the buffered empty-body path emits a terminal response event.
+
+        Returns:
+            A tuple of body and optional content length; the body is either
+            a primed async iterator or empty bytes for an empty stream.
+            Returns None when the regular render_body path should be used.
+        """
+        if self.text is not None or self._data is not None or self._media is None:
+            return None
+
+        if not self.content_type:
+            self.content_type = self.options.default_media_type
+
+        handler, _, _ = self.options.media_handlers._resolve(
+            self.content_type, self.options.default_media_type
+        )
+
+        if not handler_supports_streaming(handler, asynchronous=True):
+            return None
+
+        stream = handler.serialize_async_stream(self._media, self.content_type)
+        iterator = stream.__aiter__()
+
+        try:
+            first_chunk = await iterator.__anext__()
+        except StopAsyncIteration:
+            await _close_async_media_iterator(iterator)
+            return b'', 0
+        except Exception:
+            await _close_async_media_iterator(iterator)
+            raise
+
+        return _PrimedAsyncStream(iterator, first_chunk), None
 
     def schedule(self, callback: Callable[[], Awaitable[None]]) -> None:
         """Schedule an async callback to run soon after sending the HTTP response.

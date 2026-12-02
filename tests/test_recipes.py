@@ -327,3 +327,27 @@ class TestMsgspec:
         resp7 = client.simulate_get('/notes')
         assert resp7.status_code == 200
         assert resp7.json == {}
+
+
+class TestStreamingMediaHandlerRecipe:
+    def test_evidence_transcript(self, util, capsys):
+        recipe = util.load_module('examples/recipes/streaming_media_handler.py')
+
+        assert recipe.main() == 0
+        output = capsys.readouterr().out
+
+        assert 'All evidence assertions passed.' in output
+        # Early failure (first sample illegal) is committed as a regular 500.
+        assert (
+            "('start_response', '500 Internal Server Error', "
+            "[('content-type', 'application/json')"
+        ) in output
+        assert (
+            "send {'type': 'http.response.start', 'status': 500, "
+            "'headers': [('content-type', 'application/json')"
+        ) in output
+        # Late failure (one chunk already sent) is a committed 200 truncation.
+        assert '[WSGI] mode=after_one' in output
+        assert '[ASGI] mode=after_one' in output
+        assert "iteration_raised', 'ValueError'" in output
+        assert 'app_raised=ValueError(' in output
