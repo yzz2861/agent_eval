@@ -7,6 +7,10 @@ Changelog
 Features:
 
 - Simplify `get_value` to match actual usage (:pr:`3024`).
+- Add ``pass_sources`` to `pre_load <marshmallow.decorators.pre_load>`.
+  Hooks can record where each processed value originated in the input payload
+  using a `SourceMap <marshmallow.source_map.SourceMap>`, so validation
+  errors are reported against the original payload locations.
 
 Bug fixes:
 

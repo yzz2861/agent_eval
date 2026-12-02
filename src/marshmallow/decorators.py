@@ -176,6 +176,7 @@ def pre_load(
     fn: typing.Callable[..., typing.Any] | None = None,
     *,
     pass_collection: bool = False,
+    pass_sources: bool = False,
 ) -> typing.Callable[..., typing.Any]:
     """Register a method to invoke before deserializing an object. The method
     receives the data to be deserialized and returns the processed data.
@@ -184,13 +185,22 @@ def pre_load(
     argument passed to the `Schema <marshmallow.Schema>`'s :func:`~marshmallow.Schema.load` call.
     If ``pass_collection=True``, the raw data (which may be a collection) is passed.
 
+    If ``pass_sources=True``, the method receives a
+    `SourceMap <marshmallow.source_map.SourceMap>` as the ``sources`` keyword
+    argument. The hook can record where each value in the processed data
+    originated in the input payload, so that validation errors are reported
+    against the original locations. When loading a collection, per-item hooks
+    receive a view that is scoped to the item being processed, so recorded
+    locations should be item-relative.
+
     .. versionchanged:: 3.0.0 ``partial`` and ``many`` are always passed as keyword arguments to
         the decorated method.
     .. versionchanged:: 4.0.0 ``pass_many`` is renamed to ``pass_collection``.
     .. versionchanged:: 4.0.0 ``pass_collection`` is a keyword-only argument.
     .. versionchanged:: 4.0.0 ``unknown`` is passed as a keyword argument to the decorated method.
+    .. versionchanged:: 4.4.0 ``pass_sources`` is added as a keyword-only argument.
     """
-    return set_hook(fn, PRE_LOAD, many=pass_collection)
+    return set_hook(fn, PRE_LOAD, many=pass_collection, pass_sources=pass_sources)
 
 
 def post_load(

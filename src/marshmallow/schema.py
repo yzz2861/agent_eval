@@ -32,6 +32,7 @@ from marshmallow.decorators import (
 from marshmallow.error_store import ErrorStore
 from marshmallow.exceptions import SCHEMA, StringNotCollectionError, ValidationError
 from marshmallow.orderedset import OrderedSet
+from marshmallow.source_map import SourceMap
 from marshmallow.utils import (
     get_value,
     is_collection,
@@ -870,6 +871,15 @@ class Schema(metaclass=SchemaMeta):
         unknown = self.unknown if unknown is None else unknown
         if partial is None:
             partial = self.partial
+        # Track value provenance if any pre_load hook opts in with pass_sources
+        source_map = (
+            SourceMap()
+            if any(
+                hook_kwargs.get("pass_sources")
+                for _, _, hook_kwargs in self._hooks[PRE_LOAD]
+            )
+            else None
+        )
         # Run preprocessors
         if self._hooks[PRE_LOAD]:
             try:
@@ -880,9 +890,13 @@ class Schema(metaclass=SchemaMeta):
                     original_data=data,
                     partial=partial,
                     unknown=unknown,
+                    source_map=source_map,
+                    error_store=error_store if source_map is not None else None,
                 )
             except ValidationError as err:
                 errors = err.normalized_messages()
+                if source_map is not None:
+                    errors = source_map.remap_errors(errors)
                 result: list | dict | None = None
         else:
             processed_data = data
@@ -923,6 +937,9 @@ class Schema(metaclass=SchemaMeta):
                     field_errors=field_errors,
                 )
             errors = error_store.errors
+            # Report errors against the original payload locations
+            if source_map is not None and errors:
+                errors = source_map.remap_errors(errors)
             # Run post processors
             if not errors and postprocess and self._hooks[POST_LOAD]:
                 try:
@@ -1099,6 +1116,8 @@ class Schema(metaclass=SchemaMeta):
         original_data,
         partial: bool | types.StrSequenceOrSet | None,
         unknown: types.UnknownOption | None,
+        source_map: SourceMap | None = None,
+        error_store: ErrorStore | None = None,
     ):
         # This has to invert the order of the dump processors, so run the pass_collection
         # processors first.
@@ -1110,6 +1129,8 @@ class Schema(metaclass=SchemaMeta):
             original_data=original_data,
             partial=partial,
             unknown=unknown,
+            source_map=source_map,
+            error_store=error_store,
         )
         return self._invoke_processors(
             tag,
@@ -1119,6 +1140,8 @@ class Schema(metaclass=SchemaMeta):
             original_data=original_data,
             partial=partial,
             unknown=unknown,
+            source_map=source_map,
+            error_store=error_store,
         )
 
     def _invoke_field_validators(self, *, error_store: ErrorStore, data, many: bool):
@@ -1226,6 +1249,8 @@ class Schema(metaclass=SchemaMeta):
         data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
         many: bool,
         original_data=None,
+        source_map: SourceMap | None = None,
+        error_store: ErrorStore | None = None,
         **kwargs,
     ):
         for attr_name, hook_many, processor_kwargs in self._hooks[tag]:
@@ -1234,19 +1259,47 @@ class Schema(metaclass=SchemaMeta):
             # This will be a bound method.
             processor = getattr(self, attr_name)
             pass_original = processor_kwargs.get("pass_original", False)
+            pass_sources = processor_kwargs.get("pass_sources", False)
 
             if many and not pass_collection:
                 if pass_original:
-                    data = [
-                        processor(item, original, many=many, **kwargs)
-                        for item, original in zip_longest(data, original_data)
-                    ]
+                    items = zip_longest(data, original_data)
                 else:
-                    data = [processor(item, many=many, **kwargs) for item in data]
-            elif pass_original:
-                data = processor(data, original_data, many=many, **kwargs)
+                    items = ((item, None) for item in data)
+                processed_items = []
+                for index, (item, original) in enumerate(items):
+                    item_kwargs = kwargs
+                    if pass_sources and source_map is not None:
+                        item_kwargs = {**kwargs, "sources": source_map.at(index)}
+                    try:
+                        if pass_original:
+                            processed_items.append(
+                                processor(item, original, many=many, **item_kwargs)
+                            )
+                        else:
+                            processed_items.append(
+                                processor(item, many=many, **item_kwargs)
+                            )
+                    except ValidationError as error:
+                        if error_store is None:
+                            raise
+                        # Defer the error so the rest of the collection is
+                        # processed; the unprocessed item is kept as-is.
+                        error_store.store_error(
+                            error.messages,
+                            error.field_name,
+                            index=index if self.opts.index_errors else None,
+                        )
+                        processed_items.append(item)
+                data = processed_items
             else:
-                data = processor(data, many=many, **kwargs)
+                call_kwargs = kwargs
+                if pass_sources and source_map is not None:
+                    call_kwargs = {**kwargs, "sources": source_map}
+                if pass_original:
+                    data = processor(data, original_data, many=many, **call_kwargs)
+                else:
+                    data = processor(data, many=many, **call_kwargs)
         return data
 
 

@@ -7,6 +7,7 @@
     marshmallow.schema
     marshmallow.fields
     marshmallow.decorators
+    marshmallow.source_map
     marshmallow.validate
     marshmallow.utils
     marshmallow.experimental.context
