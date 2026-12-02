@@ -188,6 +188,36 @@ to ``middlewares=(logging_mw, retry_mw)``, then we'd only log once regardless of
    like adding static headers, you can often use request parameters
    (e.g., ``headers``) or session configuration instead.
 
+Sharing an end-to-end budget across sub-requests
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A middleware that issues its own requests before forwarding the original one
+stacks independent per-request timeouts: two requests with a 2 second
+:class:`ClientTimeout` each may take up to 4 seconds in total.  To give the
+caller a single, explicit end-to-end budget instead, pass an
+:class:`EndToEndBudget` and forward it to sub-requests via
+:attr:`ClientRequest.budget`::
+
+    budget = aiohttp.EndToEndBudget(2.0, record_phases=True)
+
+    async def scheduling_middleware(req: ClientRequest, handler: ClientHandlerType) -> ClientResponse:
+        # Fetch holidays from the local rules endpoint first; the
+        # sub-request is charged against the caller's budget.
+        async with req.session.get("http://rules.local/holidays", budget=req.budget) as resp:
+            holidays = await resp.json()
+        req.headers["X-Holidays"] = ",".join(holidays)
+        return await handler(req)
+
+    async with ClientSession(middlewares=(scheduling_middleware,)) as session:
+        async with session.get("http://service.local/schedule", budget=budget) as resp:
+            ...
+
+The budget deadline is absolute: the sub-request, connection acquisition and
+the first read of the response stream are all charged against the same clock,
+and reusing a pooled connection never restarts it.  When the budget runs out,
+:exc:`EndToEndBudgetExceeded` is raised; with ``record_phases=True`` the
+exception message breaks down where the time went.
+
 Custom Cookies
 --------------
 

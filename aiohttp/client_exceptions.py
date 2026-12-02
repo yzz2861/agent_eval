@@ -14,6 +14,7 @@ except ImportError:  # pragma: no cover
     ssl = SSLContext = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
+    from .budget import EndToEndBudget
     from .client_reqrep import ClientResponse, ConnectionKey, Fingerprint, RequestInfo
     from .http_parser import RawResponseMessage
 else:
@@ -31,6 +32,7 @@ __all__ = (
     "ClientConnectorSSLError",
     "ClientConnectorCertificateError",
     "ConnectionTimeoutError",
+    "EndToEndBudgetExceeded",
     "SocketTimeoutError",
     "ServerConnectionError",
     "ServerTimeoutError",
@@ -240,6 +242,21 @@ class ConnectionTimeoutError(ServerTimeoutError):
 
 class SocketTimeoutError(ServerTimeoutError):
     """Socket timeout error."""
+
+
+class EndToEndBudgetExceeded(ClientError, asyncio.TimeoutError):
+    """The shared end-to-end budget was exhausted before the request finished.
+
+    Carries the originating EndToEndBudget so callers can inspect where
+    the time went.
+    """
+
+    def __init__(self, budget: "EndToEndBudget") -> None:
+        self.budget = budget
+        super().__init__(
+            f"End-to-end budget of {budget.total:.3f}s exhausted: "
+            f"{budget.describe()}"
+        )
 
 
 class ServerFingerprintMismatch(ServerConnectionError):

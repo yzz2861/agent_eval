@@ -520,6 +520,12 @@ The client session supports the context manager protocol for self closing.
 
             If :class:`float` is passed it is a *total* timeout (in seconds).
 
+      :param budget: an :class:`EndToEndBudget` instance bounding the whole
+                     request, including any sub-requests a middleware issues
+                     with the same budget (optional).
+
+         .. versionadded:: 4.0
+
       :param ssl: SSL validation mode. ``True`` for default SSL check
                   (:func:`ssl.create_default_context` is used),
                   ``False`` for skip SSL certificate validation,
@@ -1017,6 +1023,12 @@ certification chaining.
 
    :param timeout: a :class:`ClientTimeout` settings structure, 300 seconds (5min)
         total timeout, 30 seconds socket connect timeout by default.
+
+   :param budget: an :class:`EndToEndBudget` instance bounding the whole
+                  request, including any sub-requests a middleware issues
+                  with the same budget (optional).
+
+      .. versionadded:: 4.0
 
    :param ssl: SSL validation mode. ``True`` for default SSL check
                (:func:`ssl.create_default_context` is used),
@@ -2108,6 +2120,15 @@ ClientRequest
 
       .. versionadded:: 3.15
 
+   .. attribute:: budget
+      :type: EndToEndBudget | None
+
+      The shared end-to-end budget this request is charged against, or
+      ``None`` when the caller did not pass one (read-only). Middlewares
+      can forward it to sub-requests so every request shares one deadline.
+
+      .. versionadded:: 4.0
+
    .. attribute:: url
       :type: yarl.URL
 
@@ -2279,6 +2300,89 @@ Utilities
 
          In turn, tiny timeouts can lead to significant performance degradation
          on production environment.
+
+
+.. class:: EndToEndBudget(total, *, record_phases=False, clock=None)
+   :canonical: aiohttp.budget.EndToEndBudget
+
+   An explicit end-to-end time budget with a single absolute deadline.
+
+   Unlike :class:`ClientTimeout`, which applies to each request
+   independently, one budget can be shared by several requests -- for example
+   a middleware that issues a sub-request before forwarding the original one
+   -- so every request is charged against the same clock instead of stacking
+   independent per-request timeouts.  The deadline is fixed at creation time;
+   reusing a pooled connection or starting another request never restarts the
+   clock.
+
+   Pass the budget as the ``budget`` parameter of
+   :meth:`ClientSession.request`; middlewares can read
+   :attr:`ClientRequest.budget` to forward it to sub-requests.  When the
+   deadline is reached, :exc:`EndToEndBudgetExceeded` is raised.
+
+   .. versionadded:: 4.0
+
+   .. attribute:: total
+
+      The full budget in seconds, :class:`float`.
+
+   .. attribute:: deadline
+
+      Absolute point on the budget clock when the budget runs out,
+      :class:`float`.
+
+   .. attribute:: remaining
+
+      Seconds left before the deadline, never negative, :class:`float`.
+
+   .. attribute:: expired
+
+      Whether the deadline has been reached, :class:`bool`.
+
+   .. attribute:: phases
+
+      Phase timings recorded so far, a tuple of :class:`BudgetPhase`.
+      Timings are only recorded when the budget was created with
+      ``record_phases=True``.
+
+   .. method:: track(phase)
+
+      Context manager recording the duration of *phase* against the budget
+      clock.  A no-op unless the budget was created with
+      ``record_phases=True``.
+
+   .. method:: raise_if_expired()
+
+      Raise :exc:`EndToEndBudgetExceeded` if the deadline has been reached.
+
+   .. method:: describe()
+
+      Return a human-readable breakdown of where the budget was spent.
+
+
+.. class:: BudgetPhase(name, started, ended)
+   :canonical: aiohttp.budget.BudgetPhase
+
+   Timing of a single phase recorded against an :class:`EndToEndBudget`.
+
+   .. versionadded:: 4.0
+
+   .. attribute:: name
+
+      The phase name, e.g. ``"subrequest"`, ``"connect"` or
+      ``"first_read"`, :class:`str`.
+
+   .. attribute:: started
+
+      Budget clock reading when the phase began, :class:`float`.
+
+   .. attribute:: ended
+
+      Budget clock reading when the phase finished, :class:`float`.
+
+   .. attribute:: duration
+
+      Seconds the phase took on the budget clock, :class:`float`.
 
 
 .. class:: ETag(name, is_weak=False)
@@ -3088,6 +3192,21 @@ Connection errors
 
    Derived from :exc:`ServerTimeoutError`
 
+.. class:: EndToEndBudgetExceeded
+   :canonical: aiohttp.client_exceptions.EndToEndBudgetExceeded
+
+   The shared :class:`EndToEndBudget` was exhausted before the request
+   finished.  The exception message includes a breakdown of where the budget
+   was spent when the budget was created with ``record_phases=True``.
+
+   .. attribute:: budget
+
+      The exhausted :class:`EndToEndBudget` instance.
+
+   Derived from :exc:`ClientError` and :exc:`asyncio.TimeoutError`
+
+   .. versionadded:: 4.0
+
 Hierarchy of exceptions
 ^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -3128,6 +3247,8 @@ Hierarchy of exceptions
   * :exc:`ClientPayloadError`
 
   * :exc:`UploadAbortedError`
+
+  * :exc:`EndToEndBudgetExceeded`
 
   * :exc:`ClientResponseError`
 

@@ -76,6 +76,7 @@ __all__ = ("ClientRequest", "ClientResponse", "RequestInfo", "Fingerprint")
 
 
 if TYPE_CHECKING:
+    from .budget import EndToEndBudget
     from .client import ClientSession
     from .connector import Connection
     from .tracing import Trace
@@ -1239,6 +1240,7 @@ class ClientRequest(ClientRequestBase):
     _response_params: ResponseParams = None  # type: ignore[assignment]
     _session: "ClientSession" = None  # type: ignore[assignment]
     _timeout = ClientTimeout()
+    _budget: "EndToEndBudget | None" = None
     _traces: list["Trace"] = ()  # type: ignore[assignment]
 
     GET_METHODS = {
@@ -1272,6 +1274,7 @@ class ClientRequest(ClientRequestBase):
         response_params: ResponseParams,
         timer: BaseTimerContext,
         timeout: ClientTimeout,
+        budget: "EndToEndBudget | None" = None,
         session: "ClientSession",
         ssl: SSLContext | bool | Fingerprint,
         proxy_headers: CIMultiDict[str] | None,
@@ -1298,6 +1301,7 @@ class ClientRequest(ClientRequestBase):
         self._response_params = response_params
         self._timer = timer
         self._timeout = timeout
+        self._budget = budget
         self.server_hostname = server_hostname
         self.version = version
 
@@ -1324,6 +1328,15 @@ class ClientRequest(ClientRequestBase):
     def timeout(self) -> ClientTimeout:
         """The timeout configuration this request runs under (read-only)."""
         return self._timeout
+
+    @property
+    def budget(self) -> "EndToEndBudget | None":
+        """The shared end-to-end budget, if any (read-only).
+
+        Middlewares can forward it to sub-requests so every request is
+        charged against the same deadline.
+        """
+        return self._budget
 
     @property
     def connection_key(self) -> ConnectionKey:

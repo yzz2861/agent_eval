@@ -18,7 +18,7 @@ from collections.abc import (
     Iterable,
     Sequence,
 )
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from types import TracebackType
 from typing import (
     TYPE_CHECKING,
@@ -38,6 +38,7 @@ from yarl import URL, Query
 from . import hdrs, http, payload
 from ._websocket.reader import WebSocketDataQueue
 from .abc import AbstractCookieJar
+from .budget import EndToEndBudget
 from .client_exceptions import (
     ClientConnectionError,
     ClientConnectionResetError,
@@ -54,6 +55,7 @@ from .client_exceptions import (
     ClientSSLError,
     ConnectionTimeoutError,
     ContentTypeError,
+    EndToEndBudgetExceeded,
     InvalidURL,
     InvalidUrlClientError,
     InvalidUrlRedirectClientError,
@@ -128,6 +130,7 @@ __all__ = (
     "ClientSSLError",
     "ConnectionTimeoutError",
     "ContentTypeError",
+    "EndToEndBudgetExceeded",
     "InvalidURL",
     "InvalidUrlClientError",
     "RedirectClientError",
@@ -156,6 +159,7 @@ __all__ = (
     # client_ws
     "ClientWebSocketResponse",
     # client
+    "EndToEndBudget",
     "ClientSession",
     "ClientTimeout",
     "ClientWSTimeout",
@@ -201,6 +205,7 @@ class _RequestOptions(TypedDict, total=False):
     read_until_eof: bool
     proxy: StrOrURL | None
     timeout: "ClientTimeout | _SENTINEL | None"
+    budget: "EndToEndBudget | None"
     ssl: SSLContext | bool | Fingerprint | _SENTINEL
     server_hostname: str | None
     proxy_headers: LooseHeaders | None
@@ -282,11 +287,27 @@ class _SessionOptions(TypedDict, total=False):
 async def _connect_and_send_request(req: ClientRequest) -> ClientResponse:
     connector = req._session._connector
     assert connector is not None
+    budget = req._budget
     if (tracker := req._upload_tracker) is not None:
         req._upload_gen = tracker._attempt_started()
     try:
-        conn = await connector.connect(req, traces=req._traces, timeout=req._timeout)
+        if budget is None:
+            conn = await connector.connect(
+                req, traces=req._traces, timeout=req._timeout
+            )
+        else:
+            budget.raise_if_expired()
+            with budget.track("connect"):
+                conn = await connector.connect(
+                    req, traces=req._traces, timeout=req._timeout
+                )
+            budget.raise_if_expired()
     except TimeoutError as exc:
+        if budget is not None:
+            if isinstance(exc, EndToEndBudgetExceeded):
+                raise
+            if budget.expired:
+                raise budget.exceeded() from exc
         raise ConnectionTimeoutError(f"Connection timeout to host {req.url}") from exc
 
     assert conn.protocol is not None
@@ -294,7 +315,12 @@ async def _connect_and_send_request(req: ClientRequest) -> ClientResponse:
     try:
         resp = await req._send(conn)
         try:
-            await resp.start(conn)
+            if budget is None:
+                await resp.start(conn)
+            else:
+                with budget.track("first_read"):
+                    await resp.start(conn)
+                budget.raise_if_expired()
         except BaseException:
             resp.close()
             raise
@@ -534,6 +560,7 @@ class ClientSession:
         read_until_eof: bool = True,
         proxy: StrOrURL | None = None,
         timeout: ClientTimeout | _SENTINEL | None = sentinel,
+        budget: EndToEndBudget | None = None,
         ssl: SSLContext | bool | Fingerprint | _SENTINEL = sentinel,
         server_hostname: str | None = None,
         proxy_headers: LooseHeaders | None = None,
@@ -630,11 +657,21 @@ class ClientSession:
             real_timeout = (
                 self._timeout if timeout is sentinel or timeout is None else timeout
             )
+            if budget is not None:
+                # The budget deadline is absolute and shared with any other
+                # requests using the same budget, so clamp this request's
+                # total timeout to whatever is left of it.
+                budget.raise_if_expired()
+                remaining = budget.remaining
+                total = real_timeout.total
+                effective_total = remaining if total is None else min(total, remaining)
+            else:
+                effective_total = real_timeout.total
             # timeout is cumulative for all request operations
             # (request, redirects, responses, data consuming)
             tm = TimeoutHandle(
                 self._loop,
-                real_timeout.total,
+                effective_total,
                 ceil_threshold=real_timeout.ceil_threshold,
             )
             handle = tm.start()
@@ -666,7 +703,10 @@ class ClientSession:
                 traces.append(trace)
 
             timer = tm.timer()
-            with timer:
+            subrequest = (
+                budget.track("subrequest") if budget is not None else nullcontext()
+            )
+            with subrequest, timer:
                 # https://www.rfc-editor.org/rfc/rfc9112.html#name-retrying-requests
                 retry_persistent_connection = (
                     self._retry_connection and method in IDEMPOTENT_METHODS
@@ -766,6 +806,7 @@ class ClientSession:
                         response_params=response_params,
                         timer=timer,
                         timeout=real_timeout,
+                        budget=budget,
                         session=self,
                         ssl=ssl,
                         server_hostname=server_hostname,
@@ -978,6 +1019,16 @@ class ClientSession:
                 await trace.send_request_exception(
                     method, url.update_query(params), headers, e  # type: ignore[possibly-undefined, arg-type]
                 )
+            if (
+                budget is not None
+                and isinstance(e, asyncio.TimeoutError)
+                and not isinstance(e, EndToEndBudgetExceeded)
+                and budget.expired
+            ):
+                # The shared deadline fired (or was reached while the
+                # request was in flight): re-raise with phase attribution
+                # so callers can see where the budget went.
+                raise budget.exceeded() from e
             raise
 
     if TYPE_CHECKING:

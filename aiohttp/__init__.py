@@ -3,6 +3,7 @@ __version__ = "4.0.0a2.dev0"
 from typing import TYPE_CHECKING
 
 from . import hdrs
+from .budget import BudgetPhase
 from .client import (
     BaseConnector,
     ClientConnectionError,
@@ -26,6 +27,8 @@ from .client import (
     ClientWSTimeout,
     ConnectionTimeoutError,
     ContentTypeError,
+    EndToEndBudget,
+    EndToEndBudgetExceeded,
     Fingerprint,
     InvalidURL,
     InvalidUrlClientError,
@@ -120,6 +123,7 @@ __all__: tuple[str, ...] = (
     # client
     "AddrInfoType",
     "BaseConnector",
+    "BudgetPhase",
     "ClientConnectionError",
     "ClientConnectionResetError",
     "ClientConnectorCertificateError",
@@ -141,6 +145,8 @@ __all__: tuple[str, ...] = (
     "ClientWSTimeout",
     "ConnectionTimeoutError",
     "ContentTypeError",
+    "EndToEndBudget",
+    "EndToEndBudgetExceeded",
     "Fingerprint",
     "InvalidURL",
     "InvalidUrlClientError",

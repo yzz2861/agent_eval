@@ -1,0 +1,7 @@
+Added :class:`aiohttp.EndToEndBudget`, an explicit end-to-end time budget
+with a single absolute deadline that can be shared across requests -- e.g. a
+middleware issuing a sub-request before forwarding the original one -- so
+stacked per-request timeouts no longer add up; when the budget is created
+with ``record_phases=True``, the raised
+:class:`aiohttp.EndToEndBudgetExceeded` reports where the time was spent
+-- by :user:`aio-libs`.
