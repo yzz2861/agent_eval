@@ -3,6 +3,10 @@
 Version 3.2.0
 -------------
 
+Add parse_content_disposition and update_content_disposition for
+source-preserving Content-Disposition names, ambiguity diagnostics, and
+selective updates that preserve quoted and unknown parameters.
+
 -   Drop support for Python 3.9 and 3.10. :pr:`3098`
 -   Remove previous deprecated code: :pr:`3099`
 

@@ -9,6 +9,8 @@ import typing as t
 import warnings
 import wsgiref.types as wt
 from base64 import b64encode
+from dataclasses import dataclass
+from dataclasses import replace as replace_dataclass
 from enum import Enum
 from time import mktime
 from time import struct_time
@@ -688,6 +690,942 @@ def parse_options_header(value: str | None) -> tuple[str, dict[str, str]]:
 
     options.update({pk: "".join(pv) for pk, pv in continuations.items()})
     return value, options
+
+
+_CONTENT_DISPOSITION_CHARSETS = frozenset({"ascii", "us-ascii", "utf-8", "iso-8859-1"})
+_RFC5987_PARAMETER_SAFE_CHARS = "!#$&+-.^_`|~"
+
+
+@dataclass(frozen=True, slots=True)
+class ContentDispositionDiagnostic:
+    """A non-fatal problem or ambiguity found while parsing a header.
+
+    Diagnostics do not prevent parsing. They describe why a value may be
+    ambiguous, such as multiple filename sources.
+    """
+
+    code: str
+    message: str
+    parameter: str | None = None
+    index: int | None = None
+    severity: str = "warning"
+
+
+@dataclass(frozen=True, slots=True)
+class ContentDispositionParameter:
+    """One syntactic name=value parameter from a Content-Disposition header."""
+
+    index: int
+    name: str
+    raw_name: str
+    canonical_name: str
+    value: str
+    raw_value: str
+    raw: str
+    style: str
+    quoted: bool
+    charset: str | None = None
+    encoding: str | None = None
+    continuation: int | None = None
+    has_charset: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ContentDispositionName:
+    """A resolved file name and the header parameter source that supplied it.
+
+    Source is plain for an unstarred parameter such as filename, rfc2231 for
+    a single filename* parameter, and continuation for a grouped RFC 2231
+    continuation sequence.
+    """
+
+    value: str
+    source: str
+    parameter: str
+    parameter_index: int
+    raw: str
+    preferred: bool
+    canonical_name: str = "filename"
+    quoted: bool = False
+    charset: str | None = None
+    continuation_indices: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterUpdate:
+    """A selected parameter update for update_content_disposition."""
+
+    selector: int | str | ContentDispositionParameter
+    value: str | None
+    quoted: bool | None = None
+    encoding: str | None = None
+
+
+class ContentDispositionSelectionError(ValueError):
+    """A selected parameter cannot be resolved uniquely."""
+
+
+@dataclass(slots=True)
+class _RawContentDispositionPart:
+    index: int
+    raw_name: str
+    name: str
+    value_raw: str
+    raw: str
+    value_kind: str
+
+
+def _scan_content_disposition_parts(
+    rest: str,
+) -> tuple[list[_RawContentDispositionPart], list[ContentDispositionDiagnostic]]:
+    """Scan parameters while retaining the exact raw parameter text."""
+    parts: list[_RawContentDispositionPart] = []
+    diagnostics: list[ContentDispositionDiagnostic] = []
+    scan_pos = 0
+    length = len(rest)
+
+    while scan_pos < length:
+        key_match = _parameter_key_re.match(rest, scan_pos)
+
+        if key_match is not None:
+            raw_name = key_match.group(1)
+            name = raw_name.lower()
+            value_pos = key_match.end()
+            value_raw: str | None = None
+            value_end = value_pos
+            value_kind: str | None = None
+
+            token_match = _parameter_token_value_re.match(rest, value_pos)
+            if token_match is not None:
+                value_raw = token_match.group()
+                value_end = token_match.end()
+                value_kind = "token"
+            elif rest.startswith('"', value_pos):
+                quote_pos = value_pos + 1
+                closed = False
+
+                escaped_quote = False
+                while quote_pos < length:
+                    char = rest[quote_pos]
+                    if escaped_quote:
+                        escaped_quote = False
+                    elif char == chr(92):
+                        escaped_quote = True
+                    elif char == '"':
+                        quote_pos += 1
+                        closed = True
+                        break
+                    quote_pos += 1
+
+                if closed:
+                    value_raw = rest[value_pos:quote_pos]
+                    value_end = quote_pos
+                    value_kind = "quoted"
+                else:
+                    diagnostics.append(
+                        ContentDispositionDiagnostic(
+                            code="unclosed_quoted_string",
+                            message=(
+                                f"Quoted value for parameter {name!r} is not closed."
+                            ),
+                            parameter=name,
+                            index=len(parts),
+                            severity="error",
+                        )
+                    )
+                    break
+
+            if value_raw is not None and value_kind is not None:
+                parts.append(
+                    _RawContentDispositionPart(
+                        index=len(parts),
+                        raw_name=raw_name,
+                        name=name,
+                        value_raw=value_raw,
+                        raw=f"{raw_name}={value_raw}",
+                        value_kind=value_kind,
+                    )
+                )
+                scan_pos = value_end
+            else:
+                # A key without a value is skipped by the compatible parser.
+                scan_pos = value_pos
+
+        delimiter_match = _parameter_delimiter_re.search(rest, scan_pos)
+        if delimiter_match is None:
+            break
+
+        scan_pos = delimiter_match.end()
+
+    return parts, diagnostics
+
+
+def _build_content_disposition_parameters(
+    raw_parts: list[_RawContentDispositionPart],
+) -> list[ContentDispositionParameter]:
+    """Decode raw parts using the same rules as parse_options_header."""
+    parameters: list[ContentDispositionParameter] = []
+    continuation_encodings: dict[str, str] = {}
+
+    for part in raw_parts:
+        mark_match = _parameter_mark_re.search(part.name)
+
+        if mark_match is not None and mark_match.end() > mark_match.start():
+            continuation = (
+                int(mark_match.group(1)) if mark_match.group(1) is not None else None
+            )
+            has_charset = mark_match.group(2) is not None
+            canonical_name = part.name[: mark_match.start()]
+        else:
+            continuation = None
+            has_charset = False
+            canonical_name = part.name
+
+        declared_charset: str | None = None
+        effective_encoding: str | None = None
+        decoded_source = part.value_raw
+
+        if has_charset:
+            charset_match = _charset_value_re.match(part.value_raw)
+
+            if charset_match is not None:
+                declared_charset = charset_match.group(1) or ""
+                effective_encoding = declared_charset.lower()
+                decoded_source = charset_match.group(2) or ""
+
+            if effective_encoding is None and continuation is not None:
+                effective_encoding = continuation_encodings.get(canonical_name)
+
+            if (
+                effective_encoding is not None
+                and effective_encoding in _CONTENT_DISPOSITION_CHARSETS
+            ):
+                value = unquote(decoded_source, encoding=effective_encoding)
+
+                if continuation is not None:
+                    continuation_encodings[canonical_name] = effective_encoding
+            else:
+                value = decoded_source
+        else:
+            value = unquote_header_value(part.value_raw).replace("%22", '"')
+
+        if continuation is not None:
+            style = "continuation"
+        elif has_charset:
+            style = "rfc2231"
+        elif part.value_kind == "quoted":
+            style = "quoted"
+        else:
+            style = "token"
+
+        parameters.append(
+            ContentDispositionParameter(
+                index=part.index,
+                name=part.name,
+                raw_name=part.raw_name,
+                canonical_name=canonical_name,
+                value=value,
+                raw_value=part.value_raw,
+                raw=part.raw,
+                style=style,
+                quoted=part.value_kind == "quoted",
+                charset=declared_charset or None,
+                encoding=(
+                    effective_encoding
+                    if effective_encoding in _CONTENT_DISPOSITION_CHARSETS
+                    else None
+                ),
+                continuation=continuation,
+                has_charset=has_charset,
+            )
+        )
+
+    return parameters
+
+
+def _derive_content_disposition_views(
+    parameters: list[ContentDispositionParameter],
+) -> tuple[list[ContentDispositionName], list[ContentDispositionDiagnostic]]:
+    """Build sourced file names and ambiguity diagnostics."""
+    names: list[ContentDispositionName] = []
+    diagnostics: list[ContentDispositionDiagnostic] = []
+    wire_groups: dict[str, list[ContentDispositionParameter]] = {}
+
+    for parameter in parameters:
+        wire_groups.setdefault(parameter.name, []).append(parameter)
+
+    for wire_name, group in wire_groups.items():
+        if len(group) > 1:
+            diagnostics.append(
+                ContentDispositionDiagnostic(
+                    code="duplicate_parameter",
+                    message=(
+                        f"Parameter {wire_name!r} appears {len(group)} times. "
+                        "The compatible flat parser uses the last effective "
+                        "value."
+                    ),
+                    parameter=wire_name,
+                    index=group[-1].index,
+                )
+            )
+
+    for parameter in parameters:
+        if (
+            parameter.charset is not None
+            and parameter.encoding is None
+            and parameter.charset.lower() not in _CONTENT_DISPOSITION_CHARSETS
+        ):
+            diagnostics.append(
+                ContentDispositionDiagnostic(
+                    code="unsupported_charset",
+                    message=(
+                        f"Charset {parameter.charset!r} for parameter "
+                        f"{parameter.name!r} is not supported; the percent "
+                        "encoded value is returned unchanged."
+                    ),
+                    parameter=parameter.name,
+                    index=parameter.index,
+                )
+            )
+
+    filename_parameters = [
+        parameter for parameter in parameters if parameter.canonical_name == "filename"
+    ]
+    plain_names: list[ContentDispositionParameter] = []
+    extended_names: list[ContentDispositionParameter] = []
+    continuation_parts: list[ContentDispositionParameter] = []
+
+    for parameter in filename_parameters:
+        if parameter.continuation is not None:
+            continuation_parts.append(parameter)
+        elif parameter.has_charset or parameter.name.endswith("*"):
+            extended_names.append(parameter)
+        else:
+            plain_names.append(parameter)
+
+    for parameter in plain_names:
+        names.append(
+            ContentDispositionName(
+                value=parameter.value,
+                source="plain",
+                parameter=parameter.name,
+                parameter_index=parameter.index,
+                raw=parameter.raw,
+                preferred=False,
+                quoted=parameter.quoted,
+                charset=parameter.charset,
+            )
+        )
+
+    for parameter in extended_names:
+        names.append(
+            ContentDispositionName(
+                value=parameter.value,
+                source="rfc2231",
+                parameter=parameter.name,
+                parameter_index=parameter.index,
+                raw=parameter.raw,
+                preferred=True,
+                quoted=parameter.quoted,
+                charset=parameter.charset,
+            )
+        )
+
+    extended_values = [parameter.value for parameter in extended_names]
+
+    if continuation_parts:
+        ordered_parts = sorted(continuation_parts, key=lambda item: item.index)
+        continuation_value = "".join(parameter.value for parameter in ordered_parts)
+        first = ordered_parts[0]
+        names.append(
+            ContentDispositionName(
+                value=continuation_value,
+                source="continuation",
+                parameter=first.name,
+                parameter_index=first.index,
+                raw="; ".join(parameter.raw for parameter in ordered_parts),
+                preferred=True,
+                charset=first.charset,
+                continuation_indices=tuple(
+                    parameter.index for parameter in ordered_parts
+                ),
+            )
+        )
+        extended_values.append(continuation_value)
+
+        sequence = [
+            parameter.continuation
+            for parameter in ordered_parts
+            if parameter.continuation is not None
+        ]
+        if sequence and (
+            sequence != list(range(len(sequence)))
+            or len(set(sequence)) != len(sequence)
+        ):
+            diagnostics.append(
+                ContentDispositionDiagnostic(
+                    code="invalid_continuation_sequence",
+                    message=(
+                        "RFC 2231 continuation indices are not sequential and "
+                        "unique; parts are still concatenated in header order."
+                    ),
+                    parameter="filename*",
+                    index=first.index,
+                )
+            )
+
+    names.sort(key=lambda name: name.parameter_index)
+
+    if len(plain_names) > 1:
+        diagnostics.append(
+            ContentDispositionDiagnostic(
+                code="ambiguous_filename",
+                message=(
+                    "Multiple unstarred filename parameters are present. "
+                    "The flat parse result uses the last one, while all "
+                    "sources are available in ContentDisposition.names."
+                ),
+                parameter="filename",
+                index=plain_names[-1].index,
+            )
+        )
+
+    if len(extended_names) > 1 or (extended_names and continuation_parts):
+        diagnostics.append(
+            ContentDispositionDiagnostic(
+                code="ambiguous_extended_filename",
+                message=(
+                    "Multiple RFC 2231 filename sources are present. All "
+                    "resolved sources are retained for the caller."
+                ),
+                parameter="filename*",
+                index=(
+                    extended_names[-1].index
+                    if extended_names
+                    else continuation_parts[-1].index
+                ),
+            )
+        )
+
+    plain_values = [parameter.value for parameter in plain_names]
+    if plain_values and extended_values:
+        if any(
+            plain_value != extended_value
+            for plain_value in plain_values
+            for extended_value in extended_values
+        ):
+            diagnostics.append(
+                ContentDispositionDiagnostic(
+                    code="filename_source_ambiguity",
+                    message=(
+                        "Both the filename and filename* sources are present "
+                        "and resolve to different names. The unstarred value is "
+                        "the legacy fallback; the RFC 2231 value is the preferred "
+                        "source for modern receivers."
+                    ),
+                    parameter="filename",
+                    index=plain_names[0].index,
+                )
+            )
+        else:
+            diagnostics.append(
+                ContentDispositionDiagnostic(
+                    code="redundant_filename_sources",
+                    message=(
+                        "The legacy and RFC 2231 filename sources resolve to "
+                        "the same name."
+                    ),
+                    parameter="filename",
+                    index=plain_names[0].index,
+                    severity="info",
+                )
+            )
+
+    return names, diagnostics
+
+
+def _render_content_disposition_parameter(
+    parameter: ContentDispositionParameter,
+    value: t.Any,
+    *,
+    quoted: bool | None,
+    encoding: str | None,
+) -> tuple[str, str, bool, str | None, str | None]:
+    value_text = str(value)
+    use_rfc2231 = parameter.has_charset and parameter.continuation is None
+    charset: str | None = None
+    effective_charset: str | None = None
+
+    if encoding is not None:
+        charset = encoding
+        effective_charset = charset.lower()
+        if effective_charset not in _CONTENT_DISPOSITION_CHARSETS:
+            raise ValueError(f"Unsupported Content-Disposition charset: {encoding!r}")
+        use_rfc2231 = True
+    elif use_rfc2231:
+        charset = parameter.charset or "UTF-8"
+        effective_charset = charset.lower()
+        if effective_charset not in _CONTENT_DISPOSITION_CHARSETS:
+            charset = "UTF-8"
+            effective_charset = "utf-8"
+
+    if use_rfc2231 and charset is not None:
+        if effective_charset in {"ascii", "us-ascii"} and not value_text.isascii():
+            charset = "UTF-8"
+            effective_charset = "utf-8"
+
+        if effective_charset in {"ascii", "us-ascii", "utf-8"}:
+            encoded_value = quote(value_text, safe=_RFC5987_PARAMETER_SAFE_CHARS)
+        elif effective_charset == "iso-8859-1":
+            encoded_value = quote(
+                value_text.encode("iso-8859-1"),
+                safe=_RFC5987_PARAMETER_SAFE_CHARS,
+            )
+        else:  # pragma: no cover - guarded above
+            raise ValueError(f"Unsupported Content-Disposition charset: {charset!r}")
+
+        rendered_value = f"{charset}''{encoded_value}"
+        return (
+            f"{parameter.raw_name}={rendered_value}",
+            rendered_value,
+            False,
+            charset,
+            effective_charset,
+        )
+
+    preserve_quoted_style = parameter.quoted if quoted is None else quoted
+    if preserve_quoted_style:
+        rendered_value = quote_header_value(value_text, allow_token=False)
+    elif quoted is False:
+        rendered_value = (
+            value_text
+            if _token_chars.issuperset(value_text)
+            else quote_header_value(value_text)
+        )
+    else:
+        rendered_value = quote_header_value(value_text)
+
+    return (
+        f"{parameter.raw_name}={rendered_value}",
+        rendered_value,
+        rendered_value.startswith('"'),
+        None,
+        None,
+    )
+
+
+class ContentDisposition:
+    """A parsed and editable Content-Disposition header.
+
+    The object keeps the order and exact text of untouched parameters. Use
+    parse_content_disposition to create one and dump to render it after a
+    selected update.
+
+    Iterating the object yields (disposition, options), matching the return
+    value of parse_options_header.
+    """
+
+    def __init__(
+        self,
+        disposition: str,
+        parameters: list[ContentDispositionParameter],
+        names: list[ContentDispositionName],
+        diagnostics: list[ContentDispositionDiagnostic],
+        options: dict[str, str],
+        original: str | None = None,
+    ) -> None:
+        self.disposition = disposition
+        self.parameters = parameters
+        self.names = names
+        self.diagnostics = diagnostics
+        self.options = options
+        self.original = original
+
+    @property
+    def filename(self) -> str | None:
+        """The flat compatible filename value, using last-value semantics."""
+        return self.options.get("filename")
+
+    @property
+    def file_names(self) -> list[ContentDispositionName]:
+        """Resolved filename values with their source parameters."""
+        return list(self.names)
+
+    def __iter__(self) -> t.Iterator[tuple[str, dict[str, str]]]:
+        yield self.disposition
+        yield self.options
+
+    def __getitem__(self, index: int | str) -> str | dict[str, str]:
+        if isinstance(index, str):
+            return self.options[index]
+        if index == 0:
+            return self.disposition
+        if index == 1:
+            return self.options
+        raise IndexError("ContentDisposition only supports indices 0 and 1")
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        """Return a flat compatible option value by parameter name."""
+        return self.options.get(key, default)
+
+    def __len__(self) -> int:
+        return 2
+
+    def __repr__(self) -> str:
+        return (
+            f"ContentDisposition({self.disposition!r}, "
+            f"{len(self.parameters)} parameters, "
+            f"{len(self.diagnostics)} diagnostics)"
+        )
+
+    def parameters_named(self, name: str) -> list[ContentDispositionParameter]:
+        """Return parameters whose wire or canonical name matches name."""
+        normalized = name.strip().lower()
+        return [
+            parameter
+            for parameter in self.parameters
+            if parameter.name == normalized or parameter.canonical_name == normalized
+        ]
+
+    def _resolve_parameter_index(
+        self,
+        selector: int
+        | str
+        | tuple[str, str]
+        | ContentDispositionParameter
+        | ContentDispositionName,
+    ) -> int:
+        if isinstance(selector, ContentDispositionName):
+            return self._resolve_parameter_index(selector.parameter_index)
+
+        if isinstance(selector, ContentDispositionParameter):
+            for index, parameter in enumerate(self.parameters):
+                if parameter is selector or (
+                    parameter.index == selector.index and parameter.raw == selector.raw
+                ):
+                    return index
+            raise ContentDispositionSelectionError("Selected parameter is not present")
+
+        if isinstance(selector, int):
+            if -len(self.parameters) <= selector < len(self.parameters):
+                return selector % len(self.parameters)
+            raise IndexError("Parameter index out of range")
+
+        candidates: list[int]
+        if isinstance(selector, tuple) and len(selector) == 2:
+            name, source = selector
+            normalized_name = str(name).strip().lower()
+            normalized_source = str(source).strip().lower().replace("-", "_")
+            candidates = [
+                index
+                for index, parameter in enumerate(self.parameters)
+                if parameter.name == normalized_name
+                or parameter.canonical_name == normalized_name
+            ]
+            candidates = [
+                index
+                for index in candidates
+                if _parameter_source_matches(self.parameters[index], normalized_source)
+            ]
+        elif isinstance(selector, str):
+            normalized = selector.strip().lower()
+            exact = [
+                index
+                for index, parameter in enumerate(self.parameters)
+                if parameter.name == normalized
+            ]
+            if len(exact) == 1:
+                return exact[0]
+            if len(exact) > 1:
+                raise ContentDispositionSelectionError(
+                    f"Parameter {selector!r} is ambiguous; select an index or "
+                    "a (name, source) tuple."
+                )
+
+            canonical = [
+                index
+                for index, parameter in enumerate(self.parameters)
+                if parameter.canonical_name == normalized
+            ]
+            if len(canonical) == 1:
+                return canonical[0]
+            if len(canonical) > 1:
+                raise ContentDispositionSelectionError(
+                    f"Canonical parameter {selector!r} has multiple sources; "
+                    "use the wire name such as filename* or a "
+                    "(name, source) tuple."
+                )
+            raise KeyError(f"Unknown Content-Disposition parameter: {selector!r}")
+        else:
+            raise TypeError("Unsupported Content-Disposition parameter selector")
+
+        if len(candidates) == 1:
+            return candidates[0]
+        if not candidates:
+            raise KeyError(
+                f"No Content-Disposition parameter matches selector: {selector!r}"
+            )
+        raise ContentDispositionSelectionError(
+            f"Selector {selector!r} matches multiple parameters: {candidates}"
+        )
+
+    def set_parameter(
+        self,
+        selector: int
+        | str
+        | tuple[str, str]
+        | ContentDispositionParameter
+        | ContentDispositionName,
+        value: t.Any,
+        *,
+        quoted: bool | None = None,
+        encoding: str | None = None,
+    ) -> t.Self:
+        """Replace the value of exactly one selected parameter.
+
+        Untouched parameters continue to use their original raw text.
+        """
+        index = self._resolve_parameter_index(selector)
+
+        if value is None:
+            return self.remove_parameter(index)
+
+        parameter = self.parameters[index]
+        raw, raw_value, is_quoted, charset, effective_encoding = (
+            _render_content_disposition_parameter(
+                parameter,
+                value,
+                quoted=quoted,
+                encoding=encoding,
+            )
+        )
+        self.parameters[index] = replace_dataclass(
+            parameter,
+            value=str(value),
+            raw_value=raw_value,
+            raw=raw,
+            quoted=is_quoted,
+            charset=charset,
+            encoding=effective_encoding,
+        )
+        self._refresh_views()
+        return self
+
+    def remove_parameter(
+        self,
+        selector: int
+        | str
+        | tuple[str, str]
+        | ContentDispositionParameter
+        | ContentDispositionName,
+    ) -> t.Self:
+        """Remove exactly one selected parameter."""
+        index = self._resolve_parameter_index(selector)
+        del self.parameters[index]
+        self._refresh_views()
+        return self
+
+    def update(
+        self,
+        updates: cabc.Mapping[t.Any, t.Any]
+        | cabc.Iterable[ParameterUpdate | tuple[t.Any, t.Any]]
+        | str
+        | None = None,
+        new_value: t.Any = None,
+        *,
+        select: t.Any = None,
+        quoted: bool | None = None,
+        encoding: str | None = None,
+        **changes: t.Any,
+    ) -> t.Self:
+        """Apply selected updates without reserializing untouched parameters."""
+        if isinstance(updates, str):
+            self.set_parameter(
+                updates,
+                new_value,
+                quoted=quoted,
+                encoding=encoding,
+            )
+        elif select is not None:
+            self.set_parameter(
+                select,
+                updates,
+                quoted=quoted,
+                encoding=encoding,
+            )
+        elif isinstance(updates, cabc.Mapping):
+            for selector, value in updates.items():
+                self.set_parameter(selector, value, quoted=quoted, encoding=encoding)
+        elif isinstance(updates, cabc.Iterable):
+            for update in updates:
+                if isinstance(update, ParameterUpdate):
+                    self.set_parameter(
+                        update.selector,
+                        update.value,
+                        quoted=update.quoted,
+                        encoding=update.encoding,
+                    )
+                elif isinstance(update, tuple) and len(update) == 2:
+                    selector, value = update
+                    self.set_parameter(
+                        selector, value, quoted=quoted, encoding=encoding
+                    )
+                else:
+                    raise TypeError(
+                        "Parameter updates must be ParameterUpdate or (selector, value)"
+                    )
+        elif updates is not None:
+            raise TypeError("Unsupported Content-Disposition update")
+
+        for selector, value in changes.items():
+            self.set_parameter(selector, value, quoted=quoted, encoding=encoding)
+
+        return self
+
+    def _refresh_views(self) -> None:
+        self.names, self.diagnostics = _derive_content_disposition_views(
+            self.parameters
+        )
+        self.options = parse_options_header(self.dump())[1]
+
+    def dump(self) -> str:
+        """Render the header, preserving raw text for untouched parameters."""
+        segments = []
+        if self.disposition:
+            segments.append(self.disposition)
+        segments.extend(parameter.raw for parameter in self.parameters)
+        return "; ".join(segments)
+
+    def to_header(self) -> str:
+        """Alias for dump."""
+        return self.dump()
+
+
+def _parameter_source_matches(
+    parameter: ContentDispositionParameter, source: str
+) -> bool:
+    if source in {"plain", "legacy", "fallback"}:
+        return parameter.continuation is None and not parameter.has_charset
+    if source in {"rfc2231", "extended", "star"}:
+        return parameter.has_charset or parameter.name.endswith("*")
+    if source == "continuation":
+        return parameter.continuation is not None
+    if source == "token":
+        return parameter.style == "token"
+    if source == "quoted":
+        return parameter.style == "quoted"
+    return False
+
+
+def parse_content_disposition(value: str | None) -> ContentDisposition:
+    """Parse a Content-Disposition header with parameter provenance.
+
+    Unlike parse_options_header, this preserves every syntactic parameter
+    source. In particular, filename English fallback and filename* Chinese
+    remain separate ContentDispositionName values instead of collapsing to one
+    dictionary key.
+
+    The returned object also contains diagnostics for duplicate, conflicting,
+    or unsupported sources. It is iterable as (disposition, options), and its
+    options mapping has the same last-value semantics as parse_options_header.
+
+    .. code-block:: python
+
+        parsed = parse_content_disposition(
+            'attachment; filename="archive; backup.txt"; '
+            "filename*=UTF-8''%E6%A1%A3%E6%A1%88.%E5%8D%B7%E5%AE%97"
+        )
+        [(name.source, name.value) for name in parsed.names]
+        [('plain', 'archive; backup.txt'), ('rfc2231', '档案.卷宗')]
+
+    :param value: The header value, or None.
+    :return: A structured ContentDisposition.
+
+    .. versionadded:: 3.2
+    """
+    if value is None:
+        return ContentDisposition("", [], [], [], {})
+
+    disposition, _, rest = value.partition(";")
+    disposition = disposition.strip(" 	")
+    rest = rest.strip(" 	")
+
+    if not disposition or not rest:
+        return ContentDisposition(
+            disposition,
+            [],
+            [],
+            [],
+            parse_options_header(value)[1],
+            original=value,
+        )
+
+    raw_parts, scan_diagnostics = _scan_content_disposition_parts(rest)
+    parameters = _build_content_disposition_parameters(raw_parts)
+    names, view_diagnostics = _derive_content_disposition_views(parameters)
+    diagnostics = [
+        *scan_diagnostics,
+        *view_diagnostics,
+    ]
+
+    return ContentDisposition(
+        disposition,
+        parameters,
+        names,
+        diagnostics,
+        parse_options_header(value)[1],
+        original=value,
+    )
+
+
+def update_content_disposition(
+    header: str | None,
+    updates: cabc.Mapping[t.Any, t.Any]
+    | cabc.Iterable[ParameterUpdate | tuple[t.Any, t.Any]]
+    | str
+    | None = None,
+    new_value: t.Any = None,
+    *,
+    select: t.Any = None,
+    quoted: bool | None = None,
+    encoding: str | None = None,
+) -> str:
+    """Update selected Content-Disposition parameters and return the header.
+
+    Mapping keys select parameters by wire name (for example filename or
+    filename*), index, or a (name, source) tuple. Only selected raw parameter
+    segments are regenerated; quoted values and unknown parameters keep their
+    original text and semantics.
+
+    .. code-block:: python
+
+        update_content_disposition(header, {"filename": "museum; backup.pdf"})
+
+    :param header: The original Content-Disposition header value.
+    :param updates: A mapping of selectors to new values, an iterable of
+        ParameterUpdate, or a selector string when new_value is supplied.
+    :param new_value: The value for a string selector passed as updates.
+    :param select: Alternative selector when updates is the new value.
+    :param quoted: Force or suppress quoting for a normal parameter.
+    :param encoding: Charset for an RFC 2231 parameter update.
+    :return: The rendered header value.
+
+    .. versionadded:: 3.2
+    """
+    parsed = parse_content_disposition(header)
+    parsed.update(
+        updates,
+        new_value,
+        select=select,
+        quoted=quoted,
+        encoding=encoding,
+    )
+    return parsed.dump()
+
+
+parse_content_disposition_header = parse_content_disposition
+rewrite_content_disposition = update_content_disposition
+edit_content_disposition = update_content_disposition
 
 
 _TAnyAccept = t.TypeVar("_TAnyAccept", bound="ds.Accept")

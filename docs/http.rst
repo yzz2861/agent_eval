@@ -43,6 +43,83 @@ by :rfc:`2616`, Werkzeug implements some custom data structures that are
 
 .. autofunction:: parse_options_header
 
+Source-aware Content-Disposition
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ordinary parse_options_header result is a flat mapping. When a header
+contains both a legacy filename parameter and an RFC 2231 filename*
+parameter, both canonicalize to filename and the later value replaces the
+earlier one. Use parse_content_disposition when a relay needs to retain which
+source supplied each resolved file name and to report ambiguity.
+
+The following example models an archive that has an English fallback name
+containing a semicolon for an older receiver and an original Chinese name
+with a Chinese extension for a newer receiver. The processing program changes
+only the selected legacy extension. Forwarding the rendered header through
+werkzeug.datastructures.Headers and parsing it again keeps the two sources
+distinguishable.
+
+.. code-block:: python
+
+    from urllib.parse import quote
+
+    from werkzeug.datastructures import Headers
+    from werkzeug.http import parse_content_disposition
+    from werkzeug.http import update_content_disposition
+
+    safe_chars = "!#$&+-.^_`|~"
+    chinese_name = "馆藏档案.卷宗"
+    encoded_chinese = quote(chinese_name, safe=safe_chars)
+    header = (
+        'attachment; filename="museum; english-backup.txt"; '
+        f"filename*=UTF-8''{encoded_chinese}; name=archive"
+    )
+
+    parsed = parse_content_disposition(header)
+    [(name.source, name.value) for name in parsed.names]
+    # [('plain', 'museum; english-backup.txt'),
+    #  ('rfc2231', '馆藏档案.卷宗')]
+
+    [diagnostic.code for diagnostic in parsed.diagnostics]
+    # ['filename_source_ambiguity']
+
+    forwarded_header = update_content_disposition(
+        header, {"filename": "museum; english-backup.pdf"}
+    )
+    # attachment; filename="museum; english-backup.pdf";
+    # filename*=UTF-8''%E9%A6%86%E8%97%8F%E6%A1%A3%E6%A1%88.%E5%8D%B7%E5%AE%97;
+    # name=archive
+
+    received_header = Headers(
+        [("Content-Disposition", forwarded_header)]
+    )["Content-Disposition"]
+    reread = parse_content_disposition(received_header)
+    [(name.source, name.value) for name in reread.names]
+    # [('plain', 'museum; english-backup.pdf'),
+    #  ('rfc2231', '馆藏档案.卷宗')]
+
+The mapping passed to update_content_disposition selects parameters by wire
+name, integer position, or a (name, source) tuple. Untouched parameters are
+rendered from their original raw text, so quoted values and unknown
+parameters retain their original syntax and semantics. Pass None as a value
+to remove the selected parameter.
+
+.. autofunction:: parse_content_disposition
+
+.. autofunction:: update_content_disposition
+
+.. autoclass:: ContentDisposition
+    :members:
+
+.. autoclass:: ContentDispositionName
+    :members:
+
+.. autoclass:: ContentDispositionParameter
+    :members:
+
+.. autoclass:: ContentDispositionDiagnostic
+    :members:
+
 .. autofunction:: parse_set_header
 
 .. autofunction:: parse_list_header
