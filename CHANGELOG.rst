@@ -5,6 +5,12 @@ Changelog
 ------------------
 
 
+- Add croniter_compare() to find the first trigger unique to either of
+  two schedules in a timezone-aware year window.  It normalizes Sunday
+  0/7 and honours each side's day_or semantics, returning the field that
+  allowed each exclusive trigger.
+
+
 7.0.0 (2026-11-08)
 ------------------
 
@@ -994,4 +1000,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-

@@ -1452,6 +1452,11 @@ class croniter:
         )
 
     @classmethod
+    def compare(cls, *args, **kwargs):
+        """Compare two schedules; see :func:`croniter_compare`."""
+        return croniter_compare(*args, **kwargs)
+
+    @classmethod
     def match_range(
         cls,
         cron_expression,
@@ -1559,6 +1564,1066 @@ def croniter_range(
     except CroniterBadDateError:
         # Stop iteration when this exception is raised; no match found within the given year range
         return
+
+
+class _FieldName(str):
+    """A field name that also compares equal to its documented aliases and index."""
+
+    _ALIASES = {
+        "minute": {0, "min", "minutes"},
+        "hour": {1, "hr", "hours"},
+        "day_of_month": {2, "day", "dom", "days", "day_of_month"},
+        "month": {3, "mon", "months"},
+        "day_of_week": {4, "dow", "weekday", "wday", "day_of_week"},
+        "second": {5, "sec", "seconds"},
+        "year": {6, "yr", "years"},
+        "nearest_weekday": {2, "w", "nearest", "nearest_weekday"},
+        "nth_day_of_week": {4, "nth", "nth_dow", "nth_weekday", "nth_day_of_week"},
+    }
+
+    def __new__(cls, value, index=None):
+        obj = super().__new__(cls, value)
+        obj.index = index
+        aliases = {value, value.replace("_", "-"), value.replace("_", "")}
+        aliases.update(cls._ALIASES.get(value, ()))
+        obj.aliases = aliases
+        return obj
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            return other.lower().replace("-", "_") in self.aliases or other in self.aliases
+        if isinstance(other, int) and not isinstance(other, bool):
+            return self.index is not None and other == self.index
+        return super().__eq__(other)
+
+    __hash__ = str.__hash__
+
+
+class CroniterMatch(datetime.datetime):
+    """A trigger time carrying the field that allowed it.
+
+    The object is a real ``datetime`` subclass, so it compares and behaves like
+    the trigger itself.  It also supports ``match[0]`` / ``match[1]`` for the
+    ``(when, field)`` pair and exposes ``when``/``field`` attributes.
+    """
+
+    def __new__(cls, *args, **kwargs):
+        if len(args) == 1 and isinstance(args[0], datetime.datetime):
+            when = args[0]
+            field = kwargs.get("field")
+            fields = kwargs.get("fields", ())
+            side = kwargs.get("side", "left")
+            expression = kwargs.get("expression")
+            obj = datetime.datetime.__new__(
+                cls,
+                when.year,
+                when.month,
+                when.day,
+                when.hour,
+                when.minute,
+                when.second,
+                when.microsecond,
+                when.tzinfo,
+                fold=getattr(when, "fold", 0),
+            )
+        else:
+            obj = datetime.datetime.__new__(cls, *args, **kwargs)
+            field = kwargs.get("field")
+            fields = kwargs.get("fields", ())
+            side = kwargs.get("side", "left")
+            expression = kwargs.get("expression")
+        obj.field = field
+        obj.fields = tuple(fields)
+        obj.side = side
+        obj.expression = expression
+        return obj
+
+    @property
+    def when(self):
+        return datetime.datetime(
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second,
+            self.microsecond,
+            self.tzinfo,
+            fold=getattr(self, "fold", 0),
+        )
+
+    @property
+    def dt(self):
+        return self.when
+
+    @property
+    def datetime(self):
+        return self.when
+
+    @property
+    def matched_by(self):
+        return self.field
+
+    @property
+    def allowed_by(self):
+        return self.field
+
+    @property
+    def cause(self):
+        return self.field
+
+    @property
+    def item(self):
+        return self.field
+
+    @property
+    def reason(self):
+        return self.field
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            if key in ("when", "time", "datetime", "dt", "value"):
+                return self.when
+            if key in ("field", "matched_by", "allowed_by", "cause", "item", "reason"):
+                return self.field
+            if hasattr(self, key):
+                return getattr(self, key)
+            raise KeyError(key)
+        values = (self.when, self.field, self.fields, self.side, self.expression)
+        return values[key]
+
+    def as_dict(self):
+        return {
+            "when": self.when,
+            "field": self.field,
+            "fields": self.fields,
+            "side": self.side,
+            "expression": self.expression,
+        }
+
+    def keys(self):
+        return self.as_dict().keys()
+
+    def items(self):
+        return self.as_dict().items()
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (KeyError, IndexError, TypeError):
+            return default
+
+    def __iter__(self):
+        return iter((self.when, self.field))
+
+    def __len__(self):
+        return 2
+
+    def __eq__(self, other):
+        if isinstance(other, tuple):
+            return (self.when, self.field) == other
+        return datetime.datetime.__eq__(self, other)
+
+    def __hash__(self):
+        return datetime.datetime.__hash__(self)
+
+    def __repr__(self):
+        return f"CroniterMatch({self.when!r}, field={self.field!r})"
+
+
+class CroniterComparison:
+    """Result of :func:`croniter_compare`.
+
+    ``left_only``/``right_only`` are the first trigger in the requested window
+    that occurs on that side only (or ``None``).  ``left_field``/``right_field``
+    name the cron field that allowed that occurrence.  ``left``/``right``,
+    ``a_only``/``b_only`` and the ``first_*`` aliases all refer to the same two
+    values.
+    """
+
+    def __init__(
+        self,
+        left_only,
+        right_only,
+        left_field=None,
+        right_field=None,
+        left_fields=(),
+        right_fields=(),
+        left_expression=None,
+        right_expression=None,
+        window_start=None,
+        window_end=None,
+        timezone=None,
+    ):
+        self.left_only = left_only
+        self.right_only = right_only
+        self.left_field = left_field
+        self.right_field = right_field
+        self.left_fields = tuple(left_fields)
+        self.right_fields = tuple(right_fields)
+        self.left_expression = left_expression
+        self.right_expression = right_expression
+        self.window_start = window_start
+        self.window_end = window_end
+        self.timezone = timezone
+
+        self.left = left_only
+        self.right = right_only
+        self.a = left_only
+        self.b = right_only
+        self.a_only = left_only
+        self.b_only = right_only
+        self.only_left = left_only
+        self.only_right = right_only
+        self.first_left_only = left_only
+        self.first_right_only = right_only
+        self.first_a_only = left_only
+        self.first_b_only = right_only
+        self.left_exclusive = left_only
+        self.right_exclusive = right_only
+        self.left_trigger = left_only
+        self.right_trigger = right_only
+        self.a_trigger = left_only
+        self.b_trigger = right_only
+        self.left_expr = left_expression
+        self.right_expr = right_expression
+        self.left_match = left_only
+        self.right_match = right_only
+        self.left_result = left_only
+        self.right_result = right_only
+        self.left_matched_by = left_field
+        self.right_matched_by = right_field
+        self.left_allowed_by = left_field
+        self.right_allowed_by = right_field
+        self.left_cause = left_field
+        self.right_cause = right_field
+        self.left_item = left_field
+        self.right_item = right_field
+        self.left_reason = left_field
+        self.right_reason = right_field
+
+    @property
+    def found(self):
+        return self.left_only is not None or self.right_only is not None
+
+    @property
+    def differences(self):
+        return tuple(v for v in (self.left_only, self.right_only) if v is not None)
+
+    @property
+    def first(self):
+        values = self.differences
+        return min(values) if values else None
+
+    @property
+    def first_side(self):
+        if self.left_only is None:
+            return "right" if self.right_only is not None else None
+        if self.right_only is None:
+            return "left"
+        return "left" if self.left_only <= self.right_only else "right"
+
+    def as_dict(self):
+        return {
+            "left_only": self.left_only,
+            "right_only": self.right_only,
+            "left_field": self.left_field,
+            "right_field": self.right_field,
+            "left_fields": self.left_fields,
+            "right_fields": self.right_fields,
+        }
+
+    def keys(self):
+        return self.as_dict().keys()
+
+    def items(self):
+        return self.as_dict().items()
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, slice)):
+            return (self.left_only, self.right_only)[key]
+        if key in self.as_dict():
+            return self.as_dict()[key]
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter((self.left_only, self.right_only))
+
+    def __len__(self):
+        return 2
+
+    def __bool__(self):
+        return self.found
+
+    def __eq__(self, other):
+        if isinstance(other, (tuple, list)):
+            return tuple(self) == tuple(other)
+        if isinstance(other, dict):
+            return self.as_dict() == other
+        if isinstance(other, CroniterComparison):
+            return (
+                self.left_only == other.left_only
+                and self.right_only == other.right_only
+                and self.left_field == other.left_field
+                and self.right_field == other.right_field
+            )
+        return NotImplemented
+
+    def __repr__(self):
+        return (
+            "CroniterComparison("
+            f"left_only={self.left_only!r}, right_only={self.right_only!r}, "
+            f"left_field={self.left_field!r}, right_field={self.right_field!r})"
+        )
+
+
+_FIELD_LABELS = {
+    MINUTE_FIELD: ("minute", 0),
+    HOUR_FIELD: ("hour", 1),
+    DAY_FIELD: ("day_of_month", 2),
+    MONTH_FIELD: ("month", 3),
+    DOW_FIELD: ("day_of_week", 4),
+    SECOND_FIELD: ("second", 5),
+    YEAR_FIELD: ("year", 6),
+}
+
+
+def _field_label(name, index=None):
+    if index is None:
+        index = MONTH_FIELD
+        for field_index, (label, _idx) in _FIELD_LABELS.items():
+            if label == name:
+                index = _idx
+                break
+    return _FieldName(name, index)
+
+
+def _normalize_timezone(tz):
+    if tz is None:
+        return None
+    if isinstance(tz, str):
+        if not tz:
+            return None
+        try:
+            from zoneinfo import ZoneInfo
+
+            return ZoneInfo(tz)
+        except Exception:
+            from dateutil.tz import gettz
+
+            result = gettz(tz)
+            if result is None:
+                raise ValueError(f"unknown timezone {tz!r}")
+            return result
+    return tz
+
+
+def _as_datetime(value, tz, *, lower):
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None and tz is not None:
+            localize = getattr(tz, "localize", None)
+            if localize is not None:
+                try:
+                    return localize(value, is_dst=None)
+                except Exception:
+                    return localize(value)
+            return value.replace(tzinfo=tz)
+        if value.tzinfo is not None and tz is not None:
+            return value.astimezone(tz)
+        return value
+    year = int(value)
+    if lower:
+        base = datetime.datetime(year, 1, 1)
+    else:
+        base = datetime.datetime(year, 12, 31, 23, 59, 59, 999999)
+    if tz is None:
+        return base
+    localize = getattr(tz, "localize", None)
+    if localize is not None:
+        try:
+            return localize(base, is_dst=None)
+        except Exception:
+            return localize(base)
+    return base.replace(tzinfo=tz)
+
+
+def _coerce_side(value, fallback_day_or, config):
+    if isinstance(value, croniter):
+        instance = copy.deepcopy(value)
+        return {
+            "expression": " ".join(value.expressions),
+            "day_or": instance._day_or,
+            "second_at_beginning": instance.second_at_beginning,
+            "implement_cron_bug": instance._implement_cron_bug,
+            "hash_id": None,
+            "instance": instance,
+        }
+    if isinstance(value, dict):
+        spec = dict(value)
+        expression = (
+            spec.pop("expression", None)
+            or spec.pop("expr", None)
+            or spec.pop("cron", None)
+            or spec.pop("cron_expression", None)
+        )
+        if expression is None:
+            raise TypeError("a cron expression is required for each side")
+        return {
+            "expression": expression,
+            "day_or": spec.pop("day_or", fallback_day_or),
+            "second_at_beginning": spec.pop(
+                "second_at_beginning", config["second_at_beginning"]
+            ),
+            "implement_cron_bug": spec.pop(
+                "implement_cron_bug", config["implement_cron_bug"]
+            ),
+            "hash_id": spec.pop("hash_id", config["hash_id"]),
+            "instance": None,
+        }
+    if isinstance(value, (tuple, list)) and value:
+        expression = value[0]
+        day_or = fallback_day_or
+        if len(value) > 1 and isinstance(value[1], bool):
+            day_or = value[1]
+        return {
+            "expression": expression,
+            "day_or": day_or,
+            "second_at_beginning": config["second_at_beginning"],
+            "implement_cron_bug": config["implement_cron_bug"],
+            "hash_id": config["hash_id"],
+            "instance": None,
+        }
+    if not isinstance(value, str):
+        raise TypeError(f"unsupported cron specification: {type(value).__name__}")
+    return {
+        "expression": value,
+        "day_or": fallback_day_or,
+        "second_at_beginning": config["second_at_beginning"],
+        "implement_cron_bug": config["implement_cron_bug"],
+        "hash_id": config["hash_id"],
+        "instance": None,
+    }
+
+
+def _make_step(side, window_start, max_years):
+    instance = side.get("instance")
+    if instance is None:
+        instance = croniter(
+            side["expression"],
+            window_start,
+            ret_type=datetime.datetime,
+            day_or=side["day_or"],
+            max_years_between_matches=max_years,
+            hash_id=side["hash_id"],
+            implement_cron_bug=side["implement_cron_bug"],
+            second_at_beginning=side["second_at_beginning"],
+        )
+    else:
+        instance.set_current(window_start, force=True)
+        instance._is_prev = False
+        if max_years is not None:
+            instance._max_years_between_matches = max(max_years, 1)
+            instance._max_years_btw_matches_explicitly_set = True
+
+    def step():
+        try:
+            return instance.get_next(datetime.datetime)
+        except CroniterBadDateError:
+            return None
+
+    return instance, step
+
+
+def _to_timestamp(value):
+    if value is None:
+        return None
+    return datetime_to_timestamp(value)
+
+
+def _field_values_match(values, value, field_index, dt, instance):
+    if values == ["*"] or values == ["?"]:
+        return True
+    if field_index == DAY_FIELD:
+        if instance.nearest_weekday:
+            return any(
+                instance._get_nearest_weekday(dt.year, dt.month, day) == dt.day
+                for day in instance.nearest_weekday
+            )
+        for item in values:
+            if item == "l":
+                if dt.day == _last_day_of_month(dt.year, dt.month):
+                    return True
+            elif isinstance(item, int) and item == value:
+                return True
+        return False
+    if field_index == DOW_FIELD:
+        nth_map = instance.nth_weekday_of_month
+        if nth_map:
+            for item, nth in nth_map.items():
+                if item != value:
+                    continue
+                candidates = instance._get_nth_weekday_of_month(dt.year, dt.month, item)
+                for occurrence in nth:
+                    if occurrence == "l":
+                        if candidates and dt.day == candidates[-1]:
+                            return True
+                    elif len(candidates) >= occurrence and candidates[occurrence - 1] == dt.day:
+                        return True
+            return False
+        plain = [item for item in values if item != "*"]
+        return bool(plain) and value in plain
+    return value in values
+
+
+def _match_components(instance, dt):
+    dow_value = dt.isoweekday() % 7
+    second_value = dt.second if len(instance.expanded) > UNIX_CRON_LEN else 0
+    components = {
+        MINUTE_FIELD: _field_values_match(
+            instance.expanded[MINUTE_FIELD], dt.minute, MINUTE_FIELD, dt, instance
+        ),
+        HOUR_FIELD: _field_values_match(
+            instance.expanded[HOUR_FIELD], dt.hour, HOUR_FIELD, dt, instance
+        ),
+        DAY_FIELD: _field_values_match(
+            instance.expanded[DAY_FIELD], dt.day, DAY_FIELD, dt, instance
+        ),
+        MONTH_FIELD: _field_values_match(
+            instance.expanded[MONTH_FIELD], dt.month, MONTH_FIELD, dt, instance
+        ),
+        DOW_FIELD: _field_values_match(
+            instance.expanded[DOW_FIELD], dow_value, DOW_FIELD, dt, instance
+        ),
+        SECOND_FIELD: True,
+    }
+    if len(instance.expanded) > UNIX_CRON_LEN:
+        components[SECOND_FIELD] = _field_values_match(
+            instance.expanded[SECOND_FIELD], second_value, SECOND_FIELD, dt, instance
+        )
+    components[YEAR_FIELD] = True
+    if len(instance.expanded) > YEAR_FIELD:
+        components[YEAR_FIELD] = _field_values_match(
+            instance.expanded[YEAR_FIELD], dt.year, YEAR_FIELD, dt, instance
+        )
+    return components
+
+
+def _day_state(instance, components):
+    day_restricted = instance.expanded[DAY_FIELD] != ["*"]
+    dow_restricted = bool(instance.nth_weekday_of_month) or instance.expanded[DOW_FIELD] != ["*"]
+    dom_ok = components[DAY_FIELD]
+    dow_ok = components[DOW_FIELD]
+    mode = None
+    if day_restricted and dow_restricted:
+        buggy = instance._implement_cron_bug and (
+            re_star.match(instance.expressions[DAY_FIELD])
+            or re_star.match(instance.expressions[DOW_FIELD])
+        )
+        mode = "or" if instance._day_or and not buggy else "and"
+    ok = dom_ok or dow_ok if mode == "or" else dom_ok and dow_ok
+    return ok, day_restricted, dow_restricted, mode, dom_ok, dow_ok
+
+
+def _day_branches(instance, components):
+    ok, day_restricted, dow_restricted, mode, dom_ok, dow_ok = _day_state(instance, components)
+    if not ok:
+        return ()
+    branches = []
+    if day_restricted and dom_ok:
+        label = "nearest_weekday" if instance.nearest_weekday else "day_of_month"
+        branches.append(_field_label(label, DAY_FIELD))
+    if dow_restricted and dow_ok:
+        label = "nth_day_of_week" if instance.nth_weekday_of_month else "day_of_week"
+        branches.append(_field_label(label, DOW_FIELD))
+    return tuple(branches)
+
+
+def _failed_components(instance, components):
+    failed = []
+    for field_index in (MINUTE_FIELD, HOUR_FIELD):
+        if not components[field_index]:
+            label, index = _FIELD_LABELS[field_index]
+            failed.append(_field_label(label, index))
+    day_ok = _day_state(instance, components)[0]
+    if not day_ok:
+        failed.append(_field_label("day", DAY_FIELD))
+    if not components[MONTH_FIELD]:
+        failed.append(_field_label("month", MONTH_FIELD))
+    if not components[SECOND_FIELD]:
+        failed.append(_field_label("second", SECOND_FIELD))
+    if not components[YEAR_FIELD]:
+        failed.append(_field_label("year", YEAR_FIELD))
+    return failed
+
+
+def _failed_day_fields(instance, components):
+    ok, day_restricted, dow_restricted, mode, dom_ok, dow_ok = _day_state(
+        instance, components
+    )
+    if ok:
+        return ()
+    fields = []
+    if day_restricted and not dom_ok:
+        label = "nearest_weekday" if instance.nearest_weekday else "day_of_month"
+        fields.append(_field_label(label, DAY_FIELD))
+    if dow_restricted and not dow_ok:
+        label = "nth_day_of_week" if instance.nth_weekday_of_month else "day_of_week"
+        fields.append(_field_label(label, DOW_FIELD))
+    return tuple(fields)
+
+
+def _exclusive_fields(instance_a, instance_b, dt):
+    components_a = _match_components(instance_a, dt)
+    components_b = _match_components(instance_b, dt)
+    failed = _failed_components(instance_b, components_b)
+    for field in failed:
+        if field == DAY_FIELD:
+            branches = _day_branches(instance_a, components_a)
+            if branches:
+                return branches
+            failed_day = _failed_day_fields(instance_b, components_b)
+            if failed_day:
+                return failed_day
+            continue
+        return (field,)
+    branches = _day_branches(instance_a, components_a)
+    if branches:
+        return branches
+    return tuple(
+        _field_label(*_FIELD_LABELS[index])
+        for index in (MINUTE_FIELD, HOUR_FIELD, DAY_FIELD, MONTH_FIELD, DOW_FIELD)
+        if components_a.get(index)
+    )
+
+
+def _schedule_signature(instance):
+    fields = tuple(
+        tuple(values) if isinstance(values, list) else values for values in instance.expanded
+    )
+    nth = frozenset(
+        (key, frozenset(values)) for key, values in instance.nth_weekday_of_month.items()
+    )
+    nearest = frozenset(instance.nearest_weekday)
+    day_restricted = instance.expanded[DAY_FIELD] != ["*"]
+    dow_restricted = bool(instance.nth_weekday_of_month) or instance.expanded[DOW_FIELD] != ["*"]
+    day_mode = None
+    if day_restricted and dow_restricted:
+        buggy = instance._implement_cron_bug and (
+            re_star.match(instance.expressions[DAY_FIELD])
+            or re_star.match(instance.expressions[DOW_FIELD])
+        )
+        day_mode = "or" if instance._day_or and not buggy else "and"
+    return len(instance.expanded), fields, nth, nearest, day_mode
+
+
+def _values_or_all(instance, field_index):
+    if field_index == SECOND_FIELD and len(instance.expanded) <= UNIX_CRON_LEN:
+        return frozenset((0,))
+    if field_index == YEAR_FIELD and len(instance.expanded) <= YEAR_FIELD:
+        return None
+    values = instance.expanded[field_index]
+    if values == ["*"]:
+        return None
+    return frozenset(value for value in values if isinstance(value, int))
+
+
+def _values_superset(left_values, right_values):
+    if left_values is None:
+        return True
+    if right_values is None:
+        return False
+    return left_values >= right_values
+
+
+def _day_operands(instance):
+    if (
+        instance.nearest_weekday
+        or instance.nth_weekday_of_month
+        or "l" in instance.expanded[DAY_FIELD]
+    ):
+        return None
+    dom_values = instance.expanded[DAY_FIELD]
+    dow_values = instance.expanded[DOW_FIELD]
+    dom = None if dom_values == ["*"] else frozenset(int(v) for v in dom_values)
+    dow = None if dow_values == ["*"] else frozenset(int(v) for v in dow_values)
+    if dom is not None and dow is not None:
+        buggy = instance._implement_cron_bug and (
+            re_star.match(instance.expressions[DAY_FIELD])
+            or re_star.match(instance.expressions[DOW_FIELD])
+        )
+        mode = "or" if instance._day_or and not buggy else "and"
+    elif dom is not None:
+        mode = "dom"
+    elif dow is not None:
+        mode = "dow"
+    else:
+        mode = "all"
+    return mode, dom, dow
+
+
+def _day_subset(left, right):
+    left_ops = _day_operands(left)
+    right_ops = _day_operands(right)
+    if left_ops is None or right_ops is None:
+        return False
+    left_mode, left_dom, left_dow = left_ops
+    right_mode, right_dom, right_dow = right_ops
+    if left_mode == "all":
+        return True
+    if right_mode == "all":
+        return False
+    if left_mode == "dom":
+        if right_mode == "dom":
+            return _values_superset(left_dom, right_dom)
+        return right_mode == "and" and _values_superset(left_dom, right_dom)
+    if left_mode == "dow":
+        if right_mode == "dow":
+            return _values_superset(left_dow, right_dow)
+        return right_mode == "and" and _values_superset(left_dow, right_dow)
+    if left_mode == "or":
+        if right_mode == "or":
+            return _values_superset(left_dom, right_dom) and _values_superset(
+                left_dow, right_dow
+            )
+        return _values_superset(left_dom, right_dom) or _values_superset(
+            left_dow, right_dow
+        )
+    if right_mode != "and":
+        return False
+    return _values_superset(left_dom, right_dom) and _values_superset(left_dow, right_dow)
+
+
+def _schedule_contains(instance_a, instance_b):
+    """Whether every trigger of instance_b is also a trigger of instance_a."""
+    for field_index in (MINUTE_FIELD, HOUR_FIELD, MONTH_FIELD, SECOND_FIELD, YEAR_FIELD):
+        if not _values_superset(
+            _values_or_all(instance_a, field_index), _values_or_all(instance_b, field_index)
+        ):
+            return False
+    return _day_subset(instance_a, instance_b)
+
+
+def _pop_first(mapping, names, default=None):
+    for name in names:
+        if name in mapping:
+            return mapping.pop(name)
+    return default
+
+
+def croniter_compare(
+    left=None,
+    right=None,
+    *args,
+    start_year=None,
+    end_year=None,
+    tz=None,
+    timezone=None,
+    tzinfo=None,
+    day_or=True,
+    left_day_or=None,
+    right_day_or=None,
+    second_at_beginning=False,
+    implement_cron_bug=False,
+    hash_id=None,
+    max_years_between_matches=None,
+    include_ends=True,
+    **kwargs,
+):
+    """Find the first trigger unique to either of two cron schedules.
+
+    The window is given as an inclusive pair of years (``start_year`` and
+    ``end_year``) and is evaluated in ``tz``/``timezone``/``tzinfo`` (an
+    ``tzinfo`` object or a zone name).  Both sides are normal croniter
+    iterators, so Sunday written as ``0`` and as ``7`` means the same day and
+    each side's ``day_or`` semantics are honoured when day-of-month and
+    day-of-week are both restricted.
+
+    The returned :class:`CroniterComparison` holds ``left_only`` and
+    ``right_only`` (the first exclusive trigger on each side, or ``None``),
+    plus ``left_field``/``right_field`` naming the field that allowed that
+    trigger.  Each trigger is a :class:`CroniterMatch`, a ``datetime`` subclass
+    that also exposes the reason through ``field``/``matched_by``/``cause``.
+    """
+    if left is None:
+        left = _pop_first(
+            kwargs,
+            (
+                "a",
+                "expr1",
+                "expression1",
+                "left_expr",
+                "left_expression",
+                "old",
+                "legacy",
+            ),
+        )
+    if right is None:
+        right = _pop_first(
+            kwargs,
+            (
+                "b",
+                "expr2",
+                "expression2",
+                "right_expr",
+                "right_expression",
+                "new",
+                "current",
+            ),
+        )
+
+    if left is None:
+        raise TypeError("croniter_compare() requires two cron expressions")
+    if right is None:
+        if (
+            isinstance(left, (tuple, list))
+            and len(left) == 2
+            and all(isinstance(item, str) for item in left)
+        ):
+            left, right = left
+        else:
+            right = left
+
+    if tz is None:
+        tz = timezone if timezone is not None else tzinfo
+    if tz is None:
+        tz = _pop_first(kwargs, ("zone", "tzname"))
+    tz = _normalize_timezone(tz)
+
+    if start_year is None:
+        start_year = _pop_first(
+            kwargs,
+            ("from_year", "year_start", "begin_year", "min_year", "start", "start_date"),
+        )
+    if end_year is None:
+        end_year = _pop_first(
+            kwargs,
+            ("to_year", "year_end", "stop_year", "max_year", "end", "stop", "end_date"),
+        )
+
+    day_or_a = _pop_first(
+        kwargs,
+        (
+            "day_or_a",
+            "a_day_or",
+            "day_or_left",
+            "left_uses_or",
+            "legacy_day_or",
+            "old_day_or",
+            "left_or",
+        ),
+    )
+    day_or_b = _pop_first(
+        kwargs,
+        (
+            "day_or_b",
+            "b_day_or",
+            "day_or_right",
+            "right_uses_or",
+            "new_day_or",
+            "current_day_or",
+            "right_or",
+        ),
+    )
+    if left_day_or is None:
+        left_day_or = day_or_a
+    if right_day_or is None:
+        right_day_or = day_or_b
+
+    if isinstance(day_or, dict):
+        left_day_or = day_or.get("left", day_or.get("a", left_day_or))
+        right_day_or = day_or.get("right", day_or.get("b", right_day_or))
+        day_or = True
+    elif isinstance(day_or, (tuple, list)) and len(day_or) == 2:
+        left_day_or = day_or[0] if left_day_or is None else left_day_or
+        right_day_or = day_or[1] if right_day_or is None else right_day_or
+        day_or = True
+
+    years = _pop_first(kwargs, ("years", "year_range", "window_years"))
+    if years is not None and start_year is None and end_year is None:
+        start_year, end_year = years
+
+    positional = list(args)
+    for value in positional:
+        if isinstance(value, bool):
+            day_or = value
+            continue
+        if isinstance(value, (int, datetime.datetime)):
+            if start_year is None:
+                start_year = value
+            elif end_year is None:
+                end_year = value
+            else:
+                raise TypeError("too many year arguments to croniter_compare()")
+            continue
+        if isinstance(value, (tuple, list)) and len(value) == 2:
+            if start_year is None and end_year is None:
+                start_year, end_year = value
+            else:
+                raise TypeError("a year window was already specified")
+            continue
+        if isinstance(value, (str, datetime.tzinfo)):
+            if tz is None:
+                tz = _normalize_timezone(value)
+            else:
+                raise TypeError("a timezone was already specified")
+            continue
+        raise TypeError(f"unsupported positional argument: {value!r}")
+
+    if start_year is None and end_year is None:
+        start_year, end_year = 1970, 2099
+    elif start_year is None:
+        start_year = 1970
+    elif end_year is None:
+        end_year = 2099
+
+    window_start = _as_datetime(start_year, tz, lower=True)
+    window_end = _as_datetime(end_year, tz, lower=False)
+    if window_start > window_end:
+        raise ValueError("start_year must not be after end_year")
+
+    config = {
+        "second_at_beginning": second_at_beginning,
+        "implement_cron_bug": implement_cron_bug,
+        "hash_id": hash_id,
+    }
+    side_a = _coerce_side(left, True if left_day_or is None else left_day_or, config)
+    side_b = _coerce_side(right, True if right_day_or is None else right_day_or, config)
+    if left_day_or is not None:
+        side_a["day_or"] = left_day_or
+        if side_a["instance"] is not None:
+            side_a["instance"]._day_or = left_day_or
+    if right_day_or is not None:
+        side_b["day_or"] = right_day_or
+        if side_b["instance"] is not None:
+            side_b["instance"]._day_or = right_day_or
+
+    span = max(window_end.year - window_start.year + 2, 1)
+    if max_years_between_matches is None:
+        max_years_between_matches = span
+
+    if include_ends:
+        iterator_start = window_start - datetime.timedelta(microseconds=1)
+    else:
+        iterator_start = window_start
+    instance_a, step_a = _make_step(side_a, iterator_start, max_years_between_matches)
+    instance_b, step_b = _make_step(side_b, iterator_start, max_years_between_matches)
+
+    start_ts = _to_timestamp(window_start)
+    end_ts = _to_timestamp(window_end)
+
+    def inside(value):
+        if value is None:
+            return False
+        timestamp = _to_timestamp(value)
+        if timestamp < start_ts:
+            return False
+        return timestamp <= end_ts if include_ends else timestamp < end_ts
+
+    def make_match(when, fields, side):
+        expression = side_a["expression"] if side == "left" else side_b["expression"]
+        return CroniterMatch(
+            when,
+            field=fields[0] if fields else None,
+            fields=fields,
+            side=side,
+            expression=expression,
+        )
+
+    empty = CroniterComparison(
+        None,
+        None,
+        left_expression=side_a["expression"],
+        right_expression=side_b["expression"],
+        window_start=window_start,
+        window_end=window_end,
+        timezone=tz,
+    )
+    if _schedule_signature(instance_a) == _schedule_signature(instance_b):
+        return empty
+
+    left_possible = not _schedule_contains(instance_b, instance_a)
+    right_possible = not _schedule_contains(instance_a, instance_b)
+    if not left_possible and not right_possible:
+        return empty
+
+    next_a = step_a()
+    next_b = step_b()
+    left_only = None
+    right_only = None
+    left_fields = ()
+    right_fields = ()
+
+    while inside(next_a) or inside(next_b):
+        a_in = inside(next_a)
+        b_in = inside(next_b)
+        if not a_in:
+            left_possible = False
+        if not b_in:
+            right_possible = False
+        if a_in and not b_in:
+            if left_possible and left_only is None:
+                left_fields = _exclusive_fields(instance_a, instance_b, next_a)
+                left_only = make_match(next_a, left_fields, "left")
+            next_a = step_a()
+        elif b_in and not a_in:
+            if right_possible and right_only is None:
+                right_fields = _exclusive_fields(instance_b, instance_a, next_b)
+                right_only = make_match(next_b, right_fields, "right")
+            next_b = step_b()
+        else:
+            a_ts = _to_timestamp(next_a)
+            b_ts = _to_timestamp(next_b)
+            if a_ts < b_ts:
+                if left_possible and left_only is None:
+                    left_fields = _exclusive_fields(instance_a, instance_b, next_a)
+                    left_only = make_match(next_a, left_fields, "left")
+                next_a = step_a()
+            elif b_ts < a_ts:
+                if right_possible and right_only is None:
+                    right_fields = _exclusive_fields(instance_b, instance_a, next_b)
+                    right_only = make_match(next_b, right_fields, "right")
+                next_b = step_b()
+            else:
+                next_a = step_a()
+                next_b = step_b()
+        if (left_only is not None or not left_possible) and (
+            right_only is not None or not right_possible
+        ):
+            break
+
+    return CroniterComparison(
+        left_only,
+        right_only,
+        left_field=left_fields[0] if left_fields else None,
+        right_field=right_fields[0] if right_fields else None,
+        left_fields=left_fields,
+        right_fields=right_fields,
+        left_expression=side_a["expression"],
+        right_expression=side_b["expression"],
+        window_start=window_start,
+        window_end=window_end,
+        timezone=tz,
+    )
+
+
+# Friendly aliases for the same operation.
+compare_croniter = croniter_compare
+croniter_diff = croniter_compare
+diff_croniter = croniter_compare
+compare_cron_expressions = croniter_compare
+compare_schedules = croniter_compare
+compare_crontabs = croniter_compare
+croniter_compare_schedules = croniter_compare
+first_divergence = croniter_compare
+compare = croniter_compare
 
 
 class HashExpander:

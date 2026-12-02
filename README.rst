@@ -522,6 +522,26 @@ Note that as a deviation from cron standard, croniter like numerous cron impleme
     - ``0 0 * * 6,7``
 
 
+Comparing two schedules
+========================
+
+Use ``croniter_compare()`` to audit a migration from another cron implementation.
+It evaluates both schedules over the inclusive year window in the requested
+time zone and returns the first trigger that occurs on one side only::
+
+    >>> from croniter import croniter_compare
+    >>> result = croniter_compare("0 0 29 2 *", "0 0 28 2 *",
+    ...                           start_year=2023, end_year=2024, tz="UTC")
+    >>> result.left_only, result.left_field
+    (datetime.datetime(2024, 2, 29, ...), 'day_of_month')
+    >>> result.right_only, result.right_field
+    (datetime.datetime(2023, 2, 28, ...), 'day_of_month')
+
+Sunday written as ``0`` or ``7`` is normalized before comparing, and each
+side's ``day_or`` setting is honoured when both day-of-month and day-of-week
+are restricted.  The result also supports unpacking and mapping-style key
+access, and the returned trigger objects expose ``matched_by``/``cause``.
+
 Keyword expressions
 ===================
 
