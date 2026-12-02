@@ -470,6 +470,301 @@ class Event(object):
             trans.add_callback(trigger, func)
 
 
+_TRIGGER_CHAIN_SEQ = itertools.count(1)
+
+
+def _resolve_chain_step(event_data):
+    """Resolve the state and configured edge a queued trigger would use.
+
+    The chain guard consults the model graph at enqueue time, before the queue
+    is drained. Conditions are not evaluated here because queued triggers defer
+    condition checks until their entry is executed.
+
+    Returns:
+        tuple: ``(source_name, dest_name, transition)`` where the transition is
+        the first one configured for the resolved source state, or ``None``
+        values when the event/state cannot be resolved yet.
+    """
+    machine = event_data.machine
+    model = event_data.model
+    try:
+        state = machine.get_model_state(model)
+    except (AttributeError, ValueError):
+        return None, None, None
+    event = getattr(event_data, 'event', None)
+    transitions = event.transitions.get(state.name, []) if event is not None else []
+    transition = transitions[0] if transitions else None
+    dest = transition.dest if transition is not None else None
+    return state.name, dest, transition
+
+
+class TriggerChainNode(object):
+    """One recorded hop in a trigger chain.
+
+    Attributes:
+        seq (int): Zero-based position of the node within its chain.
+        chain_id (str): Identifier of the root chain this node belongs to.
+        model (object): The model the event is triggered on.
+        model_key (int): ``id(model)`` used for per-model cycle tracking.
+        event (str): Name of the triggered event.
+        source (str): Resolved source state name (``None`` if unresolved).
+        dest (str): Configured destination state name (``None`` for internal).
+        parent_seq (int): Sequence of the node whose callback enqueued this one.
+        depth (int): Nesting depth relative to the root (root is ``0``).
+        root (bool): Whether this is the chain's root event.
+        callback_triggered (bool): ``True`` when enqueued by a callback inside
+            another chain event rather than by an external button press.
+        executed (bool): Whether the queued entry was actually drained.
+        blocked (bool): Whether the guard suppressed this self-trigger.
+        reason (str): Block reason (``'cycle'`` or ``'max_chain_length'``).
+        transition (Transition): The actually executed transition, if any.
+    """
+
+    def __init__(self, chain_id, seq, model, event_name, source, dest,
+                 parent_seq=None, depth=0, root=False):
+        self.chain_id = chain_id
+        self.seq = seq
+        self.model = model
+        self.model_key = id(model)
+        self.event = event_name
+        self.source = source
+        self.dest = dest
+        self.parent_seq = parent_seq
+        self.depth = depth
+        self.root = root
+        self.callback_triggered = not root
+        self.executed = False
+        self.blocked = False
+        self.reason = None
+        self.transition = None
+        self.error = None
+
+    @property
+    def edge_key(self):
+        """Hashable model-aware key of the planned transition edge."""
+        return self.model_key, self.event, self.source, self.dest
+
+    @property
+    def cycle_blocked(self):
+        """Whether this node was blocked because it repeated a cycle edge."""
+        return self.blocked and self.reason == 'cycle'
+
+    def describe(self):
+        destination = self.dest if self.dest is not None else '<internal>'
+        if self.root:
+            tag = 'root'
+        elif self.blocked:
+            tag = 'blocked:%s' % self.reason
+        else:
+            tag = 'child'
+        model_name = type(self.model).__name__ if self.model is not None else '?'
+        source = self.source if self.source is not None else '?'
+        return '%s#%d d%d %s on %s: %s -> %s' % (
+            tag, self.seq, self.depth, self.event, model_name, source, destination)
+
+    def to_dict(self):
+        """Return a JSON-serializable description of the node."""
+        return {
+            'seq': self.seq,
+            'chain_id': self.chain_id,
+            'model': type(self.model).__name__ if self.model is not None else None,
+            'event': self.event,
+            'source': self.source,
+            'dest': self.dest,
+            'parent_seq': self.parent_seq,
+            'depth': self.depth,
+            'root': self.root,
+            'callback_triggered': self.callback_triggered,
+            'executed': self.executed,
+            'blocked': self.blocked,
+            'reason': self.reason,
+        }
+
+    def __repr__(self):
+        return '<TriggerChainNode(%s)@%s>' % (self.describe(), id(self))
+
+
+class TriggerChain(object):
+    """The ordered trigger chain spawned by one root event.
+
+    A chain starts when an external trigger drains an otherwise empty queue and
+    ends once the queue is empty again. Every event enqueued while the chain is
+    active (directly or transitively from an ``after`` or state callback) is
+    recorded as a :class:`TriggerChainNode`.
+    """
+
+    def __init__(self, chain_id=None):
+        self.id = chain_id or 'trigger-chain-%d' % next(_TRIGGER_CHAIN_SEQ)
+        self.nodes = []
+        self.root = None
+        self.current_node = None
+        self.finished = False
+        self.edge_keys = set()
+        self.state_visits = defaultdict(set)
+        self.blocked_count = 0
+
+    def add(self, node):
+        """Append a node to the chain and remember the root reference."""
+        self.nodes.append(node)
+        if node.root:
+            self.root = node
+        return node
+
+    def remember(self, node):
+        """Record a node's edge and visited states for cycle detection."""
+        self.edge_keys.add(node.edge_key)
+        if node.source is not None:
+            self.state_visits[node.model_key].add(node.source)
+        if node.dest is not None:
+            self.state_visits[node.model_key].add(node.dest)
+
+    @property
+    def length(self):
+        """Number of recorded nodes (including blocked attempts)."""
+        return len(self.nodes)
+
+    @property
+    def event_names(self):
+        """Ordered event names of all recorded nodes."""
+        return [node.event for node in self.nodes]
+
+    @property
+    def blocked_nodes(self):
+        """All nodes that were suppressed by the guard."""
+        return [node for node in self.nodes if node.blocked]
+
+    @property
+    def executed_nodes(self):
+        """All nodes whose queue entry was drained successfully."""
+        return [node for node in self.nodes if node.executed]
+
+    def path(self):
+        """Human-readable ordered description of the recorded chain."""
+        return [node.describe() for node in self.nodes]
+
+    def tree(self):
+        """Return the parent-linked chain as a nested list of node dictionaries."""
+        by_seq = {}
+        for node in self.nodes:
+            by_seq[node.seq] = {'node': node.to_dict(), 'children': []}
+        roots = []
+        for node in self.nodes:
+            item = by_seq[node.seq]
+            if node.parent_seq is None or node.parent_seq not in by_seq:
+                roots.append(item)
+            else:
+                by_seq[node.parent_seq]['children'].append(item)
+        return roots
+
+    def to_dict(self):
+        """Return a JSON-serializable description of the whole chain."""
+        return {
+            'id': self.id,
+            'finished': self.finished,
+            'length': self.length,
+            'blocked_count': self.blocked_count,
+            'nodes': [node.to_dict() for node in self.nodes],
+        }
+
+    def __repr__(self):
+        return '<TriggerChain(%s, %d nodes, %d blocked)@%s>' % (
+            self.id, self.length, self.blocked_count, id(self))
+
+
+class TriggerChainGuard(object):
+    """Optional protection policy for a queued :class:`Machine`.
+
+    The guard records the trigger chain caused by each root event and limits
+    self-trigger paths according to the machine's declared transition model:
+    once a planned ``(model, trigger, source, dest)`` edge has already been
+    used by the same root chain, repeating it closes a cycle (for example the
+    two-step ``focus <-> diagnose`` loop produced by interacting ``after``
+    callbacks) and the repeat is suppressed.
+
+    The guard is scoped to a single root chain. When the queue drains empty the
+    chain is finalized; the next external button press starts a fresh chain with
+    a full cycle budget, so an idle machine remains operable.
+
+    Args:
+        max_chain_length (int): Optional maximum number of nodes (including
+            the root) allowed per root chain. Further callback-triggered hops
+            are blocked with reason ``'max_chain_length'``.
+        detect_cycles (bool): When ``True`` (default), block repeated model
+            edges that close a cycle in the transition graph.
+        on_cycle (str): ``'block'`` (default) suppresses the cyclic trigger and
+            records a blocked node; ``'raise'`` raises
+            :class:`TriggerChainError` instead.
+    """
+
+    def __init__(self, max_chain_length=None, detect_cycles=True, on_cycle='block',
+                 max_nodes=None, max_depth=None):
+        length = max_chain_length if max_chain_length is not None else (
+            max_nodes if max_nodes is not None else max_depth)
+        if length is not None and (not isinstance(length, int) or length < 1):
+            raise ValueError('max_chain_length must be a positive integer or None')
+        if on_cycle not in ('block', 'raise'):
+            raise ValueError("on_cycle must be either 'block' or 'raise'")
+        self.max_chain_length = length
+        self.detect_cycles = bool(detect_cycles)
+        self.on_cycle = on_cycle
+        self.blocked_count = 0
+
+    def begin_root(self, event_data):
+        """Create and register the chain for an externally started root event."""
+        chain = TriggerChain()
+        source, dest, _transition = _resolve_chain_step(event_data)
+        node = TriggerChainNode(
+            chain.id, 0, event_data.model, event_data.event.name,
+            source, dest, parent_seq=None, depth=0, root=True)
+        chain.add(node)
+        chain.remember(node)
+        chain.current_node = node
+        return chain
+
+    def register(self, chain, event_data, parent):
+        """Register a callback-triggered event and apply the guard policy."""
+        seq = chain.length
+        depth = parent.depth + 1 if parent is not None else 1
+        source, dest, _transition = _resolve_chain_step(event_data)
+        node = TriggerChainNode(
+            chain.id, seq, event_data.model, event_data.event.name,
+            source, dest,
+            parent_seq=parent.seq if parent is not None else None,
+            depth=depth, root=False)
+        chain.add(node)
+
+        reason = self._violation_reason(chain, node)
+        if reason is not None:
+            node.blocked = True
+            node.reason = reason
+            chain.blocked_count += 1
+            self.blocked_count += 1
+            if self.on_cycle == 'raise':
+                raise TriggerChainError(self._format_violation(chain, node), chain=chain, node=node)
+            _LOGGER.warning('%sChain guard blocked self-trigger %s',
+                            event_data.machine.name, node.describe())
+        else:
+            chain.remember(node)
+        return node
+
+    def finish(self, chain):
+        """Mark a chain as finalized after its queue drained."""
+        chain.finished = True
+        chain.current_node = None
+
+    def _violation_reason(self, chain, node):
+        if self.detect_cycles and node.edge_key in chain.edge_keys:
+            return 'cycle'
+        if self.max_chain_length is not None and chain.length > self.max_chain_length:
+            return 'max_chain_length'
+        return None
+
+    @staticmethod
+    def _format_violation(chain, node):
+        return ("Trigger chain %s would repeat edge %s (reason=%s); chain path: %s"
+                % (chain.id, node.edge_key, node.reason, ' -> '.join(chain.event_names)))
+
+
 class Machine(object):
     """Machine manages states, transitions and models. In case it is initialized without a specific model
     (or specifically no model), it will also act as a model itself. Machine takes also care of decorating
@@ -512,7 +807,7 @@ class Machine(object):
                  ordered_transitions=False, ignore_invalid_triggers=None,
                  before_state_change=None, after_state_change=None, name=None,
                  queued=False, prepare_event=None, finalize_event=None, model_attribute='state', model_override=False,
-                 on_exception=None, on_final=None, **kwargs):
+                 on_exception=None, on_final=None, chain_guard=None, **kwargs):
         """
         Args:
             model (object or list): The object(s) whose states we want to manage. If set to `Machine.self_literal`
@@ -558,6 +853,13 @@ class Machine(object):
                 This is also called when a transition raises an exception.
             on_exception: A callable called when an event raises an exception. If not set,
                 the exception will be raised instead.
+            chain_guard (optional): Opt-in protection for queued processing.
+                ``True`` enables a :class:`TriggerChainGuard` with default cycle
+                detection; a :class:`TriggerChainGuard` instance or a dict of its
+                keyword arguments configures the policy. When enabled, the trigger
+                chain caused by each root event is recorded and cyclic
+                self-trigger paths are limited according to the model graph.
+                Requires ``queued=True``; defaults to ``None`` (protection off).
 
             **kwargs additional arguments passed to next class in MRO. This can be ignored in most cases.
         """
@@ -579,6 +881,12 @@ class Machine(object):
         self._on_exception = []
         self._on_final = []
         self._initial = None
+        self._chain_guard = self._coerce_chain_guard(chain_guard)
+        if self._chain_guard is not None and not queued:
+            raise ValueError('The chain guard protects the sequential event queue and '
+                             'requires queued=True.')
+        self._active_chain = None
+        self.chain_history = deque(maxlen=128)
 
         self.states = OrderedDict()
         self.events = OrderedDict()
@@ -649,6 +957,21 @@ class Machine(object):
             self._transition_queue = deque(
                 [self._transition_queue[0]] + [e for e in self._transition_queue if e.args[0].model not in models])
 
+    @staticmethod
+    def _coerce_chain_guard(chain_guard):
+        """Normalize the ``chain_guard`` constructor argument."""
+        if chain_guard is None or chain_guard is False:
+            return None
+        if chain_guard is True:
+            return TriggerChainGuard()
+        if isinstance(chain_guard, TriggerChainGuard):
+            return chain_guard
+        if isinstance(chain_guard, dict):
+            return TriggerChainGuard(**chain_guard)
+        raise TypeError(
+            'chain_guard must be None, True, a TriggerChainGuard instance or a dict '
+            'of TriggerChainGuard arguments; got %r' % type(chain_guard))
+
     @classmethod
     def _create_transition(cls, *args, **kwargs):
         return cls.transition_cls(*args, **kwargs)
@@ -684,6 +1007,29 @@ class Machine(object):
     def has_queue(self):
         """Return boolean indicating if machine has queue or not"""
         return self._queued
+
+    @property
+    def chain_guard(self):
+        """The active :class:`TriggerChainGuard`, or ``None`` when protection is disabled."""
+        return self._chain_guard
+
+    @property
+    def current_chain(self):
+        """The :class:`TriggerChain` currently drained for the active root event.
+
+        Returns ``None`` while the queue is idle (between root events).
+        """
+        return self._active_chain
+
+    @property
+    def trigger_chain(self):
+        """Alias for :attr:`current_chain`."""
+        return self._active_chain
+
+    @property
+    def trigger_chains(self):
+        """Finalized :class:`TriggerChain` records (bounded history)."""
+        return self.chain_history
 
     @property
     def model(self):
@@ -1242,6 +1588,13 @@ class Machine(object):
                 return trigger()
             raise MachineError("Attempt to process events synchronously while transition queue is not empty!")
 
+        guard = self._chain_guard
+        if guard is None:
+            return self._process_transition_queue(trigger)
+        return self._process_guarded_queue(trigger, guard)
+
+    def _process_transition_queue(self, trigger):
+        """Legacy sequential queue drain without trigger-chain protection."""
         # process queued events
         self._transition_queue.append(trigger)
         # another entry in the queue implies a running transition; skip immediate execution
@@ -1258,6 +1611,64 @@ class Machine(object):
                 self._transition_queue.clear()
                 raise
         return True
+
+    def _process_guarded_queue(self, trigger, guard):
+        """Queue a trigger while recording and guarding its root trigger chain.
+
+        The first trigger of a drain opens a :class:`TriggerChain` as the root
+        event; triggers enqueued from callbacks while the drain is running are
+        registered as chain children and may be blocked by the guard. Blocked
+        triggers are not appended, so unrelated queued commands (e.g. a normal
+        ``stop``) still drain afterwards.
+        """
+        event_data = trigger.args[0]
+        chain = self._active_chain
+        if chain is None:
+            chain = guard.begin_root(event_data)
+            self._active_chain = chain
+            event_data.chain_node = chain.root
+            self._transition_queue.append(trigger)
+            try:
+                self._drain_guarded_queue(chain)
+            finally:
+                guard.finish(chain)
+                self.chain_history.append(chain)
+                self._active_chain = None
+            return True
+
+        node = guard.register(chain, event_data, chain.current_node)
+        event_data.chain_node = node
+        if not node.blocked:
+            self._transition_queue.append(trigger)
+        return True
+
+    def _drain_guarded_queue(self, chain):
+        """Drain the queue while keeping chain nodes in sync with execution."""
+        while self._transition_queue:
+            entry = self._transition_queue[0]
+            event_data = entry.args[0]
+            node = getattr(event_data, 'chain_node', None)
+            if node is not None:
+                chain.current_node = node
+            try:
+                entry()
+            except BaseException:
+                # Match the legacy behaviour: a failing event clears the queue
+                # and delegates exception handling to the caller.
+                self._transition_queue.clear()
+                if node is not None:
+                    node.error = getattr(event_data, 'error', None)
+                raise
+            else:
+                if node is not None:
+                    node.executed = True
+                    node.transition = event_data.transition
+                    if event_data.transition is not None:
+                        node.source = event_data.transition.source
+                        node.dest = event_data.transition.dest
+                self._transition_queue.popleft()
+            finally:
+                chain.current_node = None
 
     def _identify_callback(self, name):
         # Does the prefix match a known callback?
@@ -1316,3 +1727,14 @@ class MachineError(Exception):
 
     def __str__(self):
         return repr(self.value)
+
+
+class TriggerChainError(MachineError):
+    """Raised by :class:`TriggerChainGuard` when ``on_cycle='raise'`` and a
+    callback-triggered event would repeat a cycle edge of the root chain.
+    """
+
+    def __init__(self, value, chain=None, node=None):
+        super(TriggerChainError, self).__init__(value)
+        self.chain = chain
+        self.node = node

@@ -1,7 +1,7 @@
 from logging import Logger
 from typing import (
     Any, Optional, Callable, Sequence, Union, Iterable, List, Dict, DefaultDict,
-    Type, Deque, OrderedDict, Tuple, Literal, Collection, TypedDict, Required
+    Type, Deque, OrderedDict, Tuple, Literal, Collection, TypedDict, Required, Set
 )
 
 # Enums are supported for Python 3.4+ and Python 2.7 with enum34 package installed
@@ -35,6 +35,7 @@ class MachineConfig(TypedDict, total=False):
     model_attribute: str
     on_exception: CallbacksArg
     on_final: CallbacksArg
+    chain_guard: Union[bool, TriggerChainGuard, Dict[str, Any], None]
 
 
 def listify(obj: Union[None, List[Any], Tuple[Any], EnumMeta, Any]) -> Union[List[Any], Tuple[Any], EnumMeta]: ...
@@ -143,6 +144,9 @@ class Machine:
     self_literal: Literal['self']
     _queued: bool
     _transition_queue: Deque[CallbackFunc]
+    _chain_guard: Optional[TriggerChainGuard]
+    _active_chain: Optional[TriggerChain]
+    chain_history: Deque[TriggerChain]
     _before_state_change: CallbackList
     _after_state_change: CallbackList
     _prepare_event: CallbackList
@@ -168,7 +172,9 @@ class Machine:
                  name: str = ..., queued: bool = ...,
                  prepare_event: CallbacksArg = ..., finalize_event: CallbacksArg = ...,
                  model_attribute: str = ..., model_override: bool = ...,
-                 on_exception: CallbacksArg = ..., on_final: CallbacksArg = ..., **kwargs: Any) -> None: ...
+                 on_exception: CallbacksArg = ..., on_final: CallbacksArg = ...,
+                 chain_guard: Union[bool, TriggerChainGuard, Dict[str, Any], None] = ...,
+                 **kwargs: Any) -> None: ...
     def add_model(self, model: ModelParameter,
                   initial: Optional[StateIdentifier] = ...) -> None: ...
     def remove_model(self, model: ModelParameter) -> None: ...
@@ -184,6 +190,14 @@ class Machine:
     def initial(self, value: StateIdentifier) -> None: ...
     @property
     def has_queue(self) -> bool: ...
+    @property
+    def chain_guard(self) -> Optional[TriggerChainGuard]: ...
+    @property
+    def current_chain(self) -> Optional[TriggerChain]: ...
+    @property
+    def trigger_chain(self) -> Optional[TriggerChain]: ...
+    @property
+    def trigger_chains(self) -> Deque[TriggerChain]: ...
     @property
     def model(self) -> Union[object, List[object]]: ...
     @property
@@ -254,3 +268,77 @@ class MachineError(Exception):
     value: str
     def __init__(self, value: str) -> None: ...
     def __str__(self) -> str: ...
+
+
+class TriggerChainNode:
+    chain_id: str
+    seq: int
+    model: Any
+    model_key: int
+    event: str
+    source: Optional[str]
+    dest: Optional[str]
+    parent_seq: Optional[int]
+    depth: int
+    root: bool
+    callback_triggered: bool
+    executed: bool
+    blocked: bool
+    reason: Optional[str]
+    transition: Optional[Transition]
+    error: Optional[BaseException]
+    def __init__(self, chain_id: str, seq: int, model: Any, event_name: str,
+                 source: Optional[str], dest: Optional[str], parent_seq: Optional[int] = ...,
+                 depth: int = ..., root: bool = ...) -> None: ...
+    @property
+    def edge_key(self) -> Tuple[int, str, Optional[str], Optional[str]]: ...
+    @property
+    def cycle_blocked(self) -> bool: ...
+    def describe(self) -> str: ...
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class TriggerChain:
+    id: str
+    nodes: List[TriggerChainNode]
+    root: Optional[TriggerChainNode]
+    current_node: Optional[TriggerChainNode]
+    finished: bool
+    edge_keys: Set[Tuple[int, str, Optional[str], Optional[str]]]
+    state_visits: DefaultDict[int, Set[str]]
+    blocked_count: int
+    def __init__(self, chain_id: Optional[str] = ...) -> None: ...
+    def add(self, node: TriggerChainNode) -> TriggerChainNode: ...
+    def remember(self, node: TriggerChainNode) -> None: ...
+    @property
+    def length(self) -> int: ...
+    @property
+    def event_names(self) -> List[str]: ...
+    @property
+    def blocked_nodes(self) -> List[TriggerChainNode]: ...
+    @property
+    def executed_nodes(self) -> List[TriggerChainNode]: ...
+    def path(self) -> List[str]: ...
+    def tree(self) -> List[Dict[str, Any]]: ...
+    def to_dict(self) -> Dict[str, Any]: ...
+
+
+class TriggerChainGuard:
+    max_chain_length: Optional[int]
+    detect_cycles: bool
+    on_cycle: str
+    blocked_count: int
+    def __init__(self, max_chain_length: Optional[int] = ..., detect_cycles: bool = ...,
+                 on_cycle: str = ..., max_nodes: Optional[int] = ...,
+                 max_depth: Optional[int] = ...) -> None: ...
+    def begin_root(self, event_data: EventData) -> TriggerChain: ...
+    def register(self, chain: TriggerChain, event_data: EventData,
+                 parent: Optional[TriggerChainNode]) -> TriggerChainNode: ...
+    def finish(self, chain: TriggerChain) -> None: ...
+
+
+class TriggerChainError(MachineError):
+    chain: Optional[TriggerChain]
+    node: Optional[TriggerChainNode]
+    def __init__(self, value: str, chain: Optional[TriggerChain] = ...,
+                 node: Optional[TriggerChainNode] = ...) -> None: ...

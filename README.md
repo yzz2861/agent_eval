@@ -40,6 +40,7 @@ A lightweight, object-oriented state machine implementation in Python with many 
     - [Internal transitions](#internal-transitions)
     - [Ordered transitions](#ordered-transitions)
     - [Queued transitions](#queued-transitions)
+    - [Trigger-chain protection](#trigger-chain-protection)
     - [Conditional transitions](#conditional-transitions)
     - [Check transitions](#check-transitions)
     - [Callbacks](#transition-callbacks)
@@ -759,6 +760,43 @@ class Model:
         self.to_C()  # add event to queue ...
         self.machine.remove_model(self)  # aaaand it's gone
 ```
+
+#### <a name="trigger-chain-protection"></a>Trigger-chain protection
+
+Queued processing makes callbacks that trigger further events deterministic, but an `after` callback can also re-trigger an event whose own `after` callback triggers the first one again. For example, a projector diagnostic may re-trigger focusing after a transition, while the focus callback re-runs the diagnostic when a test lens is attached. With `queued=True` such a two-step ring (`diagnosing -> focusing -> diagnosing -> ...`) keeps appending events to the queue and the root trigger never returns.
+
+Pass `chain_guard=True` to opt in to optional protection for the queue:
+
+```python
+machine = Machine(states=states, transitions=transitions, initial='idle',
+                  queued=True, chain_guard=True)
+```
+
+The guard records the trigger chain caused by each root event (the external button press that starts a drain). Every event enqueued from a callback is stored as a `TriggerChainNode` with its model, event, resolved `source -> dest` edge, parent node and depth. The finalized chains are available on `machine.trigger_chains` (and the live chain on `machine.current_chain` / `machine.trigger_chain`):
+
+```python
+chain = machine.trigger_chains[-1]
+print(chain.event_names)        # ['start', 'focus', 'diagnose', 'focus', 'stop']
+for node in chain.nodes:
+    print(node.describe(), node.blocked, node.reason)
+```
+
+Cycle detection is model-aware: a planned `(model, trigger, source, dest)` edge may be used at most once per root chain. Repeating an edge closes a cycle in the declared transition graph (including the two-step `focus <-> diagnose` ring); the repeat is recorded as a blocked node with `reason='cycle'` and is not appended to the queue. Cross-model handoffs that use distinct edges (for instance a projector model handing off to a lens model and back) are allowed because edges are tracked per model.
+
+Protection is scoped to a single root chain. Once the queue drains empty the chain is finalized and the guard's cycle budget resets; an ordinary button press while the machine is idle starts a fresh chain and is not blocked by earlier chains. Blocking only suppresses the cyclic self-trigger itself -- unrelated commands already queued behind it (such as a normal `stop`) are still drained and executed.
+
+The policy can be customized with a `TriggerChainGuard` instance or a configuration dict:
+
+```python
+from transitions import TriggerChainGuard
+
+# Cap every root chain at 10 recorded hops and raise instead of dropping repeats.
+machine = Machine(..., queued=True,
+                  chain_guard=TriggerChainGuard(max_chain_length=10, on_cycle='raise'))
+# or: chain_guard={'max_chain_length': 10, 'on_cycle': 'raise'}
+```
+
+With `on_cycle='raise'` a repeated cycle edge raises `TriggerChainError` (a `MachineError` subclass) carrying the recorded `chain` and `node`; the queue is cleared following the usual error semantics. The end-to-end projector scenario (cross-model acyclic handoff, two-step cycle, queued `stop` and idle restart) is runnable via `python examples/projector_chain_guard.py` and covered by `tests/test_chain_guard.py`.
 
 #### <a name="conditional-transitions"></a>Conditional transitions
 
