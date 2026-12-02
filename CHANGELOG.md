@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New Features
+
+- **Branch-scoped `ORDER BY`/`LIMIT` in set operations** - Branches of `UNION`/`UNION ALL`/`INTERSECT`/`EXCEPT` can keep their own ordering and slicing (e.g. the newest N rows per source), while the outer set-operation query declares separate `ORDER BY`/`LIMIT`/`OFFSET` rules for the combined list. PostgreSQL, MySQL and other dialects render each paginated arm as a legal parenthesized SELECT; the SQLite dialect renders paginated arms as derived tables so the same query executes on SQLite. See the *Branch-level ordering and limits* section in `README.rst`.
+
 ## v0.50.0 (2025-01-14)
 
 ### New Features

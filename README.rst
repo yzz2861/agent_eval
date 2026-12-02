@@ -584,6 +584,66 @@ union all, use ``Query.union_all()`` or the `*` operator.
 
     SELECT "created_time","foo","bar" FROM "provider_a" UNION SELECT "created_time","fiz","buz" FROM "provider_b"
 
+Branch-level ordering and limits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a union combines several sources - for example the newest three samples
+from each site - and the combined list is paginated as a whole, the two LIMIT
+clauses belong to different levels.  Keep the ordering and slicing on each
+branch query, and declare the outer ordering and pagination on the union itself.
+The branch ``ORDER BY``/``LIMIT`` stays scoped to that arm, while the union-level
+``ORDER BY``/``LIMIT``/``OFFSET`` applies to the combined result.
+
+.. code-block:: python
+
+    from pypika import Order, Query, Table
+
+    samples = Table("samples")
+
+    def latest_three_per_site(site):
+        return (
+            Query.from_(samples)
+            .select(samples.id, samples.site, samples.created_at)
+            .where(samples.site == site)
+            .orderby(samples.created_at, order=Order.desc)
+            .limit(3)
+        )
+
+    anomaly_listing = (
+        latest_three_per_site("A")
+        .union_all(latest_three_per_site("B"))
+        .orderby(samples.created_at, order=Order.desc)
+        .limit(20)
+        .offset(0)
+    )
+
+Dialects such as PostgreSQL and MySQL render each paginated arm as a
+parenthesized SELECT, so the branch limit is unambiguous:
+
+.. code-block:: sql
+
+    (SELECT "id","site","created_at" FROM "samples" WHERE "site"='A'
+     ORDER BY "created_at" DESC LIMIT 3)
+    UNION ALL
+    (SELECT "id","site","created_at" FROM "samples" WHERE "site"='B'
+     ORDER BY "created_at" DESC LIMIT 3)
+    ORDER BY "created_at" DESC LIMIT 20
+
+SQLite's compound-SELECT grammar rejects a parenthesized top-level arm and an
+``ORDER BY``/``LIMIT`` placed before the compound operator.  When the SQLite
+dialect (``SQLLiteQuery``) is used, each paginated branch is therefore rendered
+as a derived table, which preserves the branch ordering and slicing and executes
+unchanged on SQLite:
+
+.. code-block:: sql
+
+    SELECT * FROM (SELECT "id","site","created_at" FROM "samples"
+                   WHERE "site"='A' ORDER BY "created_at" DESC LIMIT 3)
+    UNION ALL
+    SELECT * FROM (SELECT "id","site","created_at" FROM "samples"
+                   WHERE "site"='B' ORDER BY "created_at" DESC LIMIT 3)
+    ORDER BY "created_at" DESC LIMIT 20
+
 Intersect
 """""""""
 

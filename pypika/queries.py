@@ -635,13 +635,11 @@ class _SetOperation(Selectable, Term):
         # This might be overridden if quote_char is set explicitly in kwargs
         kwargs.setdefault("quote_char", self.base_query.QUOTE_CHAR)
 
-        base_querystring = self.base_query.get_sql(subquery=self.base_query.wrap_set_operation_queries, **kwargs)
+        base_querystring = self._branch_sql(self.base_query, **kwargs)
 
         querystring = base_querystring
         for set_operation, set_operation_query in self._set_operation:
-            set_operation_querystring = set_operation_query.get_sql(
-                subquery=self.base_query.wrap_set_operation_queries, **kwargs
-            )
+            set_operation_querystring = self._branch_sql(set_operation_query, **kwargs)
 
             if len(self.base_query._selects) != len(set_operation_query._selects):
                 raise SetOperationException(
@@ -671,6 +669,45 @@ class _SetOperation(Selectable, Term):
             return format_alias_sql(querystring, self.alias or self._table_name, **kwargs)
 
         return querystring
+
+    def _uses_sqlite_syntax(self, kwargs: dict[str, Any]) -> bool:
+        dialect = kwargs.get("dialect", self.base_query.dialect)
+        dialect_value = getattr(dialect, "value", dialect)
+        return dialect_value == Dialects.SQLLITE.value
+
+    @staticmethod
+    def _branch_has_own_pagination(branch: Selectable) -> bool:
+        # Both QueryBuilder and _SetOperation carry the same branch-level clauses.
+        return bool(
+            getattr(branch, "_orderbys", None)
+            or getattr(branch, "_limit", None) is not None
+            or getattr(branch, "_offset", None) is not None
+        )
+
+    def _branch_sql(self, branch: Selectable, **kwargs: Any) -> str:
+        """
+        Render one arm of the set operation.
+
+        A branch may keep its own ordering and slicing (for example the three newest
+        samples per site); those clauses must stay scoped to that branch, while the
+        ORDER BY/LIMIT/OFFSET declared on this ``_SetOperation`` apply to the whole
+        combined list.
+
+        Most dialects express a branch-scoped ORDER BY/LIMIT by enclosing the arm in
+        parentheses, which is the historical PyPika output.  SQLite's compound-SELECT
+        grammar rejects a parenthesized top-level arm and also rejects an ORDER BY or
+        LIMIT placed before the compound operator.  On SQLite a paginated arm is
+        therefore promoted to a derived table (``SELECT * FROM (<branch>)``) so the
+        branch ordering and slicing are honoured and the statement executes; plain
+        SQLite arms are emitted without the top-level parentheses SQLite rejects.
+        """
+        if self._uses_sqlite_syntax(kwargs):
+            branch_sql = branch.get_sql(subquery=False, **kwargs)
+            if self._branch_has_own_pagination(branch):
+                return "SELECT * FROM ({branch_sql})".format(branch_sql=branch_sql)
+            return branch_sql
+
+        return branch.get_sql(subquery=self.base_query.wrap_set_operation_queries, **kwargs)
 
     def _orderby_sql(self, quote_char: str | None = None, **kwargs: Any) -> str:
         """
