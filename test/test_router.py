@@ -61,6 +61,55 @@ class TestRouter(unittest.TestCase):
         self.assertMatches('/int/<i:test>', '/int/5', i=5) # No tail
         self.assertRaises(bottle.HTTPError, self.match, '/int/noint')
 
+    def testFilterRejectionContinuesToNextRoute(self):
+        def catalog_filter(config):
+            def to_python(value):
+                if value.startswith('0'):
+                    raise bottle.RouteNotMatchedError()
+                return int(value)
+            return r'-?\d+', to_python, lambda value: str(int(value))
+
+        self.r.add_filter('catalog', catalog_filter)
+        self.add('/collection/<id:catalog>', 'item', name='item')
+        self.add('/collection/<alias>', 'archive', name='archive')
+
+        self.assertEqual(('item', {'id': 42}), self.match('/collection/42'))
+        self.assertEqual(('archive', {'alias': '0042'}),
+                         self.match('/collection/0042'))
+
+        url = self.r.build('archive', alias='0042')
+        self.assertEqual('/collection/0042', url)
+        self.assertEqual(('archive', {'alias': '0042'}), self.match(url))
+
+    def testFilterValueErrorStillReturns400(self):
+        def broken_filter(config):
+            def to_python(value):
+                raise ValueError('not a catalog number')
+            return r'[^/]+', to_python, str
+
+        self.r.add_filter('broken', broken_filter)
+        self.add('/collection/<id:broken>', 'item')
+        self.add('/collection/<alias:re:.+>', 'archive')
+
+        with self.assertRaises(bottle.HTTPError) as context:
+            self.match('/collection/not-a-number')
+        self.assertEqual(400, context.exception.status_code)
+
+    def testFilterRejectionCanResultIn405(self):
+        def reject_filter(config):
+            def to_python(value):
+                raise bottle.RouteNotMatchedError()
+            return r'[^/]+', to_python, str
+
+        self.r.add_filter('reject', reject_filter)
+        self.add('/collection/<id:reject>', 'item', 'GET')
+        self.add('/collection/<alias>', 'archive', 'POST')
+
+        with self.assertRaises(bottle.HTTPError) as context:
+            self.match('/collection/legacy-42', 'GET')
+        self.assertEqual(405, context.exception.status_code)
+        self.assertEqual('POST', context.exception.get_header('Allow'))
+
     def testIntFilter(self):
         self.assertMatches('/object/<id:int>', '/object/567', id=567)
         self.assertRaises(bottle.HTTPError, self.match, '/object/abc')

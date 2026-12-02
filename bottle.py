@@ -249,6 +249,20 @@ class RouteBuildError(RouteError):
     """ The route could not be built. """
 
 
+class RouteNotMatchedError(RouteError):
+    """ Raised by a wildcard filter to signal that the matched value does not
+        belong to the current route. The router will continue searching for a
+        route that can handle the value. """
+
+
+#: Short alias for :class:`RouteNotMatchedError`.
+RouteNotMatched = RouteNotMatchedError
+#: Alternative name for the same routing signal.
+NotThisRoute = RouteNotMatchedError
+#: Alternative name for the same routing signal.
+RouteNotThisRouteError = RouteNotMatchedError
+
+
 def _re_flatten(p):
     """ Turn all capturing groups in a regular expression pattern into
         non-capturing groups. """
@@ -388,7 +402,7 @@ class Router:
             getargs = None
 
         flatpat = _re_flatten(pattern)
-        whole_rule = (rule, flatpat, target, getargs)
+        whole_rule = (rule, flatpat, target, getargs, re_match)
 
         if (flatpat, method) in self._groups:
             if DEBUG:
@@ -408,10 +422,11 @@ class Router:
         maxgroups = self._MAX_GROUPS_PER_PATTERN
         for x in range(0, len(all_rules), maxgroups):
             some = all_rules[x:x + maxgroups]
-            combined = (flatpat for (_, flatpat, _, _) in some)
+            combined = (flatpat for (_, flatpat, _, _, _) in some)
             combined = '|'.join('(^%s$)' % flatpat for flatpat in combined)
             combined = re.compile(combined).match
-            rules = [(target, getargs) for (_, _, target, getargs) in some]
+            rules = [(target, getargs, re_match)
+                     for (_, _, target, getargs, re_match) in some]
             comborules.append((combined, rules))
 
     def build(self, _name, *anons, **query):
@@ -442,8 +457,13 @@ class Router:
                 for combined, rules in self.dyna_regexes[method]:
                     match = combined(path)
                     if match:
-                        target, getargs = rules[match.lastindex - 1]
-                        return target, getargs(path) if getargs else {}
+                        for target, getargs, re_match in rules[match.lastindex - 1:]:
+                            if not re_match(path):
+                                continue
+                            try:
+                                return target, getargs(path) if getargs else {}
+                            except RouteNotMatchedError:
+                                continue
 
         # No matching route found. Collect alternative methods for 405 response
         allowed = set([])

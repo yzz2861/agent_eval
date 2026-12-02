@@ -54,6 +54,7 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* Wildcard filters can raise :exc:`RouteNotMatchedError` to reject a value for the current route and let the router try the next matching route. This allows an integer ID route and a legacy alias route to share the same URL segment, while invalid values that raise ``ValueError`` still result in a ``400 Bad Request`` response.
 
 
 Release 0.13
@@ -272,4 +273,3 @@ This is an incomplete list of new features and improved functionality.
 * New :func:`get`, :func:`post`, :func:`put` and :func:`delete` decorators.
 * The :class:`SimpleTemplate` engine got full unicode support.
 * Lots of non-critical bugfixes.
-

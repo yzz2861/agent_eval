@@ -72,6 +72,14 @@ You can add your own filters to the router. All you need is a function that retu
         for id in ids:
             ...
 
+If the ``to_python`` callable raises :exc:`RouteNotMatchedError`, the router
+treats the value as belonging to a different rule and continues searching.
+This is useful when several rules share the same URL segment, for example a
+numeric ID route followed by a legacy alias route. Any other ``ValueError``
+still results in a ``400 Bad Request`` response. Values produced by the
+``to_url`` callable are matched back to the same rule when the router is asked
+to resolve that URL.
+
 
 Legacy Syntax
 --------------------------------------------------------------------------------
