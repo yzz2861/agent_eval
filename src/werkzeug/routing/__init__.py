@@ -121,6 +121,7 @@ from .exceptions import RequestPath as RequestPath
 from .exceptions import RequestRedirect as RequestRedirect
 from .exceptions import RoutingException as RoutingException
 from .exceptions import WebsocketMismatch as WebsocketMismatch
+from .map import BuildResult as BuildResult
 from .map import Map as Map
 from .map import MapAdapter as MapAdapter
 from .matcher import StateMachineMatcher as StateMachineMatcher

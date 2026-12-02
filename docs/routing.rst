@@ -163,6 +163,9 @@ Maps, Rules and Adapters
 .. autoclass:: MapAdapter
    :members:
 
+.. autoclass:: BuildResult
+   :members:
+
 .. autoclass:: Rule
    :members: empty
 

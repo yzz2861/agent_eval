@@ -4,10 +4,12 @@ import collections.abc as cabc
 import typing as t
 import warnings
 import wsgiref.types as wt
+from dataclasses import dataclass
 from pprint import pformat
 from threading import Lock
 from urllib.parse import quote
 from urllib.parse import urljoin
+from urllib.parse import urlsplit
 from urllib.parse import urlunsplit
 
 from ..datastructures import HeaderSet
@@ -33,6 +35,23 @@ from .rules import Rule
 
 if t.TYPE_CHECKING:
     from .rules import RuleFactory
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    """The result of building a URL and checking its canonical rule.
+
+    The :attr:`rule` is the rule initially used to build :attr:`url`. If
+    matching that URL redirects to a canonical URL, :attr:`redirect_rule` is
+    the rule that handles the final URL.
+
+    .. versionadded:: 3.2
+    """
+
+    url: str
+    rule: Rule
+    redirect_url: str | None = None
+    redirect_rule: Rule | None = None
 
 
 class Map:
@@ -876,7 +895,7 @@ class MapAdapter:
         values: t.Mapping[str, t.Any],
         method: str | None,
         append_unknown: bool,
-    ) -> tuple[str, str, bool] | None:
+    ) -> tuple[str, str, bool, Rule] | None:
         """Helper for :meth:`build`.  Returns subdomain and path for the
         rule that accepts this endpoint, values and method.
 
@@ -889,6 +908,8 @@ class MapAdapter:
             )
             if rv is not None:
                 return rv
+        else:
+            method = method.upper()
 
         # Default method did not match or a specific method is passed.
         # Check all for first match with matching host. If no matching
@@ -900,7 +921,7 @@ class MapAdapter:
                 build_rv = rule.build(values, append_unknown)
 
                 if build_rv is not None:
-                    rv = (build_rv[0], build_rv[1], rule.websocket)
+                    rv = (build_rv[0], build_rv[1], rule.websocket, rule)
                     if self.map.host_matching:
                         if rv[0] == self.server_name:
                             return rv
@@ -910,6 +931,73 @@ class MapAdapter:
                         return rv
 
         return first_match
+
+    def _build_url(
+        self,
+        endpoint: t.Any,
+        values: t.Mapping[str, t.Any],
+        method: str | None,
+        force_external: bool,
+        append_unknown: bool,
+        url_scheme: str | None,
+    ) -> tuple[str, Rule]:
+        rv = self._partial_build(endpoint, values, method, append_unknown)
+        if rv is None:
+            raise BuildError(endpoint, values, method, self)
+
+        domain_part, path, websocket, rule = rv
+        host = self.get_host(domain_part)
+
+        if url_scheme is None:
+            url_scheme = self.url_scheme
+
+        # Always build WebSocket routes with the scheme (browsers
+        # require full URLs). If bound to a WebSocket, ensure that HTTP
+        # routes are built with an HTTP scheme.
+        secure = url_scheme in {"https", "wss"}
+
+        if websocket:
+            force_external = True
+            url_scheme = "wss" if secure else "ws"
+        elif url_scheme:
+            url_scheme = "https" if secure else "http"
+
+        # Return a plain path if neither host or subdomain matching is enabled,
+        # or if they are enabled and the current host matches.
+        if not force_external and (
+            not (self.map.subdomain_matching or self.map.host_matching)
+            or (self.map.subdomain_matching and domain_part == self.subdomain)
+            or (self.map.host_matching and host == self.server_name)
+        ):
+            url = f"{self.script_name.rstrip('/')}/{path.lstrip('/')}"
+        else:
+            scheme = f"{url_scheme}:" if url_scheme else ""
+            url = f"{scheme}//{host}{self.script_name[:-1]}/{path.lstrip('/')}"
+
+        return url, rule
+
+    def _normalize_build_values(
+        self, values: t.Mapping[str, t.Any] | None
+    ) -> t.Mapping[str, t.Any]:
+        if values:
+            if isinstance(values, MultiDict):
+                return {
+                    k: (v[0] if len(v) == 1 else v)
+                    for k, v in dict.items(values)
+                    if len(v) != 0
+                }
+
+            return {k: v for k, v in values.items() if v is not None}
+
+        return {}
+
+    def _path_info_for_url(self, url: str, script_name: str) -> str:
+        path = urlsplit(url).path
+
+        if script_name and path.startswith(f"{script_name}/"):
+            return path[len(script_name) :]
+
+        return path
 
     def build(
         self,
@@ -970,47 +1058,58 @@ class MapAdapter:
         """
         self.map.update()
 
-        if values:
-            if isinstance(values, MultiDict):
-                values = {
-                    k: (v[0] if len(v) == 1 else v)
-                    for k, v in dict.items(values)
-                    if len(v) != 0
-                }
-            else:  # plain dict
-                values = {k: v for k, v in values.items() if v is not None}
-        else:
-            values = {}
+        values = self._normalize_build_values(values)
 
-        rv = self._partial_build(endpoint, values, method, append_unknown)
-        if rv is None:
-            raise BuildError(endpoint, values, method, self)
+        return self._build_url(
+            endpoint, values, method, force_external, append_unknown, url_scheme
+        )[0]
 
-        domain_part, path, websocket = rv
-        host = self.get_host(domain_part)
+    def build_result(
+        self,
+        endpoint: t.Any,
+        values: t.Mapping[str, t.Any] | None = None,
+        method: str | None = None,
+        force_external: bool = False,
+        append_unknown: bool = True,
+        url_scheme: str | None = None,
+    ) -> BuildResult:
+        """Build a URL and check whether matching it produces a redirect.
 
-        if url_scheme is None:
-            url_scheme = self.url_scheme
+        The parameters have the same meaning as for :meth:`build`. If the
+        built URL is not canonical, matching it raises a redirect because of
+        a default value or slash normalization. Any further redirects are
+        followed, and the final URL and rule are included in the result.
 
-        # Always build WebSocket routes with the scheme (browsers
-        # require full URLs). If bound to a WebSocket, ensure that HTTP
-        # routes are built with an HTTP scheme.
-        secure = url_scheme in {"https", "wss"}
+        .. versionadded:: 3.2
+        """
+        self.map.update()
 
-        if websocket:
-            force_external = True
-            url_scheme = "wss" if secure else "ws"
-        elif url_scheme:
-            url_scheme = "https" if secure else "http"
+        values = self._normalize_build_values(values)
 
-        # Return a plain path if neither host or subdomain matching is enabled,
-        # or if they are enabled and the current host matches.
-        if not force_external and (
-            not (self.map.subdomain_matching or self.map.host_matching)
-            or (self.map.subdomain_matching and domain_part == self.subdomain)
-            or (self.map.host_matching and host == self.server_name)
-        ):
-            return f"{self.script_name.rstrip('/')}/{path.lstrip('/')}"
+        url, rule = self._build_url(
+            endpoint, values, method, force_external, append_unknown, url_scheme
+        )
 
-        scheme = f"{url_scheme}:" if url_scheme else ""
-        return f"{scheme}//{host}{self.script_name[:-1]}/{path.lstrip('/')}"
+        script_name = self.script_name.rstrip("/")
+        path = self._path_info_for_url(url, script_name)
+
+        try:
+            self.match(path, method=method, return_rule=True)
+        except RequestRedirect as e:
+            redirect_url = e.new_url
+            while True:
+                redirect_path = self._path_info_for_url(redirect_url, script_name)
+
+                try:
+                    redirect_rule, _ = self.match(
+                        redirect_path,
+                        method=method,
+                        return_rule=True,
+                    )
+                    break
+                except RequestRedirect as redirect_error:
+                    redirect_url = redirect_error.new_url
+
+            return BuildResult(url, rule, redirect_url, redirect_rule)
+
+        return BuildResult(url, rule)

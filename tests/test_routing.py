@@ -5,6 +5,7 @@ import gc
 import sys
 import typing as t
 import uuid
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -1167,6 +1168,99 @@ def test_build_drop_none():
     params = {"flub": "x", "flop": None}
     url = adapter.build("endp", params)
     assert "flop" not in url
+
+
+def test_build_result_redirect_default():
+    class NonCanonicalAdapter(r.MapAdapter):
+        def _partial_build(
+            self,
+            endpoint: t.Any,
+            values: t.Mapping[str, t.Any],
+            method: str | None,
+            append_unknown: bool,
+        ) -> tuple[str, str, bool, r.Rule]:
+            rule = self.map._rules_by_endpoint[endpoint][1]
+            build_result = rule.build(values, append_unknown)
+            assert build_result is not None
+            domain_part, path = build_result
+            return domain_part, path, rule.websocket, rule
+
+    default_rule = r.Rule("/users/", defaults={"page": 1}, endpoint="users")
+    page_rule = r.Rule("/users/page/<int:page>", endpoint="users")
+    map = r.Map([default_rule, page_rule])
+    adapter = NonCanonicalAdapter(
+        map, "example.com", "/", "", "http", "/", "GET"
+    )
+
+    result = adapter.build_result("users", {"page": 1}, method="GET")
+
+    assert result.url == "/users/page/1"
+    assert result.rule == page_rule
+    assert result.redirect_url == "http://example.com/users/"
+    assert result.redirect_rule == default_rule
+    target = urlsplit(result.redirect_url).path
+    assert adapter.match(target, method="GET", return_rule=True) == (
+        default_rule,
+        {"page": 1},
+    )
+
+
+def test_build_result_method_defaults():
+    class PostPageAdapter(r.MapAdapter):
+        def _partial_build(
+            self,
+            endpoint: t.Any,
+            values: t.Mapping[str, t.Any],
+            method: str | None,
+            append_unknown: bool,
+        ) -> tuple[str, str, bool, r.Rule] | None:
+            if method == "POST":
+                rule = self.map._rules_by_endpoint[endpoint][3]
+                build_result = rule.build(values, append_unknown)
+                assert build_result is not None
+                domain_part, path = build_result
+                return domain_part, path, rule.websocket, rule
+
+            return super()._partial_build(endpoint, values, method, append_unknown)
+
+    get_default = r.Rule(
+        "/get/", defaults={"page": 1}, endpoint="view", methods=["GET"]
+    )
+    get_page = r.Rule("/get/<int:page>", endpoint="view", methods=["GET"])
+    post_default = r.Rule(
+        "/post/", defaults={"page": 1}, endpoint="view", methods=["POST"]
+    )
+    post_page = r.Rule("/post/<int:page>", endpoint="view", methods=["POST"])
+    map = r.Map([get_default, get_page, post_default, post_page])
+    adapter = PostPageAdapter(map, "example.com", "/", "", "http", "/", "GET")
+
+    get_result = adapter.build_result("view", {"page": 1}, method="GET")
+    post_result = adapter.build_result("view", {"page": 1}, method="POST")
+
+    assert get_result.rule == get_default
+    assert get_result.redirect_url is None
+    assert get_result.redirect_rule is None
+    assert post_result.url == "/post/1"
+    assert post_result.rule == post_page
+    assert post_result.redirect_url == "http://example.com/post/"
+    assert post_result.redirect_rule == post_default
+    target = urlsplit(post_result.redirect_url).path
+    assert adapter.match(target, method="POST", return_rule=True) == (
+        post_default,
+        {"page": 1},
+    )
+
+
+def test_build_result_strips_script_name_and_query_string():
+    rule = r.Rule("/users/", endpoint="users")
+    adapter = r.Map([rule]).bind("example.com", script_name="/app")
+
+    result = adapter.build_result("users", {"page": 1}, force_external=True)
+
+    assert result.url == "http://example.com/app/users/?page=1"
+    assert result.rule == rule
+    assert result.redirect_url is None
+    assert result.redirect_rule is None
 
 
 def test_method_fallback():

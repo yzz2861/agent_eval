@@ -177,6 +177,8 @@ Version 3.2.0
     and ``get_response`` are deprecated. :issue:`3281`
 -   The ``Map.bind_to_environ`` method is deprecated. Use the new
     ``bind_to_request`` method instead. :issue:`3281`
+-   Add ``MapAdapter.build_result`` to report the rule used to build a URL as
+    well as any redirect and final rule required to reach its canonical URL.
 -   Passing a WSGI environment to ``parse_cookie`` is deprecated. Pass a string
     instead. :issue:`3281`
 -   ``Response.freeze`` is deprecated. A new section about what to cache instead
