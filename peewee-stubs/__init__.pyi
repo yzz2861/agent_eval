@@ -1791,6 +1791,8 @@ class Metadata:
     without_rowid: Incomplete
     strict_tables: Incomplete
     temporary: Incomplete
+    read_only: bool
+    is_view: bool
     refs: Incomplete
     backrefs: Incomplete
     model_refs: Incomplete
@@ -1856,6 +1858,7 @@ class SubclassAwareMetadata(Metadata):
     def map_models(self, fn) -> None: ...
 
 class DoesNotExist(Exception): ...
+class ReadOnlyError(ValueError): ...
 
 class ModelBase(type):
     inheritable: set[str]
@@ -2203,6 +2206,7 @@ __all__ = [
     "Proxy",
     "QualifiedNames",
     "QueryEvent",
+    "ReadOnlyError",
     "SchemaManager",
     "SmallIntegerField",
     "Select",

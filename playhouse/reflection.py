@@ -11,7 +11,9 @@ from peewee import *
 from peewee import _StringField
 from peewee import _query_val_transform
 from peewee import CommaNodeList
+from peewee import ForeignKeyMetadata
 from peewee import make_snake_case
+from peewee import Node
 try:
     from playhouse import postgres_ext
 except ImportError:
@@ -540,6 +542,194 @@ class DatabaseMetadata(_DatabaseMetadata):
                 if not _is_index_usable(index, set(self.columns[table]))]
 
 
+class ViewSchemaWarning(UserWarning):
+    pass
+
+
+class ViewSchemaError(ValueError):
+    pass
+
+
+ViewDefinitionWarning = ViewSchemaWarning
+ViewDefinitionError = ViewSchemaError
+ViewModelWarning = ViewSchemaWarning
+ViewModelError = ViewSchemaError
+
+
+class ViewModel(Model):
+    """Base class for reflected, read-only database views."""
+    class Meta:
+        primary_key = False
+        read_only = True
+        is_view = True
+
+
+View = ViewModel
+ModelView = ViewModel
+ReadOnlyModel = ViewModel
+ReadOnlyView = ViewModel
+ReadOnlyModelView = ViewModel
+
+
+class CompositeRelationExpression(Node):
+    def __init__(self, relation, source):
+        self.relation = relation
+        self.source = source
+
+    def __sql__(self, ctx):
+        return ctx.sql(self.relation.expression(self.source))
+
+    def __getattr__(self, attr):
+        if attr.startswith('_'):
+            raise AttributeError(attr)
+        return getattr(self.relation.dest_model, attr)
+
+    def __eq__(self, other):
+        pairs = self.relation.pairs
+        if isinstance(other, self.relation.dest_model):
+            node = None
+            for source_field, dest_field in pairs:
+                value = getattr(other, dest_field.safe_name)
+                condition = (source_field == value)
+                node = condition if node is None else node & condition
+            return node
+        if len(pairs) == 1:
+            return pairs[0][0] == other
+        if isinstance(other, (list, tuple)) and len(other) == len(pairs):
+            node = None
+            for (source_field, _), value in zip(pairs, other):
+                condition = (source_field == value)
+                node = condition if node is None else node & condition
+            return node
+        return Expression(self, OP.EQ, other)
+
+    def __ne__(self, other):
+        return ~(self == other)
+
+    __hash__ = Node.__hash__
+
+
+class CompositeRelation(object):
+    """Lazy relation for a target model with a compound primary key.
+
+    Peewee's ``ForeignKeyField`` models a single column.  Views frequently
+    flatten a parent/child pair, so expose the full row-level relationship
+    using all of the key columns at once.
+    """
+    def __init__(self, source_model, dest_model, pairs):
+        self.source_model = source_model
+        self.dest_model = dest_model
+        self.pairs = tuple(pairs)
+
+    def __set_name__(self, owner, name):
+        self.__name__ = name
+
+    def expression(self, source):
+        node = None
+        for source_field, dest_field in self.pairs:
+            if isclass(source):
+                value = source_field
+            else:
+                value = getattr(source, source_field.safe_name)
+            condition = (dest_field == value)
+            node = condition if node is None else node & condition
+        return node
+
+    def __get__(self, instance, instance_type=None):
+        if instance is None:
+            return CompositeRelationExpression(self, self.source_model)
+        name = self.__name__
+        if name not in instance.__rel__:
+            instance.__rel__[name] = self.dest_model.get(
+                self.expression(instance))
+        return instance.__rel__[name]
+
+    def __set__(self, instance, value):
+        instance.__rel__[self.__name__] = value
+
+
+def _view_sequence(value):
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    return tuple(value)
+
+
+def _normalize_view_config(value):
+    """Normalize the many convenient ways of describing a view's key.
+
+    A config may be a sequence of field names, a ``CompositeKey`` instance,
+    or a mapping containing ``primary_key`` (and optionally ``read_only``,
+    ``columns`` and foreign-key information).
+    """
+    if value is None:
+        return {}
+    if isinstance(value, CompositeKey):
+        return {'primary_key': value.field_names}
+    if isinstance(value, str):
+        return {'primary_key': (value,)}
+    if isinstance(value, (list, tuple)):
+        return {'primary_key': tuple(value)}
+    if not isinstance(value, dict):
+        config = {}
+        for key in ('primary_key', 'pk', 'keys', 'identity', 'read_only',
+                    'columns', 'foreign_keys', 'relationships'):
+            if hasattr(value, key):
+                config[key] = getattr(value, key)
+        return config or {'primary_key': value}
+
+    config = dict(value)
+    primary_key = None
+    for key in ('primary_key', 'primary_keys', 'primary_key_columns',
+                'pk', 'pks', 'pk_columns', 'key', 'keys', 'key_columns',
+                'identity', 'identities', 'identity_columns'):
+        if key in config:
+            primary_key = config[key]
+            break
+    if primary_key is not None:
+        if isinstance(primary_key, CompositeKey):
+            primary_key = primary_key.field_names
+        config['primary_key'] = _view_sequence(primary_key)
+
+    for key in ('readonly', 'is_view', 'view'):
+        if key in config and 'read_only' not in config:
+            config['read_only'] = config[key]
+
+    for key in ('columns', 'expected_columns', 'expected', 'view_columns'):
+        if key in config:
+            config['columns'] = _view_sequence(config[key])
+
+    relation_key = None
+    for key in ('foreign_keys', 'foreign_key', 'relationships', 'relations',
+                'relation', 'fks'):
+        if key in config and config[key] is not None:
+            relation_key = config[key]
+            break
+    if relation_key is not None:
+        config['foreign_keys'] = relation_key
+    return config
+
+
+def _view_option_map(value):
+    """Return ``(enabled, {name: config})`` for a view option value."""
+    if value is None or value is False:
+        return False, {}
+    if value is True:
+        return True, {}
+    if isinstance(value, dict):
+        return True, {name: _normalize_view_config(config)
+                      for name, config in value.items()}
+    configs = {}
+    for item in _view_sequence(value):
+        if isinstance(item, (list, tuple)) and len(item) == 2 and \
+           isinstance(item[0], str):
+            configs[item[0]] = _normalize_view_config(item[1])
+        else:
+            configs[item] = {}
+    return True, configs
+
+
 class Introspector(object):
     pk_classes = [AutoField, IntegerField]
 
@@ -609,18 +799,387 @@ class Introspector(object):
             column = '_' + column
         return column
 
+    def _view_source_tables(self, sql, tables):
+        if not sql:
+            return set()
+        accum = set()
+        pattern = re.compile(
+            r'\b(?:from|join)\s+([`"\[]?[\w$.]+[`"\]]?)', re.I)
+        by_lower = {table.lower(): table for table in tables}
+        for match in pattern.finditer(sql):
+            name = match.group(1).strip().strip('`"[]')
+            name = name.split('.')[-1].strip('`"[]')
+            actual = by_lower.get(name.lower())
+            if actual is not None:
+                accum.add(actual)
+        return accum
+
+    def _infer_view_foreign_keys(self, view_names, view_metadata, columns,
+                                 foreign_keys, view_configs, diagnostic):
+        tables = list(columns)
+        by_column = {}
+        for table in tables:
+            if table in view_names:
+                continue
+            for fk in foreign_keys.get(table, ()):
+                by_column.setdefault(fk.column.lower(), []).append(fk)
+
+        def resolve(table, name):
+            table_columns = columns[table]
+            if name in table_columns:
+                return name
+            lower = name.lower()
+            for column_name, column in table_columns.items():
+                if column.name.lower() == lower or column_name.lower() == lower:
+                    return column_name
+
+        def normalize_relation(spec):
+            if isclass(spec) and hasattr(spec, '_meta'):
+                return spec._meta.table_name, None
+            if isinstance(spec, str):
+                return spec, None
+            if isinstance(spec, dict):
+                table = (spec.get('table') or spec.get('dest_table') or
+                         spec.get('model') or spec.get('rel_model'))
+                field = (spec.get('field') or spec.get('dest_field') or
+                         spec.get('dest_column') or spec.get('to_field'))
+                if isclass(table) and hasattr(table, '_meta'):
+                    table = table._meta.table_name
+                return table, field
+            if isinstance(spec, (list, tuple)):
+                table = spec[0] if spec else None
+                field = spec[1] if len(spec) > 1 else None
+                if isclass(table) and hasattr(table, '_meta'):
+                    table = table._meta.table_name
+                if isclass(field) and hasattr(field, '_meta'):
+                    field = field._meta.table_name
+                return table, field
+            return None, None
+
+        for view in view_names:
+            config = view_configs.setdefault(view, {})
+            source_tables = self._view_source_tables(
+                view_metadata[view].sql, tables)
+            existing = set(fk.column for fk in foreign_keys.get(view, ()))
+            inferred = []
+            composite_relations = list(
+                config.get('_composite_relations', ()))
+
+            # Explicit relationships take precedence over inferred ones.
+            relations = config.get('foreign_keys')
+            items = []
+            if isinstance(relations, dict):
+                items = list(relations.items())
+            elif isinstance(relations, (list, tuple)):
+                for item in relations:
+                    if isinstance(item, dict):
+                        local = (item.get('column') or item.get('field') or
+                                 item.get('local'))
+                        items.append((local, item))
+                    elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                        items.append((item[0], item[1:]))
+            for local, spec in items:
+                if local is None:
+                    continue
+                if isinstance(spec, dict) and (
+                        spec.get('columns') or spec.get('local_columns') or
+                        spec.get('source_columns')):
+                    dest_table, _ = normalize_relation(spec)
+                    local_spec = (spec.get('columns') or
+                                  spec.get('local_columns') or
+                                  spec.get('source_columns'))
+                    dest_spec = (spec.get('dest_columns') or
+                                 spec.get('target_columns') or
+                                 spec.get('fields'))
+                    pairs = []
+                    if isinstance(local_spec, dict):
+                        for source_name, dest_name in local_spec.items():
+                            pairs.append((source_name, dest_name))
+                    else:
+                        local_columns = list(_view_sequence(local_spec))
+                        if isinstance(dest_spec, dict):
+                            dest_columns = [dest_spec.get(name)
+                                            for name in local_columns]
+                        elif dest_spec:
+                            dest_columns = list(_view_sequence(dest_spec))
+                        elif dest_table in columns:
+                            dest_columns = [
+                                name for name, column in
+                                columns[dest_table].items()
+                                if column.primary_key]
+                        else:
+                            dest_columns = []
+                        pairs = list(zip(local_columns, dest_columns))
+                    relation_name = spec.get('name')
+                    if not relation_name:
+                        if resolve(view, str(local)) is None:
+                            relation_name = local
+                        elif dest_table:
+                            relation_name = dest_table.lower()
+                    if dest_table in columns and relation_name and pairs:
+                        composite_relations.append(
+                            (relation_name, dest_table, tuple(pairs)))
+                    else:
+                        diagnostic(view, 'invalid compound foreign-key '
+                                   'declaration %r.' % (local,))
+                    continue
+                local_column = resolve(view, str(local))
+                dest_table, dest_field = normalize_relation(spec)
+                if local_column is None or dest_table is None:
+                    diagnostic(view, 'invalid foreign-key declaration %r.' %
+                               (local,))
+                    continue
+                if dest_table not in columns:
+                    diagnostic(view, 'foreign-key target %r is not present.' %
+                               dest_table)
+                    continue
+                if dest_field is None:
+                    pks = [name for name, column in columns[dest_table].items()
+                           if column.primary_key]
+                    if len(pks) != 1:
+                        diagnostic(
+                            view,
+                            'foreign-key target %r does not have a single '
+                            'primary key; specify the target field.' %
+                            dest_table)
+                        continue
+                    dest_column = pks[0]
+                else:
+                    dest_column = resolve(dest_table, str(dest_field))
+                    if dest_column is None:
+                        diagnostic(
+                            view, 'foreign-key target column %r.%r is not '
+                            'present.' % (dest_table, dest_field))
+                        continue
+                if local_column not in existing:
+                    inferred.append(ForeignKeyMetadata(
+                        local_column, dest_table, dest_column, view))
+                    existing.add(local_column)
+
+            # Recover relationships from the underlying tables selected by
+            # the view. SQLite does not report FK constraints for views, so
+            # expose these as row-level relations rather than changing the
+            # shape of the view's own fields.
+            candidates = []
+            for source in source_tables:
+                candidates.extend(foreign_keys.get(source, ()))
+            if not candidates:
+                candidates = [fk for fks in by_column.values() for fk in fks]
+
+            field_names = set(columns[view])
+            field_names.update(column.name for column in
+                               columns[view].values())
+            composites = list(composite_relations)
+            relation_names = set(item[0] for item in composites)
+
+            grouped_fks = {}
+            for fk in candidates:
+                key = (fk.table, fk.dest_table)
+                grouped_fks.setdefault(key, []).append(fk)
+            for (source_table, dest_table), fks in grouped_fks.items():
+                if dest_table not in columns:
+                    continue
+                relation_name = dest_table.lower()
+                if relation_name in field_names or \
+                   relation_name in relation_names:
+                    continue
+                dest_pks = [name for name, column in
+                            columns[dest_table].items()
+                            if column.primary_key]
+                matched = []
+                for fk in fks:
+                    local_column = resolve(view, fk.column)
+                    dest_column = resolve(dest_table, fk.dest_column)
+                    if local_column is not None and dest_column is not None:
+                        matched.append((local_column, dest_column))
+                if not matched:
+                    continue
+                if len(dest_pks) > 1:
+                    dest_pk_set = set(dest_pks)
+                    pairs = [(local, dest) for local, dest in matched
+                             if dest in dest_pk_set]
+                    if set(dest for _, dest in pairs) == dest_pk_set:
+                        composites.append((relation_name, dest_table,
+                                           tuple(pairs)))
+                        relation_names.add(relation_name)
+                        continue
+                single = None
+                for local, dest in matched:
+                    if dest in dest_pks:
+                        single = (local, dest)
+                        break
+                if single is None:
+                    single = matched[0]
+                composites.append((relation_name, dest_table, (single,)))
+                relation_names.add(relation_name)
+
+            # A column named after a source table, e.g. kiln_id selected from
+            # the kiln table, is a conventional relationship even without
+            # pragma data.
+            for source in source_tables:
+                pks = [name for name, column in columns[source].items()
+                       if column.primary_key]
+                if len(pks) != 1:
+                    continue
+                stems = set((source.lower(), source.lower() + 's'))
+                for column_name, column in columns[view].items():
+                    name = column_name.lower()
+                    if name.endswith('_id') and name[:-3] in stems:
+                        relation_name = source.lower()
+                        if relation_name in field_names or \
+                           relation_name in relation_names:
+                            continue
+                        composites.append((
+                            relation_name, source,
+                            ((column_name, pks[0]),)))
+                        relation_names.add(relation_name)
+
+            if inferred:
+                foreign_keys[view] = list(foreign_keys.get(view, ())) + inferred
+                config['_inferred_foreign_keys'] = tuple(
+                    (fk.column, fk.dest_table, fk.dest_column)
+                    for fk in inferred)
+
+            # If all members of another table's compound PK are present in
+            # the view, attach a relation that always compares every member.
+            for dest_table in source_tables:
+                if dest_table == view:
+                    continue
+                dest_pks = [name for name, column in columns[dest_table].items()
+                            if column.primary_key]
+                if len(dest_pks) < 2:
+                    continue
+                pairs = []
+                for dest_column in dest_pks:
+                    local_column = resolve(view, dest_column)
+                    if local_column is None:
+                        pairs = None
+                        break
+                    pairs.append((local_column, dest_column))
+                if pairs:
+                    relation_name = dest_table.lower()
+                    if relation_name not in field_names and \
+                       relation_name not in relation_names:
+                        composites.append((relation_name, dest_table,
+                                           tuple(pairs)))
+                        relation_names.add(relation_name)
+            if composites:
+                config['_composite_relations'] = tuple(composites)
+
     def introspect(self, table_names=None, literal_column_names=False,
-                   include_views=False, snake_case=True):
+                   include_views=False, snake_case=True, view_options=None,
+                   view_primary_keys=None, strict_views=False,
+                   view_foreign_keys=None, **kwargs):
+        if 'strict' in kwargs:
+            strict_views = bool(kwargs.pop('strict'))
+        view_configs = {}
+        include_all_views = include_views is True
+        if not isinstance(include_views, bool):
+            include_views, configs = _view_option_map(include_views)
+            include_all_views = False
+            for name, config in configs.items():
+                view_configs.setdefault(name, {}).update(config)
+        if view_options is not None:
+            include_views, configs = _view_option_map(view_options)
+            for name, config in configs.items():
+                view_configs.setdefault(name, {}).update(config)
+        if view_primary_keys is not None:
+            if isinstance(view_primary_keys, dict):
+                primary_key_items = view_primary_keys.items()
+            else:
+                primary_key_items = []
+                for item in _view_sequence(view_primary_keys):
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        primary_key_items.append(item)
+            for name, value in primary_key_items:
+                view_configs.setdefault(name, {}).update(
+                    _normalize_view_config(value))
+
+        for alias in ('view_models', 'views', 'view_names', 'view_tables',
+                      'view_pks', 'view_keys', 'view_pk', 'view_primary_key',
+                      'view_primary_key_map', 'view_pk_map', 'view_identity',
+                      'view_identities', 'view_primary_key_fields',
+                      'view_key_fields', 'view_mapping', 'view_config',
+                      'view_specs', 'view_definitions', 'view_meta',
+                      'view_model_options', 'view_table_options',
+                      'view_composite_keys', 'view_composite_pk',
+                      'primary_keys'):
+            if alias not in kwargs:
+                continue
+            value = kwargs.pop(alias)
+            enabled, configs = _view_option_map(value)
+            include_views = include_views or enabled
+            if value is True:
+                include_all_views = True
+            for name, config in configs.items():
+                view_configs.setdefault(name, {}).update(config)
+
+        global_foreign_keys = None
+        if view_foreign_keys is not None:
+            global_foreign_keys = view_foreign_keys
+
+        read_only_views = kwargs.pop('read_only_views',
+                                     kwargs.pop('readonly_views', None))
+        if isinstance(read_only_views, bool):
+            if read_only_views:
+                include_views = True
+        elif read_only_views is not None:
+            for name in _view_sequence(read_only_views):
+                view_configs.setdefault(name, {})['read_only'] = True
+
         # Retrieve all the tables in the database.
         tables = self.metadata.database.get_tables(schema=self.schema)
-        if include_views:
+        view_metadata = {}
+        if include_views or view_configs:
             views = self.metadata.database.get_views(schema=self.schema)
-            tables.extend([view.name for view in views])
+            view_metadata = {view.name: view for view in views}
+            lookup = {}
+            for view_name in view_metadata:
+                lookup[view_name.lower()] = view_name
+                lookup[make_snake_case(view_name).lower()] = view_name
+            for config_name in list(view_configs):
+                if config_name in view_metadata:
+                    continue
+                actual = lookup.get(str(config_name).lower())
+                if actual is not None:
+                    config = view_configs.pop(config_name)
+                    view_configs.setdefault(actual, {}).update(config)
+        if global_foreign_keys and isinstance(global_foreign_keys, dict) and \
+           any(name in view_metadata for name in global_foreign_keys):
+            for name, value in global_foreign_keys.items():
+                view_configs.setdefault(name, {})['foreign_keys'] = value
+            global_foreign_keys = None
+        if include_all_views:
+            views_to_add = list(view_metadata)
+        else:
+            views_to_add = [name for name in view_configs
+                            if name in view_metadata]
+        tables.extend([name for name in views_to_add if name not in tables])
 
         schema_tables = set(tables)
         if table_names is not None:
             tables = [table for table in tables if table in table_names]
         table_set = set(tables)
+        view_names = set(view_metadata).intersection(tables)
+
+        for name in view_configs:
+            if name not in view_metadata:
+                message = ('View %r was configured but does not exist.' % name)
+                if strict_views:
+                    raise ViewSchemaError(message)
+                warnings.warn(message, ViewSchemaWarning)
+
+        if global_foreign_keys is not None:
+            for name in view_names:
+                config = view_configs.setdefault(name, {})
+                existing = config.get('foreign_keys')
+                if existing is None:
+                    config['foreign_keys'] = global_foreign_keys
+
+        self._view_configs = view_configs
+        self._view_names = view_names
+        self._strict_views = strict_views
+        self._view_metadata = view_metadata
 
         # Store a mapping of table name -> dictionary of columns.
         columns = {}
@@ -704,6 +1263,113 @@ class Introspector(object):
             columns[table] = table_columns
             indexes[table] = table_indexes
 
+        def resolve_view_column(table, name):
+            table_columns = columns[table]
+            if name in table_columns:
+                return name, table_columns[name]
+            lower = name.lower()
+            for column_name, column in table_columns.items():
+                if column.name.lower() == lower or column_name.lower() == lower:
+                    return column_name, column
+                if not literal_column_names:
+                    candidate = self.make_column_name(
+                        column_name, True, snake_case)
+                    if candidate.lower() == lower:
+                        return column_name, column
+
+        def view_diagnostic(table, message):
+            full_message = 'View %r: %s' % (table, message)
+            config = view_configs.setdefault(table, {})
+            config.setdefault('_diagnostics', []).append(full_message)
+            if strict_views or config.get('strict'):
+                raise ViewSchemaError(full_message)
+            warnings.warn(full_message, ViewSchemaWarning)
+
+        # Apply caller-supplied identity and expected column information to
+        # the reflected view metadata.  Views have no real PK constraints, so
+        # this is the only stable way to distinguish rows that share a value
+        # in one member of a compound key.
+        for table in view_names:
+            config = view_configs.setdefault(table, {})
+            table_columns = columns[table]
+            config['_columns'] = tuple(table_columns)
+            config['_column_names'] = tuple(
+                column.name for column in table_columns.values())
+
+            requested = tuple(config.get('primary_key') or ())
+            if requested:
+                resolved = []
+                missing = []
+                for name in requested:
+                    if not isinstance(name, str):
+                        name = getattr(name, 'name',
+                                       getattr(name, 'column_name', name))
+                    match = resolve_view_column(table, name)
+                    if match is None:
+                        missing.append(name)
+                    else:
+                        resolved.append(match[0])
+                if missing:
+                    view_diagnostic(
+                        table,
+                        'configured primary key column(s) %s are not present '
+                        '(columns: %s).' % (
+                            ', '.join(map(repr, missing)),
+                            ', '.join(map(repr, table_columns))))
+                else:
+                    for column_name in resolved:
+                        table_columns[column_name].primary_key = True
+                    config['_primary_key_columns'] = tuple(resolved)
+                    primary_keys[table] = list(resolved)
+            else:
+                config['_primary_key_columns'] = tuple(
+                    name for name, column in table_columns.items()
+                    if column.primary_key)
+
+            expected_columns = tuple(config.get('columns') or ())
+            if expected_columns:
+                actual = set(table_columns)
+                actual.update(column.name for column in table_columns.values())
+                expected = set(expected_columns)
+                missing = sorted(expected - actual)
+                extra = sorted(actual - expected)
+                if missing or extra:
+                    parts = []
+                    if missing:
+                        parts.append('missing %s' % ', '.join(
+                            map(repr, missing)))
+                    if extra:
+                        parts.append('unexpected %s' % ', '.join(
+                            map(repr, extra)))
+                    view_diagnostic(table, 'column mismatch (%s).' %
+                                    '; '.join(parts))
+
+        self._infer_view_foreign_keys(view_names, view_metadata, columns,
+                                      foreign_keys, view_configs,
+                                      view_diagnostic)
+
+        # Foreign-key columns are given their normal (stripped) attribute
+        # names.  Views are handled after the main pass because their keys
+        # are inferred rather than reported by the database.
+        for table in view_names:
+            table_columns = columns[table]
+            lower_col_names = set(name.lower() for name in table_columns)
+            fks = set(fk.column for fk in foreign_keys.get(table, ()))
+            for col_name, column in table_columns.items():
+                if col_name not in fks:
+                    continue
+                if literal_column_names:
+                    new_name = re.sub(r'[^\w]+', '_', col_name)
+                else:
+                    new_name = self.make_column_name(
+                        col_name, True, snake_case)
+                if col_name.lower().endswith('_id') and \
+                   new_name in lower_col_names:
+                    new_name = col_name.lower()
+                column.name = new_name
+            view_configs.setdefault(table, {})['_column_names'] = tuple(
+                column.name for column in table_columns.values())
+
         # Gather all instances where we might have a `related_name` conflict,
         # either due to multiple FKs on a table pointing to the same table,
         # or a related_name that would conflict with an existing field.
@@ -750,9 +1416,16 @@ class Introspector(object):
 
     def generate_models(self, skip_invalid=False, table_names=None,
                         literal_column_names=False, bare_fields=False,
-                        include_views=False):
+                        include_views=False, view_options=None,
+                        view_primary_keys=None, strict_views=False,
+                        view_foreign_keys=None, **kwargs):
         database = self.introspect(table_names, literal_column_names,
-                                   include_views)
+                                   include_views,
+                                   view_options=view_options,
+                                   view_primary_keys=view_primary_keys,
+                                   strict_views=strict_views,
+                                   view_foreign_keys=view_foreign_keys,
+                                   **kwargs)
         models = {}
 
         class BaseModel(Model):
@@ -776,24 +1449,48 @@ class Introspector(object):
 
             primary_keys = []
             columns = database.columns[table]
-            for column_name, column in columns.items():
-                if column.primary_key:
-                    primary_keys.append(column.name)
+            view_config = self._view_configs.get(table, {})
+            configured_keys = view_config.get('_primary_key_columns')
+            if configured_keys:
+                primary_keys = [columns[name].name
+                                for name in configured_keys
+                                if name in columns]
+            else:
+                for column_name, column in columns.items():
+                    if column.primary_key:
+                        primary_keys.append(column.name)
 
             multi_column_indexes = database.multi_column_indexes(table)
             column_indexes = database.column_indexes(table)
+            is_view = table in self._view_names
 
             class Meta:
+                database = self.metadata.database
+                schema = self.schema
                 indexes = multi_column_indexes
                 table_name = table
+            if is_view:
+                Meta.is_view = True
+                Meta.read_only = view_config.get('read_only', True)
+                Meta.readonly = Meta.read_only
+                Meta.view = True
+                Meta.view_name = table
+                Meta.view_sql = self._view_metadata[table].sql
+                Meta.view_columns = view_config.get('_columns', ())
+                Meta.view_diagnostics = tuple(
+                    view_config.get('_diagnostics', ()))
+                Meta.view_schema_errors = Meta.view_diagnostics
+                Meta.view_errors = Meta.view_diagnostics
+                Meta.view_expected_columns = tuple(
+                    view_config.get('columns', ()))
+                Meta.view_foreign_keys = tuple(
+                    view_config.get('_inferred_foreign_keys', ()))
 
             composite_key = False
             if not primary_keys:
                 Meta.primary_key = False
             elif len(primary_keys) > 1:
-                Meta.primary_key = CompositeKey(*[
-                    field.name for col, field in columns.items()
-                    if col in primary_keys])
+                Meta.primary_key = CompositeKey(*primary_keys)
                 composite_key = True
 
             attrs = {'Meta': Meta}
@@ -854,7 +1551,8 @@ class Introspector(object):
                 attrs[column.name] = FieldClass(**params)
 
             try:
-                models[table] = type(str(table), (BaseModel,), attrs)
+                base_model = ViewModel if is_view else BaseModel
+                models[table] = type(str(table), (base_model,), attrs)
             except ValueError:
                 if not skip_invalid:
                     raise
@@ -867,12 +1565,41 @@ class Introspector(object):
             if table not in models:
                 _create_model(table, models)
 
+        # Compound relationships can only be attached once every model class
+        # exists, so do this after all classes have been generated.
+        for table in self._view_names:
+            view_model = models.get(table)
+            if view_model is None:
+                continue
+            config = self._view_configs.get(table, {})
+            for relation_name, dest_table, pairs in \
+                    config.get('_composite_relations', ()):
+                dest_model = models.get(dest_table)
+                if dest_model is None:
+                    continue
+                if relation_name in view_model._meta.fields or \
+                   relation_name in view_model.__dict__:
+                    continue
+                field_pairs = []
+                for source_column, dest_column in pairs:
+                    source_field = view_model._meta.columns.get(source_column)
+                    dest_field = dest_model._meta.columns.get(dest_column)
+                    if source_field is None or dest_field is None:
+                        field_pairs = None
+                        break
+                    field_pairs.append((source_field, dest_field))
+                if field_pairs:
+                    relation = CompositeRelation(
+                        view_model, dest_model, field_pairs)
+                    relation.__set_name__(view_model, relation_name)
+                    setattr(view_model, relation_name, relation)
+
         return models
 
 
-def introspect(database, schema=None):
+def introspect(database, schema=None, **options):
     introspector = Introspector.from_database(database, schema=schema)
-    return introspector.introspect()
+    return introspector.introspect(**options)
 
 
 def generate_models(database, schema=None, **options):

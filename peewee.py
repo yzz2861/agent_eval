@@ -137,6 +137,7 @@ __all__ = [
     'Proxy',
     'QualifiedNames',
     'QueryEvent',
+    'ReadOnlyError',
     'SchemaManager',
     'SmallIntegerField',
     'Select',
@@ -7323,7 +7324,8 @@ class Metadata(object):
                  only_save_dirty=False, depends_on=None, options=None,
                  db_table=None, table_function=None, table_settings=None,
                  without_rowid=False, temporary=False, strict_tables=None,
-                 legacy_table_names=True, **kwargs):
+                 legacy_table_names=True, read_only=False, is_view=None,
+                 **kwargs):
         if db_table is not None:
             __deprecated__('"db_table" has been deprecated in favor of '
                            '"table_name" for Models.')
@@ -7364,6 +7366,13 @@ class Metadata(object):
         self.without_rowid = without_rowid
         self.strict_tables = strict_tables
         self.temporary = temporary
+        self.read_only = bool(read_only)
+        if is_view is not None:
+            self.is_view = bool(is_view)
+        else:
+            self.is_view = self.read_only
+        if self.is_view:
+            self.read_only = True
 
         self.refs = {}
         self.backrefs = {}
@@ -7374,6 +7383,9 @@ class Metadata(object):
         self.options = options or {}
         for key, value in kwargs.items():
             setattr(self, key, value)
+        if kwargs.get('readonly') or kwargs.get('view'):
+            self.is_view = True
+            self.read_only = True
         self._additional_keys = set(kwargs.keys())
 
         # Allow objects to register hooks that are called if the model is bound
@@ -7619,13 +7631,15 @@ class SubclassAwareMetadata(Metadata):
 
 
 class DoesNotExist(Exception): pass
+class ReadOnlyError(ValueError): pass
 
 
 class ModelBase(type):
     inheritable = set(['constraints', 'database', 'indexes', 'primary_key',
                        'options', 'schema', 'table_function', 'temporary',
                        'only_save_dirty', 'legacy_table_names',
-                       'table_settings', 'strict_tables'])
+                       'table_settings', 'strict_tables', 'read_only',
+                       'is_view'])
 
     def __new__(cls, name, bases, attrs, **kwargs):
         # Skip processing for the base Model class, which has no model parent.
@@ -7834,19 +7848,29 @@ class Model(Node, metaclass=ModelBase):
         return normalized
 
     @classmethod
+    def _check_read_only(cls, operation):
+        if cls._meta.read_only:
+            raise ReadOnlyError(
+                '%s is read-only; cannot %s.' % (cls.__name__, operation))
+
+    @classmethod
     def update(cls, __data=None, **update):
+        cls._check_read_only('update rows')
         return ModelUpdate(cls, cls._normalize_data(__data, update))
 
     @classmethod
     def insert(cls, __data=None, **insert):
+        cls._check_read_only('insert rows')
         return ModelInsert(cls, cls._normalize_data(__data, insert))
 
     @classmethod
     def insert_many(cls, rows, fields=None):
+        cls._check_read_only('insert rows')
         return ModelInsert(cls, insert=rows, columns=fields)
 
     @classmethod
     def insert_from(cls, query, fields):
+        cls._check_read_only('insert rows')
         columns = [getattr(cls, field) if isinstance(field, str)
                    else field for field in fields]
         return ModelInsert(cls, insert=query, columns=columns)
@@ -7867,6 +7891,7 @@ class Model(Node, metaclass=ModelBase):
 
     @classmethod_only
     def delete(cls):
+        cls._check_read_only('delete rows')
         return ModelDelete(cls)
 
     @classmethod
@@ -8047,6 +8072,7 @@ class Model(Node, metaclass=ModelBase):
                 field_dict[foreign_key] = self.__data__[foreign_key]
 
     def save(self, force_insert=False, only=None):
+        self._meta.model._check_read_only('save')
         field_dict = self.__data__.copy()
         if self._meta.primary_key is not False:
             pk_field = self._meta.primary_key
@@ -8130,6 +8156,7 @@ class Model(Node, metaclass=ModelBase):
                 yield sq, q
 
     def delete_instance(self, recursive=False, delete_nullable=False):
+        type(self)._check_read_only('delete instances')
         if recursive:
             for query, fk in self.dependencies(exclude_null_children=not delete_nullable):
                 model = fk.model

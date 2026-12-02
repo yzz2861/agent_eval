@@ -1327,7 +1327,7 @@ generates Peewee model classes from its schema. It is used internally by
          User  = models['user']
          Tweet = models['tweet']
 
-   .. method:: generate_models(skip_invalid=False, table_names=None, literal_column_names=False, bare_fields=False, include_views=False)
+   .. method:: generate_models(skip_invalid=False, table_names=None, literal_column_names=False, bare_fields=False, include_views=False, view_primary_keys=None, view_options=None, view_foreign_keys=None, strict_views=False)
 
       :param bool skip_invalid: Skip tables whose names are not valid Python
           identifiers.
@@ -1337,11 +1337,43 @@ generates Peewee model classes from its schema. It is used internally by
       :param bool bare_fields: Do not attempt to detect field types, use
           :class:`BareField` for all columns (**SQLite only**).
       :param bool include_views: Also generate models for views.
+      :param dict view_primary_keys: Map view names to a sequence of column
+          names that identify a row.  A view has no primary-key constraint, so
+          this is needed to make ``get_by_id()`` and relationships stable when
+          a compound key contains repeated values.
+      :param dict view_options: Map view names to option dictionaries.  Keys
+          include ``primary_key``, ``columns`` (expected view columns),
+          ``read_only`` and ``foreign_keys``.  A bare sequence of column names
+          is also accepted.
+      :param dict view_foreign_keys: Relationship declarations for view
+          columns, either global for all generated views or keyed by view name.
+      :param bool strict_views: Raise ``ViewSchemaError`` when a view's
+          columns no longer match the configured identity or expected columns.
+          By default a ``ViewSchemaWarning`` is emitted.
       :return: A dictionary mapping table-names to model classes.
 
       Introspect the database, reading in the tables, columns, and foreign
       key constraints, then generate a dictionary mapping each database table
       to a dynamically-generated :class:`Model` class.
+
+      Reflected views are read-only and inherit from ``ViewModel``.
+      Their ``save()``, ``insert()``, ``update()`` and ``delete()`` methods
+      raise ``ReadOnlyError``.  The caller can provide a compound
+      identity, e.g.::
+
+          models = generate_models(
+              db,
+              include_views=True,
+              view_primary_keys={
+                  'firing_details': ('kiln_id', 'segment_no')})
+
+      With that identity, two rows that repeat either part of the key are
+      still distinct.  Foreign keys are recovered from the tables used by the
+      view, and a table whose complete compound primary key appears in the
+      view is exposed as a lazy relation (for example
+      ``firing_details.firing_segment``).  If the view loses one of its key
+      columns, model generation warns immediately; pass ``strict_views=True``
+      to turn that diagnostic into an error.
 
 
 .. _pwiz:
