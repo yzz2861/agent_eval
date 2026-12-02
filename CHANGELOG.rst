@@ -4,6 +4,12 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+- ``get_next``/``get_prev`` with ``update_current=False`` no longer move the
+  iterator's cursor when ``start_time`` is supplied. Callers can preview an
+  arbitrary look-ahead (or look-behind) window without losing the last
+  acknowledged position, and resuming at the first of two repeated DST wall
+  times still returns the second one.
+
 
 7.0.0 (2026-11-08)
 ------------------
@@ -994,4 +1000,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-

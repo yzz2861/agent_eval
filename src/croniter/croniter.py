@@ -431,23 +431,47 @@ class croniter:
     def _get_next(self, ret_type=None, start_time=None, is_prev=None, update_current=None):
         if update_current is None:
             update_current = True
-        self.set_current(start_time, force=True)
-        if is_prev is None:
-            is_prev = self._is_prev
-        self._is_prev = is_prev
 
         ret_type = ret_type or self._ret_type
 
         if not issubclass(ret_type, (float, datetime.datetime)):
             raise TypeError("Invalid ret_type, only 'float' or 'datetime' is acceptable.")
 
-        result = self._calc_next(is_prev)
-        timestamp = self.datetime_to_timestamp(result)
-        if update_current:
-            self.cur = timestamp
-        if issubclass(ret_type, datetime.datetime):
-            return result
-        return timestamp
+        # A look-ahead read must not move the committed cursor.  ``start_time``
+        # lets callers walk a temporary preview position forward (or backward)
+        # while ``cur`` keeps pointing at the last acknowledged occurrence.
+        restore_state = None
+        if not update_current:
+            restore_state = (
+                self.tzinfo,
+                self.start_time,
+                self.dst_start_time,
+                self.cur,
+                self._is_prev,
+            )
+
+        self.set_current(start_time, force=True)
+        if is_prev is None:
+            is_prev = self._is_prev
+        self._is_prev = is_prev
+
+        try:
+            result = self._calc_next(is_prev)
+            timestamp = self.datetime_to_timestamp(result)
+            if update_current:
+                self.cur = timestamp
+            if issubclass(ret_type, datetime.datetime):
+                return result
+            return timestamp
+        finally:
+            if restore_state is not None:
+                (
+                    self.tzinfo,
+                    self.start_time,
+                    self.dst_start_time,
+                    self.cur,
+                    self._is_prev,
+                ) = restore_state
 
     # iterator protocol, to enable direct use of croniter
     # objects in a loop, like "for dt in croniter("5 0 * * *'): ..."
