@@ -1351,7 +1351,55 @@ class BaseRequest:
             :class:`FormsDict`. Values are either strings (form values) or
             instances of :class:`FileUpload`.
         """
-        post = FormsDict()
+        return self.read_form()
+
+    def read_form(self, retain=None, file_provider=None, **options):
+        """ Read form fields from the request body with optional field retention.
+
+            Text fields are always read and keep their original order, including
+            duplicate keys. File fields can be filtered with *retain*: pass an
+            iterable of field names, a mapping of field names to truthy values, or
+            a predicate that accepts a multipart part and returns a truthy value.
+            ``None`` (the default) retains every file field.
+
+            *file_provider* is consulted lazily for each retained file part, after
+            its headers have been parsed. It may return a writable binary file-like
+            object. Unselected file bodies are streamed past and never opened by the
+            provider. The provider may also be supplied per field by using a
+            callable value in the *retain* mapping.
+
+            The returned :class:`FormsDict` is also a context manager and has a
+            :meth:`FormsDict.close` method that closes all retained uploads exactly
+            once.
+        """
+        if 'keep' in options:
+            retain = options.pop('keep')
+        if 'fields' in options:
+            retain = options.pop('fields')
+        if 'selected_fields' in options:
+            retain = options.pop('selected_fields')
+        if 'retain_fields' in options:
+            retain = options.pop('retain_fields')
+        if 'retain_files' in options:
+            retain = options.pop('retain_files')
+        if 'retention' in options:
+            retain = options.pop('retention')
+        if 'retention_policy' in options:
+            retain = options.pop('retention_policy')
+        if 'stream_provider' in options:
+            file_provider = options.pop('stream_provider')
+        if 'file_factory' in options:
+            file_provider = options.pop('file_factory')
+        if 'file_stream_provider' in options:
+            file_provider = options.pop('file_stream_provider')
+        if 'provider' in options:
+            file_provider = options.pop('provider')
+        if 'opener' in options:
+            file_provider = options.pop('opener')
+        if options:
+            raise TypeError("Unexpected arguments: %s" % ', '.join(options))
+
+        post = POSTForms(self)
         content_type = self.environ.get('CONTENT_TYPE', '')
         content_type, options = _parse_http_header(content_type)[0]
         # We default to application/x-www-form-urlencoded for everything that
@@ -1368,7 +1416,7 @@ class BaseRequest:
             raise MultipartError("Invalid content type header, missing boundary")
         parser = _MultipartParser(self.body, boundary, self.content_length,
             mem_limit=self.MEMFILE_MAX, memfile_limit=self.MEMFILE_MAX,
-            charset=charset)
+            charset=charset, retain=retain, file_provider=file_provider)
 
         for part in parser.parse():
             if not part.filename and part.is_buffered():
@@ -1378,6 +1426,18 @@ class BaseRequest:
                                             part.filename, part.headerlist)
 
         return post
+
+    def parse_form(self, retain=None, file_provider=None, **options):
+        """ Alias for :meth:`read_form`. """
+        return self.read_form(retain, file_provider, **options)
+
+    def read_forms(self, retain=None, file_provider=None, **options):
+        """ Alias for :meth:`read_form`. """
+        return self.read_form(retain, file_provider, **options)
+
+    def read_post(self, retain=None, file_provider=None, **options):
+        """ Alias for :meth:`read_form`. """
+        return self.read_form(retain, file_provider, **options)
 
     @property
     def url(self):
@@ -2167,6 +2227,60 @@ class FormsDict(MultiDict):
             return super(FormsDict, self).__getattr__(name)
         return self.get(name, default=default)
 
+    def close(self):
+        """ Close all :class:`FileUpload` values, once per upload object. """
+        closed = set()
+        for _, value in self.allitems():
+            if isinstance(value, FileUpload) and id(value) not in closed:
+                closed.add(id(value))
+                value.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+
+class POSTForms(FormsDict):
+    """ Combined form/file data that can also trigger a selective re-read.
+
+        Calling an instance is a convenience alias for
+        :meth:`BaseRequest.read_form`, so ``request.POST(retain=[...])`` works
+        without changing the normal mapping interface of ``request.POST``.
+    """
+
+    def __init__(self, request=None):
+        FormsDict.__init__(self)
+        self._request = request
+
+    def __call__(self, retain=None, file_provider=None, **options):
+        if self._request is None:
+            raise TypeError("This form data is not bound to a request.")
+        return self._request.read_form(retain, file_provider, **options)
+
+    def retain(self, retain=None, file_provider=None, **options):
+        """ Alias for calling this instance. """
+        return self(retain, file_provider, **options)
+
+    @property
+    def forms(self):
+        """ The text fields contained in this result. """
+        forms = FormsDict()
+        for name, item in self.allitems():
+            if not isinstance(item, FileUpload):
+                forms[name] = item
+        return forms
+
+    @property
+    def files(self):
+        """ The retained file uploads contained in this result. """
+        files = FormsDict()
+        for name, item in self.allitems():
+            if isinstance(item, FileUpload):
+                files[name] = item
+        return files
+
 
 class HeaderDict(MultiDict):
     """ A case-insensitive version of :class:`MultiDict` that defaults to
@@ -2649,6 +2763,7 @@ class FileUpload:
         self.raw_filename = filename
         #: A :class:`HeaderDict` with additional headers (e.g. content-type)
         self.headers = HeaderDict(headers) if headers else HeaderDict()
+        self._closed = False
 
     content_type = HeaderProperty('Content-Type')
     content_length = HeaderProperty('Content-Length', reader=int, default=-1)
@@ -2701,6 +2816,19 @@ class FileUpload:
                 self._copy_file(fp, chunk_size)
         else:
             self._copy_file(destination, chunk_size)
+
+    def close(self):
+        """ Close the underlying file object. Calling this more than once is
+            harmless and only closes the file once. """
+        if not self._closed:
+            self._closed = True
+            _try_close(self.file)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
 
 ###############################################################################
 # Application Helper ###########################################################
@@ -3125,6 +3253,67 @@ class MultipartError(HTTPError):
         HTTPError.__init__(self, 400, "MultipartError: " + msg)
 
 
+_MISSING = object()
+
+
+def _call_file_provider(provider, part):
+    """ Call a custom upload stream provider with useful part metadata.
+
+        Providers with no arguments are called without arguments. A single
+        unknown argument receives the part object. Common positional names
+        (name, filename, headers) are filled from the part. The part object is
+        also exposed as the ``part`` keyword for providers accepting **kwargs.
+    """
+    if not callable(provider) and hasattr(provider, 'open'):
+        provider = provider.open
+
+    metadata = {
+        'part': part,
+        'name': part.name,
+        'field': part.name,
+        'field_name': part.name,
+        'filename': part.filename,
+        'file_name': part.filename,
+        'raw_filename': part.filename,
+        'headers': part.headers,
+        'headerlist': part.headerlist,
+        'content_type': part.content_type,
+        'content_length': getattr(part, 'content_length', -1),
+    }
+    try:
+        params = list(inspect.signature(provider).parameters.values())
+    except (TypeError, ValueError):
+        return provider(part)
+
+    positional = [p for p in params if p.kind in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    kwargs = {p.name: metadata[p.name] for p in params if
+              p.kind == inspect.Parameter.KEYWORD_ONLY and
+              p.name in metadata}
+
+    if varargs:
+        return provider(part, **kwargs)
+    if not positional:
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+            kwargs.update(metadata)
+        return provider(**kwargs)
+    if len(positional) == 1 and positional[0].name not in metadata:
+        return provider(part, **kwargs)
+
+    args = []
+    defaults = (part.name, part.filename, part.headers)
+    for index, param in enumerate(positional):
+        if param.name in metadata:
+            args.append(metadata[param.name])
+        elif index < len(defaults):
+            args.append(defaults[index])
+        else:
+            return provider(part, **kwargs)
+    return provider(*args, **kwargs)
+
+
 class _MultipartParser:
     def __init__(
         self,
@@ -3136,7 +3325,36 @@ class _MultipartParser:
         memfile_limit=2 ** 18,
         buffer_size=2 ** 16,
         charset="latin1",
+        retain=None,
+        file_provider=None,
+        keep=_MISSING,
+        retain_fields=_MISSING,
+        retention=_MISSING,
+        retention_policy=_MISSING,
+        stream_provider=_MISSING,
+        file_stream_provider=_MISSING,
+        provider=_MISSING,
+        opener=_MISSING,
+        file_factory=_MISSING,
     ):
+        if keep is not _MISSING:
+            retain = keep
+        if retain_fields is not _MISSING:
+            retain = retain_fields
+        if retention is not _MISSING:
+            retain = retention
+        if retention_policy is not _MISSING:
+            retain = retention_policy
+        if stream_provider is not _MISSING:
+            file_provider = stream_provider
+        if file_stream_provider is not _MISSING:
+            file_provider = file_stream_provider
+        if provider is not _MISSING:
+            file_provider = provider
+        if opener is not _MISSING:
+            file_provider = opener
+        if file_factory is not _MISSING:
+            file_provider = file_factory
         self.stream = stream
         self.boundary = boundary
         self.content_length = content_length
@@ -3145,6 +3363,8 @@ class _MultipartParser:
         self.mem_limit = min(mem_limit, self.disk_limit)
         self.buffer_size = min(buffer_size, self.mem_limit)
         self.charset = charset
+        self.retain = retain
+        self.file_provider = file_provider
 
         if not boundary:
             raise MultipartError("No boundary.")
@@ -3189,73 +3409,120 @@ class _MultipartParser:
                 yield partial[:-1], b""
                 partial = partial[-1:]
 
-    def parse(self):
+    def _is_retained(self, part):
+        retain = self.retain
+        if retain is None:
+            return True
+        if callable(retain) and not hasattr(retain, 'items'):
+            return bool(retain(part))
+        if hasattr(retain, 'items'):
+            return part.name in retain and retain[part.name] is not False
+        try:
+            return part.name in retain
+        except TypeError:
+            return bool(retain)
+
+    def _open_stream(self, part):
+        provider = self.file_provider
+        if hasattr(self.retain, 'items'):
+            field_provider = self.retain.get(part.name)
+            if callable(field_provider) or hasattr(field_provider, 'open'):
+                provider = field_provider
+        if provider is None:
+            return BytesIO()
+        return _call_file_provider(provider, part)
+
+    def parse(self, retain=_MISSING, file_provider=_MISSING):
         """ Return a MultiPart iterator. Can only be called once. """
+
+        if retain is not _MISSING:
+            self.retain = retain
+        if file_provider is not _MISSING:
+            self.file_provider = file_provider
 
         lines, line = self._lineiter(), ""
         separator = b"--" + tob(self.boundary)
         terminator = separator + b"--"
         mem_used, disk_used = 0, 0  # Track used resources to prevent DoS
         is_tail = False  # True if the last line was incomplete (cutted)
+        parts = []  # All parts created while parsing (for error cleanup)
+        completed = False
 
-        # Consume first boundary. Ignore any preamble, as required by RFC
-        # 2046, section 5.1.1.
-        for line, nl in lines:
-            if line in (separator, terminator):
-                break
-        else:
-            raise MultipartError("Stream does not contain boundary")
-
-        # First line is termainating boundary -> empty multipart stream
-        if line == terminator:
-            for _ in lines:
-                raise MultipartError("Found data after empty multipart stream")
-            return
-
-        part_options = {
-            "buffer_size": self.buffer_size,
-            "memfile_limit": self.memfile_limit,
-            "charset": self.charset,
-        }
-        part = _MultipartPart(**part_options)
-
-        for line, nl in lines:
-            if not is_tail and (line == separator or line == terminator):
-                part.finish()
-                if part.is_buffered():
-                    mem_used += part.size
-                else:
-                    disk_used += part.size
-                yield part
-                if line == terminator:
+        try:
+            # Consume first boundary. Ignore any preamble, as required by RFC
+            # 2046, section 5.1.1.
+            for line, nl in lines:
+                if line in (separator, terminator):
                     break
-                part = _MultipartPart(**part_options)
             else:
-                is_tail = not nl  # The next line continues this one
-                try:
-                    part.feed(line, nl)
-                    if part.is_buffered():
-                        if part.size + mem_used > self.mem_limit:
-                            raise MultipartError("Memory limit reached.")
-                    elif part.size + disk_used > self.disk_limit:
-                        raise MultipartError("Disk limit reached.")
-                except MultipartError:
-                    part.close()
-                    raise
-        else:
-            part.close()
+                raise MultipartError("Stream does not contain boundary")
 
-        if line != terminator:
-            raise MultipartError("Unexpected end of multipart stream.")
+            # First line is termainating boundary -> empty multipart stream
+            if line == terminator:
+                for _ in lines:
+                    raise MultipartError("Found data after empty multipart stream")
+                completed = True
+                return
+
+            part_options = {
+                "buffer_size": self.buffer_size,
+                "memfile_limit": self.memfile_limit,
+                "charset": self.charset,
+                "retain_file": self._is_retained,
+                "file_provider": self._open_stream,
+            }
+            part = _MultipartPart(**part_options)
+            parts.append(part)
+
+            for line, nl in lines:
+                if not is_tail and (line == separator or line == terminator):
+                    part.finish()
+                    if part.retained:
+                        if part.is_buffered():
+                            mem_used += part.size
+                        else:
+                            disk_used += part.size
+                        yield part
+                    else:
+                        part.close()
+                    if line == terminator:
+                        break
+                    part = _MultipartPart(**part_options)
+                    parts.append(part)
+                else:
+                    is_tail = not nl  # The next line continues this one
+                    part.feed(line, nl)
+                    if part.retained:
+                        if part.is_buffered():
+                            if part.size + mem_used > self.mem_limit:
+                                raise MultipartError("Memory limit reached.")
+                        elif part.size + disk_used > self.disk_limit:
+                            raise MultipartError("Disk limit reached.")
+            else:
+                raise MultipartError("Unexpected end of multipart stream.")
+
+            if line != terminator:
+                raise MultipartError("Unexpected end of multipart stream.")
+            completed = True
+        finally:
+            if not completed:
+                for parsed_part in parts:
+                    parsed_part.close()
 
 
 class _MultipartPart:
-    def __init__(self, buffer_size=2 ** 16, memfile_limit=2 ** 18, charset="latin1"):
+    def __init__(self, buffer_size=2 ** 16, memfile_limit=2 ** 18, charset="latin1",
+                 retain_file=None, file_provider=None):
         self.headerlist = []
         self.headers = None
         self.file = False
         self.size = 0
         self._buf = b""
+        self._body_started = False
+        self._discard = False
+        self.retained = True
+        self.retain_file = retain_file
+        self.file_provider = file_provider
         self.disposition = None
         self.name = None
         self.filename = None
@@ -3265,7 +3532,7 @@ class _MultipartPart:
         self.buffer_size = buffer_size
 
     def feed(self, line, nl=""):
-        if self.file:
+        if self._body_started:
             return self.write_body(line, nl)
         return self.write_header(line, nl)
 
@@ -3292,13 +3559,15 @@ class _MultipartPart:
             return  # This does not even flush the buffer
 
         self.size += len(line) + len(self._buf)
-        self.file.write(self._buf + line)
+        if not self._discard:
+            self.file.write(self._buf + line)
         self._buf = nl
 
         if self.content_length > 0 and self.size > self.content_length:
             raise MultipartError("Size of body exceeds Content-Length header.")
 
-        if self.size > self.memfile_limit and isinstance(self.file, BytesIO):
+        if not self._discard and self.size > self.memfile_limit and \
+                isinstance(self.file, BytesIO):
             self.file, old = NamedTemporaryFile(mode="w+b"), self.file
             old.seek(0)
 
@@ -3310,7 +3579,6 @@ class _MultipartPart:
                 copied += len(chunk)
 
     def finish_header(self):
-        self.file = BytesIO()
         self.headers = HeaderDict(self.headerlist)
         content_disposition = self.headers.get("Content-Disposition")
         content_type = self.headers.get("Content-Type")
@@ -3329,11 +3597,21 @@ class _MultipartPart:
         self.charset = options.get("charset") or self.charset
 
         self.content_length = int(self.headers.get("Content-Length", "-1"))
+        self._body_started = True
+
+        if not self.filename:
+            self.retained, self.file = True, BytesIO()
+        elif self.retain_file is None or self.retain_file(self):
+            self.retained = True
+            self.file = self.file_provider(self) if self.file_provider else BytesIO()
+        else:
+            self.retained, self._discard, self.file = False, True, False
 
     def finish(self):
-        if not self.file:
+        if not self._body_started:
             raise MultipartError("Incomplete part: Header section not closed.")
-        self.file.seek(0)
+        if self.file:
+            self.file.seek(0)
 
     def is_buffered(self):
         """ Return true if the data is fully buffered in memory."""
@@ -3356,9 +3634,9 @@ class _MultipartPart:
             self.file.seek(pos)
 
     def close(self):
-        if self.file:
-            self.file.close()
-            self.file = False
+        if self.file is not False and self.file is not None:
+            file, self.file = self.file, False
+            _try_close(file)
 
 ###############################################################################
 # Server Adapter ###############################################################

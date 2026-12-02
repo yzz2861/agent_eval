@@ -650,6 +650,24 @@ Bottle stores file uploads in :attr:`Request.files <BaseRequest.files>` as :clas
 
 The :attr:`FileUpload.save` method is highly recommended if you want to store the file to disk. It prevents some common errors (e.g. it does not overwrite existing files unless you tell it to) and stores the file in a memory efficient way. You can access the file object directly via :attr:`FileUpload.file`. Just be careful.
 
+If a form contains several files but a handler only needs some of them, use
+:meth:`Request.read_form <BaseRequest.read_form>` with a *retain* policy and an
+optional *file_provider*. Text fields are always returned in their original order,
+including duplicate keys. Unselected file bodies are skipped without opening a
+stream. The provider is called lazily for each retained part and may return a
+writable file-like object::
+
+    @route('/quote/pre-review', method='POST')
+    def pre_review():
+        with request.read_form(retain=['quote'], file_provider=open_upload_stream) as form:
+            quote = form['quote']
+            # form.close() is called on exit, even if the block raises.
+            return review(quote)
+
+The returned :class:`FormsDict` can also be closed explicitly with
+:meth:`FormsDict.close`. Closing is idempotent and retained uploads with duplicate
+field names are closed individually, exactly once.
+
 
 JSON
 --------------------
@@ -803,4 +821,3 @@ Glossary
    source directory
       The directory which, including its subdirectories, contains all
       source files for one Sphinx project.
-
