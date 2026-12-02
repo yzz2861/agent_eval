@@ -156,6 +156,37 @@ automatically respects the number of days in each month, including February and 
     >>> croniter('0 0 l * *', datetime(2023, 2, 1)).get_next(datetime)  # non-leap year
     datetime.datetime(2023, 2, 28, 0, 0)
 
+Business day cutoff
+===================
+
+By default, croniter interprets every date field against the natural calendar
+date. Pass a naive ``datetime.time`` as ``business_day_cutoff`` when a business
+day begins at another local wall-clock time. Day-of-month, month, year and
+day-of-week fields then use the *judgment* business date, while minute, hour and
+second continue to describe the actual local fire time.
+
+With a 04:00 cutoff, a job scheduled at 02:00 on the last business day of the
+month fires at 02:00 on the first natural day of the next month::
+
+    >>> from datetime import time
+    >>> cutoff = time(4)
+    >>> croniter('0 2 l * *', datetime(2024, 2, 28, 12), business_day_cutoff=cutoff).get_next(datetime)
+    datetime.datetime(2024, 3, 1, 2, 0)
+
+The same rule applies to day-of-week constraints. In this example, the actual
+time is Saturday 02:00, but before 04:00 its judgment date is still Friday::
+
+    >>> croniter('0 2 * * fri', datetime(2024, 3, 1, 12), business_day_cutoff=cutoff).get_next(datetime)
+    datetime.datetime(2024, 3, 2, 2, 0)
+
+If the cutoff wall-clock time does not exist because of a daylight-saving gap,
+the cutoff is resolved at the first existing local time after that gap. That
+shift affects only the business-date boundary. A cron fire time that itself does
+not exist is still skipped by the normal DST rules rather than manufactured as
+a different hour or minute. Ambiguous cutoff times use their first local
+occurrence. The option is also accepted by ``match``, ``match_range`` and
+``croniter_range``.
+
 Nearest weekday (W)
 ===================
 

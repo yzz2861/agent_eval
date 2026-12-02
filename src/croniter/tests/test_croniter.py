@@ -6,7 +6,7 @@ import subprocess
 import sys
 import unittest
 import zoneinfo
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, timezone
 from functools import partial
 from time import sleep
 
@@ -1897,6 +1897,124 @@ class CroniterTest(base.TestCase):
                 "2019-10-28T01:00:00+00:00",
             ],
         )
+
+    def test_business_day_cutoff_last_day_of_month(self):
+        cutoff = time(4)
+        it = croniter("0 2 l * *", datetime(2024, 1, 30, 5), business_day_cutoff=cutoff)
+
+        self.assertEqual(it.get_next(datetime), datetime(2024, 2, 1, 2))
+        self.assertEqual(it.get_next(datetime), datetime(2024, 3, 1, 2))
+
+        leap_day = croniter(
+            "0 2 l * *", datetime(2024, 2, 1, 3), business_day_cutoff=cutoff
+        ).get_next(datetime)
+        self.assertEqual(leap_day, datetime(2024, 3, 1, 2))
+
+        common_year_day = croniter(
+            "0 2 l * *", datetime(2023, 2, 1, 3), business_day_cutoff=cutoff
+        ).get_next(datetime)
+        self.assertEqual(common_year_day, datetime(2023, 3, 1, 2))
+
+    def test_business_day_cutoff_day_of_week_crosses_midnight(self):
+        cutoff = time(4)
+        start = datetime(2024, 2, 29, 5)
+        next_friday = croniter(
+            "0 2 * * fri", start, business_day_cutoff=cutoff
+        ).get_next(datetime)
+
+        self.assertEqual(next_friday, datetime(2024, 3, 2, 2))
+        self.assertFalse(
+            croniter.match(
+                "0 2 * * fri",
+                datetime(2024, 3, 1, 2),
+                business_day_cutoff=cutoff,
+            )
+        )
+        self.assertTrue(
+            croniter.match(
+                "0 2 * * fri",
+                datetime(2024, 3, 2, 2),
+                business_day_cutoff=cutoff,
+            )
+        )
+
+        previous = croniter(
+            "0 2 * * fri", datetime(2024, 3, 2, 1, 59), business_day_cutoff=cutoff
+        ).get_prev(datetime)
+        self.assertEqual(previous, datetime(2024, 2, 24, 2))
+
+    def test_business_day_cutoff_boundary_is_inclusive(self):
+        cutoff = time(4)
+        it = croniter("0 0 l * *", datetime(2024, 2, 29, 4), business_day_cutoff=cutoff)
+
+        self.assertEqual(it.get_next(datetime), datetime(2024, 4, 1, 0))
+        self.assertEqual(it.get_prev(datetime), datetime(2024, 3, 1, 0))
+
+    def test_business_day_cutoff_nonexistent_time_rolls_forward(self):
+        paris = zoneinfo.ZoneInfo("Europe/Paris")
+        cutoff = time(2)
+
+        before_gap = datetime(2019, 3, 31, 2, 58, tzinfo=paris)
+        after_gap = datetime(2019, 3, 31, 3, 0, tzinfo=paris)
+        self.assertFalse(
+            croniter.match(
+                "58 2 31 3 *", before_gap, business_day_cutoff=cutoff
+            )
+        )
+        self.assertTrue(
+            croniter.match(
+                "0 3 31 3 *", after_gap, business_day_cutoff=cutoff
+            )
+        )
+        paris_pytz = pytz.timezone("Europe/Paris")
+        self.assertTrue(
+            croniter.match(
+                "0 3 31 3 *",
+                paris_pytz.localize(datetime(2019, 3, 31, 3, 0)),
+                business_day_cutoff=cutoff,
+            )
+        )
+
+        it = croniter(
+            "0 2 * * *",
+            datetime(2019, 3, 31, 3, 0, tzinfo=paris),
+            business_day_cutoff=cutoff,
+        )
+        self.assertEqual(
+            it.get_next(datetime).isoformat(), "2019-04-01T02:00:00+02:00"
+        )
+
+    def test_business_day_cutoff_ambiguous_time_uses_first_occurrence(self):
+        athens = zoneinfo.ZoneInfo("Europe/Athens")
+        start = datetime(2013, 10, 27, 3, 59, tzinfo=athens)
+        it = croniter("0 2 * * *", start, business_day_cutoff=time(4))
+
+        self.assertEqual(
+            it._effective_business_day_cutoff(start).isoformat(),
+            "2013-10-27T04:00:00+02:00",
+        )
+        for fold in (0, 1):
+            folded_start = start.replace(fold=fold)
+            self.assertEqual(
+                it._to_business_datetime(folded_start).date(),
+                datetime(2013, 10, 26).date(),
+            )
+        self.assertEqual(
+            it.get_next(datetime).isoformat(), "2013-10-28T02:00:00+02:00"
+        )
+        self.assertTrue(
+            croniter.match(
+                "0 2 * * *",
+                datetime(2013, 10, 28, 2, tzinfo=athens),
+                business_day_cutoff=time(4),
+            )
+        )
+
+    def test_business_day_cutoff_validation(self):
+        with self.assertRaises(TypeError):
+            croniter("0 2 * * *", business_day_cutoff="04:00")
+        with self.assertRaises(ValueError):
+            croniter("0 2 * * *", business_day_cutoff=time(4, tzinfo=timezone.utc))
 
     def test_dst_gap_shift_is_not_a_fire_time(self):
         """Lord Howe jumps forward by 30 minutes: 02:00 (+10:30) -> 02:30 (+11:00).

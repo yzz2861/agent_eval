@@ -243,6 +243,35 @@ def _add_tzinfo(
     return result, True
 
 
+def _resolve_local_time(
+    date: datetime.datetime, tzinfo: datetime.tzinfo
+) -> datetime.datetime:
+    """Resolve a wall-clock time, choosing the first occurrence when ambiguous."""
+    localize = getattr(tzinfo, "localize", None)
+    if localize is not None:
+        # pylint: disable-next=import-outside-toplevel
+        import pytz
+
+        try:
+            return localize(date, is_dst=None)
+        except pytz.NonExistentTimeError:
+            while True:
+                date += datetime.timedelta(minutes=1)
+                try:
+                    return localize(date, is_dst=None)
+                except pytz.NonExistentTimeError:
+                    continue
+        except pytz.AmbiguousTimeError:
+            candidates = [localize(date, is_dst=True), localize(date, is_dst=False)]
+            candidates.sort(key=lambda value: value.astimezone(UTC_DT))
+            return candidates[0]
+
+    result = date.replace(fold=0, tzinfo=tzinfo)
+    while not datetime_exists(result):
+        result += datetime.timedelta(minutes=1)
+    return result
+
+
 class CroniterError(ValueError):
     """General top-level Croniter base exception"""
 
@@ -308,12 +337,25 @@ class croniter:
         implement_cron_bug: bool = False,
         second_at_beginning: bool = False,
         expand_from_start_time: bool = False,
+        business_day_cutoff: Optional[datetime.time] = None,
     ) -> None:
         self._ret_type = ret_type
         self._day_or = day_or
         self._implement_cron_bug = implement_cron_bug
         self.second_at_beginning = bool(second_at_beginning)
         self._expand_from_start_time = expand_from_start_time
+        if business_day_cutoff is None:
+            business_day_cutoff = datetime.time()
+        elif not isinstance(business_day_cutoff, datetime.time):
+            raise TypeError(
+                "business_day_cutoff must be a datetime.time or None, "
+                f"not {type(business_day_cutoff).__name__} "
+                f"(got {business_day_cutoff!r})"
+            )
+        elif business_day_cutoff.tzinfo is not None:
+            raise ValueError("business_day_cutoff must be a naive datetime.time")
+        self._business_day_cutoff = business_day_cutoff
+        self._business_day_cutoff_enabled = business_day_cutoff != datetime.time()
 
         if hash_id is not None:
             if not isinstance(hash_id, (bytes, str)):
@@ -427,6 +469,92 @@ class croniter:
         return result
 
     _timestamp_to_datetime = timestamp_to_datetime  # retrocompat
+
+    def _effective_business_day_cutoff(
+        self, actual_datetime: datetime.datetime
+    ) -> datetime.datetime:
+        cutoff = datetime.datetime.combine(actual_datetime.date(), self._business_day_cutoff)
+        if actual_datetime.tzinfo is None:
+            return cutoff
+        return _resolve_local_time(cutoff, actual_datetime.tzinfo)
+
+    def _to_business_datetime(
+        self, actual_datetime: datetime.datetime
+    ) -> datetime.datetime:
+        if not self._business_day_cutoff_enabled:
+            return actual_datetime
+        cutoff = self._effective_business_day_cutoff(actual_datetime)
+        wall_time = actual_datetime.replace(tzinfo=None)
+        business_date = actual_datetime.date()
+        cutoff_date = cutoff.date()
+        if actual_datetime.tzinfo is None:
+            is_before_cutoff = wall_time < cutoff
+        else:
+            is_before_cutoff = actual_datetime < cutoff
+        if is_before_cutoff:
+            business_date -= actual_datetime.date() - cutoff_date + datetime.timedelta(days=1)
+        return actual_datetime.replace(
+            year=business_date.year,
+            month=business_date.month,
+            day=business_date.day,
+        )
+
+    def _to_actual_datetime(
+        self, business_datetime: datetime.datetime, tzinfo: Any = MARKER
+    ) -> datetime.datetime:
+        if not self._business_day_cutoff_enabled:
+            if tzinfo is MARKER or tzinfo is None:
+                return business_datetime
+            return business_datetime.replace(tzinfo=tzinfo)
+        if tzinfo is MARKER:
+            tzinfo = self.tzinfo
+        actual_date = business_datetime.date()
+        wall_time = business_datetime.time().replace(tzinfo=None)
+        if tzinfo is None:
+            is_before_cutoff = wall_time < self._business_day_cutoff
+        else:
+            business_probe = datetime.datetime.combine(actual_date, wall_time)
+            localize = getattr(tzinfo, "localize", None)
+            if localize is not None:
+                # pylint: disable-next=import-outside-toplevel
+                import pytz
+
+                try:
+                    business_probe = localize(business_probe, is_dst=None)
+                except pytz.NonExistentTimeError:
+                    business_probe = _resolve_local_time(business_probe, tzinfo)
+            else:
+                business_probe = business_probe.replace(tzinfo=tzinfo)
+            cutoff = self._effective_business_day_cutoff(business_probe)
+            is_before_cutoff = business_probe < cutoff
+        if is_before_cutoff:
+            actual_date += datetime.timedelta(days=1)
+        actual_datetime = datetime.datetime.combine(actual_date, business_datetime.time())
+        if tzinfo is None:
+            return actual_datetime
+        localize = getattr(tzinfo, "localize", None)
+        if localize is not None:
+            # pylint: disable-next=import-outside-toplevel
+            import pytz
+
+            try:
+                return localize(actual_datetime, is_dst=None)
+            except pytz.NonExistentTimeError:
+                return _resolve_local_time(actual_datetime, tzinfo)
+            except pytz.AmbiguousTimeError:
+                candidates = [
+                    localize(actual_datetime, is_dst=True),
+                    localize(actual_datetime, is_dst=False),
+                ]
+                for candidate in candidates:
+                    if candidate.utcoffset() == business_datetime.utcoffset():
+                        return candidate
+                candidates.sort(key=lambda value: value.astimezone(UTC_DT))
+                return candidates[min(business_datetime.fold, len(candidates) - 1)]
+        result = actual_datetime.replace(fold=business_datetime.fold, tzinfo=tzinfo)
+        if not datetime_exists(result):
+            return _resolve_local_time(actual_datetime, tzinfo)
+        return result
 
     def _get_next(self, ret_type=None, start_time=None, is_prev=None, update_current=None):
         if update_current is None:
@@ -563,6 +691,23 @@ class croniter:
         return self._calc(current, expanded, nth_weekday_of_month, is_prev)
 
     def _calc(
+        self,
+        now: datetime.datetime,
+        expanded: list[ExpandedExpression],
+        nth_weekday_of_month: dict[int, set[int]],
+        is_prev: bool,
+    ) -> datetime.datetime:
+        business_datetime = self._calc_business(
+            self._to_business_datetime(now),
+            expanded,
+            nth_weekday_of_month,
+            is_prev,
+        )
+        if business_datetime.tzinfo is None:
+            return self._to_actual_datetime(business_datetime, None)
+        return self._to_actual_datetime(business_datetime, business_datetime.tzinfo)
+
+    def _calc_business(
         self,
         now: datetime.datetime,
         expanded: list[ExpandedExpression],
@@ -808,6 +953,13 @@ class croniter:
 
             # Add timezone information back and handle DST changes
             aware_time, exists = _add_tzinfo(unaware_time, now, is_prev)
+            actual_time = self._to_actual_datetime(unaware_time, aware_time.tzinfo)
+            if self._to_business_datetime(actual_time).date() != unaware_time.date():
+                unaware_time = self._calc_business(
+                    unaware_time, expanded, nth_weekday_of_month, is_prev
+                ).replace(tzinfo=None)
+                aware_time, exists = _add_tzinfo(unaware_time, now, is_prev)
+                actual_time = self._to_actual_datetime(unaware_time, aware_time.tzinfo)
 
             if not exists and (
                 not _is_successor(aware_time, now, is_prev) or "*" in expanded[HOUR_FIELD]
@@ -816,10 +968,11 @@ class croniter:
                 # to the next valid time isn't the correct solution. Search for the
                 # next matching cron time that exists.
                 while not exists:
-                    unaware_time = self._calc(
+                    unaware_time = self._calc_business(
                         unaware_time, expanded, nth_weekday_of_month, is_prev
-                    )
+                    ).replace(tzinfo=None)
                     aware_time, exists = _add_tzinfo(unaware_time, now, is_prev)
+                actual_time = self._to_actual_datetime(unaware_time, aware_time.tzinfo)
 
             offset_delta = _timezone_delta(now, aware_time)
             if not offset_delta:
@@ -829,11 +982,10 @@ class croniter:
             # There was a DST change. So check if there is a alternative cron time
             # for the other UTC offset.
             alternative_unaware_time = now.replace(tzinfo=None) + offset_delta
-            alternative_unaware_time = self._calc(
+            alternative_unaware_time = self._calc_business(
                 alternative_unaware_time, expanded, nth_weekday_of_month, is_prev
-            )
+            ).replace(tzinfo=None)
             alternative_aware_time, exists = _add_tzinfo(alternative_unaware_time, now, is_prev)
-
             if not exists:
                 # The alternative crossed a DST gap and was shifted forward to
                 # the next existing wall clock. Such a manufactured time is not
@@ -1446,9 +1598,16 @@ class croniter:
         day_or=True,
         second_at_beginning=False,
         precision_in_seconds=None,
+        business_day_cutoff=None,
     ):
         return cls.match_range(
-            cron_expression, testdate, testdate, day_or, second_at_beginning, precision_in_seconds
+            cron_expression,
+            testdate,
+            testdate,
+            day_or,
+            second_at_beginning,
+            precision_in_seconds,
+            business_day_cutoff,
         )
 
     @classmethod
@@ -1460,6 +1619,7 @@ class croniter:
         day_or=True,
         second_at_beginning=False,
         precision_in_seconds=None,
+        business_day_cutoff=None,
     ):
         cron = cls(
             cron_expression,
@@ -1467,6 +1627,7 @@ class croniter:
             ret_type=datetime.datetime,
             day_or=day_or,
             second_at_beginning=second_at_beginning,
+            business_day_cutoff=business_day_cutoff,
         )
         tdp = cron.get_current(datetime.datetime)
         if not tdp.microsecond:
@@ -1492,6 +1653,7 @@ def croniter_range(
     _croniter=None,
     second_at_beginning=False,
     expand_from_start_time=False,
+    business_day_cutoff=None,
 ):
     """
     Generator that provides all times from start to stop matching the given cron expression.
@@ -1534,6 +1696,7 @@ def croniter_range(
         max_years_between_matches=year_span,
         second_at_beginning=second_at_beginning,
         expand_from_start_time=expand_from_start_time,
+        business_day_cutoff=business_day_cutoff,
     )
     # define a continue (cont) condition function and step function for the main while loop
     if start < stop:  # Forward
