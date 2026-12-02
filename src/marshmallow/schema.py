@@ -15,8 +15,8 @@ import typing
 import uuid
 from abc import ABCMeta
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from itertools import zip_longest
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from itertools import islice, zip_longest
 
 from marshmallow import class_registry, types
 from marshmallow import fields as ma_fields
@@ -735,6 +735,58 @@ class Schema(metaclass=SchemaMeta):
             data, many=many, partial=partial, unknown=unknown, postprocess=True
         )
 
+    def load_stream(
+        self,
+        data: Iterable[Mapping[str, typing.Any]],
+        *,
+        chunk_size: int,
+        partial: bool | types.StrSequenceOrSet | None = None,
+        unknown: types.UnknownOption | None = None,
+        continue_on_error: bool = False,
+    ) -> Iterator[list[typing.Any] | tuple[list[typing.Any] | None, ValidationError]]:
+        """Deserialize an iterable in bounded groups.
+
+        Each group is loaded with ``many=True`` so collection-level hooks only
+        see that group. Validation error indices are shifted to their position
+        in the complete input stream.
+
+        :param data: Forward-only iterable of records to deserialize.
+        :param chunk_size: Maximum number of records to materialize per group.
+        :param partial: Whether to ignore missing fields. See :meth:`load`.
+        :param unknown: How to handle unknown fields. See :meth:`load`.
+        :param continue_on_error: Whether to continue after an invalid group.
+            Invalid groups yield ``(valid_data, error)`` when this is `True`.
+        :return: Iterator of deserialized groups.
+
+        .. versionadded:: 4.4.0
+        """
+        if chunk_size < 1:
+            raise ValueError("`chunk_size` must be greater than or equal to 1.")
+
+        iterator = iter(data)
+        offset = 0
+        while group := list(islice(iterator, chunk_size)):
+            try:
+                yield self._do_load(
+                    group,
+                    many=True,
+                    partial=partial,
+                    unknown=unknown,
+                    postprocess=True,
+                    error_index_offset=offset,
+                )
+            except ValidationError as error:
+                if not continue_on_error:
+                    raise
+                yield error.valid_data, error
+            offset += len(group)
+
+    def _shift_error_indices(self, messages: typing.Any, offset: int) -> typing.Any:
+        return {
+            key + offset if isinstance(key, int) else key: value
+            for key, value in messages.items()
+        }
+
     def loads(
         self,
         s: str | bytes | bytearray,
@@ -847,6 +899,7 @@ class Schema(metaclass=SchemaMeta):
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
         postprocess: bool = True,
+        error_index_offset: int = 0,
     ):
         """Deserialize `data`, returning the deserialized result.
         This method is private API.
@@ -862,6 +915,7 @@ class Schema(metaclass=SchemaMeta):
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
         :param postprocess: Whether to run post_load methods.
+        :param error_index_offset: Stream offset to add to collection error indices.
         :return: Deserialized data
         """
         error_store = ErrorStore()
@@ -937,6 +991,8 @@ class Schema(metaclass=SchemaMeta):
                 except ValidationError as err:
                     errors = err.normalized_messages()
         if errors:
+            if error_index_offset:
+                errors = self._shift_error_indices(errors, error_index_offset)
             exc = ValidationError(errors, data=data, valid_data=result)
             self.handle_error(exc, data, many=many, partial=partial)
             raise exc

@@ -14,6 +14,8 @@ from marshmallow import (
     Schema,
     class_registry,
     fields,
+    post_load,
+    pre_load,
     validate,
     validates,
     validates_schema,
@@ -150,6 +152,233 @@ def test_load_many_stores_error_indices():
     assert 1 in errors
     assert "email" in errors[1]
     assert "homepage" in errors[1]
+
+
+def test_load_stream_loads_groups_without_opening_later_input():
+    opened = []
+    closed = []
+
+    class TrackingGroup:
+        def __init__(self, name, items):
+            self.name = name
+            self.items = items
+            self.opened = False
+
+        def __iter__(self):
+            if opened and not closed:
+                raise AssertionError(
+                    f"{self.name} opened before the previous group was consumed"
+                )
+            self.opened = True
+            opened.append(self.name)
+            items = iter(self.items)
+            name = self.name
+
+            class Iterator:
+                def __next__(self):
+                    try:
+                        return next(items)
+                    except StopIteration:
+                        closed.append(name)
+                        raise
+
+                def __iter__(self):
+                    return self
+
+            return Iterator()
+
+    groups = [
+        TrackingGroup("first", [{"value": 1}]),
+        TrackingGroup("second", [{"value": 2}]),
+        TrackingGroup("third", [{"value": 3}]),
+    ]
+
+    def stream():
+        for group in groups:
+            yield from group
+
+    class StreamSchema(Schema):
+        value = fields.Int()
+
+    results = StreamSchema().load_stream(stream(), chunk_size=1)
+
+    assert next(results) == [{"value": 1}]
+    assert groups[0].opened
+    assert not groups[1].opened
+    assert not groups[2].opened
+    assert opened == ["first"]
+
+    assert next(results) == [{"value": 2}]
+    assert groups[1].opened
+    assert not groups[2].opened
+    assert opened == ["first", "second"]
+
+    assert list(results) == [[{"value": 3}]]
+    assert groups[2].opened
+    assert opened == ["first", "second", "third"]
+
+
+def test_load_stream_preserves_hook_order_and_validates_each_group_once():
+    events = []
+    calls = []
+
+    class StreamSchema(Schema):
+        value = fields.Int(validate=lambda value: calls.append((value, len(calls))))
+
+        @pre_load(pass_collection=True)
+        def pre_load_group(self, data, **kwargs):
+            events.append(("pre", [item["value"] for item in data]))
+            return data
+
+        @post_load(pass_collection=True)
+        def post_load_group(self, data, **kwargs):
+            events.append(("post", [item["value"] for item in data]))
+            return data
+
+    result = list(
+        StreamSchema().load_stream(
+            [{"value": value} for value in range(5)], chunk_size=2
+        )
+    )
+
+    assert result == [
+        [{"value": 0}, {"value": 1}],
+        [{"value": 2}, {"value": 3}],
+        [{"value": 4}],
+    ]
+    assert events == [
+        ("pre", [0, 1]),
+        ("post", [0, 1]),
+        ("pre", [2, 3]),
+        ("post", [2, 3]),
+        ("pre", [4]),
+        ("post", [4]),
+    ]
+    assert [value for value, _ in calls] == [0, 1, 2, 3, 4]
+    assert len(calls) == 5
+
+
+def test_load_stream_stops_on_first_invalid_group_by_default():
+    class StreamSchema(Schema):
+        value = fields.Int()
+
+    with pytest.raises(ValidationError) as excinfo:
+        list(
+            StreamSchema().load_stream(
+                [
+                    {"value": 1},
+                    {"value": "bad"},
+                    {"value": 3},
+                ],
+                chunk_size=2,
+            )
+        )
+
+    assert excinfo.value.messages == {1: {"value": ["Not a valid integer."]}}
+    assert excinfo.value.valid_data == [{"value": 1}, {}]
+
+
+def test_load_stream_continues_and_reports_global_error_indices():
+    class StreamSchema(Schema):
+        value = fields.Int()
+
+    results = list(
+        StreamSchema().load_stream(
+            [
+                {"value": 1},
+                {"value": "bad"},
+                {"value": 3},
+                {"value": "also bad"},
+                {"value": 5},
+            ],
+            chunk_size=2,
+            continue_on_error=True,
+        )
+    )
+
+    first_valid_data, first_error = results[0]
+    assert first_valid_data == [{"value": 1}, {}]
+    assert first_error.messages == {1: {"value": ["Not a valid integer."]}}
+    second_valid_data, second_error = results[1]
+    assert second_valid_data == [{"value": 3}, {}]
+    assert second_error.messages == {3: {"value": ["Not a valid integer."]}}
+    assert results[2] == [{"value": 5}]
+
+
+def test_load_stream_shifts_collection_hook_error_indices():
+    class StreamSchema(Schema):
+        value = fields.Int()
+
+        @pre_load(pass_collection=True)
+        def reject_second_item(self, data, **kwargs):
+            if len(data) > 1:
+                raise ValidationError("bad group", field_name=1)
+            return data
+
+    with pytest.raises(ValidationError) as excinfo:
+        list(
+            StreamSchema().load_stream(
+                [{"value": 1}, {"value": 2}, {"value": 3}],
+                chunk_size=2,
+            )
+        )
+
+    assert excinfo.value.messages == {1: ["bad group"]}
+
+
+def test_load_stream_does_not_shift_nested_mapping_keys():
+    class StreamSchema(Schema):
+        value = fields.Dict(keys=fields.Int(), values=fields.Int())
+
+    with pytest.raises(ValidationError) as excinfo:
+        list(
+            StreamSchema().load_stream(
+                [{"value": {1: "bad"}}, {"value": {}}],
+                chunk_size=1,
+            )
+        )
+
+    assert excinfo.value.messages == {
+        0: {"value": {1: {"value": ["Not a valid integer."]}}}
+    }
+
+
+def test_load_stream_rejects_non_positive_chunk_size():
+    class StreamSchema(Schema):
+        value = fields.Int()
+
+    with pytest.raises(ValueError, match="chunk_size"):
+        list(StreamSchema().load_stream([], chunk_size=0))
+
+
+def test_load_stream_accepts_an_empty_stream():
+    class StreamSchema(Schema):
+        value = fields.Int()
+
+    assert list(StreamSchema().load_stream(iter(()), chunk_size=2)) == []
+
+
+def test_load_stream_calls_custom_error_handler_once():
+    calls = []
+
+    class StreamSchema(Schema):
+        value = fields.Int()
+
+        def handle_error(self, error, data, **kwargs):
+            calls.append((error.messages, data, kwargs))
+
+    with pytest.raises(ValidationError) as excinfo:
+        list(
+            StreamSchema().load_stream(
+                [{"value": "bad"}, {"value": 1}],
+                chunk_size=2,
+            )
+        )
+
+    assert len(calls) == 1
+    assert calls[0][0] == excinfo.value.messages
+    assert calls[0][1] == [{"value": "bad"}, {"value": 1}]
+    assert calls[0][2] == {"many": True, "partial": None}
 
 
 def test_dump_many():

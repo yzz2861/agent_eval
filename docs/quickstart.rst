@@ -169,6 +169,23 @@ Set ``many=True`` when dealing with iterable collections of objects.
     #   'created_at': '2014-08-17T14:58:57.600623+00:00'}]
 
 
+For large forward-only streams, use `Schema.load_stream <marshmallow.Schema.load_stream>` to
+load bounded groups without materializing the complete collection. Each group is passed through
+the same ``many=True`` load hooks, and validation errors use indices from the complete input
+stream. By default, loading stops at the first invalid group. Pass ``continue_on_error=True``
+to receive ``(valid_data, error)`` tuples for invalid groups and continue loading later groups.
+
+.. code-block:: python
+
+    schema = UserSchema()
+    results = schema.load_stream(records, chunk_size=100, continue_on_error=True)
+    for result in results:
+        if isinstance(result, tuple):
+            valid_data, error = result
+        else:
+            valid_data = result
+
+
 .. _validation:
 
 Validation

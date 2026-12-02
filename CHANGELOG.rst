@@ -6,6 +6,8 @@ Changelog
 
 Features:
 
+- Add `Schema.load_stream <marshmallow.Schema.load_stream>` for loading forward-only
+  iterables in bounded groups with stream-relative validation error indices.
 - Simplify `get_value` to match actual usage (:pr:`3024`).
 
 Bug fixes:
