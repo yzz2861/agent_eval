@@ -439,6 +439,46 @@ class Connection:
             sleep=sleep,
         )
 
+    async def backup_group(
+        self,
+        output: Union[str, Path],
+        schemas: Iterable[Any],
+        *,
+        references: Iterable[Any] = (),
+        group_id: Optional[str] = None,
+        boundary: Optional[Callable[..., Any]] = None,
+        on_boundary: Optional[Callable[..., Any]] = None,
+        on_export: Optional[Callable[..., Any]] = None,
+        before_export: Optional[Callable[..., Any]] = None,
+        verify: bool = True,
+        record_row_counts: bool = True,
+    ) -> Any:
+        """
+        Create an explicit grouped backup of several schemas as one snapshot.
+
+        This is the Connection-bound convenience entry for the
+        backup_group function in aiosqlite.group_backup. The connection
+        should already expose every schema in schemas (main plus any
+        ATTACHed databases). The bundle written to output records each
+        schema's export version, verifies the caller-declared references
+        against the replica, and persists a recoverable group state.
+        """
+        from .group_backup import backup_group as _backup_group
+
+        return await _backup_group(
+            self,
+            output,
+            schemas,
+            references=references,
+            group_id=group_id,
+            boundary=boundary,
+            on_boundary=on_boundary,
+            on_export=on_export,
+            before_export=before_export,
+            verify=verify,
+            record_row_counts=record_row_counts,
+        )
+
 
 def connect(
     database: Union[str, Path],
