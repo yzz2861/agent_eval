@@ -6,7 +6,7 @@ import pytest
 
 from webob import cookies
 from webob.request import BaseRequest, Request
-from webob.response import Response
+from webob.response import INTERIM_RESPONSE_ENVIRON_KEY, Response
 from webob.util import bytes_, text_
 
 
@@ -22,6 +22,58 @@ def simple_app(environ, start_response):
     start_response("200 OK", [("Content-Type", "text/html; charset=UTF-8")])
 
     return ["OK"]
+
+
+def test_send_interim_response_records_event():
+    environ = {}
+    events = []
+    environ[INTERIM_RESPONSE_ENVIRON_KEY] = events.append
+    headerlist = [("Link", '</app.css>; rel=preload')]
+
+    Response.send_interim_response(environ, 103, headerlist)
+
+    assert events == [
+        ("103 Early Hints", [("Link", '</app.css>; rel=preload')])
+    ]
+
+
+def test_send_interim_response_accepts_status_string():
+    environ = {}
+    events = []
+    environ[INTERIM_RESPONSE_ENVIRON_KEY] = events.append
+
+    Response.send_interim_response(environ, "103 Early Hints")
+
+    assert events == [("103 Early Hints", [])]
+
+
+def test_send_interim_response_without_callback_is_noop():
+    environ = {}
+
+    Response.send_interim_response(environ)
+
+    assert INTERIM_RESPONSE_ENVIRON_KEY not in environ
+
+
+def test_send_interim_response_copies_headerlist():
+    environ = {}
+    events = []
+    environ[INTERIM_RESPONSE_ENVIRON_KEY] = events.append
+    headerlist = [("Link", '</app.css>; rel=preload')]
+
+    Response.send_interim_response(environ, headerlist=headerlist)
+    headerlist.append(("X-Changed", "yes"))
+
+    assert events == [
+        ("103 Early Hints", [("Link", '</app.css>; rel=preload')])
+    ]
+
+
+def test_send_interim_response_rejects_non_1xx_status():
+    environ = {INTERIM_RESPONSE_ENVIRON_KEY: lambda event: None}
+
+    with pytest.raises(ValueError):
+        Response.send_interim_response(environ, 200)
 
 
 def test_response():

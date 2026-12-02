@@ -854,6 +854,26 @@ A response is a WSGI application, in that you can do:
     >>> req = Request.blank('/')
     >>> status, headers, app_iter = req.call_application(res)
 
+Interim responses
+~~~~~~~~~~~~~~~~~
+
+Applications can emit interim responses such as ``103 Early Hints`` without
+changing the final WSGI response. A supporter opts in by putting a callable in
+``environ['webob.interim_response']``. The callable receives one
+``(status, headerlist)`` event tuple. When the key is absent, the application
+continues normally and the ordinary WSGI client only sees the final response.
+
+.. code-block:: python
+
+    >>> events = []
+    >>> req = Request.blank('/')
+    >>> req.environ['webob.interim_response'] = events.append
+    >>> Response.send_interim_response(
+    ...     req.environ, 103, [('Link', '</style.css>; rel=preload')]
+    ... )
+    >>> events
+    [('103 Early Hints', [('Link', '</style.css>; rel=preload')])]
+
 A possible pattern for your application might be:
 
 .. code-block:: python

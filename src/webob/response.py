@@ -58,6 +58,8 @@ _gzip_header = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
 
 _marker = object()
 
+INTERIM_RESPONSE_ENVIRON_KEY = "webob.interim_response"
+
 
 class Response:
     """
@@ -1399,6 +1401,45 @@ class Response:
     #
     # __call__, conditional_response_app
     #
+
+    @staticmethod
+    def send_interim_response(environ, status=103, headerlist=None):
+        """
+        Send an interim response through an opt-in WSGI environ callback.
+
+        Set ``environ['webob.interim_response']`` to a callable accepting one
+        ``(status, headerlist)`` event tuple to record interim responses such
+        as ``103 Early Hints``. When the callback is absent, this is a no-op,
+        so applications can safely use the convention with ordinary WSGI
+        clients.
+        """
+        interim_response = environ.get(INTERIM_RESPONSE_ENVIRON_KEY)
+        if interim_response is None:
+            return
+
+        if isinstance(status, int):
+            code = status
+            reason = status_reasons.get(
+                code, status_generic_reasons.get(code // 100)
+            )
+            if reason is None:
+                raise ValueError("Invalid status code: %s" % status)
+            status = "%d %s" % (code, reason)
+        elif isinstance(status, str):
+            try:
+                code = int(status.split()[0])
+            except (IndexError, ValueError):
+                raise ValueError("Invalid status: %r" % status)
+        else:
+            raise TypeError(
+                "status must be an integer or string (not %s)" % type(status)
+            )
+
+        if not 100 <= code <= 199:
+            raise ValueError("Interim responses must use a 1xx status code")
+
+        event = (status, [] if headerlist is None else list(headerlist))
+        interim_response(event)
 
     def __call__(self, environ, start_response):
         """

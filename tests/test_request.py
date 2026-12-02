@@ -20,7 +20,107 @@ from webob.acceptparse import (
     AcceptValidHeader,
 )
 from webob.multidict import NoVars
+from webob.request import Request
 from webob.util import bytes_, text_
+
+
+def _interim_response_app(environ, start_response):
+    from webob.response import INTERIM_RESPONSE_ENVIRON_KEY, Response
+
+    Response.send_interim_response(
+        environ,
+        103,
+        [("Link", '</style.css>; rel=preload; as=style')],
+    )
+    Response.send_interim_response(
+        environ,
+        "103 Early Hints",
+        [("Link", '</script.js>; rel=preload; as=script')],
+    )
+
+    final_status = environ.get("test.final_status", "200 OK")
+    final_body = environ.get("test.final_body", b"final")
+    response = Response(
+        final_body,
+        status=final_status,
+        content_type="text/plain",
+    )
+
+    return response(environ, start_response)
+
+
+@pytest.mark.parametrize(
+    "final_status,final_body",
+    [("200 OK", b"final"), ("500 Internal Server Error", b"failure")],
+)
+def test_interim_response_events_keep_legacy_response_interfaces(
+    final_status, final_body
+):
+    from webob.response import INTERIM_RESPONSE_ENVIRON_KEY
+
+    request = Request.blank(
+        "/",
+        environ={
+            "test.final_status": final_status,
+            "test.final_body": final_body,
+        },
+    )
+    events = []
+    request.environ[INTERIM_RESPONSE_ENVIRON_KEY] = events.append
+
+    status, headers, app_iter = request.call_application(_interim_response_app)
+    legacy_events = []
+    legacy_response = Request.blank(
+        "/",
+        environ={
+            INTERIM_RESPONSE_ENVIRON_KEY: legacy_events.append,
+            "test.final_status": final_status,
+            "test.final_body": final_body,
+        },
+    ).get_response(_interim_response_app)
+
+    expected_events = [
+        (
+            "103 Early Hints",
+            [("Link", '</style.css>; rel=preload; as=style')],
+        ),
+        (
+            "103 Early Hints",
+            [("Link", '</script.js>; rel=preload; as=script')],
+        ),
+    ]
+    expected_headers = [
+        ("Content-Type", "text/plain; charset=UTF-8"),
+        ("Content-Length", str(len(final_body))),
+    ]
+
+    assert events == expected_events
+    assert legacy_events == expected_events
+    assert status == final_status
+    assert headers == expected_headers
+    assert b"".join(app_iter) == final_body
+    assert legacy_response.status == final_status
+    assert legacy_response.headerlist == expected_headers
+    assert legacy_response.body == final_body
+
+
+def test_interim_response_without_callback_keeps_legacy_response():
+    request = Request.blank("/")
+
+    status, headers, app_iter = request.call_application(_interim_response_app)
+    legacy_response = Request.blank("/").get_response(_interim_response_app)
+
+    expected_headers = [
+        ("Content-Type", "text/plain; charset=UTF-8"),
+        ("Content-Length", "5"),
+    ]
+
+    assert status == "200 OK"
+    assert headers == expected_headers
+    assert b"".join(app_iter) == b"final"
+    assert legacy_response.status == "200 OK"
+    assert legacy_response.headerlist == expected_headers
+    assert legacy_response.body == b"final"
 
 
 class TestRequestCommon:
