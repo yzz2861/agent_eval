@@ -50,6 +50,7 @@ A lightweight, object-oriented state machine implementation in Python with many 
   - [Logging](#logging)
   - [(Re-)Storing machine instances](#restoring)
   - [Typing support](#typing-support)
+  - [Static diagnostics](#diagnostics)
   - [Extensions](#extensions)
     - [Hierarchical State Machine](#hsm)
     - [Diagrams](#diagrams)
@@ -1352,6 +1353,45 @@ assert model.state == State.C
 model.foo()
 assert model.state == State.A
 ```
+
+### <a name="diagnostics"></a> Static diagnostics
+
+The `transitions.diagnostics` module adds a side-effect-free graph diagnostic for plain, hierarchical and parallel machines. `diagnose(machine, target=...)` walks the configured transition graph (including the scoped events of nested/parallel states), computes static reachability from the model's **current parallel configuration**, and reports:
+
+- states with no state-changing exit (`missing_exit`);
+- states whose only escapes rely on guards that cannot be decided from the graph (`opaque_guard_only`);
+- one concrete, checkable trigger path to a requested goal, preferring edges without opaque guards;
+- a guard-agnostic topology path for comparison when the intended exits are guarded.
+
+The analyzer only reads transition and condition metadata. Guard callables and business callbacks are inspected as references and are **never invoked** during analysis. Guards carrying a boolean `static_value` (for example `StaticGuard(True)`) are classified as constant and may be used by a checkable path.
+
+```python
+from transitions import Machine
+from transitions.diagnostics import diagnose
+
+
+def reset_sensor_ok():
+    # A runtime business predicate: opaque to static analysis.
+    return True
+
+
+machine = Machine(
+    states=["ready", "maintenance"],
+    initial="maintenance",
+    transitions=[
+        {"trigger": "exit_guarded", "source": "maintenance", "dest": "ready",
+         "conditions": [reset_sensor_ok]},
+        {"trigger": "rescue", "source": "maintenance", "dest": "ready"},
+    ],
+)
+
+report = diagnose(machine, target="ready")
+print(report.format_text())
+print(report.checkable_path.triggers)  # ('rescue',)
+print(report.topology_path.triggers)   # ('exit_guarded',) shortest topology path
+```
+
+The binding-center maintenance scenario lives in `examples/binding_center_scenario.py`; the runnable end-to-end demonstration is `examples/binding_center_diagnostic.py`. It reproduces a stuck parallel combination (a tool-maintenance mode and a rework branch waiting on each other's opaque guards), runs the diagnostic, executes the found checkable path through the model's original `model.trigger(...)` entry point, and uses callback counters to show that graph analysis invoked zero business callbacks.
 
 ### <a name="extensions"></a> Extensions
 
