@@ -1151,7 +1151,15 @@ class Index(MutableMapping):
         """
         return not self == other
 
-    def memoize(self, name=None, typed=False, ignore=()):
+    def memoize(
+        self,
+        name=None,
+        typed=False,
+        ignore=(),
+        negative=False,
+        revalidate=None,
+        failure_exceptions=Exception,
+    ):
         """Memoizing cache decorator.
 
         Decorator to wrap callable with memoizing function using cache.
@@ -1203,10 +1211,20 @@ class Index(MutableMapping):
         :param str name: name given for callable (default None, automatic)
         :param bool typed: cache different types separately (default False)
         :param set ignore: positional or keyword args to ignore (default ())
+        :param bool negative: cache explicit negative results (default False)
+        :param revalidate: seconds until retry or mapping by source
+        :param failure_exceptions: exceptions cached as failure results
         :return: callable decorator
 
         """
-        return self._cache.memoize(name, typed, ignore=ignore)
+        return self._cache.memoize(
+            name,
+            typed,
+            ignore=ignore,
+            negative=negative,
+            revalidate=revalidate,
+            failure_exceptions=failure_exceptions,
+        )
 
     @contextmanager
     def transact(self):

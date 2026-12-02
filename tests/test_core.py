@@ -1361,6 +1361,156 @@ def test_memoize_kwargs(cache):
     assert foo(1, 2, 3, a=4, b=5) == ((1, 2, 3), {'a': 4, 'b': 5})
 
 
+def test_memoize_negative_empty(cache):
+    calls = []
+
+    @cache.memoize(negative=True)
+    def fetch(value):
+        calls.append(value)
+        return None
+
+    assert fetch('empty') is None
+    assert fetch('empty') is None
+    assert calls == ['empty']
+
+    key = fetch.__cache_key__('empty')
+    assert isinstance(cache[key], dc.NegativeResult)
+    assert cache[key].source == 'empty'
+    pending = fetch.__negative_results__()
+    assert [item.source for _, item in pending] == ['empty']
+    assert pending[0][0] == key
+
+
+def test_memoize_negative_revalidation(cache):
+    state = {'ok': False}
+    calls = []
+
+    @cache.memoize(negative=True, revalidate={'failure': 0.01})
+    def fetch():
+        calls.append(1)
+        if state['ok']:
+            return 'value'
+        raise RuntimeError('collector unavailable')
+
+    assert fetch() is None
+    assert fetch() is None
+    assert len(calls) == 1
+
+    time.sleep(0.02)
+    assert len(fetch.__negative_results__(source='failure')) == 1
+    state['ok'] = True
+    assert fetch() == 'value'
+    assert fetch() == 'value'
+    assert len(calls) == 2
+    assert fetch.__negative_results__() == []
+
+
+def test_memoize_negative_failure_exceptions(cache):
+    calls = []
+
+    @cache.memoize(negative=True, failure_exceptions=RuntimeError)
+    def fetch():
+        calls.append(1)
+        raise ValueError('not cached')
+
+    with pytest.raises(ValueError):
+        fetch()
+    with pytest.raises(ValueError):
+        fetch()
+    assert len(calls) == 2
+    assert fetch.__negative_results__() == []
+
+
+def test_memoize_negative_expire_zero(cache):
+    calls = []
+
+    @cache.memoize(negative=True, expire=0)
+    def empty():
+        calls.append(1)
+        return None
+
+    assert empty() is None
+    assert empty() is None
+    assert len(calls) == 2
+    assert len(cache) == 0
+
+    @cache.memoize(negative=True, expire=0)
+    def failure():
+        calls.append(1)
+        raise RuntimeError('collector unavailable')
+
+    assert failure() is None
+    assert failure() is None
+    assert len(calls) == 4
+    assert len(cache) == 0
+
+
+def test_memoize_negative_keeps_stale_failure(cache):
+    state = {'ok': False}
+    calls = []
+
+    @cache.memoize(negative=True, revalidate={'failure': 0.02})
+    def fetch():
+        calls.append(1)
+        if state['ok']:
+            return 'value'
+        raise RuntimeError('collector unavailable')
+
+    assert fetch() is None
+    assert fetch() is None
+    assert len(calls) == 1
+
+    time.sleep(0.05)
+    state['ok'] = False
+    assert fetch() is None
+    assert len(calls) == 2
+    assert isinstance(cache[fetch.__cache_key__()], dc.NegativeResult)
+
+
+def test_memoize_negative_keeps_stale_on_error(cache):
+    state = {'ok': True}
+    calls = []
+
+    @cache.memoize(negative=True, expire=0.02)
+    def fetch():
+        calls.append(1)
+        if state['ok']:
+            return 'value'
+        raise RuntimeError('collector unavailable')
+
+    assert fetch() == 'value'
+    time.sleep(0.05)
+    state['ok'] = False
+    assert fetch() == 'value'
+    assert len(calls) == 2
+
+    state['ok'] = True
+    cache.set = mock.Mock(side_effect=dc.Timeout)
+    assert fetch() == 'value'
+    key = fetch.__cache_key__()
+    assert cache._memoize_stale(key, time.time()) == 'value'
+
+
+def test_memoize_legacy_none(cache, tmp_path):
+    directory = str(tmp_path / 'legacy')
+
+    with dc.Cache(directory) as old_cache:
+        old_cache.set(('test_memoize_legacy_none.fetch', 'x', None), None)
+
+    with dc.Cache(directory) as new_cache:
+        calls = []
+
+        @new_cache.memoize(negative=True, revalidate={'empty': 60})
+        def fetch(value):
+            calls.append(value)
+            return None
+
+        assert fetch('x') is None
+        assert fetch('x') is None
+        assert calls == ['x']
+        assert fetch.__negative_results__() == []
+
+
 def test_cleanup_dirs(cache):
     value = b'\0' * 2**20
     start_count = len(os.listdir(cache.directory))

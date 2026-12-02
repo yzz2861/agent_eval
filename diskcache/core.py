@@ -35,6 +35,47 @@ class Constant(tuple):
         return '%s' % self[0]
 
 
+class NegativeResult:
+    """Memoized negative result with source and revalidation metadata.
+
+    Sources identify why the result was negative, such as an empty response
+    or a failed upstream call. The decorator unwraps these objects and returns
+    plain ``None`` to callers.
+
+    """
+
+    __slots__ = ('source', 'created_at', 'revalidate_after')
+
+    def __init__(self, source, created_at, revalidate_after=None):
+        self.source = source
+        self.created_at = created_at
+        self.revalidate_after = revalidate_after
+
+    def __eq__(self, other):
+        if not isinstance(other, NegativeResult):
+            return NotImplemented
+        return (
+            self.source == other.source
+            and self.created_at == other.created_at
+            and self.revalidate_after == other.revalidate_after
+        )
+
+    def __getstate__(self):
+        return self.source, self.created_at, self.revalidate_after
+
+    def __hash__(self):
+        return hash((self.source, self.created_at, self.revalidate_after))
+
+    def __repr__(self):
+        return (
+            'NegativeResult(source=%r, created_at=%r, revalidate_after=%r)'
+            % (self.source, self.created_at, self.revalidate_after)
+        )
+
+    def __setstate__(self, state):
+        self.source, self.created_at, self.revalidate_after = state
+
+
 DBNAME = 'cache.db'
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
@@ -412,6 +453,26 @@ def args_to_key(base, args, kwargs, typed, ignore):
             key += tuple(type(value) for _, value in sorted_items)
 
     return key
+
+
+def _negative_result_policy(empty, failure, revalidate=None):
+    """Normalize memoize negative result policy."""
+    if revalidate is None:
+        return {}
+
+    if isinstance(revalidate, (int, float)):
+        if revalidate < 0:
+            raise ValueError('revalidate cannot be negative')
+        return {empty: revalidate, failure: revalidate}
+
+    policy = {
+        empty: revalidate.get(empty),
+        failure: revalidate.get(failure),
+    }
+    for value in policy.values():
+        if value is not None and value < 0:
+            raise ValueError('revalidate cannot be negative')
+    return policy
 
 
 class Cache:
@@ -1793,7 +1854,15 @@ class Cache:
             return key, value
 
     def memoize(
-        self, name=None, typed=False, expire=None, tag=None, ignore=()
+        self,
+        name=None,
+        typed=False,
+        expire=None,
+        tag=None,
+        ignore=(),
+        negative=False,
+        revalidate=None,
+        failure_exceptions=Exception,
     ):
         """Memoizing cache decorator.
 
@@ -1854,12 +1923,17 @@ class Cache:
             (default None, no expiry)
         :param str tag: text to associate with arguments (default None)
         :param set ignore: positional or keyword args to ignore (default ())
+        :param bool negative: cache explicit negative results (default False)
+        :param revalidate: seconds until retry or mapping by source
+        :param failure_exceptions: exceptions cached as failure results
         :return: callable decorator
 
         """
         # Caution: Nearly identical code exists in DjangoCache.memoize
         if callable(name):
             raise TypeError('name cannot be callable')
+
+        policy = _negative_result_policy('empty', 'failure', revalidate)
 
         def decorator(func):
             """Decorator created by memoize() for callable `func`."""
@@ -1869,23 +1943,173 @@ class Cache:
             def wrapper(*args, **kwargs):
                 """Wrapper for callable to cache arguments and return values."""
                 key = wrapper.__cache_key__(*args, **kwargs)
-                result = self.get(key, default=ENOVAL, retry=True)
+                now = time.time()
+                result = self.get(
+                    key,
+                    default=ENOVAL,
+                    retry=True,
+                )
+                stale_result = ENOVAL
 
-                if result is ENOVAL:
-                    result = func(*args, **kwargs)
-                    if expire is None or expire > 0:
-                        self.set(key, result, expire, tag=tag, retry=True)
+                if negative and result is ENOVAL:
+                    stale_result = self._memoize_stale(key, now)
+                    if stale_result is not ENOVAL:
+                        result = stale_result
 
-                return result
+                stale_negative = (
+                    negative and stale_result is not ENOVAL
+                )
+                pending_negative = (
+                    negative
+                    and isinstance(result, NegativeResult)
+                    and result.revalidate_after is not None
+                    and result.revalidate_after <= now
+                )
+                should_revalidate = (
+                    result is ENOVAL or stale_negative or pending_negative
+                )
+
+                if should_revalidate:
+                    try:
+                        computed = func(*args, **kwargs)
+                    except failure_exceptions:
+                        if not negative:
+                            raise
+
+                        if stale_result is not ENOVAL:
+                            if isinstance(stale_result, NegativeResult):
+                                return None
+                            return stale_result
+
+                        computed = NegativeResult(
+                            'failure',
+                            now,
+                            None
+                            if policy.get('failure') is None
+                                else now + policy['failure'],
+                        )
+                        result_expire = 0 if expire == 0 else None
+                    else:
+                        if negative and computed is None:
+                            computed = NegativeResult(
+                                'empty',
+                                now,
+                                None
+                                if policy.get('empty') is None
+                                    else now + policy['empty'],
+                            )
+                            result_expire = 0 if expire == 0 else None
+                        else:
+                            result_expire = expire
+
+                    try:
+                        if result_expire is None or result_expire > 0:
+                            self.set(
+                                key,
+                                computed,
+                                result_expire,
+                                tag=tag,
+                                retry=True,
+                            )
+                    except Exception:
+                        if stale_result is not ENOVAL:
+                            result = stale_result
+                        else:
+                            raise
+                    else:
+                        result = computed
+
+                return None if isinstance(result, NegativeResult) else result
 
             def __cache_key__(*args, **kwargs):
                 """Make key for cache given function arguments."""
                 return args_to_key(base, args, kwargs, typed, ignore)
 
+            def __negative_results__(
+                source=None, retry=False
+            ):
+                """Return negative results waiting for revalidation."""
+                return self.memoize_negative_results(
+                    base,
+                    source=source,
+                    retry=retry,
+                )
+
             wrapper.__cache_key__ = __cache_key__
+            wrapper.__negative_results__ = __negative_results__
             return wrapper
 
         return decorator
+
+    def _memoize_stale(self, key, now):
+        """Return an expired memoized item without deleting it."""
+        db_key, raw = self._disk.put(key)
+        rows = self._sql(
+            'SELECT mode, filename, value FROM Cache'
+            ' WHERE key = ? AND raw = ? AND expire_time IS NOT NULL'
+            ' AND expire_time <= ?'
+            ' ORDER BY expire_time DESC LIMIT 1',
+            (db_key, raw, now),
+        ).fetchall()
+
+        if not rows:
+            return ENOVAL
+
+        ((mode, filename, value),) = rows
+
+        try:
+            return self._disk.fetch(mode, filename, value, False)
+        except (IOError, pickle.UnpicklingError):
+            return ENOVAL
+
+    def memoize_negative_results(
+        self, name, source=None, retry=False
+    ):
+        """Return pending negative results for memoized callable `name`.
+
+        Each result is a ``(cache_key, negative_result)`` pair. A negative
+        result is pending when it has no retry time or its retry time has
+        arrived.
+
+        """
+        base = name if isinstance(name, tuple) else (name,)
+        now = time.time()
+        select = (
+            'SELECT key, raw, mode, filename, value FROM Cache'
+            ' WHERE expire_time IS NULL'
+            ' ORDER BY rowid'
+        )
+        entries = []
+
+        with self._transact(retry) as (sql, _):
+            rows = sql(select).fetchall()
+
+        for db_key, raw, mode, filename, value in rows:
+            key = self._disk.get(db_key, raw)
+
+            if not isinstance(key, tuple) or not key or key[0] != base[0]:
+                continue
+
+            try:
+                item = self._disk.fetch(mode, filename, value, False)
+            except (IOError, pickle.UnpicklingError):
+                continue
+
+            if not isinstance(item, NegativeResult):
+                continue
+
+            if source is not None and item.source != source:
+                continue
+
+            if (
+                item.revalidate_after is not None
+                and item.revalidate_after > now
+            ):
+                continue
+
+            entries.append((key, item))
+
+        return entries
 
     def check(self, fix=False, retry=False):
         """Check database and file system consistency.

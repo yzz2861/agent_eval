@@ -130,3 +130,9 @@ Timeout
 -------
 
 .. autoexception:: diskcache.Timeout
+
+NegativeResult
+--------------
+
+.. autoclass:: diskcache.NegativeResult
+   :members:

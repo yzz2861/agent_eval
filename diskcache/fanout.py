@@ -683,5 +683,22 @@ class FanoutCache:
             _indexes[name] = index
             return index
 
+    def memoize_negative_results(self, name, source=None, retry=False):
+        entries = []
+        for shard in self._shards:
+            entries.extend(
+                shard.memoize_negative_results(
+                    name,
+                    source=source,
+                    retry=retry,
+                )
+            )
+        return entries
+
+    def _memoize_stale(self, key, now):
+        index = self._hash(key) % self._count
+        shard = self._shards[index]
+        return shard._memoize_stale(key, now)
+
 
 FanoutCache.memoize = Cache.memoize  # type: ignore

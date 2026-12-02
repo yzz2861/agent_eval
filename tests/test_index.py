@@ -180,5 +180,19 @@ def test_memoize(index):
     assert misses2 == misses1
 
 
+def test_memoize_negative(index):
+    calls = []
+
+    @index.memoize(negative=True)
+    def fetch(value):
+        calls.append(value)
+        return None
+
+    assert fetch('empty') is None
+    assert fetch('empty') is None
+    assert calls == ['empty']
+    assert len(fetch.__negative_results__()) == 1
+
+
 def test_repr(index):
     assert repr(index).startswith('Index(')

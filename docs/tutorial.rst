@@ -471,6 +471,13 @@ TypeError will occur::
 Observe the lack of parenthenses after :meth:`memoize
 <diskcache.FanoutCache.memoize>` above.
 
+Negative results are opt-in. With ``negative=True``, ``None`` return values are
+stored as ``'empty'`` results and configured exceptions are stored as
+``'failure'`` results. The wrapped callable still returns ``None`` for both.
+The ``revalidate`` mapping sets independent retry delays by source, and
+``__negative_results__`` lists entries whose retry time has arrived. Legacy
+plain ``None`` values remain ordinary cached values.
+
 .. _`Sharding`: https://en.wikipedia.org/wiki/Shard_(database_architecture)
 
 .. _tutorial-djangocache:

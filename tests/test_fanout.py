@@ -558,6 +558,25 @@ def test_memoize(cache):
     assert misses2 == misses1
 
 
+def test_memoize_negative_results(cache):
+    calls = []
+
+    @cache.memoize(name='negative', negative=True)
+    def fetch(value):
+        calls.append(value)
+        return None
+
+    fetch('first')
+    fetch('second')
+    entries = fetch.__negative_results__()
+    assert {item.source for _, item in entries} == {'empty'}
+    assert len(entries) == 2
+    direct = cache.memoize_negative_results(('negative',))
+    assert sorted(key for key, _ in direct) == sorted(
+        key for key, _ in entries
+    )
+
+
 def test_copy():
     cache_dir1 = tempfile.mkdtemp()
 

@@ -14,6 +14,7 @@ from .core import (
     Disk,
     EmptyDirWarning,
     JSONDisk,
+    NegativeResult,
     Timeout,
     UnknownFileWarning,
 )
@@ -42,6 +43,7 @@ __all__ = [
     'FanoutCache',
     'Index',
     'JSONDisk',
+    'NegativeResult',
     'Lock',
     'RLock',
     'Timeout',
