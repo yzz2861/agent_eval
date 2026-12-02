@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import json
 from collections.abc import AsyncGenerator, Generator
 from contextlib import AsyncExitStack, aclosing
 from pathlib import Path
@@ -14,6 +15,7 @@ from starlette.applications import Starlette
 from starlette.background import BackgroundTask
 from starlette.middleware import Middleware, _MiddlewareFactory
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.request_context import get_request_tracking_context
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Route, WebSocketRoute
@@ -350,6 +352,94 @@ def test_exception_can_be_caught(test_client_factory: TestClientFactory) -> None
     response = client.get("/")
     assert response.status_code == 400
     assert response.text == "TEST"
+
+
+@pytest.mark.anyio
+async def test_request_tracking_context_is_shared_and_isolated_per_request() -> None:
+    regular_ctxvar: contextvars.ContextVar[str] = contextvars.ContextVar("regular_ctxvar")
+    sent_events: dict[str, list[Any]] = {}
+
+    async def handler(scope: Scope, receive: Receive, send: Send) -> None:
+        tracking_context = get_request_tracking_context()
+        assert tracking_context is not None
+        request_id = scope["path"].removeprefix("/")
+
+        tracking_context.append_event({"event": "handler-start", "request_id": request_id})
+        regular_ctxvar.set(request_id)
+        scope["state"]["task_id"] = request_id
+        tracking_context.append_event({"event": "task-id-written", "request_id": request_id})
+
+        raise RuntimeError(f"failure-{request_id}")
+
+    async def inner_dispatch(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        tracking_context = get_request_tracking_context()
+        assert tracking_context is not None
+        request_id = request.scope["path"].removeprefix("/")
+        tracking_context.append_event({"event": "inner-middleware-start", "request_id": request_id})
+        return await call_next(request)
+
+    async def catch_error(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        tracking_context = get_request_tracking_context()
+        assert tracking_context is not None
+        request_id = request.scope["path"].removeprefix("/")
+        tracking_context.append_event({"event": "outer-middleware-start", "request_id": request_id})
+
+        try:
+            return await call_next(request)
+        except RuntimeError:
+            assert request.state.task_id == request_id
+            tracking_context.append_event({"event": "exception-handled", "request_id": request_id})
+            assert regular_ctxvar.get() == "initial-value"
+            return PlainTextResponse(
+                "error",
+                status_code=500,
+                headers={"X-Tracking-Events": json.dumps(tracking_context.events)},
+            )
+
+    app = BaseHTTPMiddleware(BaseHTTPMiddleware(handler, dispatch=inner_dispatch), dispatch=catch_error)
+    scopes = [
+        {
+            "type": "http",
+            "version": "3",
+            "method": "GET",
+            "path": f"/request-{index}",
+            "state": {},
+        }
+        for index in range(2)
+    ]
+
+    async def receive() -> Message:
+        return {"type": "http.disconnect"}
+
+    regular_ctxvar.set("initial-value")
+    async with anyio.create_task_group() as task_group:
+        for scope in scopes:
+            request_id = scope["path"].removeprefix("/")
+
+            async def send(message: Message, request_id: str = request_id) -> None:
+                if message["type"] == "http.response.start":
+                    headers = dict(message["headers"])
+                    sent_events[request_id] = json.loads(headers[b"x-tracking-events"])
+
+            task_group.start_soon(app, scope, receive, send)
+
+    assert sent_events == {
+        "request-0": [
+            {"event": "outer-middleware-start", "request_id": "request-0"},
+            {"event": "inner-middleware-start", "request_id": "request-0"},
+            {"event": "handler-start", "request_id": "request-0"},
+            {"event": "task-id-written", "request_id": "request-0"},
+            {"event": "exception-handled", "request_id": "request-0"},
+        ],
+        "request-1": [
+            {"event": "outer-middleware-start", "request_id": "request-1"},
+            {"event": "inner-middleware-start", "request_id": "request-1"},
+            {"event": "handler-start", "request_id": "request-1"},
+            {"event": "task-id-written", "request_id": "request-1"},
+            {"event": "exception-handled", "request_id": "request-1"},
+        ],
+    }
+    assert regular_ctxvar.get() == "initial-value"
 
 
 @pytest.mark.anyio

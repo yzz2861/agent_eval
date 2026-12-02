@@ -7,6 +7,11 @@ from typing import Any, TypeVar
 import anyio
 
 from starlette._utils import create_collapsing_task_group
+from starlette.request_context import (
+    ensure_request_tracking_context,
+    reset_request_tracking_context,
+    set_request_tracking_context,
+)
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -108,6 +113,8 @@ class BaseHTTPMiddleware:
         response_sent = anyio.Event()
         app_exc: Exception | None = None
         exception_already_raised = False
+        request_tracking_context = ensure_request_tracking_context(scope)
+        request_tracking_token = set_request_tracking_context(request_tracking_context)
 
         async def call_next(request: Request) -> Response:
             async def receive_or_disconnect() -> Message:
@@ -198,12 +205,15 @@ class BaseHTTPMiddleware:
             return response
 
         send_stream, recv_stream = anyio.create_memory_object_stream[Message]()
-        with recv_stream, send_stream:
-            async with create_collapsing_task_group() as task_group:
-                response = await self.dispatch_func(request, call_next)
-                await response(scope, wrapped_receive, send)
-                response_sent.set()
-                recv_stream.close()
+        try:
+            with recv_stream, send_stream:
+                async with create_collapsing_task_group() as task_group:
+                    response = await self.dispatch_func(request, call_next)
+                    await response(scope, wrapped_receive, send)
+                    response_sent.set()
+                    recv_stream.close()
+        finally:
+            reset_request_tracking_context(request_tracking_token)
         if app_exc is not None and not exception_already_raised:
             raise app_exc
 
