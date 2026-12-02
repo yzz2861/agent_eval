@@ -49,3 +49,24 @@ Advanced
 
 .. autofunction:: register_converter
 
+Capability Selector
+-------------------
+
+.. autoclass:: aiosqlite.selector.ConnectionSelector
+    :members: create, add, define, refresh, lease, acquire, query, query_one, available, close
+
+.. autoclass:: aiosqlite.selector.ConnectionLease
+    :members: add_cleanup, execute, fetchall, fetchone, release
+    :special-members: __aenter__, __aexit__
+
+.. autoclass:: aiosqlite.selector.Capability
+
+.. autoclass:: aiosqlite.selector.FunctionSpec
+
+.. autoexception:: aiosqlite.selector.CapabilityNotAvailable
+
+.. autoexception:: aiosqlite.selector.SelectorClosed
+
+.. autoexception:: aiosqlite.selector.LeaseTimeout
+
+.. autoexception:: aiosqlite.selector.LeaseCleanupError

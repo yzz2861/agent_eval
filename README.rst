@@ -54,6 +54,33 @@ aiosqlite also replicates most of the advanced features of ``sqlite3``:
         await db.execute('INSERT INTO foo some_table')
         assert db.total_changes > 0
 
+When a service receives a few connections with different application-defined
+SQL functions already installed, ``ConnectionSelector`` can verify and lease
+them by capability instead of by position::
+
+    from aiosqlite.selector import Capability, ConnectionSelector
+
+    selector = ConnectionSelector()
+    selector.add(db_with_syllables, {
+        "syllable_sort": Capability(
+            "syllable_sort",
+            functions=("syllable_sort_key",),
+            probe="SELECT syllable_sort_key(?)",
+            parameters=("ba-ka",),
+        ),
+    })
+
+    async with selector.lease("syllable_sort") as lease:
+        async with lease.execute("SELECT syllable_sort_key('ba')") as cursor:
+            rows = await cursor.fetchall()
+
+    await selector.query("int_aggregate", "SELECT int_sum(1, 2)")
+
+Capabilities are only granted after the declared function appears in
+``PRAGMA function_list`` and the probe succeeds.  A lease owns exactly one
+connection; its cleanup statements run on that connection and the connection
+is returned to the selector rather than closed.
+
 
 Install
 -------
