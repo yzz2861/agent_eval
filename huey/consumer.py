@@ -126,17 +126,22 @@ class Worker(BaseProcess):
             self.sleep()
         else:
             if task is not None:
-                self.delay = self.default_delay
-                self.task_count += 1
-                try:
-                    self.huey.execute(task, now)
-                except Exception:
-                    self._logger.exception('Unhandled error during execution '
-                                           'of task %s.', task.id)
-                if self.max_tasks and self.task_count >= self.max_tasks:
-                    self._logger.info('Worker reached max tasks (%d), '
-                                      'exiting.', self.max_tasks)
-                    raise WorkerRecycle()
+                if self.huey.task_is_paused(task):
+                    category = self.huey.hold_paused_task(task)
+                    self._logger.info('Category %r is paused; holding task %s.',
+                                      category, task.id)
+                else:
+                    self.delay = self.default_delay
+                    self.task_count += 1
+                    try:
+                        self.huey.execute(task, now)
+                    except Exception:
+                        self._logger.exception('Unhandled error during execution '
+                                               'of task %s.', task.id)
+                    if self.max_tasks and self.task_count >= self.max_tasks:
+                        self._logger.info('Worker reached max tasks (%d), '
+                                          'exiting.', self.max_tasks)
+                        raise WorkerRecycle()
             elif not self.huey.storage.blocking:
                 self.sleep()
 
@@ -183,6 +188,12 @@ class Scheduler(BaseProcess):
         else:
             for task in task_list:
                 self._logger.debug('Enqueueing %s', task)
+                if self.huey.task_is_paused(task):
+                    category = self.huey.hold_paused_task(task, now)
+                    self._logger.info(
+                        'Category %r paused; holding scheduled task %s.',
+                        category, task)
+                    continue
                 try:
                     self.huey.enqueue(task)
                 except Exception:
@@ -394,7 +405,7 @@ class Consumer(object):
                  worker_type=WORKER_THREAD, check_worker_health=True,
                  health_check_interval=10, flush_locks=False,
                  extra_locks=None, max_tasks=None, shutdown_timeout=None,
-                 graceful_signal='INT'):
+                 graceful_signal='INT', resume_batch_size=None):
 
         self._logger = logging.getLogger('huey.consumer')
         if huey.immediate:
@@ -411,6 +422,9 @@ class Consumer(object):
         self.max_tasks = max_tasks  # Max tasks to execute before recycling.
         self.shutdown_timeout = shutdown_timeout
         self.graceful_signal = graceful_signal
+        # Default cap for a single Consumer.resume_category() batch; ``None``
+        # releases every currently-due held message unless an explicit limit.
+        self.resume_batch_size = resume_batch_size
 
         if max_tasks and not check_worker_health:
             raise ConfigurationError('max_tasks requires check_worker_health '
@@ -475,6 +489,58 @@ class Consumer(object):
         if flushed:
             self._logger.warning('Found stale locks: %s' % (
                 ', '.join(key for key in flushed)))
+
+    # ------------------------------------------------------------------
+    # Category pause / resume entry points. These delegate to the Huey
+    # instance, which owns the persisted holding area. Pausing one category
+    # leaves every other category and the worker/scheduler loops running.
+    # ------------------------------------------------------------------
+    def pause_category(self, category, now=None):
+        """Pause all tasks of ``category`` and sweep its active messages."""
+        return self.huey.pause_category(category, now=now)
+
+    pause_task_category = pause_category
+    pause = pause_category
+
+    def resume_category(self, category, now=None, limit=None,
+                         batch_size=None, count=None):
+        """Release one small batch of due messages for a paused category.
+
+        ``limit``/``batch_size``/``count`` cap the batch; when none is given
+        the consumer's ``resume_batch_size`` (if configured) is used, else all
+        currently-due held messages are released. Unexpired items stay held
+        with their original ETAs.
+        """
+        if limit is None:
+            limit = batch_size if batch_size is not None else count
+        if limit is None and self.resume_batch_size is not None:
+            limit = self.resume_batch_size
+        return self.huey.resume_category(category, now=now, limit=limit)
+
+    resume_task_category = resume_category
+    resume = resume_category
+
+    def paused_categories(self):
+        """Return the categories currently paused for this consumer."""
+        return self.huey.paused_categories()
+
+    def is_category_paused(self, category):
+        """Return whether ``category`` is currently paused."""
+        return self.huey.is_category_paused(category)
+
+    category_is_paused = is_category_paused
+
+    def paused_tasks(self, category=None, limit=None):
+        """Return held tasks for ``category``; original ETAs are preserved."""
+        return self.huey.paused_tasks(category, limit)
+
+    def paused_items(self, category, limit=None):
+        """Return ``(original_eta, task)`` pairs held for ``category``."""
+        return self.huey.paused_items(category, limit)
+
+    def paused_count(self, category=None):
+        """Return the number of held messages for ``category``."""
+        return self.huey.paused_count(category)
 
     def get_environment(self, worker_type):
         if worker_type not in WORKER_TO_ENVIRONMENT:

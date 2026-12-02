@@ -313,7 +313,15 @@ class Huey(object):
 
         self._emit(S.SIGNAL_ENQUEUED, task)
 
-        if self._immediate:
+        paused_category = self._matching_paused_category(task)
+        if paused_category is not None:
+            # The task's category is paused: hold the serialized message
+            # (preserving its original ETA) instead of entering the queue.
+            self.storage.add_paused_task(
+                paused_category, self.serialize_task(task), task.eta)
+            logger.info('Task %s held: category %r is paused.',
+                        task.id, paused_category)
+        elif self._immediate:
             self.execute(task)
         else:
             self.storage.enqueue(self.serialize_task(task), task.priority)
@@ -738,6 +746,234 @@ class Huey(object):
 
     def scheduled_count(self):
         return self.storage.schedule_size()
+
+    # ------------------------------------------------------------------
+    # Category-based pause and resume.
+    #
+    # A "category" is the task's optional explicit ``category`` attribute
+    # (set via ``@huey.task(category=...)``), its task/registered name, or
+    # the dotted registry identifier.  Pausing moves every queued and
+    # scheduled message of the category into a per-category holding area
+    # where its original ETA is preserved and queryable.  New messages of
+    # a paused category are diverted there as well.  Resuming releases at
+    # most one batch of already-due messages; unexpired items stay held.
+    # ------------------------------------------------------------------
+
+    def _task_category_candidates(self, task):
+        candidates = []
+        explicit = getattr(task, 'category', None)
+        if explicit:
+            candidates.append(str(explicit))
+        name = getattr(task, 'name', None)
+        if name:
+            candidates.append(str(name))
+        try:
+            registered = self._registry.task_to_string(type(task))
+        except Exception:
+            registered = None
+        if registered:
+            candidates.append(registered)
+            candidates.append(registered.rsplit('.', 1)[-1])
+        seen = set()
+        result = []
+        for candidate in candidates:
+            if candidate not in seen:
+                seen.add(candidate)
+                result.append(candidate)
+        return result
+
+    def _category_matches_task(self, task, category):
+        if task is None or category is None:
+            return False
+        return str(category) in self._task_category_candidates(task)
+
+    def _matching_paused_category(self, task):
+        for category in self.storage.paused_categories():
+            if self._category_matches_task(task, category):
+                return category
+        return None
+
+    def task_category(self, task):
+        """Return the primary category label associated with ``task``."""
+        candidates = self._task_category_candidates(task)
+        return candidates[0] if candidates else None
+
+    def is_category_paused(self, category):
+        """Return whether ``category`` currently has an active pause marker."""
+        return self.storage.category_paused_at(str(category)) is not None
+
+    category_is_paused = is_category_paused
+
+    def task_is_paused(self, task):
+        """Return whether ``task`` belongs to a currently paused category."""
+        return self._matching_paused_category(task) is not None
+
+    def _deserialize_message(self, data):
+        try:
+            return self.deserialize_task(data)
+        except Exception:
+            logger.exception('Unable to deserialize task message.')
+            return None
+
+    def pause_category(self, category, now=None):
+        """Pause processing of ``category`` and sweep its active messages.
+
+        Queued messages and scheduled messages matching the category are
+        moved into the holding area with their original ETAs.  Messages of
+        other categories remain untouched and keep being processed.
+
+        :param category: category label (task ``category``/name/registry id).
+        :param datetime now: fixed clock used to record the pause timestamp;
+            original message ETAs are preserved untouched.
+        :returns: summary dict with the number of messages moved.
+        """
+        category = str(category)
+        if now is None:
+            now = self._get_timestamp()
+
+        self.storage.set_category_paused(category, now)
+        summary = {'category': category, 'paused_at': now,
+                   'queued_moved': 0, 'scheduled_moved': 0}
+
+        # Sweep the active queue.  Read all messages, clear the queue and
+        # re-enqueue anything that does not belong to the paused category.
+        queued = self.storage.enqueued_items()
+        if queued:
+            self.storage.flush_queue()
+            for data in queued:
+                task = self._deserialize_message(data)
+                if self._category_matches_task(task, category):
+                    self.storage.add_paused_task(
+                        category, data, task.eta if task is not None else None)
+                    summary['queued_moved'] += 1
+                else:
+                    priority = task.priority if task is not None else None
+                    self.storage.enqueue(data, priority)
+
+        # Sweep the schedule by draining it with a far-future clock and
+        # re-inserting non-matching messages with their original ETAs.
+        far_future = datetime.datetime(2100, 1, 1)
+        scheduled = self.storage.read_schedule(far_future)
+        epoch = datetime.datetime.fromtimestamp(0)
+        for data in scheduled:
+            task = self._deserialize_message(data)
+            if self._category_matches_task(task, category):
+                eta = task.eta if task is not None and task.eta else epoch
+                self.storage.add_paused_task(category, data, eta)
+                summary['scheduled_moved'] += 1
+            else:
+                eta = task.eta if task is not None and task.eta else epoch
+                self.storage.add_to_schedule(data, eta)
+
+        logger.info('Paused category %r at %s (queued moved: %s, '
+                    'scheduled moved: %s)', category, now,
+                    summary['queued_moved'], summary['scheduled_moved'])
+        return summary
+
+    pause_task_category = pause_category
+    pause = pause_category
+
+    def resume_category(self, category, now=None, limit=None,
+                        batch_size=None, count=None):
+        """Resume ``category`` by releasing one small due batch.
+
+        The pause marker is cleared so newly arriving messages flow again.
+        At most ``limit``/``batch_size``/``count`` held messages whose
+        original ETA is at or before ``now`` are returned to the active
+        queue (immediate messages are always due).  Unexpired messages and
+        any due messages beyond the batch stay in the holding area with
+        their original ETAs; call ``resume_category`` again (optionally with
+        a later ``now``) to release the next batch.
+
+        :returns: the list of deserialized tasks released in this batch.
+        """
+        category = str(category)
+        if now is None:
+            now = self._get_timestamp()
+        if limit is None:
+            limit = batch_size if batch_size is not None else count
+
+        self.storage.clear_category_paused(category)
+        released = self.storage.pop_paused_tasks(
+            category, ts=now, limit=limit)
+
+        tasks = []
+        for eta, data in released:
+            task = self._deserialize_message(data)
+            priority = task.priority if task is not None else None
+            # Re-enqueue the exact serialized bytes so legacy/historical
+            # messages survive the round-trip untouched.
+            self.storage.enqueue(data, priority)
+            if task is not None:
+                tasks.append(task)
+            logger.info('Resumed category %r at %s: released task %s '
+                        '(original eta %s)', category, now,
+                        getattr(task, 'id', None), eta)
+        return tasks
+
+    resume_task_category = resume_category
+    resume = resume_category
+
+    def paused_categories(self):
+        """Return the labels of categories with an active pause marker."""
+        return self.storage.paused_categories()
+
+    def paused_items(self, category, limit=None):
+        """Return held ``(original_eta, task)`` pairs for ``category``.
+
+        The ETA is the task's original due time and is not modified by
+        pausing or by repeated resume batches.
+        """
+        return [(eta, self._deserialize_message(data))
+                for eta, data in self.storage.peek_paused_tasks(
+                    str(category), limit)]
+
+    def paused_tasks(self, category=None, limit=None):
+        """Return the deserialized tasks currently held for a category."""
+        names = [str(category)] if category is not None \
+            else self.storage.paused_category_names()
+        tasks = []
+        for name in names:
+            for _, data in self.storage.peek_paused_tasks(name, limit):
+                task = self._deserialize_message(data)
+                if task is not None:
+                    tasks.append(task)
+        return tasks
+
+    def paused_count(self, category=None):
+        """Return the number of messages held for a category (or all)."""
+        return self.storage.paused_task_count(category)
+
+    def add_paused_message(self, category, message, eta=None):
+        """Inject a raw serialized message (or ``Task``) into a pause store.
+
+        This is primarily intended for compatibility tests that mix in a
+        historical serialized message; normal pause/resume flows use
+        :meth:`pause_category` and :meth:`resume_category`.
+        """
+        category = str(category)
+        if isinstance(message, Task):
+            data = self.serialize_task(message)
+            if eta is None:
+                eta = message.eta
+        else:
+            data = message
+        self.storage.add_paused_task(category, data, eta)
+        return eta
+
+    def hold_paused_task(self, task, now=None):
+        """Move a dequeued/read task back into its paused category store.
+
+        Used as a defensive safety net by the worker and scheduler loops so
+        messages that reached the active queue/schedule before a pause (or
+        via a non-cooperating producer) are still held.
+        """
+        category = self._matching_paused_category(task)
+        if category is None:
+            return None
+        self.storage.add_paused_task(
+            category, self.serialize_task(task), task.eta)
+        return category
 
     def all_results(self):
         return self.storage.result_items()

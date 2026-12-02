@@ -2170,7 +2170,7 @@ Result
 Consumer
 --------
 
-.. py:class:: Consumer(huey, workers=1, periodic=True, initial_delay=0.1, backoff=1.15, max_delay=10.0, scheduler_interval=1, worker_type='thread', check_worker_health=True, health_check_interval=10, flush_locks=False, extra_locks=None, max_tasks=None, shutdown_timeout=None, graceful_signal='INT')
+.. py:class:: Consumer(huey, workers=1, periodic=True, initial_delay=0.1, backoff=1.15, max_delay=10.0, scheduler_interval=1, worker_type='thread', check_worker_health=True, health_check_interval=10, flush_locks=False, extra_locks=None, max_tasks=None, shutdown_timeout=None, graceful_signal='INT', resume_batch_size=None)
 
     :param huey: the :py:class:`Huey` instance whose queue will be consumed.
 
@@ -2207,6 +2207,95 @@ Consumer
         running tasks continue until they finish or the process exits. With
         ``graceful=True`` it blocks until every worker has finished the task it
         is currently executing, or until ``shutdown_timeout`` elapses.
+
+    .. py:method:: pause_category(category, now=None)
+
+        Pause all tasks belonging to ``category`` and move the category's
+        queued and scheduled messages into a holding area, preserving each
+        message's original ETA. Other categories keep running. See
+        :ref:`category-pause-resume`.
+
+    .. py:method:: resume_category(category, now=None, limit=None, batch_size=None, count=None)
+
+        Clear the pause marker for ``category`` and release at most one small
+        batch of already-due held messages back to the active queue. Messages
+        whose original ETA is after ``now`` (and any due messages beyond the
+        batch limit) remain held with their original ETAs. Call repeatedly,
+        advancing ``now`` with a fixed clock in tests, to drain the store.
+
+    .. py:method:: paused_categories()
+
+        Return the labels of categories with an active pause marker.
+
+    .. py:method:: is_category_paused(category)
+
+        Return whether ``category`` is currently paused.
+
+    .. py:method:: paused_items(category, limit=None)
+
+        Return a list of ``(original_eta, task)`` pairs held for ``category``.
+        The ETA is the task's original due time and is not changed by pausing
+        or by partial resume batches.
+
+    .. py:method:: paused_tasks(category=None, limit=None)
+
+        Return the deserialized tasks currently held for one category (or all).
+
+    .. py:method:: paused_count(category=None)
+
+        Return the number of held messages for a category (or all categories).
+
+.. _category-pause-resume:
+
+Pausing and resuming task categories
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Operational changes sometimes require taking one kind of task offline for a
+window while the rest of the queue keeps running -- for example pausing a
+subtitle-transcription task for two hours while other Huey actors continue.
+A task *category* is the task's optional ``category`` attribute (set with
+``@huey.task(category='subtitle')``), its registered task name (the ``name=``
+argument or the function name), or its dotted registry identifier.
+
+Call :py:meth:`Consumer.pause_category` (the same methods are available on
+:py:class:`Huey`) with the category label. Huey records the pause and sweeps
+the active queue and schedule: matching messages are moved into a per-category
+holding area where their original ETAs stay queryable through
+:py:meth:`Consumer.paused_items`. New messages of a paused category are
+diverted into the holding area by ``Huey.enqueue`` (so messages that arrive
+before the resume are not lost), and the worker and scheduler loops re-hold any
+matching message they encounter as a safety net. Tasks of other categories are
+never touched.
+
+.. code-block:: python
+
+    # Fixed clock makes the behavior deterministic in tests.
+    pause_at = datetime.datetime(2026, 1, 2, 12, 0)
+    resume_at = pause_at + datetime.timedelta(hours=2)
+
+    consumer.pause_category('subtitle', now=pause_at)
+    consumer.paused_items('subtitle')  # [(original_eta, task), ...]
+
+    # Other task categories keep executing; new 'subtitle' messages are held.
+
+    # Resume only a small batch of messages whose original ETA has elapsed.
+    consumer.resume_category('subtitle', now=resume_at, batch_size=2)
+    # Release the remaining due batches as the clock advances.
+    consumer.resume_category('subtitle', now=resume_at)
+
+The resume path selects held entries with ``original_eta <= now`` (immediate
+messages with no ETA are always due) and caps the batch with ``limit``,
+``batch_size`` or ``count`` (or the consumer's ``resume_batch_size``). Unexpired
+entries stay in the holding area, outside the active schedule, so the
+frequently running scheduler cannot read them out early. Released messages are
+re-enqueued as their original serialized bytes, which also accepts messages
+written by older Huey versions (a historical serialized message mixed into the
+holding area round-trips through resume and execution unchanged).
+
+The full scenario -- a pinned clock, a legacy serialized message injected into
+the holding area, bounded resume batches, and exact execution-trace checks
+before and after resume -- is covered by
+``huey/tests/test_category_pause.py``.
 
 Serializer
 ----------
@@ -2543,4 +2632,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

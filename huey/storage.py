@@ -1,9 +1,11 @@
 from functools import cached_property
 import contextlib
+import datetime
 import hashlib
 import heapq
 import itertools
 import os
+import pickle
 import re
 import shutil
 try:
@@ -306,6 +308,174 @@ class BaseStorage(object):
         self.flush_schedule()
         self.flush_results()
         self.flush_counters()
+
+    # ------------------------------------------------------------------
+    # Category pause / resume holding area.
+    #
+    # Paused messages are removed from the active queue and schedule and held
+    # here per task-category, together with their original due time (``eta``).
+    # Envelopes are stored through the regular key/value API (pickled), so
+    # all built-in backends get the feature without schema changes. An entry
+    # is ``[eta, data, sequence]`` where ``eta`` is a datetime or ``None`` for
+    # an immediate message.
+    # ------------------------------------------------------------------
+    PAUSED_INDEX_KEY = 'huey.paused.index'
+    PAUSED_CATEGORY_KEY = 'huey.paused.category.%s'
+
+    def _paused_lock(self):
+        lock = getattr(self, '_paused_rlock', None)
+        if lock is None:
+            lock = threading.RLock()
+            self._paused_rlock = lock
+        return lock
+
+    def _paused_key(self, category):
+        return self.PAUSED_CATEGORY_KEY % category
+
+    def _load_paused_index(self):
+        raw = self.peek_data(self.PAUSED_INDEX_KEY)
+        if raw is EmptyData or raw is None:
+            return {}
+        return pickle.loads(raw)
+
+    def _save_paused_index(self, index):
+        self.put_data(self.PAUSED_INDEX_KEY,
+                      pickle.dumps(index, pickle.HIGHEST_PROTOCOL))
+
+    def _load_paused_envelope(self, category):
+        raw = self.peek_data(self._paused_key(category))
+        if raw is EmptyData or raw is None:
+            return {'paused_at': None, 'seq': 0, 'entries': []}
+        envelope = pickle.loads(raw)
+        envelope.setdefault('paused_at', None)
+        envelope.setdefault('seq', 0)
+        envelope.setdefault('entries', [])
+        return envelope
+
+    def _save_paused_envelope(self, category, envelope):
+        self.put_data(self._paused_key(category),
+                      pickle.dumps(envelope, pickle.HIGHEST_PROTOCOL))
+
+    def _remember_paused_category(self, category, paused_at):
+        index = self._load_paused_index()
+        index[category] = paused_at
+        self._save_paused_index(index)
+
+    def set_category_paused(self, category, paused_at=None):
+        """Mark ``category`` as paused and record the pause timestamp."""
+        with self._paused_lock():
+            envelope = self._load_paused_envelope(category)
+            envelope['paused_at'] = paused_at
+            self._save_paused_envelope(category, envelope)
+            self._remember_paused_category(category, paused_at)
+
+    def clear_category_paused(self, category):
+        """Clear the pause marker while preserving held messages."""
+        with self._paused_lock():
+            envelope = self._load_paused_envelope(category)
+            envelope['paused_at'] = None
+            self._save_paused_envelope(category, envelope)
+            index = self._load_paused_index()
+            if category in index:
+                index[category] = None
+                self._save_paused_index(index)
+
+    def category_paused_at(self, category):
+        """Return the pause timestamp for ``category`` or ``None``."""
+        return self._load_paused_envelope(category)['paused_at']
+
+    def paused_categories(self):
+        """Return the categories with an active pause marker, sorted."""
+        index = self._load_paused_index()
+        return sorted(category for category, paused_at in index.items()
+                      if paused_at is not None)
+
+    def paused_category_names(self):
+        """Return every category with a pause envelope (marker or messages)."""
+        return sorted(self._load_paused_index().keys())
+
+    def add_paused_task(self, category, data, ts):
+        """Hold a serialized task with its original due time ``ts``."""
+        with self._paused_lock():
+            envelope = self._load_paused_envelope(category)
+            envelope['seq'] += 1
+            envelope['entries'].append([ts, data, envelope['seq']])
+            self._save_paused_envelope(category, envelope)
+            self._remember_paused_category(category, envelope['paused_at'])
+
+    add_to_paused = add_paused_task
+
+    @staticmethod
+    def _paused_sort_key(entry):
+        eta = entry[0]
+        # Immediate messages (eta is None) first, then by original ETA.
+        return (eta is not None,
+                eta if eta is not None else datetime.datetime.min,
+                entry[2])
+
+    def peek_paused_tasks(self, category, limit=None):
+        """Non-destructively return held ``(eta, data)`` pairs, soonest first."""
+        envelope = self._load_paused_envelope(category)
+        entries = sorted(envelope['entries'], key=self._paused_sort_key)
+        if limit is not None:
+            entries = entries[:limit]
+        return [(entry[0], entry[1]) for entry in entries]
+
+    peek_paused = peek_paused_tasks
+
+    def pop_paused_tasks(self, category, ts=None, limit=None):
+        """Remove and return a small batch of due held tasks.
+
+        Only entries with original ETA ``<= ts`` (or immediate entries with
+        ``eta is None``) are eligible; at most ``limit`` are released. Unexpired
+        entries stay in the envelope with their original ETAs, so the hot
+        scheduler cannot read them out early.
+        """
+        with self._paused_lock():
+            envelope = self._load_paused_envelope(category)
+            entries = sorted(envelope['entries'], key=self._paused_sort_key)
+            if ts is None:
+                due, pending = entries, []
+            else:
+                due = [e for e in entries if e[0] is None or e[0] <= ts]
+                pending = [e for e in entries if e[0] is not None and e[0] > ts]
+
+            if limit is not None:
+                released, due_left = due[:limit], due[limit:]
+            else:
+                released, due_left = due, []
+
+            envelope['entries'] = sorted(due_left + pending,
+                                           key=self._paused_sort_key)
+            if not envelope['entries'] and envelope['paused_at'] is None:
+                self.delete_data(self._paused_key(category))
+                index = self._load_paused_index()
+                index.pop(category, None)
+                self._save_paused_index(index)
+            else:
+                self._save_paused_envelope(category, envelope)
+            return [(entry[0], entry[1]) for entry in released]
+
+    read_paused = pop_paused_tasks
+
+    def paused_task_count(self, category=None):
+        """Return the number of held messages for one category or all."""
+        if category is not None:
+            return len(self._load_paused_envelope(category)['entries'])
+        return sum(len(self._load_paused_envelope(name)['entries'])
+                   for name in self.paused_category_names())
+
+    paused_size = paused_task_count
+
+    def flush_paused(self, category=None):
+        """Delete held messages and markers for a category (or all)."""
+        with self._paused_lock():
+            index = self._load_paused_index()
+            names = [category] if category is not None else list(index)
+            for name in names:
+                self.delete_data(self._paused_key(name))
+                index.pop(name, None)
+            self._save_paused_index(index)
 
 
 class BlackHoleStorage(BaseStorage):
