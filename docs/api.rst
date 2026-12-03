@@ -144,6 +144,13 @@ Data Structures
 .. autoclass:: WSGIHeaderDict
    :members:
 
+.. autoclass:: WSGIOutput
+   :members:
+
+   Adapts raw WSGI applications that mix the legacy ``write`` callable with
+   iterable output. It keeps written and iterated chunks in order, records the
+   status line and headers, and closes the wrapped body once.
+
 .. autoclass:: HeaderDict
    :members:
 
@@ -228,4 +235,3 @@ Misc utilities
 .. autofunction:: load
 
 .. autofunction:: load_app
-   

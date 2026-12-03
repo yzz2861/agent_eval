@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import bottle
+import wsgiref.util
 from .tools import ServerTestBase, api
 from bottle import response
 
@@ -94,6 +95,51 @@ class TestAppMounting(ServerTestBase):
             return 'WSGI ' + environ['PATH_INFO']
         self.app.mount('/test', app)
         self.assertHeader('Content-Type', 'test/test', '/test/')
+
+    def test_mount_wsgi_legacy_write_order_and_close(self):
+        events = []
+
+        class CloseableBody:
+            def __init__(self, iterator):
+                self.iterator = iterator
+
+            def __iter__(self):
+                return self.iterator
+
+            def close(self):
+                events.append('close')
+                self.iterator.close()
+
+        def app(environ, start_response):
+            def body():
+                write = start_response('200 OK', [('X-Legacy', 'yes')])
+                yield b'first'
+                write(b'second')
+                yield b'third'
+
+            return CloseableBody(body())
+
+        self.app.mount('/legacy', app)
+        environ = {}
+        wsgiref.util.setup_testing_defaults(environ)
+        environ['PATH_INFO'] = '/legacy'
+        result = {}
+
+        def start_response(status, headers, exc_info=None):
+            result['status'] = status
+            result['headers'] = headers
+
+        response = self.app(environ, start_response)
+        try:
+            chunks = list(response)
+        finally:
+            bottle._try_close(response)
+            bottle._try_close(response)
+
+        self.assertEqual('200 OK', result['status'])
+        self.assertIn(('X-Legacy', 'yes'), result['headers'])
+        self.assertEqual([b'first', b'second', b'third'], chunks)
+        self.assertEqual(['close'], events)
 
     def test_mount_json_bug(self):
         @self.subapp.route('/json')

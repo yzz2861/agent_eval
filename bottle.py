@@ -685,20 +685,12 @@ class Bottle:
         def mountpoint_wrapper():
             try:
                 request.path_shift(path_depth)
+                output = WSGIOutput.adapt(app, request.environ)
                 rs = HTTPResponse([])
-
-                def start_response(status, headerlist, exc_info=None):
-                    if exc_info:
-                        _raise(*exc_info)
-                    status = _wsgi_recode(status)
-                    headerlist = [(k, _wsgi_recode(v)) for (k, v) in headerlist]
-                    rs.status = status
-                    for name, value in headerlist:
-                        rs.add_header(name, value)
-                    return rs.body.append
-
-                body = app(request.environ, start_response)
-                rs.body = itertools.chain(rs.body, body) if rs.body else body
+                rs.status = output.status
+                for name, value in output.headers:
+                    rs.add_header(name, value)
+                rs.body = output
                 return rs
             finally:
                 request.path_shift(-path_depth)
@@ -2550,6 +2542,123 @@ def _try_close(obj):
             obj.close()
     except Exception:
         pass
+
+
+class WSGIOutput:
+    """ Adapter for legacy WSGI applications that mix write() and iteration.
+
+        The application writes to the callable returned by :meth:`start_response`
+        and may also return an iterable.  This adapter captures both, keeps their
+        original order, and exposes the status line, response headers and the
+        underlying body for inspection.  Iteration is lazy; :meth:`prepare`
+        pulls the first item (if any) so that a start_response call made from a
+        generator is known before the response is handed to the server.
+
+        :param body: The iterable returned by the WSGI application.  It may be
+                     assigned after construction.
+    """
+
+    default_status = '200 OK'
+
+    def __init__(self, body=None):
+        self.body = body
+        self.status = self.default_status
+        self.headers = []
+        self.closed = False
+        self._write_buffer = []
+        self._output_buffer = []
+        self._body_iter = None
+        self._exhausted = False
+        self._prepared = False
+
+    @classmethod
+    def adapt(cls, app, environ):
+        """ Call a legacy WSGI app and prepare its mixed output for iteration. """
+        output = cls()
+        try:
+            output.body = app(environ, output.start_response)
+            output.prepare()
+        except (KeyboardInterrupt, SystemExit, MemoryError):
+            output.close()
+            raise
+        except Exception:
+            output.close()
+            raise
+        return output
+
+    def start_response(self, status, headerlist, exc_info=None):
+        """ Capture the inner application's response metadata and writer. """
+        if exc_info:
+            _raise(*exc_info)
+        self.status = _wsgi_recode(status)
+        self.headers = [(_wsgi_recode(k), _wsgi_recode(v))
+                        for (k, v) in headerlist]
+        return self.write
+
+    def write(self, data):
+        """ Queue a chunk written through the legacy WSGI write callable. """
+        self._write_buffer.append(data)
+
+    def _next_body(self):
+        if self._body_iter is None:
+            body = self.body
+            if body is None:
+                self._exhausted = True
+                return _UNSET
+            if isinstance(body, (str, bytes, bytearray)):
+                body = (body,)
+            elif hasattr(body, 'read') and (hasattr(body, 'close') or
+                                            not hasattr(body, '__iter__')):
+                body = WSGIFileWrapper(body)
+            self._body_iter = iter(body)
+        if self._exhausted:
+            return _UNSET
+        try:
+            return next(self._body_iter)
+        except StopIteration:
+            self._exhausted = True
+            return _UNSET
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._output_buffer:
+            return self._output_buffer.pop(0)
+        while True:
+            if self._write_buffer:
+                return self._write_buffer.pop(0)
+            chunk = self._next_body()
+            if chunk is _UNSET:
+                if self._write_buffer:
+                    return self._write_buffer.pop(0)
+                raise StopIteration
+            if self._write_buffer:
+                self._output_buffer.extend(self._write_buffer)
+                del self._write_buffer[:]
+                self._output_buffer.append(chunk)
+                return self._output_buffer.pop(0)
+            return chunk
+
+    def prepare(self):
+        """ Pull the first item to make late start_response metadata available. """
+        if self._prepared:
+            return self
+        try:
+            first = self.__next__()
+        except StopIteration:
+            first = _UNSET
+        if first is not _UNSET:
+            self._output_buffer.insert(0, first)
+        self._prepared = True
+        return self
+
+    def close(self):
+        """ Close the wrapped body exactly once. """
+        if self.closed:
+            return
+        self.closed = True
+        _try_close(self.body)
 
 
 class ResourceManager:
