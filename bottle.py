@@ -985,8 +985,12 @@ class Bottle:
         """ Try to convert the parameter into something WSGI compatible and set
             correct HTTP headers when possible.
             Support: False, bytes/bytearray, str, dict, HTTPResponse, HTTPError,
-            file-like, iterable of bytes/bytearray or str instances.
+            TemplateResponse, file-like, iterable of bytes/bytearray or str
+            instances.
         """
+
+        if isinstance(out, TemplateResponse):
+            out = out.render(response)
 
         # Empty output is done here
         if not out:
@@ -3953,6 +3957,25 @@ class TemplateError(BottleException):
     pass
 
 
+class TemplateResponse:
+    """ A template and its variables, rendered during response casting.
+
+    Subclasses may return any response type supported by :meth:`Bottle._cast`,
+    including iterables that produce their content in multiple stages.
+    """
+
+    def __init__(self, template_name, variables=None, **defaults):
+        self.template_name = template_name
+        self.variables = variables or {}
+        self.defaults = defaults
+
+    def render(self, response):
+        variables = self.defaults.copy()
+        variables.update(self.variables)
+        variables.setdefault('response', response)
+        return template(self.template_name, **variables)
+
+
 class BaseTemplate:
     """ Base class and minimal API for template adapters """
     extensions = ['tpl', 'html', 'thtml', 'stpl']
@@ -4403,7 +4426,7 @@ cheetah_template = functools.partial(template,
 jinja2_template = functools.partial(template, template_adapter=Jinja2Template)
 
 
-def view(tpl_name, **defaults):
+def view(tpl_name, defer=False, **defaults):
     """ Decorator: renders a template for a handler.
         The handler can control its behavior like that:
 
@@ -4412,6 +4435,9 @@ def view(tpl_name, **defaults):
             process the template, but return the handler result as is.
             This includes returning a HTTPResponse(dict) to get,
             for instance, JSON with autojson or other castfilters.
+          - set ``defer`` to ``True`` to return a :class:`TemplateResponse`
+            instead of rendering immediately. The application renders it after
+            plugins and response callbacks have set the final status and headers.
     """
 
     def decorator(func):
@@ -4422,8 +4448,12 @@ def view(tpl_name, **defaults):
             if isinstance(result, (dict, DictMixin)):
                 tplvars = defaults.copy()
                 tplvars.update(result)
+                if defer:
+                    return TemplateResponse(tpl_name, tplvars)
                 return template(tpl_name, **tplvars)
             elif result is None:
+                if defer:
+                    return TemplateResponse(tpl_name, defaults.copy())
                 return template(tpl_name, **defaults)
             return result
 

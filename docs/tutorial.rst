@@ -705,6 +705,11 @@ The :func:`view` decorator allows you to return a dictionary with the template v
     def hello(name='World'):
         return dict(name=name)
 
+Return a :class:`TemplateResponse` or use ``@view(..., defer=True)`` to delay
+rendering until Bottle casts the route result. The template is then rendered
+after plugins and request hooks have set the final response status and headers,
+and receives the current :data:`response` as a template variable.
+
 .. rubric:: Syntax
 
 The template syntax is a very thin layer around the Python language. Its main purpose is to ensure correct indentation of blocks, so you can format your template without worrying about indentation. Follow the link for a full syntax description: :doc:`stpl`
@@ -803,4 +808,3 @@ Glossary
    source directory
       The directory which, including its subdirectories, contains all
       source files for one Sphinx project.
-

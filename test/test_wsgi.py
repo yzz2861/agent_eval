@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 from __future__ import with_statement
 import bottle
+import wsgiref.util
 from .tools import ServerTestBase, chdir
-from bottle import tob, touni, HTTPResponse
+from bottle import tob, touni, HTTPResponse, TemplateResponse
+from bottle import response as bottle_response
 
 class TestWsgi(ServerTestBase):
     ''' Tests for WSGI functionality, routing and output casting (decorators) '''
@@ -451,10 +453,26 @@ class TestRouteDecorator(ServerTestBase):
         self.assertEqual(rv, test)
 
 
-
-
 class TestDecorators(ServerTestBase):
     ''' Tests Decorators '''
+
+    def request_with_start_response_count(self, path):
+        start_response_count = 0
+        environ = {}
+
+        def start_response(status, headers, exc_info=None):
+            nonlocal start_response_count
+            start_response_count += 1
+
+        wsgiref.util.setup_testing_defaults(environ)
+        environ['REQUEST_METHOD'] = 'GET'
+        environ['PATH_INFO'] = path
+        environ['QUERY_STRING'] = ''
+        result = self.app(environ, start_response)
+        body = b''.join(result)
+        if hasattr(result, 'close'):
+            result.close()
+        return body, start_response_count
 
     def test_view(self):
         """ WSGI: Test view-decorator (should override autojson) """
@@ -476,6 +494,106 @@ class TestDecorators(ServerTestBase):
         self.assertInBody('The cake is a lie!', '/tpl')
         self.assertInBody('401 Unauthorized', '/tpl')
         self.assertStatus(401, '/tpl')
+
+    def test_deferred_template_renders_after_plugins(self):
+        class StatusPlugin(object):
+            api = 2
+            status = 200
+
+            def apply(self, callback, route):
+                def wrapper(*args, **kwargs):
+                    try:
+                        return callback(*args, **kwargs)
+                    finally:
+                        bottle_response.status = self.status
+                return wrapper
+
+        plugin = self.app.install(StatusPlugin())
+
+        @bottle.route('/preview')
+        def preview():
+            return TemplateResponse('status {{response.status_code}}')
+
+        @bottle.route('/deferred-view')
+        @bottle.view('status {{response.status_code}}', defer=True)
+        def deferred_view():
+            return {}
+
+        plugin.status = 200
+        self.assertBody('status 200', '/preview')
+        self.assertBody('status 200', '/deferred-view')
+
+        plugin.status = 422
+        self.assertBody('status 422', '/preview')
+        self.assertBody('status 422', '/deferred-view')
+        self.assertStatus(422, '/preview')
+        self.assertStatus(422, '/deferred-view')
+
+    def test_deferred_view_returns_renderable_value(self):
+        @bottle.view('status {{response.status_code}}', defer=True)
+        def deferred_view():
+            return {}
+
+        result = deferred_view()
+        self.assertIsInstance(result, TemplateResponse)
+        rendered = result.render(bottle.BaseResponse(status=422))
+        self.assertEqual('status 422', rendered)
+
+    def test_deferred_template_generator_submits_headers_once(self):
+        class TwoStageTemplateResponse(TemplateResponse):
+            def render(self, response):
+                yield 'status %d' % response.status_code
+                yield ' rendered'
+
+        class HeaderPlugin(object):
+            api = 2
+
+            def apply(self, callback, route):
+                def wrapper(*args, **kwargs):
+                    try:
+                        return callback(*args, **kwargs)
+                    finally:
+                        bottle_response.set_header('X-Rendered', 'late')
+                return wrapper
+
+        self.app.install(HeaderPlugin())
+
+        @bottle.route('/preview')
+        def preview():
+            return TwoStageTemplateResponse('unused')
+
+        body, count = self.request_with_start_response_count('/preview')
+        self.assertEqual(b'status 200 rendered', body)
+        self.assertEqual(1, count)
+        self.assertHeader('X-Rendered', 'late', '/preview')
+
+        class Status422Plugin(object):
+            api = 2
+
+            def apply(self, callback, route):
+                def wrapper(*args, **kwargs):
+                    try:
+                        return callback(*args, **kwargs)
+                    finally:
+                        bottle_response.status = 422
+                return wrapper
+
+        self.app.install(Status422Plugin())
+        body, count = self.request_with_start_response_count('/preview')
+        self.assertEqual(b'status 422 rendered', body)
+        self.assertEqual(1, count)
+
+    def test_deferred_template_with_http_response_status(self):
+        class StatusTemplateResponse(TemplateResponse):
+            def render(self, response):
+                return 'status %d' % response.status_code
+
+        @bottle.route('/preview')
+        def preview():
+            return HTTPResponse(StatusTemplateResponse('unused'), 422)
+
+        self.assertBody('status 422', '/preview')
+        self.assertStatus(422, '/preview')
 
     def test_truncate_body(self):
         """ WSGI: Some HTTP status codes must not be used with a response-body """
