@@ -158,3 +158,35 @@ app = Starlette(debug=True, routes=[WebSocketRoute("/ws", websocket_endpoint)])
 ```
 
 <!-- Test the above with `npx wscat -c ws://localhost:8000/ws -s Authorization -s token` -->
+
+### Migrating an established connection
+
+Use `WebSocketMigration` when two application handlers need to share one already-accepted ASGI WebSocket
+without performing a browser handshake again. The adapter keeps a single ASGI receiver, and only the current
+owner is allowed to receive or send. A compatibility callback runs before ownership changes; returning `False`
+rejects the migration and leaves the current handler in control.
+
+Each frame in the audit records its monotonic sequence, direction, owner at receive time, final delivery handler,
+and migration generation. Frames received while a migration is being negotiated remain ordered and are delivered
+to the preview handler after rejection or to the target handler after acceptance.
+
+```python
+from starlette.websocket_migration import WebSocketMigration
+
+
+async def live_is_compatible(websocket):
+    return websocket.headers.get("x-stream-mode") == "observer"
+
+
+async def app(scope, receive, send):
+    async with WebSocketMigration(scope, receive, send, ["preview", "live"]).start() as migration:
+        preview = migration.websocket("preview")
+        live = migration.websocket("live")
+
+        message = await preview.receive_event()
+        if await migration.migrate("live", live_is_compatible):
+            await live.send_text(f"migrated: {message.message['text']}")
+```
+
+`WebSocketMigrationError` is raised when a handler that no longer owns the connection tries to receive, send,
+or accept it again.
