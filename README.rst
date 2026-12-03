@@ -395,6 +395,53 @@ You can override this with the ``precision_in_seconds`` parameter::
     >>> croniter.match("0 0 * * *", datetime(2019, 1, 14, 0, 0, 59, 0), precision_in_seconds=1)
     False
 
+Explaining why a date matches
+=============================
+
+``croniter.match`` answers whether a time point matches; ``croniter.explain``
+answers which fields made it match. Call ``croniter(...).explain(datetime)``
+on an existing time point, or use the class-level
+``croniter.explain_match(expression, datetime, day_or=...)`` convenience. The
+returned ``MatchExplanation`` (also exported as ``croniter.MatchExplanation``)
+holds one ``FieldMatch`` per cron column with ``matched``, ``kind``,
+human-readable ``detail`` and structured ``facts``, plus the effective
+combination ``mode`` (``day_or_union``, ``day_and`` or ``fields_and``), the
+two day branches under ``day_or=True`` and ``to_dict()`` / ``render()`` views.
+
+The verdicts are built from the same expanded expression model and the same
+calendar rules as iteration -- the ``L`` last-day check,
+``N#K`` / ``lN`` nth-or-last weekday candidates and the ``W`` nearest-weekday
+mapping -- and the day combination mirrors the ``day_or`` split in
+``_calc_next``, including the fact that the ``#`` and ``W`` carriers stay
+attached to their branch. The call is read-only and does not move the
+iterator's current position::
+
+    >>> from datetime import datetime
+    >>> from croniter import croniter
+    >>> explanation = croniter.explain_match("0 9 L * 5", datetime(2026, 7, 31, 9, 0))
+    >>> explanation.matches
+    True
+    >>> explanation.mode
+    'day_or_union'
+    >>> explanation.field("day_of_month").kind
+    'last_day'
+    >>> explanation.field("day_of_month").facts["last_day_of_month"]
+    31
+    >>> explanation.field("day_of_week").matched
+    True
+    >>> and_mode = croniter.explain_match("0 9 L * 5", datetime(2026, 8, 31, 9, 0), day_or=False)
+    >>> and_mode.matches
+    False
+    >>> and_mode.field("day_of_week").matched
+    False
+
+A runnable end-to-end scenario -- a month-end alert combining the ``L``
+last-day condition with a Friday / nth-Friday condition, a date that hits both
+branches (2026-07-31, a Friday and the last day of July and its 5th Friday),
+and nearby dates satisfying only one branch after switching ``day_or`` off
+-- is in ``examples/match_reasons_demo.py``; the captured Chinese report and
+its iterator parity checks are in ``examples/match_reasons_demo_output.txt``.
+
 Testing if a crontab matches in datetime range
 ==============================================
 Test for a match_range with (>=2.0.3)::

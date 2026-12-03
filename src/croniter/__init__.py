@@ -1,8 +1,10 @@
 from . import croniter as cron_m
 from .croniter import (
     DAY_FIELD,
+    FieldMatch,
     HOUR_FIELD,
     MINUTE_FIELD,
+    MatchExplanation,
     MONTH_FIELD,
     OVERFLOW32B_MODE,
     SECOND_FIELD,
@@ -16,13 +18,16 @@ from .croniter import (
     CroniterUnsupportedSyntaxError,
     croniter,
     croniter_range,
+    explain_match,
     datetime_to_timestamp,
 )
 
 __all__ = [
     "DAY_FIELD",
+    "FieldMatch",
     "HOUR_FIELD",
     "MINUTE_FIELD",
+    "MatchExplanation",
     "MONTH_FIELD",
     "OVERFLOW32B_MODE",
     "SECOND_FIELD",
@@ -37,5 +42,6 @@ __all__ = [
     "cron_m",
     "croniter",
     "croniter_range",
+    "explain_match",
     "datetime_to_timestamp",
 ]

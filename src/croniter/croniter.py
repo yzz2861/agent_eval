@@ -11,6 +11,7 @@ import struct
 import sys
 import traceback as _traceback
 from time import time
+from dataclasses import dataclass, field as dataclass_field
 from typing import Any, Literal, Optional, Union
 
 from dateutil.relativedelta import relativedelta
@@ -93,6 +94,38 @@ DOW_FIELD = 4
 SECOND_FIELD = 5
 YEAR_FIELD = 6
 
+FIELD_NAMES: dict[int, str] = {
+    MINUTE_FIELD: "minute",
+    HOUR_FIELD: "hour",
+    DAY_FIELD: "day_of_month",
+    MONTH_FIELD: "month",
+    DOW_FIELD: "day_of_week",
+    SECOND_FIELD: "second",
+    YEAR_FIELD: "year",
+}
+
+# cron's day-of-week numbering is Sunday=0 .. Saturday=6 (see DOW_ALPHAS / LOWMAP).
+WEEKDAY_NAMES = (
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+)
+
+# ``calendar.weekday`` numbering is Monday=0 .. Sunday=6.
+CALENDAR_WEEKDAY_NAMES = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+
 UNIX_FIELDS = (MINUTE_FIELD, HOUR_FIELD, DAY_FIELD, MONTH_FIELD, DOW_FIELD)
 SECOND_FIELDS = (MINUTE_FIELD, HOUR_FIELD, DAY_FIELD, MONTH_FIELD, DOW_FIELD, SECOND_FIELD)
 YEAR_FIELDS = (
@@ -161,6 +194,13 @@ def _last_day_of_month(year: int, month: int) -> int:
     if month == 2 and _is_leap(year):
         last_day += 1
     return last_day
+
+
+def _ordinal_suffix(value: int) -> str:
+    """Return the English ordinal suffix for a small positive integer."""
+    if 11 <= value % 100 <= 13:
+        return "th"
+    return {1: "st", 2: "nd", 3: "rd"}.get(value % 10, "th")
 
 
 def _is_successor(
@@ -271,6 +311,99 @@ class CroniterNotAlphaError(CroniterBadCronError):
     """Cron syntax contains an invalid day or month abbreviation"""
 
 
+@dataclass
+class FieldMatch:
+    """Field-level verdict for one cron column at a queried time point.
+
+    ``matched`` is the same zero-diff judgment the corresponding ``proc_*``
+    closure in :meth:`croniter._calc` makes when the iterator converges on a
+    time point: the queried component is one of the values (or special rule)
+    the expanded field names.
+    """
+
+    field: str
+    index: int
+    expression: str
+    matched: bool
+    kind: str
+    detail: str
+    expected: Any = None
+    actual: Any = None
+    facts: dict[str, Any] = dataclass_field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "field": self.field,
+            "index": self.index,
+            "expression": self.expression,
+            "matched": self.matched,
+            "kind": self.kind,
+            "detail": self.detail,
+            "expected": self.expected,
+            "actual": self.actual,
+            "facts": self.facts,
+        }
+
+
+@dataclass
+class MatchExplanation:
+    """Why (or why not) an existing time point is named by a cron expression.
+
+    The per-field verdicts are built from the croniter's parsed model and the
+    calendar helpers used by iteration; ``mode`` and ``day_branches`` describe
+    the day-of-month/day-of-week combination with the same ``day_or`` split
+    :meth:`croniter._calc_next` performs while iterating.
+    """
+
+    expression: str
+    at: datetime.datetime
+    day_or: bool
+    matches: bool
+    mode: str
+    fields: list[FieldMatch]
+    parsed_expression: str = ""
+    day_branches: Optional[list[dict[str, Any]]] = None
+    summary: str = ""
+
+    def field(self, name: str) -> Optional[FieldMatch]:
+        """Return the verdict for a field name such as ``"day_of_month"``."""
+        for item in self.fields:
+            if item.field == name:
+                return item
+        return None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "expression": self.expression,
+            "parsed_expression": self.parsed_expression,
+            "at": self.at.isoformat(),
+            "day_or": self.day_or,
+            "matches": self.matches,
+            "mode": self.mode,
+            "summary": self.summary,
+            "fields": [item.to_dict() for item in self.fields],
+            "day_branches": self.day_branches,
+        }
+
+    def render(self) -> str:
+        """Render a compact, human-readable field report."""
+        weekday = WEEKDAY_NAMES[self.at.isoweekday() % 7]
+        lines = [
+            f"cron: {self.expression}",
+            f"at:   {self.at:%Y-%m-%d %H:%M:%S} ({weekday})",
+            f"day_or={self.day_or} mode={self.mode} => {'MATCH' if self.matches else 'NO MATCH'}",
+        ]
+        for item in self.fields:
+            tag = "[match]    " if item.matched else "[no-match] "
+            lines.append(f"  {tag} {item.field:<15} {item.expression!r:<10} {item.detail}")
+        for branch in self.day_branches or []:
+            verdict = "MATCH" if branch["matched"] else "no"
+            lines.append(f"  branch {branch['name']:<14} {verdict:<5} {branch['rule']}")
+        if self.summary:
+            lines.append(self.summary)
+        return "\n".join(lines)
+
+
 class croniter:
     MONTHS_IN_YEAR = 12
 
@@ -310,6 +443,7 @@ class croniter:
         expand_from_start_time: bool = False,
     ) -> None:
         self._ret_type = ret_type
+        self.expr_format = expr_format
         self._day_or = day_or
         self._implement_cron_bug = implement_cron_bug
         self.second_at_beginning = bool(second_at_beginning)
@@ -1480,6 +1614,475 @@ class croniter:
             precision_in_seconds = 1 if len(cron.expanded) > UNIX_CRON_LEN else 60
         duration_in_second = (to_datetime - from_datetime).total_seconds() + precision_in_seconds
         return (max(tdp, tdt) - min(tdp, tdt)).total_seconds() < duration_in_second
+
+    @classmethod
+    def explain_match(
+        cls,
+        cron_expression: str,
+        test_time: Union[datetime.datetime, float, int],
+        day_or: bool = True,
+        second_at_beginning: bool = False,
+        implement_cron_bug: bool = False,
+        hash_id: Optional[Union[bytes, str]] = None,
+        **kwargs: Any,
+    ) -> MatchExplanation:
+        """Build a croniter for ``cron_expression`` and explain ``test_time``.
+
+        Class-level convenience wrapper around :meth:`croniter.explain`. The
+        matching options (notably ``day_or``) are forwarded to the constructor
+        so the explanation uses the same configuration as normal iteration.
+        """
+        if isinstance(test_time, datetime.datetime):
+            start_time: Optional[Union[datetime.datetime, float]] = test_time
+        elif isinstance(test_time, (int, float)) and not isinstance(test_time, bool):
+            start_time = float(test_time)
+        else:
+            start_time = None
+        cron = cls(
+            cron_expression,
+            start_time=start_time,
+            ret_type=datetime.datetime,
+            day_or=day_or,
+            second_at_beginning=second_at_beginning,
+            implement_cron_bug=implement_cron_bug,
+            hash_id=hash_id,
+            **kwargs,
+        )
+        return cron.explain(test_time)
+
+    def explain(self, test_time: Union[datetime.datetime, float, int]) -> MatchExplanation:
+        """Return field-level match reasons for an existing time point.
+
+        Inspects one concrete datetime and reports, for every cron column,
+        whether the point satisfies that field and why -- including ``L``
+        last-day-of-month, ``N#K`` / ``lN`` nth (or last) weekday and the
+        ``W`` nearest-weekday rule, under both ``day_or`` settings.
+
+        The combination mirrors the iterator itself: with ``day_or=True`` and
+        both day columns restricted, the day-of-month/day-of-week halves are
+        evaluated like the two split searches in :meth:`_calc_next` (the
+        ``#`` and ``W`` carriers stay attached to their side exactly as during
+        iteration); otherwise every field is conjunctive, matching
+        :meth:`_calc`. The call is read-only and does not move ``self.cur``.
+        """
+        if isinstance(test_time, datetime.datetime):
+            at = test_time
+        elif isinstance(test_time, (int, float)) and not isinstance(test_time, bool):
+            at = self.timestamp_to_datetime(test_time)
+        else:
+            raise TypeError(
+                "test_time must be a datetime.datetime or a UNIX timestamp, "
+                f"not {type(test_time).__name__}"
+            )
+
+        fields = [self._explain_field(index, at) for index in range(len(self.expanded))]
+        dom = fields[DAY_FIELD]
+        dow = fields[DOW_FIELD]
+        other_matched = all(
+            item.matched for item in fields if item.index not in (DAY_FIELD, DOW_FIELD)
+        )
+
+        both_day_restricted = (
+            self.expanded[DAY_FIELD][0] != "*" and self.expanded[DOW_FIELD][0] != "*"
+        )
+        cron_bug_intersection = self._implement_cron_bug and (
+            re_star.match(self.expressions[DAY_FIELD])
+            or re_star.match(self.expressions[DOW_FIELD])
+        )
+        union_split = self._day_or and both_day_restricted and not cron_bug_intersection
+
+        day_branches: Optional[list[dict[str, Any]]] = None
+        if union_split:
+            mode = "day_or_union"
+            has_nth_weekday = bool(self.nth_weekday_of_month)
+            has_nearest_weekday = bool(self.nearest_weekday)
+            # Mirror the two ``_calc`` calls in ``_calc_next``. Blanking the
+            # expanded DOW/DAY list does not remove ``#`` / ``W``: those live
+            # in nth_weekday_of_month / self.nearest_weekday and keep firing
+            # inside their branch (the semantics test_issue_k33 pins down).
+            dom_branch_day = dom.matched and (dow.matched if has_nth_weekday else True)
+            dow_branch_day = (dom.matched if has_nearest_weekday else True) and dow.matched
+            day_branches = [
+                {
+                    "name": "day_of_month",
+                    "rule": "day-of-month half with the day-of-week column wildcarded",
+                    "day_matched": dom_branch_day,
+                    "matched": other_matched and dom_branch_day,
+                    "carriers": {
+                        "nth_weekday": has_nth_weekday,
+                        "nearest_weekday": has_nearest_weekday,
+                    },
+                    "fields": ["day_of_month"] + (["day_of_week"] if has_nth_weekday else []),
+                },
+                {
+                    "name": "day_of_week",
+                    "rule": "day-of-week half with the day-of-month column wildcarded",
+                    "day_matched": dow_branch_day,
+                    "matched": other_matched and dow_branch_day,
+                    "carriers": {
+                        "nth_weekday": has_nth_weekday,
+                        "nearest_weekday": has_nearest_weekday,
+                    },
+                    "fields": ["day_of_week"] + (["day_of_month"] if has_nearest_weekday else []),
+                },
+            ]
+            day_matched = dom_branch_day or dow_branch_day
+        elif cron_bug_intersection and self._day_or:
+            mode = "cron_bug_intersection"
+            day_matched = dom.matched and dow.matched
+        elif both_day_restricted and not self._day_or:
+            mode = "day_and"
+            day_matched = dom.matched and dow.matched
+        else:
+            mode = "fields_and"
+            day_matched = dom.matched and dow.matched
+
+        matches = other_matched and day_matched
+        summary = self._build_explanation_summary(at, matches, mode, fields, day_branches)
+        return MatchExplanation(
+            expression=self.expr_format,
+            parsed_expression=" ".join(self.expressions),
+            at=at,
+            day_or=self._day_or,
+            matches=matches,
+            mode=mode,
+            fields=fields,
+            day_branches=day_branches,
+            summary=summary,
+        )
+
+    @staticmethod
+    def _build_explanation_summary(
+        at: datetime.datetime,
+        matches: bool,
+        mode: str,
+        fields: list[FieldMatch],
+        day_branches: Optional[list[dict[str, Any]]],
+    ) -> str:
+        stamp = f"{at:%Y-%m-%d %H:%M}"
+        if matches and mode == "day_or_union":
+            hitting = [branch["name"] for branch in day_branches or [] if branch["matched"]]
+            return (
+                f"{stamp} is a fire time: the time fields match and the day "
+                f"field OR union ({mode}) is satisfied by branch(es): {', '.join(hitting)}."
+            )
+        if matches:
+            return f"{stamp} is a fire time: every cron field matches ({mode})."
+        failing = [item.field for item in fields if not item.matched]
+        if mode == "day_or_union":
+            branch_state = "; ".join(
+                f"{branch['name']} branch {'matches' if branch['matched'] else 'does not match'}"
+                for branch in day_branches or []
+            )
+            return (
+                f"{stamp} is not a fire time under mode {mode}; failing field(s): "
+                f"{', '.join(failing) or 'none'}. {branch_state}."
+            )
+        return (
+            f"{stamp} is not a fire time under mode {mode}; "
+            f"failing field(s): {', '.join(failing)}."
+        )
+
+    def _explain_field(self, index: int, at: datetime.datetime) -> FieldMatch:
+        name = FIELD_NAMES.get(index, f"field_{index}")
+        raw = self.expressions[index] if index < len(self.expressions) else ""
+        if index == DAY_FIELD:
+            return self._explain_day_of_month(at, raw)
+        if index == DOW_FIELD:
+            return self._explain_day_of_week(at, raw)
+
+        values = self.expanded[index]
+        actual = {
+            MINUTE_FIELD: at.minute,
+            HOUR_FIELD: at.hour,
+            MONTH_FIELD: at.month,
+            SECOND_FIELD: at.second,
+            YEAR_FIELD: at.year,
+        }.get(index)
+
+        if "*" in values:
+            return FieldMatch(
+                name,
+                index,
+                raw,
+                True,
+                "wildcard",
+                f"The {name} column is '*' ({raw!r}): every {name} value is accepted.",
+                expected=list(values),
+                actual=actual,
+            )
+        allowed = [value for value in values if isinstance(value, int)]
+        matched = actual in allowed
+        if matched:
+            detail = f"{name}={actual} is one of the allowed values {allowed}."
+        else:
+            detail = f"{name}={actual} is not among the allowed values {allowed}."
+        return FieldMatch(
+            name,
+            index,
+            raw,
+            matched,
+            "value",
+            detail,
+            expected=allowed,
+            actual=actual,
+        )
+
+    def _explain_day_of_month(self, at: datetime.datetime, raw: str) -> FieldMatch:
+        name = FIELD_NAMES[DAY_FIELD]
+        point_weekday = CALENDAR_WEEKDAY_NAMES[calendar.weekday(at.year, at.month, at.day)]
+
+        if self.nearest_weekday:
+            specs = []
+            matched = False
+            for target_day in sorted(self.nearest_weekday):
+                candidate = self._get_nearest_weekday(at.year, at.month, target_day)
+                candidate_weekday = WEEKDAY_NAMES[
+                    (calendar.weekday(at.year, at.month, candidate) + 1) % 7
+                ]
+                hit = candidate == at.day
+                matched = matched or hit
+                specs.append(
+                    {
+                        "target_day": target_day,
+                        "candidate_day": candidate,
+                        "candidate_weekday": candidate_weekday,
+                        "hit": hit,
+                    }
+                )
+            hit_spec = next((spec for spec in specs if spec["hit"]), specs[0])
+            if matched:
+                detail = (
+                    f"{at:%Y-%m-%d} is {point_weekday} day {at.day}; the 'W' rule for day "
+                    f"{hit_spec['target_day']} in {at.year}-{at.month:02d} resolves to day "
+                    f"{hit_spec['candidate_day']} ({hit_spec['candidate_weekday']}), "
+                    f"which is this point."
+                )
+            else:
+                detail = (
+                    f"The 'W' rule for day {hit_spec['target_day']} in "
+                    f"{at.year}-{at.month:02d} resolves to day {hit_spec['candidate_day']} "
+                    f"({hit_spec['candidate_weekday']}), but the queried point is "
+                    f"{point_weekday} day {at.day}."
+                )
+            return FieldMatch(
+                name,
+                DAY_FIELD,
+                raw,
+                matched,
+                "nearest_weekday",
+                detail,
+                expected=sorted(self.nearest_weekday),
+                actual=at.day,
+                facts={"rules": specs},
+            )
+
+        values = self.expanded[DAY_FIELD]
+        if "*" in values:
+            return FieldMatch(
+                name,
+                DAY_FIELD,
+                raw,
+                True,
+                "wildcard",
+                "The day-of-month column is '*': every day of the month is accepted.",
+                expected=list(values),
+                actual=at.day,
+            )
+
+        last_day = _last_day_of_month(at.year, at.month)
+        has_last_token = "l" in values
+        concrete_days = [value for value in values if isinstance(value, int)]
+        last_day_hit = has_last_token and at.day == last_day
+        concrete_hit = at.day in concrete_days
+        matched = last_day_hit or concrete_hit
+        facts = {
+            "last_day_of_month": last_day,
+            "has_last_day_token": has_last_token,
+            "concrete_days": concrete_days,
+        }
+
+        if last_day_hit:
+            detail = (
+                f"{at:%Y-%m-%d} is {point_weekday} day {at.day}, the last day of "
+                f"{at.year}-{at.month:02d} (the month has {last_day} days); the 'L' "
+                f"last-day token matches."
+            )
+            if concrete_hit:
+                detail += f" Day {at.day} is also an explicit value in {concrete_days}."
+        elif has_last_token:
+            last_weekday = CALENDAR_WEEKDAY_NAMES[calendar.weekday(at.year, at.month, last_day)]
+            detail = (
+                f"The 'L' token names the last day of {at.year}-{at.month:02d}, which is "
+                f"day {last_day} ({last_weekday}); the queried point is {point_weekday} "
+                f"day {at.day}."
+            )
+            if concrete_days:
+                detail += f" The explicit day values {concrete_days} do not contain {at.day}."
+        elif concrete_hit:
+            detail = f"Day {at.day} is in the allowed day-of-month values {concrete_days}."
+        else:
+            detail = f"Day {at.day} is not in the allowed day-of-month values {concrete_days}."
+
+        return FieldMatch(
+            name,
+            DAY_FIELD,
+            raw,
+            matched,
+            "last_day" if has_last_token else "value",
+            detail,
+            expected=list(values),
+            actual=at.day,
+            facts=facts,
+        )
+
+    def _explain_day_of_week(self, at: datetime.datetime, raw: str) -> FieldMatch:
+        name = FIELD_NAMES[DOW_FIELD]
+        cron_weekday = at.isoweekday() % 7
+        point_name = WEEKDAY_NAMES[cron_weekday]
+
+        if self.nth_weekday_of_month:
+            nth_map = {weekday: set(nths) for weekday, nths in self.nth_weekday_of_month.items()}
+            if "*" in nth_map:
+                wildcard_nths = nth_map.pop("*")
+                for weekday in range(7):
+                    nth_map.setdefault(weekday, set()).update(wildcard_nths)
+
+            specs = []
+            matched = False
+            for weekday in sorted(nth_map):
+                occurrences = self._get_nth_weekday_of_month(at.year, at.month, weekday)
+                ordered_nths = sorted(
+                    nth_map[weekday],
+                    key=lambda value: (isinstance(value, str), str(value)),
+                )
+                for nth in ordered_nths:
+                    if nth == "l":
+                        candidate = occurrences[-1]
+                        position = len(occurrences)
+                        nth_label = "last"
+                    elif len(occurrences) < nth:
+                        candidate = None
+                        position = None
+                        nth_label = f"{nth}{_ordinal_suffix(nth)}"
+                    else:
+                        candidate = occurrences[nth - 1]
+                        position = nth
+                        nth_label = f"{nth}{_ordinal_suffix(nth)}"
+                    hit = candidate == at.day
+                    matched = matched or hit
+                    specs.append(
+                        {
+                            "weekday": weekday,
+                            "weekday_name": WEEKDAY_NAMES[weekday],
+                            "nth": nth,
+                            "nth_label": nth_label,
+                            "position": position,
+                            "occurrences": list(occurrences),
+                            "candidate_day": candidate,
+                            "hit": hit,
+                        }
+                    )
+
+            hit_spec = next((spec for spec in specs if spec["hit"]), None)
+            if hit_spec is not None:
+                detail = (
+                    f"{at:%Y-%m-%d} is {point_name} day {at.day}; it is the "
+                    f"{hit_spec['nth_label']} {hit_spec['weekday_name']} of "
+                    f"{at.year}-{at.month:02d} (occurrences: {hit_spec['occurrences']}), "
+                    f"matching the '{raw}' rule."
+                )
+            else:
+                informative = specs[0]
+                actual_position = None
+                if at.day in informative["occurrences"]:
+                    actual_position = informative["occurrences"].index(at.day) + 1
+                actual_ordinal = (
+                    f"{actual_position}{_ordinal_suffix(actual_position)}"
+                    if actual_position is not None
+                    else None
+                )
+                if informative["candidate_day"] is None:
+                    detail = (
+                        f"{at.year}-{at.month:02d} has only "
+                        f"{len(informative['occurrences'])} {informative['weekday_name']}s "
+                        f"{informative['occurrences']}; the requested "
+                        f"{informative['nth_label']} {informative['weekday_name']} does not "
+                        f"exist, so '{raw}' cannot match {point_name} day {at.day}."
+                    )
+                else:
+                    detail = (
+                        f"For '{raw}', the {informative['nth_label']} "
+                        f"{informative['weekday_name']} of {at.year}-{at.month:02d} is day "
+                        f"{informative['candidate_day']} (occurrences: "
+                        f"{informative['occurrences']}); the queried point is {point_name} "
+                        f"day {at.day}."
+                    )
+                if actual_ordinal is not None and actual_position != informative["position"]:
+                    detail += (
+                        f" The queried day {at.day} is the {actual_ordinal} "
+                        f"{informative['weekday_name']} of the month."
+                    )
+            expected = {str(weekday): sorted(nths, key=str) for weekday, nths in nth_map.items()}
+            return FieldMatch(
+                name,
+                DOW_FIELD,
+                raw,
+                matched,
+                "nth_weekday",
+                detail,
+                expected=expected,
+                actual=cron_weekday,
+                facts={"cron_weekday": cron_weekday, "specs": specs},
+            )
+
+        values = self.expanded[DOW_FIELD]
+        if "*" in values:
+            return FieldMatch(
+                name,
+                DOW_FIELD,
+                raw,
+                True,
+                "wildcard",
+                "The day-of-week column is '*': every weekday is accepted.",
+                expected=list(values),
+                actual=cron_weekday,
+            )
+
+        allowed = [value for value in values if isinstance(value, int)]
+        matched = cron_weekday in allowed
+        allowed_names = [WEEKDAY_NAMES[value] for value in allowed if 0 <= value <= 6]
+        if matched:
+            detail = (
+                f"{at:%Y-%m-%d} is {point_name} (cron value {cron_weekday}, Sunday=0), "
+                f"which is in the allowed weekdays {allowed} ({', '.join(allowed_names)})."
+            )
+        else:
+            detail = (
+                f"{at:%Y-%m-%d} is {point_name} (cron value {cron_weekday}, Sunday=0); "
+                f"the allowed weekdays are {allowed} ({', '.join(allowed_names)})."
+            )
+        return FieldMatch(
+            name,
+            DOW_FIELD,
+            raw,
+            matched,
+            "value",
+            detail,
+            expected=allowed,
+            actual=cron_weekday,
+            facts={"cron_weekday": cron_weekday, "weekday_name": point_name},
+        )
+
+
+def explain_match(
+    cron_expression: str,
+    test_time: Union[datetime.datetime, float, int],
+    day_or: bool = True,
+    **kwargs: Any,
+) -> MatchExplanation:
+    """Module-level convenience wrapper for :meth:`croniter.explain_match`."""
+    return croniter.explain_match(cron_expression, test_time, day_or=day_or, **kwargs)
 
 
 def croniter_range(
