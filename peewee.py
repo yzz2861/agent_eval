@@ -9412,7 +9412,173 @@ def _relate(query, parent_query, pairs, strategy):
 
 
 def prefetch_add_subquery(sq, subqueries, prefetch_type):
+    fixed_queries, _ = _prefetch_plan(sq, subqueries, prefetch_type)
+    return fixed_queries
+
+
+_PrefetchLink = collections.namedtuple('_PrefetchLink', (
+    'parent_index', 'pairs', 'base_query'))
+
+_PREFETCH_PARAM_BUDGET_KEYS = frozenset((
+    'max_params', 'max_param', 'param_budget', 'parameter_budget', 'budget',
+    'max_parameters', 'max_param_count', 'param_limit', 'parameter_limit',
+    'max_variables', 'param_max', 'limit',
+))
+_PREFETCH_CHUNK_KEYS = frozenset((
+    'chunk_size', 'chunksize', 'chunk', 'batch_size', 'key_chunk_size',
+    'chunk_keys',
+))
+
+
+class _PrefetchBudget(collections.namedtuple('_PrefetchBudget',
+                                             ('limit', 'key_mode'))):
+    pass
+
+
+def _pop_prefetch_budget(kwargs):
+    found = []
+    for key in list(kwargs):
+        lkey = key.lower()
+        is_param = lkey in _PREFETCH_PARAM_BUDGET_KEYS or (
+            'budget' in lkey or 'max_param' in lkey or
+            'param_limit' in lkey or 'parameter_limit' in lkey or
+            'max_variable' in lkey)
+        is_chunk = lkey in _PREFETCH_CHUNK_KEYS or (
+            'chunk' in lkey or 'batch' in lkey)
+        if is_param:
+            found.append((key, kwargs.pop(key), False))
+        elif is_chunk:
+            found.append((key, kwargs.pop(key), True))
+    if not found:
+        return None
+    distinct = {(value, key_mode) for _, value, key_mode in found}
+    if len(distinct) > 1:
+        details = ', '.join('%s=%r' % (key, value)
+                            for key, value, _ in found)
+        raise ValueError('Conflicting prefetch budget arguments: %s' % details)
+    key, value, key_mode = found[0]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError('%s must be a positive integer, got %r'
+                         % (key, value))
+    return _PrefetchBudget(value, key_mode)
+
+
+def _prefetch_parent_keys(pairs, parent_rows):
+    pair_keys = []
+    for _, parent_field in pairs:
+        keys, seen = [], set()
+        for parent in parent_rows:
+            try:
+                raw = parent.__data__[parent_field.name]
+            except (AttributeError, KeyError):
+                continue
+            if raw is None:
+                continue
+            try:
+                key = parent_field.python_value(raw)
+            except Exception:
+                key = raw
+            try:
+                if key in seen:
+                    continue
+                seen.add(key)
+            except TypeError:
+                marker = repr(key)
+                if marker in seen:
+                    continue
+                seen.add(marker)
+            keys.append(key)
+        pair_keys.append(keys)
+    return pair_keys
+
+
+def _prefetch_chunk_key_size(link, pair_keys, budget):
+    active = [keys for keys in pair_keys if keys]
+    if not active:
+        return None
+    if budget.key_mode:
+        return max(1, budget.limit)
+    num_pairs = len(active)
+    probe_predicates = []
+    for (child_field, _), keys in zip(link.pairs, pair_keys):
+        if keys:
+            probe_predicates.append(child_field << keys[:1])
+    probe_query = link.base_query.where(reduce(operator.or_,
+                                               probe_predicates))
+    try:
+        _, params = probe_query.sql()
+        overhead = max(0, len(params) - num_pairs)
+    except Exception:
+        overhead = 0
+    return max(1, (budget.limit - overhead) // num_pairs)
+
+
+def _dedupe_model_rows(model, rows):
+    primary_keys = model._meta.get_primary_keys()
+    unique_rows, seen = [], set()
+    for row in rows:
+        if primary_keys:
+            identity = tuple(row.__data__.get(pk.name) for pk in primary_keys)
+        else:
+            identity = ('__id__', id(row))
+        try:
+            duplicate = identity in seen
+        except TypeError:
+            identity = ('__repr__', repr(identity))
+            duplicate = identity in seen
+        if duplicate:
+            continue
+        seen.add(identity)
+        unique_rows.append(row)
+    return unique_rows
+
+
+def _load_prefetch_chunks(link, parent_rows, budget):
+    pair_keys = _prefetch_parent_keys(link.pairs, parent_rows)
+    if not any(pair_keys):
+        return []
+    key_size = _prefetch_chunk_key_size(link, pair_keys, budget)
+    chunk_count = max((len(keys) + key_size - 1) // key_size
+                      for keys in pair_keys)
+    children = []
+    for chunk_index in range(chunk_count):
+        predicates = []
+        for (child_field, _), keys in zip(link.pairs, pair_keys):
+            part = keys[chunk_index * key_size:(chunk_index + 1) * key_size]
+            if part:
+                predicates.append(child_field << part)
+        if not predicates:
+            continue
+        chunk_query = link.base_query.where(reduce(operator.or_, predicates))
+        children.extend(list(chunk_query))
+    return children
+
+
+def _prefetch_chunked(sq, fixed_queries, links, budget):
+    root_pq = fixed_queries[0]
+    parents = list(sq)
+    rows_by_pq = {id(root_pq): parents}
+    deps = {pq.model: {} for pq in fixed_queries}
+
+    for pq, link in zip(fixed_queries[1:], links[1:]):
+        parent_pq = fixed_queries[link.parent_index]
+        parent_rows = rows_by_pq[id(parent_pq)]
+        children = _load_prefetch_chunks(link, parent_rows, budget)
+        children = _dedupe_model_rows(pq.model, children)
+        rows_by_pq[id(pq)] = children
+
+        id_map = deps[pq.model]
+        for child in children:
+            pq.store_instance(child, id_map)
+        for parent in parent_rows:
+            pq.populate_instance(parent, id_map)
+
+    return parents
+
+
+def _prefetch_plan(sq, subqueries, prefetch_type):
     fixed_queries = [PrefetchQuery(sq)]
+    links = [None]
     for i, subquery in enumerate(subqueries):
         if isinstance(subquery, tuple):
             subquery, target_model = subquery
@@ -9422,6 +9588,7 @@ def prefetch_add_subquery(sq, subqueries, prefetch_type):
            isinstance(subquery, ModelAlias):
             subquery = subquery.select()
         subquery_model = subquery.model
+        parent_index = None
         for j in reversed(range(i + 1)):
             fks = backrefs = None
             fixed = fixed_queries[j]
@@ -9437,6 +9604,7 @@ def prefetch_add_subquery(sq, subqueries, prefetch_type):
                 backrefs = subquery_model._meta.model_backrefs.get(last_model)
             if (fks or backrefs) and ((target_model is last_obj) or
                                       (target_model is None)):
+                parent_index = j
                 break
 
         else:
@@ -9446,23 +9614,35 @@ def prefetch_add_subquery(sq, subqueries, prefetch_type):
 
         dest = (target_model,) if target_model else None
 
+        base_query = subquery
         if fks:
-            subquery = _relate(subquery, last_query, list(zip(fks, pks)),
-                               prefetch_type)
+            pairs = list(zip(fks, pks))
+            subquery = _relate(subquery, last_query, pairs, prefetch_type)
             fixed_queries.append(PrefetchQuery(subquery, fks, False, dest))
         elif backrefs:
             pairs = [(getattr(subquery_model, backref.rel_field.name),
                       getattr(last_obj, backref.name)) for backref in backrefs]
             subquery = _relate(subquery, last_query, pairs, prefetch_type)
             fixed_queries.append(PrefetchQuery(subquery, backrefs, True, dest))
+        links.append(_PrefetchLink(parent_index, pairs, base_query))
 
-    return fixed_queries
+    return fixed_queries, links
 
 
 def prefetch(sq, *subqueries, **kwargs):
+    """Eagerly load related rows for ``sq`` and attach them to parents.
+
+    Relation queries normally correlate through the parent query as a
+    subquery.  Pass ``max_params`` (or ``param_budget`` / ``chunk_size``)
+    with a positive integer to materialize parent link keys and load each
+    relation in parameter-bounded chunks.  Parent order and child identity
+    are preserved across chunks, overlapping multi-key links are
+    de-duplicated, and a relation with no parent keys issues no SQL.
+    """
     if not subqueries:
         return sq
     prefetch_type = kwargs.pop('prefetch_type', PREFETCH_TYPE.WHERE)
+    budget = _pop_prefetch_budget(kwargs)
     if kwargs:
         raise ValueError('Unrecognized arguments: %s' % kwargs)
     if prefetch_type == PREFETCH_TYPE.MATERIALIZE:
@@ -9472,7 +9652,10 @@ def prefetch(sq, *subqueries, **kwargs):
     elif prefetch_type not in PREFETCH_TYPE.values():
         raise ValueError('prefetch_type must be a PREFETCH_TYPE value.')
 
-    fixed_queries = prefetch_add_subquery(sq, subqueries, prefetch_type)
+    fixed_queries, links = _prefetch_plan(sq, subqueries, prefetch_type)
+    if budget is not None:
+        return _prefetch_chunked(sq, fixed_queries, links, budget)
+
     deps = {}
     rel_map = {}
     for pq in reversed(fixed_queries):

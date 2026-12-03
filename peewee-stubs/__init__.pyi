@@ -2004,7 +2004,14 @@ class BaseModelSelect(_ModelQueryHelper):
     def except_(self, rhs) -> ModelCompoundSelectQuery: ...
     __sub__ = except_
     def __iter__(self): ...
-    def prefetch(self, *subqueries, prefetch_type: int = ...): ...
+    def prefetch(
+        self,
+        *subqueries,
+        prefetch_type: int = ...,
+        max_params: int | None = ...,
+        param_budget: int | None = ...,
+        chunk_size: int | None = ...,
+    ): ...
     def with_related(
         self, *loads: Load | ForeignKeyField[Any] | BackrefAccessor
     ) -> Self: ...
@@ -2122,7 +2129,14 @@ class PrefetchQuery(_PrefetchQuery):
     def populate_instance(self, instance, id_map) -> None: ...
     def store_instance(self, instance, id_map) -> None: ...
 
-def prefetch(sq, *subqueries, prefetch_type: int = ...): ...
+def prefetch(
+    sq,
+    *subqueries,
+    prefetch_type: int = ...,
+    max_params: int | None = ...,
+    param_budget: int | None = ...,
+    chunk_size: int | None = ...,
+): ...
 
 class Load(Node):
     def __init__(

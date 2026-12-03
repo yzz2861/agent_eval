@@ -1277,6 +1277,33 @@ The filter on ``Tweet`` applies only to the prefetched tweets, it does not
 affect which users are returned. ``prefetch`` accepts the ``WHERE`` and ``JOIN``
 strategies through its ``prefetch_type`` keyword (see :ref:`prefetch-strategy`).
 
+Parameter budgets and chunked loading
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a relationship is prefetched for a very large parent set, the correlated
+key list can exceed the database's bind-parameter limit (for example SQLite's
+``SQLITE_MAX_VARIABLE_NUMBER``). Pass ``max_params`` with a positive integer to
+give ``prefetch`` a per-statement parameter budget: the parent link keys are
+materialized from the already-fetched parents and each relationship is loaded
+in several bounded ``IN`` chunks instead of one correlated subquery.
+
+.. code-block:: python
+
+   # Each schedule query binds at most ~max_params parameters; with a low
+   # budget one driver/schedule relationship spans multiple SQL statements.
+   drivers = prefetch(
+       Driver.select().order_by(Driver.id),
+       Schedule.select().order_by(Schedule.id),
+       max_params=500,
+   )
+
+Chunking is internal to the relationship load: the returned parents keep the
+outer query's order, each parent's related list keeps the child query's order,
+and the same child row is never represented by duplicate instances. A relation
+whose parent set is empty issues no extra queries. ``param_budget`` and
+``chunk_size`` (a literal number of parent keys per chunk) are accepted as
+alternative spellings.
+
 Choosing between joins and eager loading
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
