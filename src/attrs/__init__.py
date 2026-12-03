@@ -4,9 +4,13 @@ from attr import (
     NOTHING,
     Attribute,
     AttrsInstance,
+    CompareResult,
     Converter,
     Factory,
+    FieldComparison,
+    FieldComparisonStatus,
     NothingType,
+    SkipReason,
     _make_getattr,
     assoc,
     cmp_using,
@@ -22,6 +26,7 @@ from attr import (
     resolve_types,
     validate,
 )
+from attr import compare as compare
 from attr._make import ClassProps
 from attr._next_gen import asdict, astuple, inspect
 
@@ -33,15 +38,20 @@ __all__ = [
     "Attribute",
     "AttrsInstance",
     "ClassProps",
+    "CompareResult",
     "Converter",
     "Factory",
+    "FieldComparison",
+    "FieldComparisonStatus",
     "NothingType",
+    "SkipReason",
     "__version__",
     "__version_info__",
     "asdict",
     "assoc",
     "astuple",
     "cmp_using",
+    "compare",
     "converters",
     "define",
     "evolve",

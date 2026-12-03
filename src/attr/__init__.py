@@ -11,6 +11,15 @@ from typing import Callable, Literal, Protocol
 
 from . import exceptions, setters
 from ._cmp import cmp_using
+from ._compare import (
+    CompareResult,
+    FieldComparison,
+    FieldComparisonStatus,
+    SkipReason,
+)
+from ._compare import (
+    compare as compare,
+)
 from ._config import get_run_validators, set_run_validators
 from ._funcs import asdict, assoc, astuple, has, resolve_types
 from ._make import (
@@ -46,9 +55,13 @@ __all__ = [
     "NOTHING",
     "Attribute",
     "AttrsInstance",
+    "CompareResult",
     "Converter",
     "Factory",
+    "FieldComparison",
+    "FieldComparisonStatus",
     "NothingType",
+    "SkipReason",
     "asdict",
     "assoc",
     "astuple",
@@ -57,6 +70,7 @@ __all__ = [
     "attributes",
     "attrs",
     "cmp_using",
+    "compare",
     "converters",
     "define",
     "evolve",

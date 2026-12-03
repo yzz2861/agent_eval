@@ -132,6 +132,10 @@ Helpers
 
 .. currentmodule:: attr
 
+.. function:: compare
+
+   Same as `attrs.compare`.
+
 .. function:: cmp_using
 
    Same as `attrs.cmp_using`.

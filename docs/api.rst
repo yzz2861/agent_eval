@@ -140,6 +140,8 @@ Helpers
 
 .. currentmodule:: attrs
 
+.. autofunction:: attrs.compare
+
 .. autofunction:: attrs.cmp_using
 
 .. autofunction:: attrs.fields

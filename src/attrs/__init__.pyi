@@ -17,7 +17,12 @@ from attr import __version_info__ as __version_info__
 from attr import assoc as assoc
 from attr import Attribute as Attribute
 from attr import AttrsInstance as AttrsInstance
+from attr import CompareResult as CompareResult
+from attr import FieldComparison as FieldComparison
+from attr import FieldComparisonStatus as FieldComparisonStatus
+from attr import SkipReason as SkipReason
 from attr import cmp_using as cmp_using
+from attr import compare as compare
 from attr import converters as converters
 from attr import Converter as Converter
 from attr import evolve as evolve

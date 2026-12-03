@@ -14,6 +14,43 @@ For order, *attrs* will:
 - if so, create a tuple of all field values for each instance,
 - and finally perform the desired comparison operation on those tuples.
 
+## Structured Comparison
+
+Use {func}`attrs.compare` when you need to show why two instances differ,
+for example in a review screen.
+It uses each field's *eq* definition and returns one result per field instead
+of comparing converted dictionaries.
+Fields with *eq=False*, and fields that only exist on one of the two classes,
+are reported as skipped and do not affect business equality.
+
+```{doctest}
+>>> from attrs import compare, field, frozen
+>>> @frozen
+... class Base:
+...     name: str
+...     internal: str = field(eq=False)
+
+>>> @frozen
+... class Version2(Base):
+...     new_field: str = "default"
+
+>>> result = compare(
+...     Base("Alice", "old"),
+...     Version2("Alice", "new", "changed"),
+... )
+>>> result.equal
+True
+>>> [(field.name, field.status.value) for field in result.skipped]
+[('internal', 'skipped'), ('new_field', 'skipped')]
+```
+
+If reading a field, applying an equality key, or evaluating equality raises,
+the field is reported as unavailable with the original exception.
+Unavailable fields are also excluded from `CompareResult.differences`, so UI
+code only marks fields that are known to change business equality.
+Inspect `CompareResult.unavailable` separately when the UI also needs to show
+that the comparison could not be completed for a field.
+
 (custom-comparison)=
 
 ## Customization
