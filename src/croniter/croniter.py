@@ -1481,6 +1481,25 @@ class croniter:
         duration_in_second = (to_datetime - from_datetime).total_seconds() + precision_in_seconds
         return (max(tdp, tdt) - min(tdp, tdt)).total_seconds() < duration_in_second
 
+    @classmethod
+    def translate_to_timezone(
+        cls,
+        cron_expression,
+        source_timezone,
+        window_start,
+        window_end,
+        target_timezone=None,
+    ):
+        from .timezone_conversion import translate_cron_timezone
+
+        return translate_cron_timezone(
+            cron_expression,
+            source_timezone,
+            window_start,
+            window_end,
+            target_timezone,
+        )
+
 
 def croniter_range(
     start,

@@ -18,6 +18,11 @@ from .croniter import (
     croniter_range,
     datetime_to_timestamp,
 )
+from .timezone_conversion import (
+    CronRuleSegment,
+    CronTimezoneTranslation,
+    translate_cron_timezone,
+)
 
 __all__ = [
     "DAY_FIELD",
@@ -37,5 +42,8 @@ __all__ = [
     "cron_m",
     "croniter",
     "croniter_range",
+    "CronRuleSegment",
+    "CronTimezoneTranslation",
     "datetime_to_timestamp",
+    "translate_cron_timezone",
 ]

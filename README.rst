@@ -256,6 +256,40 @@ Example using python built in module::
     >>> local_date = datetime(2017, 3, 26, tzinfo=timezone.utc)
     >>> val = croniter('0 0 * * *', local_date).get_next(datetime)
 
+Translating local cron rules to UTC
+====================================
+
+``translate_cron_timezone`` translates a local cron schedule into the UTC rules
+that reproduce the same trigger instants inside a finite window. It deliberately
+accepts only a small, explicit five-field subset:
+
+- fixed-minute, fixed-hour daily rules, such as ``30 1 * * *``
+- fixed-minute, fixed-hour monthly nth weekday rules, such as ``0 9 * * mon#1``
+
+Single-year windows return five-field rules. Multi-year windows return the
+supported seven-field form with an explicit year so the generated year-bounded
+rules cannot fire in years outside the requested window.
+
+When DST changes the UTC hour, or a timezone shift changes the target weekday
+ordinal, no single rule can describe the whole window. The result then exposes
+the first two conflicting target dates and bounded rules for each segment::
+
+    >>> from croniter import translate_cron_timezone
+    >>> from zoneinfo import ZoneInfo
+    >>> start = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    >>> end = datetime(2024, 4, 30, 23, 59, tzinfo=timezone.utc)
+    >>> result = translate_cron_timezone(
+    ...     "30 1 * * *", ZoneInfo("America/New_York"), start, end
+    ... )
+    >>> result.requires_segmentation
+    True
+    >>> result.conflicting_dates[0].isoformat()
+    '2024-03-10T06:30:00+00:00'
+    >>> result.conflicting_dates[1].isoformat()
+    '2024-03-11T05:30:00+00:00'
+    >>> result.segments[0].expressions
+    ('30 6 1-31 1 *', '30 6 1-29 2 *', '30 6 1-10 3 *')
+
 About second repeats
 =====================
 Croniter is able to do second repetition crontabs form and by default seconds are the 6th field::
