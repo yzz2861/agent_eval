@@ -17,7 +17,7 @@ from typing import Any, Callable, Literal, Optional, Union
 from warnings import warn
 
 from .context import contextmanager
-from .cursor import Cursor
+from .cursor import Cursor, RowFactory, _UNSET
 
 __all__ = ["connect", "Connection", "Cursor"]
 
@@ -215,13 +215,18 @@ class Connection:
 
     @contextmanager
     async def execute(
-        self, sql: str, parameters: Optional[Iterable[Any]] = None
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        row_factory: RowFactory = _UNSET,
     ) -> Cursor:
-        """Helper to create a cursor and execute the given query."""
+        """Create a cursor and execute the query with an optional row factory."""
         if parameters is None:
             parameters = []
-        cursor = await self._execute(self._conn.execute, sql, parameters)
-        return Cursor(self, cursor)
+        sqlite_cursor = await self._execute(self._conn.cursor)
+        cursor = Cursor(self, sqlite_cursor)
+        return await cursor.execute(sql, parameters, row_factory=row_factory)
 
     @contextmanager
     async def execute_insert(

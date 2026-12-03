@@ -9,6 +9,9 @@ v0.22.1
 
 Bug fix release
 
+- Add per-cursor ``row_factory`` overrides to ``execute()`` while keeping row
+  factory changes isolated to the fetch operation that uses them
+
 NOTE: Starting with `v0.22.0`, the `aiosqlite.Connection` object no longer
 inherits from `threading.Thread`. If not using aiosqlite as a context manager,
 clients must `await connection.close()` or call `connection.stop()` to ensure

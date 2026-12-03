@@ -271,6 +271,133 @@ class SmokeTest(IsolatedAsyncioTestCase):
             rows = await cursor.fetchall()
             self.assertEqual(rows, [(10,), (24,), (16,)])
 
+    async def test_cursor_row_factory_override(self):
+        class NamedRow:
+            def __init__(self, cursor, row):
+                self.name = cursor.description[0][0]
+                self.value = row[0]
+
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("create table row_factory_override (value integer)")
+            await db.execute(
+                "insert into row_factory_override values (?), (?)", [1, 2]
+            )
+
+            mapped_cursor = await db.execute(
+                "select value from row_factory_override", row_factory=NamedRow
+            )
+            tuple_cursor = await db.execute("select value from row_factory_override")
+
+            mapped_rows = await mapped_cursor.fetchall()
+            tuple_rows = await tuple_cursor.fetchall()
+
+            self.assertEqual(
+                [(row.name, row.value) for row in mapped_rows],
+                [("value", 1), ("value", 2)],
+            )
+            self.assertEqual(tuple_rows, [(1,), (2,)])
+            self.assertIsNone(db.row_factory)
+            self.assertIsNone(mapped_cursor._cursor.row_factory)
+
+    async def test_cursor_row_factory_property_isolation(self):
+        async with aiosqlite.connect(":memory:") as db:
+            db.row_factory = aiosqlite.Row
+            await db.execute("create table cursor_properties (value integer)")
+            await db.execute("insert into cursor_properties values (1), (2)")
+
+            mapped_cursor = await db.execute("select value from cursor_properties")
+            tuple_cursor = await db.execute(
+                "select value from cursor_properties", row_factory=None
+            )
+            plain_cursor = await db.execute("select value from cursor_properties")
+            mapped_cursor.row_factory = aiosqlite.Row
+            plain_cursor.row_factory = None
+
+            mapped_rows = await mapped_cursor.fetchall()
+            tuple_rows = await tuple_cursor.fetchall()
+            plain_rows = await plain_cursor.fetchall()
+
+            self.assertIsInstance(mapped_rows[0], aiosqlite.Row)
+            self.assertEqual(tuple_rows, [(1,), (2,)])
+            self.assertEqual(plain_rows, [(1,), (2,)])
+            self.assertIsNone(tuple_cursor.row_factory)
+            self.assertIsNone(plain_cursor.row_factory)
+            self.assertEqual(tuple_cursor._cursor.row_factory, aiosqlite.Row)
+            self.assertEqual(plain_cursor._cursor.row_factory, aiosqlite.Row)
+
+    async def test_row_factory_failure_is_isolated_between_concurrent_cursors(self):
+        class FailingRow:
+            def __init__(self, cursor, row):
+                if row[0] == 2:
+                    raise RuntimeError("row factory failed")
+                self.value = row[0]
+
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("create table concurrent_rows (value integer)")
+            await db.execute(
+                "insert into concurrent_rows values (?), (?), (?)", [1, 2, 3]
+            )
+
+            failing_cursor = await db.execute(
+                "select value from concurrent_rows", row_factory=FailingRow
+            )
+            tuple_cursor = await db.execute("select value from concurrent_rows")
+
+            async def fetch_with_failing_factory():
+                rows = []
+                async for row in failing_cursor:
+                    rows.append(row)
+                return rows
+
+            async def fetch_tuples():
+                return await tuple_cursor.fetchall()
+
+            results = await asyncio.gather(
+                fetch_with_failing_factory(),
+                fetch_tuples(),
+                return_exceptions=True,
+            )
+
+            self.assertIsInstance(results[0], RuntimeError)
+            self.assertEqual(results[1], [(1,), (2,), (3,)])
+            self.assertIsNone(failing_cursor._cursor.row_factory)
+            self.assertIsNone(tuple_cursor._cursor.row_factory)
+
+    async def test_row_factory_override_failure_recovery_for_each_fetch_method(self):
+        class FailingRow:
+            def __init__(self, cursor, row):
+                if row[0] == 2:
+                    raise RuntimeError("row factory failed")
+                self.value = row[0]
+
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("create table fetch_rows (value integer)")
+            await db.execute(
+                "insert into fetch_rows values (?), (?), (?)", [1, 2, 3]
+            )
+
+            fetchone_cursor = await db.execute(
+                "select value from fetch_rows", row_factory=FailingRow
+            )
+            self.assertEqual((await fetchone_cursor.fetchone()).value, 1)
+            with self.assertRaisesRegex(RuntimeError, "row factory failed"):
+                await fetchone_cursor.fetchone()
+            self.assertIsNone(fetchone_cursor._cursor.row_factory)
+
+            fetchmany_cursor = await db.execute(
+                "select value from fetch_rows", row_factory=FailingRow
+            )
+            with self.assertRaisesRegex(RuntimeError, "row factory failed"):
+                await fetchmany_cursor.fetchmany(2)
+            self.assertIsNone(fetchmany_cursor._cursor.row_factory)
+
+            fetchall_cursor = await db.execute(
+                "select value from fetch_rows", row_factory=FailingRow
+            )
+            with self.assertRaisesRegex(RuntimeError, "row factory failed"):
+                await fetchall_cursor.fetchall()
+            self.assertIsNone(fetchall_cursor._cursor.row_factory)
+
     async def test_enable_load_extension(self):
         """Assert that after enabling extension loading, they can be loaded"""
         async with aiosqlite.connect(self.db) as db:

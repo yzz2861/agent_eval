@@ -54,6 +54,18 @@ aiosqlite also replicates most of the advanced features of ``sqlite3``:
         await db.execute('INSERT INTO foo some_table')
         assert db.total_changes > 0
 
+Pass ``row_factory`` to ``execute()`` to apply that factory to one cursor
+without changing other queries on the same connection:
+
+.. code-block:: python
+
+    async with aiosqlite.connect(...) as db:
+        mapped = await db.execute(
+            'SELECT * FROM some_table', row_factory=aiosqlite.Row
+        )
+        plain = await db.execute('SELECT * FROM some_table')
+        assert await plain.fetchone() == (1, 'value')
+
 
 Install
 -------
