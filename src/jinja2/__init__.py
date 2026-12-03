@@ -27,6 +27,10 @@ from .loaders import FunctionLoader as FunctionLoader
 from .loaders import ModuleLoader as ModuleLoader
 from .loaders import PackageLoader as PackageLoader
 from .loaders import PrefixLoader as PrefixLoader
+from .package import build_package as build_package
+from .package import check_package as check_package
+from .package import load_package as load_package
+from .package import PackageMismatchError as PackageMismatchError
 from .runtime import ChainableUndefined as ChainableUndefined
 from .runtime import DebugUndefined as DebugUndefined
 from .runtime import make_logging_undefined as make_logging_undefined

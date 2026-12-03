@@ -499,6 +499,55 @@ Builtin bytecode caches:
 .. autoclass:: jinja2.MemcachedBytecodeCache
 
 
+.. _template-packages:
+
+Template Packages
+-----------------
+
+.. versionadded:: 3.2
+
+Some deployments separate the machine that can read template source (for
+example a build server) from the machine that renders templates (for
+example a mail backend that should only ship verifiable artifacts).
+:func:`build_package` compiles every template of an environment into a
+single zip archive and stores a manifest inside it. The manifest records
+each template's static dependencies and a digest of its compiled module,
+as well as the environment options, undefined type, and extension
+identifiers the templates were compiled with.
+
+On the runtime machine, :func:`load_package` verifies the manifest
+against the local environment before handing back a
+:class:`~jinja2.loaders.ModuleLoader`. If the recorded configuration
+does not line up, :exc:`PackageMismatchError` names each difference::
+
+    from jinja2 import Environment, load_package, PackageMismatchError
+
+    env = Environment(trim_blocks=True, lstrip_blocks=True)
+
+    try:
+        env.loader = load_package(env, "mail-templates.zip")
+    except PackageMismatchError as e:
+        for mismatch in e.mismatches:
+            print(mismatch)
+
+Use :func:`check_package` to get the list of differences without
+raising, and :func:`~jinja2.package.read_manifest` to inspect a
+package's manifest directly.
+
+.. autofunction:: jinja2.build_package
+
+.. autofunction:: jinja2.load_package
+
+.. autofunction:: jinja2.check_package
+
+.. autofunction:: jinja2.package.read_manifest
+
+.. autoclass:: jinja2.PackageMismatchError
+    :members: mismatches
+
+.. autoclass:: jinja2.package.ManifestMismatch
+
+
 Async Support
 -------------
 

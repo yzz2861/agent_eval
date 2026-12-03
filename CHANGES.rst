@@ -5,6 +5,12 @@ Version 3.2.0
 
 Unreleased
 
+-   Add explicit packaging of precompiled templates. `build_package`
+    compiles an environment's templates into a zip archive with a
+    manifest recording template dependencies, extensions, and key
+    environment options. `load_package` verifies the manifest on the
+    target machine and raises `PackageMismatchError` describing any
+    configuration differences.
 -   Drop support for Python 3.7, 3.8, and 3.9.
 -   Update minimum MarkupSafe version to >= 3.0.
 -   Update minimum Babel version to >= 2.17.
