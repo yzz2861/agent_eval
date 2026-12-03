@@ -8,6 +8,37 @@ from .nodes import *
 from .loader import *
 from .dumper import *
 
+# Structural projection API (yaml.projection) is exposed lazily so that
+# running 'python -m yaml.projection' does not pre-import the module via
+# the package init before runpy executes it.
+_PROJECTION_EXPORTS = {
+    "ProjectionError",
+    "PathResolutionError",
+    "PathSelection",
+    "ProjectionResult",
+    "IDENTITY_SOURCE",
+    "IDENTITY_RELOADED",
+    "DUPLICATE_KEEP",
+    "DUPLICATE_LAST_WINS",
+    "DUPLICATE_FIRST_WINS",
+    "DUPLICATE_ERROR",
+    "ALIAS_GRAPH",
+    "ALIAS_INLINE",
+    "parse_business_path",
+    "resolve_path",
+    "navigate_data",
+    "project_yaml",
+    "project_file",
+    "render_projection",
+}
+
+
+def __getattr__(name):
+    if name in _PROJECTION_EXPORTS:
+        from . import projection
+        return getattr(projection, name)
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))
+
 __version__ = '7.0.0.dev0'
 try:
     from .cyaml import *
@@ -387,4 +418,3 @@ class YAMLObject(metaclass=YAMLObjectMetaclass):
         """
         return dumper.represent_yaml_object(cls.yaml_tag, data, cls,
                 flow_style=cls.yaml_flow_style)
-
