@@ -812,6 +812,281 @@ def test_subset_hook_caller(pm: PluginManager) -> None:
     assert repr(hc) == "<_SubsetHookCaller 'he_method1'>"
 
 
+def test_group_hook_caller_only_uses_selected_plugins(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec
+        def he_method1(self, arg):
+            pass
+
+    pm.add_hookspecs(Hooks)
+    calls = []
+
+    class CommonPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append(("common", arg))
+
+    class DomesticPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append(("domestic", arg))
+
+    class OverseasPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append(("overseas", arg))
+
+    class UngroupedPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append(("ungrouped", arg))
+
+    common = CommonPlugin()
+    domestic = DomesticPlugin()
+    overseas = OverseasPlugin()
+    pm.register(common, groups="common")
+    pm.register(domestic, groups="domestic")
+    pm.register(overseas, groups="overseas")
+    pm.register(UngroupedPlugin())
+
+    domestic_caller = pm.group_hook_caller("he_method1", ["common", "domestic"])
+    overseas_caller = pm.group_hook_caller("he_method1", ("common", "overseas"))
+
+    domestic_caller(arg=1)
+    assert calls == [("domestic", 1), ("common", 1)]
+
+    calls.clear()
+    overseas_caller(arg=2)
+    assert calls == [("overseas", 2), ("common", 2)]
+
+
+def test_group_hook_caller_deduplicates_shared_plugins(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec
+        def he_method1(self, arg):
+            pass
+
+    pm.add_hookspecs(Hooks)
+    calls = []
+
+    class CommonPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append("common")
+
+    common = CommonPlugin()
+    pm.register(common, groups=("common", "domestic", "common"))
+
+    assert pm.get_plugin_groups(common) == frozenset({"common", "domestic"})
+    caller = pm.group_hook_caller(
+        "he_method1",
+        ("domestic", "domestic", "common"),
+    )
+    caller(arg=1)
+
+    assert calls == ["common"]
+
+
+def test_group_hook_caller_preserves_hook_order(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec
+        def he_method1(self, arg):
+            pass
+
+    pm.add_hookspecs(Hooks)
+    calls = []
+
+    class CommonPlugin:
+        @hookimpl(tryfirst=True)
+        def he_method1(self, arg):
+            calls.append("common")
+
+    class DomesticTryLastPlugin:
+        @hookimpl(trylast=True)
+        def he_method1(self, arg):
+            calls.append("domestic-trylast")
+
+    class OverseasPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append("overseas")
+
+    pm.register(CommonPlugin(), groups="common")
+    pm.register(DomesticTryLastPlugin(), groups="domestic")
+    pm.register(OverseasPlugin(), groups="overseas")
+
+    caller = pm.group_hook_caller("he_method1", ["common", "domestic"])
+    caller(arg=1)
+
+    assert calls == ["common", "domestic-trylast"]
+
+
+def test_group_hook_caller_firstresult(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(firstresult=True)
+        def he_method1(self, arg):
+            pass
+
+    pm.add_hookspecs(Hooks)
+
+    class CommonPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            return "common"
+
+    class DomesticPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            return "domestic"
+
+    class OverseasPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            return "overseas"
+
+    pm.register(CommonPlugin(), groups="common")
+    pm.register(DomesticPlugin(), groups="domestic")
+    pm.register(OverseasPlugin(), groups="overseas")
+
+    domestic_caller = pm.group_hook_caller("he_method1", ["common", "domestic"])
+    overseas_caller = pm.group_hook_caller("he_method1", ["common", "overseas"])
+
+    assert domestic_caller(arg=1) == "domestic"
+    assert overseas_caller(arg=1) == "overseas"
+
+
+def test_group_hook_caller_snapshots_runtime_registration(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec
+        def he_method1(self, arg):
+            pass
+
+    pm.add_hookspecs(Hooks)
+    calls = []
+
+    class CommonPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append("common")
+
+    class DomesticPlugin:
+        def __init__(self, manager: PluginManager) -> None:
+            self.manager = manager
+
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append("domestic")
+            self.manager.register(LateDomesticPlugin(), groups="domestic")
+
+    class LateDomesticPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append("late-domestic")
+
+    pm.register(CommonPlugin(), groups="common")
+    pm.register(DomesticPlugin(pm), groups="domestic")
+    caller = pm.group_hook_caller("he_method1", ["common", "domestic"])
+
+    caller(arg=1)
+    assert calls == ["domestic", "common"]
+
+    calls.clear()
+    caller(arg=2)
+    assert calls == ["late-domestic", "domestic", "common"]
+
+
+def test_group_hook_caller_supports_singular_group_and_unregister(
+    pm: PluginManager,
+) -> None:
+    class Hooks:
+        @hookspec
+        def he_method1(self, arg):
+            pass
+
+    pm.add_hookspecs(Hooks)
+    calls = []
+
+    class CommonPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append("common")
+
+    class DomesticPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            calls.append("domestic")
+
+    common = CommonPlugin()
+    domestic = DomesticPlugin()
+    pm.register(common, groups="common")
+    pm.register(domestic, group="domestic")
+
+    caller = pm.group_hook_caller("he_method1", group="domestic")
+    caller(arg=1)
+    assert calls == ["domestic"]
+
+    pm.unregister(domestic)
+    calls.clear()
+    caller(arg=1)
+    assert calls == []
+    assert pm.get_plugin_groups(common) == frozenset({"common"})
+    assert pm.get_group_plugins("domestic") == frozenset()
+
+    with pytest.raises(
+        TypeError,
+        match="group and groups cannot both be specified",
+    ):
+        pm.register(CommonPlugin(), group="domestic", groups="common")
+    with pytest.raises(
+        TypeError,
+        match="group and groups cannot both be specified",
+    ):
+        pm.group_hook_caller(
+            "he_method1",
+            group="domestic",
+            groups="common",
+        )
+    with pytest.raises(TypeError, match="one of group or groups needs to be specified"):
+        pm.group_hook_caller("he_method1")
+
+
+def test_group_hook_caller_historic(pm: PluginManager) -> None:
+    class Hooks:
+        @hookspec(historic=True)
+        def he_method1(self, arg):
+            pass
+
+    pm.add_hookspecs(Hooks)
+    results = []
+
+    class CommonPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            return f"common-{arg}"
+
+    class DomesticPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            return f"domestic-{arg}"
+
+    class OverseasPlugin:
+        @hookimpl
+        def he_method1(self, arg):
+            return f"overseas-{arg}"
+
+    pm.register(CommonPlugin(), groups="common")
+    pm.register(DomesticPlugin(), groups="domestic")
+    pm.register(OverseasPlugin(), groups="overseas")
+
+    caller = pm.group_hook_caller("he_method1", ["common", "domestic"])
+    caller.call_historic(
+        kwargs={"arg": 1},
+        result_callback=results.append,
+    )
+
+    assert results == ["domestic-1", "common-1"]
+
+
 def test_subset_hook_caller_with_specname(pm: PluginManager) -> None:
     """Test that subset_hook_caller doesn't get confused by specname."""
 

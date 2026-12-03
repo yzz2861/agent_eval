@@ -320,3 +320,42 @@ class _SubsetHookCaller(HookCaller):
 
     def __repr__(self) -> str:
         return f"<_SubsetHookCaller {self.name!r}>"
+
+
+class _GroupHookCaller(HookCaller):
+    """A proxy caller which only calls implementations from selected plugins."""
+
+    __slots__ = (
+        "_get_plugins",
+        "_orig",
+    )
+
+    def __init__(
+        self,
+        orig: HookCaller,
+        get_plugins: Callable[[], AbstractSet[_Plugin]],
+    ) -> None:
+        self._orig = orig
+        self._get_plugins = get_plugins
+        self.name = orig.name  # type: ignore[misc]
+        self._hookexec = orig._hookexec  # type: ignore[misc]
+
+    @property  # type: ignore[misc]
+    def _hookimpls(self) -> list[HookImpl]:
+        plugins = self._get_plugins()
+        return [impl for impl in self._orig._hookimpls if impl.plugin in plugins]
+
+    @property
+    def spec(self) -> HookSpec | None:  # type: ignore[override]
+        return self._orig.spec
+
+    @property
+    def _call_history(self) -> _CallHistory | None:  # type: ignore[override]
+        return self._orig._call_history
+
+    def get_hookimpls(self) -> list[HookImpl]:
+        """Get the implementations currently visible to this group caller."""
+        return self._hookimpls.copy()
+
+    def __repr__(self) -> str:
+        return f"<_GroupHookCaller {self.name!r}>"

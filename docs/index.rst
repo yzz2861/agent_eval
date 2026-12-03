@@ -1028,6 +1028,27 @@ to make normal, :py:meth:`~pluggy.HookCaller.call_historic`, or
 :py:meth:`~pluggy.HookCaller.call_extra` calls as necessary.
 
 
+Calling plugin groups
+---------------------
+Plugins can be assigned to one or more groups when they are registered.
+Ask the :py:class:`~pluggy.PluginManager` for a group-specific
+:py:class:`~pluggy.HookCaller` to call only plugins in the selected groups,
+such as a regional group plus a shared common group.
+
+.. code-block:: python
+
+    pm.register(domestic_plugin, groups="domestic")
+    pm.register(common_plugin, groups="common")
+
+    hook = pm.group_hook_caller("my_hook", ["domestic", "common"])
+    hook(value=1)
+
+Each call uses the group's current members, but the implementations for that
+call are captured before the implementations run. A plugin registered by an
+implementation during a call therefore does not affect the current call; it is
+included in the next call to the same group caller. Hook ordering and
+:ref:`firstresult` behavior are applied within the selected implementations.
+
 .. _tracing:
 
 Built-in tracing

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
+from collections.abc import Set as AbstractSet
 from collections.abc import Sequence
 import inspect
 import types
@@ -16,6 +17,7 @@ import warnings
 from . import _tracing
 from ._callers import _multicall
 from ._compat import DistFacade
+from ._hooks import _GroupHookCaller
 from ._hooks import _HookImplFunction
 from ._hooks import _Namespace
 from ._hooks import _Plugin
@@ -50,6 +52,19 @@ def _warn_for_function(warning: Warning, function: Callable[..., object]) -> Non
 
 
 _ABSENT: Final = object()
+
+
+def _normalize_groups(
+    groups: str | Iterable[str],
+) -> tuple[str, ...]:
+    if isinstance(groups, str):
+        return (groups,)
+    if isinstance(groups, Iterable):
+        normalized = tuple(groups)
+        if not all(isinstance(group, str) for group in normalized):
+            raise TypeError("groups must contain strings")
+        return normalized
+    raise TypeError("groups must be a string or an iterable of strings")
 
 
 def _instance_dict(obj: object) -> dict[str, Any]:
@@ -160,6 +175,8 @@ class PluginManager:
         self.project_name: Final = project_name
         self._name2plugin: Final[dict[str, _Plugin]] = {}
         self._name2dist: Final[dict[str, importlib.metadata.Distribution]] = {}
+        self._plugin2groups: Final[dict[_Plugin, set[str]]] = {}
+        self._group2plugins: Final[dict[str, set[_Plugin]]] = {}
         #: The "hook relay", used to call a hook on all registered plugins.
         #: See :ref:`calling`.
         self.hook: Final = HookRelay()
@@ -180,12 +197,25 @@ class PluginManager:
         # enable_tracing will set its own wrapping function at self._inner_hookexec
         return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
 
-    def register(self, plugin: _Plugin, name: str | None = None) -> str | None:
+    def register(
+        self,
+        plugin: _Plugin,
+        name: str | None = None,
+        groups: str | Iterable[str] | None = None,
+        group: str | None = None,
+    ) -> str | None:
         """Register a plugin and return its name.
 
         :param name:
             The name under which to register the plugin. If not specified, a
             name is generated using :func:`get_canonical_name`.
+
+        :param groups:
+            One or more plugin groups to assign the plugin to. Group names are
+            selected when creating a group hook caller.
+
+        :param group:
+            A single plugin group. Cannot be combined with ``groups``.
 
         :returns:
             The plugin name. If the name is blocked from registering, returns
@@ -198,6 +228,14 @@ class PluginManager:
             # users are doing it, so can't error out (#749). Just ignore
             # instead.
             return None
+
+        if group is not None and groups is not None:
+            raise TypeError("group and groups cannot both be specified")
+        plugin_groups = (
+            _normalize_groups(group if groups is None else groups)
+            if group is not None or groups is not None
+            else ()
+        )
 
         plugin_name = name or self.get_canonical_name(plugin)
 
@@ -245,6 +283,10 @@ class PluginManager:
                 hookimpls.append((hook_name, hookimpl, verified))
 
         self._name2plugin[plugin_name] = plugin
+        if plugin_groups:
+            self._plugin2groups[plugin] = set(plugin_groups)
+            for group in plugin_groups:
+                self._group2plugins.setdefault(group, set()).add(plugin)
         for hook_name, hookimpl, verified in hookimpls:
             hook = getattr(self.hook, hook_name, None)
             if hook is None:
@@ -258,6 +300,14 @@ class PluginManager:
             hook._maybe_apply_history(hookimpl)
             hook._add_hookimpl(hookimpl)
         return plugin_name
+
+    def get_plugin_groups(self, plugin: _Plugin) -> frozenset[str]:
+        """Return the groups assigned to a registered plugin."""
+        return frozenset(self._plugin2groups.get(plugin, ()))
+
+    def get_group_plugins(self, group: str) -> frozenset[_Plugin]:
+        """Return the registered plugins assigned to a group."""
+        return frozenset(self._group2plugins.get(group, ()))
 
     def parse_hookimpl_opts(self, plugin: _Plugin, name: str) -> HookimplOpts | None:
         """Try to obtain a hook implementation from an item with the given name
@@ -329,6 +379,13 @@ class PluginManager:
 
         if not self.is_blocked(name):
             self._name2plugin.pop(name, None)
+            groups = self._plugin2groups.pop(plugin, set())
+            for group in groups:
+                group_plugins = self._group2plugins.get(group)
+                if group_plugins is not None:
+                    group_plugins.discard(plugin)
+                    if not group_plugins:
+                        del self._group2plugins[group]
         self._name2dist.pop(name, None)
 
         return plugin
@@ -666,6 +723,29 @@ class PluginManager:
         if not plugins_to_remove:
             return orig
         return _SubsetHookCaller(orig, plugins_to_remove)
+
+    def group_hook_caller(
+        self,
+        name: str,
+        groups: str | Iterable[str] | None = None,
+        group: str | None = None,
+    ) -> HookCaller:
+        """Return a hook caller restricted to implementations from selected groups."""
+        orig: HookCaller = getattr(self.hook, name)
+        if groups is None and group is None:
+            raise TypeError("one of group or groups needs to be specified")
+        if groups is not None and group is not None:
+            raise TypeError("group and groups cannot both be specified")
+
+        selected_groups = _normalize_groups(group if groups is None else groups)
+
+        def get_plugins() -> AbstractSet[_Plugin]:
+            plugins: set[_Plugin] = set()
+            for selected_group in selected_groups:
+                plugins.update(self._group2plugins.get(selected_group, ()))
+            return plugins
+
+        return _GroupHookCaller(orig, get_plugins)
 
 
 def _formatdef(func: Callable[..., object]) -> str:

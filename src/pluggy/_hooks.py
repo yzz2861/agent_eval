@@ -10,6 +10,7 @@ from __future__ import annotations
 from ._caller import _HookCaller
 from ._caller import _HookExec
 from ._caller import _HookRelay
+from ._caller import _GroupHookCaller
 from ._caller import _SubsetHookCaller
 from ._caller import HookCaller
 from ._caller import HookRelay
@@ -35,6 +36,7 @@ __all__ = [
     "HookimplOpts",
     "HookspecMarker",
     "HookspecOpts",
+    "_GroupHookCaller",
     "_HookCaller",
     "_HookExec",
     "_HookImplFunction",

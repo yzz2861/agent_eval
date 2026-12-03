@@ -1,0 +1,2 @@
+Add plugin groups and :meth:`PluginManager.group_hook_caller() <pluggy.PluginManager.group_hook_caller>`.
+Hooks can now be invoked with a controlled regional set of plugins while preserving hook ordering and first-result semantics.
