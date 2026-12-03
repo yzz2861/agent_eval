@@ -42,16 +42,35 @@ def parse_async(file, **kwargs):
     return _yajl2.parse_async(file, buf_size, **kwargs)
 
 @utils.coroutine
-def kvitems_basecoro(target, prefix, map_type=None, **kwargs):
+def kvitems_basecoro(target, prefix, map_type=None, fields=None, **kwargs):
+    fields = common._pop_fields(kwargs, fields)
+    map_type, fields = common._resolve_map_type_fields(map_type, fields)
+    if fields is not None:
+        return common.kvitems_fields_basecoro(target, prefix, fields, map_type=map_type)
     return _yajl2.kvitems_basecoro(target.send, prefix, map_type, **kwargs)
 
-def kvitems_gen(file, prefix, map_type=None, **kwargs):
+def kvitems_gen(file, prefix, map_type=None, fields=None, **kwargs):
+    fields = common._pop_fields(kwargs, fields)
+    map_type, fields = common._resolve_map_type_fields(map_type, fields)
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
+    if fields is not None:
+        return utils.coros2gen(
+            common.file_source(f, buf_size=buf_size),
+            *common._kvitems_pipeline(globals(), prefix, map_type, kwargs, fields)
+        )
     return _yajl2.kvitems(f, buf_size, prefix, map_type, **kwargs)
 
-def kvitems_async(file, prefix, map_type=None, **kwargs):
+def kvitems_async(file, prefix, map_type=None, fields=None, **kwargs):
+    fields = common._pop_fields(kwargs, fields)
+    map_type, fields = common._resolve_map_type_fields(map_type, fields)
     buf_size = _get_buf_size(kwargs)
+    if fields is not None:
+        from ijson import utils35
+        return utils35.async_iterable(
+            file, buf_size,
+            *common._kvitems_pipeline(globals(), prefix, map_type, kwargs, fields)
+        )
     return _yajl2.kvitems_async(file, buf_size, prefix, map_type, **kwargs)
 
 @utils.coroutine

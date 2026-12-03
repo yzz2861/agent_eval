@@ -115,6 +115,26 @@ In that case one can use the ``kvitems`` function instead:
     for name in names:
         do_something_with(name)
 
+When an object is used as a patch or delta,
+a missing key and an explicit ``null`` have different meanings,
+so callers need to know whether a field was absent or present when the
+object closed.
+Pass ``fields`` to make ``kvitems`` emit one object-close report per object
+instead of member pairs::
+
+    reports = ijson.kvitems(f, 'earth.europe.item', fields=['name'])
+    for report in reports:
+        report['missing']      # names never seen in this object
+        report['duplicate']    # names seen more than once
+        report['last_value']   # last value of each name that was seen
+        report['name']         # {'missing': True} or a field-level report
+
+An explicit ``null`` is a value: it appears in ``last_value`` and is not
+reported as missing. Only direct members of the object under the prefix are
+matched; a same-named key nested under another member does not satisfy a
+direct field subscription. Field entries may also be dotted paths relative
+to the prefix.
+
 
 Lower-level interfaces
 ----------------------

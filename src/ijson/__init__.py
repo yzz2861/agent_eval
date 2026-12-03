@@ -14,7 +14,8 @@ also two other backends using the C library yajl in ``ijson.backends`` that have
 the same API and are faster under CPython.
 '''
 from ijson.adapters import from_iter
-from ijson.common import JSONError, IncompleteJSONError, ObjectBuilder
+from ijson.common import JSONError, IncompleteJSONError, ObjectBuilder, \
+    FieldReport, Subscription, SubscriptionResult
 
 from ijson.utils import coroutine, sendable_list
 from .version import __version__
@@ -56,5 +57,20 @@ basic_parse_async = backend.basic_parse_async
 parse_async = backend.parse_async
 items_async = backend.items_async
 kvitems_async = backend.kvitems_async
+_kvitems_backend = backend
+
+
+def kvitems_fields(source, prefix, fields=None, map_type=None, **config):
+    """Like :func:`kvitems`, but returns object-close subscription results."""
+    return _kvitems_backend.kvitems(
+        source, prefix, map_type=map_type, fields=fields, **config)
+
+
+kvitems_subscriptions = kvitems_fields
+kvitems_close_results = kvitems_fields
+kvitems_subscribe = kvitems_fields
+subscriptions = kvitems_fields
+object_close_results = kvitems_fields
+
 backend_name = backend.backend_name
 backend = backend.backend

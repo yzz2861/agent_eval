@@ -40,6 +40,29 @@ def test_kvitems_array(adaptor):
     assert JSON_KVITEMS == adaptor.kvitems(ARRAY_JSON, 'item.docs.item')
 
 
+def test_kvitems_subscription_reports_duplicate_and_missing(adaptor):
+    json = b'''[
+        {"id": 1, "target": "first", "target": "last"},
+        {"id": 2, "child": {"target": "nested"}}
+    ]'''
+    results = adaptor.kvitems(json, 'item', fields=['target'])
+
+    duplicate, missing = results
+    assert duplicate['duplicate'] == ['target']
+    assert duplicate['last_value'] == {'target': 'last'}
+    assert duplicate['target'] == {'duplicate': True, 'last_value': 'last'}
+    assert missing['missing'] == ['target']
+    assert missing['target'] == {'missing': True}
+
+
+def test_kvitems_subscription_null_is_a_value(adaptor):
+    results = adaptor.kvitems(b'[{"target": null}]', 'item', fields=['target'])
+    result, = results
+    assert result['missing'] == []
+    assert result['last_value'] == {'target': None}
+    assert result['target'].present
+
+
 @pytest.mark.parametrize("test_case", [
     pytest.param(value, id=name) for name, value in EMPTY_MEMBER_TEST_CASES.items()
 ])

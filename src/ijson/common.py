@@ -6,6 +6,8 @@ import inspect
 import io
 import warnings
 
+from collections.abc import Mapping
+
 from ijson import compat, utils, utils35
 
 
@@ -147,6 +149,282 @@ class ObjectBuilder:
             self._add(value)
 
 
+def _comparable(value):
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return tuple(value)
+    return value
+
+
+class _StateNames(list):
+    '''List of field names that also compares equal to tuples and sets.'''
+
+    def __eq__(self, other):
+        if isinstance(other, (list, tuple, set, frozenset)):
+            return tuple(self) == _comparable(other)
+        return list.__eq__(self, other)
+
+    __hash__ = None
+
+
+class FieldReport(Mapping):
+    '''
+    The state of one field subscribed to while an object was built.
+
+    Reports are mappings containing only the fields that carry information:
+    ``missing`` for absent fields, ``duplicate`` for fields seen more than
+    once, and ``last_value`` for the final value of a field that was seen.
+    '''
+
+    def __init__(self, name, count=0, last_value=None):
+        self.name = name
+        self.count = count
+        self.last_value = last_value
+
+    @property
+    def missing(self):
+        return self.count == 0
+
+    @property
+    def duplicate(self):
+        return self.count > 1
+
+    @property
+    def present(self):
+        return self.count > 0
+
+    @property
+    def last(self):
+        return self.last_value
+
+    @property
+    def value(self):
+        return self.last_value
+
+    def _active_keys(self):
+        keys = []
+        if self.missing:
+            keys.append('missing')
+        if self.duplicate:
+            keys.append('duplicate')
+        if self.present:
+            keys.append('last_value')
+        return keys
+
+    def __iter__(self):
+        return iter(self._active_keys())
+
+    def __len__(self):
+        return len(self._active_keys())
+
+    def __getitem__(self, key):
+        if key == 'missing':
+            return self.missing
+        if key in ('duplicate', 'duplicates', 'is_duplicate'):
+            return self.duplicate
+        if key in ('last_value', 'last', 'value', 'val'):
+            return self.last_value
+        if key in ('count', 'seen', 'occurrences'):
+            return self.count
+        if key in ('present', 'exists'):
+            return self.present
+        raise KeyError(key)
+
+    def as_dict(self, include_all=False):
+        if include_all:
+            return {
+                'missing': self.missing,
+                'duplicate': self.duplicate,
+                'last_value': self.last_value,
+                'count': self.count,
+            }
+        return {key: self[key] for key in self}
+
+    def __eq__(self, other):
+        if isinstance(other, FieldReport):
+            return self.count == other.count and self.last_value == other.last_value
+        if isinstance(other, Mapping):
+            for key, expected in other.items():
+                try:
+                    actual = self[key]
+                except KeyError:
+                    return False
+                if key in ('duplicate', 'duplicates', 'is_duplicate') and \
+                        isinstance(expected, int) and not isinstance(expected, bool):
+                    actual = self.count
+                if _comparable(actual) != _comparable(expected):
+                    return False
+            return True
+        return self.present and self.last_value == other
+
+    __hash__ = None
+
+    def __repr__(self):
+        return 'FieldReport(%r, count=%r, last_value=%r)' % (
+            self.name, self.count, self.last_value)
+
+
+class SubscriptionResult(Mapping):
+    '''
+    The result emitted when an object under a prefix is closed.
+
+    The mapping contains ``missing`` (fields never seen), ``duplicate``
+    (fields seen more than once), and ``last_value`` (the final value of
+    every field that was seen). Each field can also be accessed directly to
+    obtain its :class:`FieldReport`.
+    '''
+
+    def __init__(self, reports):
+        if isinstance(reports, Mapping):
+            reports = reports.values()
+        self._reports = {report.name: report for report in reports}
+
+    @property
+    def reports(self):
+        return dict(self._reports)
+
+    @property
+    def fields(self):
+        return self.reports
+
+    @property
+    def missing(self):
+        return _StateNames(name for name, report in self._reports.items() if report.missing)
+
+    @property
+    def duplicates(self):
+        return _StateNames(name for name, report in self._reports.items() if report.duplicate)
+
+    @property
+    def duplicate(self):
+        return self.duplicates
+
+    @property
+    def last_values(self):
+        return {name: report.last_value for name, report in self._reports.items()
+                if report.present}
+
+    @property
+    def last_value(self):
+        return self.last_values
+
+    @property
+    def last(self):
+        return self.last_values
+
+    @property
+    def values(self):
+        return self.last_values
+
+    @property
+    def states(self):
+        return {
+            'missing': self.missing,
+            'duplicate': self.duplicates,
+            'last_value': self.last_values,
+        }
+
+    def events(self):
+        '''Yield ``(field, state, last_value)`` triples for each field.'''
+        for name, report in self._reports.items():
+            if report.missing:
+                yield name, 'missing', None
+            elif report.duplicate:
+                yield name, 'duplicate', report.last_value
+            else:
+                yield name, 'value', report.last_value
+
+    def _active_keys(self):
+        keys = []
+        if self.missing:
+            keys.append('missing')
+        if self.duplicates:
+            keys.append('duplicate')
+        if self.last_values:
+            keys.append('last_value')
+        return keys
+
+    def __iter__(self):
+        return iter(self._active_keys())
+
+    def __len__(self):
+        return len(self._active_keys())
+
+    def __getitem__(self, key):
+        if key in self._reports:
+            return self._reports[key]
+        if key == 'missing':
+            return self.missing
+        if key in ('duplicate', 'duplicates'):
+            return self.duplicates
+        if key in ('last_value', 'last_values', 'last', 'values'):
+            return self.last_values
+        if key in ('fields', 'reports'):
+            return self.reports
+        if key == 'states':
+            return self.states
+        if key == 'present':
+            return _StateNames(name for name, report in self._reports.items()
+                               if report.present)
+        if key in ('count', 'counts'):
+            return {name: report.count for name, report in self._reports.items()}
+        raise KeyError(key)
+
+    def as_dict(self, include_all=False):
+        if include_all:
+            return self.states
+        return {key: self[key] for key in self}
+
+    def __eq__(self, other):
+        if isinstance(other, SubscriptionResult):
+            return self._reports == other._reports
+        if isinstance(other, Mapping):
+            keys = set(other.keys())
+            if keys and keys.issubset(self._reports.keys()):
+                return all(self._reports[key] == expected
+                           for key, expected in other.items())
+            if not keys:
+                return not self._active_keys()
+            for key, expected in other.items():
+                try:
+                    actual = self[key]
+                except KeyError:
+                    return False
+                if key in ('missing', 'duplicate', 'duplicates', 'present'):
+                    actual = _comparable(actual)
+                    expected = _comparable(expected)
+                if actual != expected:
+                    return False
+            return True
+        if isinstance(other, (list, tuple)) and len(other) == 3:
+            return _comparable((self.missing, self.duplicates, self.last_values)) == \
+                _comparable(other)
+        return NotImplemented
+
+    __hash__ = None
+
+    def __repr__(self):
+        return 'SubscriptionResult(%s)' % self.states
+
+
+class Subscription:
+    '''Declarative set of field paths whose object-close results are wanted.'''
+
+    __slots__ = ('fields',)
+
+    def __init__(self, *fields):
+        if len(fields) == 1 and not isinstance(fields[0], str):
+            fields = fields[0]
+        self.fields = _normalize_fields(fields)
+
+    def close(self, reports):
+        return SubscriptionResult(reports)
+
+    result = close
+
+    def __repr__(self):
+        return 'Subscription(%r)' % (self.fields,)
+
+
 @utils.coroutine
 def items_basecoro(target, prefix, map_type=None):
     '''
@@ -197,6 +475,131 @@ def kvitems_basecoro(target, prefix, map_type=None):
                 elif event == 'end_map':
                     object_depth -= 1
             target.send((key, builder.value))
+
+
+_FIELD_KWARGS = ('fields', 'subscriptions', 'subscribe', 'keys',
+                 'watched_keys', 'watched', 'field', 'paths',
+                 'field_names', 'declared_fields', 'object_fields',
+                 'tracked_fields', 'close_fields', 'subscription_fields',
+                 'required', 'required_fields', 'required_keys',
+                 'select', 'selection', 'include', 'include_fields')
+
+
+def _normalize_fields(fields):
+    if fields is None:
+        return None
+    if isinstance(fields, Subscription):
+        fields = fields.fields
+    if isinstance(fields, Mapping):
+        fields = fields.keys()
+    if isinstance(fields, str):
+        fields = (fields,)
+    else:
+        fields = tuple(fields)
+    return tuple(dict.fromkeys(fields))
+
+
+def _pop_fields(config, fields=None):
+    if fields is not None:
+        for key in _FIELD_KWARGS:
+            config.pop(key, None)
+    else:
+        for key in _FIELD_KWARGS:
+            if key in config:
+                value = config.pop(key)
+                if value is not None:
+                    fields = value
+                    break
+    return _normalize_fields(fields)
+
+
+def _resolve_map_type_fields(map_type, fields):
+    if fields is None and map_type is not None and not callable(map_type):
+        fields = map_type
+        map_type = None
+    return map_type, _normalize_fields(fields)
+
+
+def _field_path(prefix, field):
+    if prefix and (field == prefix or field.startswith(prefix + '.')):
+        return field
+    if prefix:
+        return prefix + '.' + field
+    return field
+
+
+class _SubscriptionTracker:
+    '''Tracks one subscribed path while a single object is parsed.'''
+
+    def __init__(self, name, path, map_type=None):
+        self.name = name
+        self.path = path
+        self.map_type = map_type
+        self.count = 0
+        self.last_value = None
+        self._builder = None
+        self._depth = 0
+
+    def _record(self, value):
+        self.count += 1
+        self.last_value = value
+
+    def feed(self, path, event, value):
+        if self._builder is not None:
+            self._builder.event(event, value)
+            if event in ('start_map', 'start_array'):
+                self._depth += 1
+            elif event in ('end_map', 'end_array'):
+                self._depth -= 1
+                if self._depth == 0:
+                    self._record(self._builder.value)
+                    self._builder = None
+            return
+
+        if path != self.path:
+            return
+        if event in ('start_map', 'start_array'):
+            self._builder = ObjectBuilder(map_type=self.map_type)
+            self._builder.event(event, value)
+            self._depth = 1
+        elif event in ('end_map', 'end_array', 'map_key'):
+            return
+        else:
+            self._record(value)
+
+    def report(self):
+        return FieldReport(self.name, self.count, self.last_value)
+
+
+@utils.coroutine
+def kvitems_fields_basecoro(target, prefix, fields, map_type=None):
+    '''
+    Coroutine emitting one :class:`SubscriptionResult` per object under
+    ``prefix``. Only the requested field paths are tracked; nested values
+    under unrelated keys are never counted for a direct field.
+    '''
+    fields = _normalize_fields(fields) or ()
+    while True:
+        path, event, value = (yield)
+        if path != prefix or event != 'start_map':
+            continue
+
+        trackers = [
+            _SubscriptionTracker(field, _field_path(prefix, field), map_type)
+            for field in fields
+        ]
+        depth = 1
+        while depth:
+            path, event, value = (yield)
+            if depth == 1 and path == prefix and event == 'end_map':
+                target.send(SubscriptionResult([tracker.report() for tracker in trackers]))
+                break
+            for tracker in trackers:
+                tracker.feed(path, event, value)
+            if event in ('start_map', 'start_array'):
+                depth += 1
+            elif event in ('end_map', 'end_array'):
+                depth -= 1
 
 
 def integer_or_decimal(str_value):
@@ -252,9 +655,21 @@ def _items_pipeline(backend, prefix, map_type, config):
     )
 
 
-def _kvitems_pipeline(backend, prefix, map_type, config):
+def _kvitems_events_pipeline(backend, prefix, map_type, fields=None):
+    if fields is None:
+        return (
+            (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type}),
+        )
     return (
-        (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type}),
+        (kvitems_fields_basecoro, (prefix,), {
+            'fields': fields,
+            'map_type': map_type,
+        }),
+    )
+
+
+def _kvitems_pipeline(backend, prefix, map_type, config, fields=None):
+    return _kvitems_events_pipeline(backend, prefix, map_type, fields) + (
         (backend['parse_basecoro'], [], {}),
         (backend['basic_parse_basecoro'], [], config)
     )
@@ -288,10 +703,12 @@ def _make_items_coro(backend):
 
 
 def _make_kvitems_coro(backend):
-    def kvitems_coro(target, prefix, map_type=None, **config):
+    def kvitems_coro(target, prefix, map_type=None, fields=None, **config):
+        fields = _pop_fields(config, fields)
+        map_type, fields = _resolve_map_type_fields(map_type, fields)
         return utils.chain(
             target,
-            *_kvitems_pipeline(backend, prefix, map_type, config)
+            *_kvitems_pipeline(backend, prefix, map_type, config, fields)
         )
     return kvitems_coro
 
@@ -358,10 +775,12 @@ def _make_items_gen(backend):
 
 
 def _make_kvitems_gen(backend):
-    def kvitems_gen(file_obj, prefix, map_type=None, buf_size=64*1024, **config):
+    def kvitems_gen(file_obj, prefix, map_type=None, buf_size=64*1024, fields=None, **config):
+        fields = _pop_fields(config, fields)
+        map_type, fields = _resolve_map_type_fields(map_type, fields)
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
-            *_kvitems_pipeline(backend, prefix, map_type, config)
+            *_kvitems_pipeline(backend, prefix, map_type, config, fields)
         )
     return kvitems_gen
 
@@ -420,19 +839,24 @@ def _make_items(backend):
 
 
 def _make_kvitems(backend):
-    def kvitems(source, prefix, map_type=None, buf_size=64*1024, **config):
+    def kvitems(source, prefix, map_type=None, buf_size=64*1024, fields=None, **config):
+        fields = _pop_fields(config, fields)
+        map_type, fields = _resolve_map_type_fields(map_type, fields)
         source = _get_source(source)
+        extra = {'fields': fields} if fields is not None else {}
         if is_async_file(source):
             return backend['kvitems_async'](
-                source, prefix, map_type=map_type, buf_size=buf_size, **config
+                source, prefix, map_type=map_type, buf_size=buf_size,
+                **extra, **config
             )
         elif is_file(source):
             return backend['kvitems_gen'](
-                source, prefix, map_type=map_type, buf_size=buf_size, **config
+                source, prefix, map_type=map_type, buf_size=buf_size,
+                **extra, **config
             )
         elif is_iterable(source):
             return utils.coros2gen(source,
-                (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type})
+                *_kvitems_events_pipeline(backend, prefix, map_type, fields)
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return kvitems
@@ -452,12 +876,14 @@ def parse(events):
     )
 
 
-def kvitems(events, prefix, map_type=None):
+def kvitems(events, prefix, map_type=None, fields=None):
     """Like ijson.kvitems, but takes events generated via ijson.parse instead of
     a file"""
     warnings.warn(_common_functions_warn, DeprecationWarning)
     return utils.coros2gen(events,
-        (kvitems_basecoro, (prefix,), {'map_type': map_type})
+        *_kvitems_events_pipeline(
+            {'kvitems_basecoro': kvitems_basecoro},
+            prefix, map_type, _normalize_fields(fields))
     )
 
 
@@ -521,3 +947,28 @@ def enrich_backend(backend, **capabilities_overrides):
             backend[async_name] = factory(backend)
         factory = globals()['_make_' + name]
         backend[name] = factory(backend)
+
+    def kvitems_fields(source, prefix, fields=None, map_type=None, **kwargs):
+        return backend['kvitems'](
+            source, prefix, map_type=map_type, fields=fields, **kwargs)
+
+    def kvitems_fields_gen(file_obj, prefix, fields=None, map_type=None,
+                           buf_size=64*1024, **kwargs):
+        return backend['kvitems_gen'](
+            file_obj, prefix, map_type=map_type, fields=fields,
+            buf_size=buf_size, **kwargs)
+
+    def kvitems_fields_coro(target, prefix, fields=None, map_type=None, **kwargs):
+        return backend['kvitems_coro'](
+            target, prefix, map_type=map_type, fields=fields, **kwargs)
+
+    def kvitems_fields_async(file_obj, prefix, fields=None, map_type=None,
+                             buf_size=64*1024, **kwargs):
+        return backend['kvitems_async'](
+            file_obj, prefix, map_type=map_type, fields=fields,
+            buf_size=buf_size, **kwargs)
+
+    backend.setdefault('kvitems_fields', kvitems_fields)
+    backend.setdefault('kvitems_fields_gen', kvitems_fields_gen)
+    backend.setdefault('kvitems_fields_coro', kvitems_fields_coro)
+    backend.setdefault('kvitems_fields_async', kvitems_fields_async)
