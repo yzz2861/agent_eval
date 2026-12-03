@@ -97,6 +97,17 @@ EVICTION_POLICY = {
         'get': 'access_count = access_count + 1',
         'cull': 'SELECT {fields} FROM Cache ORDER BY access_count LIMIT ?',
     },
+    'least-recently-stored-cost': {
+        'init': (
+            'CREATE INDEX IF NOT EXISTS Cache_cost_store_time ON'
+            ' Cache (cost, store_time)'
+        ),
+        'get': None,
+        'cull': (
+            'SELECT {fields} FROM Cache'
+            ' ORDER BY cost, store_time LIMIT ?'
+        ),
+    },
 }
 
 
@@ -519,10 +530,21 @@ class Cache:
             ' access_count INTEGER DEFAULT 0,'
             ' tag BLOB,'
             ' size INTEGER DEFAULT 0,'
+            ' cost REAL DEFAULT 0,'
             ' mode INTEGER DEFAULT 0,'
             ' filename TEXT,'
             ' value BLOB)'
         )
+
+        # Migrate databases created before `cost` was introduced. Existing
+        # rows are treated as having a recompute cost of zero.
+
+        columns = {
+            row[1] for row in sql('PRAGMA table_info(Cache)').fetchall()
+        }
+
+        if 'cost' not in columns:
+            sql('ALTER TABLE Cache ADD COLUMN cost REAL DEFAULT 0')
 
         sql(
             'CREATE UNIQUE INDEX IF NOT EXISTS Cache_key_raw ON'
@@ -746,7 +768,16 @@ class Cache:
                 if name is not None:
                     _disk_remove(name)
 
-    def set(self, key, value, expire=None, read=False, tag=None, retry=False):
+    def set(
+        self,
+        key,
+        value,
+        expire=None,
+        read=False,
+        tag=None,
+        retry=False,
+        cost=0,
+    ):
         """Set `key` and `value` item in cache.
 
         When `read` is `True`, `value` should be a file-like object opened
@@ -762,6 +793,8 @@ class Cache:
         :param bool read: read value as bytes from file (default False)
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
+        :param float cost: recompute cost of item used by cost-aware
+            eviction policies (default 0)
         :return: True if item was set
         :raises Timeout: if database timeout occurs
 
@@ -770,7 +803,7 @@ class Cache:
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
         size, mode, filename, db_value = self._disk.store(value, read, key=key)
-        columns = (expire_time, tag, size, mode, filename, db_value)
+        columns = (expire_time, tag, size, cost, mode, filename, db_value)
 
         # The order of SELECT, UPDATE, and INSERT is important below.
         #
@@ -824,7 +857,7 @@ class Cache:
 
     def _row_update(self, rowid, now, columns):
         sql = self._sql
-        expire_time, tag, size, mode, filename, value = columns
+        expire_time, tag, size, cost, mode, filename, value = columns
         sql(
             'UPDATE Cache SET'
             ' store_time = ?,'
@@ -833,6 +866,7 @@ class Cache:
             ' access_count = ?,'
             ' tag = ?,'
             ' size = ?,'
+            ' cost = ?,'
             ' mode = ?,'
             ' filename = ?,'
             ' value = ?'
@@ -844,6 +878,7 @@ class Cache:
                 0,  # access_count
                 tag,
                 size,
+                cost,
                 mode,
                 filename,
                 value,
@@ -853,12 +888,12 @@ class Cache:
 
     def _row_insert(self, key, raw, now, columns):
         sql = self._sql
-        expire_time, tag, size, mode, filename, value = columns
+        expire_time, tag, size, cost, mode, filename, value = columns
         sql(
             'INSERT INTO Cache('
             ' key, raw, store_time, expire_time, access_time,'
-            ' access_count, tag, size, mode, filename, value'
-            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ' access_count, tag, size, cost, mode, filename, value'
+            ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 key,
                 raw,
@@ -868,6 +903,7 @@ class Cache:
                 0,  # access_count
                 tag,
                 size,
+                cost,
                 mode,
                 filename,
                 value,
@@ -961,7 +997,16 @@ class Cache:
 
         return False
 
-    def add(self, key, value, expire=None, read=False, tag=None, retry=False):
+    def add(
+        self,
+        key,
+        value,
+        expire=None,
+        read=False,
+        tag=None,
+        retry=False,
+        cost=0,
+    ):
         """Add `key` and `value` item to cache.
 
         Similar to `set`, but only add to cache if key not present.
@@ -982,6 +1027,8 @@ class Cache:
         :param bool read: read value as bytes from file (default False)
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
+        :param float cost: recompute cost of item used by cost-aware
+            eviction policies (default 0)
         :return: True if item was added
         :raises Timeout: if database timeout occurs
 
@@ -990,7 +1037,7 @@ class Cache:
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
         size, mode, filename, db_value = self._disk.store(value, read, key=key)
-        columns = (expire_time, tag, size, mode, filename, db_value)
+        columns = (expire_time, tag, size, cost, mode, filename, db_value)
 
         with self._transact(retry, filename) as (sql, cleanup):
             rows = sql(
@@ -1055,9 +1102,10 @@ class Cache:
                     raise KeyError(key)
 
                 value = default + delta
-                columns = (None, None) + self._disk.store(
+                size, mode, filename, db_value = self._disk.store(
                     value, False, key=key
                 )
+                columns = (None, None, size, 0, mode, filename, db_value)
                 self._row_insert(db_key, raw, now, columns)
                 self._cull(now, sql, cleanup)
                 return value
@@ -1069,9 +1117,10 @@ class Cache:
                     raise KeyError(key)
 
                 value = default + delta
-                columns = (None, None) + self._disk.store(
+                size, mode, filename, db_value = self._disk.store(
                     value, False, key=key
                 )
+                columns = (None, None, size, 0, mode, filename, db_value)
                 self._row_update(rowid, now, columns)
                 self._cull(now, sql, cleanup)
                 cleanup(filename)
@@ -1447,7 +1496,7 @@ class Cache:
         raw = True
         expire_time = None if expire is None else now + expire
         size, mode, filename, db_value = self._disk.store(value, read)
-        columns = (expire_time, tag, size, mode, filename, db_value)
+        columns = (expire_time, tag, size, 0, mode, filename, db_value)
         order = {'back': 'DESC', 'front': 'ASC'}
         select = (
             'SELECT key FROM Cache'

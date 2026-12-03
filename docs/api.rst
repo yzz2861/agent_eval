@@ -104,6 +104,8 @@ Read the :ref:`Settings tutorial <tutorial-settings>` for details.
    * `least-recently-stored` (default) - evict least recently stored keys first.
    * `least-recently-used` - evict least recently used keys first.
    * `least-frequently-used` - evict least frequently used keys first.
+   * `least-recently-stored-cost` - evict lowest recompute `cost` keys first,
+     breaking ties by least recently stored.
    * `none` - never evict keys.
 
 Disk

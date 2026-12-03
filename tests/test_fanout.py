@@ -129,6 +129,23 @@ def test_add(cache):
     assert cache.get(0) == 0
 
 
+def test_cost_passthrough(cache):
+    cache.reset('eviction_policy', 'least-recently-stored-cost')
+
+    assert cache.set('set-key', 0, cost=12)
+    assert cache.add('add-key', 0, cost=34)
+
+    costs = set()
+    for shard in cache._shards:
+        costs.update(
+            cost for (cost,) in shard._sql(
+                'SELECT cost FROM Cache'
+            ).fetchall()
+        )
+
+    assert costs == {12, 34}
+
+
 def test_add_timeout(cache):
     shards = mock.Mock()
     shard = mock.Mock()

@@ -565,6 +565,140 @@ def test_least_frequently_used(cache):
     assert len(cache.check()) == 0
 
 
+def test_least_recently_stored_cost(cache):
+    cache.reset('eviction_policy', 'least-recently-stored-cost')
+    cache.reset('size_limit', int(10.1e6))
+    cache.reset('cull_limit', 2)
+
+    million = b'x' * int(1e6)
+
+    # Key 5 holds an equally large but expensive-to-recompute result. The
+    # cheap entries should be culled before it even though it is large.
+
+    for value in range(10):
+        cost = 100 if value == 5 else 1
+        cache.set(value, million, cost=cost)
+
+    assert len(cache) == 10
+
+    for value in range(10, 20):
+        cache.set(value, million, cost=1)
+
+    assert len(cache) == 10
+    assert cache[5] == million
+    assert len(cache.check()) == 0
+
+
+def test_least_recently_stored_cost_tie(cache):
+    cache.reset('eviction_policy', 'least-recently-stored-cost')
+    cache.reset('size_limit', int(10.1e6))
+    cache.reset('cull_limit', 1)
+
+    million = b'x' * int(1e6)
+
+    for value in range(10):
+        cache.set(value, million, cost=5)
+        time.sleep(0.01)
+
+    cache.set(10, million, cost=5)
+
+    # Equal cost falls back to the oldest stored entry.
+
+    assert 0 not in cache
+    assert 10 in cache
+    assert len(cache.check()) == 0
+
+
+def test_least_recently_stored_cost_expire(cache):
+    cache.reset('eviction_policy', 'least-recently-stored-cost')
+    cache.reset('size_limit', int(10.1e6))
+    cache.reset('cull_limit', 1)
+
+    million = b'x' * int(1e6)
+
+    # Expired entries are always removed first, regardless of cost.
+
+    cache.set('expired-cheap', million, expire=1e-9, cost=1)
+    time.sleep(0.01)
+    cache.set('expensive', million, cost=100)
+
+    for value in range(9):
+        cache.set(value, million, cost=50)
+
+    assert 'expired-cheap' not in cache
+    assert cache['expensive'] == million
+    assert len(cache.check()) == 0
+
+
+def test_set_cost_persists():
+    cache_dir = tempfile.mkdtemp()
+
+    try:
+        with dc.Cache(
+            cache_dir, eviction_policy='least-recently-stored-cost'
+        ) as cache:
+            cache.set('cheap', b'value', cost=1)
+            cache.set('expensive', b'value', cost=100)
+            costs = [
+                row[0]
+                for row in cache._sql(
+                    'SELECT cost FROM Cache ORDER BY rowid'
+                ).fetchall()
+            ]
+            assert costs == [1, 100]
+
+        # Reopening the directory keeps the policy and stored costs.
+
+        with dc.Cache(cache_dir) as cache:
+            assert cache.eviction_policy == 'least-recently-stored-cost'
+            assert cache['cheap'] == b'value'
+            assert cache['expensive'] == b'value'
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def test_cost_column_migration():
+    cache_dir = tempfile.mkdtemp()
+
+    try:
+        connection = sqlite3.connect(op.join(cache_dir, 'cache.db'))
+        connection.execute(
+            'CREATE TABLE Cache ('
+            ' rowid INTEGER PRIMARY KEY, key BLOB, raw INTEGER,'
+            ' store_time REAL, expire_time REAL, access_time REAL,'
+            ' access_count INTEGER DEFAULT 0, tag BLOB,'
+            ' size INTEGER DEFAULT 0, mode INTEGER DEFAULT 0,'
+            ' filename TEXT, value BLOB)'
+        )
+        connection.execute(
+            'CREATE TABLE Settings (key TEXT NOT NULL UNIQUE, value)'
+        )
+        now = time.time()
+        connection.execute(
+            'INSERT INTO Cache(key, raw, store_time, access_time, value)'
+            ' VALUES (?, ?, ?, ?, ?)',
+            (b'legacy', 1, now, now, b'value'),
+        )
+        connection.commit()
+        connection.close()
+
+        with dc.Cache(cache_dir) as cache:
+            columns = {
+                row[1]
+                for row in cache._sql(
+                    'PRAGMA table_info(Cache)'
+                ).fetchall()
+            }
+            assert 'cost' in columns
+            assert cache._sql(
+                'SELECT cost FROM Cache WHERE key = ?', (b'legacy',)
+            ).fetchall() == [(0.0,)]
+            cache.set('new', b'value', cost=7)
+            assert cache['new'] == b'value'
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
 def test_check(cache):
     blob = b'a' * 2**20
     keys = (0, 1, 1234, 56.78, 'hello', b'world', None)

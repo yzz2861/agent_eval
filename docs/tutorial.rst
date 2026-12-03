@@ -107,16 +107,20 @@ Set an item, get a value, and delete a key using the usual operators:
     >>> del cache['key']
 
 There's also a :meth:`set <diskcache.Cache.set>` method with additional keyword
-parameters: `expire`, `read`, and `tag`.
+parameters: `expire`, `read`, `tag`, and `cost`.
 
     >>> from io import BytesIO
     >>> cache.set('key', BytesIO(b'value'), expire=5, read=True, tag='data')
     True
 
 In the example above: the key expires in 5 seconds, the value is read as a
-file-like object, and tag metadata is stored with the key. Another method,
-:meth:`get <diskcache.Cache.get>` supports querying extra information with
-`default`, `read`, `expire_time`, and `tag` keyword parameters.
+file-like object, and tag metadata is stored with the key. The optional
+`cost` estimates the price of recomputing the value and is used by the
+``"least-recently-stored-cost"`` :ref:`eviction policy
+<tutorial-eviction-policies>`; it defaults to zero and is ignored by the other
+policies. Another method, :meth:`get <diskcache.Cache.get>` supports querying
+extra information with `default`, `read`, `expire_time`, and `tag` keyword
+parameters.
 
     >>> result = cache.get('key', read=True, expire_time=True, tag=True)
     >>> reader, timestamp, tag = result
@@ -765,7 +769,7 @@ accessible at :data:`diskcache.DEFAULT_SETTINGS`.
 Eviction Policies
 -----------------
 
-:doc:`DiskCache <index>` supports four eviction policies each with different
+:doc:`DiskCache <index>` supports five eviction policies each with different
 tradeoffs for accessing and storing items.
 
 * ``"least-recently-stored"`` is the default. Every cache item records the time
@@ -781,6 +785,12 @@ tradeoffs for accessing and storing items.
   the access count field stored in the cache database. On every access, the
   field is incremented. Every access therefore requires writing the database
   which slows accesses.
+* ``"least-recently-stored-cost"`` protects results that are expensive to
+  recompute. Every item may be stored with an explicit ``cost`` estimating the
+  price of recomputing it. When the cache exceeds its size limit, items with
+  the smallest cost are evicted first. Items sharing a cost fall back to the
+  oldest stored item so aging entries are still naturally evicted. Expired
+  items are always removed before any cost-based eviction.
 * ``"none"`` disables cache evictions. Caches will grow without bound. Cache
   items will still be lazily removed if they expire. The persistent data types,
   :class:`.Deque` and :class:`.Index`, use the ``"none"`` eviction policy. For
