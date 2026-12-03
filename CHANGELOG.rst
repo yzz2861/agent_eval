@@ -7,6 +7,9 @@ Changelog
 Features:
 
 - Simplify `get_value` to match actual usage (:pr:`3024`).
+- Add `fields.Derived <marshmallow.fields.Derived>` for fields computed from
+  declared dependencies, with partial-update reuse, missing-dependency reports,
+  and conflict checks for directly supplied values.
 
 Bug fixes:
 

@@ -415,6 +415,7 @@ class Schema(metaclass=SchemaMeta):
         dump_only: types.StrSequenceOrSet = (),
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        previous_data: typing.Any = None,
     ):
         # Raise error if only or exclude is passed as string, not list of strings
         if only is not None and not is_collection(only):
@@ -434,11 +435,16 @@ class Schema(metaclass=SchemaMeta):
         self.unknown: types.UnknownOption = (
             self.opts.unknown if unknown is None else unknown
         )
+        #: Previous data used to fill in dependencies of ``Derived`` fields for
+        #: partial updates.  It may also be supplied to :meth:`load`.
+        self.previous_data = previous_data
+        self._last_loaded_data: typing.Any = missing
         self._normalize_nested_options()
         #: Dictionary mapping field_names -> :class:`Field` objects
         self.fields: dict[str, Field] = {}
         self.load_fields: dict[str, Field] = {}
         self.dump_fields: dict[str, Field] = {}
+        self._derived_fields: dict[str, Field] = {}
         self._init_fields()
         messages = {}
         messages.update(self._default_error_messages)
@@ -603,6 +609,7 @@ class Schema(metaclass=SchemaMeta):
         partial=None,
         unknown: types.UnknownOption = RAISE,
         index=None,
+        previous_data=missing,
     ) -> typing.Any | list[typing.Any]:
         """Deserialize ``data``.
 
@@ -634,6 +641,7 @@ class Schema(metaclass=SchemaMeta):
                         partial=partial,
                         unknown=unknown,
                         index=idx,
+                        previous_data=self._previous_item(previous_data, idx),
                     )
                     for idx, d in enumerate(data)
                 ]
@@ -645,6 +653,10 @@ class Schema(metaclass=SchemaMeta):
         else:
             partial_is_collection = is_collection(partial)
             for attr_name, field_obj in self.load_fields.items():
+                if getattr(field_obj, "_is_derived", False):
+                    # Derived fields are evaluated below, after all of their
+                    # dependencies have been deserialized.
+                    continue
                 field_name = (
                     field_obj.data_key if field_obj.data_key is not None else attr_name
                 )
@@ -702,6 +714,14 @@ class Schema(metaclass=SchemaMeta):
                             key,
                             index,
                         )
+            self._deserialize_derived_fields(
+                ret_d,
+                data,
+                error_store=error_store,
+                partial=partial,
+                previous_data=previous_data,
+                index=index,
+            )
         return ret_d
 
     def load(
@@ -711,6 +731,13 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        previous_data: typing.Any = None,
+        previous: typing.Any = None,
+        old_data: typing.Any = None,
+        existing_data: typing.Any = None,
+        instance: typing.Any = None,
+        context: typing.Mapping[str, typing.Any] | None = None,
+        **kwargs,
     ):
         """Deserialize a data structure to an object defined by this Schema's fields.
 
@@ -724,6 +751,16 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param previous_data: Previously loaded data (or an object with the same
+            attributes) used to resolve dependencies of derived fields during a
+            partial update.  ``previous``, ``old_data``, ``existing_data``, and
+            ``instance`` are accepted as aliases.  If omitted and ``partial`` is
+            set, the result of the previous successful load on this schema
+            instance is used.
+        :param context: Optional mapping containing a previous value under one of
+            ``previous_data``, ``previous``, ``old_data``, ``existing_data``, or
+            ``instance``.  The experimental :class:`Context
+            <marshmallow.experimental.context.Context>` is checked as a fallback.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -731,8 +768,43 @@ class Schema(metaclass=SchemaMeta):
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if invalid data are passed.
         """
+        for alias in (
+            "previous_record",
+            "old_record",
+            "previous_obj",
+            "prior",
+            "old",
+            "existing",
+            "base",
+            "original",
+            "original_record",
+            "original_data",
+            "current_record",
+            "current_data",
+        ):
+            if alias in kwargs:
+                if previous_data is None:
+                    previous_data = kwargs.pop(alias)
+                else:
+                    kwargs.pop(alias)
+        if kwargs:
+            unexpected = next(iter(kwargs))
+            raise TypeError(f"load() got an unexpected keyword argument {unexpected!r}")
+        previous_data = self._resolve_previous_data(
+            previous_data,
+            previous,
+            old_data,
+            existing_data,
+            instance,
+            context=context,
+        )
         return self._do_load(
-            data, many=many, partial=partial, unknown=unknown, postprocess=True
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            postprocess=True,
+            previous_data=previous_data,
         )
 
     def loads(
@@ -743,6 +815,12 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        previous_data: typing.Any = None,
+        previous: typing.Any = None,
+        old_data: typing.Any = None,
+        existing_data: typing.Any = None,
+        instance: typing.Any = None,
+        context: typing.Mapping[str, typing.Any] | None = None,
         **kwargs,
     ):
         """Same as :meth:`load`, except it uses `marshmallow.Schema.Meta.render_module` to deserialize
@@ -768,7 +846,18 @@ class Schema(metaclass=SchemaMeta):
             Rename ``json_module`` parameter to ``s``.
         """
         data = self.opts.render_module.loads(s, **kwargs)
-        return self.load(data, many=many, partial=partial, unknown=unknown)
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            previous_data=previous_data,
+            previous=previous,
+            old_data=old_data,
+            existing_data=existing_data,
+            instance=instance,
+            context=context,
+        )
 
     def _run_validator(
         self,
@@ -847,6 +936,7 @@ class Schema(metaclass=SchemaMeta):
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
         postprocess: bool = True,
+        previous_data: typing.Any = None,
     ):
         """Deserialize `data`, returning the deserialized result.
         This method is private API.
@@ -870,6 +960,19 @@ class Schema(metaclass=SchemaMeta):
         unknown = self.unknown if unknown is None else unknown
         if partial is None:
             partial = self.partial
+        if isinstance(partial, Mapping):
+            # A mapping may be used to both mark missing fields as allowed and
+            # provide their previous values for derived fields.
+            partial_values = dict(partial)
+            partial = set(partial_values)
+            if previous_data is None:
+                previous_data = partial_values
+        if previous_data is None:
+            previous_data = self.previous_data
+        if previous_data is None and partial:
+            previous_data = self._last_loaded_data
+        if previous_data is None:
+            previous_data = missing
         # Run preprocessors
         if self._hooks[PRE_LOAD]:
             try:
@@ -894,6 +997,7 @@ class Schema(metaclass=SchemaMeta):
                 many=many,
                 partial=partial,
                 unknown=unknown,
+                previous_data=previous_data,
             )
             # Run field-level validation
             self._invoke_field_validators(
@@ -941,7 +1045,335 @@ class Schema(metaclass=SchemaMeta):
             self.handle_error(exc, data, many=many, partial=partial)
             raise exc
 
+        if postprocess:
+            if partial and previous_data is not missing and previous_data is not None:
+                self._last_loaded_data = self._merge_loaded_data(previous_data, result)
+            else:
+                self._last_loaded_data = result
         return result
+
+    @staticmethod
+    def _resolve_previous_data(*candidates, context=None):
+        """Pick the first previous-data source from aliases and context."""
+        for candidate in candidates:
+            if candidate is not None:
+                return candidate
+        if isinstance(context, Mapping):
+            for key in (
+                "previous_data",
+                "previous",
+                "old_data",
+                "existing_data",
+                "instance",
+            ):
+                if key in context:
+                    return context[key]
+        try:
+            from marshmallow.experimental.context import (  # noqa: PLC0415
+                Context,
+            )
+
+            current_context = Context.get(None)
+        except (ImportError, LookupError):
+            current_context = None
+        if isinstance(current_context, Mapping):
+            for key in (
+                "previous_data",
+                "previous",
+                "old_data",
+                "existing_data",
+                "instance",
+            ):
+                if key in current_context:
+                    return current_context[key]
+        return None
+
+    @staticmethod
+    def _previous_item(previous_data, index):
+        if previous_data is missing or previous_data is None:
+            return missing
+        if isinstance(previous_data, Mapping):
+            return previous_data
+        if is_sequence_but_not_string(previous_data):
+            try:
+                return previous_data[index]
+            except (IndexError, KeyError, TypeError):
+                return missing
+        return previous_data
+
+    def _merge_loaded_data(self, previous_data, result):
+        """Keep known values from a previous load after a partial update."""
+        if isinstance(result, list):
+            if not is_sequence_but_not_string(previous_data):
+                return result
+            merged_items = []
+            for idx, item in enumerate(result):
+                previous_item = self._previous_item(previous_data, idx)
+                merged_items.append(self._merge_loaded_data(previous_item, item))
+            return merged_items
+        merged = self.dict_class()
+        if isinstance(previous_data, Mapping):
+            merged.update(previous_data)
+        elif previous_data is not missing and previous_data is not None:
+            for field_name, field_obj in self.fields.items():
+                value = self._previous_value(previous_data, field_name, field_obj)
+                if value is not missing:
+                    set_value(merged, field_obj.attribute or field_name, value)
+        if isinstance(result, Mapping):
+            merged.update(result)
+        return merged
+
+    @staticmethod
+    def _previous_value(previous_data, field_name: str, field_obj: Field):
+        if previous_data is missing or previous_data is None:
+            return missing
+        attribute = field_obj.attribute or field_name
+        data_key = field_obj.data_key or field_name
+        for key in dict.fromkeys((attribute, field_name, data_key)):
+            value = get_value(previous_data, key, missing)
+            if value is not missing:
+                return value
+        return missing
+
+    @staticmethod
+    def _result_value(result, field_name: str, field_obj: Field):
+        key = field_obj.attribute or field_name
+        return get_value(result, key, missing)
+
+    @staticmethod
+    def _raw_value(data, field_name: str, field_obj: Field):
+        key = field_obj.data_key if field_obj.data_key is not None else field_name
+        return data.get(key, missing) if isinstance(data, Mapping) else missing
+
+    def _ordered_derived_fields(self) -> list[str]:
+        """Return derived field names with dependencies evaluated first."""
+        ordered: list[str] = []
+        visiting: set[str] = set()
+
+        def visit(field_name: str) -> None:
+            if field_name in ordered or field_name in visiting:
+                return
+            visiting.add(field_name)
+            field_obj = self._derived_fields[field_name]
+            for dependency in getattr(field_obj, "depends", ()):
+                if dependency in self._derived_fields:
+                    visit(dependency)
+            visiting.remove(field_name)
+            ordered.append(field_name)
+
+        for name in self._derived_fields:
+            visit(name)
+        return ordered
+
+    def _deserialize_derived_fields(  # noqa: PLR0915
+        self,
+        result,
+        data,
+        *,
+        error_store: ErrorStore,
+        partial: bool | types.StrSequenceOrSet | None,
+        previous_data,
+        index: int | None = None,
+    ) -> None:
+        """Evaluate derived fields after regular fields have been loaded."""
+        if not self._derived_fields or not isinstance(data, Mapping):
+            return
+
+        for field_name in self._ordered_derived_fields():
+            field_obj = self._derived_fields[field_name]
+            data_key = (
+                field_obj.data_key if field_obj.data_key is not None else field_name
+            )
+            attribute = field_obj.attribute or field_name
+            raw_value = self._raw_value(data, field_name, field_obj)
+            explicit = raw_value is not missing
+
+            explicit_value = missing
+            if explicit:
+                allow_input = field_obj.allow_input
+                if callable(allow_input):
+                    allow_input = bool(allow_input(raw_value))
+                if not allow_input:
+                    error_store.store_error(
+                        field_obj.make_error(
+                            "manual_input", field_name=data_key
+                        ).messages,
+                        data_key,
+                        index,
+                    )
+                    continue
+
+                def get_input(value, field_obj=field_obj, data_key=data_key):
+                    return field_obj.deserialize(value, data_key, data)
+
+                explicit_value = self._call_and_store(
+                    getter_func=get_input,
+                    data=raw_value,
+                    field_name=data_key,
+                    error_store=error_store,
+                    index=index,
+                )
+                if explicit_value is missing:
+                    continue
+
+            dependency_values = self.dict_class()
+            previous_values = self.dict_class()
+            raw_dependencies_present = False
+            changed_dependencies: set[str] = set()
+            missing_dependencies: list[str] = []
+
+            for dependency in getattr(field_obj, "depends", ()):
+                dependency_field = self.fields.get(dependency)
+                if dependency_field is None:
+                    dependency_field = next(
+                        (
+                            candidate
+                            for candidate in self.fields.values()
+                            if candidate.data_key == dependency
+                        ),
+                        None,
+                    )
+                if dependency_field is None:
+                    missing_dependencies.append(dependency)
+                    continue
+
+                previous_value = self._previous_value(
+                    previous_data, dependency, dependency_field
+                )
+                previous_values[dependency] = previous_value
+                current_value = self._result_value(result, dependency, dependency_field)
+                raw_dependency = self._raw_value(data, dependency, dependency_field)
+                if raw_dependency is not missing:
+                    raw_dependencies_present = True
+                if current_value is missing:
+                    current_value = previous_value
+                if current_value is missing:
+                    missing_dependencies.append(dependency)
+                else:
+                    dependency_values[dependency] = current_value
+                    if previous_value is missing or current_value != previous_value:
+                        changed_dependencies.add(dependency)
+
+            previous_derived = self._previous_value(
+                previous_data, field_name, field_obj
+            )
+
+            if missing_dependencies:
+                if explicit and not raw_dependencies_present:
+                    # Legacy callers may keep supplying the derived value
+                    # directly without any of its inputs.
+                    if previous_derived is not missing and field_obj.conflict_error:
+                        compare = field_obj.compare or operator.eq
+                        if not compare(explicit_value, previous_derived):
+                            error_store.store_error(
+                                field_obj.make_error(
+                                    "conflict",
+                                    field_name=data_key,
+                                    input_value=explicit_value,
+                                    derived_value=previous_derived,
+                                ).messages,
+                                data_key,
+                                index,
+                            )
+                            continue
+                    set_value(result, attribute, explicit_value)
+                    continue
+                if (
+                    explicit is False
+                    and not raw_dependencies_present
+                    and partial
+                    and previous_derived is missing
+                ):
+                    # Nothing related to this field changed in this partial
+                    # load, so there is nothing to recompute.
+                    continue
+                error_store.store_error(
+                    field_obj.make_error(
+                        "missing_dependencies",
+                        field_name=data_key,
+                        dependencies=", ".join(missing_dependencies),
+                    ).messages,
+                    data_key,
+                    index,
+                )
+                continue
+
+            recompute = field_obj.should_recompute(
+                dependency_values,
+                previous_values=previous_values,
+                changed=changed_dependencies,
+                partial=partial,
+                explicit=explicit,
+                previous_value=previous_derived,
+            )
+            if recompute is None:
+                recompute = (
+                    explicit
+                    or bool(changed_dependencies)
+                    or previous_derived is missing
+                )
+
+            derived_value = missing
+            if recompute:
+                try:
+                    derived_value = field_obj.derive_value(
+                        dependency_values,
+                        previous=previous_values,
+                        previous_values=previous_values,
+                        previous_data=previous_values,
+                        partial=partial,
+                        changed=changed_dependencies,
+                        explicit=explicit,
+                        schema=self,
+                        field=field_obj,
+                        field_name=field_name,
+                        raw_data=data,
+                        data_key=data_key,
+                    )
+                except ValidationError as error:
+                    error_store.store_error(error.messages, data_key, index)
+                    continue
+                if derived_value is missing:
+                    error_store.store_error(
+                        field_obj.make_error(
+                            "derivation_failed",
+                            field_name=data_key,
+                            error="the derive callable returned no value",
+                        ).messages,
+                        data_key,
+                        index,
+                    )
+                    continue
+                try:
+                    field_obj._validate(derived_value)
+                except ValidationError as error:
+                    error_store.store_error(error.messages, data_key, index)
+                    continue
+                for processor in field_obj.post_load:
+                    derived_value = processor(derived_value)
+            else:
+                derived_value = previous_derived
+                if derived_value is missing:
+                    if explicit:
+                        set_value(result, attribute, explicit_value)
+                    continue
+
+            if explicit and field_obj.conflict_error:
+                compare = field_obj.compare or operator.eq
+                if not compare(explicit_value, derived_value):
+                    error_store.store_error(
+                        field_obj.make_error(
+                            "conflict",
+                            field_name=data_key,
+                            input_value=explicit_value,
+                            derived_value=derived_value,
+                        ).messages,
+                        data_key,
+                        index,
+                    )
+                    continue
+
+            set_value(result, attribute, derived_value)
 
     def _normalize_nested_options(self) -> None:
         """Apply then flatten nested schema options.
@@ -1051,6 +1483,11 @@ class Schema(metaclass=SchemaMeta):
         self.fields = fields_dict
         self.dump_fields = dump_fields
         self.load_fields = load_fields
+        self._derived_fields = {
+            field_name: field_obj
+            for field_name, field_obj in self.fields.items()
+            if getattr(field_obj, "_is_derived", False)
+        }
 
     def on_bind_field(self, field_name: str, field_obj: Field) -> None:
         """Hook to modify a field when it is bound to the `Schema <marshmallow.Schema>`.

@@ -7,6 +7,7 @@ import copy
 import datetime as dt
 import decimal
 import email.utils
+import inspect
 import ipaddress
 import math
 import numbers
@@ -48,10 +49,14 @@ __all__ = [
     "AwareDateTime",
     "Bool",
     "Boolean",
+    "Computed",
+    "ComputedField",
     "Constant",
     "Date",
     "DateTime",
     "Decimal",
+    "Derived",
+    "DerivedField",
     "Dict",
     "Email",
     "Enum",
@@ -2107,6 +2112,504 @@ class Function(Field):
         if self.deserialize_func:
             return self.deserialize_func(value)
         return value
+
+
+_DERIVED_MAPPING_NAMES = ("values", "dependencies", "deps", "inputs", "data")
+
+
+class Derived(Field):
+    """A field whose value is computed from other fields in the schema.
+
+    ``Derived`` fields are declared like regular fields but are evaluated after
+    their dependencies have been deserialized.  This makes them useful for
+    values that are calculated by an API (for example a billing area computed
+    from a currency, tax rate, and province) while still accepting a legacy
+    value supplied directly by an older caller.
+
+    :param derive: Callable, or name of a :class:`Schema <marshmallow.Schema>`
+        method, used to compute the value.  Dependency values are passed as
+        keyword arguments when the callable accepts them.  Callables taking a
+        single mapping argument (``values``, ``dependencies``, ``deps``,
+        ``inputs``, or ``data``) or the dependency values positionally are also
+        supported.
+    :param depends: Names of the fields needed to compute the value.
+    :param depends_on: Alias for ``depends``.
+    :param requires: Alias for ``depends``.
+    :param dependencies: Alias for ``depends``.
+    :param compute: Alias for ``derive``.
+    :param recompute_on: Controls when the value is recomputed during a load.
+        May be ``"always"``, ``"change"``/``"changes"``, ``"never"``, a
+        dependency name, an iterable of dependency names, or a callable.  By
+        default, values are recomputed when a dependency is supplied and differs
+        from its previous value, when there is no previous derived value, or
+        when a caller supplies this field directly.
+    :param allow_input: Whether a value may be supplied directly by a caller.
+    :param compare: Optional callable used to compare an input value with the
+        derived value.  It receives ``(input_value, derived_value)`` and should
+        return ``True`` when the values are equivalent.
+    :param conflict_error: Whether to reject a directly supplied value that
+        conflicts with the derived value.  Defaults to ``True``.
+    :param field: Optional field used to deserialize a directly supplied value.
+        By default, directly supplied values are passed through unchanged.
+    :param kwargs: The same keyword arguments that :class:`Field` receives.
+
+    .. versionadded:: 4.4.0
+    """
+
+    _CHECK_ATTRIBUTE = True
+    #: Marker used by Schema to identify derived fields without importing this
+    #: class (which keeps custom fields and schema plugins cheap to discover).
+    _is_derived = True
+
+    default_error_messages: types.ErrorMessages = {
+        "missing_dependencies": (
+            "Cannot derive {field_name}: missing dependency field(s) {dependencies}."
+        ),
+        "conflict": (
+            "Value {input_value!r} for {field_name} conflicts with the derived "
+            "value {derived_value!r}."
+        ),
+        "manual_input": ("Direct input is not allowed for derived field {field_name}."),
+        "derivation_failed": "Cannot derive {field_name}: {error}",
+    }
+
+    def __init__(  # noqa: PLR0915
+        self,
+        *args,
+        derive: typing.Callable[..., typing.Any] | str | None = None,
+        depends: types.StrSequenceOrSet | str | None = None,
+        depends_on: types.StrSequenceOrSet | str | None = None,
+        requires: types.StrSequenceOrSet | str | None = None,
+        dependencies: types.StrSequenceOrSet | str | None = None,
+        compute: typing.Callable[..., typing.Any] | str | None = None,
+        deriver: typing.Callable[..., typing.Any] | str | None = None,
+        method: str | None = None,
+        method_name: str | None = None,
+        serialize: typing.Callable[..., typing.Any] | str | None = None,
+        func: typing.Callable[..., typing.Any] | None = None,
+        recompute_on: typing.Any = None,
+        recompute_when: typing.Any = None,
+        recompute: typing.Any = None,
+        allow_input: bool | typing.Callable[..., bool] = True,
+        allow_manual: bool | typing.Callable[..., bool] | None = None,
+        allow_direct_input: bool | typing.Callable[..., bool] | None = None,
+        allow_direct: bool | typing.Callable[..., bool] | None = None,
+        manual: bool | typing.Callable[..., bool] | None = None,
+        compare: typing.Callable[[typing.Any, typing.Any], bool] | None = None,
+        conflict_error: bool = True,
+        reject_conflicts: bool | None = None,
+        reject_conflict: bool | None = None,
+        on_conflict: bool | None = None,
+        field: Field | type[Field] | None = None,
+        value_field: Field | type[Field] | None = None,
+        inner: Field | type[Field] | None = None,
+        **kwargs: Unpack[_BaseFieldKwargs],
+    ) -> None:
+        super().__init__(**kwargs)
+
+        dependency_aliases = {
+            "depends": depends,
+            "depends_on": depends_on,
+            "requires": requires,
+            "dependencies": dependencies,
+        }
+        specified_dependencies = {
+            name: value
+            for name, value in dependency_aliases.items()
+            if value is not None
+        }
+        if (
+            len(
+                {
+                    self._normalize_dependencies(value)
+                    for value in specified_dependencies.values()
+                }
+            )
+            > 1
+        ):
+            raise ValueError(
+                "Only one of 'depends', 'depends_on', 'requires', or "
+                "'dependencies' may be provided."
+            )
+
+        dependency_value = next(iter(specified_dependencies.values()), None)
+        derive_value: typing.Callable[..., typing.Any] | str | None = derive
+
+        if isinstance(derive_value, Field) or (
+            isinstance(derive_value, type) and issubclass(derive_value, Field)
+        ):
+            if value_field is None and field is None and inner is None:
+                value_field = derive_value
+            derive_value = None
+
+        # Also allow the dependency collection to be passed positionally.  This
+        # makes ``Derived(derive, "currency", ...)`` and
+        # ``Derived(("currency", ...), derive)`` both convenient.
+        if (
+            derive_value is not None
+            and not isinstance(derive_value, str)
+            and not callable(derive_value)
+        ):
+            if dependency_value is None:
+                dependency_value = typing.cast("types.StrSequenceOrSet", derive_value)
+            derive_value = None
+
+        for arg in args:
+            if isinstance(arg, Field) or (
+                isinstance(arg, type) and issubclass(arg, Field)
+            ):
+                if value_field is None and field is None and inner is None:
+                    value_field = arg
+            elif isinstance(arg, str) or callable(arg):
+                if derive_value is not None:
+                    raise ValueError("Multiple derive callables were provided.")
+                derive_value = arg
+            else:
+                if dependency_value is not None:
+                    raise ValueError("Dependencies were provided more than once.")
+                dependency_value = typing.cast("types.StrSequenceOrSet", arg)
+
+        derive_aliases = [
+            value
+            for value in (
+                derive_value,
+                compute,
+                deriver,
+                method,
+                method_name,
+                serialize,
+                func,
+            )
+            if value is not None
+        ]
+        if len(derive_aliases) > 1:
+            raise ValueError(
+                "Only one of 'derive', 'compute', or 'deriver' may be provided."
+            )
+        derive_value = derive_aliases[0] if derive_aliases else None
+        if derive_value is None:
+            raise ValueError("A 'derive' callable or method name is required.")
+
+        self.depends = self._normalize_dependencies(dependency_value)
+        # Public aliases for the dependency declaration.
+        self.depends_on = self.depends
+        self.requires = self.depends
+        self.dependencies = self.depends
+
+        self.recompute_on = (
+            recompute_on
+            if recompute_on is not None
+            else recompute_when
+            if recompute_when is not None
+            else recompute
+        )
+
+        if allow_manual is not None:
+            allow_input = allow_manual
+        if allow_direct_input is not None:
+            allow_input = allow_direct_input
+        if allow_direct is not None:
+            allow_input = allow_direct
+        if manual is not None:
+            allow_input = manual
+        self.allow_input = allow_input
+        self.allow_manual = allow_input
+        self.compare = compare
+        if reject_conflicts is not None:
+            conflict_error = reject_conflicts
+        if reject_conflict is not None:
+            conflict_error = reject_conflict
+        if on_conflict is not None:
+            conflict_error = on_conflict
+        self.conflict_error = conflict_error
+
+        value_field = value_field if value_field is not None else field
+        value_field = value_field if value_field is not None else inner
+        if value_field is None:
+            self.value_field: Field | None = None
+        else:
+            try:
+                self.value_field = _resolve_field_instance(value_field)
+            except _FieldInstanceResolutionError as error:
+                raise ValueError(
+                    "'field' must be a subclass or instance of "
+                    "marshmallow.fields.Field."
+                ) from error
+
+        self.derive = derive_value
+        self.compute = derive_value
+        self._derive_method_name: str | None = (
+            derive_value if isinstance(derive_value, str) else None
+        )
+        self._derive_func: typing.Callable[..., typing.Any] | None = (
+            None
+            if self._derive_method_name
+            else typing.cast("typing.Callable[..., typing.Any]", derive_value)
+        )
+
+    @staticmethod
+    def _normalize_dependencies(
+        value: types.StrSequenceOrSet | str | None,
+    ) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            return (value,)
+        return tuple(value)
+
+    def _bind_to_schema(self, field_name: str, parent: Schema | Field) -> None:
+        if self._derive_method_name is not None:
+            owner = parent.root if isinstance(parent, Field) else parent
+            method = getattr(owner, self._derive_method_name, None)
+            if method is None:
+                raise ValueError(
+                    f"Derived field {field_name!r} refers to unknown method "
+                    f"{self._derive_method_name!r}."
+                )
+            self._derive_func = utils.callable_or_raise(method)
+        if self.value_field is not None:
+            self.value_field = copy.deepcopy(self.value_field)
+            self.value_field._bind_to_schema(field_name, self)
+        super()._bind_to_schema(field_name, parent)
+
+    def _serialize(self, value, attr, obj, **kwargs):
+        if self.value_field is not None:
+            return self.value_field._serialize(value, attr, obj, **kwargs)
+        return value
+
+    def serialize(
+        self,
+        attr: str,
+        obj: typing.Any,
+        accessor: (
+            typing.Callable[[typing.Any, str, typing.Any], typing.Any] | None
+        ) = None,
+        **kwargs,
+    ):
+        if self._CHECK_ATTRIBUTE:
+            value = self.get_value(obj, attr, accessor=accessor)
+            if value is missing_ and self.depends and self._derive_func is not None:
+                schema = self.root
+                values = {}
+                for dependency in self.depends:
+                    dependency_field = (
+                        schema.fields.get(dependency) if schema is not None else None
+                    )
+                    dependency_value = (
+                        dependency_field.get_value(obj, dependency, accessor=accessor)
+                        if dependency_field is not None
+                        else missing_
+                    )
+                    if dependency_value is missing_:
+                        values = {}
+                        break
+                    values[dependency] = dependency_value
+                if values:
+                    value = self.derive_value(values)
+            if value is missing_:
+                default = self.dump_default
+                value = default() if callable(default) else default
+            if value is missing_:
+                return value
+        else:
+            value = None
+        return self._serialize(value, attr, obj, **kwargs)
+
+    def _deserialize(self, value, attr, data, **kwargs):
+        if self.value_field is not None:
+            return self.value_field.deserialize(value, attr, data, **kwargs)
+        return value
+
+    def missing_dependencies(
+        self, values: typing.Mapping[str, typing.Any]
+    ) -> list[str]:
+        """Return the dependencies that do not have a usable value."""
+        return [
+            name
+            for name in self.depends
+            if name not in values or values[name] is missing_
+        ]
+
+    def _call_with_values(  # noqa: PLR0911
+        self,
+        func: typing.Callable[..., typing.Any],
+        values: typing.Mapping[str, typing.Any],
+        context: typing.Mapping[str, typing.Any],
+    ) -> typing.Any:
+        """Call a user callable with dependency and contextual values.
+
+        The flexible calling convention keeps the field declarative while
+        supporting the common ``lambda currency, tax_rate, province: ...``,
+        ``lambda values: ...``, and ``**kwargs`` styles.
+        """
+        try:
+            signature = inspect.signature(func)
+        except (TypeError, ValueError):
+            return func(**dict(values))
+
+        parameters = signature.parameters
+        accepts_kwargs = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+        )
+        accepted_keywords = {
+            name
+            for name, param in parameters.items()
+            if param.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+
+        dependency_kwargs = {
+            name: values[name] for name in self.depends if name in values
+        }
+        dependencies_are_keywords = bool(self.depends) and all(
+            name in accepted_keywords for name in self.depends
+        )
+        if dependencies_are_keywords:
+            call_kwargs = dict(dependency_kwargs)
+            call_kwargs.update(
+                {
+                    name: value
+                    for name, value in context.items()
+                    if name in accepted_keywords and name not in values
+                }
+            )
+            return func(**call_kwargs)
+
+        mapping_name = next(
+            (
+                name
+                for name in _DERIVED_MAPPING_NAMES
+                if name in accepted_keywords and name not in self.depends
+            ),
+            None,
+        )
+        if mapping_name is not None:
+            call_kwargs = {mapping_name: values}
+            call_kwargs.update(
+                {
+                    name: value
+                    for name, value in context.items()
+                    if name in accepted_keywords
+                    and name != mapping_name
+                    and name not in values
+                }
+            )
+            return func(**call_kwargs)
+
+        if accepts_kwargs:
+            return func(**{**dependency_kwargs, **context})
+
+        positional = [
+            param
+            for param in parameters.values()
+            if param.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        if len(positional) == 1 and len(self.depends) > 1:
+            call_kwargs = {
+                name: value
+                for name, value in context.items()
+                if name in accepted_keywords and name not in values
+            }
+            return func(values, **call_kwargs)
+        if positional and len(positional) >= len(self.depends):
+            call_kwargs = {
+                name: value
+                for name, value in context.items()
+                if name in accepted_keywords
+                and name not in {param.name for param in positional}
+                and name not in values
+            }
+            return func(
+                *(values[name] for name in self.depends),
+                **call_kwargs,
+            )
+
+        if any(
+            param.kind is inspect.Parameter.VAR_POSITIONAL
+            for param in parameters.values()
+        ):
+            call_kwargs = {
+                name: value
+                for name, value in context.items()
+                if name in accepted_keywords and name not in values
+            }
+            return func(*(values[name] for name in self.depends), **call_kwargs)
+
+        call_kwargs = {
+            name: value
+            for name, value in {**values, **context}.items()
+            if accepts_kwargs or name in accepted_keywords
+        }
+        return func(**call_kwargs)
+
+    def derive_value(
+        self,
+        values: typing.Mapping[str, typing.Any],
+        **context: typing.Any,
+    ) -> typing.Any:
+        """Compute the derived value from a mapping of dependency values."""
+        if self._derive_func is None:
+            raise ValueError(f"Derived field {self.name!r} is not bound to a schema.")
+        missing = self.missing_dependencies(values)
+        if missing:
+            raise self.make_error(
+                "missing_dependencies",
+                field_name=self.name,
+                dependencies=", ".join(missing),
+            )
+        return self._call_with_values(self._derive_func, values, context)
+
+    def should_recompute(  # noqa: PLR0911
+        self,
+        values: typing.Mapping[str, typing.Any],
+        *,
+        previous_values: typing.Mapping[str, typing.Any],
+        changed: typing.AbstractSet[str],
+        partial: bool | types.StrSequenceOrSet | None,
+        explicit: bool,
+        previous_value: typing.Any = missing_,
+    ) -> bool | None:
+        """Return the explicit recompute decision, or ``None`` for the default."""
+        if self.recompute_on is None:
+            return None
+        if callable(self.recompute_on):
+            return bool(
+                self._call_with_values(
+                    self.recompute_on,
+                    values,
+                    {
+                        "previous": previous_values,
+                        "previous_values": previous_values,
+                        "previous_data": previous_values,
+                        "changed": changed,
+                        "partial": partial,
+                        "explicit": explicit,
+                        "previous_value": previous_value,
+                        "field": self,
+                        "field_name": self.name,
+                        "schema": self.root,
+                    },
+                )
+            )
+        if isinstance(self.recompute_on, str):
+            option = self.recompute_on.lower()
+            if option in {"always", "true", "yes"}:
+                return True
+            if option in {"never", "false", "no", "none"}:
+                return False
+            if option in {"change", "changed", "changes", "default"}:
+                return bool(changed) or previous_value is missing_
+            return self.recompute_on in changed
+        return bool(set(self.recompute_on) & changed)
+
+
+DerivedField = Derived
+Computed = Derived
+ComputedField = Derived
 
 
 _ContantT = typing.TypeVar("_ContantT")

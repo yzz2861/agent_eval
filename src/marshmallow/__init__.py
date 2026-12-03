@@ -11,11 +11,13 @@ from marshmallow.exceptions import ValidationError
 from marshmallow.schema import Schema, SchemaOpts
 
 from . import fields
+from .fields import Derived
 
 __all__ = [
     "EXCLUDE",
     "INCLUDE",
     "RAISE",
+    "Derived",
     "Schema",
     "SchemaOpts",
     "ValidationError",

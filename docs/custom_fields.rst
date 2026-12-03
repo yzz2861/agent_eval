@@ -95,6 +95,44 @@ Both :class:`Function <marshmallow.fields.Function>` and :class:`Method <marshma
     result = schema.load({"balance": "100.00"})
     result["balance"]  # => 100.0
 
+Derived fields
+--------------
+
+A :class:`Derived <marshmallow.fields.Derived>` field computes its value from
+other fields declared in the schema.  The dependency names are explicit, so the
+field is evaluated after those fields have been deserialized and validated.
+
+.. code-block:: python
+
+    class InvoiceSchema(Schema):
+        currency = fields.Str()
+        tax_rate = fields.Decimal(as_string=True)
+        province = fields.Str()
+        billing_area = fields.Derived(
+            depends=("currency", "tax_rate", "province"),
+            derive=lambda currency, tax_rate, province: (
+                f"{currency}:{tax_rate}:{province}"
+            ),
+        )
+
+Values may still be supplied directly for compatibility with older callers.
+If the inputs are present and produce a different value, the field reports a
+conflict under the input key.  During a partial update, pass previous data as
+``previous_data`` (or rely on the last successful load on the schema instance)
+so unchanged dependencies, such as the currency when only the province changes,
+can be reused.  Missing dependencies are reported by name.
+
+.. code-block:: python
+
+    schema = InvoiceSchema()
+    previous = schema.load(
+        {"currency": "CNY", "tax_rate": "13", "province": "Beijing"}
+    )
+    updated = schema.load(
+        {"province": "Shanghai"}, partial=True, previous_data=previous
+    )
+    updated["billing_area"]  # => "CNY:13:Shanghai"
+
 .. _using_context:
 
 Using context
