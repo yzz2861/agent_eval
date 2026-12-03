@@ -1080,6 +1080,47 @@ The expected signature and default implementations for these functions is:
     def after(outcome, hook_name, hook_impls, kwargs):
         pass
 
+
+Structured tracing
+------------------
+The built-in tracer above produces human-readable text lines.  For
+programmatic forensics--which implementation actually ran, whether a
+``firstresult`` hook short-circuited, and which wrapper changed a value--
+:class:`~pluggy.StructuredTracer` emits structured
+:class:`~pluggy.TraceEvent` records.  Tracing can be started and stopped at
+any time::
+
+    tracer = pm.start_structured_trace()
+    pm.hook.my_hook(...)
+    print(tracer.render())  # indented, layer-aware tree
+    tracer.stop()
+
+It is also available as a context manager::
+
+    with pm.structured_trace() as tracer:
+        pm.hook.my_hook(...)
+    events = tracer.events
+
+Each event carries its ``kind`` and ``hook_name``, correlation identifiers
+(``call_id``, ``parent_call_id`` and ``depth``), the call-site ``source``
+and the concrete ``plugin_name`` and implementation location.  The
+``hook_impl_start`` and ``hook_impl_result`` events name the implementations
+that really executed, ``firstresult_short_circuit`` records the winning
+implementation and how many implementations were skipped, and
+``wrapper_result`` records the value before and after each wrapper together
+with a ``changed`` flag.  A recursive or re-entrant call of the same hook
+gets a nested span, so the rendered tree makes it clear which implementation
+produced each layer's result.
+
+Trace callbacks are fault-isolated: a sink that raises is captured in
+``tracer.errors`` and can never change the hook's business result.  Events
+can be streamed as JSON Lines through :class:`~pluggy.JsonLinesSink`, and
+:func:`~pluggy.render_trace_tree` renders an existing event list.
+
+A runnable quality-control example, including a recursive ``firstresult``
+implementation that rewrites the page value, is shipped as
+``docs/examples/structured_trace_qc.py``.
+
 Public API
 **********
 Please see the :doc:`api_reference`.

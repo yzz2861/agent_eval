@@ -1,0 +1,6 @@
+Add :class:`pluggy.StructuredTracer` and
+:meth:`pluggy.PluginManager.start_structured_trace` for startable/stoppable
+structured hook tracing. Events record the call site, the concrete
+implementation that ran, ``firstresult`` short-circuits and wrapper value
+changes, correlate recursive/re-entrant calls through span ids, and isolate
+failing trace sinks so tracing never changes hook results.

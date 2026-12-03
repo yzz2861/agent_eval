@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from collections.abc import Iterable
+from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
+from contextlib import contextmanager
 import inspect
 import types
 from typing import Any
@@ -27,6 +29,8 @@ from ._hooks import HookRelay
 from ._hooks import HookspecOpts
 from ._hooks import normalize_hookimpl_opts
 from ._result import Result
+from ._structured_trace import StructuredTracer
+from ._structured_trace import tracer_context
 
 
 if TYPE_CHECKING:
@@ -168,6 +172,8 @@ class PluginManager:
             "pluginmanage"
         )
         self._inner_hookexec = _multicall
+        #: Active structured tracer, or ``None`` when structured tracing is off.
+        self._structured_tracer: StructuredTracer | None = None
 
     def _hookexec(
         self,
@@ -178,7 +184,11 @@ class PluginManager:
     ) -> object | list[object]:
         # called from all hookcaller instances.
         # enable_tracing will set its own wrapping function at self._inner_hookexec
-        return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+        tracer = self._structured_tracer
+        if tracer is None or not tracer.enabled:
+            return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+        with tracer_context(tracer):
+            return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
 
     def register(self, plugin: _Plugin, name: str | None = None) -> str | None:
         """Register a plugin and return its name.
@@ -648,6 +658,76 @@ class PluginManager:
             hooktrace.root.indent -= 1
 
         return self.add_hookcall_monitoring(before, after)
+
+    @property
+    def structured_tracer(self) -> StructuredTracer | None:
+        """The active structured tracer, or ``None`` when tracing is off."""
+        return self._structured_tracer
+
+    def start_structured_trace(
+        self,
+        sink: Callable[[Any], None] | None = None,
+        *,
+        record: bool = True,
+        name: str | None = None,
+    ) -> StructuredTracer:
+        """Start structured tracing for every hook call on this manager.
+
+        Returns the :class:`~pluggy._structured_trace.StructuredTracer`.
+        Events are available on ``tracer.events`` and a readable layer tree
+        via ``tracer.render()``.  Call :meth:`stop_structured_trace` or
+        ``tracer.stop()`` to turn tracing off.
+
+        A failing ``sink`` (or any trace callback) is isolated: it is recorded
+        on the tracer and never changes hook results.
+        """
+        tracer = StructuredTracer(sink, record=record, name=name)
+        tracer.start(self)
+        return tracer
+
+    def stop_structured_trace(self) -> StructuredTracer | None:
+        """Stop structured tracing and return the tracer that was active.
+
+        Returns ``None`` if no structured tracer was attached.
+        """
+        tracer = self._structured_tracer
+        if tracer is not None:
+            tracer.stop()
+        return tracer
+
+    def enable_structured_tracing(
+        self,
+        sink: Callable[[Any], None] | None = None,
+        *,
+        record: bool = True,
+        name: str | None = None,
+    ) -> Callable[[], None]:
+        """Enable structured tracing; return an undo function that stops it.
+
+        Mirrors :meth:`enable_tracing` for the legacy text tracer.
+        """
+        tracer = self.start_structured_trace(sink, record=record, name=name)
+        return tracer.stop
+
+    @contextmanager
+    def structured_trace(
+        self,
+        sink: Callable[[Any], None] | None = None,
+        *,
+        record: bool = True,
+        name: str | None = None,
+    ) -> Iterator[StructuredTracer]:
+        """Context manager enabling structured tracing for the block.
+
+        Yields the active :class:`~pluggy.StructuredTracer` and stops it on
+        exit, so trace events stay available after the block via the yielded
+        tracer.
+        """
+        tracer = self.start_structured_trace(sink, record=record, name=name)
+        try:
+            yield tracer
+        finally:
+            tracer.stop()
 
     def subset_hook_caller(
         self, name: str, remove_plugins: Iterable[_Plugin]

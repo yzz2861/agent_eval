@@ -12,6 +12,12 @@ __all__ = [
     "PluginManager",
     "PluginValidationError",
     "Result",
+    "StructuredTracer",
+    "TraceEvent",
+    "TraceRecord",
+    "TraceRecorder",
+    "JsonLinesSink",
+    "render_trace_tree",
     "__version__",
 ]
 from ._hooks import HookCaller
@@ -25,6 +31,12 @@ from ._manager import PluginManager
 from ._manager import PluginValidationError
 from ._result import HookCallError
 from ._result import Result
+from ._structured_trace import JsonLinesSink
+from ._structured_trace import render_trace_tree
+from ._structured_trace import StructuredTracer
+from ._structured_trace import TraceEvent
+from ._structured_trace import TraceRecord
+from ._structured_trace import TraceRecorder
 from ._warnings import PluggyTeardownRaisedWarning
 from ._warnings import PluggyWarning
 

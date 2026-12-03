@@ -37,6 +37,16 @@ API Reference
     :show-inheritance:
     :members:
 
+.. autoclass:: pluggy.StructuredTracer()
+    :members:
+
+.. autoclass:: pluggy.TraceEvent()
+    :show-inheritance:
+    :members:
+
+.. autoclass:: pluggy.JsonLinesSink()
+    :members:
+
 .. autoclass:: pluggy.HookImpl()
     :members:
 
