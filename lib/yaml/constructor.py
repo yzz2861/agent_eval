@@ -24,6 +24,10 @@ class BaseConstructor:
     def __init__(self):
         self.constructed_objects = {}
         self.recursive_objects = {}
+        self.path_constructors = []
+        self.constructed_path_objects = {}
+        self.recursive_path_objects = {}
+        self.construction_paths = {}
         self.state_generators = []
         self.deep_construct = False
 
@@ -52,7 +56,7 @@ class BaseConstructor:
         return None
 
     def construct_document(self, node):
-        data = self.construct_object(node)
+        data = self.construct_object(node, path=())
         while self.state_generators:
             state_generators = self.state_generators
             self.state_generators = []
@@ -61,41 +65,62 @@ class BaseConstructor:
                     pass
         self.constructed_objects = {}
         self.recursive_objects = {}
+        self.constructed_path_objects = {}
+        self.recursive_path_objects = {}
+        self.construction_paths = {}
         self.deep_construct = False
         return data
 
-    def construct_object(self, node, deep=False):
-        if node in self.constructed_objects:
-            return self.constructed_objects[node]
+    def construct_object(self, node, deep=False, path=None):
+        if path is None:
+            path = ()
+        if node not in self.construction_paths:
+            self.construction_paths[node] = tuple(path)
+        path_constructor = self.find_path_constructor(node, path)
+        path_object = self.find_constructed_path_object(node, path)
+        if path_constructor is None:
+            if path_object is not None:
+                return path_object
+            object_key = node
+            constructed_objects = self.constructed_objects
+            recursive_objects = self.recursive_objects
+        else:
+            rule_id, constructor = path_constructor
+            object_key = (node, rule_id)
+            constructed_objects = self.constructed_path_objects
+            recursive_objects = self.recursive_path_objects
+        if object_key in constructed_objects:
+            return constructed_objects[object_key]
         if deep:
             old_deep = self.deep_construct
             self.deep_construct = True
-        if node in self.recursive_objects:
+        if object_key in recursive_objects:
             raise ConstructorError(None, None,
                     "found unconstructable recursive node", node.start_mark)
-        self.recursive_objects[node] = None
-        constructor = None
+        recursive_objects[object_key] = None
         tag_suffix = None
-        if node.tag in self.yaml_constructors:
-            constructor = self.yaml_constructors[node.tag]
-        else:
-            for tag_prefix in self.yaml_multi_constructors:
-                if tag_prefix is not None and node.tag.startswith(tag_prefix):
-                    tag_suffix = node.tag[len(tag_prefix):]
-                    constructor = self.yaml_multi_constructors[tag_prefix]
-                    break
+        if path_constructor is None:
+            constructor = None
+            if node.tag in self.yaml_constructors:
+                constructor = self.yaml_constructors[node.tag]
             else:
-                if None in self.yaml_multi_constructors:
-                    tag_suffix = node.tag
-                    constructor = self.yaml_multi_constructors[None]
-                elif None in self.yaml_constructors:
-                    constructor = self.yaml_constructors[None]
-                elif isinstance(node, ScalarNode):
-                    constructor = self.__class__.construct_scalar
-                elif isinstance(node, SequenceNode):
-                    constructor = self.__class__.construct_sequence
-                elif isinstance(node, MappingNode):
-                    constructor = self.__class__.construct_mapping
+                for tag_prefix in self.yaml_multi_constructors:
+                    if tag_prefix is not None and node.tag.startswith(tag_prefix):
+                        tag_suffix = node.tag[len(tag_prefix):]
+                        constructor = self.yaml_multi_constructors[tag_prefix]
+                        break
+                else:
+                    if None in self.yaml_multi_constructors:
+                        tag_suffix = node.tag
+                        constructor = self.yaml_multi_constructors[None]
+                    elif None in self.yaml_constructors:
+                        constructor = self.yaml_constructors[None]
+                    elif isinstance(node, ScalarNode):
+                        constructor = self.__class__.construct_scalar
+                    elif isinstance(node, SequenceNode):
+                        constructor = self.__class__.construct_sequence
+                    elif isinstance(node, MappingNode):
+                        constructor = self.__class__.construct_mapping
         if tag_suffix is None:
             data = constructor(self, node)
         else:
@@ -108,8 +133,8 @@ class BaseConstructor:
                     pass
             else:
                 self.state_generators.append(generator)
-        self.constructed_objects[node] = data
-        del self.recursive_objects[node]
+        constructed_objects[object_key] = data
+        del recursive_objects[object_key]
         if deep:
             self.deep_construct = old_deep
         return data
@@ -121,40 +146,96 @@ class BaseConstructor:
                     node.start_mark)
         return node.value
 
-    def construct_sequence(self, node, deep=False):
+    def construct_sequence(self, node, deep=False, base_path=None):
         if not isinstance(node, SequenceNode):
             raise ConstructorError(None, None,
                     "expected a sequence node, but found %s" % node.id,
                     node.start_mark)
-        return [self.construct_object(child, deep=deep)
-                for child in node.value]
+        base_path = self.get_construction_path(node, base_path)
+        values = []
+        for index, child in enumerate(node.value):
+            values.append(self.construct_object(child, deep=deep,
+                    path=base_path + (index,)))
+        return values
 
-    def construct_mapping(self, node, deep=False):
+    def construct_mapping(self, node, deep=False, base_path=None):
         if not isinstance(node, MappingNode):
             raise ConstructorError(None, None,
                     "expected a mapping node, but found %s" % node.id,
                     node.start_mark)
+        base_path = self.get_construction_path(node, base_path)
         mapping = {}
         for key_node, value_node in node.value:
             key = self.construct_object(key_node, deep=deep)
             if not isinstance(key, collections.abc.Hashable):
                 raise ConstructorError("while constructing a mapping", node.start_mark,
                         "found unhashable key", key_node.start_mark)
-            value = self.construct_object(value_node, deep=deep)
+            path = base_path + (self.get_path_element(key),)
+            value = self.construct_object(value_node, deep=deep, path=path)
             mapping[key] = value
         return mapping
 
-    def construct_pairs(self, node, deep=False):
+    def construct_pairs(self, node, deep=False, base_path=None):
         if not isinstance(node, MappingNode):
             raise ConstructorError(None, None,
                     "expected a mapping node, but found %s" % node.id,
                     node.start_mark)
+        base_path = self.get_construction_path(node, base_path)
         pairs = []
         for key_node, value_node in node.value:
             key = self.construct_object(key_node, deep=deep)
-            value = self.construct_object(value_node, deep=deep)
+            path = base_path + (self.get_path_element(key),)
+            value = self.construct_object(value_node, deep=deep, path=path)
             pairs.append((key, value))
         return pairs
+
+    def add_path_constructor(self, path, constructor, tag=None):
+        path = tuple(self.check_path_element(element) for element in path)
+        self.path_constructors.append((tag, path, constructor))
+
+    def find_path_constructor(self, node, path):
+        current_path = tuple(path)
+        for rule_id, rule in enumerate(self.path_constructors):
+            tag, path, constructor = rule
+            if (tag is None or tag == node.tag) \
+                    and self.path_matches(path, current_path):
+                return rule_id, constructor
+        return None
+
+    def find_constructed_path_object(self, node, path):
+        for rule_id, rule in enumerate(self.path_constructors):
+            tag, rule_path, rule_constructor = rule
+            object_key = (node, rule_id)
+            if object_key in self.constructed_path_objects \
+                    and (tag is None or tag == node.tag) \
+                    and self.path_matches(rule_path, path):
+                return self.constructed_path_objects[object_key]
+        return None
+
+    def path_matches(self, rule_path, current_path):
+        if len(rule_path) != len(current_path):
+            return False
+        return all(rule_element is None or rule_element == current_element
+                for rule_element, current_element
+                in zip(rule_path, current_path))
+
+    def check_path_element(self, element):
+        if element is not None and (
+                isinstance(element, bool) or not isinstance(element, (str, int))):
+            raise ConstructorError(None, None,
+                    "invalid path element: %r" % (element,), None)
+        return element
+
+    def get_path_element(self, key):
+        if isinstance(key, str) or (
+                isinstance(key, int) and not isinstance(key, bool)):
+            return key
+        return None
+
+    def get_construction_path(self, node, base_path):
+        if base_path is not None:
+            return tuple(base_path)
+        return self.construction_paths.get(node, ())
 
     @classmethod
     def add_constructor(cls, tag, constructor):
@@ -361,7 +442,7 @@ class SafeConstructor(BaseConstructor):
         if not isinstance(node, SequenceNode):
             raise ConstructorError("while constructing an ordered map", node.start_mark,
                     "expected a sequence, but found %s" % node.id, node.start_mark)
-        for subnode in node.value:
+        for index, subnode in enumerate(node.value):
             if not isinstance(subnode, MappingNode):
                 raise ConstructorError("while constructing an ordered map", node.start_mark,
                         "expected a mapping of length 1, but found %s" % subnode.id,
@@ -372,7 +453,8 @@ class SafeConstructor(BaseConstructor):
                         subnode.start_mark)
             key_node, value_node = subnode.value[0]
             key = self.construct_object(key_node)
-            value = self.construct_object(value_node)
+            path = (index, self.get_path_element(key))
+            value = self.construct_object(value_node, path=path)
             omap.append((key, value))
 
     def construct_yaml_pairs(self, node):
@@ -382,7 +464,7 @@ class SafeConstructor(BaseConstructor):
         if not isinstance(node, SequenceNode):
             raise ConstructorError("while constructing pairs", node.start_mark,
                     "expected a sequence, but found %s" % node.id, node.start_mark)
-        for subnode in node.value:
+        for index, subnode in enumerate(node.value):
             if not isinstance(subnode, MappingNode):
                 raise ConstructorError("while constructing pairs", node.start_mark,
                         "expected a mapping of length 1, but found %s" % subnode.id,
@@ -393,7 +475,8 @@ class SafeConstructor(BaseConstructor):
                         subnode.start_mark)
             key_node, value_node = subnode.value[0]
             key = self.construct_object(key_node)
-            value = self.construct_object(value_node)
+            path = (index, self.get_path_element(key))
+            value = self.construct_object(value_node, path=path)
             pairs.append((key, value))
 
     def construct_yaml_set(self, node):
