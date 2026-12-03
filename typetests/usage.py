@@ -92,6 +92,27 @@ class MyAppendPatch(jsonpatch.JsonPatchWithAppend):
 assert_type(MyAppendPatch.from_diff(doc, {}), MyAppendPatch)
 assert_type(MyAppendPatch.from_string('[]'), MyAppendPatch)
 
+# structural precondition extension
+
+
+def item_identity(item: Any) -> str:
+    return item['id']
+
+
+class MyStructurePatch(jsonpatch.JsonPatchWithStructure):
+    item_identity = staticmethod(item_identity)
+
+
+structure_patch = MyStructurePatch.from_diff(
+    {'items': [{'id': 'a'}]}, {'items': [{'id': 'a'}, {'id': 'b'}]},
+    generate_structure_tests=True, item_identity=item_identity)
+assert_type(structure_patch, MyStructurePatch)
+assert_type(structure_patch.to_string(), str)
+assert_type(
+    jsonpatch.TestStructureOperation(
+        {'op': 'test_structure', 'path': '/items', 'length': 1}).apply(doc),
+    Any)
+
 # operations
 operation = jsonpatch.AddOperation({'op': 'add', 'path': '/a/0', 'value': 1})
 assert_type(operation.apply({'a': []}), Any)

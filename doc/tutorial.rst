@@ -314,7 +314,7 @@ shows up escaped in the generated path.
 .. code-block:: python
 
     >>> patch = jsonpatch.make_patch({}, {'/fields/test': '123456'})
-    >>> patch.patch
+    >>> patch.patch  # doctest: +NORMALIZE_WHITESPACE
     [{'op': 'add', 'path': '/~1fields~1test', 'value': '123456'}]
     >>> patch.apply({})
     {'/fields/test': '123456'}
@@ -564,3 +564,62 @@ diff behavior. ``optimization=False`` disables moves but retains suffix
 detection. ``generate_test_ops=True`` also tests the original string before
 appending. As with custom operations, ``in_place=True, atomic=True`` uses
 the existing copy-based rollback fallback.
+
+Structural precondition extension
+---------------------------------
+
+``JsonPatchWithStructure`` adds the non-RFC ``test_structure`` operation. A
+structural test checks an array's type and length. For a move it can also
+check the source and target indices. When an application supplies an item
+identity function, an append at ``-`` also records the whole array's item
+identities, distinguishing array changes that change the meaning of a later
+operation from unrelated object members:
+
+.. code-block:: python
+
+    >>> import copy
+    >>> def item_identity(item):
+    ...     return item['id']
+    ...
+    >>> class Patch(jsonpatch.JsonPatchWithStructure):
+    ...     item_identity = staticmethod(item_identity)
+    ...
+    >>> approved = {'items': [{'id': 'a', 'value': 1},
+    ...               {'id': 'b', 'value': 1}], 'meta': {}}
+    >>> target = {'items': [{'id': 'a', 'value': 1},
+    ...             {'id': 'b', 'value': 1},
+    ...             {'id': 'c', 'value': 2}], 'meta': {}}
+    >>> patch = Patch.from_diff(approved, target,
+    ...                         generate_structure_tests=True,
+    ...                         item_identity=item_identity)
+    >>> patch.patch
+    [{'op': 'test_structure', 'path': '/items', 'length': 2,
+      'all_identities': ['a', 'b']},
+     {'op': 'add', 'path': '/items/2',
+      'value': {'id': 'c', 'value': 2}}]
+
+Swapping the two equal array items changes their identities, so the saved
+patch fails even though the JSON values in the array remain equal. Adding a
+member elsewhere does not change the tested array and is allowed:
+
+.. code-block:: python
+
+    >>> swapped = copy.deepcopy(approved)
+    >>> swapped['items'][0], swapped['items'][1] = swapped['items'][1], swapped['items'][0]
+    >>> patch.apply(swapped)
+    Traceback (most recent call last):
+      ...
+    jsonpatch.JsonPatchTestFailed: array item identities do not match the tested structure
+    >>> unrelated = copy.deepcopy(approved)
+    >>> unrelated['meta']['note'] = 'allowed'
+    >>> patch.apply(unrelated)  # doctest: +NORMALIZE_WHITESPACE
+    {'items': [{'id': 'a', 'value': 1}, {'id': 'b', 'value': 1},
+               {'id': 'c', 'value': 2}],
+     'meta': {'note': 'allowed'}}
+
+Without an identity function, structural tests remain pure JSON and only
+check lengths and indices. Persisted patches that must distinguish equal but
+distinct array items should provide a stable application identity and
+configure the same function on the patch class used to load and apply the
+patch. Like the append extension, this is not RFC 6902, so both producer and
+consumer must support it.

@@ -1783,6 +1783,242 @@ class GenerateTestOpsTests(unittest.TestCase):
                                        {'op': 'remove', 'path': '/a'}])
 
 
+def _structure_item_identity(item):
+    return item['id']
+
+
+class StructurePreconditionTests(unittest.TestCase):
+    class Patch(jsonpatch.JsonPatchWithStructure):
+        item_identity = staticmethod(_structure_item_identity)
+
+    def make_patch(self, src, dst, **kwargs):
+        kwargs.setdefault('item_identity', _structure_item_identity)
+        patch = self.Patch.from_diff(
+            src, dst, generate_structure_tests=True, **kwargs)
+        self.assertEqual(patch.apply(copy.deepcopy(src)), dst)
+        return patch
+
+    def test_array_append_records_length_only_by_default(self):
+        patch = jsonpatch.JsonPatchWithStructure.from_diff(
+            {'items': [1, 2]}, {'items': [1, 2, 3]},
+            generate_structure_tests=True)
+        self.assertEqual(patch.patch, [
+            {'op': 'test_structure', 'path': '/items', 'length': 2},
+            {'op': 'add', 'path': '/items/2', 'value': 3},
+        ])
+
+    def test_array_append_records_identities_when_configured(self):
+        def identity(item):
+            return item['id']
+
+        src = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 2, 'id': 'b'}]}
+        dst = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 2, 'id': 'b'},
+                         {'v': 3, 'id': 'c'}]}
+        patch = self.make_patch(src, dst, item_identity=identity)
+        self.assertEqual(patch.patch, [
+            {'op': 'test_structure', 'path': '/items', 'length': 2,
+             'all_identities': ['a', 'b']},
+            {'op': 'add', 'path': '/items/2',
+             'value': {'v': 3, 'id': 'c'}},
+        ])
+
+    def test_root_array_append_with_identities(self):
+        def identity(item):
+            return item['id']
+
+        src = [{'v': 1, 'id': 'a'}]
+        dst = [{'v': 1, 'id': 'a'}, {'v': 2, 'id': 'b'}]
+        patch = self.make_patch(src, dst, item_identity=identity)
+        self.assertEqual(patch.patch, [
+            {'op': 'test_structure', 'path': '', 'length': 1,
+             'all_identities': ['a']},
+            {'op': 'add', 'path': '/1',
+             'value': {'v': 2, 'id': 'b'}},
+        ])
+
+    def test_custom_pointer_syntax(self):
+        patch = jsonpatch.JsonPatchWithStructure.from_diff(
+            {'items': [1]}, {'items': [1, 2]}, pointer_cls=DotJsonPointer,
+            generate_structure_tests=True)
+        self.assertEqual(patch.patch, [
+            {'op': 'test_structure', 'path': 'items', 'length': 1},
+            {'op': 'add', 'path': 'items.1', 'value': 2},
+        ])
+        self.assertEqual(patch.apply({'items': [1]}),
+                         {'items': [1, 2]})
+
+    def test_move_records_source_and_target_indices_by_default(self):
+        patch = jsonpatch.JsonPatchWithStructure.from_diff(
+            {'items': [1, 2, 3]}, {'items': [1, 3, 2]},
+            generate_structure_tests=True)
+        self.assertEqual(patch.patch, [
+            {'op': 'test_structure', 'path': '/items', 'length': 3,
+             'index': 1, 'from_index': 2},
+            {'op': 'move', 'from': '/items/2', 'path': '/items/1'},
+        ])
+
+    def test_move_to_tail_records_structure(self):
+        patch = jsonpatch.JsonPatchWithStructure.from_diff(
+            [4, 1, 2, 3], [1, 2, 3, 4],
+            generate_structure_tests=True)
+        self.assertEqual(patch.patch, [
+            {'op': 'test_structure', 'path': '', 'length': 4,
+             'index': 3, 'from_index': 0},
+            {'op': 'move', 'from': '/0', 'path': '/3'},
+        ])
+
+    def test_move_records_identities_when_configured(self):
+        def identity(item):
+            return item['id']
+
+        src = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 2, 'id': 'b'},
+                         {'v': 3, 'id': 'c'}]}
+        dst = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 3, 'id': 'c'},
+                         {'v': 2, 'id': 'b'}]}
+        patch = self.make_patch(src, dst, item_identity=identity)
+        self.assertEqual(patch.patch, [
+            {'op': 'test_structure', 'path': '/items', 'length': 3,
+             'index': 1, 'from_index': 2,
+             'identities': ['c', 'b']},
+            {'op': 'move', 'from': '/items/2', 'path': '/items/1'},
+        ])
+
+    def test_disabled_by_default(self):
+        patch = jsonpatch.JsonPatchWithStructure.from_diff(
+            {'items': []}, {'items': [1]})
+        self.assertNotIn('test_structure', [op['op'] for op in patch])
+
+    def test_standard_patch_rejects_structure_operation(self):
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            jsonpatch.JsonPatch([
+                {'op': 'test_structure', 'path': '/items', 'length': 0},
+            ])
+
+    def test_rejects_changed_array_length(self):
+        patch = self.make_patch({'items': []}, {'items': [1]})
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            patch.apply({'items': [0]})
+
+    def test_rejects_non_array_container(self):
+        patch = jsonpatch.JsonPatchWithStructure([
+            {'op': 'test_structure', 'path': '/items', 'length': 0},
+        ])
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            patch.apply({'items': {}})
+
+    def test_invalid_structure_operation(self):
+        for operation in (
+                {'op': 'test_structure', 'path': '/items'},
+                {'op': 'test_structure', 'path': '/items', 'length': -1},
+                {'op': 'test_structure', 'path': '/items', 'length': 1,
+                 'index': -1},
+                {'op': 'test_structure', 'path': '/items', 'length': 1,
+                 'identities': 'x'},
+        ):
+            with self.subTest(operation=operation):
+                patch = jsonpatch.JsonPatchWithStructure([operation])
+                with self.assertRaises(jsonpatch.InvalidJsonPatch):
+                    patch.apply({'items': []})
+
+    def test_identity_operation_requires_identity_function(self):
+        patch = jsonpatch.JsonPatchWithStructure([
+            {'op': 'test_structure', 'path': '/items', 'length': 1,
+             'all_identities': ['a']},
+        ])
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            patch.apply({'items': [{'id': 'a'}]})
+
+    def test_atomic_failure_rolls_back_change_before_structure_test(self):
+        doc = {'items': [], 'value': 1}
+        patch = jsonpatch.JsonPatchWithStructure([
+            {'op': 'add', 'path': '/items/0', 'value': 1},
+            {'op': 'test_structure', 'path': '/items', 'length': 0},
+        ])
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            patch.apply(doc, in_place=True, atomic=True)
+        self.assertEqual(doc, {'items': [], 'value': 1})
+
+    def test_equal_items_swap_is_rejected_for_append(self):
+        def identity(item):
+            return item['id']
+
+        class Patch(jsonpatch.JsonPatchWithStructure):
+            item_identity = staticmethod(identity)
+
+        src = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 1, 'id': 'b'}], 'meta': {}}
+        dst = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 1, 'id': 'b'},
+                         {'v': 2, 'id': 'c'}], 'meta': {}}
+        patch = Patch.from_string(Patch.from_diff(
+            src, dst, generate_structure_tests=True,
+            item_identity=identity).to_string())
+        swapped = copy.deepcopy(src)
+        swapped['items'][0], swapped['items'][1] = \
+            swapped['items'][1], swapped['items'][0]
+        swapped['meta']['elsewhere'] = True
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            patch.apply(swapped)
+
+    def test_unrelated_property_change_is_allowed_for_append(self):
+        def identity(item):
+            return item['id']
+
+        class Patch(jsonpatch.JsonPatchWithStructure):
+            item_identity = staticmethod(identity)
+
+        src = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 1, 'id': 'b'}], 'meta': {}}
+        dst = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 1, 'id': 'b'},
+                         {'v': 2, 'id': 'c'}], 'meta': {}}
+        patch = Patch.from_diff(src, dst, generate_structure_tests=True,
+                                item_identity=identity)
+        changed = copy.deepcopy(src)
+        changed['meta']['elsewhere'] = True
+        self.assertEqual(patch.apply(changed), {
+            'items': [{'v': 1, 'id': 'a'},
+                      {'v': 1, 'id': 'b'},
+                      {'v': 2, 'id': 'c'}],
+            'meta': {'elsewhere': True},
+        })
+
+    def test_equal_items_swap_is_rejected_for_move(self):
+        def identity(item):
+            return item['id']
+
+        class Patch(jsonpatch.JsonPatchWithStructure):
+            item_identity = staticmethod(identity)
+
+        src = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 1, 'id': 'b'},
+                         {'v': 2, 'id': 'c'}]}
+        dst = {'items': [{'v': 1, 'id': 'a'},
+                         {'v': 2, 'id': 'c'},
+                         {'v': 1, 'id': 'b'}]}
+        patch = Patch.from_string(Patch.from_diff(
+            src, dst, generate_structure_tests=True,
+            item_identity=identity).to_string())
+        swapped = copy.deepcopy(src)
+        swapped['items'][1], swapped['items'][2] = \
+            swapped['items'][2], swapped['items'][1]
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            patch.apply(swapped)
+
+        changed = copy.deepcopy(src)
+        changed['meta'] = {'elsewhere': True}
+        self.assertEqual(patch.apply(changed), {
+            'items': [{'v': 1, 'id': 'a'},
+                      {'v': 2, 'id': 'c'},
+                      {'v': 1, 'id': 'b'}],
+            'meta': {'elsewhere': True},
+        })
+
+
 class ArrayItemsTests(unittest.TestCase):
     """ The labels that order the items of an array in make_patch run out
     between two items, and have to be spread out again. make_patch gets there

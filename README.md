@@ -33,6 +33,15 @@ See the [tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.h
 for examples.
 Both sender and receiver must support the extension.
 
+Structural precondition extension
+---------------------------------
+`JsonPatchWithStructure` adds a non-RFC `test_structure` operation. It
+records array lengths and move endpoints, plus optional application-defined
+item identities for distinguishing equal but distinct array items. Delayed
+patches can then reject pointer-affecting array changes while allowing
+unrelated object members to change. Both sender and receiver must support the
+extension and use the same item identity function when identities are used.
+
 Type hints
 ----------
 jsonpatch ships type stubs (in the `jsonpatch-stubs` directory, as

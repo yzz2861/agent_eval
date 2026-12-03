@@ -781,6 +781,87 @@ class TestOperation(PatchOperation):
         return obj
 
 
+class TestStructureOperation(PatchOperation):
+    """Tests array structure without testing the values in it."""
+
+    identity_function = None
+
+    def _apply(self, obj, journal):
+        operation = self.operation
+        if 'length' not in operation:
+            raise InvalidJsonPatch(
+                "The operation does not contain a 'length' member", op=self)
+
+        length = operation['length']
+        index = operation.get('index')
+        from_index = operation.get('from_index')
+        if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+            raise InvalidJsonPatch(
+                "'length' must be a non-negative integer", op=self)
+        for member, value_index in (('index', index),
+                                    ('from_index', from_index)):
+            if value_index is not None and (
+                    not isinstance(value_index, int) or
+                    isinstance(value_index, bool) or value_index < 0):
+                raise InvalidJsonPatch(
+                    "'{0}' must be a non-negative integer".format(member),
+                    op=self)
+        identities = operation.get('identities')
+        all_identities = operation.get('all_identities')
+        for identity_list in (identities, all_identities):
+            if identity_list is not None and \
+                    not isinstance(identity_list, MutableSequence):
+                raise InvalidJsonPatch(
+                    "identity members must be lists",
+                    op=self)
+        if (identities is not None or all_identities is not None) and \
+                self.identity_function is None:
+            raise InvalidJsonPatch(
+                "an item identity function is required for this operation",
+                op=self)
+
+        try:
+            container = self.pointer.resolve(obj)
+        except JsonPointerException as ex:
+            raise JsonPatchTestFailed(str(ex), op=self)
+
+        if not isinstance(container, MutableSequence):
+            raise JsonPatchTestFailed(
+                '{0} is not an array'.format(self.location), op=self)
+        if len(container) != length:
+            raise JsonPatchTestFailed(
+                'array length {0} is not equal to tested length {1}'.format(
+                    len(container), length), op=self)
+        for value_index in (index, from_index):
+            if value_index is not None and value_index >= length:
+                raise JsonPatchTestFailed(
+                    'array index {0} is outside an array of length {1}'.format(
+                        value_index, length), op=self)
+        if identities is not None:
+            positions = [value_index for value_index in (from_index, index)
+                         if value_index is not None]
+            if len(identities) != len(positions) or any(
+                    self.operation_identity(container[value_index]) != identity
+                    for value_index, identity in zip(positions, identities)):
+                raise JsonPatchTestFailed(
+                    'array item identities do not match the tested structure',
+                    op=self)
+        if all_identities is not None and [
+                self.operation_identity(item) for item in container
+        ] != all_identities:
+            raise JsonPatchTestFailed(
+                'array item identities do not match the tested structure',
+                op=self)
+        return obj
+
+    def operation_identity(self, value):
+        if self.identity_function is None:
+            raise InvalidJsonPatch(
+                "an item identity function is required for this operation",
+                op=self)
+        return self.identity_function(value)
+
+
 class CopyOperation(PatchOperation):
     """ Copies an object property or an array element to a new location """
 
@@ -870,7 +951,7 @@ def _restore(obj, saved):
 
 _JOURNALED_OPERATIONS = (
     RemoveOperation, AddOperation, ReplaceOperation, MoveOperation,
-    TestOperation, CopyOperation,
+    TestOperation, TestStructureOperation, CopyOperation,
 )
 
 
@@ -1209,10 +1290,52 @@ class JsonPatchWithAppend(JsonPatch):
         return cls(ops, pointer_cls=pointer_cls)
 
 
+class JsonPatchWithStructure(JsonPatchWithAppend):
+    """A JsonPatch with non-RFC structural precondition tests."""
+
+    operations = MappingProxyType(dict(
+        JsonPatchWithAppend.operations,
+        test_structure=TestStructureOperation))
+
+    item_identity = None
+
+    @classmethod
+    def from_diff(cls, src, dst, optimization=True, dumps=None,
+                  pointer_cls=JsonPointer, generate_test_ops=False,
+                  generate_structure_tests=False, item_identity=None):
+        json_dumper = dumps or cls.json_dumper
+        builder = _StructureDiffBuilder(
+            src, dst, json_dumper, pointer_cls=pointer_cls,
+            optimization=optimization,
+            generate_test_ops=generate_test_ops,
+            generate_structure_tests=generate_structure_tests,
+            item_identity=item_identity)
+        builder._compare_values((), None, src, dst)
+        ops = _json_copy(list(builder.execute()))
+        return cls(ops, pointer_cls=pointer_cls)
+
+    def apply(self, obj, in_place=False, atomic=False):
+        if not in_place:
+            for operation in self._ops:
+                if isinstance(operation, TestStructureOperation) and \
+                        ('identities' in operation.operation or
+                         'all_identities' in operation.operation):
+                    operation.identity_function = self.item_identity
+                    operation._apply(obj, _NO_JOURNAL)
+        return super().apply(obj, in_place=in_place, atomic=atomic)
+
+    def _get_operation(self, operation):
+        result = super()._get_operation(operation)
+        if isinstance(result, TestStructureOperation):
+            result.identity_function = self.item_identity
+        return result
+
+
 class DiffBuilder:
 
     def __init__(self, src_doc, dst_doc, dumps=json.dumps, pointer_cls=JsonPointer,
-                 optimization=True, generate_test_ops=False):
+                 optimization=True, generate_test_ops=False,
+                 generate_structure_tests=False, item_identity=None):
         self.dumps = dumps
         # json.dumps builds a JSONEncoder for every call; the default dumps
         # is called once per added and removed value, so cache its encoder
@@ -1221,6 +1344,9 @@ class DiffBuilder:
         self.pointer_cls = pointer_cls
         self.optimization = optimization
         self.generate_test_ops = generate_test_ops
+        self.generate_structure_tests = generate_structure_tests
+        self.item_identity = item_identity
+        self.structure_tests = {}
         # the index of the test operation preceding a remove operation, by
         # the id of the remove operation
         self.remove_tests = {}
@@ -1397,6 +1523,9 @@ class DiffBuilder:
                     self.remove(test_index)
                 self.remove(index)
                 if source != target:
+                    source_location = self._location(tuple(removed))
+                    self._insert_structure_test_for_location(
+                        self._location(path), key, source_location[-1])
                     self.insert({'op': 'move', 'from': removed,
                                  'path': self._new_location(path, key)})
                 else:
@@ -1404,9 +1533,12 @@ class DiffBuilder:
                     self._set_present(removed, True)
                 return
 
+        self._insert_structure_test(path, key)
         new_index = self.insert({'op': 'add',
                                  'path': self._new_location(path, key),
                                  'value': item})
+        if self.generate_structure_tests and isinstance(key, int):
+            self.structure_tests[id(new_index[2])] = new_index[0]
         self.store_index(item, new_index, _ST_ADD)
 
     def _item_removed(self, path, key, item):
@@ -1416,14 +1548,23 @@ class DiffBuilder:
         if index is not None:
             added_location = index[2]['path']
             added = self._parts(added_location)
+            target_location = self._location(tuple(added_location))
+            structure_test = self.structure_tests.pop(id(index[2]), None)
             # The documents are compared in order, so the added item is in
             # the part compared already: it is in front of the removed one,
             # and neither inside it nor moved by removing it
+            if structure_test is not None:
+                self.remove(structure_test)
             self.remove(index)
             if _without_item(source, added) != added:
                 self._set_present(location, False)
-                self.insert({'op': 'move', 'from': location,
-                             'path': added_location})
+                move_operation = {'op': 'move', 'from': location,
+                                  'path': added_location}
+                self._insert_structure_test_for_location(
+                    target_location[:-1], target_location[-1].index()
+                    if isinstance(target_location[-1], _ArrayItem)
+                    else target_location[-1], location[-1])
+                self.insert(move_operation)
             else:
                 # the removed item stays where the added one would be
                 self._set_present(added_location, False)
@@ -1443,6 +1584,50 @@ class DiffBuilder:
             # like all values, it is copied when the patch is created
             return self.insert({'op': 'test', 'path': location,
                                 'value': value})
+
+    def _resolve_source(self, path):
+        container = self.src_doc
+        for part in path:
+            container = container[part]
+        return container
+
+    def _insert_structure_test_for_location(self, path, key, from_key=None):
+        if not self.generate_structure_tests or not isinstance(key, int):
+            return
+
+        source_path = tuple(
+            part.index() if isinstance(part, _ArrayItem) else part
+            for part in path)
+        container = self._resolve_source(source_path)
+        if not isinstance(container, MutableSequence):
+            return
+
+        operation = {
+            'op': 'test_structure',
+            'path': tuple(path),
+            'length': len(container),
+        }
+        if key < len(container):
+            operation['index'] = key
+        if isinstance(from_key, _ArrayItem):
+            from_key = from_key.initial_index()
+        if isinstance(from_key, int) and not isinstance(from_key, bool) and \
+                from_key < len(container):
+            operation['from_index'] = from_key
+            if self.item_identity is not None:
+                positions = [from_key]
+                if key < len(container):
+                    positions.append(key)
+                operation['identities'] = [
+                    self.item_identity(container[position])
+                    for position in positions]
+        elif key == len(container) and self.item_identity is not None:
+            operation['all_identities'] = [
+                self.item_identity(item) for item in container]
+        self.insert(operation)
+
+    def _insert_structure_test(self, path, key):
+        self._insert_structure_test_for_location(self._location(path), key)
 
     def _item_replaced(self, path, key, item, old_item):
         location = self._location(_path_join(path, key))
@@ -1601,6 +1786,10 @@ class _AppendDiffBuilder(DiffBuilder):
             super()._item_replaced(path, key, item, old_item)
 
 
+class _StructureDiffBuilder(_AppendDiffBuilder):
+    pass
+
+
 class _NonStringKey(str):
     """ Takes the place of an object key that is not a string in the parts
     of an operation.
@@ -1731,6 +1920,11 @@ class _ArrayItem:
         """ The index of the item in the array, or the index it would have if
         it was in the array """
         return bisect.bisect_left(self.array.present_labels, self.label)
+
+    def initial_index(self):
+        """ The index of the item in the source document's array """
+        return sum(item.initial for item in self.array.items
+                   if item.label < self.label)
 
 
 class _ArrayItems:

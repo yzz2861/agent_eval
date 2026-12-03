@@ -89,6 +89,7 @@ class MoveOperation(PatchOperation):
     def set_from_part(self, index: int, value: int | str) -> None: ...
 
 class TestOperation(PatchOperation): ...
+class TestStructureOperation(PatchOperation): ...
 class CopyOperation(PatchOperation): ...
 class AppendOperation(PatchOperation): ...
 
@@ -125,6 +126,21 @@ class JsonPatch:
 
 class JsonPatchWithAppend(JsonPatch): ...
 
+class JsonPatchWithStructure(JsonPatchWithAppend):
+    item_identity: ClassVar[Callable[[Any], Any] | None]
+    @classmethod
+    def from_diff(  # type: ignore[override]
+        cls,
+        src: Any,
+        dst: Any,
+        optimization: bool = True,
+        dumps: Callable[[Any], str] | None = None,
+        pointer_cls: type[JsonPointer] = ...,
+        generate_test_ops: bool = False,
+        generate_structure_tests: bool = False,
+        item_identity: Callable[[Any], Any] | None = ...,
+    ) -> Self: ...
+
 # Computes the operations for JsonPatch.from_diff; mostly an implementation
 # detail, so its internal methods are typed loosely.
 class DiffBuilder:
@@ -132,6 +148,8 @@ class DiffBuilder:
     pointer_cls: type[JsonPointer]
     optimization: bool
     generate_test_ops: bool
+    generate_structure_tests: bool
+    item_identity: ClassVar[Callable[[Any], Any] | None]
     src_doc: Any
     dst_doc: Any
     def __init__(
@@ -142,6 +160,8 @@ class DiffBuilder:
         pointer_cls: type[JsonPointer] = ...,
         optimization: bool = True,
         generate_test_ops: bool = False,
+        generate_structure_tests: bool = False,
+        item_identity: Callable[[Any], Any] | None = ...,
     ) -> None: ...
     def store_index(self, value: Any, index: Any, st: int) -> None: ...
     def take_index(self, value: Any, st: int) -> Any: ...
