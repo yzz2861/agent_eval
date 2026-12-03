@@ -624,12 +624,21 @@ def field(
     )
 
 
-def asdict(inst, *, recurse=True, filter=None, value_serializer=None):
+def asdict(
+    inst,
+    *,
+    recurse=True,
+    filter=None,
+    value_serializer=None,
+    retain_references=False,
+    allow_cycles=True,
+):
     """
     Same as `attr.asdict`, except that collections types are always retained
     and dict is always used as *dict_factory*.
 
     .. versionadded:: 21.3.0
+    .. versionadded:: 26.2.0 *retain_references* and *allow_cycles*
     """
     return _asdict(
         inst=inst,
@@ -637,6 +646,8 @@ def asdict(inst, *, recurse=True, filter=None, value_serializer=None):
         filter=filter,
         value_serializer=value_serializer,
         retain_collection_types=True,
+        retain_references=retain_references,
+        allow_cycles=allow_cycles,
     )
 
 

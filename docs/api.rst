@@ -250,6 +250,25 @@ Helpers
       >>> attrs.asdict(C(1, C(2, 3)))
       {'x': 1, 'y': {'x': 2, 'y': 3}}
 
+.. autofunction:: attrs.restore_references
+
+   For example, the identity of shared objects survives a roundtrip:
+
+   .. doctest::
+
+      >>> @define
+      ... class C:
+      ...     x: int
+      >>> shared = C(1)
+      >>> @define
+      ... class Pair:
+      ...     left: C
+      ...     right: C
+      >>> data = attrs.asdict(Pair(shared, shared), retain_references=True)
+      >>> restored = attrs.restore_references(data)
+      >>> restored.left is restored.right
+      True
+
 .. autofunction:: attrs.astuple
 
    For example:

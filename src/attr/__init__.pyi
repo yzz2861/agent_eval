@@ -5,6 +5,7 @@ from typing import (
     Any,
     Callable,
     Generic,
+    Iterable,
     Literal,
     Mapping,
     Protocol,
@@ -361,7 +362,12 @@ def asdict(
     retain_collection_types: bool = ...,
     value_serializer: Callable[[type, Attribute[Any], Any], Any] | None = ...,
     tuple_keys: bool | None = ...,
+    retain_references: bool = ...,
+    allow_cycles: bool = ...,
 ) -> dict[str, Any]: ...
+def restore_references(
+    data: Any, *, classes: Mapping[str, type] | Iterable[type] | None = ...
+) -> Any: ...
 
 # TODO: add support for returning NamedTuple from the mypy plugin
 def astuple(

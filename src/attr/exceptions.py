@@ -93,3 +93,35 @@ class NotCallableError(TypeError):
 
     def __str__(self):
         return str(self.msg)
+
+
+class ReferenceCycleError(ValueError):
+    """
+    A reference cycle has been detected while serializing with
+    ``retain_references=True`` and cycles have not been allowed using
+    ``allow_cycles``.
+
+    .. versionadded:: 26.2.0
+    """
+
+
+class UnrestorableError(ValueError):
+    """
+    A structure serialized with ``retain_references=True`` could not be
+    fully reconstructed by `attrs.restore_references`.
+
+    The attribute *problems* carries a list of human-readable descriptions
+    of every problem that has been encountered, for example references
+    without a matching definition (e.g. because a field has been filtered
+    out during serialization) or fields that are missing but have no
+    default.
+
+    .. versionadded:: 26.2.0
+    """
+
+    def __init__(self, problems):
+        self.problems = list(problems)
+        msg = "Serialized structure could not be fully reconstructed:"
+        for p in self.problems:
+            msg += f"\n- {p}"
+        super().__init__(msg)

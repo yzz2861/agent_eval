@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: MIT
 
 
+import importlib
+
 from ._compat import get_generic_base
-from ._make import _OBJ_SETATTR, NOTHING, fields
-from .exceptions import AttrsAttributeNotFoundError
+from ._make import _OBJ_SETATTR, NOTHING, Factory, fields
+from .exceptions import (
+    AttrsAttributeNotFoundError,
+    ReferenceCycleError,
+    UnrestorableError,
+)
 
 
 _ATOMIC_TYPES = frozenset(
@@ -23,6 +29,99 @@ _ATOMIC_TYPES = frozenset(
 )
 
 
+_CLASS_KEY = "__attrs_class__"
+_REF_KEY = "__attrs_ref__"
+_DEF_KEY = "__attrs_def__"
+_DEF_VALUE_KEY = "value"
+_DEF_CONTAINER_KEY = "__attrs_container__"
+_DEF_KEYS = frozenset({_DEF_KEY, _DEF_VALUE_KEY, _DEF_CONTAINER_KEY})
+
+# Exact container types that get a transferable identity when
+# *retain_references* is active. Subclasses keep the historical behavior
+# and are serialized without identities.
+_TRACKABLE_CONTAINER_TYPES = frozenset({list, tuple, set, frozenset, dict})
+
+# Sentinel for definitions that are currently being reconstructed.
+_IN_PROGRESS = object()
+
+
+class _RefTracker:
+    """
+    Bookkeeping for `asdict`'s *retain_references*: maps live objects to
+    the transferable identities that end up in the serialized structure.
+    """
+
+    __slots__ = ("allow_cycles", "memo", "next_id", "used")
+
+    def __init__(self, allow_cycles):
+        self.allow_cycles = allow_cycles
+        self.memo = {}  # id(obj) -> (ref_id, serialization_done)
+        self.used = set()  # ref_ids that are referenced at least once
+        self.next_id = 1
+
+    def wrap(self, obj, serialize):
+        """
+        Return a reference if *obj* has been seen before, otherwise run
+        *serialize* and wrap its result into a definition that carries
+        the transferable identity of *obj*.
+        """
+        entry = self.memo.get(id(obj))
+        if entry is not None:
+            ref_id, done = entry
+            if not done and not self.allow_cycles:
+                msg = (
+                    "Detected a reference cycle while serializing "
+                    f"{obj!r}, but allow_cycles is False."
+                )
+                raise ReferenceCycleError(msg)
+            self.used.add(ref_id)
+            return {_REF_KEY: ref_id}
+
+        ref_id = self.next_id
+        self.next_id += 1
+        self.memo[id(obj)] = (ref_id, False)
+        serialized = serialize()
+        self.memo[id(obj)] = (ref_id, True)
+        return {_DEF_KEY: ref_id, _DEF_VALUE_KEY: serialized}
+
+
+def _is_definition(node):
+    return type(node) is dict and _DEF_KEY in node and set(node) <= _DEF_KEYS
+
+
+def _wrap_container(tracker, container, container_type, serialize):
+    """
+    Track *container*'s identity and annotate the definition with the
+    container kind so it can be rebuilt later.
+    """
+    wrapped = tracker.wrap(container, serialize)
+    if _DEF_KEY in wrapped:
+        wrapped[_DEF_CONTAINER_KEY] = container_type.__name__
+    return wrapped
+
+
+def _strip_unused_definitions(node, used):
+    """
+    Remove definitions whose identity is never referenced, so only
+    genuinely shared nodes carry one in the final structure.
+    """
+    if _is_definition(node):
+        value = _strip_unused_definitions(node[_DEF_VALUE_KEY], used)
+        if node[_DEF_KEY] not in used:
+            return value
+        node[_DEF_VALUE_KEY] = value
+        return node
+    if isinstance(node, dict):
+        return type(node)(
+            (k, _strip_unused_definitions(v, used)) for k, v in node.items()
+        )
+    if isinstance(node, list):
+        return [_strip_unused_definitions(item, used) for item in node]
+    if isinstance(node, tuple):
+        return tuple(_strip_unused_definitions(item, used) for item in node)
+    return node
+
+
 def asdict(
     inst,
     recurse=True,
@@ -30,6 +129,8 @@ def asdict(
     dict_factory=dict,
     retain_collection_types=False,
     value_serializer=None,
+    retain_references=False,
+    allow_cycles=True,
 ):
     """
     Return the *attrs* attribute values of *inst* as a dict.
@@ -62,6 +163,20 @@ def asdict(
             (updated) value.  The hook is run *after* the optional *filter* has
             been applied.
 
+        retain_references (bool):
+            Give *attrs* instances and builtin containers that are
+            referenced more than once -- or cyclically -- a transferable
+            identity, so that a later `restore_references` call can
+            restore the original sharing.  Only meaningful if *recurse* is
+            `True`.
+
+        allow_cycles (bool):
+            Allow reference cycles when *retain_references* is active.  If
+            `False`, encountering a cycle raises
+            `attrs.exceptions.ReferenceCycleError`.  Cycles that run
+            through immutable containers can't be reconstructed and are
+            reported by `restore_references`.
+
     Returns:
         Return type of *dict_factory*.
 
@@ -69,14 +184,82 @@ def asdict(
         attrs.exceptions.NotAnAttrsClassError:
             If *cls* is not an *attrs* class.
 
+        attrs.exceptions.ReferenceCycleError:
+            If *retain_references* is active, *allow_cycles* is `False`,
+            and a reference cycle is detected.
+
     ..  versionadded:: 16.0.0 *dict_factory*
     ..  versionadded:: 16.1.0 *retain_collection_types*
     ..  versionadded:: 20.3.0 *value_serializer*
     ..  versionadded:: 21.3.0
         If a dict has a collection for a key, it is serialized as a tuple.
+    ..  versionadded:: 26.2.0 *retain_references* and *allow_cycles*
     """
+    tracker = _RefTracker(allow_cycles) if retain_references else None
+    rv = _asdict(
+        inst,
+        recurse=recurse,
+        filter=filter,
+        dict_factory=dict_factory,
+        retain_collection_types=retain_collection_types,
+        value_serializer=value_serializer,
+        tracker=tracker,
+    )
+    if tracker is not None:
+        rv = _strip_unused_definitions(rv, tracker.used)
+    return rv
+
+
+def _asdict(
+    inst,
+    recurse,
+    filter,
+    dict_factory,
+    retain_collection_types,
+    value_serializer,
+    tracker,
+):
+    """
+    Serialize *inst*, tracking its identity if *tracker* is not None.
+    """
+    if tracker is None:
+        return _asdict_fields(
+            inst,
+            recurse=recurse,
+            filter=filter,
+            dict_factory=dict_factory,
+            retain_collection_types=retain_collection_types,
+            value_serializer=value_serializer,
+            tracker=tracker,
+        )
+    return tracker.wrap(
+        inst,
+        lambda: _asdict_fields(
+            inst,
+            recurse=recurse,
+            filter=filter,
+            dict_factory=dict_factory,
+            retain_collection_types=retain_collection_types,
+            value_serializer=value_serializer,
+            tracker=tracker,
+        ),
+    )
+
+
+def _asdict_fields(
+    inst,
+    recurse,
+    filter,
+    dict_factory,
+    retain_collection_types,
+    value_serializer,
+    tracker,
+):
     attrs = fields(inst.__class__)
     rv = dict_factory()
+    if tracker is not None:
+        cls = inst.__class__
+        rv[_CLASS_KEY] = f"{cls.__module__}:{cls.__qualname__}"
     for a in attrs:
         v = getattr(inst, a.name)
         if filter is not None and not filter(a, v):
@@ -90,58 +273,84 @@ def asdict(
             if value_type in _ATOMIC_TYPES:
                 rv[a.name] = v
             elif has(value_type):
-                rv[a.name] = asdict(
+                rv[a.name] = _asdict(
                     v,
                     recurse=True,
                     filter=filter,
                     dict_factory=dict_factory,
                     retain_collection_types=retain_collection_types,
                     value_serializer=value_serializer,
+                    tracker=tracker,
                 )
             elif issubclass(value_type, (tuple, list, set, frozenset)):
                 cf = value_type if retain_collection_types is True else list
-                items = [
-                    _asdict_anything(
-                        i,
-                        is_key=False,
-                        filter=filter,
-                        dict_factory=dict_factory,
-                        retain_collection_types=retain_collection_types,
-                        value_serializer=value_serializer,
-                    )
-                    for i in v
-                ]
-                try:
-                    rv[a.name] = cf(items)
-                except TypeError:
-                    if not issubclass(cf, tuple):
-                        raise
-                    # Workaround for TypeError: cf.__new__() missing 1 required
-                    # positional argument (which appears, for a namedturle)
-                    rv[a.name] = cf(*items)
-            elif issubclass(value_type, dict):
-                df = dict_factory
-                rv[a.name] = df(
-                    (
+
+                def serialize(value=v, cf=cf):
+                    items = [
                         _asdict_anything(
-                            kk,
-                            is_key=True,
-                            filter=filter,
-                            dict_factory=df,
-                            retain_collection_types=retain_collection_types,
-                            value_serializer=value_serializer,
-                        ),
-                        _asdict_anything(
-                            vv,
+                            i,
                             is_key=False,
                             filter=filter,
-                            dict_factory=df,
+                            dict_factory=dict_factory,
                             retain_collection_types=retain_collection_types,
                             value_serializer=value_serializer,
-                        ),
+                            tracker=tracker,
+                        )
+                        for i in value
+                    ]
+                    try:
+                        return cf(items)
+                    except TypeError:
+                        if not issubclass(cf, tuple):
+                            raise
+                        # Workaround for TypeError: cf.__new__() missing 1
+                        # required positional argument (which appears, for a
+                        # namedtuple)
+                        return cf(*items)
+
+                if (
+                    tracker is not None
+                    and value_type in _TRACKABLE_CONTAINER_TYPES
+                ):
+                    rv[a.name] = _wrap_container(
+                        tracker, v, value_type, serialize
                     )
-                    for kk, vv in v.items()
-                )
+                else:
+                    rv[a.name] = serialize()
+            elif issubclass(value_type, dict):
+                df = dict_factory
+
+                def serialize(value=v, df=df, retain=retain_collection_types):
+                    return df(
+                        (
+                            _asdict_anything(
+                                kk,
+                                is_key=True,
+                                filter=filter,
+                                dict_factory=df,
+                                retain_collection_types=retain,
+                                value_serializer=value_serializer,
+                                tracker=tracker,
+                            ),
+                            _asdict_anything(
+                                vv,
+                                is_key=False,
+                                filter=filter,
+                                dict_factory=df,
+                                retain_collection_types=retain,
+                                value_serializer=value_serializer,
+                                tracker=tracker,
+                            ),
+                        )
+                        for kk, vv in value.items()
+                    )
+
+                if tracker is not None and value_type is dict:
+                    rv[a.name] = _wrap_container(
+                        tracker, v, value_type, serialize
+                    )
+                else:
+                    rv[a.name] = serialize()
             else:
                 rv[a.name] = v
         else:
@@ -156,6 +365,7 @@ def _asdict_anything(
     dict_factory,
     retain_collection_types,
     value_serializer,
+    tracker=None,
 ):
     """
     ``asdict`` only works on attrs instances, this works on anything.
@@ -167,13 +377,14 @@ def _asdict_anything(
             rv = value_serializer(None, None, rv)
     elif getattr(val_type, "__attrs_attrs__", None) is not None:
         # Attrs class.
-        rv = asdict(
+        rv = _asdict(
             val,
             recurse=True,
             filter=filter,
             dict_factory=dict_factory,
             retain_collection_types=retain_collection_types,
             value_serializer=value_serializer,
+            tracker=tracker,
         )
     elif issubclass(val_type, (tuple, list, set, frozenset)):
         if retain_collection_types is True:
@@ -183,47 +394,276 @@ def _asdict_anything(
         else:
             cf = list
 
-        rv = cf(
-            [
-                _asdict_anything(
-                    i,
-                    is_key=False,
-                    filter=filter,
-                    dict_factory=dict_factory,
-                    retain_collection_types=retain_collection_types,
-                    value_serializer=value_serializer,
-                )
-                for i in val
-            ]
-        )
+        def serialize(value=val, cf=cf):
+            return cf(
+                [
+                    _asdict_anything(
+                        i,
+                        is_key=False,
+                        filter=filter,
+                        dict_factory=dict_factory,
+                        retain_collection_types=retain_collection_types,
+                        value_serializer=value_serializer,
+                        tracker=tracker,
+                    )
+                    for i in value
+                ]
+            )
+
+        if tracker is not None and val_type in _TRACKABLE_CONTAINER_TYPES:
+            rv = _wrap_container(tracker, val, val_type, serialize)
+        else:
+            rv = serialize()
     elif issubclass(val_type, dict):
         df = dict_factory
-        rv = df(
-            (
-                _asdict_anything(
-                    kk,
-                    is_key=True,
-                    filter=filter,
-                    dict_factory=df,
-                    retain_collection_types=retain_collection_types,
-                    value_serializer=value_serializer,
-                ),
-                _asdict_anything(
-                    vv,
-                    is_key=False,
-                    filter=filter,
-                    dict_factory=df,
-                    retain_collection_types=retain_collection_types,
-                    value_serializer=value_serializer,
-                ),
+
+        def serialize(value=val, df=df):
+            return df(
+                (
+                    _asdict_anything(
+                        kk,
+                        is_key=True,
+                        filter=filter,
+                        dict_factory=df,
+                        retain_collection_types=retain_collection_types,
+                        value_serializer=value_serializer,
+                        tracker=tracker,
+                    ),
+                    _asdict_anything(
+                        vv,
+                        is_key=False,
+                        filter=filter,
+                        dict_factory=df,
+                        retain_collection_types=retain_collection_types,
+                        value_serializer=value_serializer,
+                        tracker=tracker,
+                    ),
+                )
+                for kk, vv in value.items()
             )
-            for kk, vv in val.items()
-        )
+
+        if tracker is not None and val_type is dict:
+            rv = _wrap_container(tracker, val, val_type, serialize)
+        else:
+            rv = serialize()
     else:
         rv = val
         if value_serializer is not None:
             rv = value_serializer(None, None, rv)
 
+    return rv
+
+
+_CONTAINER_FACTORIES = {
+    "list": list,
+    "tuple": tuple,
+    "set": set,
+    "frozenset": frozenset,
+    "dict": dict,
+}
+
+
+def restore_references(data, *, classes=None):
+    """
+    Rebuild an object graph that has been serialized using
+    `asdict(..., retain_references=True)`, restoring the original
+    identity relationships: nodes that were shared at serialization time
+    are shared again, while equal-but-independent nodes stay independent.
+
+    Args:
+        data:
+            A structure produced by `asdict` with
+            ``retain_references=True``.
+
+        classes (~collections.abc.Iterable[type] |
+        ~collections.abc.Mapping[str, type] | None):
+            Classes used to resolve serialized classes that can't be
+            imported -- for example classes defined within a function.  A
+            mapping is used as-is, an iterable of classes is indexed by
+            their (qualified) names.
+
+    Returns:
+        The reconstructed object graph.
+
+    Raises:
+        attrs.exceptions.UnrestorableError:
+            If the structure can't be fully reconstructed -- for example
+            because a reference has no matching definition, or a field
+            without a default has been filtered out during serialization.
+            The exception's *problems* attribute lists every problem that
+            has been found.
+
+    ..  versionadded:: 26.2.0
+    """
+    registry = _build_class_registry(classes)
+    memo = {}
+    problems = []
+    rv = _restore_node(data, memo, problems, registry, "$")
+    if problems:
+        raise UnrestorableError(problems)
+    return rv
+
+
+def _build_class_registry(classes):
+    if classes is None:
+        return {}
+    if isinstance(classes, dict):
+        return dict(classes)
+    registry = {}
+    for cls in classes:
+        registry[f"{cls.__module__}:{cls.__qualname__}"] = cls
+        registry[cls.__qualname__] = cls
+        registry[cls.__name__] = cls
+    return registry
+
+
+def _resolve_class(path, registry):
+    cls = registry.get(path)
+    if cls is not None:
+        return cls
+    module_name, _, qualname = path.partition(":")
+    if module_name and qualname:
+        try:
+            obj = importlib.import_module(module_name)
+            for part in qualname.split("."):
+                if part == "<locals>":
+                    raise AttributeError(part)
+                obj = getattr(obj, part)
+        except (ImportError, AttributeError):
+            pass
+        else:
+            return obj
+    return registry.get(qualname) or registry.get(qualname.rsplit(".", 1)[-1])
+
+
+def _restore_node(node, memo, problems, registry, path):
+    if isinstance(node, dict):
+        keys = set(node)
+        if keys == {_REF_KEY}:
+            ref_id = node[_REF_KEY]
+            target = memo.get(ref_id)
+            if target is None:
+                problems.append(
+                    f"{path}: reference {ref_id} has no definition; the "
+                    "defining node is missing (filtered out during "
+                    "serialization or lost in transit?)"
+                )
+                return None
+            if target is _IN_PROGRESS:
+                problems.append(
+                    f"{path}: reference {ref_id} points into an immutable "
+                    "container that is still being built; cycles through "
+                    "tuples, sets, and frozensets can't be reconstructed"
+                )
+                return None
+            return target
+        if _DEF_KEY in keys and keys <= _DEF_KEYS:
+            ref_id = node[_DEF_KEY]
+            value = node[_DEF_VALUE_KEY]
+            kind = node.get(_DEF_CONTAINER_KEY)
+            if kind is None:
+                return _restore_instance(
+                    ref_id, value, memo, problems, registry, path
+                )
+            return _restore_container(
+                ref_id, kind, value, memo, problems, registry, path
+            )
+        if _CLASS_KEY in node:
+            return _restore_instance(
+                None, node, memo, problems, registry, path
+            )
+        return {
+            _restore_node(k, memo, problems, registry, path): _restore_node(
+                v, memo, problems, registry, f"{path}[{k!r}]"
+            )
+            for k, v in node.items()
+        }
+    if isinstance(node, list):
+        return [
+            _restore_node(item, memo, problems, registry, f"{path}[{i}]")
+            for i, item in enumerate(node)
+        ]
+    if isinstance(node, tuple):
+        return tuple(
+            _restore_node(item, memo, problems, registry, f"{path}[{i}]")
+            for i, item in enumerate(node)
+        )
+    if isinstance(node, (set, frozenset)):
+        return type(node)(
+            _restore_node(item, memo, problems, registry, path)
+            for item in node
+        )
+    return node
+
+
+def _restore_instance(ref_id, data, memo, problems, registry, path):
+    class_path = data.get(_CLASS_KEY)
+    cls = _resolve_class(class_path, registry) if class_path else None
+    if cls is None or not has(cls):
+        problems.append(
+            f"{path}: can't resolve attrs class {class_path!r}; pass it "
+            "using the classes argument"
+        )
+        return None
+
+    inst = object.__new__(cls)
+    if ref_id is not None:
+        memo[ref_id] = inst
+    for a in fields(cls):
+        if a.name in data:
+            value = _restore_node(
+                data[a.name], memo, problems, registry, f"{path}.{a.name}"
+            )
+        elif isinstance(a.default, Factory):
+            factory = a.default.factory
+            value = factory(inst) if a.default.takes_self else factory()
+        elif a.default is not NOTHING:
+            value = a.default
+        else:
+            problems.append(
+                f"{path}: field {a.name!r} of "
+                f"{cls.__module__}.{cls.__qualname__} is missing (filtered "
+                "out during serialization?) and has no default"
+            )
+            continue
+        _OBJ_SETATTR(inst, a.name, value)
+    return inst
+
+
+def _restore_container(ref_id, kind, value, memo, problems, registry, path):
+    factory = _CONTAINER_FACTORIES.get(kind)
+    if factory is None:
+        problems.append(f"{path}: unknown container kind {kind!r}")
+        return None
+
+    if factory is list:
+        rv = []
+        memo[ref_id] = rv
+        rv.extend(
+            _restore_node(item, memo, problems, registry, f"{path}[{i}]")
+            for i, item in enumerate(value)
+        )
+        return rv
+    if factory is dict:
+        rv = {}
+        memo[ref_id] = rv
+        for k, v in value.items():
+            rk = _restore_node(k, memo, problems, registry, path)
+            rv[rk] = _restore_node(
+                v, memo, problems, registry, f"{path}[{k!r}]"
+            )
+        return rv
+
+    # Immutable containers can't be filled after creation, so references
+    # to them from within their own subtree can't be satisfied and end up
+    # in the report.
+    memo[ref_id] = _IN_PROGRESS
+    items = [
+        _restore_node(item, memo, problems, registry, f"{path}[{i}]")
+        for i, item in enumerate(value)
+    ]
+    rv = factory(items)
+    memo[ref_id] = rv
     return rv
 
 

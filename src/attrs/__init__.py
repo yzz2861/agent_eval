@@ -20,6 +20,7 @@ from attr import (
     make_class,
     mutable,
     resolve_types,
+    restore_references,
     validate,
 )
 from attr._make import ClassProps
@@ -56,6 +57,7 @@ __all__ = [
     "make_class",
     "mutable",
     "resolve_types",
+    "restore_references",
     "setters",
     "validate",
     "validators",

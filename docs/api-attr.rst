@@ -155,6 +155,10 @@ Helpers
 .. autofunction:: asdict
 .. autofunction:: astuple
 
+.. function:: restore_references
+
+   Same as `attrs.restore_references`.
+
 .. module:: attr.filters
 
 .. function:: include
