@@ -33,6 +33,38 @@ See the [tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.h
 for examples.
 Both sender and receiver must support the extension.
 
+Checking a patch batch
+----------------------
+
+Use check_patch(doc, patch), or JsonPatch.check(doc), to diagnose a whole
+patch on a deep copy of the document without applying it. Instead of
+stopping at the first error, the check replays every operation and returns
+a PatchCheckReport with one OperationCheck per step:
+
+  - ok: the step applies to the simulated document. Effects of earlier ok
+    steps are replayed, so array reorder, remove and insert shifts reach
+    later sibling paths;
+  - failed: the step raised while being checked, a genuine failure;
+  - blocked: the step depends on an earlier failed or blocked step, so its
+    result cannot be judged; independent operations on unrelated branches
+    are still checked.
+
+The report is a list of checks and also offers failed, blocked and
+succeeded views, failed_indices/blocked_indices, and to_dict/to_json.
+The jsonpatch command line accepts --check to print the same report as
+JSON and exits with status 1 when an operation genuinely fails.
+
+    >>> import jsonpatch
+    >>> doc = {'rows': ['a', 'b', 'c'], 'prices': {'a': 1}, 'copies': {}}
+    >>> patch = [
+    ...     {'op': 'remove', 'path': '/rows/9'},
+    ...     {'op': 'copy', 'from': '/rows/9', 'path': '/copies/row9'},
+    ...     {'op': 'replace', 'path': '/prices/a', 'value': 9},
+    ... ]
+    >>> report = jsonpatch.check_patch(doc, patch)
+    >>> [(c['index'], c['status']) for c in report]
+    [(0, 'failed'), (1, 'blocked'), (2, 'ok')]
+
 Type hints
 ----------
 jsonpatch ships type stubs (in the `jsonpatch-stubs` directory, as

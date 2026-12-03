@@ -78,7 +78,7 @@ Example
 
 The program ``jsonpatch`` is used to apply JSON patches on JSON files. ::
 
-    usage: jsonpatch [-h] [--indent INDENT] [-b] [-i] [-v] [-u] ORIGINAL [PATCH]
+    usage: jsonpatch [-h] [--indent INDENT] [-b] [-i] [-v] [-u] [--check] ORIGINAL [PATCH]
 
     Apply a JSON patch on a JSON file
 
@@ -95,6 +95,9 @@ The program ``jsonpatch`` is used to apply JSON patches on JSON files. ::
       -u, --preserve-unicode
                             Output Unicode character as-is without using Code
                             Point
+      --check               Check the patch on a copy and print a per-operation
+                            JSON report (ok/failed/blocked) without applying it;
+                            exit status 1 if an operation genuinely fails
 
 Example
 ^^^^^^^
@@ -124,3 +127,16 @@ Example
     # c.json now equals b.json, so there is no difference to print
     $ jsondiff b.json c.json
 
+Checking a patch before applying
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Pass ``--check`` to diagnose a patch on a copy without modifying the
+original file. The command prints a JSON report with one entry per
+operation; each ``status`` is ``ok`` (the step applies to the simulated
+document, including the shifts caused by earlier successful array
+reorder, remove and insert operations), ``failed`` (the operation raises
+when checked) or ``blocked`` (the operation depends on an earlier failed
+or blocked step and therefore cannot be judged). Independent operations on
+unrelated branches are still checked. The input file is never changed.
+The command exits with status 1 when at least one operation genuinely
+fails, and with status 0 when every operation is ``ok``.

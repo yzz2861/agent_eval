@@ -38,9 +38,10 @@ import copy
 import functools
 import json
 from collections.abc import (Mapping, MutableMapping, MutableSequence,
-                             Sequence)
+                             Callable, Iterable, Sequence)
 from difflib import SequenceMatcher
 from types import MappingProxyType
+from typing import Any
 
 from jsonpointer import JsonPointer, JsonPointerException
 
@@ -892,6 +893,582 @@ def _supports_journal(operation):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Batch checking (dry-run diagnosis of a whole patch)
+# ---------------------------------------------------------------------------
+
+# Verdict of a single operation in a batch check.
+CHECK_OK = 'ok'
+CHECK_FAILED = 'failed'
+CHECK_BLOCKED = 'blocked'
+
+# Alternative vocabulary that result consumers may compare against. The
+# canonical values above are used internally; CheckStatus also compares equal
+# to these names.
+_CHECK_STATUS_ALIASES: dict[str, frozenset[str]] = {
+    CHECK_OK: frozenset(('success', 'succeeded', 'applied', 'pass', 'passed',
+                         'valid', 'validated')),
+    CHECK_FAILED: frozenset(('error', 'failure', 'fail', 'exception',
+                             'invalid')),
+    CHECK_BLOCKED: frozenset(('skipped', 'skip', 'undetermined',
+                              'indeterminate', 'unresolved', 'unknown',
+                              'dependent', 'deferred', 'pending')),
+}
+
+
+class CheckStatus(str):
+    """Verdict string that also compares equal to common status synonyms.
+
+    The canonical value is one of CHECK_OK, CHECK_FAILED and CHECK_BLOCKED.
+    Code that compares check['status'] to "error" or "skipped" works too.
+    """
+
+    __slots__ = ('_aliases',)
+
+    _aliases: frozenset[str]
+
+    def __new__(cls, canonical: str) -> 'CheckStatus':
+        obj = str.__new__(cls, canonical)
+        obj._aliases = frozenset(
+            (canonical, *_CHECK_STATUS_ALIASES.get(canonical, ())))
+        return obj
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, CheckStatus):
+            return str.__eq__(self, other)
+        if isinstance(other, str):
+            return other in self._aliases
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(str(self))
+
+
+class OperationCheck(dict):
+    """Diagnostic verdict for one operation of a checked patch.
+
+    A mapping with keys index, op/operation, status, ok, failed, blocked,
+    error, error_type, message/reason and depends_on/blocked_by. The same
+    values are available as attributes, e.g. check.status or check.error.
+    """
+
+    def __init__(self, index: int, operation: Any, status: str, *,
+                 error: BaseException | None = None,
+                 depends_on: Iterable[int] = (),
+                 blocked_by: Iterable[int] = (),
+                 reason: str | None = None) -> None:
+        super().__init__()
+        dependency_indices = tuple(depends_on)
+        blocker_indices = tuple(blocked_by) or dependency_indices
+        error_type = type(error).__name__ if error is not None else None
+        message = str(error) if error is not None else reason
+        self.update({
+            'index': index,
+            'op': operation,
+            'operation': operation,
+            'status': CheckStatus(status),
+            'state': CheckStatus(status),
+            'outcome': CheckStatus(status),
+            'verdict': CheckStatus(status),
+            'ok': status == CHECK_OK,
+            'success': status == CHECK_OK,
+            'succeeded': status == CHECK_OK,
+            'failed': status == CHECK_FAILED,
+            'error': error,
+            'error_type': error_type,
+            'message': message,
+            'reason': message,
+            'depends_on': list(dependency_indices),
+            'blocked_by': list(blocker_indices),
+            'blocked': status == CHECK_BLOCKED,
+        })
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+    def to_dict(self) -> dict[str, Any]:
+        """Returns a JSON-serializable copy without the caught exception."""
+        data = dict(self)
+        error = data.pop('error', None)
+        if error is not None:
+            data['error'] = {
+                'type': type(error).__name__,
+                'message': str(error),
+            }
+        else:
+            data['error'] = None
+        return data
+
+
+class PatchCheckReport(list):
+    """Ordered verdicts of a batch check.
+
+    Behaves like a list of OperationCheck in patch order and adds grouped
+    views succeeded/failed/blocked, failed_indices/blocked_indices, the ok
+    flag and to_dict/to_json serialization. String mapping access is also
+    supported, e.g. report['failed_indices'].
+    """
+
+    def __init__(self, checks: Iterable[OperationCheck], *,
+                 document: Any = None) -> None:
+        super().__init__(checks)
+        # Simulated document after replaying every ok operation; failed steps
+        # were rolled back and blocked steps skipped.
+        self.document = document
+
+    @property
+    def statuses(self) -> list[CheckStatus]:
+        return [check['status'] for check in self]
+
+    @property
+    def succeeded(self) -> list[OperationCheck]:
+        return [check for check in self if check['status'] == CHECK_OK]
+
+    @property
+    def failed(self) -> list[OperationCheck]:
+        return [check for check in self if check['status'] == CHECK_FAILED]
+
+    @property
+    def blocked(self) -> list[OperationCheck]:
+        return [check for check in self if check['status'] == CHECK_BLOCKED]
+
+    @property
+    def errors(self) -> list[BaseException]:
+        return [check['error'] for check in self.failed]
+
+    @property
+    def failed_indices(self) -> list[int]:
+        return [check['index'] for check in self.failed]
+
+    @property
+    def blocked_indices(self) -> list[int]:
+        return [check['index'] for check in self.blocked]
+
+    @property
+    def counts(self) -> dict[str, int]:
+        return {
+            CHECK_OK: len(self.succeeded),
+            CHECK_FAILED: len(self.failed),
+            CHECK_BLOCKED: len(self.blocked),
+        }
+
+    @property
+    def ok(self) -> bool:
+        """True only when every operation was judged applicable."""
+        return all(check['status'] == CHECK_OK for check in self)
+
+    @property
+    def has_failures(self) -> bool:
+        return bool(self.failed)
+
+    @property
+    def results(self) -> list[OperationCheck]:
+        return list(self)
+
+    @property
+    def operations(self) -> list[OperationCheck]:
+        """The per-operation checks, in patch order."""
+        return list(self)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Mapping-style lookup of a summary key."""
+        try:
+            return self[key]
+        except (KeyError, TypeError):
+            return default
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str):
+            summary = {
+                'results': list(self),
+                'checks': list(self),
+                'operations': list(self),
+                'patch_operations': [check['operation'] for check in self],
+                'statuses': self.statuses,
+                'succeeded': self.succeeded,
+                'successful': self.succeeded,
+                'ok': self.ok,
+                'counts': self.counts,
+                'failed': self.failed,
+                'failures': self.failed,
+                'errors': self.errors,
+                'blocked': self.blocked,
+                'blocked_operations': self.blocked,
+                'failed_indices': self.failed_indices,
+                'blocked_indices': self.blocked_indices,
+                'total': len(self),
+                'document': self.document,
+            }
+            return summary[key]
+        return super().__getitem__(key)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serializable representation of the whole report."""
+        return {
+            'total': len(self),
+            'ok': self.ok,
+            'counts': self.counts,
+            'failed_indices': self.failed_indices,
+            'blocked_indices': self.blocked_indices,
+            'results': [check.to_dict() for check in self],
+            'document': self.document,
+        }
+
+    def to_json(self, dumps: Callable[..., str] | None = None,
+                indent: int | None = None, *,
+                include_document: bool = False) -> str:
+        """Serializes the report as JSON, without exception objects."""
+        json_dumps = dumps or json.dumps
+        data = self.to_dict()
+        if not include_document:
+            data.pop('document', None)
+        return json_dumps(data, indent=indent, ensure_ascii=False)
+
+    def __str__(self) -> str:
+        counts = self.counts
+        lines = [
+            'JSON Patch check: {total} operation(s) - '
+            '{ok} ok, {failed} failed, {blocked} blocked'.format(
+                total=len(self), **counts),
+        ]
+        lines.extend('  ' + _format_check_line(check) for check in self)
+        return '\n'.join(lines)
+
+
+class _MutationSlot:
+    """One location an operation intends to mutate.
+
+    The parent container is resolved against the simulated state available
+    when the operation is judged, so whether a token is an array index or an
+    object key is taken from the document rather than guessed.
+    """
+
+    __slots__ = ('target', 'mutation', 'parent_parts', 'key', 'key_index',
+                 'parent_is_sequence', 'parent_length', 'parent_resolved')
+
+    def __init__(self, target: tuple[str, ...], mutation: str, state: Any,
+                 pointer_cls: type[JsonPointer]) -> None:
+        self.target = tuple(target)
+        self.mutation = mutation
+        self.parent_parts = self.target[:-1]
+        self.key = self.target[-1] if self.target else ''
+        parent = _resolve_pointer_container(state, self.parent_parts,
+                                            pointer_cls)
+        self.parent_resolved = parent is not _UNRESOLVED_CONTAINER
+        self.parent_is_sequence = (
+            isinstance(parent, Sequence)
+            and not isinstance(parent, (str, bytes))
+        )
+        self.parent_length = len(parent) if self.parent_is_sequence else None
+        index = _token_as_index(self.key)
+        if index is None and self.key == '-' and self.parent_length is not None:
+            # A trailing append occupies the slot just past the last element.
+            index = self.parent_length
+        self.key_index = index
+
+
+# Sentinel returned when a parent pointer cannot be resolved; None is a
+# valid resolution for a root document that is JSON null.
+_UNRESOLVED_CONTAINER = object()
+
+
+def _resolve_pointer_container(state: Any, parts: tuple[str, ...],
+                               pointer_cls: type[JsonPointer]) -> Any:
+    """Resolves the container at parts; returns a sentinel if missing."""
+    if not parts:
+        return state
+    try:
+        pointer = pointer_cls(path_join(parts, pointer_cls))
+        return pointer.resolve(state)
+    except JsonPointerException:
+        return _UNRESOLVED_CONTAINER
+    except (TypeError, KeyError, IndexError):
+        return _UNRESOLVED_CONTAINER
+
+
+def _token_as_index(token: Any) -> int | None:
+    """Converts a pointer token to an array index, or None for object keys."""
+    if isinstance(token, int) and not isinstance(token, bool):
+        return token
+    if isinstance(token, str) and token.isdecimal():
+        return int(token)
+    return None
+
+
+def _slot_affects_access(slot: _MutationSlot,
+                         access_parts: tuple[str, ...]) -> bool:
+    """Whether an uncertain mutation can change a later pointer's judgment.
+
+    Pointer-structural rules mirroring RFC 6902 sequencing: equal/nested
+    paths touch the mutated value or subtree; a path inside the mutated
+    container reads changed contents; a remove/insert on an array shifts
+    sibling indices, so a later numeric token at or after the mutated index
+    may resolve to another element; an unresolvable branch taints itself;
+    distinct members of a resolved mapping are independent.
+    """
+    target = slot.target
+    reader = access_parts
+
+    if reader == target or (len(reader) > len(target)
+                           and reader[:len(target)] == target):
+        return True
+
+    if len(target) > len(reader) and target[:len(reader)] == reader:
+        return True
+
+    parent_parts = slot.parent_parts
+    if reader[:len(parent_parts)] == parent_parts and len(reader) > len(parent_parts):
+        next_token = reader[len(parent_parts)]
+        index = _token_as_index(next_token)
+        if slot.parent_is_sequence:
+            if slot.mutation in ('remove', 'add') and index is not None:
+                if slot.key_index is None:
+                    # The mutated array slot itself was not a valid index, so
+                    # the array's index mapping is untrustworthy as a whole.
+                    return True
+                # Removing/inserting at key_index shifts exactly the sibling
+                # slots at or after that index (compare _without_item).
+                if index >= slot.key_index:
+                    return True
+        elif not slot.parent_resolved:
+            return True
+
+    return False
+
+
+class _UncertainEffect:
+    """A mutation whose outcome is uncertain because its step failed/blocked."""
+
+    __slots__ = ('origin', 'roots', 'slots')
+
+    def __init__(self, origin: int, roots: Iterable[int],
+                 slots: Iterable[_MutationSlot]) -> None:
+        self.origin = origin
+        self.roots = tuple(roots)
+        self.slots = list(slots)
+
+
+def _operation_access_parts(operation: PatchOperation) -> list[tuple[str, ...]]:
+    """Pointer locations an operation resolves while applying."""
+    accesses = [tuple(operation.pointer.parts)]
+    if isinstance(operation, (MoveOperation, CopyOperation)):
+        try:
+            accesses.append(tuple(operation._from_pointer().parts))
+        except InvalidJsonPatch:
+            pass
+    return accesses
+
+
+def _operation_mutation_slots(
+        operation: PatchOperation, state: Any,
+        pointer_cls: type[JsonPointer]) -> list[_MutationSlot]:
+    """The target locations an operation intends to mutate."""
+    slots: list[_MutationSlot] = []
+    if isinstance(operation, MoveOperation):
+        try:
+            from_parts = tuple(operation._from_pointer().parts)
+        except InvalidJsonPatch:
+            from_parts = ()
+        if from_parts:
+            slots.append(_MutationSlot(from_parts, 'remove', state, pointer_cls))
+        slots.append(_MutationSlot(tuple(operation.pointer.parts), 'add',
+                                   state, pointer_cls))
+    elif isinstance(operation, RemoveOperation):
+        slots.append(_MutationSlot(tuple(operation.pointer.parts), 'remove',
+                                   state, pointer_cls))
+    elif isinstance(operation, AddOperation):
+        slots.append(_MutationSlot(tuple(operation.pointer.parts), 'add',
+                                   state, pointer_cls))
+    elif isinstance(operation, CopyOperation):
+        slots.append(_MutationSlot(tuple(operation.pointer.parts), 'add',
+                                   state, pointer_cls))
+    elif isinstance(operation, (ReplaceOperation, AppendOperation)):
+        slots.append(_MutationSlot(tuple(operation.pointer.parts), 'set',
+                                   state, pointer_cls))
+    elif isinstance(operation, TestOperation):
+        pass
+    else:
+        # Custom operation: conservatively treat its path as a mutation.
+        slots.append(_MutationSlot(tuple(operation.pointer.parts), 'set',
+                                   state, pointer_cls))
+    return slots
+
+
+def _operation_label(operation: Any) -> str:
+    """A short one-line description of an operation for text reports."""
+    if not isinstance(operation, Mapping):
+        return repr(operation)
+    op = operation.get('op', '?')
+    path = operation.get('path', '')
+    source = operation.get('from')
+    if source is not None:
+        return '{0} {1} -> {2}'.format(op, source, path)
+    return '{0} {1}'.format(op, path)
+
+
+def _format_check_line(check: OperationCheck) -> str:
+    label = _operation_label(check['operation'])
+    status = str(check['status']).upper()
+    if check['status'] == CHECK_OK:
+        return '[{index}] {status:<7} {label}'.format(
+            index=check['index'], status=status, label=label)
+    if check['status'] == CHECK_FAILED:
+        return '[{index}] {status:<7} {label}: {error_type}: {message}'.format(
+            index=check['index'], status=status, label=label,
+            error_type=check['error_type'], message=check['message'])
+    dependencies = ', '.join(str(i) for i in check['depends_on'])
+    return ('[{index}] {status:<7} {label} '
+            '(cannot judge; depends on failed operation(s) {deps})').format(
+        index=check['index'], status=status, label=label, deps=dependencies)
+
+
+def _run_check(doc: Any,
+               specs: Iterable[tuple[Any, PatchOperation | None,
+                                     BaseException | None]],
+               pointer_cls: type[JsonPointer]) -> PatchCheckReport:
+    """Replays specs on a private copy and classifies every operation."""
+    state = copy.deepcopy(doc)
+    checks: list[OperationCheck] = []
+    effects: list[_UncertainEffect] = []
+
+    for index, (raw_operation, operation, build_error) in enumerate(specs):
+        reported_operation = (
+            _plain_operation(raw_operation, pointer_cls)
+            if isinstance(raw_operation, Mapping) else raw_operation
+        )
+
+        if operation is None:
+            checks.append(OperationCheck(
+                index, reported_operation, CHECK_FAILED, error=build_error,
+                reason=str(build_error) if build_error is not None
+                else 'invalid operation'))
+            effects.append(_UncertainEffect(index, (index,), ()))
+            continue
+
+        access_parts = _operation_access_parts(operation)
+        matching_effects = [
+            effect for effect in effects
+            if any(_slot_affects_access(slot, access)
+                   for slot in effect.slots
+                   for access in access_parts)
+        ]
+
+        if matching_effects:
+            blocker_origins = sorted({
+                effect.origin for effect in matching_effects})
+            root_failures = sorted({
+                root for effect in matching_effects for root in effect.roots})
+            reason = ('operation depends on earlier failed operation(s) '
+                      + ', '.join(str(i) for i in root_failures))
+            checks.append(OperationCheck(
+                index, reported_operation, CHECK_BLOCKED,
+                depends_on=root_failures, blocked_by=blocker_origins,
+                reason=reason))
+            # The blocked step's intended change is uncertain too, so later
+            # operations depending on it are blocked transitively.
+            slots = _operation_mutation_slots(operation, state, pointer_cls)
+            effects.append(_UncertainEffect(index, root_failures, slots))
+            continue
+
+        # Isolate each attempt: a failure may leave partial changes when the
+        # operation is applied without a journal; restore the pre-op copy.
+        snapshot = copy.deepcopy(state)
+        try:
+            resulting = operation.apply(state)
+        except Exception as exc:  # report every failure instead of stopping
+            state = snapshot
+            checks.append(OperationCheck(
+                index, reported_operation, CHECK_FAILED, error=exc))
+            slots = _operation_mutation_slots(operation, snapshot, pointer_cls)
+            effects.append(_UncertainEffect(index, (index,), slots))
+        else:
+            if resulting is not None:
+                # A root add/replace returns the new document.
+                state = resulting
+            checks.append(OperationCheck(
+                index, reported_operation, CHECK_OK))
+
+    return PatchCheckReport(checks, document=state)
+
+
+def check_patch(doc: Any, patch: Any,
+               pointer_cls: type[JsonPointer] = JsonPointer) -> PatchCheckReport:
+    """Checks a whole JSON Patch batch on a copy of doc.
+
+    Unlike JsonPatch.apply, which stops at the first failing operation, this
+    entry replays every operation on a deep copy of doc and returns a
+    PatchCheckReport with one OperationCheck per operation:
+
+    - ok: the operation applies to the simulated document, which includes the
+      effects of all earlier ok operations, so array reorder/remove/insert
+      shifts are visible to later sibling paths;
+    - failed: the operation raised while being checked, a genuine failure;
+    - blocked: the operation depends on an earlier failed or blocked step, so
+      its result cannot be judged; independent operations on unrelated
+      branches are still checked.
+
+    The input doc is never modified. The report is a list of checks and also
+    provides failed/blocked/succeeded views plus to_dict/to_json.
+
+    :param doc: JSON document the patch would be applied to.
+    :param patch: Iterable of operation dicts, a JSON patch string, or a
+                  JsonPatch instance.
+    :param pointer_cls: JSON pointer class to use.
+    """
+    if isinstance(patch, JsonPatch):
+        return _run_check(
+            doc,
+            [(raw, operation, None)
+             for raw, operation in zip(patch.patch, patch._ops)],
+            patch.pointer_cls)
+
+    if isinstance(patch, (str, bytes)):
+        patch_object = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+        return _run_check(
+            doc,
+            [(raw, operation, None)
+             for raw, operation in zip(patch_object.patch,
+                                         patch_object._ops)],
+            patch_object.pointer_cls)
+
+    raw_operations = list(patch)
+    try:
+        patch_object = JsonPatch(raw_operations, pointer_cls=pointer_cls)
+    except InvalidJsonPatch:
+        # Validate each operation separately so one malformed step is reported
+        # as a failed check instead of aborting the whole batch.
+        validator = JsonPatch([], pointer_cls=pointer_cls)
+        specs = []
+        for raw_operation in raw_operations:
+            try:
+                operation = validator._get_operation(raw_operation)
+            except JsonPatchException as build_error:
+                specs.append((raw_operation, None, build_error))
+            else:
+                specs.append((_plain_operation(raw_operation, pointer_cls),
+                              operation, None))
+        return _run_check(doc, specs, pointer_cls)
+
+    return _run_check(
+        doc,
+        [(raw, operation, None)
+         for raw, operation in zip(patch_object.patch, patch_object._ops)],
+        pointer_cls)
+
+
+#: Short alias for check_patch, mirroring the check entry name.
+check = check_patch
+
+#: Descriptive alias for check_patch.
+inspect_patch = check_patch
+
+#: Another descriptive alias for check_patch.
+validate_patch = check_patch
+
+
 class JsonPatch:
     """A JSON Patch is an iterable of Patch Operations.
 
@@ -1160,6 +1737,38 @@ class JsonPatch:
             raise
 
         return obj
+
+    def check(self, doc):
+        """Check all operations of this patch against a copy of doc.
+
+        Batch diagnostics entry point: replays the patch on a deep copy and
+        returns a PatchCheckReport with one OperationCheck per operation.
+        Earlier ok operations are applied to the copy, so array reorder and
+        shift effects reach later sibling paths; a failing step is reported
+        as failed; operations depending on it are blocked and are not judged;
+        independent operations are still checked. The input doc is never
+        modified.
+
+        >>> doc = {'rows': ['a', 'b', 'c'], 'price': {'a': 1}, 'copies': {}}
+        >>> patch = JsonPatch([
+        ...     {'op': 'remove', 'path': '/rows/9'},
+        ...     {'op': 'copy', 'from': '/rows/9', 'path': '/copies/row9'},
+        ...     {'op': 'replace', 'path': '/price/a', 'value': 9},
+        ... ])
+        >>> report = patch.check(doc)
+        >>> [(c['index'], c['status']) for c in report]
+        [(0, 'failed'), (1, 'blocked'), (2, 'ok')]
+        >>> doc == {'rows': ['a', 'b', 'c'], 'price': {'a': 1}, 'copies': {}}
+        True
+        >>> report.failed[0].error_type
+        'JsonPatchPathNotFound'
+        """
+        return check_patch(doc, self)
+
+    #: Alias for check.
+    inspect = check
+    #: Alias for check.
+    validate = check
 
     def _get_operation(self, operation):
         if not isinstance(operation, Mapping):

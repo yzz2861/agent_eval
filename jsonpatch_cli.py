@@ -91,6 +91,11 @@ jsonpatch_parser.add_argument('-v', '--version', action='version',
                               version='%(prog)s ' + jsonpatch.__version__)
 jsonpatch_parser.add_argument('-u', '--preserve-unicode', action='store_true',
                               help='Output Unicode character as-is without using Code Point')
+jsonpatch_parser.add_argument('--check', action='store_true',
+                              help='Check the whole patch on a copy and print a '
+                                   'per-operation JSON report (ok/failed/blocked) '
+                                   'without applying it; exits 1 if an operation '
+                                   'genuinely fails')
 
 
 def _link_backup(original, temporary):
@@ -124,6 +129,16 @@ def patch_files():
             raise ValueError('--in-place requires ORIGINAL to be a file')
         doc = _load(args.ORIGINAL)
         patch = _load(args.PATCH, jsonpatch.JsonPatch.from_string)
+
+    if args.check:
+        report = jsonpatch.check_patch(doc, patch)
+        json.dump(report.to_dict(), sys.stdout, indent=args.indent,
+                  ensure_ascii=not args.preserve_unicode)
+        sys.stdout.write('\n')
+        if report.has_failures:
+            sys.exit(1)
+        return
+
     result = patch.apply(doc)
 
     if args.in_place:

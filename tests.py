@@ -4447,6 +4447,220 @@ class StandardAppendIsolationTests(unittest.TestCase):
                          {'message': 'canonical'})
 
 
+class BatchCheckTests(unittest.TestCase):
+    """Tests for the independent batch check entry point check_patch."""
+
+    def setUp(self):
+        self.doc = {
+            'config_table': {
+                'rows': [
+                    {'sku': 'sword', 'price': 100},
+                    {'sku': 'shield', 'price': 200},
+                    {'sku': 'potion', 'price': 50},
+                    {'sku': 'bow', 'price': 300},
+                ],
+            },
+            'price_book': {
+                'sword': 100, 'shield': 200, 'potion': 50, 'bow': 300,
+            },
+            'backups': {},
+            'meta': {'version': 1},
+        }
+        # Eight operations from the configuration-table page:
+        # 0-1 reorder the rows array and verify a shifted sibling path;
+        # 2 is an unrelated metadata edit;
+        # 3 is the delete that fails first (index out of range);
+        # 4-5 are copies depending on that delete's array slot;
+        # 6 is the independent price change on a separate branch;
+        # 7 is another independent operation that genuinely fails.
+        self.patch = [
+            {'op': 'move', 'from': '/config_table/rows/3',
+             'path': '/config_table/rows/0'},
+            {'op': 'test', 'path': '/config_table/rows/0/sku', 'value': 'bow'},
+            {'op': 'replace', 'path': '/meta/version', 'value': 2},
+            {'op': 'remove', 'path': '/config_table/rows/7'},
+            {'op': 'copy', 'from': '/config_table/rows/7',
+             'path': '/backups/row7'},
+            {'op': 'copy', 'from': '/config_table/rows/8',
+             'path': '/backups/row8'},
+            {'op': 'replace', 'path': '/price_book/sword', 'value': 120},
+            {'op': 'replace', 'path': '/price_book/ring', 'value': 999},
+        ]
+
+    @staticmethod
+    def statuses(report):
+        return [str(check['status']) for check in report]
+
+    def test_eight_step_report_classifies_all_operations(self):
+        original = copy.deepcopy(self.doc)
+        report = jsonpatch.check_patch(self.doc, self.patch)
+
+        self.assertEqual(len(report), 8)
+        self.assertEqual(
+            self.statuses(report),
+            ['ok', 'ok', 'ok', 'failed', 'blocked', 'blocked', 'ok', 'failed'],
+        )
+        self.assertEqual(report.failed_indices, [3, 7])
+        self.assertEqual(report.blocked_indices, [4, 5])
+
+        for index in (4, 5):
+            self.assertEqual(report[index]['depends_on'], [3])
+            self.assertEqual(report[index]['blocked_by'], [3])
+            self.assertTrue(report[index]['blocked'])
+
+        delete_check = report[3]
+        self.assertTrue(delete_check['failed'])
+        self.assertEqual(delete_check['error_type'], 'JsonPatchPathNotFound')
+        self.assertIsInstance(delete_check['error'], jsonpatch.JsonPatchException)
+
+        price_check = report[6]
+        self.assertTrue(price_check['ok'])
+        self.assertEqual(report.document['price_book']['sword'], 120)
+        self.assertEqual(report.document['meta']['version'], 2)
+        self.assertEqual(
+            [row['sku'] for row in report.document['config_table']['rows']],
+            ['bow', 'sword', 'shield', 'potion'],
+        )
+        self.assertEqual(self.doc, original)
+
+    def test_reorder_shifts_later_sibling_paths(self):
+        doc = {'rows': ['a', 'b', 'c', 'd']}
+        patch = [
+            {'op': 'move', 'from': '/rows/3', 'path': '/rows/0'},
+            {'op': 'test', 'path': '/rows/0', 'value': 'd'},
+            {'op': 'replace', 'path': '/rows/1', 'value': 'B'},
+        ]
+        report = jsonpatch.check_patch(doc, patch)
+        self.assertEqual(self.statuses(report), ['ok', 'ok', 'ok'])
+        self.assertEqual(report.document['rows'], ['d', 'B', 'b', 'c'])
+        self.assertEqual(doc, {'rows': ['a', 'b', 'c', 'd']})
+
+    def test_delete_failure_blocks_dependent_copies_but_not_price_edit(self):
+        doc = {
+            'rows': [{'id': 'a', 'price': 10}, {'id': 'b', 'price': 20}],
+            'prices': {'a': 10},
+            'copies': {},
+        }
+        patch = [
+            {'op': 'remove', 'path': '/rows/5'},
+            {'op': 'copy', 'from': '/rows/5', 'path': '/copies/row5'},
+            {'op': 'copy', 'from': '/rows/6', 'path': '/copies/row6'},
+            {'op': 'replace', 'path': '/prices/a', 'value': 15},
+        ]
+        report = jsonpatch.JsonPatch(patch).check(doc)
+        self.assertEqual(self.statuses(report),
+                         ['failed', 'blocked', 'blocked', 'ok'])
+        self.assertEqual(report.failed_indices, [0])
+        self.assertEqual(report.blocked_indices, [1, 2])
+        self.assertEqual(report[1]['depends_on'], [0])
+        self.assertIsNone(report[3]['message'])
+        self.assertEqual(report.document['prices']['a'], 15)
+        self.assertEqual(doc['prices']['a'], 10)
+
+    def test_transitive_dependency_is_blocked(self):
+        doc = {'rows': ['a', 'b', 'c', 'd'], 'dst': {}}
+        patch = [
+            {'op': 'remove', 'path': '/rows/9'},
+            {'op': 'copy', 'from': '/rows/9', 'path': '/dst/b9'},
+            {'op': 'copy', 'from': '/dst/b9', 'path': '/dst/c9'},
+        ]
+        report = jsonpatch.check_patch(doc, patch)
+        self.assertEqual(self.statuses(report),
+                         ['failed', 'blocked', 'blocked'])
+        self.assertEqual(report[2]['depends_on'], [0])
+        self.assertEqual(report[2]['blocked_by'], [1])
+
+    def test_status_vocabulary_aliases(self):
+        report = jsonpatch.check_patch(
+            {'rows': ['a']},
+            [{'op': 'remove', 'path': '/rows/9'},
+             {'op': 'copy', 'from': '/rows/9', 'path': '/x'},
+             {'op': 'replace', 'path': '/rows/0', 'value': 'b'}])
+        self.assertEqual(report[0]['status'], 'error')
+        self.assertEqual(report[1]['status'], 'skipped')
+        self.assertEqual(report[2]['status'], 'success')
+        self.assertEqual(str(report['failed'][0]['status']), 'failed')
+        self.assertEqual(len(report['blocked']), 1)
+
+    def test_entry_points_accept_string_and_alias(self):
+        doc = {'a': 1}
+        patch = [{'op': 'replace', 'path': '/a', 'value': 2}]
+        reports = [
+            jsonpatch.check_patch(doc, patch),
+            jsonpatch.check(doc, patch),
+            jsonpatch.check_patch(doc, json.dumps(patch)),
+            jsonpatch.JsonPatch(patch).check(doc),
+            jsonpatch.JsonPatch(patch).inspect(doc),
+        ]
+        for report in reports:
+            self.assertEqual(self.statuses(report), ['ok'])
+            self.assertEqual(report.document, {'a': 2})
+        self.assertEqual(doc, {'a': 1})
+
+    def test_malformed_operation_is_reported_not_raised(self):
+        report = jsonpatch.check_patch(
+            {'a': 1},
+            [{'op': 'unknown', 'path': '/a'},
+             {'op': 'replace', 'path': '/a', 'value': 2}])
+        self.assertEqual(self.statuses(report), ['failed', 'ok'])
+        self.assertEqual(report[0]['error_type'], 'InvalidJsonPatch')
+        self.assertIsInstance(report[0]['error'], jsonpatch.InvalidJsonPatch)
+
+    def test_report_serialization_and_mapping_access(self):
+        report = jsonpatch.check_patch(
+            {'a': 1},
+            [{'op': 'remove', 'path': '/missing'},
+             {'op': 'replace', 'path': '/a', 'value': 2}])
+        data = json.loads(report.to_json())
+        self.assertEqual(data['total'], 2)
+        self.assertEqual(data['counts'],
+                         {'ok': 1, 'failed': 1, 'blocked': 0})
+        self.assertEqual(data['failed_indices'], [0])
+        self.assertEqual(data['results'][0]['error']['type'],
+                         'JsonPatchPathNotFound')
+        self.assertTrue(data['results'][0]['error']['message'])
+        self.assertEqual(report['failed_indices'], [0])
+        self.assertEqual(report['total'], 2)
+        self.assertIsNone(report.get('nope'))
+        text_report = str(report)
+        self.assertIn('JSON Patch check: 2 operation(s)', text_report)
+        self.assertIn('FAILED', text_report)
+
+    def test_check_runs_on_a_copy(self):
+        doc = {'items': [1, 2, 3]}
+        report = jsonpatch.check_patch(
+            doc, [{'op': 'add', 'path': '/items/-', 'value': 4}])
+        self.assertEqual(report[0]['status'], jsonpatch.CHECK_OK)
+        self.assertEqual(report.document['items'], [1, 2, 3, 4])
+        self.assertEqual(doc['items'], [1, 2, 3])
+
+    def test_cli_check_reports_and_exits_nonzero(self):
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as directory:
+            doc_path = os.path.join(directory, 'doc.json')
+            patch_path = os.path.join(directory, 'patch.json')
+            with open(doc_path, 'w', encoding='utf-8') as handle:
+                json.dump({'rows': ['a', 'b'], 'price': {'a': 1}}, handle)
+            with open(patch_path, 'w', encoding='utf-8') as handle:
+                json.dump([
+                    {'op': 'remove', 'path': '/rows/9'},
+                    {'op': 'replace', 'path': '/price/a', 'value': 2},
+                ], handle)
+            env = dict(os.environ)
+            env['PYTHONPATH'] = here + os.pathsep + env.get('PYTHONPATH', '')
+            env['PYTHONUTF8'] = '1'
+            completed = subprocess.run(
+                [sys.executable, '-c',
+                 'import jsonpatch_cli; jsonpatch_cli.jsonpatch_main()',
+                 doc_path, patch_path, '--check'],
+                capture_output=True, text=True, encoding='utf-8',
+                env=env, cwd=here)
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertEqual(payload['failed_indices'], [0])
+        self.assertEqual(payload['results'][1]['status'], 'ok')
+
+
 def load_tests(loader, tests, pattern):
     """ Adds the doctests of jsonpatch to the tests of this module """
     tests.addTests(doctest.DocTestSuite(jsonpatch))
