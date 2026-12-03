@@ -1,0 +1,53 @@
+{
+  "template": "tests/templates/admin_chunks.html",
+  "records": [
+    {
+      "scenario": "first",
+      "failure_segment": "first",
+      "template": "tests/templates/admin_chunks.html",
+      "http_status": 500,
+      "bytes_received": 274,
+      "body_frames": [
+        {
+          "bytes": 274,
+          "more_body": false
+        }
+      ],
+      "segment_1_bytes_present": false,
+      "segment_2_bytes_present": false,
+      "error_page_returned": true,
+      "app_raised": null,
+      "root_error": null,
+      "expected": {
+        "http_status": 500,
+        "error_page_returned": true,
+        "segment_1_bytes_present": false
+      },
+      "matches_expectation": true
+    },
+    {
+      "scenario": "second",
+      "failure_segment": "second",
+      "template": "tests/templates/admin_chunks.html",
+      "http_status": 200,
+      "bytes_received": 369,
+      "body_frames": [
+        {
+          "bytes": 369,
+          "more_body": true
+        }
+      ],
+      "segment_1_bytes_present": true,
+      "segment_2_bytes_present": false,
+      "error_page_returned": false,
+      "app_raised": "RuntimeError",
+      "root_error": "SegmentRenderError: 模板变量渲染失败：second_value（第二段变量）",
+      "expected": {
+        "http_status": 200,
+        "segment_1_bytes_present": true,
+        "segment_2_bytes_present": false
+      },
+      "matches_expectation": true
+    }
+  ]
+}

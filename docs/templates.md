@@ -157,5 +157,67 @@ Instead we'd recommend that you ensure that your endpoints perform all I/O,
 for example, strictly evaluate any database queries within the view and
 include the final results in the context.
 
+## Streaming template responses
+
+The default `TemplateResponse` renders the complete template with
+`template.render()` before the response is returned, so every template
+error is raised while the route is still running and the application exception
+handlers can return an error page. This synchronous interface is unchanged and
+remains the default for most pages.
+
+For long pages that should be delivered in chunks, pass `stream=True` to
+`TemplateResponse`, or instantiate `StreamingTemplateResponse` directly (it is also
+available as `Jinja2Templates.StreamingTemplateResponse`). The response renders the
+template with Jinja's `template.generate()` and forwards each rendered chunk as an
+ASGI body frame. Synchronous Jinja rendering runs in the threadpool, so the
+event loop is not blocked.
+
+```python
+from starlette.templating import Jinja2Templates
+
+templates = Jinja2Templates(directory="templates")
+
+
+async def admin_page(request):
+    return templates.TemplateResponse(
+        request,
+        "admin_long_page.html",
+        {"rows": []},
+        stream=True,
+    )
+```
+
+### Errors before the first chunk
+
+The streaming response produces the first rendered chunk before it sends the
+`http.response.start` message. If rendering fails while producing that opening
+chunk, the exception propagates through the normal Starlette middleware stack
+and your exception handlers can still return an error page with an appropriate
+status code. Once `http.response.start` and the first body chunk have been sent, a
+failure in a later part of the template cannot change the status code; the
+stream is aborted and the server closes the connection.
+
+To make a whole page segment the first chunk, author the template so its first
+rendered output corresponds to that segment. A convenient pattern is to wrap
+each segment in a Jinja macro and call the first macro before emitting any
+other output. The repository includes a runnable two-segment experiment in
+`scripts/streaming_template_demo.py` backed by `tests/templates/admin_chunks.html`;
+it fails the same template once in the first segment and once in the second and
+records the response status and received byte counts in
+`streaming_template_report.json`.
+
+### Cancellation
+
+Streaming follows the request lifecycle. When the client disconnects or the
+response task is cancelled, iteration stops and the underlying Jinja generator
+is closed deterministically, releasing template state. The response reuses
+Starlette's `StreamingResponse` disconnect and cancellation handling, including the
+ASGI spec version 2.4 path and the legacy disconnect task group.
+
+::: starlette.templating.StreamingTemplateResponse
+    options:
+        show_root_heading: true
+        heading_level: 4
+
 [jinja2]: https://jinja.palletsprojects.com/en/3.0.x/api/?highlight=environment#writing-filters
 [pathlike]: https://docs.python.org/3/library/os.html#os.PathLike

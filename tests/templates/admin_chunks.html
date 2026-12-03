@@ -1,0 +1,26 @@
+{%- macro segment_one() -%}<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>管理后台 · 分块页面</title>
+</head>
+<body>
+  <header>
+    <h1>管理后台 · 长页面分块下发</h1>
+  </header>
+  <main>
+    <section id="segment-1" data-segment="first">
+      <h2>首段：概览</h2>
+      <p class="metric">首段指标：{{ first_value }}</p>
+    </section>
+{%- endmacro -%}
+{%- macro segment_two() -%}
+    <section id="segment-2" data-segment="second">
+      <h2>第二段：明细</h2>
+      <p class="detail">第二段明细：{{ second_value }}</p>
+    </section>
+  </main>
+  <footer>管理后台 · Jinja 分块流式渲染</footer>
+</body>
+</html>
+{%- endmacro -%}{{ segment_one() }}{{ segment_two() }}
