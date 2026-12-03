@@ -169,6 +169,7 @@ from .__version__ import (
     __version__,
 )
 from .api import delete, get, head, options, patch, post, put, request
+from .cache import BaseCache, CacheAdapter, DictCache
 from .exceptions import (
     ConnectionError,
     ConnectTimeout,
