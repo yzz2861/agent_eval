@@ -1,0 +1,215 @@
+[
+  {
+    "declaration_no": "CUS202612040001",
+    "customs_code": "5301",
+    "trade_name": "深圳前海恒通供应链有限公司",
+    "currency": "CNY",
+    "amount": 128500.00,
+    "declared_at": "2026-12-01T09:12:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "无线蓝牙耳机",
+        "amount": 62000.00,
+        "status": "normal",
+        "note": "对账明细行：数量 4000 件，单价 15.50 元，装箱单与发票一致"
+      },
+      {
+        "line_no": 2,
+        "goods_name": "充电收纳盒",
+        "amount": 48000.00,
+        "status": "normal",
+        "note": "对账明细行：数量 4000 件，单价 12.00 元，物流签收记录齐全"
+      },
+      {
+        "line_no": 3,
+        "goods_name": "包装辅料",
+        "amount": 18500.00,
+        "status": "normal",
+        "note": "纸箱、缓冲材料与标签，按采购合同分摊"
+      }
+    ],
+    "status": "reconciled",
+    "voided": false
+  },
+  {
+    "declaration_no": "CUS202612040002",
+    "customs_code": "5301",
+    "trade_name": "广州穗港贸易有限公司",
+    "currency": "CNY",
+    "amount": 8200.00,
+    "declared_at": "2026-12-01T10:05:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "不锈钢保温杯",
+        "amount": 5200.00,
+        "status": "normal",
+        "note": "小额票：数量 200 件，单价 26.00 元"
+      },
+      {
+        "line_no": 2,
+        "goods_name": "杯盖配件",
+        "amount": 3000.00,
+        "status": "normal",
+        "note": "数量 300 件，单价 10.00 元"
+      }
+    ],
+    "status": "reconciled",
+    "voided": false
+  },
+  {
+    "declaration_no": "CUS202612040003",
+    "customs_code": "5302",
+    "trade_name": "东莞华科电子有限公司",
+    "currency": "CNY",
+    "amount": 256000.00,
+    "declared_at": "2026-12-01T11:40:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "主控电路板",
+        "amount": 120000.00,
+        "status": "normal",
+        "note": "数量 600 片，单价 200.00 元"
+      },
+      {
+        "line_no": 2,
+        "goods_name": "电源模组",
+        "amount": 96000.00,
+        "status": "reconciled",
+        "note": "明细行状态与票级状态同名但处于嵌套层，不应参与票级筛选"
+      },
+      {
+        "line_no": 3,
+        "goods_name": "结构件",
+        "amount": 40000.00,
+        "status": "pending",
+        "note": "待供应商补传质检单"
+      }
+    ],
+    "status": "pending",
+    "voided": false
+  },
+  {
+    "declaration_no": "CUS202612040004",
+    "customs_code": "5301",
+    "trade_name": "上海浦东联洋进出口有限公司",
+    "currency": "CNY",
+    "amount": 99999.00,
+    "declared_at": "2026-12-01T13:20:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "精密轴承",
+        "amount": 60000.00,
+        "status": "abnormal",
+        "note": "海关查验记录与申报数量存在差异，待复核"
+      },
+      {
+        "line_no": 2,
+        "goods_name": "密封件",
+        "amount": 39999.00,
+        "status": "normal",
+        "note": "数量 19999 件，单价约 2.00 元",
+        "review": {
+          "status": "reconciled",
+          "voided": false,
+          "reviewer": "审计内嵌对象中的同名字段，不能替代票级作废标志"
+        }
+      }
+    ],
+    "status": "reconciled",
+    "voided": true
+  },
+  {
+    "declaration_no": "CUS202612040005",
+    "customs_code": "5304",
+    "trade_name": "宁波舟山港国际贸易有限公司",
+    "currency": "CNY",
+    "amount": 45000.50,
+    "declared_at": "2026-12-01T14:02:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "海运集装箱配件",
+        "amount": 25000.50,
+        "status": "normal",
+        "note": "角件与锁杆一批，含尾差 0.50 元"
+      },
+      {
+        "line_no": 2,
+        "goods_name": "加固绑带",
+        "amount": 20000.00,
+        "status": "normal",
+        "note": "数量 5000 条，单价 4.00 元"
+      }
+    ],
+    "status": "reconciled",
+    "voided": false
+  },
+  {
+    "declaration_no": "CUS202612040006",
+    "customs_code": "5301",
+    "trade_name": "厦门海港融通贸易有限公司",
+    "currency": "CNY",
+    "amount": 12000.00,
+    "declared_at": "2026-12-01T15:18:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "灯具组件",
+        "amount": 12000.00,
+        "status": "normal",
+        "note": "金额刚好达到阈值，但该票已作废"
+      }
+    ],
+    "status": "reconciled",
+    "voided": true
+  },
+  {
+    "declaration_no": "CUS202612040007",
+    "customs_code": "5302",
+    "trade_name": "苏州工业园区精工制造有限公司",
+    "currency": "CNY",
+    "amount": 10000,
+    "declared_at": "2026-12-01T16:45:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "模具标准件",
+        "amount": 10000,
+        "status": "normal",
+        "note": "阈值边界票：amount 恰好等于 10000，gte 条件应命中"
+      }
+    ],
+    "status": "reconciled",
+    "voided": false
+  },
+  {
+    "declaration_no": "CUS202612040008",
+    "customs_code": "5304",
+    "trade_name": "青岛海润达进出口有限公司",
+    "currency": "CNY",
+    "amount": 200000.00,
+    "declared_at": "2026-12-01T17:30:00+08:00",
+    "details": [
+      {
+        "line_no": 1,
+        "goods_name": "工程机械液压阀",
+        "amount": 140000.00,
+        "status": "reconciled",
+        "note": "嵌套明细状态为 reconciled，但票级状态为 disputed"
+      },
+      {
+        "line_no": 2,
+        "goods_name": "液压油管",
+        "amount": 60000.00,
+        "status": "normal",
+        "note": "数量 3000 根，单价 20.00 元"
+      }
+    ],
+    "status": "disputed",
+    "voided": false
+  }
+]

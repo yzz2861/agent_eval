@@ -1,0 +1,3 @@
+{"ticket_no": "CUS202612040001", "customs_code": "5301", "trade_name": "深圳前海恒通供应链有限公司", "currency": "CNY", "total_amount": 128500, "reconcile_status": "reconciled", "declared_at": "2026-12-01T09:12:00+08:00"}
+{"ticket_no": "CUS202612040005", "customs_code": "5304", "trade_name": "宁波舟山港国际贸易有限公司", "currency": "CNY", "total_amount": 45000.5, "reconcile_status": "reconciled", "declared_at": "2026-12-01T14:02:00+08:00"}
+{"ticket_no": "CUS202612040007", "customs_code": "5302", "trade_name": "苏州工业园区精工制造有限公司", "currency": "CNY", "total_amount": 10000, "reconcile_status": "reconciled", "declared_at": "2026-12-01T16:45:00+08:00"}

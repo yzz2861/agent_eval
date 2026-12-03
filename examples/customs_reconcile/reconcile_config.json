@@ -1,0 +1,19 @@
+{
+  "projection": [
+    {"path": "declaration_no", "as": "ticket_no"},
+    {"path": "customs_code", "as": "customs_code"},
+    {"path": "trade_name", "as": "trade_name"},
+    {"path": "currency", "as": "currency"},
+    {"path": "amount", "as": "total_amount"},
+    {"path": "status", "as": "reconcile_status"},
+    {"path": "declared_at", "as": "declared_at"}
+  ],
+  "conditions": [
+    {"path": "voided", "op": "eq", "value": false},
+    {"path": "status", "op": "eq", "value": "reconciled"},
+    {"path": "amount", "op": "gte", "value": 10000}
+  ],
+  "source": "customs_reconcile.json",
+  "output": "output/customs_reconcile.jsonl",
+  "format": "jsonl"
+}
