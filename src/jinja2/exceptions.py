@@ -154,6 +154,28 @@ class UndefinedError(TemplateRuntimeError):
     """Raised if a template tries to operate on :class:`Undefined`."""
 
 
+class SectionFailed(TemplateRuntimeError):
+    """Raised inside an `{% attempt %}` section to signal that the
+    section cannot be rendered, but that the failure is recoverable: the
+    whole section is replaced by its declared `{% fallback %}` content.
+
+    Any other exception raised inside an `{% attempt %}` section is
+    considered unrecoverable and propagates to the caller unchanged.
+
+    .. versionadded:: 3.2
+    """
+
+
+class SectionBufferOverflow(TemplateRuntimeError):
+    """Raised when an `{% attempt %}` section produces more output than
+    its declared `max_buffer` limit allows.  At that point the section
+    can no longer be safely replaced by its fallback, so this error is
+    unrecoverable and propagates to the caller.
+
+    .. versionadded:: 3.2
+    """
+
+
 class SecurityError(TemplateRuntimeError):
     """Raised if a template tries to do something insecure if the
     sandbox is enabled.

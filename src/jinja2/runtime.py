@@ -12,6 +12,8 @@ from markupsafe import soft_str
 
 from .async_utils import auto_aiter
 from .async_utils import auto_await  # noqa: F401
+from .exceptions import SectionBufferOverflow
+from .exceptions import SectionFailed  # noqa: F401
 from .exceptions import TemplateNotFound  # noqa: F401
 from .exceptions import TemplateRuntimeError  # noqa: F401
 from .exceptions import UndefinedError
@@ -59,6 +61,8 @@ exported = [
     "Namespace",
     "Undefined",
     "internalcode",
+    "SectionBuffer",
+    "SectionFailed",
 ]
 async_exported = [
     "AsyncLoopContext",
@@ -88,6 +92,50 @@ def markup_join(seq: t.Iterable[t.Any]) -> str:
 def str_join(seq: t.Iterable[t.Any]) -> str:
     """Simple args to string conversion and concatenation."""
     return concat(map(str, seq))
+
+
+class SectionBuffer:
+    """Bounded buffer that collects the output of an '{% attempt %}'
+    section before it is flushed.  If the buffered output grows beyond
+    'max_size' characters the section can no longer be replaced by its
+    fallback, so 'SectionBufferOverflow' is raised.  A 'max_size' of
+    None disables the limit.
+
+    .. versionadded:: 3.2
+    """
+
+    __slots__ = ("max_size", "size", "items")
+
+    def __init__(self, max_size: int | None) -> None:
+        if max_size is not None and max_size < 0:
+            raise TemplateRuntimeError(
+                "attempt section max_buffer must be None or >= 0"
+            )
+
+        self.max_size = max_size
+        self.size = 0
+        self.items: list[t.Any] = []
+
+    def _track(self, item: t.Any) -> None:
+        self.size += len(item)
+
+        if self.max_size is not None and self.size > self.max_size:
+            raise SectionBufferOverflow(
+                "attempt section exceeded its max_buffer limit of"
+                f" {self.max_size} characters and can no longer be"
+                " replaced by its fallback"
+            )
+
+    def append(self, item: t.Any) -> None:
+        self._track(item)
+        self.items.append(item)
+
+    def extend(self, items: t.Iterable[t.Any]) -> None:
+        for item in items:
+            self.append(item)
+
+    def __iter__(self) -> t.Iterator[t.Any]:
+        return iter(self.items)
 
 
 def new_context(

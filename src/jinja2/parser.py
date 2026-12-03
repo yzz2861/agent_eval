@@ -4,6 +4,7 @@ import typing
 import typing as t
 
 from . import nodes
+from .defaults import DEFAULT_ATTEMPT_BUFFER_SIZE
 from .exceptions import TemplateAssertionError
 from .exceptions import TemplateSyntaxError
 from .lexer import describe_token
@@ -31,6 +32,7 @@ _statement_keywords = frozenset(
         "set",
         "with",
         "autoescape",
+        "attempt",
     ]
 )
 _compare_operators = frozenset(["eq", "ne", "lt", "lteq", "gt", "gteq"])
@@ -435,6 +437,36 @@ class Parser:
         node.filter = self.parse_filter(None, start_inline=True)  # type: ignore
         node.body = self.parse_statements(("name:endfilter",), drop_needle=True)
         return node
+
+    def parse_attempt(self) -> nodes.Attempt:
+        """Parse an attempt section with an explicitly declared fallback.
+
+        .. code-block:: jinja
+
+            {% attempt [max_buffer=<expr>] %}
+                ...
+            {% fallback %}
+                ...
+            {% endattempt %}
+        """
+        lineno = next(self.stream).lineno
+        max_buffer: nodes.Expr = nodes.Const(DEFAULT_ATTEMPT_BUFFER_SIZE)
+
+        if self.stream.skip_if("name:max_buffer"):
+            self.stream.expect("assign")
+            max_buffer = self.parse_expression()
+
+        body = self.parse_statements(("name:fallback", "name:endattempt"))
+
+        if self.stream.current.value != "fallback":
+            self.fail(
+                "attempt sections must declare a 'fallback' section",
+                self.stream.current.lineno,
+            )
+
+        next(self.stream)
+        fallback = self.parse_statements(("name:endattempt",), drop_needle=True)
+        return nodes.Attempt(body, fallback, max_buffer, lineno=lineno)
 
     def parse_macro(self) -> nodes.Macro:
         node = nodes.Macro(lineno=next(self.stream).lineno)

@@ -13,6 +13,12 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add ``{% attempt %}...{% fallback %}...{% endattempt %}` sections.
+    If the body raises a recoverable ``SectionFailed`` error, the whole
+    section (including any output already produced) is replaced by the
+    declared fallback.  Section output is buffered up to a bounded
+    ``max_buffer`` size; exceeding it raises the unrecoverable
+    ``SectionBufferOverflow``.  Works with async filters.
 
 
 Version 3.1.6

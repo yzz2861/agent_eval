@@ -1361,6 +1361,33 @@ class CodeGenerator(NodeVisitor):
         self.end_write(frame)
         self.leave_frame(filter_frame)
 
+    def visit_Attempt(self, node: nodes.Attempt, frame: Frame) -> None:
+        attempt_frame = frame.inner()
+        attempt_frame.symbols.analyze_node(node)
+        self.writeline("try:", node)
+        self.indent()
+        self.enter_frame(attempt_frame)
+        attempt_frame.buffer = self.temporary_identifier()
+        self.writeline(f"{attempt_frame.buffer} = SectionBuffer(", node)
+        self.visit(node.max_buffer, frame)
+        self.write(")")
+        self.blockvisit(node.body, attempt_frame)
+        self.leave_frame(attempt_frame)
+        self.outdent()
+        self.writeline("except SectionFailed:")
+        self.indent()
+        self.blockvisit(node.fallback, frame)
+        self.outdent()
+        self.writeline("else:")
+        self.indent()
+        self.start_write(frame, node)
+        self.write(
+            "(Markup if context.eval_ctx.autoescape else identity)"
+            f"(concat({attempt_frame.buffer}))"
+        )
+        self.end_write(frame)
+        self.outdent()
+
     def visit_With(self, node: nodes.With, frame: Frame) -> None:
         with_frame = frame.inner()
         with_frame.symbols.analyze_node(node)

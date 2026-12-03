@@ -24,6 +24,9 @@ LSTRIP_BLOCKS = False
 NEWLINE_SEQUENCE: "te.Literal['\\n', '\\r\\n', '\\r']" = "\n"
 KEEP_TRAILING_NEWLINE = False
 
+# default output buffer limit (in characters) for {% attempt %} sections
+DEFAULT_ATTEMPT_BUFFER_SIZE = 65536
+
 # default filters, tests and namespace
 
 DEFAULT_NAMESPACE = {

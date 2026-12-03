@@ -377,6 +377,22 @@ class FilterBlock(Stmt):
     filter: "Filter"
 
 
+class Attempt(Stmt):
+    """A section with an explicitly declared fallback.  The output of
+    the body is buffered up to 'max_buffer' characters.  If the body
+    raises a recoverable 'SectionFailed' error, the buffered output is
+    discarded and the fallback is rendered instead.  'max_buffer' may
+    be None to disable the limit.
+
+    .. versionadded:: 3.2
+    """
+
+    fields = ("body", "fallback", "max_buffer")
+    body: list[Node]
+    fallback: list[Node]
+    max_buffer: "Expr"
+
+
 class With(Stmt):
     """Specific node for with statements.  In older versions of Jinja the
     with statement was implemented on the base of the `Scope` node instead.

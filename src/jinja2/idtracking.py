@@ -185,6 +185,13 @@ class RootVisitor(NodeVisitor):
     visit_If = _simple_visit
     visit_ScopedEvalContextModifier = _simple_visit
 
+    def visit_Attempt(self, node: nodes.Attempt, **kwargs: t.Any) -> None:
+        # Only the body is compiled into the buffered inner frame.  The
+        # fallback and the max_buffer expression are compiled into the
+        # outer frame and are tracked there.
+        for child in node.body:
+            self.sym_visitor.visit(child)
+
     def visit_AssignBlock(self, node: nodes.AssignBlock, **kwargs: t.Any) -> None:
         for child in node.body:
             self.sym_visitor.visit(child)
@@ -297,6 +304,14 @@ class FrameSymbolVisitor(NodeVisitor):
 
     def visit_FilterBlock(self, node: nodes.FilterBlock, **kwargs: t.Any) -> None:
         self.visit(node.filter, **kwargs)
+
+    def visit_Attempt(self, node: nodes.Attempt, **kwargs: t.Any) -> None:
+        # The fallback and the max_buffer expression are evaluated in the
+        # outer frame, the body is evaluated in a buffered inner frame.
+        self.visit(node.max_buffer, **kwargs)
+
+        for child in node.fallback:
+            self.visit(child, **kwargs)
 
     def visit_With(self, node: nodes.With, **kwargs: t.Any) -> None:
         for target in node.values:

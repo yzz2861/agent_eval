@@ -1025,6 +1025,53 @@ Filters that accept arguments can be called like this::
 
     {% filter center(100) %}Center this{% endfilter %}
 
+.. _attempt:
+
+Attempt Sections
+~~~~~~~~~~~~~~~~
+
+.. versionadded:: 3.2
+
+Optional parts of a template, such as a supplementary explanation in a
+notification, can be wrapped in an `attempt` section with an explicitly
+declared `fallback`.  The output of the section is buffered instead of
+being written directly.  If the section signals a recoverable failure by
+raising :class:`~jinja2.exceptions.SectionFailed` (usually from a filter
+or function), the buffered output is discarded and the whole section is
+replaced by the fallback content::
+
+    {% attempt %}
+        说明：{{ order | summarize }}，共 {{ order.items | length }} 条
+    {% fallback %}
+        （说明暂不可用）
+    {% endattempt %}
+
+Even if the section already produced some output before failing, none of
+it leaks into the result; the fallback replaces the section as a whole.
+
+Only :class:`~jinja2.exceptions.SectionFailed` is treated as recoverable.
+Any other exception raised inside the section, and any exception raised
+by required parts of the template outside the section, propagates to the
+caller unchanged.
+
+Because the section output must be buffered until it is known to succeed,
+the buffer is bounded.  By default at most 65536 characters are buffered;
+declare `max_buffer` to choose another limit, or `none` to disable it::
+
+    {% attempt max_buffer=4096 %}
+        ...
+    {% fallback %}
+        ...
+    {% endattempt %}
+
+If the section produces more output than the limit allows, the section
+can no longer be replaced safely, so
+:class:`~jinja2.exceptions.SectionBufferOverflow` is raised and
+propagates like any other unrecoverable error.
+
+Attempt sections also work in async templates and may contain async
+filters, both in the body and in the fallback.
+
 .. _assignments:
 
 Assignments

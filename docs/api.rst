@@ -634,6 +634,10 @@ Exceptions
 
 .. autoexception:: jinja2.TemplateRuntimeError
 
+.. autoexception:: jinja2.SectionFailed
+
+.. autoexception:: jinja2.SectionBufferOverflow
+
 .. autoexception:: jinja2.TemplateAssertionError
 
 
