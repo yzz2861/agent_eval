@@ -683,3 +683,110 @@ def test_custom_filename_disk():
             assert content == str(count) * int(1e5)
 
     shutil.rmtree(cache.directory, ignore_errors=True)
+
+
+def test_migration_restart_preserves_operations(tmp_path):
+    directory = str(tmp_path / 'cache')
+
+    # Old layout: four shards with a handful of keys.
+    cache = dc.FanoutCache(directory, shards=4)
+    keys = ['key-%d' % num for num in range(6)]
+    for num, key in enumerate(keys):
+        cache.set(key, num, expire=100, tag='tag-%d' % num)
+    cache.close()
+
+    # Reopen with eight shards: migration begins automatically.
+    cache = dc.FanoutCache(directory, shards=8)
+    assert cache.is_migrating
+    status = cache.migration_status()
+    assert not status['done']
+    assert status['remaining'] == 6
+    assert (status['old_count'], status['new_count']) == (4, 8)
+
+    # Migrate about half of the keys.
+    assert cache.migrate(count=3) == 3
+    assert cache.is_migrating
+    assert cache.migration_status()['remaining'] == 3
+
+    # Business operations mid-migration: modify one old-layout key and
+    # delete another.
+    old_keys = [
+        key
+        for key in keys
+        if any(key in shard for shard in cache._old_shards.values())
+    ]
+    assert len(old_keys) == 3
+    modified_key, deleted_key = old_keys[:2]
+    migrated_key = next(key for key in keys if key not in old_keys)
+
+    cache.set(modified_key, 'modified', expire=50)
+    cache.delete(deleted_key)
+    assert len(cache) == 5
+    cache.close()
+
+    # Simulate process restart: migration resumes from persisted state.
+    cache = dc.FanoutCache(directory, shards=8)
+    assert cache.is_migrating
+    assert cache.get(modified_key) == 'modified'
+    assert cache.get(deleted_key) is None
+    assert deleted_key not in cache
+    assert len(cache) == 5
+
+    # Finish the migration and check the cutover is complete.
+    cache.migrate()
+    assert not cache.is_migrating
+    assert cache.migration_status()['done']
+
+    # Last business operation wins for both modified and deleted keys.
+    assert cache.get(modified_key) == 'modified'
+    assert cache.get(deleted_key) is None
+    assert deleted_key not in cache
+    assert len(cache) == 5
+
+    # TTL and tag survive migration for untouched keys.
+    value, expire_time, tag = cache.get(
+        migrated_key, expire_time=True, tag=True
+    )
+    assert value == keys.index(migrated_key)
+    assert tag == 'tag-%s' % keys.index(migrated_key)
+    assert 90 < expire_time - time.time() <= 100
+
+    # Old layout is fully removed; only the eight new shards remain.
+    cache.close()
+    entries = os.listdir(directory)
+    assert sorted(entries) == ['%03d' % num for num in range(8)]
+
+    # Cutover: reopening is a plain eight-shard cache with all data intact.
+    cache = dc.FanoutCache(directory, shards=8)
+    assert not cache.is_migrating
+    assert cache.migration_status()['done']
+    assert cache.get(modified_key) == 'modified'
+    assert cache.get(deleted_key) is None
+    assert len(cache) == 5
+    cache.close()
+
+
+def test_migration_wrong_shard_count(tmp_path):
+    directory = str(tmp_path / 'cache')
+
+    cache = dc.FanoutCache(directory, shards=4)
+    cache['key'] = 'value'
+    cache.close()
+
+    cache = dc.FanoutCache(directory, shards=8)
+    assert cache.is_migrating
+    cache.close()
+
+    # Reopening with any other shard count is an error while migrating.
+    with pytest.raises(ValueError):
+        dc.FanoutCache(directory, shards=4)
+
+    # Same shard count as the old layout still works before migration.
+    other = str(tmp_path / 'other')
+    cache = dc.FanoutCache(other, shards=4)
+    cache['key'] = 'value'
+    cache.close()
+    cache = dc.FanoutCache(other, shards=4)
+    assert not cache.is_migrating
+    assert cache['key'] == 'value'
+    cache.close()

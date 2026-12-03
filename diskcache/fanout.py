@@ -3,14 +3,22 @@
 import contextlib as cl
 import functools
 import itertools as it
+import json
 import operator
+import os
 import os.path as op
+import re
+import shutil
 import sqlite3
 import tempfile
 import time
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
 from .persistent import Deque, Index
+
+SHARD_DIR_RE = re.compile(r'^[0-9]{3}$')
+MIGRATION_STATE_FILENAME = 'migration.json'
+MIGRATION_TEMP_DIRNAME = '.migrate'
 
 
 class FanoutCache:
@@ -20,6 +28,13 @@ class FanoutCache:
         self, directory=None, shards=8, timeout=0.010, disk=Disk, **settings
     ):
         """Initialize cache instance.
+
+        If `directory` already contains a fanout cache with a different
+        number of shards, a progressive migration to the new shard count
+        begins automatically. Reads fall back to the old layout, writes and
+        deletes are applied to both layouts, and keys are moved incrementally
+        by calling `migrate`. Use `migration_status` to check when the old
+        layout is fully drained and safe to cut over.
 
         :param str directory: cache directory
         :param int shards: number of shards to distribute writes
@@ -40,20 +55,219 @@ class FanoutCache:
         self._count = shards
         self._directory = directory
         self._disk = disk
-        self._shards = tuple(
-            Cache(
-                directory=op.join(directory, '%03d' % num),
-                timeout=timeout,
-                disk=disk,
-                size_limit=size_limit,
-                **settings,
+        self._timeout = timeout
+        self._settings = settings
+        self._size_limit = size_limit
+        self._state_path = op.join(directory, MIGRATION_STATE_FILENAME)
+
+        state = self._read_migration_state()
+
+        if state is None and op.isdir(directory):
+            shard_dirs = [
+                name
+                for name in os.listdir(directory)
+                if SHARD_DIR_RE.match(name)
+                and op.isdir(op.join(directory, name))
+            ]
+            if shard_dirs and len(shard_dirs) != shards:
+                state = {
+                    'old_count': len(shard_dirs),
+                    'new_count': shards,
+                    'placed': [],
+                }
+                self._write_migration_state(state)
+
+        if state is None:
+            self._migrating = False
+            self._old_count = 0
+            self._old_shards = {}
+            self._shards = tuple(
+                self._open_shard(op.join(directory, '%03d' % num))
+                for num in range(shards)
             )
-            for num in range(shards)
-        )
+        else:
+            new_count = state['new_count']
+            if new_count != shards:
+                raise ValueError(
+                    'migration to %d shards in progress,'
+                    ' open with shards=%d to resume' % (new_count, new_count)
+                )
+            placed = set(state['placed'])
+            temp_directory = op.join(directory, MIGRATION_TEMP_DIRNAME)
+            new_shards = []
+            for num in range(shards):
+                if num in placed:
+                    shard_directory = op.join(directory, '%03d' % num)
+                else:
+                    shard_directory = op.join(temp_directory, '%03d' % num)
+                new_shards.append(self._open_shard(shard_directory))
+            self._migrating = True
+            self._old_count = state['old_count']
+            self._shards = tuple(new_shards)
+            self._old_shards = {
+                num: self._open_shard(op.join(directory, '%03d' % num))
+                for num in range(self._old_count)
+                if num not in placed
+                and op.isdir(op.join(directory, '%03d' % num))
+            }
+
         self._hash = self._shards[0].disk.hash
         self._caches = {}
         self._deques = {}
         self._indexes = {}
+
+    def _open_shard(self, shard_directory):
+        """Open `Cache` for shard directory with initialization settings."""
+        return Cache(
+            directory=shard_directory,
+            timeout=self._timeout,
+            disk=self._disk,
+            size_limit=self._size_limit,
+            **self._settings
+        )
+
+    def _read_migration_state(self):
+        """Read migration state file, or None if absent or invalid."""
+        try:
+            with open(self._state_path) as state_file:
+                return json.load(state_file)
+        except (IOError, ValueError):
+            return None
+
+    def _write_migration_state(self, state):
+        """Write migration state file atomically."""
+        temp_path = self._state_path + '.tmp'
+        with open(temp_path, 'w') as state_file:
+            json.dump(state, state_file)
+        os.rename(temp_path, self._state_path)
+
+    def _old_shard_for(self, key):
+        """Return old-layout shard for `key` or None if not migrating."""
+        if not self._migrating:
+            return None
+        return self._old_shards.get(self._hash(key) % self._old_count)
+
+    def _pull(self, old_shard, key):
+        """Move `key` from `old_shard` to its new shard if present.
+
+        The expire time and tag are preserved. A value already stored in the
+        new layout is never overwritten, so the last write always wins.
+
+        """
+        value, expire_time, tag = old_shard.get(
+            key, default=ENOVAL, expire_time=True, tag=True, retry=True
+        )
+        if value is not ENOVAL:
+            expire = (
+                None if expire_time is None else expire_time - time.time()
+            )
+            index = self._hash(key) % self._count
+            self._shards[index].add(
+                key, value, expire=expire, tag=tag, retry=True
+            )
+        old_shard.delete(key, retry=True)
+
+    @property
+    def is_migrating(self):
+        """True while a shard-count migration is in progress."""
+        return self._migrating
+
+    def migration_status(self):
+        """Return progress of the shard-count migration.
+
+        When `done` is True the old layout has been fully drained and
+        removed; callers may safely cut over to the new layout.
+
+        >>> cache = FanoutCache()
+        >>> cache.migration_status()['done']
+        True
+
+        :return: dict with `migrating`, `done`, `remaining`,
+            `old_count`, and `new_count`
+
+        """
+        if not self._migrating:
+            return {
+                'migrating': False,
+                'done': True,
+                'remaining': 0,
+                'old_count': self._count,
+                'new_count': self._count,
+            }
+        remaining = sum(len(shard) for shard in self._old_shards.values())
+        return {
+            'migrating': True,
+            'done': False,
+            'remaining': remaining,
+            'old_count': self._old_count,
+            'new_count': self._count,
+        }
+
+    def migrate(self, count=None):
+        """Move up to `count` keys from the old layout to the new layout.
+
+        Migration is incremental and resumable: moved keys are deleted from
+        the old layout as they go, so an interrupted process simply resumes
+        where it left off on the next `migrate` call. When the last old key
+        is moved, the old shard directories are removed and the new layout
+        is put in place, one shard at a time.
+
+        Does nothing and returns zero when no migration is in progress.
+
+        :param int count: maximum number of keys to move (default None, all)
+        :return: count of keys moved
+
+        """
+        if not self._migrating:
+            return 0
+        migrated = 0
+        for old_shard in list(self._old_shards.values()):
+            while count is None or migrated < count:
+                key = next(iter(old_shard), ENOVAL)
+                if key is ENOVAL:
+                    break
+                self._pull(old_shard, key)
+                migrated += 1
+        drained = all(
+            next(iter(shard), ENOVAL) is ENOVAL
+            for shard in self._old_shards.values()
+        )
+        if drained:
+            self._finalize_migration()
+        return migrated
+
+    def _finalize_migration(self):
+        """Remove the old layout and put new shard directories in place."""
+        for shard in it.chain(self._shards, self._old_shards.values()):
+            shard.close()
+        state = self._read_migration_state()
+        placed = set(state['placed'])
+        old_count = state['old_count']
+        temp_directory = op.join(self._directory, MIGRATION_TEMP_DIRNAME)
+        for num in range(self._count):
+            if num in placed:
+                continue
+            final_directory = op.join(self._directory, '%03d' % num)
+            if op.isdir(final_directory):
+                shutil.rmtree(final_directory)
+            temp_shard = op.join(temp_directory, '%03d' % num)
+            os.rename(temp_shard, final_directory)
+            placed.add(num)
+            state['placed'] = sorted(placed)
+            self._write_migration_state(state)
+        for num in range(self._count, old_count):
+            old_directory = op.join(self._directory, '%03d' % num)
+            shutil.rmtree(old_directory, ignore_errors=True)
+        shutil.rmtree(temp_directory, ignore_errors=True)
+        os.remove(self._state_path)
+        self._shards = tuple(
+            self._open_shard(op.join(self._directory, '%03d' % num))
+            for num in range(self._count)
+        )
+        self._hash = self._shards[0].disk.hash
+        self._old_count = 0
+        self._old_shards = {}
+        self._migrating = False
 
     @property
     def directory(self):
@@ -94,7 +308,8 @@ class FanoutCache:
         """
         assert retry, 'retry must be True in FanoutCache'
         with cl.ExitStack() as stack:
-            for shard in self._shards:
+            shards = it.chain(self._shards, self._old_shards.values())
+            for shard in shards:
                 shard_transaction = shard.transact(retry=True)
                 stack.enter_context(shard_transaction)
             yield
@@ -121,9 +336,13 @@ class FanoutCache:
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.set(key, value, expire, read, tag, retry)
+            result = shard.set(key, value, expire, read, tag, retry)
         except Timeout:
             return False
+        old_shard = self._old_shard_for(key)
+        if result and old_shard is not None:
+            old_shard.delete(key, retry=True)
+        return result
 
     def __setitem__(self, key, value):
         """Set `key` and `value` item in cache.
@@ -137,6 +356,9 @@ class FanoutCache:
         index = self._hash(key) % self._count
         shard = self._shards[index]
         shard[key] = value
+        old_shard = self._old_shard_for(key)
+        if old_shard is not None:
+            old_shard.delete(key, retry=True)
 
     def touch(self, key, expire=None, retry=False):
         """Touch `key` in cache and update `expire` time.
@@ -154,9 +376,16 @@ class FanoutCache:
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.touch(key, expire, retry)
+            result = shard.touch(key, expire, retry)
         except Timeout:
             return False
+        old_shard = self._old_shard_for(key)
+        if not result and old_shard is not None:
+            try:
+                result = old_shard.touch(key, expire, retry)
+            except Timeout:
+                return False
+        return result
 
     def add(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Add `key` and `value` item to cache.
@@ -182,6 +411,9 @@ class FanoutCache:
         :return: True if item was added
 
         """
+        old_shard = self._old_shard_for(key)
+        if old_shard is not None and key in old_shard:
+            return False
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -213,6 +445,9 @@ class FanoutCache:
         :raises KeyError: if key is not found and default is None
 
         """
+        old_shard = self._old_shard_for(key)
+        if old_shard is not None:
+            self._pull(old_shard, key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -247,6 +482,9 @@ class FanoutCache:
         :raises KeyError: if key is not found and default is None
 
         """
+        old_shard = self._old_shard_for(key)
+        if old_shard is not None:
+            self._pull(old_shard, key)
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
@@ -279,12 +517,29 @@ class FanoutCache:
         :return: value for item if key is found else default
 
         """
+        if expire_time and tag:
+            miss = (default, None, None)
+        elif expire_time or tag:
+            miss = (default, None)
+        else:
+            miss = default
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.get(key, default, read, expire_time, tag, retry)
+            result = shard.get(key, ENOVAL, read, expire_time, tag, retry)
         except (Timeout, sqlite3.OperationalError):
             return default
+        value = result[0] if expire_time or tag else result
+        old_shard = self._old_shard_for(key)
+        if value is ENOVAL and old_shard is not None:
+            try:
+                result = old_shard.get(
+                    key, ENOVAL, read, expire_time, tag, retry
+                )
+            except (Timeout, sqlite3.OperationalError):
+                return default
+            value = result[0] if expire_time or tag else result
+        return miss if value is ENOVAL else result
 
     def __getitem__(self, key):
         """Return corresponding value for `key` from cache.
@@ -298,7 +553,13 @@ class FanoutCache:
         """
         index = self._hash(key) % self._count
         shard = self._shards[index]
-        return shard[key]
+        try:
+            return shard[key]
+        except KeyError:
+            old_shard = self._old_shard_for(key)
+            if old_shard is None:
+                raise
+            return old_shard[key]
 
     def read(self, key):
         """Return file handle corresponding to `key` from cache.
@@ -322,7 +583,10 @@ class FanoutCache:
         """
         index = self._hash(key) % self._count
         shard = self._shards[index]
-        return key in shard
+        if key in shard:
+            return True
+        old_shard = self._old_shard_for(key)
+        return old_shard is not None and key in old_shard
 
     def pop(
         self, key, default=None, expire_time=False, tag=False, retry=False
@@ -345,12 +609,32 @@ class FanoutCache:
         :return: value for item if key is found else default
 
         """
+        if expire_time and tag:
+            miss = (default, None, None)
+        elif expire_time or tag:
+            miss = (default, None)
+        else:
+            miss = default
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.pop(key, default, expire_time, tag, retry)
+            result = shard.pop(key, ENOVAL, expire_time, tag, retry)
         except Timeout:
             return default
+        value = result[0] if expire_time or tag else result
+        old_shard = self._old_shard_for(key)
+        if value is ENOVAL:
+            if old_shard is None:
+                return miss
+            try:
+                result = old_shard.pop(key, ENOVAL, expire_time, tag, retry)
+            except Timeout:
+                return default
+            value = result[0] if expire_time or tag else result
+            return miss if value is ENOVAL else result
+        if old_shard is not None:
+            old_shard.delete(key, retry=True)
+        return result
 
     def delete(self, key, retry=False):
         """Delete corresponding item for `key` from cache.
@@ -368,9 +652,16 @@ class FanoutCache:
         index = self._hash(key) % self._count
         shard = self._shards[index]
         try:
-            return shard.delete(key, retry)
+            result = shard.delete(key, retry)
         except Timeout:
-            return False
+            result = False
+        old_shard = self._old_shard_for(key)
+        if old_shard is not None:
+            try:
+                result = old_shard.delete(key, retry) or result
+            except Timeout:
+                pass
+        return result
 
     def __delitem__(self, key):
         """Delete corresponding item for `key` from cache.
@@ -381,9 +672,9 @@ class FanoutCache:
         :raises KeyError: if key is not found
 
         """
-        index = self._hash(key) % self._count
-        shard = self._shards[index]
-        del shard[key]
+        if key not in self:
+            raise KeyError(key)
+        self.delete(key, retry=True)
 
     def check(self, fix=False, retry=False):
         """Check database and file system consistency.
@@ -405,7 +696,8 @@ class FanoutCache:
         :raises Timeout: if database timeout occurs
 
         """
-        warnings = (shard.check(fix, retry) for shard in self._shards)
+        shards = it.chain(self._shards, self._old_shards.values())
+        warnings = (shard.check(fix, retry) for shard in shards)
         return functools.reduce(operator.iadd, warnings, [])
 
     def expire(self, retry=False):
@@ -428,7 +720,7 @@ class FanoutCache:
         :raises Timeout: if database timeout occurs
 
         """
-        for shard in self._shards:
+        for shard in it.chain(self._shards, self._old_shards.values()):
             shard.create_tag_index()
 
     def drop_tag_index(self):
@@ -437,7 +729,7 @@ class FanoutCache:
         :raises Timeout: if database timeout occurs
 
         """
-        for shard in self._shards:
+        for shard in it.chain(self._shards, self._old_shards.values()):
             shard.drop_tag_index()
 
     def evict(self, tag, retry=False):
@@ -479,7 +771,7 @@ class FanoutCache:
 
     def _remove(self, name, args=(), retry=False):
         total = 0
-        for shard in self._shards:
+        for shard in it.chain(self._shards, self._old_shards.values()):
             method = getattr(shard, name)
             while True:
                 try:
@@ -499,7 +791,8 @@ class FanoutCache:
         :return: (hits, misses)
 
         """
-        results = [shard.stats(enable, reset) for shard in self._shards]
+        shards = it.chain(self._shards, self._old_shards.values())
+        results = [shard.stats(enable, reset) for shard in shards]
         total_hits = sum(hits for hits, _ in results)
         total_misses = sum(misses for _, misses in results)
         return total_hits, total_misses
@@ -510,11 +803,12 @@ class FanoutCache:
         :return: size in bytes
 
         """
-        return sum(shard.volume() for shard in self._shards)
+        shards = it.chain(self._shards, self._old_shards.values())
+        return sum(shard.volume() for shard in shards)
 
     def close(self):
         """Close database connection."""
-        for shard in self._shards:
+        for shard in it.chain(self._shards, self._old_shards.values()):
             shard.close()
         self._caches.clear()
         self._deques.clear()
@@ -534,17 +828,52 @@ class FanoutCache:
 
     def __iter__(self):
         """Iterate keys in cache including expired items."""
-        iterators = (iter(shard) for shard in self._shards)
-        return it.chain.from_iterable(iterators)
+        if not self._migrating:
+            iterators = (iter(shard) for shard in self._shards)
+            return it.chain.from_iterable(iterators)
+        return self._iter_migrating()
+
+    def _iter_migrating(self):
+        seen = set()
+        for shard in self._shards:
+            for key in shard:
+                seen.add(key)
+                yield key
+        for old_shard in self._old_shards.values():
+            for key in old_shard:
+                if key not in seen:
+                    yield key
 
     def __reversed__(self):
         """Reverse iterate keys in cache including expired items."""
-        iterators = (reversed(shard) for shard in reversed(self._shards))
-        return it.chain.from_iterable(iterators)
+        if not self._migrating:
+            iterators = (reversed(shard) for shard in reversed(self._shards))
+            return it.chain.from_iterable(iterators)
+        return self._reversed_migrating()
+
+    def _reversed_migrating(self):
+        new_keys = set()
+        for shard in self._shards:
+            new_keys.update(shard)
+        old_shards = list(self._old_shards.values())
+        for old_shard in reversed(old_shards):
+            for key in reversed(old_shard):
+                if key not in new_keys:
+                    yield key
+        for shard in reversed(self._shards):
+            for key in reversed(shard):
+                yield key
 
     def __len__(self):
         """Count of items in cache including expired items."""
-        return sum(len(shard) for shard in self._shards)
+        total = sum(len(shard) for shard in self._shards)
+        if self._migrating:
+            new_keys = set()
+            for shard in self._shards:
+                new_keys.update(shard)
+            for old_shard in self._old_shards.values():
+                total += sum(1 for key in old_shard if key not in new_keys)
+        return total
 
     def reset(self, key, value=ENOVAL):
         """Reset `key` and `value` item from Settings table.
@@ -564,7 +893,7 @@ class FanoutCache:
         :return: updated value for item
 
         """
-        for shard in self._shards:
+        for shard in it.chain(self._shards, self._old_shards.values()):
             while True:
                 try:
                     result = shard.reset(key, value)
