@@ -1028,6 +1028,65 @@ to make normal, :py:meth:`~pluggy.HookCaller.call_historic`, or
 :py:meth:`~pluggy.HookCaller.call_extra` calls as necessary.
 
 
+.. _budgets:
+
+Budgeted calls
+--------------
+
+Hosts which let third-party plugins perform optional, potentially
+expensive computation -- for example a rules service which may only spend
+a given share of a request on optional steps -- can cap the declared work
+a hook call spends on such steps by calling the hook with an explicit
+:class:`~pluggy.HookCallBudget`.
+
+*Implementations* declare their estimated cost and whether they may be
+skipped via the ``cost`` and ``skippable`` options of
+:class:`~pluggy.HookimplMarker`:
+
+.. code-block:: python
+
+    @hookimpl(skippable=True, cost=3)
+    def my_optional_step():
+        ...
+
+The *host* calls the hook with a budget via
+:py:meth:`~pluggy.HookCaller.call_with_budget`:
+
+.. code-block:: python
+
+    budget = HookCallBudget(limit=10)
+    result = pm.hook.myhook.call_with_budget(budget)
+    for record in budget.records:
+        print(record.hookimpl.plugin_name, record.skip_reason)
+
+The accounting rules are:
+
+- Every implementation which is entered charges its declared ``cost``
+  (default ``1.0``) to the budget, attributed to that implementation.
+  Charges are estimates: they are not refunded when an implementation
+  raises.
+- Wrappers are charged once, when their setup runs; the teardown phase
+  is not metered separately.
+- A skippable implementation runs only while its declared cost fits the
+  remaining budget; an exact fit takes the last of the budget.
+  Non-skippable implementations always run, even if that pushes the
+  spent amount past the limit -- the budget caps optional work, not
+  mandatory work.
+- Every considered implementation is accounted on
+  :attr:`budget.records <pluggy.HookCallBudget.records>`. Skipped ones
+  carry a :class:`~pluggy.SkipReason`, so the host can tell
+  :attr:`~pluggy.SkipReason.BUDGET_EXHAUSTED` apart from
+  :attr:`~pluggy.SkipReason.FIRSTRESULT` -- in particular when one
+  implementation consumed the last of the budget *and* completed a
+  :ref:`firstresult` call.
+- Nested hook calls are not charged to the budget of the outer call
+  implicitly: each call accounts to the budget object passed to it. To
+  charge nested calls to the same request budget, pass the same
+  :class:`~pluggy.HookCallBudget` instance down.
+
+.. versionadded:: 1.8
+
+
 .. _tracing:
 
 Built-in tracing

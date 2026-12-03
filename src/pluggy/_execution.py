@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 from typing import TypeAlias
 import warnings
 
+from ._budget import HookCallBudget
+from ._budget import SkipReason
 from ._impl import HookImpl
 from ._result import HookCallError
 from ._result import Result
@@ -91,18 +93,32 @@ def _multicall(
     hook_impls: Sequence[HookImpl],
     caller_kwargs: Mapping[str, object],
     firstresult: bool,
+    budget: HookCallBudget | None = None,
 ) -> object | list[object]:
     """Execute a call into multiple python functions/methods and return the
     result(s).
 
     ``caller_kwargs`` comes from HookCaller.__call__().
+
+    If ``budget`` is given, skippable hook implementations whose declared
+    cost does not fit the remaining budget are not executed, and every
+    considered implementation is accounted on the budget, see
+    :class:`~pluggy.HookCallBudget`.
     """
     __tracebackhide__ = True
     results: list[object] = []
     exception = None
     teardowns: list[Teardown] = []
+    impl_iter = iter(reversed(hook_impls))
     try:  # run impl and wrapper setup functions in a loop
-        for hook_impl in reversed(hook_impls):
+        for hook_impl in impl_iter:
+            if (
+                budget is not None
+                and hook_impl.skippable
+                and not budget.affords(hook_impl.cost)
+            ):
+                budget._skip(hook_impl, SkipReason.BUDGET_EXHAUSTED)
+                continue
             try:
                 args = [caller_kwargs[argname] for argname in hook_impl.argnames]
                 if hook_impl.kwargnames:
@@ -117,6 +133,11 @@ def _multicall(
                 raise HookCallError(
                     f"hook call must provide argument {e.args[0]!r}"
                 ) from e
+
+            if budget is not None:
+                # The declared estimate is charged when the implementation
+                # is entered; it is not refunded if the call raises.
+                budget._charge(hook_impl, hook_impl.cost)
 
             if hook_impl.hookwrapper:
                 function_gen = run_old_style_hookwrapper(
@@ -150,6 +171,12 @@ def _multicall(
                 if res is not None:
                     results.append(res)
                     if firstresult:  # halt further impl calls
+                        if budget is not None:
+                            # Record why the remaining implementations did
+                            # not run: the call is complete, not out of
+                            # budget.
+                            for skipped_impl in impl_iter:
+                                budget._skip(skipped_impl, SkipReason.FIRSTRESULT)
                         break
     except BaseException as exc:
         exception = exc

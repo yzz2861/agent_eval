@@ -137,6 +137,8 @@ class HookimplMarker:
         trylast: bool = ...,
         specname: str | None = ...,
         wrapper: bool = ...,
+        cost: float = ...,
+        skippable: bool = ...,
     ) -> _F: ...
 
     @overload
@@ -149,6 +151,8 @@ class HookimplMarker:
         trylast: bool = ...,
         specname: str | None = ...,
         wrapper: bool = ...,
+        cost: float = ...,
+        skippable: bool = ...,
     ) -> Callable[[_F], _F]: ...
 
     def __call__(
@@ -160,6 +164,8 @@ class HookimplMarker:
         trylast: bool = False,
         specname: str | None = None,
         wrapper: bool = False,
+        cost: float = 1.0,
+        skippable: bool = False,
     ) -> _F | Callable[[_F], _F]:
         """If passed a function, directly sets attributes on the function
         which will make it discoverable to :meth:`PluginManager.register`.
@@ -208,8 +214,22 @@ class HookimplMarker:
             name when matching this hook implementation to a hook specification
             during registration. See :ref:`specname`.
 
+        :param cost:
+            The estimated cost charged to a :class:`~pluggy.HookCallBudget`
+            when this implementation runs during a budgeted hook call.
+            Must be non-negative. See :ref:`budgets`.
+
+        :param skippable:
+            If ``True``, this implementation may be skipped when a budgeted
+            hook call cannot afford its declared ``cost``. If ``False``
+            (the default), the implementation always runs. See
+            :ref:`budgets`.
+
         .. versionadded:: 1.2.0
             The ``wrapper`` parameter.
+
+        .. versionadded:: 1.8
+            The ``cost`` and ``skippable`` parameters.
         """
 
         def setattr_hookimpl_opts(func: _F) -> _F:
@@ -220,6 +240,8 @@ class HookimplMarker:
                 "tryfirst": tryfirst,
                 "trylast": trylast,
                 "specname": specname,
+                "cost": cost,
+                "skippable": skippable,
             }
             setattr(func, self.project_name + "_impl", opts)
             return func

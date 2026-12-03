@@ -49,6 +49,22 @@ API Reference
     :members:
 
 
+Budgets
+-------
+
+Explicit resource budgets for hook calls, see :ref:`budgets`.
+
+.. autoclass:: pluggy.HookCallBudget()
+    :members:
+
+.. autoclass:: pluggy.HookImplRecord()
+    :members:
+
+.. autoclass:: pluggy.SkipReason()
+    :show-inheritance:
+    :members:
+
+
 Warnings
 --------
 

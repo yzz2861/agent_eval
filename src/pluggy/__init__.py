@@ -1,7 +1,9 @@
 __all__ = [
+    "HookCallBudget",
     "HookCallError",
     "HookCaller",
     "HookImpl",
+    "HookImplRecord",
     "HookRelay",
     "HookimplMarker",
     "HookimplOpts",
@@ -12,8 +14,12 @@ __all__ = [
     "PluginManager",
     "PluginValidationError",
     "Result",
+    "SkipReason",
     "__version__",
 ]
+from ._budget import HookCallBudget
+from ._budget import HookImplRecord
+from ._budget import SkipReason
 from ._hooks import HookCaller
 from ._hooks import HookImpl
 from ._hooks import HookimplMarker

@@ -43,6 +43,12 @@ class HookimplOpts(TypedDict):
     trylast: bool
     #: The name of the hook specification to match, see :ref:`specname`.
     specname: str | None
+    #: The estimated cost charged to a :class:`~pluggy.HookCallBudget` when
+    #: this implementation runs during a budgeted call, see :ref:`budgets`.
+    cost: float
+    #: Whether this implementation may be skipped when a budgeted call
+    #: cannot afford its declared cost, see :ref:`budgets`.
+    skippable: bool
 
 
 def normalize_hookimpl_opts(opts: HookimplOpts) -> None:
@@ -52,3 +58,7 @@ def normalize_hookimpl_opts(opts: HookimplOpts) -> None:
     opts.setdefault("hookwrapper", False)
     opts.setdefault("optionalhook", False)
     opts.setdefault("specname", None)
+    opts.setdefault("cost", 1.0)
+    opts.setdefault("skippable", False)
+    if opts["cost"] < 0:
+        raise ValueError(f"hookimpl cost must be non-negative, got {opts['cost']!r}")

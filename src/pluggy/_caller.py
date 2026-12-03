@@ -9,12 +9,14 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from typing import Any
+from typing import cast
 from typing import Final
 from typing import final
 from typing import TYPE_CHECKING
 from typing import TypeAlias
 import warnings
 
+from ._budget import HookCallBudget
 from ._config import HookimplOpts
 from ._config import HookspecOpts
 from ._decorators import _Namespace
@@ -25,6 +27,15 @@ from ._impl import HookImpl
 
 _HookExec: TypeAlias = Callable[
     [str, Sequence[HookImpl], Mapping[str, object], bool],
+    object | list[object],
+]
+
+
+# A hook executor which additionally accepts an explicit budget, as
+# required by HookCaller.call_with_budget. The default
+# :meth:`PluginManager._hookexec` supports this.
+_HookExecWithBudget: TypeAlias = Callable[
+    [str, Sequence[HookImpl], Mapping[str, object], bool, HookCallBudget | None],
     object | list[object],
 ]
 
@@ -198,6 +209,39 @@ class HookCaller:
             self.name, self._hookimpls.copy(), call_kwargs, firstresult
         )
 
+    def call_with_budget(self, budget: HookCallBudget, **kwargs: object) -> Any:
+        """Call the hook under an explicit resource ``budget``.
+
+        Behaves like :meth:`__call__`, except that hook implementations
+        which declare themselves skippable (see :ref:`budgets`) are only
+        executed while ``budget`` can afford their declared cost, and every
+        considered implementation is accounted on
+        :attr:`budget.records <pluggy.HookCallBudget.records>` -- including
+        implementations skipped because the budget was exhausted
+        (:attr:`~pluggy.SkipReason.BUDGET_EXHAUSTED`) or because a
+        :ref:`firstresult <firstresult>` call was already complete
+        (:attr:`~pluggy.SkipReason.FIRSTRESULT`).
+
+        Only accepts keyword arguments, which should match the hook
+        specification.
+
+        Returns the result(s) of calling the executed plugins, see
+        :ref:`calling`.
+
+        .. versionadded:: 1.8
+        """
+        assert not self.is_historic(), (
+            "Cannot directly call a historic hook - use call_historic instead."
+        )
+        call_kwargs = self._apply_defaults(kwargs)
+        self._verify_all_args_are_provided(call_kwargs)
+        firstresult = self.spec.opts.get("firstresult", False) if self.spec else False
+        # Copy because plugins may register other plugins during iteration (#438).
+        hookexec = cast(_HookExecWithBudget, self._hookexec)
+        return hookexec(
+            self.name, self._hookimpls.copy(), call_kwargs, firstresult, budget
+        )
+
     def call_historic(
         self,
         result_callback: Callable[[Any], None] | None = None,
@@ -244,6 +288,8 @@ class HookCaller:
             "trylast": False,
             "tryfirst": False,
             "specname": None,
+            "cost": 1.0,
+            "skippable": False,
         }
         hookimpls = self._hookimpls.copy()
         for method in methods:

@@ -28,6 +28,7 @@ class HookImpl:
 
     __slots__ = (
         "argnames",
+        "cost",
         "function",
         "hookwrapper",
         "kwargnames",
@@ -35,6 +36,7 @@ class HookImpl:
         "opts",
         "plugin",
         "plugin_name",
+        "skippable",
         "tryfirst",
         "trylast",
         "wrapper",
@@ -78,6 +80,13 @@ class HookImpl:
         #: Whether to try to order this hook implementation :ref:`last
         #: <callorder>`.
         self.trylast: Final = hook_impl_opts["trylast"]
+        #: The estimated cost charged to a :class:`~pluggy.HookCallBudget`
+        #: when this implementation runs during a budgeted call, see
+        #: :ref:`budgets`.
+        self.cost: Final = hook_impl_opts["cost"]
+        #: Whether this implementation may be skipped when a budgeted call
+        #: cannot afford its declared cost, see :ref:`budgets`.
+        self.skippable: Final = hook_impl_opts["skippable"]
 
     def __repr__(self) -> str:
         return f"<HookImpl plugin_name={self.plugin_name!r}, plugin={self.plugin!r}>"
