@@ -1,4 +1,11 @@
 from marshmallow.constants import EXCLUDE, INCLUDE, RAISE, missing
+from marshmallow.contract import (
+    ContractNode,
+    FieldContract,
+    SchemaContracts,
+    build_contract,
+    build_contracts,
+)
 from marshmallow.decorators import (
     post_dump,
     post_load,
@@ -16,9 +23,14 @@ __all__ = [
     "EXCLUDE",
     "INCLUDE",
     "RAISE",
+    "ContractNode",
+    "FieldContract",
     "Schema",
+    "SchemaContracts",
     "SchemaOpts",
     "ValidationError",
+    "build_contract",
+    "build_contracts",
     "fields",
     "missing",
     "post_dump",

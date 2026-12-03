@@ -5,6 +5,7 @@
 
     top_level
     marshmallow.schema
+    marshmallow.contract
     marshmallow.fields
     marshmallow.decorators
     marshmallow.validate

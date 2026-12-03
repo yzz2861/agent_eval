@@ -450,6 +450,58 @@ class Schema(metaclass=SchemaMeta):
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__}(many={self.many})>"
 
+    @property
+    def contract(self):
+        """Return the input and output API contracts for this instance.
+
+        The returned accessor is both callable and usable as an attribute::
+
+            schema.contract()  # both directions
+            schema.contract.input  # input/load tree
+            schema.contract("output")  # output/dump tree
+
+        The tree reflects this bound instance's effective ``only``,
+        ``exclude``, ``load_only`` and ``dump_only`` options, including
+        options inherited by nested schemas.  Recursive schema definitions are
+        represented by stable ``$ref`` values and collected in ``definitions``.
+
+        .. versionadded:: 4.4.0
+        """
+        from marshmallow.contract import SchemaContractAccessor  # noqa: PLC0415
+
+        return SchemaContractAccessor(self)
+
+    @property
+    def contracts(self):
+        """Build both contract projections."""
+        return self.contract()
+
+    def contract_tree(self, direction: str | None = None):
+        """Return one or both contract trees (alias for `contract`)."""
+        return self.contract(direction)
+
+    def get_contract(self, direction: str | None = None):
+        """Return one or both contract trees (alias for `contract`)."""
+        return self.contract(direction)
+
+    def get_contract_tree(self, direction: str | None = None):
+        """Return one or both contract trees (alias for `contract`)."""
+        return self.contract(direction)
+
+    def api_contract(self, direction: str | None = None):
+        """Return one or both API contract trees (alias for `contract`)."""
+        return self.contract(direction)
+
+    @property
+    def input_contract(self):
+        """The contract tree for fields accepted on load."""
+        return self.contract("input")
+
+    @property
+    def output_contract(self):
+        """The contract tree for fields emitted on dump."""
+        return self.contract("output")
+
     @classmethod
     def from_dict(
         cls,
