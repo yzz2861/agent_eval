@@ -2,6 +2,7 @@
 
 import collections
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -942,6 +943,70 @@ class TestRequests:
     def test_decompress_gzip(self, httpbin):
         r = requests.get(httpbin("gzip"))
         r.content.decode("ascii")
+
+    def _gzip_response(self, payload):
+        """Build a Response backed by a real urllib3 gzip response without
+        touching the network."""
+        gzipped = gzip.compress(payload, compresslevel=9)
+        raw = urllib3.HTTPResponse(
+            io.BytesIO(gzipped),
+            headers={
+                "Content-Encoding": "gzip",
+                "Content-Length": str(len(gzipped)),
+            },
+            decode_content=True,
+            preload_content=False,
+        )
+        r = requests.Response()
+        r.raw = raw
+        r.status_code = 200
+        return r, gzipped
+
+    def test_gzip_byte_counters_partial_then_close(self):
+        """Both wire and decoded counters keep partial values after only one
+        gzip chunk is consumed and the response is closed early."""
+        payload = b"manifest:" + b"x" * 4096
+        r, _ = self._gzip_response(payload)
+
+        # Headers have arrived, but no body byte has been pulled yet.
+        assert r.network_bytes_read is None
+        assert r.decoded_bytes_read == 0
+
+        first_chunk = next(r.iter_content(64))
+        r.close()
+
+        # The caller has consumed exactly one decoded chunk.
+        assert first_chunk == payload[:64]
+        assert r.decoded_bytes_read == len(first_chunk) == 64
+        # urllib3 pulled at least one compressed chunk off the wire.
+        assert isinstance(r.network_bytes_read, int)
+        assert r.network_bytes_read > 0
+        # Closing keeps the partial counters readable instead of resetting.
+        assert r.decoded_bytes_read == 64
+
+    def test_gzip_byte_counters_full_read_via_content(self):
+        """The whole-package read entry (``content``) fills both counters."""
+        payload = b"manifest:" + b"y" * 4096
+        r, gzipped = self._gzip_response(payload)
+        body = r.content
+
+        assert body == payload
+        assert r._content_consumed is True
+        assert r.decoded_bytes_read == len(payload)
+        assert r.network_bytes_read == len(gzipped)
+
+    def test_byte_counters_unavailable_for_plain_raw(self):
+        """A plain file-like raw has no wire counter, so the network size is
+        not obtainable while the decoded size still accumulates."""
+        r = requests.Response()
+        r.raw = io.BytesIO(b"the content")
+
+        assert r.network_bytes_read is None
+        chunk = next(r.iter_content(4))
+
+        assert chunk == b"the "
+        assert r.network_bytes_read is None
+        assert r.decoded_bytes_read == 4
 
     @pytest.mark.parametrize(
         "url, params",

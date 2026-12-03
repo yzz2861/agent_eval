@@ -737,6 +737,8 @@ class Response:
     _content: bytes | Literal[False] | None
     _content_consumed: bool
     _next: PreparedRequest | None
+    network_bytes_read: int | None
+    decoded_bytes_read: int
     status_code: int
     headers: CaseInsensitiveDict[str]
     raw: Any
@@ -751,6 +753,8 @@ class Response:
 
     __attrs__: list[str] = [
         "_content",
+        "network_bytes_read",
+        "decoded_bytes_read",
         "status_code",
         "headers",
         "url",
@@ -766,6 +770,27 @@ class Response:
         self._content = False
         self._content_consumed = False
         self._next = None
+
+        #: Number of compressed, on-the-wire response body bytes that have
+        #: actually been pulled from the network so far, as reported by the
+        #: underlying urllib3 ``raw`` object (``raw.tell()``). This counts
+        #: bytes before any content decoding (for example gzip), so it differs
+        #: from :attr:`decoded_bytes_read` for compressed responses. It is
+        #: updated while iterating the response and stays available after the
+        #: response is closed. It is ``None`` when the wire size cannot be
+        #: obtained: before any body bytes are pulled (a freshly created or
+        #: header-only response), or for a plain file-like ``raw`` without a
+        #: urllib3 ``tell()`` wire counter.
+        self.network_bytes_read = None
+
+        #: Number of decoded response body bytes that the caller has consumed
+        #: through :meth:`iter_content` (including the :attr:`content`
+        #: property). Decoding (for example gunzip) has already been applied,
+        #: so this is the size of the bytes handed back to the caller. The
+        #: counter grows as chunks are consumed, keeps its partial value when
+        #: iteration is abandoned halfway or the response is closed early, and
+        #: equals the full decoded body size once the content is exhausted.
+        self.decoded_bytes_read = 0
 
         #: Integer Code of responded HTTP Status, e.g. 404 or 200.
         self.status_code = None  # type: ignore[assignment]
@@ -936,7 +961,12 @@ class Response:
             # Special case for urllib3.
             if hasattr(self.raw, "stream"):
                 try:
-                    yield from self.raw.stream(chunk_size, decode_content=True)
+                    for chunk in self.raw.stream(chunk_size, decode_content=True):
+                        # urllib3's tell() reports compressed bytes pulled
+                        # from the wire, while ``chunk`` is already decoded.
+                        self.network_bytes_read = self.raw.tell()
+                        self.decoded_bytes_read += len(chunk)
+                        yield chunk
                 except ProtocolError as e:
                     raise ChunkedEncodingError(e)
                 except DecodeError as e:
@@ -947,10 +977,14 @@ class Response:
                     raise RequestsSSLError(e)
             else:
                 # Standard file-like object.
+                # A plain file-like raw object exposes no on-the-wire byte
+                # counter, so network_bytes_read stays None and only the
+                # decoded size is observable.
                 while True:
                     chunk = self.raw.read(chunk_size)
                     if not chunk:
                         break
+                    self.decoded_bytes_read += len(chunk)
                     yield chunk
 
             self._content_consumed = True
@@ -1173,6 +1207,10 @@ class Response:
     def close(self) -> None:
         """Releases the connection back to the pool. Once this method has been
         called the underlying ``raw`` object must not be accessed again.
+
+        Closing does not reset :attr:`network_bytes_read` or
+        :attr:`decoded_bytes_read`; their values, including partial values
+        from an abandoned iteration, remain readable afterwards.
 
         *Note: Should not normally need to be called explicitly.*
         """
