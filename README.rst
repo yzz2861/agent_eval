@@ -116,6 +116,35 @@ In that case one can use the ``kvitems`` function instead:
         do_something_with(name)
 
 
+Record Separator sequences
+--------------------------
+
+Some producers emit multiple JSON values separated by the Record Separator
+control byte (RS, ``\x1e``).
+The ``ijson.records`` function is an explicit entry point for this format:
+each RS-delimited piece is parsed as an independent JSON value,
+and the input can be fed through arbitrarily small chunks.
+
+.. code-block:: python
+
+    import ijson
+
+    def report_bad_record(error):
+        print("skipping record", error.record_index, error.error)
+
+    values = ijson.records(stream, on_error=report_bad_record)
+    for value in values:
+        process(value)
+
+Without ``on_error`` the first malformed record raises ``ijson.RecordError``.
+Use ``ijson.record_results`` to iterate over ``(index, value, error)``
+results instead,
+so valid and invalid records are both included in the output.
+Splitting happens on the raw RS byte;
+an RS escaped inside a JSON string (such as ``"\u001e"``)
+remains part of the decoded string value.
+
+
 Lower-level interfaces
 ----------------------
 
