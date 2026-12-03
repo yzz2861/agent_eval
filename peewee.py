@@ -82,6 +82,7 @@ __all__ = [
     'BitField',
     'BlobField',
     'BooleanField',
+    'BulkCreateResult',
     'Case',
     'Cast',
     'CharField',
@@ -7876,34 +7877,209 @@ class Model(Node, metaclass=ModelBase):
         return inst
 
     @classmethod
-    def bulk_create(cls, model_list, batch_size=None):
-        if batch_size is not None:
-            batches = chunked(model_list, batch_size)
-        else:
-            batches = [model_list]
+    def bulk_create(cls, model_list, batch_size=None, returning=None,
+                    writeback=None, ignore_conflicts=False, fallback=None,
+                    **kwargs):
+        """Insert unsaved model instances, optionally writing back values.
 
+        ``returning``/``writeback`` select the columns that should be read
+        back from the database.  The returned :class:`BulkCreateResult`
+        contains the successfully-written instances in input order; skipped
+        (conflicting) instances are available via its ``unwritten`` attribute.
+
+        ``fallback`` controls how values are obtained when the backend cannot
+        return them as part of the INSERT.  The default, ``'auto'``, uses
+        ``RETURNING`` where available and a consistent follow-up SELECT (or
+        per-row savepoints when conflicts are ignored) otherwise.
+        """
+        write_back = kwargs.pop('write_back', None)
+        if write_back is not None and writeback is None:
+            writeback = write_back
+        writeback_fields_kw = kwargs.pop('writeback_fields', None)
+        if writeback_fields_kw is not None and writeback is None:
+            writeback = writeback_fields_kw
+        return_fields = kwargs.pop('return_fields', None)
+        if return_fields is not None and returning is None:
+            returning = return_fields
+        returning_fields_kw = kwargs.pop('returning_fields', None)
+        if returning_fields_kw is not None and returning is None:
+            returning = returning_fields_kw
+        returning_fallback = kwargs.pop('returning_fallback', None)
+        if returning_fallback is not None and fallback is None:
+            fallback = returning_fallback
+        ignore_conflict = kwargs.pop('ignore_conflict', None)
+        if ignore_conflict is not None:
+            ignore_conflicts = ignore_conflict
+        on_conflict_ignore = kwargs.pop('on_conflict_ignore', None)
+        if on_conflict_ignore is not None:
+            ignore_conflicts = on_conflict_ignore
+        on_conflict = kwargs.pop('on_conflict', None)
+        if (isinstance(on_conflict, str) and
+                on_conflict.lower() in ('ignore', 'nothing')):
+            ignore_conflicts = True
+        ignore_errors = kwargs.pop('ignore_errors', None)
+        if ignore_errors is not None:
+            ignore_conflicts = ignore_errors
+        if kwargs:
+            raise TypeError('Unexpected keyword arguments: %s' %
+                            ', '.join(sorted(kwargs)))
+
+        if isinstance(writeback, str) and writeback == 'auto':
+            writeback = returning if returning is not None else 'pk'
+
+        models = list(model_list)
+        if not models:
+            return BulkCreateResult([], [], [], [], [], ())
+
+        database = cls._meta.database
+        if database is None:
+            raise ValueError('Model has no database configured.')
+
+        mode = _bulk_create_fallback_mode(fallback)
+        supports_returning = _bulk_create_supports_returning(database)
+        explicit_returning = returning is not None
+        explicit_writeback = writeback is not None
+        legacy = not (explicit_returning or explicit_writeback or
+                      ignore_conflicts or fallback is not None)
+
+        returning_fields = _bulk_create_field_list(cls, returning)
+        if (writeback is None and explicit_returning and
+                returning_fields is not None):
+            writeback_fields = list(returning_fields)
+        else:
+            writeback_fields = _bulk_create_field_list(cls, writeback)
+
+        if legacy:
+            if (getattr(database, 'returning_clause', False) and
+                    cls._meta.primary_key is not False):
+                returning_fields = list(cls._meta.get_primary_keys())
+                writeback_fields = list(returning_fields)
+            else:
+                returning_fields = writeback_fields = []
+        elif returning_fields is None:
+            returning_fields = list(writeback_fields or ())
+        elif writeback_fields is None:
+            writeback_fields = []
+
+        pk_fields = list(cls._meta.get_primary_keys())
         field_names = list(cls._meta.sorted_field_names)
         if cls._meta.auto_increment:
-            pk_name = cls._meta.primary_key.name
-            field_names.remove(pk_name)
-
-        if cls._meta.database.returning_clause and \
-           cls._meta.primary_key is not False:
-            pk_fields = cls._meta.get_primary_keys()
-        else:
-            pk_fields = None
-
+            field_names.remove(cls._meta.primary_key.name)
         fields = [cls._meta.fields[field_name] for field_name in field_names]
         attrs = [field.safe_name for field in fields]
 
-        for batch in batches:
-            accum = ([getattr(model, f) for f in attrs]
+        fetch_fields = _bulk_create_merge_fields(
+            list(returning_fields or ()), writeback_fields or ())
+        if fetch_fields or ignore_conflicts:
+            fetch_fields = _bulk_create_merge_fields(fetch_fields, pk_fields)
+        needs_records = bool(fetch_fields) or ignore_conflicts
+        if needs_records and not supports_returning and mode == 'auto':
+            mode = 'select'
+        if needs_records and not supports_returning and mode == 'none':
+            raise NotSupportedError(
+                'Database does not support RETURNING and fallback is '
+                'disabled. Use fallback="select" or fallback="row".')
+        if needs_records and mode == 'returning' and not supports_returning:
+            raise NotSupportedError('Database does not support RETURNING.')
+
+        if batch_size is not None:
+            batches = list(chunked(models, batch_size))
+        else:
+            batches = [models]
+
+        if explicit_returning:
+            public_fields = list(returning_fields or ())
+        elif explicit_writeback:
+            public_fields = list(writeback_fields or ())
+        else:
+            public_fields = list(returning_fields or ())
+
+        def insert_batch(batch):
+            accum = ([getattr(model, attr) for attr in attrs]
                      for model in batch)
-            res = cls.insert_many(accum, fields=fields).execute()
-            if pk_fields and res is not None:
-                for row, model in zip(res, batch):
-                    for (pk_field, obj_id) in zip(pk_fields, row):
-                        setattr(model, pk_field.name, obj_id)
+            return cls.insert_many(accum, fields=fields)
+
+        def perform_bulk_create():
+            entry_map = [None] * len(models)
+            records_out = []
+            writeback_fields_out = []
+            offset = 0
+            for batch in batches:
+                batch_keys = _bulk_create_key_fields(cls, batch, fields)
+                batch_fetch = _bulk_create_merge_fields(
+                    fetch_fields, batch_keys or (), pk_fields)
+                auto_pk_batch = (len(pk_fields) == 1 and
+                                 cls._meta.auto_increment)
+                use_row_mode = (
+                    mode == 'row' or
+                    (ignore_conflicts and
+                     not (mode == 'select' and auto_pk_batch and
+                          batch_keys is not None) and
+                     (mode == 'select' or batch_keys is None)))
+
+                if not needs_records:
+                    query = insert_batch(batch)
+                    if ignore_conflicts:
+                        query = query.on_conflict_ignore()
+                    query.execute()
+                    matched = [{}] * len(batch)
+                elif use_row_mode:
+                    matched = _bulk_create_rows(
+                        cls, batch, insert_batch, batch_fetch, batch_keys,
+                        pk_fields, ignore_conflicts,
+                        supports_returning and mode != 'select')
+                elif mode in ('auto', 'none', 'returning') and \
+                        supports_returning:
+                    query = insert_batch(batch).returning(*batch_fetch).dicts()
+                    if ignore_conflicts:
+                        query = query.on_conflict_ignore()
+                    records = list(query.execute())
+                    matched = _bulk_create_match(batch, records, batch_keys)
+                else:
+                    matched = _bulk_create_select(
+                        cls, batch, insert_batch, batch_fetch, batch_keys,
+                        pk_fields, ignore_conflicts, database)
+
+                for i, (model, record) in enumerate(zip(batch, matched)):
+                    if record is None:
+                        continue
+                    if writeback_fields:
+                        written = _bulk_create_writeback(
+                            model, record, writeback_fields)
+                        writeback_fields_out.extend(written)
+                    else:
+                        model._bulk_create_written = ()
+                    if needs_records:
+                        public_record = {
+                            field.name: record[field.name]
+                            for field in public_fields
+                            if field.name in record}
+                        model._bulk_create_record = public_record
+                        records_out.append(public_record)
+                    else:
+                        model._bulk_create_record = {}
+                    entry_map[offset + i] = model
+                offset += len(batch)
+
+            created = [model for model in entry_map if model is not None]
+            unwritten = [model for model, entry in zip(models, entry_map)
+                         if entry is None]
+            for model in unwritten:
+                model._bulk_create_written = ()
+            written_names = list(collections.OrderedDict.fromkeys(
+                f.name for f in writeback_fields or ()
+                if f.name in writeback_fields_out))
+            return BulkCreateResult(
+                created, records_out, unwritten, entry_map, models,
+                written_names)
+
+        # A follow-up SELECT (or row-level savepoint fallback) must run in the
+        # same transaction as the INSERT so instances and returned records
+        # cannot diverge.
+        if needs_records and mode in ('select', 'row'):
+            with database.atomic():
+                return perform_bulk_create()
+        return perform_bulk_create()
 
     @classmethod
     def bulk_update(cls, model_list, fields, batch_size=None):
@@ -8231,6 +8407,378 @@ class Model(Node, metaclass=ModelBase):
             cls._meta.indexes.append(fields[0])
         else:
             cls._meta.indexes.append(ModelIndex(cls, fields, **kwargs))
+
+
+class BulkCreateResult(list):
+    """Result of :meth:`Model.bulk_create`.
+
+    Iteration yields successfully-written model instances in input order.
+    ``records`` contains the row-values read back from the database (when
+    available), aligned with the successful instances.  ``unwritten``
+    contains the input objects that were not written because of a conflict.
+    ``entries`` preserves the complete input order, using ``None`` for every
+    object that was skipped.
+    """
+    def __init__(self, instances=(), records=None, unwritten=None,
+                 entries=None, input=None, writeback_fields=None):
+        super(BulkCreateResult, self).__init__(instances)
+        self.records = list(records or ())
+        self.rows = self.records
+        self.unwritten = list(unwritten or ())
+        self.failed = self.unwritten
+        self.skipped = self.unwritten
+        self.not_written = self.unwritten
+        self.entries = list(entries or ())
+        self.input = list(input or ())
+        self.writeback_fields = tuple(writeback_fields or ())
+
+    @property
+    def created(self):
+        return list(self)
+
+    @property
+    def models(self):
+        return list(self)
+
+    @property
+    def returned(self):
+        return list(self)
+
+    @property
+    def successful(self):
+        return list(self)
+
+    @property
+    def inserted(self):
+        return list(self)
+
+    @property
+    def written(self):
+        return list(self)
+
+    @property
+    def rejected(self):
+        return self.unwritten
+
+    @property
+    def returned_records(self):
+        return self.records
+
+
+def _bulk_create_field_list(model, fields):
+    if fields is None:
+        return None
+    if isinstance(fields, str) and fields == 'auto':
+        return None
+    if fields is False:
+        return []
+    if fields is True or (isinstance(fields, str) and
+                          fields in ('*', 'all')):
+        return list(model._meta.sorted_fields)
+    if isinstance(fields, str):
+        if fields == 'pk':
+            return list(model._meta.get_primary_keys())
+        if fields == 'none':
+            return []
+        fields = (fields,)
+    elif isinstance(fields, Field) or is_model(fields):
+        fields = (fields,)
+    if not isinstance(fields, (list, tuple, set, frozenset)):
+        try:
+            fields = tuple(fields)
+        except TypeError:
+            raise TypeError('Expected a field, model, name or iterable.')
+    accum = []
+    for field in fields:
+        if isinstance(field, str):
+            if field in ('*', 'all'):
+                items = list(model._meta.sorted_fields)
+            else:
+                try:
+                    items = [model._meta.fields[field]]
+                except KeyError:
+                    try:
+                        items = [model._meta.combined[field]]
+                    except KeyError:
+                        raise ValueError(
+                            'Unrecognized field name: %s.' % field)
+        elif is_model(field):
+            items = list(field._meta.sorted_fields)
+        elif isinstance(field, Field):
+            items = [field]
+        else:
+            raise TypeError('Unrecognized field: %r.' % (field,))
+        for item in items:
+            if all(existing is not item for existing in accum):
+                accum.append(item)
+    return accum
+
+
+def _bulk_create_merge_fields(*groups):
+    accum = []
+    for fields in groups:
+        for field in fields or ():
+            if all(existing is not field for existing in accum):
+                accum.append(field)
+    return accum
+
+
+def _bulk_create_fallback_mode(fallback):
+    if fallback is None or fallback is True or fallback == 'auto':
+        return 'auto'
+    if fallback is False or fallback == 'none':
+        return 'none'
+    if fallback in ('select', 'query', 'fetch'):
+        return 'select'
+    if fallback in ('row', 'rows', 'savepoint', 'per_row'):
+        return 'row'
+    if fallback in ('returning', 'native'):
+        return 'returning'
+    raise ValueError('Unrecognized fallback strategy: %r.' % (fallback,))
+
+
+def _bulk_create_supports_returning(database):
+    if getattr(database, 'returning_clause', False):
+        return True
+    if isinstance(database, SqliteDatabase):
+        version = getattr(database, 'server_version', None) or \
+            __sqlite_version__
+        return version >= (3, 35, 0)
+    return False
+
+
+def _bulk_create_model_value(field, model):
+    value = getattr(model, field.safe_name)
+    if isinstance(value, Model):
+        value = value._pk
+    if value is None:
+        return None
+    try:
+        return field.python_value(field.db_value(value))
+    except Exception:
+        return value
+
+
+def _bulk_create_key_fields(model, model_list, inserted_fields):
+    meta = model._meta
+    pk_fields = meta.get_primary_keys()
+
+    def populated(fields):
+        return all(_bulk_create_model_value(field, obj) is not None
+                   for obj in model_list for field in fields)
+
+    if pk_fields and not meta.auto_increment and populated(pk_fields):
+        return tuple(pk_fields)
+
+    candidates = []
+    for field in meta.sorted_fields:
+        if field.unique and not field.primary_key:
+            candidates.append((field,))
+    for index in meta.indexes:
+        if isinstance(index, (list, tuple)) and len(index) == 2:
+            parts, unique = index
+            if not unique:
+                continue
+            fields = []
+            for part in parts:
+                if isinstance(part, str):
+                    part = meta.fields.get(part)
+                if not isinstance(part, Field):
+                    fields = None
+                    break
+                fields.append(part)
+            if fields:
+                candidates.append(tuple(fields))
+
+    for fields in candidates:
+        if populated(fields):
+            return tuple(fields)
+
+    # If there is no declared unique identity, fall back to every input
+    # column that is populated. This permits matching rows when a trigger or
+    # conflict caused only part of the batch to be written.
+    fields = [field for field in inserted_fields
+              if populated((field,))]
+    return tuple(fields) if fields else None
+
+
+def _bulk_create_key(record, fields):
+    return tuple(_bulk_create_hashable(record.get(field.name))
+                 for field in fields)
+
+
+def _bulk_create_hashable(value):
+    try:
+        hash(value)
+        return value
+    except TypeError:
+        return repr(value)
+
+
+def _bulk_create_match(model_list, records, key_fields):
+    matched = [None] * len(model_list)
+    if not records:
+        return matched
+
+    if key_fields:
+        buckets = collections.defaultdict(list)
+        for i, model in enumerate(model_list):
+            key = tuple(_bulk_create_hashable(
+                            _bulk_create_model_value(field, model))
+                        for field in key_fields)
+            buckets[key].append(i)
+        unmatched = []
+        for record in records:
+            key = _bulk_create_key(record, key_fields)
+            indices = buckets.get(key)
+            if indices:
+                matched[indices.pop(0)] = record
+            else:
+                unmatched.append(record)
+        if unmatched and len(records) == len(model_list):
+            # The database rewrote one or more identifying values (for
+            # instance, a trigger). If every row was written, input order is
+            # still a safe fallback.
+            empty = [i for i, record in enumerate(matched) if record is None]
+            for idx, record in zip(empty, unmatched):
+                matched[idx] = record
+    elif len(records) == len(model_list):
+        matched = list(records)
+    return matched
+
+
+def _bulk_create_writeback(model, record, fields):
+    written = []
+    for field in fields:
+        if field.name in record:
+            setattr(model, field.name, record[field.name])
+            written.append(field.name)
+    model._bulk_create_written = tuple(written)
+    return written
+
+
+def _bulk_create_conditions(model_list, fields):
+    condition = None
+    for model in model_list:
+        clause = None
+        for field in fields:
+            expr = field == getattr(model, field.safe_name)
+            clause = expr if clause is None else (clause & expr)
+        condition = clause if condition is None else (condition | clause)
+    return condition
+
+
+def _bulk_create_pk_range(model, pk_fields, last_id, inserted, database):
+    if len(pk_fields) != 1 or last_id is None or inserted is None:
+        return None
+    pk = pk_fields[0]
+    if not isinstance(pk, (AutoField, BigAutoField, IdentityField)) and \
+       pk.auto_increment is not True:
+        return None
+    if isinstance(database, SqliteDatabase):
+        start = int(last_id) - inserted + 1
+        return range(start, int(last_id) + 1)
+    if isinstance(database, MySQLDatabase):
+        return range(int(last_id), int(last_id) + inserted)
+    return range(int(last_id) - inserted + 1, int(last_id) + 1)
+
+
+def _bulk_create_select(model, batch, insert_batch, fetch_fields, key_fields,
+                        pk_fields, ignore_conflicts, database):
+    query = insert_batch(batch)
+    if ignore_conflicts:
+        query = query.on_conflict_ignore()
+    # Execute the INSERT directly so the raw cursor's lastrowid/rowcount are
+    # available. This also strips any implicit RETURNING clause.
+    query._returning = None
+    query._return_cursor = False
+    cursor = database.execute(query)
+    last_id = getattr(cursor, 'lastrowid', None)
+    inserted = getattr(cursor, 'rowcount', None)
+
+    select_fields = _bulk_create_merge_fields(
+        fetch_fields, key_fields or (), pk_fields)
+    if not select_fields:
+        select_fields = list(pk_fields)
+
+    if key_fields:
+        condition = _bulk_create_conditions(batch, key_fields)
+        selection = model.select(*select_fields).where(condition)
+        if pk_fields:
+            selection = selection.order_by(*pk_fields)
+        records = list(selection.dicts())
+        if ignore_conflicts and pk_fields and len(pk_fields) == 1 and \
+           model._meta.auto_increment:
+            pks = _bulk_create_pk_range(
+                model, pk_fields, last_id, inserted, database)
+            if pks is not None:
+                records = [record for record in records
+                           if record.get(pk_fields[0].name) in pks]
+            else:
+                records = records[-inserted:] if inserted else []
+        return _bulk_create_match(batch, records, key_fields)
+
+    pks = _bulk_create_pk_range(
+        model, pk_fields, last_id, inserted, database)
+    if pks is None:
+        raise NotSupportedError(
+            'Unable to identify the inserted rows. Specify a primary key, '
+            'unique field, or use fallback="row".')
+    selection = (model.select(*select_fields)
+                 .where(pk_fields[0].in_(pks))
+                 .order_by(*pk_fields))
+    records = list(selection.dicts())
+    return _bulk_create_match(batch, records, tuple(pk_fields))
+
+
+def _bulk_create_rows(model, batch, insert_batch, fetch_fields, key_fields,
+                      pk_fields, ignore_conflicts, supports_returning):
+    matched = []
+    for obj in batch:
+        try:
+            with model._meta.database.atomic():
+                if supports_returning:
+                    query = (insert_batch([obj]).returning(*fetch_fields)
+                             .dicts())
+                    if ignore_conflicts:
+                        query = query.on_conflict_ignore()
+                    records = list(query.execute())
+                    record = records[0] if records else None
+                else:
+                    query = insert_batch([obj])
+                    if ignore_conflicts:
+                        query = query.on_conflict_ignore()
+                    query._returning = None
+                    query._return_cursor = False
+                    cursor = model._meta.database.execute(query)
+                    last_id = getattr(cursor, 'lastrowid', None)
+                    inserted = getattr(cursor, 'rowcount', None)
+                    if inserted == 0:
+                        record = None
+                    else:
+                        select_fields = _bulk_create_merge_fields(
+                            fetch_fields, key_fields or (), pk_fields)
+                        if key_fields:
+                            condition = _bulk_create_conditions(
+                                [obj], key_fields)
+                        elif (pk_fields and len(pk_fields) == 1 and
+                              model._meta.auto_increment and
+                              last_id is not None):
+                            condition = pk_fields[0] == last_id
+                        elif pk_fields:
+                            condition = _bulk_create_conditions(
+                                [obj], pk_fields)
+                        else:
+                            raise NotSupportedError(
+                                'Unable to identify the inserted row.')
+                        record = (model.select(*select_fields)
+                                  .where(condition).dicts().first())
+        except IntegrityError:
+            if not ignore_conflicts:
+                raise
+            record = None
+        matched.append(record)
+    return matched
 
 
 class ModelAlias(Node):

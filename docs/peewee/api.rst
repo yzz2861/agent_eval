@@ -1837,18 +1837,42 @@ Model
       .. note::
          ``create()`` is a shorthand for instantiate -> save.
 
-   .. classmethod:: bulk_create(model_list, batch_size=None)
+   .. classmethod:: bulk_create(model_list, batch_size=None, returning=None, writeback=None, ignore_conflicts=False, fallback=None)
 
       :param iterable model_list: a list or other iterable of unsaved
           :class:`Model` instances.
       :param int batch_size: number of rows to batch per insert. If
           unspecified, all models will be inserted in a single query.
-      :return: no return value.
+      :param returning: fields whose values should be read back from the
+          database. May be a model class, field, field-name, ``True`` (all
+          fields), ``'pk'``, or an iterable of fields.
+      :param writeback: fields to assign back onto the model instances. May
+          be a field/field-name/iterable, ``True`` (all fields), ``'all'``,
+          ``'pk'``, ``'auto'``, or ``False``/``'none'``. When ``returning`` is
+          specified and ``writeback`` is omitted, the returned fields are
+          written back. ``'auto'`` writes back the primary key when no
+          ``returning`` value is given.
+      :param bool ignore_conflicts: when true, conflicting rows are skipped
+          instead of raising :class:`IntegrityError`.
+      :param fallback: how to obtain values if the INSERT cannot return them
+          directly. ``'auto'`` (default) uses ``RETURNING`` where available
+          and otherwise reads the rows back; ``'select'`` forces a follow-up
+          SELECT; ``'row'`` inserts each row in its own savepoint; ``'none'``
+          disables the fallback; ``'returning'`` requires native ``RETURNING``.
+      :return: a ``BulkCreateResult``, which iterates over the
+          successfully-written instances in input order.
 
       Efficiently INSERT multiple unsaved model instances into the database.
       Unlike :meth:`~Model.insert_many`, which accepts row data as a list
       of either dictionaries or lists, this method accepts a list of unsaved
       model instances.
+
+      The result also exposes ``records`` (the values read back from the
+      database, aligned with the successful instances), ``unwritten`` (input
+      objects skipped due to a conflict), and ``entries`` (the full input
+      order, using ``None`` for skipped objects). Every successfully-written
+      instance records which fields were assigned in
+      ``instance._bulk_create_written``.
 
       Example:
 
@@ -1870,14 +1894,24 @@ Model
               # Will execute 4 INSERT queries (3 batches of 3, 1 batch of 1).
               User.bulk_create(user_list, batch_size=3)
 
-      * The primary-key value for the newly-created models will only be
-        set if you are using Postgresql (which supports the ``RETURNING``
-        clause).
+      * By default, the primary-key value for the newly-created models is
+        set when the database connection enables ``returning_clause``
+        (Postgresql, or SQLite configured with ``returning_clause=True``).
+        Specify ``writeback='auto'`` or ``writeback='all'`` to opt in on
+        other backends.
+      * On SQLite 3.35 and newer, explicit ``returning``/``writeback``
+        requests use ``RETURNING`` even if ``returning_clause`` is not
+        enabled. On older SQLite (and other backends without ``RETURNING``),
+        Peewee reads the inserted rows back inside the same transaction. If
+        conflicts are ignored, it matches rows using the primary key and
+        unique columns, falling back to per-row savepoints when a row
+        cannot otherwise be identified.
       * SQLite has a limit of bound parameters for a query, typically 999
         for Sqlite < 3.32.0, and 32766 for newer versions.
       * **Strongly recommended** that you wrap the call in a transaction
-        using :meth:`Database.atomic`. Otherwise an error in a batch mid-way
-        through could leave the database in an inconsistent state.
+        using :meth:`Database.atomic`. The SELECT and row-savepoint fallbacks
+        create their own transaction when necessary, but batching multiple
+        calls should still be grouped by the caller.
 
    .. classmethod:: bulk_update(model_list, fields, batch_size=None)
 

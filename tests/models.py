@@ -302,6 +302,51 @@ class TestModelAPIs(ModelTestCase):
         query = CPK.select().order_by(CPK.key).tuples()
         self.assertEqual(list(query), [('k1', 1, 1), ('k2', 2, 2)])
 
+    @requires_models(User)
+    def test_bulk_create_writeback(self):
+        users = [User(username='u%s' % i) for i in range(3)]
+        result = User.bulk_create(users, writeback='all')
+
+        self.assertEqual([u.id for u in users], [1, 2, 3])
+        self.assertEqual([u.username for u in users], ['u0', 'u1', 'u2'])
+        self.assertEqual(result.writeback_fields, ('id', 'username'))
+        self.assertEqual(result.records, [
+            {'id': 1, 'username': 'u0'},
+            {'id': 2, 'username': 'u1'},
+            {'id': 3, 'username': 'u2'}])
+        self.assertEqual(result.entries, users)
+
+    @requires_models(User)
+    def test_bulk_create_writeback_select_fallback(self):
+        users = [User(username='u%s' % i) for i in range(3)]
+        result = User.bulk_create(
+            users, writeback='all', fallback='select')
+
+        self.assertEqual([u.id for u in users], [1, 2, 3])
+        self.assertEqual(result.writeback_fields, ('id', 'username'))
+        self.assertEqual([r['username'] for r in result.records],
+                         ['u0', 'u1', 'u2'])
+
+    @requires_models(Person)
+    def test_bulk_create_conflict_writeback(self):
+        Person.create(first='a', last='b')
+        people = [Person(first='a', last='c'),
+                  Person(first='a', last='b'),
+                  Person(first='a', last='d')]
+
+        result = Person.bulk_create(
+            people, writeback='all', ignore_conflicts=True,
+            fallback='select')
+
+        self.assertEqual([(p.first, p.last) for p in result], [
+            ('a', 'c'), ('a', 'd')])
+        self.assertEqual([p.id for p in people], [2, None, 3])
+        self.assertEqual(result.entries, [people[0], None, people[2]])
+        self.assertIs(result.unwritten[0], people[1])
+        self.assertEqual(result.records, [
+            {'id': 2, 'first': 'a', 'last': 'c', 'dob': None},
+            {'id': 3, 'first': 'a', 'last': 'd', 'dob': None}])
+
     @requires_models(Person)
     def test_save(self):
         huey = Person(first='huey', last='cat', dob=datetime.date(2010, 7, 1))

@@ -7,6 +7,10 @@ https://github.com/coleifer/peewee/releases
 
 ## master
 
+* `Model.bulk_create()` accepts explicit `returning`/`writeback` policies,
+  returns a `BulkCreateResult` that maps successes and skipped objects, and
+  supports `ignore_conflicts` with a same-transaction SELECT or per-row
+  savepoint fallback when the backend cannot use `RETURNING`.
 * Don't cache ``None`` on unselected FK join trees, see #3083.
 * Some fixes for edge-cases around non-unique aliases and unicode aliases,
   see #3081 and #3078.

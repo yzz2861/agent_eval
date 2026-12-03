@@ -257,7 +257,48 @@ inserts them efficiently. Pass ``batch_size`` to avoid hitting database limits:
 
 If you are using Postgresql (or SQLite with ``returning_clause=True``), then
 the previously-unsaved model instances will have their new primary key
-values automatically populated. Other backends will not.
+values automatically populated. Other backends will not by default. Use an
+explicit writeback policy to request the values you need:
+
+.. code-block:: python
+
+   with db.atomic():
+       # Read and assign every field that the database returns.
+       result = User.bulk_create(users, writeback='all')
+
+       # Or request a specific set of fields.
+       result = User.bulk_create(users, returning=[User.id, User.created_at])
+
+       # Primary keys only, using RETURNING when available.
+       result = User.bulk_create(users, writeback='auto')
+
+The return value is a ``BulkCreateResult``. Iterating it yields the
+successfully-written instances in input order. Its ``records`` attribute
+contains the corresponding rows read from the database, and
+``_bulk_create_written`` on each instance lists the fields that were actually
+assigned.
+
+SQLite is not required to enable ``returning_clause`` for an explicit
+writeback: SQLite 3.35+ supports ``RETURNING``. On older SQLite, or a backend
+without ``RETURNING``, Peewee falls back to reading the inserted rows back in
+the same transaction. Pass ``fallback='select'`` to force that strategy (useful
+for testing), or ``fallback='row'`` to insert one row per savepoint.
+
+Conflicts can be skipped without losing the input-to-row mapping:
+
+.. code-block:: python
+
+   people = [Person(first='a', last='b'),
+             Person(first='a', last='b'),  # conflicts with the first row.
+             Person(first='a', last='c')]
+
+   with db.atomic():
+       result = Person.bulk_create(
+           people, writeback='all', ignore_conflicts=True)
+
+   assert [p.last for p in result] == ['b', 'c']
+   assert result.entries[1] is None
+   assert result.unwritten[0] is people[1]
 
 Loading from another table
 ^^^^^^^^^^^^^^^^^^^^^^^^^^

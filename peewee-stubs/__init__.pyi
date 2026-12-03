@@ -1911,7 +1911,10 @@ class Model(metaclass=ModelBase):
     @classmethod
     def create(cls, **query) -> Self: ...
     @classmethod
-    def bulk_create(cls, model_list, batch_size=None) -> None: ...
+    def bulk_create(
+        cls, model_list, batch_size=None, returning=None, writeback=None,
+        ignore_conflicts: bool = False, fallback=None, **kwargs: Any
+    ) -> BulkCreateResult: ...
     @classmethod
     def bulk_update(cls, model_list, fields, batch_size=None): ...
     @classmethod
@@ -1959,6 +1962,33 @@ class Model(metaclass=ModelBase):
     def index(cls, *fields, **kwargs) -> ModelIndex: ...
     @classmethod
     def add_index(cls, *fields, **kwargs) -> None: ...
+
+class BulkCreateResult(list[Model]):
+    records: list[dict[str, Any]]
+    rows: list[dict[str, Any]]
+    unwritten: list[Model]
+    failed: list[Model]
+    skipped: list[Model]
+    not_written: list[Model]
+    entries: list[Model | None]
+    input: list[Model]
+    writeback_fields: tuple[str, ...]
+    @property
+    def created(self) -> list[Model]: ...
+    @property
+    def models(self) -> list[Model]: ...
+    @property
+    def returned(self) -> list[Model]: ...
+    @property
+    def successful(self) -> list[Model]: ...
+    @property
+    def inserted(self) -> list[Model]: ...
+    @property
+    def written(self) -> list[Model]: ...
+    @property
+    def rejected(self) -> list[Model]: ...
+    @property
+    def returned_records(self) -> list[dict[str, Any]]: ...
 
 class ModelAlias(Node, Generic[_M]):
     def __init__(self, model: type[_M], alias=None) -> None: ...
@@ -2148,6 +2178,7 @@ __all__ = [
     "BitField",
     "BlobField",
     "BooleanField",
+    "BulkCreateResult",
     "Case",
     "Cast",
     "CharField",
