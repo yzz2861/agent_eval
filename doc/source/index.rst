@@ -701,9 +701,34 @@ in retry strategies like ``retry_if_result``. This can be done accessing the
        async for attempt in AsyncRetrying(retry=retry_if_result(lambda x: x < 3)):
            with attempt:
                result = 1  # Some complex calculation, function call, etc.
-           if not attempt.retry_state.outcome.failed:
-               attempt.retry_state.set_result(result)
+       if not attempt.retry_state.outcome.failed:
+           attempt.retry_state.set_result(result)
        return result
+
+Resources that belong to a single attempt can be managed by passing
+``resource_manager``. It is called once for every attempt and must return a
+context manager. Each resource is released before the retry wait starts and
+before the next attempt acquires another resource. Async context managers are
+supported by ``AsyncRetrying``.
+
+.. testcode::
+
+    from contextlib import contextmanager
+    from tenacity import Retrying, retry_if_exception_type, stop_after_attempt
+
+    @contextmanager
+    def driver_handle(retry_state):
+        print(f"acquire handle for attempt {retry_state.attempt_number}")
+        try:
+            yield
+        finally:
+            print(f"release handle for attempt {retry_state.attempt_number}")
+
+    retrying = Retrying(
+        retry=retry_if_exception_type(),
+        stop=stop_after_attempt(3),
+        resource_manager=driver_handle,
+    )
 
 Async and retry
 ~~~~~~~~~~~~~~~

@@ -15,6 +15,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import functools
 import sys
 import typing as t
@@ -22,6 +23,7 @@ import typing as t
 import tenacity
 from tenacity import (
     AttemptManager,
+    AttemptResourceManager,
     BaseRetrying,
     DoAttempt,
     DoSleep,
@@ -44,6 +46,8 @@ from .retry import (
 )
 
 if t.TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
+
     from tenacity.retry import RetryBaseT as SyncRetryBaseT
     from tenacity.stop import StopBaseT
     from tenacity.wait import WaitBaseT
@@ -93,6 +97,7 @@ class AsyncRetrying(BaseRetrying):
         | None = None,
         name: str | None = None,
         enabled: bool = True,
+        resource_manager: AttemptResourceManager | None = None,
     ) -> None:
         super().__init__(
             sleep=sleep,  # type: ignore[arg-type]
@@ -107,6 +112,7 @@ class AsyncRetrying(BaseRetrying):
             retry_error_callback=retry_error_callback,
             name=name,
             enabled=enabled,
+            resource_manager=resource_manager,
         )
 
     @override
@@ -126,10 +132,11 @@ class AsyncRetrying(BaseRetrying):
             do = await self.iter(retry_state=retry_state)
             if isinstance(do, DoAttempt):
                 try:
-                    if is_async:
-                        result = await fn(*args, **kwargs)
-                    else:
-                        result = fn(*args, **kwargs)
+                    async with self._async_call_attempt(retry_state):
+                        if is_async:
+                            result = await fn(*args, **kwargs)
+                        else:
+                            result = fn(*args, **kwargs)
                 except BaseException:
                     retry_state.set_exception(sys.exc_info())  # type: ignore[arg-type]
                 else:
@@ -143,6 +150,36 @@ class AsyncRetrying(BaseRetrying):
     @override
     def _add_action_func(self, fn: t.Callable[..., t.Any]) -> None:
         self.iter_state.actions.append(_utils.wrap_to_async_func(fn))
+
+    async def _async_attempt_manager(
+        self, retry_state: RetryCallState
+    ) -> AttemptManager:
+        attempt = AttemptManager(retry_state=retry_state)
+        if self.resource_manager is None:
+            return attempt
+
+        resource = self.resource_manager(retry_state)
+        if hasattr(resource, "__aenter__"):
+            await attempt.enter_async_resource(
+                t.cast("AbstractAsyncContextManager[t.Any]", resource)
+            )
+        else:
+            attempt.enter_resource(t.cast("AbstractContextManager[t.Any]", resource))
+        return attempt
+
+    @contextlib.asynccontextmanager
+    async def _async_call_attempt(
+        self, retry_state: RetryCallState
+    ) -> t.AsyncIterator[None]:
+        attempt = await self._async_attempt_manager(retry_state)
+        try:
+            yield
+        except BaseException:
+            exc_type, exc_value, traceback = sys.exc_info()
+            await attempt.close_async_resource(exc_type, exc_value, traceback)
+            raise
+        else:
+            await attempt.close_async_resource(None, None, None)
 
     @override
     async def _run_retry(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
@@ -193,14 +230,14 @@ class AsyncRetrying(BaseRetrying):
                     raise outcome.exception()  # type: ignore[misc]
                 raise StopAsyncIteration
             self._disabled_iter_done = True
-            return AttemptManager(retry_state=self._retry_state)
+            return await self._async_attempt_manager(self._retry_state)
 
         while True:
             do = await self.iter(retry_state=self._retry_state)
             if do is None:
                 raise StopAsyncIteration
             if isinstance(do, DoAttempt):
-                return AttemptManager(retry_state=self._retry_state)
+                return await self._async_attempt_manager(self._retry_state)
             if isinstance(do, DoSleep):
                 self._retry_state.prepare_for_next_attempt()
                 await self.sleep(do)  # type: ignore[misc]

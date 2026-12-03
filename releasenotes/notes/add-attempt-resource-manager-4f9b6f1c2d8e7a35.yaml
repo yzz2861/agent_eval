@@ -1,0 +1,7 @@
+features:
+  - |
+    Add the optional ``resource_manager`` parameter to retry controllers. The
+    callable is invoked for each attempt and its context manager is exited
+    before waiting for the next attempt, so per-attempt resources are released
+    consistently for both wrapped functions and iterator APIs. Async context
+    managers are supported by ``AsyncRetrying``.

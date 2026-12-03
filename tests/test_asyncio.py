@@ -13,9 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import inspect
 import unittest
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from functools import wraps
 from typing import Any, TypeVar
 from unittest import mock
@@ -297,6 +298,195 @@ class TestTrio(unittest.TestCase):
 
 
 class TestContextManager(unittest.TestCase):
+    @asynctest
+    async def test_resource_manager_releases_before_next_attempt_in_call(self) -> None:
+        events: list[str] = []
+
+        @contextlib.asynccontextmanager
+        async def resource_manager(retry_state: RetryCallState) -> Any:
+            events.append(f"acquire-{retry_state.attempt_number}")
+            try:
+                yield
+            finally:
+                events.append(f"release-{retry_state.attempt_number}")
+
+        attempts = 0
+
+        async def flaky() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise RuntimeError("retry")
+            return "ok"
+
+        result = await AsyncRetrying(
+            wait=wait_fixed(0),
+            stop=stop_after_attempt(3),
+            resource_manager=resource_manager,
+        )(flaky)
+
+        assert result == "ok"
+        assert events == [
+            "acquire-1",
+            "release-1",
+            "acquire-2",
+            "release-2",
+            "acquire-3",
+            "release-3",
+        ]
+
+    @asynctest
+    async def test_resource_manager_releases_before_next_attempt_in_iterator(
+        self,
+    ) -> None:
+        events: list[str] = []
+
+        @contextlib.asynccontextmanager
+        async def resource_manager(retry_state: RetryCallState) -> Any:
+            events.append(f"acquire-{retry_state.attempt_number}")
+            try:
+                yield
+            finally:
+                events.append(f"release-{retry_state.attempt_number}")
+
+        attempts = 0
+        retrying = AsyncRetrying(
+            wait=wait_fixed(0),
+            stop=stop_after_attempt(3),
+            resource_manager=resource_manager,
+        )
+
+        async for attempt in retrying:
+            async with attempt:
+                attempts += 1
+                if attempts < 3:
+                    raise RuntimeError("retry")
+
+        assert attempts == 3
+        assert events == [
+            "acquire-1",
+            "release-1",
+            "acquire-2",
+            "release-2",
+            "acquire-3",
+            "release-3",
+        ]
+
+    @asynctest
+    async def test_sync_resource_manager_in_async_retrying(self) -> None:
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def resource_manager(retry_state: RetryCallState) -> Iterator[None]:
+            events.append(f"acquire-{retry_state.attempt_number}")
+            try:
+                yield
+            finally:
+                events.append(f"release-{retry_state.attempt_number}")
+
+        attempts = 0
+
+        async def flaky() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 2:
+                raise RuntimeError("retry")
+            return "ok"
+
+        result = await AsyncRetrying(
+            wait=wait_fixed(0),
+            stop=stop_after_attempt(2),
+            resource_manager=resource_manager,
+        )(flaky)
+
+        assert result == "ok"
+        assert events == [
+            "acquire-1",
+            "release-1",
+            "acquire-2",
+            "release-2",
+        ]
+
+    @asynctest
+    async def test_resource_manager_in_retry_decorator(self) -> None:
+        events: list[str] = []
+
+        @contextlib.asynccontextmanager
+        async def resource_manager(retry_state: RetryCallState) -> Any:
+            events.append(f"acquire-{retry_state.attempt_number}")
+            try:
+                yield
+            finally:
+                events.append(f"release-{retry_state.attempt_number}")
+
+        attempts = 0
+
+        @retry(
+            wait=wait_fixed(0),
+            stop=stop_after_attempt(2),
+            resource_manager=resource_manager,
+        )
+        async def flaky() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 2:
+                raise RuntimeError("retry")
+            return "ok"
+
+        assert await flaky() == "ok"
+        assert events == [
+            "acquire-1",
+            "release-1",
+            "acquire-2",
+            "release-2",
+        ]
+
+    @asynctest
+    async def test_resource_manager_released_when_sleep_is_cancelled(self) -> None:
+        events: list[str] = []
+
+        @contextlib.asynccontextmanager
+        async def resource_manager(retry_state: RetryCallState) -> Any:
+            events.append(f"acquire-{retry_state.attempt_number}")
+            try:
+                yield
+            finally:
+                events.append(f"release-{retry_state.attempt_number}")
+
+        task_started = asyncio.Event()
+        sleep_started = asyncio.Event()
+
+        async def cancel_during_sleep() -> None:
+            await task_started.wait()
+            await sleep_started.wait()
+            task.cancel()
+
+        async def flaky() -> None:
+            task_started.set()
+            raise RuntimeError("retry")
+
+        async def sleep(_: float) -> None:
+            sleep_started.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            AsyncRetrying(
+                sleep=sleep,
+                wait=wait_fixed(1),
+                resource_manager=resource_manager,
+            )(flaky)
+        )
+        canceller = asyncio.create_task(cancel_during_sleep())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await task
+        await canceller
+
+        assert events == ["acquire-1", "release-1"]
+        assert sleep_started.is_set()
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+        assert task.cancelled()
+
     @asynctest
     async def test_do_max_attempts(self) -> None:
         attempts = 0

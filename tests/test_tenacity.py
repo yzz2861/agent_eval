@@ -2138,6 +2138,76 @@ class TestRetryErrorCallback(unittest.TestCase):
 
 
 class TestContextManager(unittest.TestCase):
+    def test_resource_manager_releases_before_next_attempt_in_call(self) -> None:
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def resource_manager(retry_state: RetryCallState) -> typing.Iterator[None]:
+            events.append(f"acquire-{retry_state.attempt_number}")
+            try:
+                yield
+            finally:
+                events.append(f"release-{retry_state.attempt_number}")
+
+        attempts = 0
+
+        def flaky() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise RuntimeError("retry")
+            return "ok"
+
+        result = Retrying(
+            wait=tenacity.wait_none(),
+            stop=tenacity.stop_after_attempt(3),
+            resource_manager=resource_manager,
+        )(flaky)
+
+        assert result == "ok"
+        assert events == [
+            "acquire-1",
+            "release-1",
+            "acquire-2",
+            "release-2",
+            "acquire-3",
+            "release-3",
+        ]
+
+    def test_resource_manager_releases_before_next_attempt_in_iterator(self) -> None:
+        events: list[str] = []
+
+        @contextlib.contextmanager
+        def resource_manager(retry_state: RetryCallState) -> typing.Iterator[None]:
+            events.append(f"acquire-{retry_state.attempt_number}")
+            try:
+                yield
+            finally:
+                events.append(f"release-{retry_state.attempt_number}")
+
+        attempts = 0
+        retrying = Retrying(
+            wait=tenacity.wait_none(),
+            stop=tenacity.stop_after_attempt(3),
+            resource_manager=resource_manager,
+        )
+
+        for attempt in retrying:
+            with attempt:
+                attempts += 1
+                if attempts < 3:
+                    raise RuntimeError("retry")
+
+        assert attempts == 3
+        assert events == [
+            "acquire-1",
+            "release-1",
+            "acquire-2",
+            "release-2",
+            "acquire-3",
+            "release-3",
+        ]
+
     def test_context_manager_retry_one(self) -> None:
         from tenacity import Retrying
 

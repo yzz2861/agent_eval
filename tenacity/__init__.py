@@ -15,6 +15,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import dataclasses
 import functools
 import sys
@@ -104,6 +105,7 @@ if t.TYPE_CHECKING:
         from typing_extensions import Self
 
     import types
+    from contextlib import AbstractAsyncContextManager, AbstractContextManager
 
     from . import asyncio as tasyncio
     from .retry import RetryBaseT
@@ -115,6 +117,16 @@ WrappedFnReturnT = t.TypeVar("WrappedFnReturnT")
 WrappedFn = t.TypeVar("WrappedFn", bound=t.Callable[..., t.Any])
 P = t.ParamSpec("P")
 R = t.TypeVar("R")
+
+
+SyncAttemptResourceManager = t.Callable[
+    ["RetryCallState"], "AbstractContextManager[t.Any]"
+]
+AsyncAttemptResourceManager = t.Callable[
+    ["RetryCallState"],
+    "AbstractContextManager[t.Any] | AbstractAsyncContextManager[t.Any]",
+]
+AttemptResourceManager = AsyncAttemptResourceManager
 
 
 @dataclasses.dataclass(slots=True)
@@ -226,9 +238,11 @@ class AttemptManager:
 
     def __init__(self, retry_state: "RetryCallState") -> None:
         self.retry_state = retry_state
+        self._resource_stack: contextlib.ExitStack = contextlib.ExitStack()
+        self._async_resource_stack: contextlib.AsyncExitStack | None = None
 
-    def __enter__(self) -> None:
-        pass
+    def __enter__(self) -> "Self":
+        return self
 
     def __exit__(
         self,
@@ -236,15 +250,38 @@ class AttemptManager:
         exc_value: BaseException | None,
         traceback: "types.TracebackType | None",
     ) -> bool | None:
+        self._resource_exit(exc_type, exc_value, traceback)
         if exc_type is not None and exc_value is not None:
             self.retry_state.set_exception((exc_type, exc_value, traceback))
-            return True  # Swallow exception.
-        # We don't have the result, actually.
-        self.retry_state.set_result(None)
-        return None
+        elif self.retry_state.outcome is None:
+            # We don't have the result, actually.
+            self.retry_state.set_result(None)
+        return True if exc_type is not None else None
 
-    async def __aenter__(self) -> None:
-        pass
+    def _resource_exit(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: "types.TracebackType | None",
+    ) -> None:
+        try:
+            self._resource_stack.__exit__(exc_type, exc_value, traceback)
+        finally:
+            self._resource_stack = None
+
+    def enter_resource(self, resource: "AbstractContextManager[t.Any]") -> None:
+        self._resource_stack.enter_context(resource)
+
+    def close_resource(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: "types.TracebackType | None",
+    ) -> None:
+        self._resource_exit(exc_type, exc_value, traceback)
+
+    async def __aenter__(self) -> "Self":
+        return self
 
     async def __aexit__(
         self,
@@ -252,7 +289,45 @@ class AttemptManager:
         exc_value: BaseException | None,
         traceback: "types.TracebackType | None",
     ) -> bool | None:
+        async_stack = self._async_resource_stack
+        if async_stack is not None:
+            await self._async_resource_exit(exc_type, exc_value, traceback)
+            if exc_type is not None and exc_value is not None:
+                self.retry_state.set_exception((exc_type, exc_value, traceback))
+            elif self.retry_state.outcome is None:
+                self.retry_state.set_result(None)
+            return True if exc_type is not None else None
         return self.__exit__(exc_type, exc_value, traceback)
+
+    async def _async_resource_exit(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: "types.TracebackType | None",
+    ) -> None:
+        async_stack = self._async_resource_stack
+        if async_stack is None:
+            self._resource_exit(exc_type, exc_value, traceback)
+            return
+        try:
+            await async_stack.__aexit__(exc_type, exc_value, traceback)
+        finally:
+            self._async_resource_stack = None
+
+    async def enter_async_resource(
+        self, resource: "AbstractAsyncContextManager[t.Any]"
+    ) -> None:
+        stack = contextlib.AsyncExitStack()
+        await stack.enter_async_context(resource)
+        self._async_resource_stack = stack
+
+    async def close_async_resource(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: "types.TracebackType | None",
+    ) -> None:
+        await self._async_resource_exit(exc_type, exc_value, traceback)
 
 
 class BaseRetrying(ABC):
@@ -270,6 +345,7 @@ class BaseRetrying(ABC):
         retry_error_callback: t.Callable[["RetryCallState"], t.Any] | None = None,
         name: str | None = None,
         enabled: bool = True,
+        resource_manager: AsyncAttemptResourceManager | None = None,
     ) -> None:
         self.sleep = sleep
         self.stop = stop
@@ -284,6 +360,7 @@ class BaseRetrying(ABC):
         self.retry_error_callback = retry_error_callback
         self._name = name
         self.enabled = enabled
+        self.resource_manager = resource_manager
 
     def copy(
         self,
@@ -301,6 +378,7 @@ class BaseRetrying(ABC):
         | None = _unset,
         name: str | object | None = _unset,
         enabled: bool | object = _unset,
+        resource_manager: AsyncAttemptResourceManager | object | None = _unset,
     ) -> "Self":
         """Copy this object with some parameters changed if needed."""
         return self.__class__(
@@ -318,6 +396,7 @@ class BaseRetrying(ABC):
             ),
             name=_first_set(name, self._name),
             enabled=_first_set(enabled, self.enabled),
+            resource_manager=_first_set(resource_manager, self.resource_manager),
         )
 
     # No @override: object.__getstate__ only exists from Python 3.11 on.
@@ -440,6 +519,27 @@ class BaseRetrying(ABC):
             result = action(retry_state)
         return result
 
+    def _attempt_manager(self, retry_state: "RetryCallState") -> AttemptManager:
+        attempt = AttemptManager(retry_state=retry_state)
+        if self.resource_manager is not None:
+            resource = t.cast(
+                "AbstractContextManager[t.Any]", self.resource_manager(retry_state)
+            )
+            attempt.enter_resource(resource)
+        return attempt
+
+    @contextlib.contextmanager
+    def _call_attempt(self, retry_state: "RetryCallState") -> t.Iterator[None]:
+        attempt = self._attempt_manager(retry_state)
+        try:
+            yield
+        except BaseException:
+            exc_type, exc_value, traceback = sys.exc_info()
+            attempt.close_resource(exc_type, exc_value, traceback)
+            raise
+        else:
+            attempt.close_resource(None, None, None)
+
     def _begin_iter(self, retry_state: "RetryCallState") -> None:
         self.iter_state.reset()
 
@@ -502,7 +602,7 @@ class BaseRetrying(ABC):
     def __iter__(self) -> t.Generator[AttemptManager, None, None]:
         if not self.enabled:
             retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-            yield AttemptManager(retry_state=retry_state)
+            yield self._attempt_manager(retry_state)
             if retry_state.outcome is not None and retry_state.outcome.failed:
                 raise retry_state.outcome.exception()  # type: ignore[misc]
             return
@@ -513,7 +613,7 @@ class BaseRetrying(ABC):
         while True:
             do = self.iter(retry_state=retry_state)
             if isinstance(do, DoAttempt):
-                yield AttemptManager(retry_state=retry_state)
+                yield self._attempt_manager(retry_state)
             elif isinstance(do, DoSleep):
                 retry_state.prepare_for_next_attempt()
                 self.sleep(do)
@@ -533,6 +633,38 @@ class BaseRetrying(ABC):
 class Retrying(BaseRetrying):
     """Retrying controller."""
 
+    def __init__(
+        self,
+        sleep: t.Callable[[int | float], None] = sleep,
+        stop: "StopBaseT" = stop_never,
+        wait: "WaitBaseT" = wait_none(),
+        retry: "RetryBaseT" = retry_if_exception_type(),
+        before: t.Callable[["RetryCallState"], None] = before_nothing,
+        after: t.Callable[["RetryCallState"], None] = after_nothing,
+        before_sleep: t.Callable[["RetryCallState"], None] | None = None,
+        reraise: bool = False,
+        retry_error_cls: type[RetryError] = RetryError,
+        retry_error_callback: t.Callable[["RetryCallState"], t.Any] | None = None,
+        name: str | None = None,
+        enabled: bool = True,
+        resource_manager: SyncAttemptResourceManager | None = None,
+    ) -> None:
+        super().__init__(
+            sleep=sleep,
+            stop=stop,
+            wait=wait,
+            retry=retry,
+            before=before,
+            after=after,
+            before_sleep=before_sleep,
+            reraise=reraise,
+            retry_error_cls=retry_error_cls,
+            retry_error_callback=retry_error_callback,
+            name=name,
+            enabled=enabled,
+            resource_manager=resource_manager,
+        )
+
     @override
     def __call__(
         self,
@@ -550,7 +682,8 @@ class Retrying(BaseRetrying):
             do = self.iter(retry_state=retry_state)
             if isinstance(do, DoAttempt):
                 try:
-                    result = fn(*args, **kwargs)
+                    with self._call_attempt(retry_state):
+                        result = fn(*args, **kwargs)
                 except BaseException:
                     retry_state.set_exception(sys.exc_info())  # type: ignore[arg-type]
                 else:
@@ -749,6 +882,7 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = ...,
     enabled: bool = ...,
+    resource_manager: AsyncAttemptResourceManager | None = ...,
 ) -> _AsyncRetryDecorator: ...
 
 
@@ -767,6 +901,7 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = None,
     enabled: bool = True,
+    resource_manager: SyncAttemptResourceManager | None = None,
 ) -> t.Callable[[t.Callable[P, R]], _RetryDecorated[P, R]]: ...
 
 
@@ -815,8 +950,10 @@ if _has_tornado():
 
 __all__ = [
     "NO_RESULT",
+    "AsyncAttemptResourceManager",
     "AsyncRetrying",
     "AttemptManager",
+    "AttemptResourceManager",
     "BaseAction",
     "BaseRetrying",
     "DoAttempt",
@@ -826,6 +963,7 @@ __all__ = [
     "RetryCallState",
     "RetryError",
     "Retrying",
+    "SyncAttemptResourceManager",
     "TryAgain",
     "WrappedFn",
     "after_log",

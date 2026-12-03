@@ -52,7 +52,8 @@ class TornadoRetrying(BaseRetrying):
             do = self.iter(retry_state=retry_state)
             if isinstance(do, DoAttempt):
                 try:
-                    result = yield fn(*args, **kwargs)
+                    with self._call_attempt(retry_state):
+                        result = yield fn(*args, **kwargs)
                 except BaseException:
                     retry_state.set_exception(sys.exc_info())  # type: ignore[arg-type]
                 else:
