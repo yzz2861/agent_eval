@@ -5,9 +5,8 @@ import gc
 import sys
 import typing as t
 
-import pytest
-
 import blinker
+import pytest
 
 
 def collect_acyclic_refs() -> None:
@@ -214,6 +213,135 @@ def test_namespace() -> None:
 
     assert "def" in ns
     assert "abc" in ns
+
+
+def test_namespace_name_mapping() -> None:
+    ns = blinker.Namespace()
+    old_signal = ns.signal("old")
+    new_signal = ns.signal("new")
+    sentinel = Sentinel()
+    old_only = sentinel.make_receiver("old-only")
+    new_only = sentinel.make_receiver("new-only")
+    common = sentinel.make_receiver("common")
+
+    old_signal.connect(old_only, weak=False)
+    new_signal.connect(new_only, weak=False)
+    old_signal.connect(common, weak=False)
+    new_signal.connect(common, weak=False)
+
+    ns.map_name("old", "new")
+    assert new_signal.has_receivers_for("event")
+
+    try:
+        assert old_signal is ns.signal("old")
+        results = new_signal.send("event")
+        assert len(results) == 3
+        assert [item[0] for item in sentinel].count("common") == 1
+
+        sentinel.clear()
+        results = old_signal.send("event")
+        assert len(results) == 3
+        assert [item[0] for item in sentinel].count("common") == 1
+    finally:
+        ns.unmap_name("old", "new")
+
+    sentinel.clear()
+    old_signal.send("old-event")
+    new_signal.send("new-event")
+    assert sorted(item[0] for item in sentinel) == [
+        "common",
+        "common",
+        "new-only",
+        "old-only",
+    ]
+
+
+def test_namespace_name_mapping_context() -> None:
+    ns = blinker.Namespace()
+    old_signal = ns.signal("old")
+    new_signal = ns.signal("new")
+    sentinel = Sentinel()
+    receiver = sentinel.make_receiver("receiver")
+    old_signal.connect(receiver, weak=False)
+
+    with ns.name_mapping("old", "new"):
+        new_signal.send("event")
+
+    assert [item[0] for item in sentinel] == ["receiver"]
+    sentinel.clear()
+    new_signal.send("event")
+    assert sentinel == []
+
+
+def test_namespace_name_mapping_respects_senders() -> None:
+    ns = blinker.Namespace()
+    old_signal = ns.signal("old")
+    new_signal = ns.signal("new")
+    sentinel = Sentinel()
+    old_receiver = sentinel.make_receiver("old")
+    new_receiver = sentinel.make_receiver("new")
+    old_signal.connect(old_receiver, sender="old-event", weak=False)
+    new_signal.connect(new_receiver, sender="new-event", weak=False)
+    ns.map_name("old", "new")
+
+    new_signal.send("new-event")
+    assert [item[0] for item in sentinel] == ["new"]
+
+    old_signal.send("old-event")
+    assert sorted(item[0] for item in sentinel) == ["new", "old"]
+
+
+def test_namespace_transitive_name_mapping() -> None:
+    ns = blinker.Namespace()
+    old_signal = ns.signal("old")
+    middle_signal = ns.signal("middle")
+    new_signal = ns.signal("new")
+    sentinel = Sentinel()
+    receiver = sentinel.make_receiver("receiver")
+    old_signal.connect(receiver, weak=False)
+
+    ns.map_name("old", "middle")
+    ns.map_name("middle", "new")
+
+    new_signal.send("event")
+    assert [item[0] for item in sentinel] == ["receiver"]
+
+    ns.unmap_name("middle", "new")
+    sentinel.clear()
+    new_signal.send("event")
+    assert sentinel == []
+    middle_signal.send("event")
+    assert [item[0] for item in sentinel] == ["receiver"]
+
+
+def test_namespace_name_mapping_rejects_cycle() -> None:
+    ns = blinker.Namespace()
+    ns.map_name("old", "middle")
+    ns.map_name("middle", "new")
+
+    with pytest.raises(ValueError):
+        ns.map_name("new", "old")
+
+    with pytest.raises(ValueError):
+        ns.map_name("old", "old")
+
+
+async def test_namespace_name_mapping_async() -> None:
+    ns = blinker.Namespace()
+    old_signal = ns.signal("old")
+    new_signal = ns.signal("new")
+    sentinel = []
+
+    async def receiver(sender: t.Any) -> None:
+        sentinel.append(sender)
+
+    old_signal.connect(receiver, weak=False)
+    new_signal.connect(receiver, weak=False)
+    ns.map_name("old", "new")
+
+    results = await new_signal.send_async("event")
+    assert len(results) == 1
+    assert sentinel == ["event"]
 
 
 def test_weak_receiver() -> None:

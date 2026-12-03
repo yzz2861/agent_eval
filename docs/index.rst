@@ -43,6 +43,20 @@ allowing unconnected parts of code (different modules, plugins,
 anything) to all use the same signal without requiring any code
 sharing or special imports.
 
+During a migration, a namespace can map an old signal name to a new
+name. Sending either signal dispatches to receivers connected to both
+signals, and a receiver connected to both signals is called only once.
+A mapping can be removed when the migration is complete.
+
+.. code-block:: python
+
+  namespace = Namespace()
+  old_signal = namespace.signal("old")
+  new_signal = namespace.signal("new")
+
+  with namespace.name_mapping("old", "new"):
+      new_signal.send("migration-event")
+
 
 Subscribing to Signals
 ----------------------
@@ -394,7 +408,7 @@ Named Signals
 
 .. autoclass:: Namespace
    :show-inheritance:
-   :members: signal
+   :members: signal, map_name, unmap_name, name_mapping
 
 
 Changes

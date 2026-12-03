@@ -87,6 +87,7 @@ class Signal:
         self._by_receiver: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._by_sender: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._weak_senders: dict[t.Any, weakref.ref[t.Any]] = {}
+        self._mapped_signals: tuple[Signal, ...] = ()
 
     def connect(self, receiver: F, sender: t.Any = ANY, weak: bool = True) -> F:
         """Connect ``receiver`` to be called when the signal is sent by
@@ -312,6 +313,14 @@ class Signal:
         :param sender: Check for receivers connected to this sender, in addition
             to those connected to :data:`ANY`.
         """
+        if self._has_receivers_for(sender):
+            return True
+
+        return any(
+            signal._has_receivers_for(sender) for signal in self._mapped_signals
+        )
+
+    def _has_receivers_for(self, sender: t.Any) -> bool:
         if not self.receivers:
             return False
 
@@ -333,6 +342,21 @@ class Signal:
         :param sender: Yield receivers connected to this sender, in addition
             to those connected to :data:`ANY`.
         """
+        seen: set[t.Hashable] = set()
+
+        for signal in (self, *self._mapped_signals):
+            for receiver in signal._receivers_for(sender):
+                receiver_id = make_id(receiver)
+
+                if receiver_id in seen:
+                    continue
+
+                seen.add(receiver_id)
+                yield receiver
+
+    def _receivers_for(
+        self, sender: t.Any
+    ) -> c.Generator[c.Callable[..., t.Any], None, None]:
         # TODO: test receivers_for(ANY)
         if not self.receivers:
             return
@@ -459,6 +483,7 @@ class Signal:
         self.receivers.clear()
         self._by_sender.clear()
         self._by_receiver.clear()
+        self._mapped_signals = ()
 
 
 class NamedSignal(Signal):
@@ -483,6 +508,10 @@ class NamedSignal(Signal):
 class Namespace(dict[str, NamedSignal]):
     """A dict mapping names to signals."""
 
+    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._name_mappings: dict[str, set[str]] = defaultdict(set)
+
     def signal(self, name: str, doc: str | None = None) -> NamedSignal:
         """Return the :class:`NamedSignal` for the given ``name``, creating it
         if required. Repeated calls with the same name return the same signal.
@@ -494,6 +523,123 @@ class Namespace(dict[str, NamedSignal]):
             self[name] = NamedSignal(name, doc)
 
         return self[name]
+
+    def map_name(self, alias: str, target: str) -> None:
+        """Map ``alias`` to ``target`` so sends through either name dispatch
+        to the receivers connected to both signals. Existing signal objects
+        keep their identity, and a receiver connected to both signals is only
+        called once for each send.
+        """
+        self.signal(alias)
+        self.signal(target)
+
+        if alias == target:
+            raise ValueError("A name cannot be mapped to itself.")
+
+        if target in self._name_mappings.get(alias, set()):
+            return
+
+        if self._creates_cycle(alias, target):
+            raise ValueError("Name mappings cannot form a cycle.")
+
+        self._name_mappings[alias].add(target)
+        self._refresh_mapped_signals({alias, target})
+
+    def unmap_name(self, alias: str, target: str | None = None) -> None:
+        """Remove a name mapping added with :meth:`map_name`. After removal,
+        the signals dispatch to their own receivers again. If ``target`` is
+        not given, remove every target mapped from ``alias``.
+        """
+        targets = self._name_mappings.get(alias)
+
+        if not targets:
+            return
+
+        affected = self._mapping_component(
+            alias, self._mapping_connections(self._name_mappings)
+        )
+
+        if target is None:
+            targets.clear()
+        elif target not in targets:
+            return
+        else:
+            targets.remove(target)
+
+        if not targets:
+            self._name_mappings.pop(alias, None)
+
+        self._refresh_mapped_signals(affected)
+
+    @contextmanager
+    def name_mapping(
+        self, alias: str, target: str
+    ) -> c.Generator[None, None, None]:
+        """Temporarily map ``alias`` to ``target``."""
+        self.map_name(alias, target)
+
+        try:
+            yield None
+        finally:
+            self.unmap_name(alias, target)
+
+    def _creates_cycle(self, alias: str, target: str) -> bool:
+        pending = [target]
+        seen: set[str] = set()
+
+        while pending:
+            current = pending.pop()
+
+            if current == alias:
+                return True
+
+            if current in seen:
+                continue
+
+            seen.add(current)
+            pending.extend(self._name_mappings.get(current, set()) - seen)
+
+        return False
+
+    def _refresh_mapped_signals(self, affected: set[str]) -> None:
+        connections = self._mapping_connections(self._name_mappings)
+
+        for name in affected:
+            component = self._mapping_component(name, connections)
+            mapped_names = sorted(component - {name})
+            self.signal(name)._mapped_signals = tuple(
+                self.signal(mapped_name) for mapped_name in mapped_names
+            )
+
+    @staticmethod
+    def _mapping_connections(
+        mappings: dict[str, set[str]]
+    ) -> dict[str, set[str]]:
+        connections: dict[str, set[str]] = defaultdict(set)
+
+        for alias, targets in mappings.items():
+            for target in targets:
+                connections[alias].add(target)
+                connections[target].add(alias)
+
+        return connections
+
+    @staticmethod
+    def _mapping_component(
+        start: str, connections: dict[str, set[str]]
+    ) -> set[str]:
+        component = {start}
+        pending = [start]
+
+        while pending:
+            current = pending.pop()
+
+            for connected in connections.get(current, set()):
+                if connected not in component:
+                    component.add(connected)
+                    pending.append(connected)
+
+        return component
 
 
 class _PNamespaceSignal(t.Protocol):

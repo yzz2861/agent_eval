@@ -3,6 +3,8 @@ Version 1.10.0
 
 Unreleased
 
+-   Add revocable ``Namespace`` name mappings so old and new signal names can
+    share subscriptions without duplicate delivery during migrations.
 
 Version 1.9.0
 -------------
