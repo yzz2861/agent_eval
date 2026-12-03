@@ -727,6 +727,36 @@ execution of the task:
 Task expiration
 ---------------
 
+Clock domains
+~~~~~~~~~~~~~
+
+A clock domain binds a task to an injectable simulated clock. Domain-aware
+tasks use that clock when resolving ``delay``, ``expires`` and retry times,
+while tasks without a clock domain continue using the default wall-clock.
+
+.. code-block:: python
+
+    from huey import MemoryHuey
+
+    huey = MemoryHuey(clock_domains={
+        'customer-a': customer_a_clock,
+        'customer-b': customer_b_clock,
+    })
+
+    @huey.task()
+    def send_invoice(customer_id):
+        ...
+
+    send_invoice.schedule(
+        args=(123,),
+        delay=3600,
+        clock_domain='customer-a')
+
+The domain is serialized with the task and used by both scheduled retries and
+the consumer's scheduler. When a domain-aware task is discarded because it has
+expired, its result is a :py:class:`TaskSkipped` value containing the reason
+and clock domain.
+
 Huey tasks can be configured with an expiration time. Setting an expiration
 time on tasks will prevent them being run after the given time has elapsed.
 Expiration times may be useful if your queue is busy and there may be a

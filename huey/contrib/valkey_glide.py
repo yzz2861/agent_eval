@@ -63,19 +63,23 @@ class ValkeyGlideStorage(RedisStorage):
     def dequeue(self):
         return self.conn.rpop(self.queue_key)
 
-    def add_to_schedule(self, data, ts):
+    def add_to_schedule(self, data, ts, clock_domain=None):
         data = base64.b64encode(data).decode('utf8')
-        self.conn.zadd(self.schedule_key, {data: self.convert_ts(ts)})
+        schedule_key = self._clock_schedule_key(clock_domain)
+        self.conn.zadd(schedule_key, {data: self.convert_ts(ts)})
 
-    def read_schedule(self, ts):
+    def read_schedule(self, ts, clock_domain=None):
         unix_ts = self.convert_ts(ts)
-        tasks = self.conn.invoke_script(self._pop, keys=[self.schedule_key],
-                                        args=[str(unix_ts)])
+        tasks = self.conn.invoke_script(
+            self._pop,
+            keys=[self._clock_schedule_key(clock_domain)],
+            args=[str(unix_ts)])
         return [] if tasks is None else [base64.b64decode(t) for t in tasks]
 
-    def scheduled_items(self, limit=None):
+    def scheduled_items(self, limit=None, clock_domain=None):
         stop = limit - 1 if limit else -1
-        tasks = self.conn.zrange(self.schedule_key, RangeByIndex(0, stop))
+        tasks = self.conn.zrange(
+            self._clock_schedule_key(clock_domain), RangeByIndex(0, stop))
         return [base64.b64decode(t) for t in tasks]
 
     def put_data(self, key, value, is_result=False):
@@ -111,8 +115,8 @@ class ValkeyGlideStorage(RedisStorage):
     def flush_queue(self):
         self.conn.delete([self.queue_key])
 
-    def flush_schedule(self):
-        self.conn.delete([self.schedule_key])
+    def flush_schedule(self, clock_domain=None):
+        self.conn.delete([self._clock_schedule_key(clock_domain)])
 
     def flush_results(self):
         self.conn.delete([self.result_key])

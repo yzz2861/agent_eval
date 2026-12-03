@@ -177,7 +177,7 @@ class Scheduler(BaseProcess):
             return
 
         try:
-            task_list = self.huey.read_schedule(now)
+            task_list = self.huey.read_all_schedules(now)
         except Exception:
             self._logger.exception('Error reading schedule.')
         else:

@@ -104,36 +104,44 @@ class BaseStorage(object):
         """
         raise NotImplementedError
 
-    def add_to_schedule(self, data, ts):
+    def add_to_schedule(self, data, ts, clock_domain=None):
         """
         Add the given task data to the schedule, to be executed at the given
         timestamp.
 
         :param bytes data: Task data.
         :param datetime ts: Timestamp at which task should be executed.
+        :param str clock_domain: optional partition for simulated-time tasks.
         :return: No return value.
         """
         raise NotImplementedError
 
-    def read_schedule(self, ts):
+    def read_schedule(self, ts, clock_domain=None):
         """
         Read all tasks from the schedule that should be executed at or before
         the given timestamp. Once read, the tasks are removed from the
         schedule.
 
         :param datetime ts: Timestamp
+        :param str clock_domain: optional partition for simulated-time tasks.
         :return: List containing task data for tasks which should be executed
                  at or before the given timestamp.
         """
         raise NotImplementedError
 
-    def schedule_size(self):
+    def schedule_size(self, clock_domain=None):
         """
         :return: The number of tasks currently in the schedule.
         """
         raise NotImplementedError
 
-    def scheduled_items(self, limit=None):
+    def total_schedule_size(self, clock_domains=()):
+        count = self.schedule_size()
+        for clock_domain in clock_domains:
+            count += self.schedule_size(clock_domain)
+        return count
+
+    def scheduled_items(self, limit=None, clock_domain=None):
         """
         Non-destructively read the given number of tasks from the schedule.
 
@@ -143,7 +151,7 @@ class BaseStorage(object):
         """
         raise NotImplementedError
 
-    def flush_schedule(self):
+    def flush_schedule(self, clock_domain=None):
         """
         Delete all scheduled tasks.
 
@@ -314,11 +322,12 @@ class BlackHoleStorage(BaseStorage):
     def queue_size(self): return 0
     def enqueued_items(self, limit=None): return []
     def flush_queue(self): pass
-    def add_to_schedule(self, data, ts): pass
-    def read_schedule(self, ts): return []
-    def schedule_size(self): return 0
-    def scheduled_items(self, limit=None): return []
-    def flush_schedule(self): pass
+    def add_to_schedule(self, data, ts, clock_domain=None): pass
+    def read_schedule(self, ts, clock_domain=None): return []
+    def schedule_size(self, clock_domain=None): return 0
+    def total_schedule_size(self, clock_domains=()): return 0
+    def scheduled_items(self, limit=None, clock_domain=None): return []
+    def flush_schedule(self, clock_domain=None): pass
     def put_data(self, key, value, is_result=False): pass
     def peek_data(self, key): return EmptyData
     def pop_data(self, key): return EmptyData
@@ -339,8 +348,14 @@ class MemoryStorage(BaseStorage):
         self._queue = []
         self._results = {}
         self._schedule = []
+        self._clock_domain_schedules = {}
         self._counters = {}
         self._lock = threading.RLock()
+
+    def _schedule_store(self, clock_domain=None):
+        if clock_domain is None:
+            return self._schedule
+        return self._clock_domain_schedules.setdefault(clock_domain, [])
 
     def enqueue(self, data, priority=None):
         with self._lock:
@@ -369,34 +384,52 @@ class MemoryStorage(BaseStorage):
     def flush_queue(self):
         self._queue = []
 
-    def add_to_schedule(self, data, ts):
+    def add_to_schedule(self, data, ts, clock_domain=None):
         with self._lock:
-            heapq.heappush(self._schedule, (ts, data))
+            heapq.heappush(self._schedule_store(clock_domain), (ts, data))
 
-    def read_schedule(self, ts):
+    def read_schedule(self, ts, clock_domain=None):
         with self._lock:
+            schedule = self._schedule_store(clock_domain)
             accum = []
-            while self._schedule:
-                sts, data = heapq.heappop(self._schedule)
+            while schedule:
+                sts, data = heapq.heappop(schedule)
                 if sts <= ts:
                     accum.append(data)
                 else:
-                    heapq.heappush(self._schedule, (sts, data))
+                    heapq.heappush(schedule, (sts, data))
                     break
 
         return accum
 
-    def schedule_size(self):
-        return len(self._schedule)
+    def schedule_size(self, clock_domain=None):
+        with self._lock:
+            if clock_domain is not None:
+                return len(self._schedule_store(clock_domain))
+            return len(self._schedule)
 
-    def scheduled_items(self, limit=None):
-        items = [data for _, data in sorted(self._schedule)]
+    def total_schedule_size(self, clock_domains=()):
+        with self._lock:
+            if clock_domains:
+                return super().total_schedule_size(clock_domains)
+            return len(self._schedule) + sum(
+                len(schedule) for schedule in
+                self._clock_domain_schedules.values())
+
+    def scheduled_items(self, limit=None, clock_domain=None):
+        items = [data for _, data in sorted(
+            self._schedule_store(clock_domain))]
         if limit:
             items = items[:limit]
         return items
 
-    def flush_schedule(self):
-        self._schedule = []
+    def flush_schedule(self, clock_domain=None):
+        with self._lock:
+            if clock_domain is None:
+                self._schedule = []
+                self._clock_domain_schedules = {}
+            else:
+                self._clock_domain_schedules.pop(clock_domain, None)
 
     def put_data(self, key, value, is_result=False):
         self._results[key] = value
@@ -519,6 +552,12 @@ class RedisStorage(BaseStorage):
     def clean_name(self, name):
         return re.sub('[^A-Za-z0-9_]', '', name)
 
+    def _clock_schedule_key(self, clock_domain):
+        if clock_domain is None:
+            return self.schedule_key
+        token = hashlib.sha256(clock_domain.encode('utf-8')).hexdigest()
+        return '%s:clock:%s' % (self.schedule_key, token)
+
     def convert_ts(self, ts):
         return time.mktime(ts.timetuple()) + (ts.microsecond * 1e-6)
 
@@ -552,25 +591,35 @@ class RedisStorage(BaseStorage):
     def flush_queue(self):
         self.conn.delete(self.queue_key)
 
-    def add_to_schedule(self, data, ts):
-        self.conn.zadd(self.schedule_key, {data: self.convert_ts(ts)})
+    def add_to_schedule(self, data, ts, clock_domain=None):
+        schedule_key = self._clock_schedule_key(clock_domain)
+        self.conn.zadd(schedule_key, {data: self.convert_ts(ts)})
 
-    def read_schedule(self, ts):
+    def read_schedule(self, ts, clock_domain=None):
         unix_ts = self.convert_ts(ts)
+        schedule_key = self._clock_schedule_key(clock_domain)
         # invoke the redis lua script that will atomically pop off
         # all the tasks older than the given timestamp
-        tasks = self._pop(keys=[self.schedule_key], args=[unix_ts])
+        tasks = self._pop(keys=[schedule_key], args=[unix_ts])
         return [] if tasks is None else tasks
 
-    def schedule_size(self):
-        return self.conn.zcard(self.schedule_key)
+    def schedule_size(self, clock_domain=None):
+        return self.conn.zcard(self._clock_schedule_key(clock_domain))
 
-    def scheduled_items(self, limit=None):
+    def total_schedule_size(self, clock_domains=()):
+        count = self.schedule_size()
+        for clock_domain in clock_domains:
+            count += self.schedule_size(clock_domain)
+        return count
+
+    def scheduled_items(self, limit=None, clock_domain=None):
         stop = limit - 1 if limit else -1
-        return self.conn.zrange(self.schedule_key, 0, stop, withscores=False)
+        return self.conn.zrange(
+            self._clock_schedule_key(clock_domain), 0, stop,
+            withscores=False)
 
-    def flush_schedule(self):
-        self.conn.delete(self.schedule_key)
+    def flush_schedule(self, clock_domain=None):
+        self.conn.delete(self._clock_schedule_key(clock_domain))
 
     def _notify(self, key):
         if isinstance(key, bytes):
@@ -847,6 +896,12 @@ class BaseSqlStorage(BaseStorage):
             if results:
                 return curs.fetchall()
 
+    def schedule_queue(self, clock_domain=None):
+        if clock_domain is None:
+            return self.name
+        token = hashlib.sha256(clock_domain.encode('utf-8')).hexdigest()
+        return '%s:clock:%s' % (self.name, token)
+
 
 class SqliteStorage(BaseSqlStorage):
     begin_sql = 'begin exclusive'
@@ -965,14 +1020,15 @@ class SqliteStorage(BaseSqlStorage):
     def flush_queue(self):
         self.sql('delete from task where queue=?', (self.name,), commit=True)
 
-    def add_to_schedule(self, data, ts):
-        params = (self.name, self.to_blob(data), ts.timestamp())
+    def add_to_schedule(self, data, ts, clock_domain=None):
+        params = (self.schedule_queue(clock_domain),
+                  self.to_blob(data), ts.timestamp())
         self.sql('insert into schedule (queue, data, timestamp) '
                  'values (?, ?, ?)', params, commit=True)
 
-    def read_schedule(self, ts):
+    def read_schedule(self, ts, clock_domain=None):
         with self.db(commit=True) as curs:
-            params = (self.name, ts.timestamp())
+            params = (self.schedule_queue(clock_domain), ts.timestamp())
             curs.execute('select id, data from schedule where '
                          'queue = ? and timestamp <= ? order by timestamp, id',
                          params)
@@ -986,21 +1042,23 @@ class SqliteStorage(BaseSqlStorage):
                              ','.join('?' * len(chunk)), chunk)
             return data
 
-    def schedule_size(self):
+    def schedule_size(self, clock_domain=None):
         return self.sql('select count(id) from schedule where queue=?',
-                        (self.name,), results=True)[0][0]
+                        (self.schedule_queue(clock_domain),),
+                        results=True)[0][0]
 
-    def scheduled_items(self, limit=None):
+    def scheduled_items(self, limit=None, clock_domain=None):
         sql = 'select data from schedule where queue=? order by timestamp'
-        params = (self.name,)
+        params = (self.schedule_queue(clock_domain),)
         if limit is not None:
             sql += ' limit ?'
-            params = (self.name, limit)
+            params = (self.schedule_queue(clock_domain), limit)
 
         return [i for i, in self.sql(sql, params, results=True)]
 
-    def flush_schedule(self):
-        self.sql('delete from schedule where queue = ?', (self.name,), True)
+    def flush_schedule(self, clock_domain=None):
+        self.sql('delete from schedule where queue = ?',
+                 (self.schedule_queue(clock_domain),), True)
 
     def put_data(self, key, value, is_result=False):
         self.sql('insert or replace into kv (queue, key, value) '
@@ -1266,40 +1324,42 @@ class PostgresStorage(BaseSqlStorage):
         self.sql('delete from {} where queue = %s'.format(self.table_task),
                  (self.name,))
 
-    def add_to_schedule(self, data, ts):
+    def add_to_schedule(self, data, ts, clock_domain=None):
         self.sql('insert into {} (queue, data, timestamp) '
                  'values (%s, %s, %s)'.format(self.table_schedule),
-                 (self.name, data, ts.timestamp()))
+                 (self.schedule_queue(clock_domain), data, ts.timestamp()))
 
-    def read_schedule(self, ts):
+    def read_schedule(self, ts, clock_domain=None):
         with self.db() as curs:
             curs.execute('delete from {t} where id in ('
                          'select id from {t} where queue = %s and '
                          'timestamp <= %s for update skip locked) '
                          'returning timestamp, id, data'.format(
                              t=self.table_schedule),
-                         (self.name, ts.timestamp()))
+                         (self.schedule_queue(clock_domain),
+                          ts.timestamp()))
             rows = curs.fetchall()
         return [bytes(data) for _, _, data in
                 sorted(rows, key=lambda row: row[:2])]
 
-    def schedule_size(self):
+    def schedule_size(self, clock_domain=None):
         return self.sql('select count(*) from {} where queue = %s'.format(
-            self.table_schedule), (self.name,), results=True)[0][0]
+            self.table_schedule),
+            (self.schedule_queue(clock_domain),), results=True)[0][0]
 
-    def scheduled_items(self, limit=None):
+    def scheduled_items(self, limit=None, clock_domain=None):
         sql = ('select data from {} where queue = %s '
                'order by timestamp'.format(self.table_schedule))
-        params = (self.name,)
+        params = (self.schedule_queue(clock_domain),)
         if limit is not None:
             sql += ' limit %s'
-            params = (self.name, limit)
+            params = (self.schedule_queue(clock_domain), limit)
 
         return [bytes(i) for i, in self.sql(sql, params, results=True)]
 
-    def flush_schedule(self):
+    def flush_schedule(self, clock_domain=None):
         self.sql('delete from {} where queue = %s'.format(
-            self.table_schedule), (self.name,))
+            self.table_schedule), (self.schedule_queue(clock_domain),))
 
     def _key(self, key):
         return key.decode('utf-8') if isinstance(key, bytes) else key
@@ -1477,13 +1537,20 @@ class FileStorage(BaseStorage):
         ts = time.mktime(ts.timetuple()) + (ts.microsecond * 1e-6)
         return '%012x' % int(ts * 1000)
 
-    def add_to_schedule(self, data, ts):
+    def _clock_schedule_path(self, clock_domain):
+        if clock_domain is None:
+            return self.schedule_path
+        token = hashlib.sha256(clock_domain.encode('utf-8')).hexdigest()
+        return os.path.join(self.schedule_path, 'clock-%s' % token)
+
+    def add_to_schedule(self, data, ts, clock_domain=None):
+        schedule_path = self._clock_schedule_path(clock_domain)
         with self.lock:
-            if not os.path.exists(self.schedule_path):
-                os.makedirs(self.schedule_path)
+            if not os.path.exists(schedule_path):
+                os.makedirs(schedule_path)
 
             ts_prefix = self._timestamp_to_prefix(ts)
-            base = filename = os.path.join(self.schedule_path, ts_prefix)
+            base = filename = os.path.join(schedule_path, ts_prefix)
             conflict = 0
             while os.path.exists(filename):
                 conflict += 1
@@ -1492,14 +1559,15 @@ class FileStorage(BaseStorage):
             with open(filename, 'wb') as fh:
                 fh.write(data)
 
-    def read_schedule(self, ts):
+    def read_schedule(self, ts, clock_domain=None):
+        schedule_path = self._clock_schedule_path(clock_domain)
         with self.lock:
             prefix = self._timestamp_to_prefix(ts)
             accum = []
-            for basename in self._get_sorted_filenames(self.schedule_path):
+            for basename in self._get_sorted_filenames(schedule_path):
                 if basename[:12] > prefix:
                     break
-                filename = os.path.join(self.schedule_path, basename)
+                filename = os.path.join(schedule_path, basename)
                 new_filename = filename + '.tmp'
                 os.rename(filename, new_filename)
                 accum.append(new_filename)
@@ -1512,19 +1580,41 @@ class FileStorage(BaseStorage):
 
         return tasks
 
-    def schedule_size(self):
-        return len(self._get_sorted_filenames(self.schedule_path))
+    def schedule_size(self, clock_domain=None):
+        schedule_path = self._clock_schedule_path(clock_domain)
+        if clock_domain is None:
+            count = super().total_schedule_size(
+                tuple(self._clock_domain_names()))
+            if not os.path.exists(schedule_path):
+                return count
+            return count
+        return len(self._get_sorted_filenames(schedule_path))
 
-    def scheduled_items(self, limit=None):
-        filenames = self._get_sorted_filenames(self.schedule_path)[:limit]
+    def _clock_domain_names(self):
+        if not os.path.exists(self.schedule_path):
+            return ()
+        return (name[len('clock-'):] for name in os.listdir(
+            self.schedule_path) if name.startswith('clock-'))
+
+    def total_schedule_size(self, clock_domains=()):
+        return super().total_schedule_size(tuple(clock_domains))
+
+    def scheduled_items(self, limit=None, clock_domain=None):
+        schedule_path = self._clock_schedule_path(clock_domain)
+        if clock_domain is None:
+            filenames = [name for name in
+                         self._get_sorted_filenames(schedule_path)
+                         if not name.startswith('clock-')][:limit]
+        else:
+            filenames = self._get_sorted_filenames(schedule_path)[:limit]
         accum = []
         for filename in filenames:
-            with open(os.path.join(self.schedule_path, filename), 'rb') as fh:
+            with open(os.path.join(schedule_path, filename), 'rb') as fh:
                 accum.append(fh.read())
         return accum
 
-    def flush_schedule(self):
-        self._flush_dir(self.schedule_path)
+    def flush_schedule(self, clock_domain=None):
+        self._flush_dir(self._clock_schedule_path(clock_domain))
 
     def path_for_key(self, key):
         if isinstance(key, str):

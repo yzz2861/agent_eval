@@ -40,6 +40,7 @@ from huey.storage import SqliteStorage
 from huey.utils import ChordConfig
 from huey.utils import Error
 from huey.utils import SKIPPED
+from huey.utils import TaskSkipped
 from huey.utils import noop_context
 from huey.utils import normalize_expire_time
 from huey.utils import normalize_time
@@ -49,6 +50,26 @@ from huey.utils import utcnow
 logger = logging.getLogger('huey')
 _sentinel = object()
 
+
+class ClockDomain(object):
+    def __init__(self, name, clock=None):
+        if not isinstance(name, str) or not name:
+            raise ValueError('clock domain name must be a non-empty string')
+        self.name = name
+        if clock is None:
+            clock = utcnow
+        elif not callable(clock):
+            timestamp = clock
+            clock = lambda: timestamp
+        self.clock = clock
+
+    def now(self, utc=True):
+        timestamp = self.clock()
+        if utc and not isinstance(timestamp, datetime.datetime):
+            raise ConfigurationError(
+                'clock domain "%s" must return a datetime instance.' %
+                self.name)
+        return timestamp
 
 class Huey(object):
     """
@@ -74,6 +95,8 @@ class Huey(object):
         storage backend when immediate-mode is enabled.
     :param storage_kwargs: arbitrary keyword arguments that will be passed to
         the storage backend for additional configuration.
+    :param dict clock_domains: mapping of domain names to zero-argument
+        callables returning the simulated current datetime.
 
     Example usage::
 
@@ -95,7 +118,8 @@ class Huey(object):
     def __init__(self, name='huey', results=True, store_none=False, utc=True,
                  immediate=False, serializer=None, compression=False,
                  use_zlib=False, immediate_use_memory=True, storage_class=None,
-                 store_intermediate_errors=True, **storage_kwargs):
+                 store_intermediate_errors=True, clock_domains=None,
+                 **storage_kwargs):
 
         self.name = name
         self.results = results
@@ -110,6 +134,10 @@ class Huey(object):
 
         # Initialize storage.
         self.storage_kwargs = storage_kwargs
+        self.clock_domains = {}
+        if clock_domains:
+            for domain_name, clock in clock_domains.items():
+                self.register_clock_domain(domain_name, clock)
         if storage_class is not None:
             self.storage_class = storage_class
         self.storage = self.create_storage()
@@ -152,6 +180,44 @@ class Huey(object):
             Storage = self.storage_class
         return Storage(self.name, **kwargs)
 
+    def register_clock_domain(self, name, clock=None):
+        if not isinstance(name, str) or not name:
+            raise ValueError('clock domain name must be a non-empty string')
+        domain = clock if isinstance(clock, ClockDomain) else ClockDomain(
+            name, clock)
+        if domain.name != name:
+            raise ValueError('clock domain name mismatch')
+        self.clock_domains[name] = domain
+        return domain
+
+    def get_clock_domain(self, name):
+        if name is None:
+            return None
+        try:
+            return self.clock_domains[name]
+        except KeyError:
+            raise ConfigurationError('unknown clock domain "%s"' % name)
+
+    def clock_domain_now(self, name, timestamp=None):
+        if timestamp is not None:
+            return timestamp
+        domain = self.get_clock_domain(name)
+        return domain.now(self.utc)
+
+    def normalize_time(self, eta=None, delay=None, clock_domain=None,
+                       timestamp=None):
+        now = None
+        if clock_domain is not None:
+            now = self.clock_domain_now(clock_domain, timestamp)
+        return normalize_time(eta, delay, self.utc, now=now)
+
+    def normalize_expire_time(self, expires, clock_domain=None,
+                              timestamp=None):
+        now = None
+        if clock_domain is not None:
+            now = self.clock_domain_now(clock_domain, timestamp)
+        return normalize_expire_time(expires, self.utc, now=now)
+
     @property
     def immediate(self):
         return self._immediate
@@ -169,7 +235,8 @@ class Huey(object):
         return Consumer(self, **options)
 
     def task(self, retries=0, retry_delay=0, retry_backoff=0, priority=None,
-             context=False, name=None, expires=None, timeout=None, **kwargs):
+             context=False, name=None, expires=None, timeout=None,
+             clock_domain=None, **kwargs):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             return TaskWrapper(
@@ -183,12 +250,14 @@ class Huey(object):
                 default_priority=priority,
                 default_expires=expires,
                 default_timeout=timeout,
+                default_clock_domain=clock_domain,
                 **kwargs)
         return decorator
 
     def periodic_task(self, validate_datetime, retries=0, retry_delay=0,
                       retry_backoff=0, priority=None, context=False, name=None,
-                      expires=None, timeout=None, **kwargs):
+                      expires=None, timeout=None, clock_domain=None,
+                      **kwargs):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             def method_validate(self, timestamp):
@@ -205,6 +274,7 @@ class Huey(object):
                 default_priority=priority,
                 default_expires=expires,
                 default_timeout=timeout,
+                default_clock_domain=clock_domain,
                 validate_datetime=method_validate,
                 task_base=PeriodicTask,
                 **kwargs)
@@ -308,8 +378,35 @@ class Huey(object):
             return self._enqueue_chord(task)
 
         # Resolve the expiration time when the task is enqueued.
+        if task.clock_domain is not None:
+            pipeline = task
+            while pipeline is not None:
+                if pipeline.clock_domain is None:
+                    pipeline.clock_domain = task.clock_domain
+                    if pipeline.eta is not None:
+                        delay = getattr(pipeline, 'delay', None)
+                        if delay is not None:
+                            pipeline.eta = self.normalize_time(
+                                delay=delay,
+                                clock_domain=pipeline.clock_domain)
+                pipeline = pipeline.on_complete
+            pipeline = task.on_error
+            while pipeline is not None:
+                if pipeline.clock_domain is None:
+                    pipeline.clock_domain = task.clock_domain
+                    if pipeline.eta is not None:
+                        delay = getattr(pipeline, 'delay', None)
+                        if delay is not None:
+                            pipeline.eta = self.normalize_time(
+                                delay=delay,
+                                clock_domain=pipeline.clock_domain)
+                pipeline = pipeline.on_error
+
         if task.expires:
-            task.resolve_expires(self.utc)
+            task.resolve_expires(
+                self.utc,
+                now=self.clock_domain_now(task.clock_domain) if
+                task.clock_domain else None)
 
         self._emit(S.SIGNAL_ENQUEUED, task)
 
@@ -406,13 +503,15 @@ class Huey(object):
 
         return self._timeout_handler(task.timeout)
 
-    def _get_timestamp(self):
+    def _get_timestamp(self, clock_domain=None):
+        if clock_domain is not None:
+            return self.get_clock_domain(clock_domain).now(self.utc)
         return (utcnow() if self.utc else
                 datetime.datetime.now())
 
     def execute(self, task, timestamp=None):
         if timestamp is None:
-            timestamp = self._get_timestamp()
+            timestamp = self._get_timestamp(task.clock_domain)
 
         if not self.ready_to_run(task, timestamp):
             self.add_schedule(task)
@@ -423,7 +522,15 @@ class Huey(object):
         elif task.expires_resolved and task.expires_resolved < timestamp:
             logger.info('Task %s expired, not executing.', task)
             self._emit(S.SIGNAL_EXPIRED, task)
-            self._abort_chord_member(task, SKIPPED)
+            if task.clock_domain is not None and self.results and \
+                    not isinstance(task, PeriodicTask):
+                skipped = TaskSkipped(
+                    reason='task expired',
+                    clock_domain=task.clock_domain)
+                self.put_result(task.id, skipped)
+                self._abort_chord_member(task, skipped)
+            else:
+                self._abort_chord_member(task, SKIPPED)
         else:
             logger.info('Executing %s', task)
             self._emit(S.SIGNAL_EXECUTING, task)
@@ -465,7 +572,10 @@ class Huey(object):
             if exc.retry or task.retries:
                 logger.info('Task %s rate-limited on "%s", retrying in %s',
                             task.id, exc.key, delay)
-                retry_eta = normalize_time(None, delay, self.utc)
+                retry_eta = self.normalize_time(
+                    delay=delay,
+                    clock_domain=task.clock_domain,
+                    timestamp=timestamp)
                 if exc.retry:
                     task.retries += 1
             else:
@@ -480,7 +590,11 @@ class Huey(object):
             logger.info('Task %s raised RetryTask, retrying.', task.id)
             task.retries += 1
             if exc.eta or exc.delay is not None:
-                retry_eta = normalize_time(exc.eta, exc.delay, self.utc)
+                retry_eta = self.normalize_time(
+                    exc.eta,
+                    exc.delay,
+                    clock_domain=task.clock_domain,
+                    timestamp=timestamp)
             exception = exc
         except CancelExecution as exc:
             if exc.retry or (exc.retry is None and task.retries):
@@ -539,7 +653,7 @@ class Huey(object):
                 self._abort_chord_member(task, error)
             else:
                 self._emit(S.SIGNAL_RETRYING, task)
-                self._requeue_task(task, self._get_timestamp(), retry_eta)
+                self._requeue_task(task, timestamp, retry_eta)
 
         return task_value
 
@@ -577,7 +691,10 @@ class Huey(object):
             self.add_schedule(task)
         elif task.retry_delay:
             delay = datetime.timedelta(seconds=task.retry_delay)
-            task.eta = timestamp + delay
+            task.eta = self.normalize_time(
+                delay=delay,
+                clock_domain=task.clock_domain,
+                timestamp=timestamp)
             if task.retry_backoff:
                 task.retry_delay *= task.retry_backoff
             self.add_schedule(task)
@@ -698,14 +815,24 @@ class Huey(object):
     def add_schedule(self, task):
         data = self.serialize_task(task)
         eta = task.eta or datetime.datetime.fromtimestamp(0)
-        self.storage.add_to_schedule(data, eta)
+        self.storage.add_to_schedule(data, eta, task.clock_domain)
         logger.info('Added task %s to schedule, eta %s', task.id, eta)
         self._emit(S.SIGNAL_SCHEDULED, task)
 
-    def read_schedule(self, timestamp=None):
+    def read_schedule(self, timestamp=None, clock_domain=None):
         if timestamp is None:
-            timestamp = self._get_timestamp()
-        return self._deserialize_all(self.storage.read_schedule(timestamp))
+            timestamp = self._get_timestamp(clock_domain)
+        messages = self.storage.read_schedule(timestamp, clock_domain)
+        return self._deserialize_all(messages)
+
+    def read_all_schedules(self, timestamp=None):
+        tasks = self.read_schedule(timestamp)
+        for clock_domain in self.clock_domains:
+            domain_timestamp = self._get_timestamp(clock_domain)
+            if timestamp is not None and timestamp < domain_timestamp:
+                domain_timestamp = timestamp
+            tasks.extend(self.read_schedule(domain_timestamp, clock_domain))
+        return tasks
 
     def _deserialize_all(self, messages):
         accum = []
@@ -724,7 +851,7 @@ class Huey(object):
 
     def ready_to_run(self, task, timestamp=None):
         if timestamp is None:
-            timestamp = self._get_timestamp()
+            timestamp = self._get_timestamp(task.clock_domain)
         return task.eta is None or task.eta <= timestamp
 
     def pending(self, limit=None):
@@ -734,10 +861,14 @@ class Huey(object):
         return self.storage.queue_size()
 
     def scheduled(self, limit=None):
-        return self._deserialize_all(self.storage.scheduled_items(limit))
+        tasks = self._deserialize_all(self.storage.scheduled_items(limit))
+        for clock_domain in self.clock_domains:
+            tasks.extend(self._deserialize_all(
+                self.storage.scheduled_items(limit, clock_domain)))
+        return tasks
 
     def scheduled_count(self):
-        return self.storage.schedule_size()
+        return self.storage.total_schedule_size(self.clock_domains)
 
     def all_results(self):
         return self.storage.result_items()
@@ -753,6 +884,11 @@ class Huey(object):
 
     def flush(self):
         self.storage.flush_all()
+
+    def flush_schedule(self):
+        self.storage.flush_schedule()
+        for clock_domain in self.clock_domains:
+            self.storage.flush_schedule(clock_domain)
 
     def lock_task(self, lock_name, ttl=None):
         return TaskLock(self, lock_name, ttl)
@@ -799,11 +935,13 @@ class Task(object):
     default_retry_delay = 0
     default_retry_backoff = 0
     default_timeout = None
+    default_clock_domain = None
 
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
                  on_complete=None, on_error=None, expires_resolved=None,
-                 timeout=None, chord_config=None, retry_backoff=None):
+                 timeout=None, chord_config=None, retry_backoff=None,
+                 clock_domain=None, delay=None):
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
@@ -821,6 +959,8 @@ class Task(object):
         self.expires_resolved = expires_resolved
         self.timeout = timeout if timeout is not None else self.default_timeout
         self.chord_config = chord_config
+        self.clock_domain = clock_domain
+        self.delay = delay
         self._deadline = None
 
         self.on_complete = on_complete
@@ -859,9 +999,10 @@ class Task(object):
     def create_id(self):
         return str(uuid.uuid4())
 
-    def resolve_expires(self, utc=True):
+    def resolve_expires(self, utc=True, now=None):
         if self.expires:
-            self.expires_resolved = normalize_expire_time(self.expires, utc)
+            self.expires_resolved = normalize_expire_time(
+                self.expires, utc, now=now)
         return self.expires_resolved
 
     @property
@@ -917,6 +1058,7 @@ class Task(object):
         return (
             self.id == rhs.id and
             self.eta == rhs.eta and
+            self.clock_domain == rhs.clock_domain and
             type(self) == type(rhs))
 
 
@@ -998,7 +1140,8 @@ class TaskWrapper(object):
 
     def schedule(self, args=None, kwargs=None, eta=None, delay=None,
                  priority=None, retries=None, retry_delay=None,
-                 retry_backoff=None, expires=None, timeout=None, id=None):
+                 retry_backoff=None, expires=None, timeout=None, id=None,
+                 clock_domain=_sentinel):
         if eta is None and delay is None:
             if isinstance(args, (int, float)):
                 delay = args
@@ -1013,7 +1156,10 @@ class TaskWrapper(object):
         if kwargs is not None and not isinstance(kwargs, dict):
             raise ValueError('schedule() kwargs argument must be a dict.')
 
-        eta = normalize_time(eta, delay, self.huey.utc)
+        if clock_domain is _sentinel:
+            clock_domain = self.task_class.default_clock_domain
+        eta = self.huey.normalize_time(
+            eta, delay, clock_domain=clock_domain)
         task = self.task_class(
             args or (),
             kwargs or {},
@@ -1024,7 +1170,9 @@ class TaskWrapper(object):
             retry_backoff=retry_backoff,
             priority=priority,
             expires=expires,
-            timeout=timeout)
+            timeout=timeout,
+            clock_domain=clock_domain,
+            delay=delay)
         return self.huey.enqueue(task)
 
     def _apply(self, it):
@@ -1044,10 +1192,16 @@ class TaskWrapper(object):
     def s(self, *args, **kwargs):
         eta = kwargs.pop('eta', None)
         delay = kwargs.pop('delay', None)
+        clock_domain = kwargs.pop('clock_domain', _sentinel)
         if delay is not None and isinstance(delay, datetime.timedelta):
             delay = delay.total_seconds()
         if eta is not None or delay is not None:
-            eta = normalize_time(eta, delay, self.huey.utc)
+            if clock_domain is _sentinel:
+                clock_domain = self.task_class.default_clock_domain
+            eta = self.huey.normalize_time(
+                eta, delay, clock_domain=clock_domain)
+        elif clock_domain is _sentinel:
+            clock_domain = self.task_class.default_clock_domain
 
         return self.task_class(args, kwargs,
                                id=kwargs.pop('id', None),
@@ -1057,7 +1211,9 @@ class TaskWrapper(object):
                                retry_backoff=kwargs.pop('retry_backoff', None),
                                priority=kwargs.pop('priority', None),
                                expires=kwargs.pop('expires', None),
-                               timeout=kwargs.pop('timeout', None))
+                               timeout=kwargs.pop('timeout', None),
+                               clock_domain=clock_domain,
+                               delay=delay)
 
 
 class TaskLock(object):
@@ -1279,7 +1435,8 @@ class Result(object):
         # and execution_time.
         self.revoke()
         if eta is not None or delay is not None:
-            eta = normalize_time(eta, delay, self.huey.utc)
+            eta = self.huey.normalize_time(
+                eta, delay, clock_domain=self.task.clock_domain)
         if preserve_pipeline:
             on_complete = self.task.on_complete
             on_error = self.task.on_error
@@ -1298,7 +1455,8 @@ class Result(object):
             timeout=self.task.timeout,
             chord_config=self.task.chord_config,
             on_complete=on_complete,
-            on_error=on_error)
+            on_error=on_error,
+            clock_domain=self.task.clock_domain)
         return self.huey.enqueue(task)
 
     def reset(self):

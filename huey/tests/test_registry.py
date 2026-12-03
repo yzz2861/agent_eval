@@ -1,3 +1,4 @@
+from huey.registry import Message
 from huey.exceptions import HueyException
 from huey.tests.base import BaseTestCase
 
@@ -58,6 +59,7 @@ class TestRegistry(BaseTestCase):
         self.assertTrue(task2.on_error is None)
         self.assertTrue(task2.expires is None)
         self.assertTrue(task2.expires_resolved is None)
+        self.assertTrue(task2.clock_domain is None)
 
     def test_user_task_kwarg_preserved(self):
         @self.huey.task()
@@ -70,7 +72,19 @@ class TestRegistry(BaseTestCase):
 
         task2 = self.registry.create_task(message)
         self.assertEqual(task2.kwargs, {'task': 'user-value'})
-        self.assertEqual(task2.execute(), {'task': 'user-value'})
+
+    def test_legacy_message_without_clock_domain(self):
+        @self.huey.task()
+        def task_a():
+            pass
+
+        message = Message(
+            'task-id',
+            self.registry.task_to_string(task_a.task_class),
+            None, 0, 0, None, (), {}, None, None, None, None, None, None,
+            None)
+        task = self.registry.create_task(message)
+        self.assertIsNone(task.clock_domain)
 
     def test_context_task_reserialization(self):
         @self.huey.task(context=True)

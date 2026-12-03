@@ -1,5 +1,6 @@
 from functools import partial
 import operator
+import hashlib
 
 from peewee import *
 from playhouse.db_url import connect as db_url_connect
@@ -129,6 +130,12 @@ class SqlStorage(BaseStorage):
             self.database.close()
             self.database.connect()
 
+    def schedule_queue(self, clock_domain=None):
+        if clock_domain is None:
+            return self.name
+        token = hashlib.sha256(clock_domain.encode('utf-8')).hexdigest()
+        return '%s:clock:%s' % (self.name, token)
+
     def enqueue(self, data, priority=None):
         self.check_conn()
         self.Task.create(queue=self.name, data=data, priority=priority or 0)
@@ -164,14 +171,17 @@ class SqlStorage(BaseStorage):
     def flush_queue(self):
         self.Task.delete().where(self.Task.queue == self.name).execute()
 
-    def add_to_schedule(self, data, timestamp):
+    def add_to_schedule(self, data, timestamp, clock_domain=None):
         self.check_conn()
-        self.Schedule.create(queue=self.name, data=data, timestamp=timestamp)
+        self.Schedule.create(queue=self.schedule_queue(clock_domain),
+                            data=data, timestamp=timestamp)
 
-    def read_schedule(self, timestamp):
+    def read_schedule(self, timestamp, clock_domain=None):
         self.check_conn()
         query = (self.schedule(self.Schedule.id, self.Schedule.data)
-                 .where(self.Schedule.timestamp <= timestamp)
+                 .where((self.Schedule.queue ==
+                         self.schedule_queue(clock_domain)) &
+                        (self.Schedule.timestamp <= timestamp))
                  .order_by(self.Schedule.timestamp, self.Schedule.id)
                  .tuples())
         if self.for_update:
@@ -191,21 +201,24 @@ class SqlStorage(BaseStorage):
 
             return list(data)
 
-    def schedule_size(self):
-        return self.schedule().count()
+    def schedule_size(self, clock_domain=None):
+        return self.schedule().where(
+            self.Schedule.queue == self.schedule_queue(clock_domain)).count()
 
-    def scheduled_items(self, limit=None):
+    def scheduled_items(self, limit=None, clock_domain=None):
         tasks = (self.schedule(self.Schedule.data)
+                 .where(self.Schedule.queue ==
+                         self.schedule_queue(clock_domain))
                  .order_by(self.Schedule.timestamp)
                  .tuples())
         if limit:
             tasks = tasks.limit(limit)
         return list(map(operator.itemgetter(0), tasks))
 
-    def flush_schedule(self):
+    def flush_schedule(self, clock_domain=None):
         (self.Schedule
          .delete()
-         .where(self.Schedule.queue == self.name)
+         .where(self.Schedule.queue == self.schedule_queue(clock_domain))
          .execute())
 
     def put_data(self, key, value, is_result=False):

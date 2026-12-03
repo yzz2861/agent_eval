@@ -27,6 +27,7 @@ from huey.serializer import SignedSerializer
 from huey.tests.base import BaseTestCase
 from huey.utils import Error
 from huey.utils import SKIPPED
+from huey.utils import TaskSkipped
 
 
 class TestError(Exception):
@@ -49,6 +50,157 @@ class TestQueue(BaseTestCase):
     def setUp(self):
         super(TestQueue, self).setUp()
         ExcCounter.counter = 0
+
+    def test_clock_domain_delay_expires_retry(self):
+        base = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        clock_values = {
+            'future': base + datetime.timedelta(days=1),
+            'past': base - datetime.timedelta(days=1),
+        }
+        huey = MemoryHuey(utc=False, clock_domains={
+            name: (lambda name=name: clock_values[name])
+            for name in clock_values
+        })
+
+        @huey.task(retries=1, retry_delay=30, expires=60)
+        def task_a(address):
+            return address
+
+        future_result = task_a.schedule(
+            ('customer-1',), delay=60, clock_domain='future')
+        past_result = task_a.schedule(
+            ('customer-1',), delay=60, clock_domain='past')
+
+        future_task = huey.dequeue()
+        past_task = huey.dequeue()
+        self.assertEqual(future_task.clock_domain, 'future')
+        self.assertEqual(past_task.clock_domain, 'past')
+
+        huey.execute(future_task)
+        huey.execute(past_task)
+        self.assertEqual(huey.scheduled_count(), 2)
+        self.assertEqual(len(huey.read_schedule(base, 'future')), 0)
+        past_scheduled = huey.read_schedule(base, 'past')
+        self.assertEqual(len(past_scheduled), 1)
+        self.assertEqual(past_scheduled[0].id, past_task.id)
+
+        huey.enqueue(past_scheduled[0])
+        expired = huey.dequeue()
+        self.assertIsNone(huey.execute(expired, base))
+        skipped = past_result.get()
+        self.assertEqual(skipped, TaskSkipped(
+            reason='task expired', clock_domain='past'))
+        self.assertIsNone(future_result.get())
+
+        clock_values['future'] = base + datetime.timedelta(
+            days=1, minutes=2)
+        future_scheduled = huey.read_schedule(
+            clock_values['future'], 'future')
+        self.assertEqual(len(future_scheduled), 1)
+        huey.enqueue(future_scheduled[0])
+        self.assertEqual(huey.execute(huey.dequeue()), 'customer-1')
+        self.assertEqual(future_result.get(), 'customer-1')
+
+    def test_clock_domain_retry_uses_domain_time(self):
+        base = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        clock_values = [base]
+        huey = MemoryHuey(utc=False, clock_domains={
+            'simulated': lambda: clock_values[-1]
+        })
+
+        @huey.task(retries=1, retry_delay=60, clock_domain='simulated')
+        def task_a():
+            raise TestError('try again')
+
+        result = task_a()
+        task = huey.dequeue()
+        huey.execute(task)
+        retry, = huey.scheduled()
+        self.assertEqual(retry.eta, base + datetime.timedelta(seconds=60))
+        self.assertEqual(retry.clock_domain, 'simulated')
+        error = self.trap_exception(result)
+        self.assertEqual(error.metadata['error'], 'TestError(try again)')
+
+    def test_clock_domain_expiration_requires_result_store(self):
+        base = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        huey = MemoryHuey(utc=False, results=False, clock_domains={
+            'simulated': lambda: base,
+        })
+
+        @huey.task(expires=60, clock_domain='simulated')
+        def task_a():
+            return 1
+
+        result = task_a()
+        task = huey.dequeue()
+        self.assertIsNone(huey.execute(
+            task, base + datetime.timedelta(seconds=61)))
+        self.assertIsNone(result)
+
+    def test_clock_domain_schedule_isolation(self):
+        base = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        huey = MemoryHuey(utc=False, clock_domains={
+            'a': lambda: base,
+            'b': lambda: base,
+        })
+
+        @huey.task()
+        def task_a(value):
+            return value
+
+        task_a.schedule(('a',), delay=10, clock_domain='a')
+        task_a.schedule(('b',), delay=20, clock_domain='b')
+        huey.execute(huey.dequeue())
+        huey.execute(huey.dequeue())
+
+        ready, = huey.read_schedule(
+            base + datetime.timedelta(seconds=15), 'a')
+        self.assertEqual(ready.clock_domain, 'a')
+        self.assertEqual(
+            huey.read_schedule(
+                base + datetime.timedelta(seconds=15), 'b'),
+            [])
+        self.assertEqual(huey.scheduled_count(), 1)
+
+        huey.flush_schedule()
+        self.assertEqual(huey.scheduled_count(), 0)
+        task_a.schedule(('default',), delay=10)
+        task_a.schedule(('a',), delay=10, clock_domain='a')
+        task_a.schedule(('b',), delay=10, clock_domain='b')
+        huey.execute(huey.dequeue())
+        huey.execute(huey.dequeue())
+        huey.execute(huey.dequeue())
+
+        huey.storage.flush_schedule('a')
+        self.assertEqual(huey.scheduled_count(), 2)
+        self.assertEqual(
+            huey.storage.schedule_size('a'), 0)
+        self.assertEqual(
+            huey.storage.schedule_size('b'), 1)
+        self.assertEqual(huey.storage.schedule_size(), 1)
+
+    def test_clock_domain_propagates_to_pipeline(self):
+        base = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        huey = MemoryHuey(utc=False, clock_domains={
+            'simulated': lambda: base,
+        })
+
+        @huey.task()
+        def task_a(value):
+            return value
+
+        @huey.task()
+        def task_b(value):
+            return value + 1
+
+        task = task_a.s(1, clock_domain='simulated').then(
+            task_b, delay=30)
+        huey.enqueue(task)
+        self.assertEqual(task.clock_domain, 'simulated')
+        self.assertEqual(task.on_complete.clock_domain, 'simulated')
+        self.assertEqual(
+            task.on_complete.eta,
+            base + datetime.timedelta(seconds=30))
 
     def test_workflow(self):
         @self.huey.task()

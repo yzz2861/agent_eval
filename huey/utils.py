@@ -23,6 +23,7 @@ else:
 
 
 Error = namedtuple('Error', ('metadata',))
+TaskSkipped = namedtuple('TaskSkipped', ('reason', 'clock_domain'))
 
 
 class _Skipped(object):
@@ -78,21 +79,25 @@ def local_to_utc(dt):
     return datetime.datetime(*time.gmtime(time.mktime(dt.timetuple()))[:6])
 
 
-def normalize_expire_time(expires, utc=True):
+def normalize_expire_time(expires, utc=True, now=None):
     if isinstance(expires, datetime.datetime):
-        return normalize_time(eta=expires, utc=utc)
-    return normalize_time(delay=expires, utc=utc)
+        return normalize_time(eta=expires, utc=utc, now=now)
+    return normalize_time(delay=expires, utc=utc, now=now)
 
 
-def normalize_time(eta=None, delay=None, utc=True):
+def normalize_time(eta=None, delay=None, utc=True, now=None):
     if (delay is None) == (eta is None):
         raise ValueError('Specify either an eta (datetime) or delay (seconds)')
     elif delay is not None:
-        method = (utc and utcnow or
-                  datetime.datetime.now)
+        method = now
+        if method is None:
+            method = (utc and utcnow or
+                      datetime.datetime.now)
+        if callable(method):
+            method = method()
         if not isinstance(delay, datetime.timedelta):
             delay = datetime.timedelta(seconds=delay)
-        return method() + delay
+        return method + delay
     elif not isinstance(eta, datetime.datetime):
         raise ValueError('eta must be a datetime instance')
     else:

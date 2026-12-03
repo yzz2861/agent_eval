@@ -9,6 +9,7 @@ import time
 import unittest
 
 from huey import SqliteHuey
+from huey.api import MemoryHuey
 from huey.api import crontab
 from huey.consumer import Consumer
 from huey.consumer import ConsumerStopped
@@ -122,6 +123,37 @@ class TestConsumerIntegration(BaseTestCase):
         self.assertEqual(rday.get(), 4)
         self.assertEqual(len(self.huey), 0)
         self.assertEqual(self.huey.scheduled_count(), 0)
+
+    def test_consumer_schedule_task_clock_domain(self):
+        base = datetime.datetime(2026, 1, 1, 12, 0, 0)
+        clock_values = {
+            'past': base - datetime.timedelta(days=1),
+            'future': base + datetime.timedelta(days=1),
+        }
+        self.huey = MemoryHuey(utc=False, clock_domains={
+            name: (lambda name=name: clock_values[name])
+            for name in clock_values
+        })
+
+        @self.huey.task()
+        def task_a(value):
+            return value
+
+        past = task_a.schedule(('same-address',), delay=60,
+                               clock_domain='past')
+        future = task_a.schedule(('same-address',), delay=60,
+                                 clock_domain='future')
+        consumer = self.consumer(workers=1)
+        self.work_on_tasks(consumer, 2)
+
+        clock_values['past'] = base - datetime.timedelta(days=1) + \
+            datetime.timedelta(seconds=65)
+        self.schedule_tasks(consumer, base)
+        self.assertEqual(len(self.huey), 1)
+        self.assertEqual(self.huey.scheduled_count(), 1)
+        self.work_on_tasks(consumer, 1, base)
+        self.assertEqual(past.get(), 'same-address')
+        self.assertFalse(future.is_ready())
 
     def test_consumer_periodic_tasks(self):
         state = []

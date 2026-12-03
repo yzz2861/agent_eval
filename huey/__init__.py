@@ -3,6 +3,7 @@ __license__ = 'MIT'
 __version__ = '3.5.4'
 
 from huey.api import BlackHoleHuey
+from huey.api import ClockDomain
 from huey.api import CySqliteHuey
 from huey.api import Huey
 from huey.api import FileHuey
@@ -20,3 +21,4 @@ from huey.exceptions import CancelExecution
 from huey.exceptions import RetryTask
 from huey.utils import Error
 from huey.utils import SKIPPED
+from huey.utils import TaskSkipped

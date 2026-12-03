@@ -3,6 +3,10 @@ Changelog
 
 ## Master
 
+* Add injectable task clock domains that apply a simulated clock to task
+  scheduling, expiration and retry timing while preserving the default
+  wall-clock behavior for tasks without a domain.
+
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
 ## 3.5.4
