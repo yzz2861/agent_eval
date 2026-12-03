@@ -1,0 +1,59 @@
+name: 'maia-hdl'
+on: [push, pull_request]
+
+jobs:
+  python-formatting:
+    name: Check Python Formatting
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install pycodestyle with pip
+      run: pip install pycodestyle
+    - name: Run pycodestyle
+      run: |
+        pycodestyle --exclude maia-hdl/adi-hdl/ maia-hdl/
+  python-tests:
+    name: Python Tests
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/maia-sdr/maia-sdr-devel:latest
+      options: --user root
+    steps:
+    - uses: actions/checkout@v7
+    - name: Run Python unittest
+      run: |
+        cd maia-hdl
+        python3 -m unittest -v
+  cocotb-tests:
+    name: cocotb Tests
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/maia-sdr/maia-sdr-devel:latest
+      options: --user root
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Run cocotb Makefile
+      run: |
+        cd maia-hdl/test_cocotb
+        export PATH=$PATH:/opt/oss-cad-suite/bin
+        make
+  publish:
+    name: Publish Python package
+    runs-on: ubuntu-latest
+    if: startsWith(github.event.ref, 'refs/tags/maia-hdl-')
+    needs: [python-formatting, python-tests, cocotb-tests]
+    defaults:
+      run:
+        working-directory: maia-hdl
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build with pip
+        run: pip install build
+      - name: Build Python package
+        run: python -mbuild
+      - name: Publish to PyPI
+        run: |
+          TWINE_USERNAME=__token__ TWINE_PASSWORD=${{secrets.PYPI_API_TOKEN}} \
+              twine upload --non-interactive dist/*
