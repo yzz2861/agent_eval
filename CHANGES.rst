@@ -3,6 +3,8 @@ Version 1.10.0
 
 Unreleased
 
+-   Add explicit batch sending with per-receiver batch widths.
+
 
 Version 1.9.0
 -------------

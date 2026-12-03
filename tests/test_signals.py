@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import collections.abc as c
 import gc
+import logging
 import sys
 import typing as t
 
-import pytest
-
 import blinker
+import pytest
 
 
 def collect_acyclic_refs() -> None:
@@ -498,3 +498,174 @@ def test_int_sender() -> None:
     assert count == 1
     sig.send(int("123456789"))  # Force different instance with same value.
     assert count == 2
+
+
+def test_send_batch_respects_receiver_widths() -> None:
+    sig = blinker.Signal()
+    received_single = []
+    received_batches = []
+
+    def single_receiver(sender: t.Any, **kwargs: t.Any) -> None:
+        received_single.append((sender, kwargs))
+
+    def batch_receiver(events: list[t.Any], **kwargs: t.Any) -> None:
+        received_batches.append((events, kwargs))
+
+    sig.connect(single_receiver, weak=False)
+    sig.connect(batch_receiver, weak=False, batch_size=2)
+
+    results = sig.send_batch([1, 2, 3], source="nightly")
+
+    assert received_single == [
+        (1, {"source": "nightly"}),
+        (2, {"source": "nightly"}),
+        (3, {"source": "nightly"}),
+    ]
+    assert received_batches == [
+        ([1, 2], {"source": "nightly"}),
+        ([3], {"source": "nightly"}),
+    ]
+    assert len(results) == 5
+    assert {receiver for receiver, result in results} == {
+        single_receiver,
+        batch_receiver,
+    }
+    assert all(result is None for receiver, result in results)
+
+
+def test_send_batch_deduplicates_overlapping_subscriptions() -> None:
+    sig = blinker.Signal()
+    received = []
+
+    def batch_receiver(events: list[t.Any]) -> None:
+        received.append(events)
+
+    sig.connect(batch_receiver, sender=1, weak=False, batch_size=10)
+    sig.connect(batch_receiver, sender=2, weak=False, batch_size=10)
+    sig.connect(batch_receiver, weak=False, batch_size=10)
+
+    sig.send_batch([1, 2, 3])
+
+    assert received == [[1, 2, 3]]
+
+
+def test_send_batch_empty_events_are_noop() -> None:
+    sig = blinker.Signal()
+    received = []
+
+    def receiver(events: list[t.Any]) -> None:
+        received.append(events)
+
+    sig.connect(receiver, weak=False, batch_size=2)
+
+    assert sig.send_batch([]) == []
+    assert received == []
+    assert sig._batch_counter == 0
+
+
+def test_send_batch_logs_returned_batch_context(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sig = blinker.Signal()
+
+    def batch_receiver(events: list[t.Any]) -> None:
+        raise RuntimeError("rejected")
+
+    sig.connect(batch_receiver, weak=False, batch_size=2)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(RuntimeError, match="rejected") as exc_info:
+            sig.send_batch([1, 2, 3])
+
+    error = t.cast(t.Any, exc_info.value)
+    assert error.receiver is batch_receiver
+    assert error.batch_id == 1
+    assert error.batch_index == 0
+    assert error.chunk_index == 0
+    assert error.events == [1, 2]
+    record = caplog.records[-1]
+    log_record = t.cast(t.Any, record)
+    assert log_record.receiver is batch_receiver
+    assert log_record.batch_id == 1
+    assert log_record.batch_index == 0
+    assert log_record.chunk_index == 0
+    assert log_record.events == [1, 2]
+    assert "batch 1 chunk 0" in record.getMessage()
+
+
+def test_connect_validates_batch_size() -> None:
+    sig = blinker.Signal()
+
+    def receiver(events: list[t.Any]) -> None:
+        pass
+
+    with pytest.raises(ValueError, match="at least 1"):
+        sig.connect(receiver, weak=False, batch_size=0)
+
+    with pytest.raises(TypeError, match="integer"):
+        sig.connect(receiver, weak=False, batch_size=1.5)
+
+
+def test_connect_accepts_batch_width_alias() -> None:
+    sig = blinker.Signal()
+    received = []
+
+    def receiver(events: list[t.Any]) -> None:
+        received.append(events)
+
+    sig.connect(receiver, weak=False, batch_width=2)
+    sig.send_batch([1, 2, 3])
+
+    assert received == [[1, 2], [3]]
+
+
+def test_connected_to_registers_batch_width() -> None:
+    sig = blinker.Signal()
+    received = []
+
+    def receiver(events: list[t.Any]) -> None:
+        received.append(events)
+
+    with sig.connected_to(receiver, batch_size=2):
+        sig.send_batch([1, 2, 3])
+
+    assert received == [[1, 2], [3]]
+    assert not sig.receivers
+
+
+def test_send_batch_rejects_coroutine_without_wrapper() -> None:
+    sig = blinker.Signal()
+
+    async def receiver(events: list[t.Any]) -> None:
+        pass
+
+    sig.connect(receiver, weak=False, batch_size=2)
+
+    with pytest.raises(RuntimeError, match="coroutine function"):
+        sig.send_batch([1, 2])
+
+
+async def test_send_batch_async_mixes_receiver_kinds() -> None:
+    sig = blinker.Signal()
+    received_single = []
+    received_batches = []
+
+    async def async_single_receiver(sender: t.Any) -> None:
+        received_single.append(sender)
+
+    def sync_batch_receiver(events: list[t.Any]) -> None:
+        received_batches.append(events)
+
+    def wrapper(func: c.Callable[..., t.Any]) -> c.Callable[..., t.Any]:
+        async def inner(*args: t.Any, **kwargs: t.Any) -> None:
+            func(*args, **kwargs)
+
+        return inner
+
+    sig.connect(async_single_receiver, weak=False)
+    sig.connect(sync_batch_receiver, weak=False, batch_size=2)
+
+    await sig.send_batch_async([1, 2, 3], _sync_wrapper=wrapper)
+
+    assert received_single == [1, 2, 3]
+    assert received_batches == [[1, 2], [3]]

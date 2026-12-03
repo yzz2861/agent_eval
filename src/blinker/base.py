@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import collections.abc as c
+import logging
 import sys
 import typing as t
 import weakref
@@ -19,6 +20,8 @@ ANY = Symbol("ANY")
 """Symbol for "any sender"."""
 
 ANY_ID = 0
+
+logger = logging.getLogger(__name__)
 
 
 class Signal:
@@ -87,8 +90,18 @@ class Signal:
         self._by_receiver: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._by_sender: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._weak_senders: dict[t.Any, weakref.ref[t.Any]] = {}
+        self._batch_sizes: dict[c.Hashable, int] = {}
+        self._batch_counter = 0
 
-    def connect(self, receiver: F, sender: t.Any = ANY, weak: bool = True) -> F:
+    def connect(
+        self,
+        receiver: F,
+        sender: t.Any = ANY,
+        weak: bool = True,
+        batch_size: int = 1,
+        *,
+        batch_width: int | None = None,
+    ) -> F:
         """Connect ``receiver`` to be called when the signal is sent by
         ``sender``.
 
@@ -103,7 +116,20 @@ class Signal:
             be automatically disconnected when it is garbage collected. When
             connecting a receiver defined within a function, set to ``False``,
             otherwise it will be disconnected when the function scope ends.
+        :param batch_size: Maximum number of events the receiver can handle in
+            one :meth:`send_batch` call. ``1`` keeps the receiver compatible
+            with single-event calls.
+        :param batch_width: Alias for ``batch_size``.
         """
+        if batch_width is not None:
+            batch_size = batch_width
+
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+            raise TypeError("batch_size must be an integer")
+
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
         receiver_id = make_id(receiver)
         sender_id = ANY_ID if sender is ANY else make_id(sender)
 
@@ -114,6 +140,7 @@ class Signal:
         else:
             self.receivers[receiver_id] = receiver
 
+        self._batch_sizes[receiver_id] = batch_size
         self._by_sender[sender_id].add(receiver_id)
         self._by_receiver[receiver_id].add(sender_id)
 
@@ -138,7 +165,14 @@ class Signal:
 
         return receiver
 
-    def connect_via(self, sender: t.Any, weak: bool = False) -> c.Callable[[F], F]:
+    def connect_via(
+        self,
+        sender: t.Any,
+        weak: bool = False,
+        batch_size: int = 1,
+        *,
+        batch_width: int | None = None,
+    ) -> c.Callable[[F], F]:
         """Connect the decorated function to be called when the signal is sent
         by ``sender``.
 
@@ -159,14 +193,25 @@ class Signal:
         """
 
         def decorator(fn: F) -> F:
-            self.connect(fn, sender, weak)
+            self.connect(
+                fn,
+                sender,
+                weak,
+                batch_size,
+                batch_width=batch_width,
+            )
             return fn
 
         return decorator
 
     @contextmanager
     def connected_to(
-        self, receiver: c.Callable[..., t.Any], sender: t.Any = ANY
+        self,
+        receiver: c.Callable[..., t.Any],
+        sender: t.Any = ANY,
+        batch_size: int = 1,
+        *,
+        batch_width: int | None = None,
     ) -> c.Generator[None, None, None]:
         """A context manager that temporarily connects ``receiver`` to the
         signal while a ``with`` block executes. When the block exits, the
@@ -178,10 +223,19 @@ class Signal:
         :param sender: Any object or :data:`ANY`. ``receiver`` will only be
             called when :meth:`send` is called with this sender. If ``ANY``, the
             receiver will be called for any sender.
+        :param batch_size: Maximum number of events the receiver can handle in
+            one :meth:`send_batch` call.
+        :param batch_width: Alias for ``batch_size``.
 
         .. versionadded:: 1.1
         """
-        self.connect(receiver, sender=sender, weak=False)
+        self.connect(
+            receiver,
+            sender=sender,
+            weak=False,
+            batch_size=batch_size,
+            batch_width=batch_width,
+        )
 
         try:
             yield None
@@ -249,6 +303,121 @@ class Signal:
                 result = receiver(sender, **kwargs)
 
             results.append((receiver, result))
+
+        return results
+
+    def send_batch(
+        self,
+        events: c.Iterable[t.Any],
+        /,
+        **kwargs: t.Any,
+    ) -> list[tuple[c.Callable[..., t.Any], t.Any]]:
+        """Send ``events`` to receivers, grouping them by each receiver's
+        registered batch size. Receivers with a batch size of one are called
+        once per event. Larger batch sizes receive a list of events.
+
+        Events are also used as the sender for receiver filtering. A receiver
+        connected through overlapping sender subscriptions receives each event
+        once. Each receiver is chunked independently.
+
+        Receiver exceptions propagate after the batch id, chunk index, receiver
+        and original events are logged. The same information is attached to the
+        exception when the exception allows custom attributes.
+        """
+        if self.is_muted:
+            return []
+
+        event_tuple = tuple(events)
+
+        if not event_tuple:
+            return []
+
+        self._batch_counter += 1
+        batch_id = self._batch_counter
+        results = []
+
+        for receiver_id, (receiver, receiver_events) in self._batch_receivers(
+            event_tuple
+        ).items():
+            size = self._batch_sizes.get(receiver_id, 1)
+
+            if iscoroutinefunction(receiver):
+                raise RuntimeError("Cannot send to a coroutine function.")
+
+            for chunk_index, chunk in self._batch_chunks(receiver_events, size):
+                batch_events = list(chunk)
+
+                try:
+                    result = self._call_batch_receiver(
+                        receiver, size, batch_events, **kwargs
+                    )
+                except Exception as error:
+                    self._handle_batch_error(
+                        error,
+                        receiver,
+                        batch_id,
+                        chunk_index,
+                        batch_events,
+                    )
+                    raise
+
+                results.append((receiver, result))
+
+        return results
+
+    async def send_batch_async(
+        self,
+        events: c.Iterable[t.Any],
+        /,
+        *,
+        _sync_wrapper: c.Callable[
+            [c.Callable[..., t.Any]], c.Callable[..., c.Coroutine[t.Any, t.Any, t.Any]]
+        ]
+        | None = None,
+        **kwargs: t.Any,
+    ) -> list[tuple[c.Callable[..., t.Any], t.Any]]:
+        """Asynchronously send ``events`` using the same batching rules as
+        :meth:`send_batch`.
+        """
+        if self.is_muted:
+            return []
+
+        event_tuple = tuple(events)
+
+        if not event_tuple:
+            return []
+
+        self._batch_counter += 1
+        batch_id = self._batch_counter
+        results = []
+
+        for receiver_id, (receiver, receiver_events) in self._batch_receivers(
+            event_tuple
+        ).items():
+            size = self._batch_sizes.get(receiver_id, 1)
+
+            for chunk_index, chunk in self._batch_chunks(receiver_events, size):
+                batch_events = list(chunk)
+
+                try:
+                    result = await self._call_batch_receiver_async(
+                        receiver,
+                        size,
+                        batch_events,
+                        _sync_wrapper,
+                        **kwargs,
+                    )
+                except Exception as error:
+                    self._handle_batch_error(
+                        error,
+                        receiver,
+                        batch_id,
+                        chunk_index,
+                        batch_events,
+                    )
+                    raise
+
+                results.append((receiver, result))
 
         return results
 
@@ -392,9 +561,103 @@ class Signal:
                     bucket.discard(receiver_id)
 
             self.receivers.pop(receiver_id, None)
+            self._batch_sizes.pop(receiver_id, None)
         else:
             self._by_sender[sender_id].discard(receiver_id)
             self._by_receiver[receiver_id].discard(sender_id)
+
+    def _batch_receivers(
+        self, events: tuple[t.Any, ...]
+    ) -> dict[c.Hashable, tuple[c.Callable[..., t.Any], list[t.Any]]]:
+        selected: dict[
+            c.Hashable, tuple[c.Callable[..., t.Any], list[t.Any]]
+        ] = {}
+
+        for event in events:
+            for receiver in self.receivers_for(event):
+                receiver_id = make_id(receiver)
+                entry = selected.get(receiver_id)
+
+                if entry is None:
+                    selected[receiver_id] = (receiver, [event])
+                else:
+                    entry[1].append(event)
+
+        return selected
+
+    def _batch_chunks(
+        self, events: list[t.Any], size: int
+    ) -> c.Generator[tuple[int, tuple[t.Any, ...]], None, None]:
+        for start in range(0, len(events), size):
+            yield start // size, tuple(events[start : start + size])
+
+    def _call_batch_receiver(
+        self,
+        receiver: c.Callable[..., t.Any],
+        size: int,
+        events: list[t.Any],
+        **kwargs: t.Any,
+    ) -> t.Any:
+        if size == 1:
+            return receiver(events[0], **kwargs)
+
+        return receiver(events, **kwargs)
+
+    async def _call_batch_receiver_async(
+        self,
+        receiver: c.Callable[..., t.Any],
+        size: int,
+        events: list[t.Any],
+        sync_wrapper: c.Callable[
+            [c.Callable[..., t.Any]], c.Callable[..., c.Coroutine[t.Any, t.Any, t.Any]]
+        ]
+        | None,
+        **kwargs: t.Any,
+    ) -> t.Any:
+        arguments = [events[0]] if size == 1 else [events]
+
+        if iscoroutinefunction(receiver):
+            return await receiver(*arguments, **kwargs)
+
+        if sync_wrapper is None:
+            raise RuntimeError("Cannot send to a non-coroutine function.")
+
+        return await sync_wrapper(receiver)(*arguments, **kwargs)
+
+    def _handle_batch_error(
+        self,
+        error: Exception,
+        receiver: c.Callable[..., t.Any],
+        batch_id: int,
+        chunk_index: int,
+        events: list[t.Any],
+    ) -> None:
+        annotated_error = t.cast(t.Any, error)
+
+        try:
+            annotated_error.receiver = receiver
+            annotated_error.batch_id = batch_id
+            annotated_error.batch_index = chunk_index
+            annotated_error.chunk_index = chunk_index
+            annotated_error.events = events
+        except (AttributeError, TypeError):
+            pass
+
+        logger.warning(
+            "Batch receiver %r rejected batch %s chunk %d with events %r",
+            receiver,
+            batch_id,
+            chunk_index,
+            events,
+            extra={
+                "receiver": receiver,
+                "batch_id": batch_id,
+                "batch_index": chunk_index,
+                "chunk_index": chunk_index,
+                "events": events,
+            },
+            exc_info=error,
+        )
 
     def _make_cleanup_receiver(
         self, receiver_id: c.Hashable
@@ -459,6 +722,8 @@ class Signal:
         self.receivers.clear()
         self._by_sender.clear()
         self._by_receiver.clear()
+        self._batch_sizes.clear()
+        self._batch_counter = 0
 
 
 class NamedSignal(Signal):

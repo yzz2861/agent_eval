@@ -159,6 +159,34 @@ value``) pairs:
   [(<function receive_data at 0x...>, 'received!')]
 
 
+Sending batches
+---------------
+
+Receivers can register a ``batch_size`` when connecting. A standard
+receiver keeps the default size of one and receives each event in order.
+A batch receiver receives a list of at most ``batch_size`` events:
+
+.. code-block:: python
+
+  sig = Signal()
+
+  def single_receiver(sender):
+      ...
+
+  def batch_receiver(events):
+      ...
+
+  sig.connect(single_receiver)
+  sig.connect(batch_receiver, batch_size=10)
+  sig.send_batch(events)
+
+Each event is also the sender used for sender filtering. If the same
+receiver is connected for a specific sender and for :data:`ANY`, it still
+receives each event once. If a batch receiver raises, the warning log and
+exception attributes identify the receiver, batch id, chunk index and the
+original events in that chunk.
+
+
 Muting signals
 --------------
 
