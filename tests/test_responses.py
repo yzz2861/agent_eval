@@ -17,7 +17,7 @@ import pytest
 from python_multipart import MultipartParser
 
 from starlette import status
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.datastructures import Headers
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -874,6 +874,155 @@ async def test_streaming_response_on_client_disconnects() -> None:
     assert not cancel_scope.cancel_called, "Content streaming should stop itself."
     assert chunks == b"chunk"
     await stream.aclose()
+
+
+@pytest.mark.anyio
+async def test_background_complete_task_skipped_when_final_body_send_fails() -> None:
+    events: list[str] = []
+
+    async def commit() -> None:
+        events.append("commit")
+
+    async def reclaim() -> None:
+        events.append("reclaim")
+
+    tasks = BackgroundTasks()
+    tasks.add_task(commit, trigger="complete")
+    tasks.add_task(reclaim, trigger={"disconnect", "error"})
+
+    async def receive() -> Message:  # pragma: no cover - send fails before receive is used
+        await anyio.sleep_forever()
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            raise RuntimeError("send failed")
+
+    with pytest.raises(RuntimeError, match="send failed"):
+        await Response(b"payload", background=tasks)({"type": "http"}, receive, send)
+
+    assert events == ["reclaim"]
+
+
+@pytest.mark.anyio
+async def test_background_complete_task_skipped_when_last_chunk_is_stalled() -> None:
+    events: list[str] = []
+
+    async def commit() -> None:
+        events.append("commit")
+
+    async def receive() -> Message:  # pragma: no cover - the send call never returns
+        await anyio.sleep_forever()
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            await anyio.sleep_forever()
+
+    response = StreamingResponse(iter([b"chunk"]), background=BackgroundTask(commit, trigger="complete"))
+
+    with anyio.move_on_after(0.1):
+        await response({"type": "http"}, receive, send)
+
+    assert events == []
+
+
+@pytest.mark.anyio
+async def test_background_disconnect_task_runs_for_asgi24_send_disconnect() -> None:
+    events: list[str] = []
+
+    async def commit() -> None:
+        events.append("commit")
+
+    async def reclaim() -> None:
+        events.append("reclaim")
+
+    tasks = BackgroundTasks()
+    tasks.add_task(commit, trigger="complete")
+    tasks.add_task(reclaim, trigger="disconnect")
+
+    async def receive() -> Message:  # pragma: no cover - ASGI 2.4 reports disconnect through send
+        await anyio.sleep_forever()
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            raise OSError("client disconnected")
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"chunk"
+
+    content = stream()
+    response = StreamingResponse(content, background=tasks)
+
+    try:
+        with pytest.raises(ClientDisconnect):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    finally:
+        await content.aclose()
+
+    assert events == ["reclaim"]
+
+
+@pytest.mark.anyio
+async def test_background_disconnect_task_runs_when_receive_reports_disconnect() -> None:
+    events: list[str] = []
+    streamed = anyio.Event()
+
+    async def commit() -> None:
+        events.append("commit")
+
+    async def reclaim() -> None:
+        events.append("reclaim")
+
+    tasks = BackgroundTasks()
+    tasks.add_task(commit, trigger="complete")
+    tasks.add_task(reclaim, trigger="disconnect")
+
+    async def receive() -> Message:
+        await streamed.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body" and message.get("more_body", False):
+            streamed.set()
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield b"chunk"
+        await anyio.sleep_forever()
+
+    response = StreamingResponse(stream(), background=tasks)
+
+    with anyio.fail_after(5):
+        await response({"type": "http"}, receive, send)
+
+    assert events == ["reclaim"]
+
+
+@pytest.mark.anyio
+async def test_file_response_background_complete_task_skipped_on_send_error(tmp_path: Path) -> None:
+    events: list[str] = []
+    path = tmp_path / "download.txt"
+    path.write_bytes(b"download payload")
+
+    async def commit() -> None:
+        events.append("commit")
+
+    async def reclaim() -> None:
+        events.append("reclaim")
+
+    tasks = BackgroundTasks()
+    tasks.add_task(commit, trigger="complete")
+    tasks.add_task(reclaim, trigger="error")
+
+    async def receive() -> Message:  # pragma: no cover - send fails before receive is used
+        await anyio.sleep_forever()
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            raise RuntimeError("download send failed")
+
+    with pytest.raises(RuntimeError, match="download send failed"):
+        await FileResponse(path, background=tasks)({"type": "http", "method": "GET", "headers": []}, receive, send)
+
+    assert events == ["reclaim"]
 
 
 @pytest.mark.anyio

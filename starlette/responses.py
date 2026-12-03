@@ -6,7 +6,7 @@ import json
 import os
 import stat
 import sys
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from email.utils import format_datetime, formatdate
@@ -20,7 +20,7 @@ import anyio
 import anyio.to_thread
 
 from starlette._utils import create_collapsing_task_group
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTask, BackgroundTaskTrigger
 from starlette.concurrency import iterate_in_threadpool
 from starlette.datastructures import URL, Headers, MutableHeaders
 from starlette.requests import ClientDisconnect
@@ -165,14 +165,21 @@ class Response:
 
         return wrapped
 
+    async def _run_background(self, outcome: BackgroundTaskTrigger) -> None:
+        if self.background is not None:
+            await self.background(outcome)
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
             send = self._wrap_websocket_denial_send(send)
-        await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
-        await send({"type": "http.response.body", "body": self.body})
-
-        if self.background is not None:
-            await self.background()
+        try:
+            await send({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            await send({"type": "http.response.body", "body": self.body})
+        except Exception:
+            await self._run_background(BackgroundTaskTrigger.ERROR)
+            raise
+        else:
+            await self._run_background(BackgroundTaskTrigger.COMPLETE)
 
 
 class HTMLResponse(Response):
@@ -264,9 +271,13 @@ class StreamingResponse(Response):
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
             send = self._wrap_websocket_denial_send(send)
-            await self.stream_response(send)
-            if self.background is not None:
-                await self.background()
+            try:
+                await self.stream_response(send)
+            except Exception:
+                await self._run_background(BackgroundTaskTrigger.ERROR)
+                raise
+            else:
+                await self._run_background(BackgroundTaskTrigger.COMPLETE)
             return
 
         spec_version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
@@ -275,19 +286,37 @@ class StreamingResponse(Response):
             try:
                 await self.stream_response(send)
             except OSError:
+                await self._run_background(BackgroundTaskTrigger.DISCONNECT)
                 raise ClientDisconnect()
+            except Exception:
+                await self._run_background(BackgroundTaskTrigger.ERROR)
+                raise
+            else:
+                await self._run_background(BackgroundTaskTrigger.COMPLETE)
         else:
-            async with create_collapsing_task_group() as task_group:
+            outcome = BackgroundTaskTrigger.ERROR
+            try:
+                async with create_collapsing_task_group() as task_group:
 
-                async def wrap(func: Callable[[], Awaitable[None]]) -> None:
-                    await func()
-                    task_group.cancel_scope.cancel()
+                    async def stream() -> None:
+                        nonlocal outcome
+                        await self.stream_response(send)
+                        outcome = BackgroundTaskTrigger.COMPLETE
+                        task_group.cancel_scope.cancel()
 
-                task_group.start_soon(wrap, partial(self.stream_response, send))
-                await wrap(partial(self.listen_for_disconnect, receive))
+                    async def disconnect() -> None:
+                        nonlocal outcome
+                        await self.listen_for_disconnect(receive)
+                        outcome = BackgroundTaskTrigger.DISCONNECT
+                        task_group.cancel_scope.cancel()
 
-        if self.background is not None:
-            await self.background()
+                    task_group.start_soon(stream)
+                    await disconnect()
+            except Exception:
+                await self._run_background(BackgroundTaskTrigger.ERROR)
+                raise
+            else:
+                await self._run_background(outcome)
 
 
 class MalformedRangeHeader(Exception):
@@ -397,22 +426,35 @@ class FileResponse(Response):
 
         spec_version = tuple(map(int, scope.get("asgi", {}).get("spec_version", "2.0").split(".")))
         if scope_type != "http" or send_header_only or send_pathsend or spec_version >= (2, 4):
-            await send_file()
+            try:
+                await send_file()
+            except Exception:
+                await self._run_background(BackgroundTaskTrigger.ERROR)
+                raise
+            else:
+                await self._run_background(BackgroundTaskTrigger.COMPLETE)
         else:
-            async with create_collapsing_task_group() as task_group:
+            outcome = BackgroundTaskTrigger.ERROR
+            try:
+                async with create_collapsing_task_group() as task_group:
 
-                async def stream_file() -> None:
-                    await send_file()
-                    task_group.cancel_scope.cancel()
-
-                task_group.start_soon(stream_file)
-                while True:
-                    if (await receive())["type"] == "http.disconnect":
+                    async def stream_file() -> None:
+                        nonlocal outcome
+                        await send_file()
+                        outcome = BackgroundTaskTrigger.COMPLETE
                         task_group.cancel_scope.cancel()
-                        break
 
-        if self.background is not None:
-            await self.background()
+                    task_group.start_soon(stream_file)
+                    while True:
+                        if (await receive())["type"] == "http.disconnect":
+                            outcome = BackgroundTaskTrigger.DISCONNECT
+                            task_group.cancel_scope.cancel()
+                            break
+            except Exception:
+                await self._run_background(BackgroundTaskTrigger.ERROR)
+                raise
+            else:
+                await self._run_background(outcome)
 
     # TODO: Remove this wrapper once minimum AnyIO includes https://github.com/agronholm/anyio/pull/1314.
     @asynccontextmanager

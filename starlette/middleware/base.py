@@ -7,6 +7,7 @@ from typing import Any, TypeVar
 import anyio
 
 from starlette._utils import create_collapsing_task_group
+from starlette.background import BackgroundTaskTrigger
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -228,27 +229,30 @@ class _StreamingResponse(Response):
         self.background = None
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self.info is not None:
-            await send({"type": "http.response.debug", "info": self.info})
-        await send(
-            {
-                "type": "http.response.start",
-                "status": self.status_code,
-                "headers": self.raw_headers,
-            }
-        )
+        try:
+            if self.info is not None:
+                await send({"type": "http.response.debug", "info": self.info})
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
 
-        should_close_body = True
-        async for chunk in self.body_iterator:
-            if isinstance(chunk, dict):
-                # We got an ASGI message which is not response body (eg: pathsend)
-                should_close_body = False
-                await send(chunk)
-                continue
-            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            should_close_body = True
+            async for chunk in self.body_iterator:
+                if isinstance(chunk, dict):
+                    # We got an ASGI message which is not response body (eg: pathsend)
+                    should_close_body = False
+                    await send(chunk)
+                    continue
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
-        if should_close_body:
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
-
-        if self.background:
-            await self.background()
+            if should_close_body:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except Exception:
+            await self._run_background(BackgroundTaskTrigger.ERROR)
+            raise
+        else:
+            await self._run_background(BackgroundTaskTrigger.COMPLETE)

@@ -776,3 +776,45 @@ def test_trailer_error_respects_raise_server_exceptions(
         response = client.get("/")
         assert response.content == b"hello"
         assert response.extensions["http.response.trailers"] == [(b"x-item", b"partial")]
+
+
+def test_closing_stream_does_not_commit_background_complete_task(
+    test_client_factory: TestClientFactory,
+) -> None:
+    committed = False
+    last_chunk_stalled = threading.Event()
+
+    async def commit_delivery() -> None:
+        nonlocal committed
+        committed = True
+
+    async def homepage(request: Request) -> StreamingResponse:
+        return StreamingResponse(
+            iter([b"first", b"last"]),
+            background=BackgroundTask(commit_delivery, trigger="complete"),
+        )
+
+    class StallingSendApp:
+        def __init__(self, app: ASGIApp) -> None:
+            self.app = app
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            async def stalling_send(message: Message) -> None:
+                if message["type"] == "http.response.body" and not message.get("more_body", False):
+                    last_chunk_stalled.set()
+                    await anyio.sleep_forever()
+                await send(message)
+
+            await self.app(scope, receive, stalling_send)
+
+    app = StallingSendApp(Starlette(routes=[Route("/", homepage)]))
+    client = test_client_factory(app)
+
+    with client.stream("GET", "/") as response:
+        assert response.status_code == 200
+        chunks = response.iter_raw()
+        assert next(chunks) == b"first"
+        assert next(chunks) == b"last"
+        assert last_chunk_stalled.wait(timeout=5)
+
+    assert not committed
