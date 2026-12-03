@@ -390,6 +390,65 @@ deleted manually.
 
 To permanently delete the cache, recursively remove the cache's directory.
 
+.. _tutorial-changes:
+
+Change Subscriptions
+--------------------
+
+When a cache directory is shared by multiple processes, an in-memory cache in
+front of it has no reliable way to guess when its entries become stale.  Use
+the change subscription API instead of a timeout: it reports the keys whose
+writes actually committed to SQLite.
+
+    >>> from diskcache import Cache
+    >>> cache = Cache(change_log_size=10000)
+    >>> subscription = cache.subscribe(key='user:42')
+    >>> subscription.cursor
+    0
+
+Writes from any process sharing the directory appear in the subscriber's next
+batch.  The batch is list-like and includes a durable ``cursor``:
+
+    >>> cache.set('user:42', {'name': 'Ada'})
+    True
+    >>> batch = subscription.poll()
+    >>> batch.keys
+    ['user:42']
+    >>> batch.cursor
+    1
+
+Store ``batch.cursor`` with your in-memory cache.  After a restart, pass it back
+as ``since`` to receive only changes committed after the last processed event:
+
+    >>> cache.close()
+    >>> cache = Cache(cache.directory)
+    >>> subscription = cache.subscribe(key='user:42', since=1)
+    >>> cache.set('user:42', {'name': 'Grace'})
+    True
+    >>> subscription.poll().keys
+    ['user:42']
+
+Only committed writes are recorded.  A set inside a transaction that rolls back
+produces no event and therefore no invalidation.  This also holds when the
+writer is a separate process; see ``examples/change_subscription_demo.py``.
+
+The log retains at most ``change_log_size`` events (zero keeps everything).
+When a stored cursor is older than the retained history, polling raises
+:exc:`diskcache.ChangeHistoryTooShort`.  This is an explicit request to rescan
+the cache; silently continuing would leave stale keys behind:
+
+    >>> cache.change_log_size = 2
+    >>> for number in range(4):
+    ...     cache.set('key:%d' % number, number)
+    True
+    True
+    True
+    True
+    >>> cache.requires_rescan(1)
+    True
+    >>> cache.poll_changes(since=1, on_gap='rescan').rescan_required
+    True
+
 .. _tutorial-fanoutcache:
 
 FanoutCache

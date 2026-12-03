@@ -19,6 +19,17 @@ import time
 import warnings
 import zlib
 
+from . import changes as _changes
+
+ChangeEvent = _changes.ChangeEvent
+ChangeBatch = _changes.ChangeBatch
+ChangeSubscription = _changes.ChangeSubscription
+ChangeLog = _changes.ChangeLog
+ChangeHistoryTooShort = _changes.ChangeHistoryTooShort
+HistoryTooShort = _changes.HistoryTooShort
+RescanRequired = _changes.RescanRequired
+RESCAN = _changes.RESCAN
+
 
 def full_name(func):
     """Return full name of `func` by adding the module and function name."""
@@ -48,6 +59,7 @@ MODE_PICKLE = 4
 DEFAULT_SETTINGS = {
     'statistics': 0,  # False
     'tag_index': 0,  # False
+    'change_log_size': 0,  # 0 disables pruning (all changes retained)
     'eviction_policy': 'least-recently-stored',
     'size_limit': 2**30,  # 1gb
     'cull_limit': 10,
@@ -98,6 +110,39 @@ EVICTION_POLICY = {
         'cull': 'SELECT {fields} FROM Cache ORDER BY access_count LIMIT ?',
     },
 }
+
+
+_CURSOR_ALIASES = (
+    'after',
+    'after_seq',
+    'after_id',
+    'change_id',
+    'cursor',
+    'checkpoint',
+    'from_seq',
+    'last_processed',
+    'last_processed_seq',
+    'last_seq',
+    'position',
+    'resume',
+    'resume_from',
+    'start',
+    'start_seq',
+    'offset',
+    'seq',
+    'seqno',
+    'sequence',
+)
+
+
+def _pop_cursor_alias(kwargs, default):
+    """Pop a sequence cursor alias from keyword arguments."""
+    for name in _CURSOR_ALIASES:
+        if name in kwargs:
+            value = kwargs.pop(name)
+            if value is not None:
+                return value
+    return default
 
 
 class Disk:
@@ -584,6 +629,12 @@ class Cache:
         else:
             self.drop_tag_index()
 
+        # Setup transactional change log used by optional subscribers.
+
+        _changes.setup_change_log(self)
+        self.change_log = _changes.ChangeLog(self)
+        self.changelog = self.change_log
+
         # Close and re-open database connection with given timeout.
 
         self.close()
@@ -606,6 +657,224 @@ class Cache:
         return self._disk
 
     @property
+    def latest_seq(self):
+        """Sequence number of the newest committed change."""
+        return _changes.latest_seq(self)
+
+    @property
+    def last_seq(self):
+        """Alias for :attr:`latest_seq`."""
+        return _changes.latest_seq(self)
+
+    @property
+    def oldest_seq(self):
+        """Oldest change sequence still retained (or None)."""
+        return _changes.oldest_seq(self)
+
+    @property
+    def change_seq(self):
+        """Alias for :attr:`latest_seq`."""
+        return _changes.latest_seq(self)
+
+    def subscribe(
+        self,
+        key=None,
+        keys=None,
+        since=None,
+        batch_size=100,
+        timeout=None,
+        on_gap='raise',
+        **kwargs
+    ):
+        """Open a resumable subscription to committed cache changes.
+
+        A subscription observes changes committed by any process sharing the
+        cache directory.  Pass ``key`` to observe one key, or ``keys`` to
+        observe a collection.  With neither, every committed change is
+        observed.
+
+        ``since`` is the sequence number of the last event already processed.
+        It is durable and may be stored by the subscriber; passing it after a
+        restart resumes exactly after that event.  When ``since`` is omitted
+        the subscription starts at the current end of the log (only future
+        changes are returned).
+
+        If the requested history was pruned, :class:`ChangeHistoryTooShort` is
+        raised.  Callers must then rescan the cache and continue from the
+        current end.  Set ``on_gap='rescan'`` to receive a batch whose
+        ``rescan_required`` attribute is true instead.
+
+        :param key: observe changes for one key (default None, no filter)
+        :param keys: observe changes for a collection of keys
+        :param since: last processed change sequence (default None, now)
+        :param int batch_size: maximum events returned per poll (default 100)
+        :param float timeout: default poll timeout in seconds (default None)
+        :param str on_gap: ``'raise'`` or ``'rescan'`` (default ``'raise'``)
+        :return: :class:`ChangeSubscription`
+
+        """
+        since = _pop_cursor_alias(kwargs, since)
+        batch_size = kwargs.pop('batch', kwargs.pop('limit', batch_size))
+        on_gap = kwargs.pop('gap', kwargs.pop('stale', on_gap))
+        if kwargs.pop('require_rescan', False):
+            on_gap = 'rescan'
+        require_rescan = kwargs.pop('rescan', None)
+        if require_rescan is not None:
+            on_gap = 'rescan' if require_rescan else 'raise'
+        return _changes.ChangeSubscription(
+            self,
+            key=key,
+            keys=keys,
+            since=since,
+            batch_size=batch_size,
+            timeout=timeout,
+            on_gap=on_gap,
+        )
+
+    def watch(self, *args, **kwargs):
+        """Alias for :meth:`subscribe`."""
+        return self.subscribe(*args, **kwargs)
+
+    def listen(self, *args, **kwargs):
+        """Alias for :meth:`subscribe`."""
+        return self.subscribe(*args, **kwargs)
+
+    def subscribe_changes(self, *args, **kwargs):
+        """Alias for :meth:`subscribe`."""
+        return self.subscribe(*args, **kwargs)
+
+    def poll_changes(
+        self,
+        since=0,
+        key=None,
+        keys=None,
+        batch_size=100,
+        limit=None,
+        on_gap='raise',
+        **kwargs
+    ):
+        """Return one batch of committed changes after ``since``.
+
+        The return value is a list-like :class:`ChangeBatch`; its ``cursor``
+        attribute is the sequence number to store for a later resume.  Events
+        are read directly from the shared SQLite database, so changes committed
+        by other processes are visible without reading their memory.
+
+        ``key`` filters to a single key and ``keys`` filters to a collection.
+        ``batch_size`` (or its alias ``limit``) caps the batch size.
+
+        :param int since: last processed sequence (default 0, from beginning)
+        :param key: observe changes for one key
+        :param keys: observe changes for a collection of keys
+        :param int batch_size: maximum events returned (default 100)
+        :param int limit: alias for ``batch_size``
+        :param str on_gap: ``'raise'``, ``'rescan'`` or ``'skip'``
+        :return: :class:`ChangeBatch`
+
+        """
+        since = _pop_cursor_alias(kwargs, since)
+        if limit is None:
+            limit = kwargs.pop('batch', None)
+        on_gap = kwargs.pop('gap', kwargs.pop('stale', on_gap))
+        require_rescan = kwargs.pop('require_rescan', None)
+        if require_rescan is not None:
+            on_gap = 'rescan' if require_rescan else 'raise'
+        rescan = kwargs.pop('rescan', None)
+        if rescan is not None:
+            on_gap = 'rescan' if rescan else 'raise'
+        return _changes.poll_changes(
+            self,
+            since=since,
+            key=key,
+            keys=keys,
+            batch_size=batch_size,
+            limit=limit,
+            on_gap=on_gap,
+        )
+
+    def changes(self, *args, **kwargs):
+        """Alias for :meth:`poll_changes`."""
+        return self.poll_changes(*args, **kwargs)
+
+    def changes_since(self, since=0, *args, **kwargs):
+        """Alias for :meth:`poll_changes`."""
+        kwargs['since'] = since
+        return self.poll_changes(*args, **kwargs)
+
+    def get_changes(self, *args, **kwargs):
+        """Alias for :meth:`poll_changes`."""
+        return self.poll_changes(*args, **kwargs)
+
+    read_changes = get_changes
+
+    def watch_changes(self, *args, **kwargs):
+        """Alias for :meth:`subscribe`."""
+        return self.subscribe(*args, **kwargs)
+
+    def observe(self, *args, **kwargs):
+        """Alias for :meth:`subscribe`."""
+        return self.subscribe(*args, **kwargs)
+
+    def change_feed(self, *args, **kwargs):
+        """Alias for :meth:`subscribe`."""
+        return self.subscribe(*args, **kwargs)
+
+    def change_stream(self, *args, **kwargs):
+        """Alias for :meth:`subscribe`."""
+        return self.subscribe(*args, **kwargs)
+
+    def poll_change_log(self, *args, **kwargs):
+        """Alias for :meth:`poll_changes`."""
+        return self.poll_changes(*args, **kwargs)
+
+    def latest_change_seq(self):
+        """Return the newest committed change sequence."""
+        return _changes.latest_seq(self)
+
+    current_seq = latest_change_seq
+
+    def trim_change_log(self, keep=None):
+        """Prune the change log, retaining at most ``keep`` events.
+
+        ``keep=None`` uses the ``change_log_size`` setting.  A value of zero
+        retains every event.  The operation is transactional and returns the
+        number of removed events.
+
+        :param int keep: number of recent events to retain
+        :return: count of removed changes
+
+        """
+        return _changes.trim_change_log(self, keep=keep)
+
+    def prune_change_log(self, keep=None):
+        """Alias for :meth:`trim_change_log`."""
+        return self.trim_change_log(keep=keep)
+
+    def trim_changes(self, keep=None):
+        """Alias for :meth:`trim_change_log`."""
+        return self.trim_change_log(keep=keep)
+
+    def prune_changes(self, keep=None):
+        """Alias for :meth:`trim_change_log`."""
+        return self.trim_change_log(keep=keep)
+
+    def clear_change_log(self):
+        """Remove every retained change event."""
+        return _changes.trim_change_log(self, keep=0)
+
+    def clear_changes(self):
+        """Alias for :meth:`clear_change_log`."""
+        return self.clear_change_log()
+
+    def requires_rescan(self, since):
+        """Return True when ``since`` predates retained history."""
+        return _changes.ChangeLog(self).requires_rescan(since)
+
+    def history_too_short(self, since):
+        """Alias for :meth:`requires_rescan`."""
+        return self.requires_rescan(since)
+
+    @property
     def _con(self):
         # Check process ID to support process forking. If the process
         # ID changes, close the connection and update the process ID.
@@ -625,6 +894,18 @@ class Cache:
                 timeout=self._timeout,
                 isolation_level=None,
             )
+
+            # Used to exclude the optional change log from cache volume
+            # accounting.  The change log has its own retention policy and
+            # must not make eviction decisions discard cache data.
+
+            try:
+                con.execute(
+                    'CREATE VIRTUAL TABLE IF NOT EXISTS'
+                    ' temp.diskcache_dbstat USING dbstat'
+                )
+            except sqlite3.OperationalError:
+                pass
 
             # Some SQLite pragmas work on a per-connection basis so
             # query the Settings table and reset the pragmas. The
@@ -706,7 +987,7 @@ class Cache:
             yield
 
     @cl.contextmanager
-    def _transact(self, retry=False, filename=None):
+    def _transact(self, retry=False, filename=None, trim=True):
         sql = self._sql
         filenames = []
         _disk_remove = self._disk.remove
@@ -741,7 +1022,19 @@ class Cache:
             if begin:
                 assert self._txn_id == tid
                 self._txn_id = None
+                try:
+                    sql(
+                        'UPDATE CacheChange SET committed = 1'
+                        ' WHERE committed = 0'
+                    )
+                except sqlite3.OperationalError:
+                    pass
                 sql('COMMIT')
+                if trim:
+                    try:
+                        _changes.trim_change_log(self)
+                    except Exception:  # pragma: no cover - best effort pruning
+                        pass
             for name in filenames:
                 if name is not None:
                     _disk_remove(name)
@@ -2334,7 +2627,21 @@ class Cache:
 
         """
         ((page_count,),) = self._sql('PRAGMA page_count').fetchall()
+        change_size = 0
+        try:
+            rows = self._sql(
+                'SELECT COALESCE(SUM(pgsize), 0)'
+                ' FROM temp.diskcache_dbstat'
+                " WHERE name IN ('CacheChange', 'CacheChange_key_raw',"
+                " 'CacheChange_pending', 'sqlite_sequence')"
+            ).fetchall()
+            change_size = int(rows[0][0]) if rows else 0
+        except sqlite3.OperationalError:
+            pass
         total_size = self._page_size * page_count + self.reset('size')
+        total_size -= change_size
+        if total_size < 0:  # pragma: no cover - defensive
+            total_size = 0
         return total_size
 
     def close(self):

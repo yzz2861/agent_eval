@@ -13,6 +13,29 @@ Read the :ref:`Cache tutorial <tutorial-cache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+Change Subscriptions
+--------------------
+
+Committed cache writes are recorded in a durable, sequence-numbered log.
+Subscribe with ``Cache.subscribe`` or poll directly with ``Cache.poll_changes``.
+Pass the last processed sequence as ``since`` to resume after a restart.  When
+retention has removed the requested history, ``ChangeHistoryTooShort`` requires
+a full rescan rather than silently skipping invalidations.
+
+.. autoclass:: diskcache.ChangeSubscription
+   :members:
+
+.. autoclass:: diskcache.ChangeLog
+   :members:
+
+.. autoclass:: diskcache.ChangeEvent
+   :members:
+
+.. autoclass:: diskcache.ChangeBatch
+   :members:
+
+.. autoexception:: diskcache.ChangeHistoryTooShort
+
 FanoutCache
 -----------
 
@@ -80,6 +103,8 @@ Read the :ref:`Settings tutorial <tutorial-settings>` for details.
 
    * `statistics` (int) default 0 - disabled when 0, enabled when 1.
    * `tag_index` (int) default 0 - disabled when 0, enabled when 1.
+   * `change_log_size` (int) default 0 - maximum retained change events; 0
+     keeps all events.  Pruned history requires subscribers to rescan.
    * `eviction_policy` (str) default "least-recently-stored" - any of the keys
      in `EVICTION_POLICY` as described below.
    * `size_limit` (int, in bytes) default one gigabyte - approximate size limit
