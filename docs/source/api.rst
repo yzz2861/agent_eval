@@ -17,6 +17,29 @@ In most cases there's no need to set the `encoding` parameter. If
 is encoded either in utf-8 or latin-1.
 
 
+Incremental Parsing
+-------------------
+
+Tools that re-parse a SQL script on every edit, e.g. an editor for
+migration scripts, can use the :mod:`sqlparse.incremental` module to
+avoid parsing the whole text again after each change.
+
+.. autoclass:: sqlparse.incremental.Script
+   :members: text, spans, statements, apply_edit
+
+.. autofunction:: sqlparse.incremental.parsestream
+
+.. autoclass:: sqlparse.incremental.Span
+
+.. autoclass:: sqlparse.incremental.EditResult
+
+Statements whose text is not affected by an edit keep their parsed
+:class:`~sqlparse.sql.Statement` objects and only their positions are
+recomputed.  Edits that change quotes or procedure body delimiters
+(``BEGIN``/``END``) automatically widen the re-parsed region, so the
+result always matches a full re-parse of the edited text.
+
+
 .. _formatting:
 
 Formatting of SQL Statements
