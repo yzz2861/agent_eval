@@ -388,3 +388,40 @@ class YAMLObject(metaclass=YAMLObjectMetaclass):
         return dumper.represent_yaml_object(cls.yaml_tag, data, cls,
                 flow_style=cls.yaml_flow_style)
 
+# ---------------------------------------------------------------------------
+# Optional node-level, merge-aware editing entry point.
+#
+# This is opt-in functionality: the loaders/dumpers above are unchanged and
+# the editor works on composed Node trees so unknown tags keep their node
+# representation.  See yaml/node_edit.py for the full API.
+# ---------------------------------------------------------------------------
+from .node_edit import (
+    NodeEditError,
+    NodeEditor,
+    Attribution,
+    EditReport,
+    EditResult,
+    SourceRef,
+    parse_path,
+    format_path,
+    attribute_path,
+    locate_override,
+    edit_node,
+    edit_yaml,
+    apply_node_edits,
+    patch_yaml,
+    edit_nodes,
+    YamlNodeEditor,
+    YAMLEditor,
+    NodeEdit,
+    YAMLNodeEditor,
+    NodeEditReport,
+    NodeEditResult,
+    PathAttribution,
+    edit_yaml_node,
+    node_level_edit,
+)
+
+# Import the compatibility submodule so the yaml.edit name resolves to the
+# node-editing entry module; that module is also callable as yaml.edit(...).
+from . import edit as edit_module  # noqa: E402,F401

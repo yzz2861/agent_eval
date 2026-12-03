@@ -5,7 +5,13 @@ For a complete changelog, see:
 
 7.0.0.dev0 (TBD)
 
-* TBD
+* Add an optional node-level, merge-aware editing entry point:
+  yaml.node_edit (module), yaml.NodeEditor and yaml.edit_node.  Edits are
+  attributed against the merged result so that changing a worker key inherited
+  through a YAML anchor/merge writes an explicit override in that worker
+  mapping instead of mutating the shared default.  Unknown tags keep their
+  Node representation, and paths that cannot be clearly attributed are
+  reported in EditReport.unresolved without being applied.
 
 6.0.2 (2024-08-06)
 
@@ -275,4 +281,3 @@ For a complete changelog, see:
 * Initial release.  The version number reflects the codename
   of the project (PyYAML 3000) and differentiates it from
   the abandoned PyYaml module.
-
