@@ -9,6 +9,7 @@ pypika package
    pypika.functions
    pypika.pseudocolumns
    pypika.queries
+   pypika.sessions
    pypika.terms
    pypika.utils
 
