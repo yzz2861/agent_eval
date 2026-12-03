@@ -1,0 +1,652 @@
+{
+  "aiosqlite": {
+    "upstream": "https://github.com/omnilib/aiosqlite",
+    "license": "MIT",
+    "upstream_sha": "9b127cecc7de843bf4f343b6da63b641866533fb",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/9b127cecc7de843bf4f343b6da63b641866533fb",
+    "source_ref": "gsb/20260926/aiosqlite-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m unittest -q aiosqlite.tests.smoke.SmokeTest",
+    "baseline_seconds": 0.405,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "attrs": {
+    "upstream": "https://github.com/python-attrs/attrs",
+    "license": "MIT",
+    "upstream_sha": "d4bd70b1bfd4091e5259a6ca9bcf36aa2dc8a992",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/a94c150fae331e2f2f089176016f5baa87b252d6",
+    "source_ref": "ds/20261201/python-backend145/initial/attrs",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_converters.py tests/test_validators.py",
+    "baseline_seconds": 0.624,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "blinker": {
+    "upstream": "https://github.com/pallets-eco/blinker",
+    "license": "MIT",
+    "upstream_sha": "c3364059663df1ddce32799d6b1922af89a345f6",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/c3364059663df1ddce32799d6b1922af89a345f6",
+    "source_ref": "gsb/20261001/blinker-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_signals.py tests/test_context.py -p pytest_asyncio.plugin",
+    "baseline_seconds": 0.387,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "bottle": {
+    "upstream": "https://github.com/bottlepy/bottle",
+    "license": "MIT",
+    "upstream_sha": "cbd569c447b3fd53f194cef9a306146ce6a07a59",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/cbd569c447b3fd53f194cef9a306146ce6a07a59",
+    "source_ref": "gsb/20261001/bottle-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m unittest -q test.test_mount test.test_router test.test_wsgi",
+    "baseline_seconds": 0.134,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "croniter": {
+    "upstream": "https://github.com/pallets-eco/croniter",
+    "license": "MIT",
+    "upstream_sha": "d409aa546f8305740c7f107fe1d28fa785c12fc7",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/8ca50bbd500740aefeea41ae25861f3257c74c79",
+    "source_ref": "ds/20261201/python-backend145/initial/croniter",
+    "runtime_dependencies": [
+      "python-dateutil"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider src/croniter/tests/test_croniter_range.py src/croniter/tests/test_croniter_dst_repetition.py src/croniter/tests/test_croniter_hash.py",
+    "baseline_seconds": 0.84,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "diskcache": {
+    "upstream": "https://github.com/grantjenks/python-diskcache",
+    "license": "Apache-2.0",
+    "upstream_sha": "ebfa37cd99d7ef716ec452ad8af4b4276a8e2233",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ebfa37cd99d7ef716ec452ad8af4b4276a8e2233",
+    "source_ref": "gsb/20260927/diskcache-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_recipes.py",
+    "baseline_seconds": 1.819,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "huey": {
+    "upstream": "https://github.com/coleifer/huey",
+    "license": "MIT",
+    "upstream_sha": "7ea73730b9b6d413effdd67880970eb3e674974c",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/3a80fa702ebd13945541331e259d516d353d6490",
+    "source_ref": "ds/20261201/python-backend145/initial/huey",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m unittest -q huey.tests.test_crontab huey.tests.test_signals huey.tests.test_sql_huey.TestSqlStorage.test_sql_huey_basic",
+    "baseline_seconds": 0.129,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "ijson": {
+    "upstream": "https://github.com/ICRAR/ijson",
+    "license": "BSD-3-Clause",
+    "upstream_sha": "d2d6b9879acfd3b5d0280032b6a503c72ddd594c",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/72ef5d211b8b51eb740f04ff7f5e8f166531ba29",
+    "source_ref": "ds/20261130/python150/ijson-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+      "IJSON_BACKEND": "python"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_base.py tests/test_basic_parse.py tests/test_parse.py",
+    "baseline_seconds": 0.545,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "jinja": {
+    "upstream": "https://github.com/pallets/jinja",
+    "license": "BSD-3-Clause",
+    "upstream_sha": "5ef70112a1ff19c05324ff889dd30405b1002044",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/2f97cd4d1633a28f78c49c1af66c60c4a0425449",
+    "source_ref": "ds/20261201/python-backend145/initial/jinja",
+    "runtime_dependencies": [
+      "markupsafe"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_loader.py tests/test_inheritance.py tests/test_async.py",
+    "baseline_seconds": 0.596,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "jsonpatch": {
+    "upstream": "https://github.com/stefankoegl/python-json-patch",
+    "license": "BSD-3-Clause",
+    "upstream_sha": "14c5158018c710841fb7c19a18275bad728af2d2",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/9022e8610144f897c3ba226c149885efa941feb8",
+    "source_ref": "ds/20261201/python-backend145/initial/jsonpatch",
+    "runtime_dependencies": [
+      "jsonpointer>=3.8"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests.py -k 'not test_tutorial'",
+    "baseline_seconds": 2.315,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "marshmallow": {
+    "upstream": "https://github.com/marshmallow-code/marshmallow",
+    "license": "MIT",
+    "upstream_sha": "7f0792bd7a06f72e393ec866ac1e89e1502ccfe1",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/7f0792bd7a06f72e393ec866ac1e89e1502ccfe1",
+    "source_ref": "gsb/20260927/marshmallow-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_deserialization.py tests/test_serialization.py tests/test_error_store.py",
+    "baseline_seconds": 0.736,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "peewee": {
+    "upstream": "https://github.com/coleifer/peewee",
+    "license": "MIT",
+    "upstream_sha": "f064da0b639bd9ff23044e1c14126668601a4a6b",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/f064da0b639bd9ff23044e1c14126668601a4a6b",
+    "source_ref": "gsb/20260927/peewee-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m unittest -q tests.sqlite.TestFTS5",
+    "baseline_seconds": 0.397,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "pluggy": {
+    "upstream": "https://github.com/pytest-dev/pluggy",
+    "license": "MIT",
+    "upstream_sha": "38e558f33f11065c7437d4cf420e675cd1b62660",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/b7907ffce94e74aeea9c0c514b8824cecf193ce9",
+    "source_ref": "ds/20261201/python-backend145/initial/pluggy",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider testing/test_pluginmanager.py testing/test_hookcaller.py testing/test_multicall.py",
+    "baseline_seconds": 0.277,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "pypika": {
+    "upstream": "https://github.com/kayak/pypika",
+    "license": "Apache-2.0",
+    "upstream_sha": "5e800d83a0f0ae14210410c02fd97e51e2e3f1d5",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/5e800d83a0f0ae14210410c02fd97e51e2e3f1d5",
+    "source_ref": "gsb/20261001/pypika-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m unittest -q pypika.tests.test_selects.OrderByTests pypika.tests.test_tuples",
+    "baseline_seconds": 0.068,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "pyyaml": {
+    "upstream": "https://github.com/yaml/pyyaml",
+    "license": "MIT",
+    "upstream_sha": "29d7735966c3dbb9043bb3975a372d12f3e2fe75",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ca7d390baf1d4bb5e386e9cc1585a3710e470d27",
+    "source_ref": "ds/20261201/python-backend145/initial/pyyaml",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_merge.py tests/test_dump_load.py",
+    "baseline_seconds": 0.168,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "requests": {
+    "upstream": "https://github.com/psf/requests",
+    "license": "Apache-2.0",
+    "upstream_sha": "3c7baaa05ab4aa49cc819ce3a819d260de19c157",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/0d07948679342d1ca5f18022a7995af1cfbb49e9",
+    "source_ref": "ds/20261201/python-backend145/initial/requests",
+    "runtime_dependencies": [
+      "urllib3",
+      "idna",
+      "certifi",
+      "charset-normalizer"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_adapters.py tests/test_hooks.py tests/test_structures.py",
+    "baseline_seconds": 0.443,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "sqlparse": {
+    "upstream": "https://github.com/andialbrecht/sqlparse",
+    "license": "BSD-3-Clause",
+    "upstream_sha": "7d5bbe37a381913c2e86c135833ce4329c642cd0",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/84c6e4f4235ac6277aa458cb37f53df831e5750a",
+    "source_ref": "ds/20261201/python-backend145/initial/sqlparse",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_parse.py tests/test_grouping.py tests/test_split.py",
+    "baseline_seconds": 0.379,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "starlette": {
+    "upstream": "https://github.com/Kludex/starlette",
+    "license": "BSD-3-Clause",
+    "upstream_sha": "f921737aae354097d45aa95d3fbad0c1b2af0447",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/e804e5408914ed5edb0da06a14dee1786e19361d",
+    "source_ref": "ds/20261201/python-backend145/initial/starlette",
+    "runtime_dependencies": [
+      "anyio",
+      "typing_extensions>=4.10.0 (Python 3.12)"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider -p anyio.pytest_plugin tests/test_routing.py tests/test_testclient.py -k '(test_client or test_reverse_urls or test_streaming_response or test_closing_unfinished_response) and not trio'",
+    "baseline_seconds": 0.875,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "tenacity": {
+    "upstream": "https://github.com/jd/tenacity",
+    "license": "Apache-2.0",
+    "upstream_sha": "aac059c906170ee7b6ce1aa086a226f3aded5c99",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/915dab7b27e97ccfc1afe0f89e867f0f671096fa",
+    "source_ref": "ds/20261201/python-backend145/initial/tenacity",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_tenacity.py tests/test_asyncio.py tests/test_after.py",
+    "baseline_seconds": 2.084,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "tinydb": {
+    "upstream": "https://github.com/msiemens/tinydb",
+    "license": "MIT",
+    "upstream_sha": "811910ccf6eeb84a76bf5fdd8ce36800737edf22",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/c9c4616e9f4fd94123ed732b72a4afd3a19d78b1",
+    "source_ref": "ds/20261201/python-backend145/initial/tinydb",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_tables.py tests/test_queries.py tests/test_middlewares.py",
+    "baseline_seconds": 0.258,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "transitions": {
+    "upstream": "https://github.com/pytransitions/transitions",
+    "license": "MIT",
+    "upstream_sha": "bd42b38f3627e6bca7274fb4d9af2e105f75da7c",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/63da0bc8e03b350fe2a8a586ba2e572daf93e512",
+    "source_ref": "ds/20261201/python-backend145/initial/transitions",
+    "runtime_dependencies": [
+      "six"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_core.py tests/test_nesting.py tests/test_parallel.py",
+    "baseline_seconds": 0.772,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "webob": {
+    "upstream": "https://github.com/Pylons/webob",
+    "license": "MIT",
+    "upstream_sha": "c0d70f985ff6f04dcc59822ca5216cfd0ada666c",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/c0d70f985ff6f04dcc59822ca5216cfd0ada666c",
+    "source_ref": "gsb/20261001/webob-initial",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_request.py tests/test_response.py tests/test_dec.py tests/test_acceptparse.py",
+    "baseline_seconds": 1.155,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "werkzeug": {
+    "upstream": "https://github.com/pallets/werkzeug",
+    "license": "BSD-3-Clause",
+    "upstream_sha": "0f43c6ebd426039e4b99ec22535c2c8a2ec2f69f",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/3048680e44f52533997a6424c5efebf88d1392bb",
+    "source_ref": "ds/20261201/python-backend145/initial/werkzeug",
+    "runtime_dependencies": [
+      "markupsafe"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_routing.py tests/test_test.py tests/test_http.py",
+    "baseline_seconds": 1.689,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "wsproto": {
+    "upstream": "https://github.com/python-hyper/wsproto",
+    "license": "MIT",
+    "upstream_sha": "5e0685d0740ec30716897442f336de1118f5f40a",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ee22e9aaf78dba7ffb4a54251733cbd18b8d3375",
+    "source_ref": "ds/20261201/python-backend145/initial/wsproto",
+    "runtime_dependencies": [
+      "h11"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_connection.py tests/test_handshake.py tests/test_permessage_deflate.py",
+    "baseline_seconds": 0.336,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "zipstream-ng": {
+    "upstream": "https://github.com/pR0Ps/zipstream-ng",
+    "license": "LGPL-3.0-only",
+    "upstream_sha": "34dbfb743fd46e70706544a818994f55e62c8f99",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/784cd7b950808ab1a41515c1a01d6c2a0f54aeb8",
+    "source_ref": "ds/20261202/python-backend130/initial/zipstream-ng",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_zipstream.py -k 'not zip64'",
+    "baseline_seconds": 0.513,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "alembic": {
+    "upstream": "https://github.com/sqlalchemy/alembic",
+    "license": "MIT",
+    "upstream_sha": "c3adae98ecb16b1c4dc2b0aecd2ed0febcdf6557",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/106dc384805eb37ad029ed207be1f3a8070d4be8",
+    "source_ref": "ds/20261202/python-backend130/initial/alembic",
+    "runtime_dependencies": [
+      "SQLAlchemy>=2.0",
+      "Mako",
+      "typing-extensions>=4.12",
+      "tomli;python_version<'3.11'"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -c 'from sqlalchemy import create_engine, Column, Integer, inspect; from alembic.migration import MigrationContext; from alembic.operations import Operations; e=create_engine(\"sqlite://\"); exec(\"with e.begin() as c:\\n op=Operations(MigrationContext.configure(c))\\n op.create_table('\"'\"'probe'\"'\"', Column('\"'\"'id'\"'\"', Integer, primary_key=True))\\n with op.batch_alter_table('\"'\"'probe'\"'\"', recreate='\"'\"'always'\"'\"') as b: b.add_column(Column('\"'\"'site'\"'\"',Integer))\\n assert [x['\"'\"'name'\"'\"'] for x in inspect(c).get_columns('\"'\"'probe'\"'\"')] == ['\"'\"'id'\"'\"','\"'\"'site'\"'\"']\\n\"); print(\"SQLite batch operation passed\")'",
+    "baseline_seconds": 0.546,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "apscheduler": {
+    "upstream": "https://github.com/agronholm/apscheduler",
+    "license": "MIT",
+    "upstream_sha": "a37e6c970419a29588818dd91bd2052776849b2b",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/754c47c677af9071774110e21439cc2f2cff5374",
+    "source_ref": "ds/20261202/python-backend130/initial/apscheduler",
+    "runtime_dependencies": [
+      "anyio ~= 4.0",
+      "attrs >= 22.1",
+      "tenacity >= 8.0, < 10.0",
+      "tzlocal >= 3.0"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -c 'from datetime import datetime, timezone; from apscheduler import Scheduler; from apscheduler.triggers.date import DateTrigger; exec(\"def work(): return 7\\nwith Scheduler() as s:\\n assert s.add_schedule(work, DateTrigger(datetime.now(timezone.utc)), id='\"'\"'sample'\"'\"') == '\"'\"'sample'\"'\"'\\n assert s.get_schedule('\"'\"'sample'\"'\"').id == '\"'\"'sample'\"'\"'\\n s.start_in_background()\\n assert s.run_job(work) == 7\\n\"); print(\"memory datastore and scheduler passed\")'",
+    "baseline_seconds": 0.185,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "dogpile-cache": {
+    "upstream": "https://github.com/sqlalchemy/dogpile.cache",
+    "license": "MIT",
+    "upstream_sha": "dc9f42331aeb796694c0d04b9a8cd01cbaa4e09d",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/134ffcd1050adb13707db67b6089d1dbbeceb72e",
+    "source_ref": "ds/20261202/python-backend130/initial/dogpile-cache",
+    "runtime_dependencies": [
+      "decorator>=4.0.0",
+      "stevedore>=3.0.0",
+      "typing_extensions>=4.0.1;python_version<'3.11'"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider -o filterwarnings=default -m 'not time_intensive' tests/cache/test_memory_backend.py tests/cache/test_region.py -k 'test_set_get_value or test_multi_creator or test_should_cache_fn or test_should_set_multiple_values or test_get_value_metadata or test_replace_backend_config'",
+    "baseline_seconds": 1.294,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "dramatiq": {
+    "upstream": "https://github.com/Bogdanp/dramatiq",
+    "license": "LGPL-3.0-or-later",
+    "upstream_sha": "f9fa7da726262619e7d9d4569c5275d555ef5912",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ba4bf1789c8e80319a30feb731dfcffa2edf90af",
+    "source_ref": "ds/20261202/python-backend130/initial/dramatiq",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -c 'import dramatiq\nfrom dramatiq.brokers.stub import StubBroker\nb=StubBroker()\ndone=[]\n@dramatiq.actor(broker=b)\ndef stage(x):\n    done.append(x)\nw=dramatiq.Worker(b,worker_timeout=25,worker_threads=1)\nw.start()\ntry:\n    stage.send(42)\n    b.join(stage.queue_name,timeout=2000)\n    assert done==[42]\nfinally:\n    w.stop(timeout=2000)\n    b.close()\nprint(\"in-memory actor round trip passed\")'",
+    "baseline_seconds": 0.146,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "fakeredis": {
+    "upstream": "https://github.com/cunla/fakeredis-py",
+    "license": "BSD-3-Clause",
+    "upstream_sha": "af7e9cf82fd9391a4f9495d14a965e8abca18738",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ecccb4c9e94eff1211d32bdd452ef09c13d77dae",
+    "source_ref": "ds/20261202/python-backend130/initial/fakeredis",
+    "runtime_dependencies": [
+      "redis>=4.3",
+      "sortedcontainers>=2",
+      "typing-extensions>=4.7 ; python_version < '3.11'"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -c 'from fakeredis import FakeRedis,FakeServer\ns=FakeServer()\na,b=FakeRedis(server=s),FakeRedis(server=s)\nkey=a.xadd(\"work\",{\"file\":\"a\"})\na.xgroup_create(\"work\",\"operators\",id=0)\nassert b.xreadgroup(\"operators\",\"first\",{\"work\":\">\"})[0][1][0][0]==key\nassert a.xack(\"work\",\"operators\",key)==1\nassert a.xpending(\"work\",\"operators\")[\"pending\"]==0\nwith a.pipeline(transaction=True) as p:\n    assert p.set(\"result\",1).incr(\"result\").execute()==[True,2]\nassert b.get(\"result\")==b\"2\"\nprint(\"in-memory stream group and transaction passed\")'",
+    "baseline_seconds": 0.355,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "falcon": {
+    "upstream": "https://github.com/falconry/falcon",
+    "license": "Apache-2.0",
+    "upstream_sha": "5fd985e8e46841254c116bb6f1b5fb2c136ed579",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/eb86a57a484f407e13b1ed3d6c509aa0af593a43",
+    "source_ref": "ds/20261202/python-backend130/initial/falcon",
+    "runtime_dependencies": [],
+    "runtime_versions": {
+      "python": "Python 3.12.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider tests/test_middleware.py tests/test_response.py tests/test_app_initializers.py",
+    "baseline_seconds": 0.475,
+    "baseline_status": "本机原生环境已重跑通过"
+  },
+  "referencing": {
+    "upstream": "https://github.com/python-jsonschema/referencing",
+    "license": "MIT",
+    "upstream_sha": "45e3c7f0b8191f6f433417d26a59e1e2857f0fcb",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/10fdf799e65de7d1a5a8122425085c54c5d2a329",
+    "source_ref": "ds/20261202/python-backend130/initial/referencing",
+    "runtime_dependencies": [
+      "attrs>=22.2.0",
+      "rpds-py>=0.7.0"
+    ],
+    "runtime_versions": {
+      "python": "Python 3.13.13"
+    },
+    "environment": {
+      "PYTHONPATH": "src:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    },
+    "command": "python -m pytest -q -o addopts= -p no:cacheprovider referencing/tests/test_core.py referencing/tests/test_jsonschema.py referencing/tests/test_retrieval.py",
+    "baseline_seconds": 0.436,
+    "baseline_status": "本机原生环境已重跑通过"
+  }
+}
