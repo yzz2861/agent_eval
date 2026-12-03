@@ -146,6 +146,19 @@ routes = [
 app = Starlette(routes=routes)
 ```
 
+### Conditional takeover and fallback
+
+When an old path prefix is being migrated to a new sub-application, a plain
+Mount always forwards every matching request to the mounted app. For opt-in
+cutover, Starlette provides ConditionalMount (and the ConditionalFallback
+ASGI core): a probe decides whether the new application owns the request
+because the business object exists, whether the request should be returned to
+a legacy fallback application when the resource is missing, or whether the
+method is not allowed. The request body remains owned by the final winning
+route and the fallback still receives the complete stream. See the
+[Conditional Takeover and Fallback](takeover.md) guide for the full
+example and API reference.
+
 ## Reverse URL lookups
 
 You'll often want to be able to generate the URL for a particular route,

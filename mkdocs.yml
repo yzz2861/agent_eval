@@ -37,6 +37,7 @@ nav:
       - Responses: "responses.md"
       - WebSockets: "websockets.md"
       - Routing: "routing.md"
+      - Conditional Takeover: "takeover.md"
       - Endpoints: "endpoints.md"
       - Middleware: "middleware.md"
       - Static Files: "staticfiles.md"

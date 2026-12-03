@@ -23,6 +23,12 @@ from starlette.middleware import Middleware
 from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, RedirectResponse, Response
+from starlette.takeover import (
+    ConditionalFallback,
+    TakeoverAction as TakeoverAction,
+    TakeoverDecision as TakeoverDecision,
+    coerce_takeover_decision as coerce_takeover_decision,
+)
 from starlette.types import ASGIApp, Lifespan, Receive, Scope, Send
 from starlette.websockets import WebSocket, WebSocketClose
 
@@ -379,6 +385,10 @@ class Mount(BaseRoute):
         *,
         middleware: Sequence[Middleware] | None = None,
         max_body_size: int | None = None,
+        fallback: ASGIApp | None = None,
+        decide: Callable[[Request], Any] | None = None,
+        check: Callable[[Request], Any] | None = None,
+        probe: Callable[[Request], Any] | None = None,
     ) -> None:
         assert path == "" or path.startswith("/"), "Routed paths must start with '/'"
         assert app is not None or routes is not None, "Either 'app=...', or 'routes=' must be specified"
@@ -395,6 +405,13 @@ class Mount(BaseRoute):
             self.app = RequestBodyLimitMiddleware(self.app, max_body_size=max_body_size)
         self.name = name
         self.path_regex, self.path_format, self.param_convertors = compile_path(self.path + "/{path:path}")
+
+        self._takeover_conditional: ConditionalFallback | None = None
+        takeover_probe = decide if decide is not None else (check if check is not None else probe)
+        if takeover_probe is not None:
+            if fallback is None:
+                raise TypeError("A Mount with a takeover probe requires a 'fallback' ASGI application.")
+            self._takeover_conditional = ConditionalFallback(self.app, fallback, decide=takeover_probe)
 
     @property
     def routes(self) -> list[BaseRoute]:
@@ -461,7 +478,10 @@ class Mount(BaseRoute):
         raise NoMatchFound(name, path_params)
 
     async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
-        await self.app(scope, receive, send)
+        if self._takeover_conditional is not None:
+            await self._takeover_conditional(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
 
     def __eq__(self, other: Any) -> bool:
         return isinstance(other, Mount) and self.path == other.path and self.app == other.app
@@ -470,6 +490,110 @@ class Mount(BaseRoute):
         class_name = self.__class__.__name__
         name = self.name or ""
         return f"{class_name}(path={self.path!r}, name={name!r}, app={self.app!r})"
+
+
+class ConditionalMount(Mount):
+    """
+    A :class:`Mount` with an opt-in pre-takeover determination.
+
+    This is the routing-level entry point for migrating old paths to a new
+    sub-application. The primary ``app`` is the new sub-application; the
+    ``fallback`` is the legacy application that keeps serving the path when
+    the probe declines. The ``decide`` probe receives the request and returns
+    a :class:`~starlette.takeover.TakeoverDecision` (or a compatible value):
+
+    * ``TAKE_OVER`` -- the business object was found and the new app handles
+      the request (its final route reads the body);
+    * ``FALL_BACK`` -- no business object exists, so the request is handed to
+      the legacy ``fallback`` with the complete request stream intact;
+    * ``METHOD_NOT_ALLOWED`` -- the resource exists but the method does not
+      match, producing a ``405`` response with an ``Allow`` header.
+
+    Exceptions raised by the probe are real failures and propagate through the
+    surrounding application (for example as a ``500``), instead of triggering
+    a fallback.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        app: ASGIApp | None = None,
+        routes: Sequence[BaseRoute] | None = None,
+        *,
+        fallback: ASGIApp | None = None,
+        fallback_routes: Sequence[BaseRoute] | None = None,
+        decide: Callable[[Request], Any] | None = None,
+        check: Callable[[Request], Any] | None = None,
+        probe: Callable[[Request], Any] | None = None,
+        name: str | None = None,
+        middleware: Sequence[Middleware] | None = None,
+        max_body_size: int | None = None,
+    ) -> None:
+        super().__init__(
+            path,
+            app=app,
+            routes=routes,
+            name=name,
+            middleware=middleware,
+            max_body_size=max_body_size,
+        )
+
+        if fallback is None:
+            if fallback_routes is not None:
+                fallback = Router(routes=fallback_routes)
+            else:
+                raise TypeError(
+                    "ConditionalMount requires a 'fallback' ASGI app or 'fallback_routes' for the legacy handler."
+                )
+        self.fallback_app: ASGIApp = fallback
+
+        takeover_probe = decide if decide is not None else (check if check is not None else probe)
+        if takeover_probe is None:
+            raise TypeError(
+                "ConditionalMount requires a 'decide' probe that performs the opt-in pre-takeover determination."
+            )
+        self.decide = takeover_probe
+        self.conditional_app = ConditionalFallback(self.app, self.fallback_app, decide=self.decide)
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await self.conditional_app(scope, receive, send)
+
+    def __repr__(self) -> str:
+        class_name = self.__class__.__name__
+        name = self.name or ""
+        return (
+            f"{class_name}(path={self.path!r}, name={name!r}, app={self.app!r}, "
+            f"fallback={self.fallback_app!r}, decide={self.decide!r})"
+        )
+
+
+# Descriptive aliases for the conditional two-layer mount.
+FallbackMount = ConditionalMount
+TakeoverMount = ConditionalMount
+PreTakeoverMount = ConditionalMount
+ConditionalTakeoverMount = ConditionalMount
+
+
+def conditional_mount(
+    path: str,
+    app: ASGIApp,
+    fallback: ASGIApp,
+    decide: Callable[[Request], Any],
+    name: str | None = None,
+    *,
+    middleware: Sequence[Middleware] | None = None,
+    max_body_size: int | None = None,
+) -> ConditionalMount:
+    """Create a ConditionalMount pairing a new app with a legacy fallback."""
+    return ConditionalMount(
+        path,
+        app=app,
+        fallback=fallback,
+        decide=decide,
+        name=name,
+        middleware=middleware,
+        max_body_size=max_body_size,
+    )
 
 
 class Host(BaseRoute):
@@ -740,6 +864,30 @@ class Router:
     def mount(self, path: str, app: ASGIApp, name: str | None = None) -> None:  # pragma: no cover
         route = Mount(path, app=app, name=name)
         self.routes.append(route)
+
+    def conditional_mount(
+        self,
+        path: str,
+        app: ASGIApp,
+        fallback: ASGIApp,
+        decide: Callable[[Request], Any],
+        name: str | None = None,
+        *,
+        middleware: Sequence[Middleware] | None = None,
+        max_body_size: int | None = None,
+    ) -> ConditionalMount:
+        """Append a :class:`ConditionalMount` that can fall back to ``fallback``."""
+        route = ConditionalMount(
+            path,
+            app=app,
+            fallback=fallback,
+            decide=decide,
+            name=name,
+            middleware=middleware,
+            max_body_size=max_body_size,
+        )
+        self.routes.append(route)
+        return route
 
     def host(self, host: str, app: ASGIApp, name: str | None = None) -> None:  # pragma: no cover
         route = Host(host, app=app, name=name)
