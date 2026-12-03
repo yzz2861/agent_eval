@@ -109,6 +109,7 @@ from pypika.terms import (
 # noinspection PyUnresolvedReferences
 from pypika.utils import (
     CaseException,
+    DialectNotSupported,
     FunctionException,
     GroupingException,
     JoinException,
@@ -168,6 +169,7 @@ __all__ = (
     'Tuple',
     'CustomFunction',
     'CaseException',
+    'DialectNotSupported',
     'GroupingException',
     'JiraQuery',
     'JoinException',

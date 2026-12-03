@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import sys
 from collections.abc import Sequence
 from copy import copy
@@ -23,6 +24,7 @@ from pypika.terms import (
     ValueWrapper,
 )
 from pypika.utils import (
+    DialectNotSupported,
     JoinException,
     QueryException,
     RollupException,
@@ -714,6 +716,7 @@ class QueryBuilder(Selectable, Term):
     ALIAS_QUOTE_CHAR = None
     QUERY_ALIAS_QUOTE_CHAR = None
     QUERY_CLS = Query
+    SUPPORTS_RETURNING = False
 
     def __init__(
         self,
@@ -758,6 +761,9 @@ class QueryBuilder(Selectable, Term):
 
         self._updates = []
 
+        self._returns = []
+        self._return_star = False
+
         self._select_star = False
         self._select_star_tables = set()
         self._mysql_rollup = False
@@ -788,6 +794,7 @@ class QueryBuilder(Selectable, Term):
         newone._joins = copy(self._joins)
         newone._unions = copy(self._unions)
         newone._updates = copy(self._updates)
+        newone._returns = copy(self._returns)
         newone._force_indexes = copy(self._force_indexes)
         newone._use_indexes = copy(self._use_indexes)
         return newone
@@ -1174,6 +1181,75 @@ class QueryBuilder(Selectable, Term):
 
     def _select_other(self, function: Function) -> None:
         self._selects.append(function)
+
+    @builder
+    def returning(self, *terms: Any) -> None:
+        if not self.SUPPORTS_RETURNING:
+            dialect = self.dialect.value if isinstance(self.dialect, Dialects) else self.dialect
+            raise DialectNotSupported(f"Dialect {dialect or 'unknown'} does not support RETURNING")
+
+        if not any([self._insert_table, self._update_table, self._delete_from]):
+            raise QueryException("Returning can't be used in this query")
+
+        for term in terms:
+            if isinstance(term, Field):
+                self._return_field(term)
+            elif isinstance(term, str):
+                self._return_field_str(term)
+            elif isinstance(term, (Function, ArithmeticExpression)):
+                if term.is_aggregate:
+                    raise QueryException("Aggregate functions are not allowed in returning")
+                self._return_other(term)
+            else:
+                self._return_other(self.wrap_constant(term, self._wrapper_cls))
+
+    def _validate_returning_term(self, term: Term) -> None:
+        for field in term.fields_():
+            table_is_insert_or_update_table = field.table in {self._insert_table, self._update_table}
+            join_tables = set(itertools.chain.from_iterable([j.criterion.tables_ for j in self._joins]))
+            join_and_base_tables = set(self._from) | join_tables
+            table_not_base_or_join = bool(term.tables_ - join_and_base_tables)
+            if not table_is_insert_or_update_table and table_not_base_or_join:
+                raise QueryException("You can't return from other tables")
+
+    def _set_returns_for_star(self) -> None:
+        self._returns = [returning for returning in self._returns if not hasattr(returning, "table")]
+        self._return_star = True
+
+    def _return_field(self, term: str | Field) -> None:
+        if self._return_star:
+            return
+
+        self._validate_returning_term(term)
+
+        if isinstance(term, Star):
+            self._set_returns_for_star()
+
+        self._returns.append(term)
+
+    def _return_field_str(self, term: str | Field) -> None:
+        if term == "*":
+            self._set_returns_for_star()
+            self._returns.append(Star())
+            return
+
+        if self._insert_table:
+            self._return_field(Field(term, table=self._insert_table))
+        elif self._update_table:
+            self._return_field(Field(term, table=self._update_table))
+        elif self._delete_from:
+            self._return_field(Field(term, table=self._from[0]))
+        else:
+            raise QueryException("Returning can't be used in this query")
+
+    def _return_other(self, function: Term) -> None:
+        self._validate_returning_term(function)
+        self._returns.append(function)
+
+    def _returning_sql(self, **kwargs: Any) -> str:
+        return " RETURNING {returning}".format(
+            returning=",".join(term.get_sql(with_alias=True, **kwargs) for term in self._returns),
+        )
 
     def fields_(self) -> list[Field]:
         # Don't return anything here. Subqueries have their own fields.

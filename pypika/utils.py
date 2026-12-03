@@ -39,7 +39,7 @@ class RollupException(Exception):
     pass
 
 
-class DialectNotSupported(Exception):
+class DialectNotSupported(QueryException):
     pass
 
 
