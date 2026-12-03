@@ -9,7 +9,14 @@ import sqlite3
 import tempfile
 import time
 
-from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
+from .core import (
+    DEFAULT_SETTINGS,
+    ENOVAL,
+    Cache,
+    Disk,
+    MaintenanceResult,
+    Timeout,
+)
 from .persistent import Deque, Index
 
 
@@ -419,6 +426,34 @@ class FanoutCache:
 
         """
         return self._remove('expire', args=(time.time(),), retry=retry)
+
+    def maintain(self, now=None, limit=100, retry=False):
+        """Remove a bounded number of expired items from cache shards.
+
+        Each shard receives the remaining item budget so the result never
+        considers more than `limit` expired rows across all shards.
+
+        :param float now: current time (default None, ``time.time()`` used)
+        :param int limit: maximum number of expired rows to consider
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: aggregate counts of rows found, removed, and locked
+
+        """
+        timestamp = time.time() if now is None else now
+        found = removed = locked = 0
+
+        for shard in self._shards:
+            remaining = limit - found
+
+            if remaining <= 0:
+                break
+
+            result = shard.maintain(timestamp, limit=remaining, retry=retry)
+            found += result.found
+            removed += result.removed
+            locked += result.locked
+
+        return MaintenanceResult(found, removed, locked)
 
     def create_tag_index(self):
         """Create tag index on cache database.

@@ -228,6 +228,14 @@ includes expired items because it is a read-only operation. To exclude expired
 items you must explicitly call :meth:`expire <diskcache.Cache.expire>` which
 works regardless of the :ref:`cull_limit <tutorial-settings>`.
 
+Use :meth:`maintain <diskcache.Cache.maintain>` when cleanup work needs a
+bounded budget. It returns a named tuple with `found`, `removed`, and `locked`
+counts. A nonzero `locked` count means another writer held the SQLite lock and
+the same expired rows can be considered again on the next call::
+
+    >>> cache.maintain(limit=100)
+    MaintenanceResult(found=100, removed=100, locked=0)
+
     >>> for num in range(100):
     ...     _ = cache.set(num, num, tag='odd' if num % 2 else 'even')
     >>> cache.evict('even')

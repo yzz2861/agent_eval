@@ -634,6 +634,192 @@ def test_expire(cache):
     assert len(cache.check()) == 0
 
 
+def test_maintain_budget(cache):
+    cache.reset('cull_limit', 0)
+    now = time.time()
+
+    with mock.patch('time.time', mock.Mock(return_value=now)):
+        for value in range(25):
+            assert cache.set(value, value, expire=1)
+
+    result = cache.maintain(now + 2, limit=10)
+    assert result == dc.MaintenanceResult(10, 10, 0)
+    assert len(cache) == 15
+
+    result = cache.maintain(now + 2, limit=10)
+    assert result == dc.MaintenanceResult(10, 10, 0)
+    assert len(cache) == 5
+
+    result = cache.maintain(now + 2, limit=10)
+    assert result == dc.MaintenanceResult(5, 5, 0)
+    assert len(cache) == 0
+
+    result = cache.maintain(now + 2, limit=10)
+    assert result == dc.MaintenanceResult(0, 0, 0)
+
+
+def test_maintain_uses_explicit_zero_timestamp(cache):
+    cache.reset('cull_limit', 0)
+    assert cache.set('key', 'value', expire=1)
+    assert cache.maintain(now=0, limit=10) == dc.MaintenanceResult(
+        0, 0, 0
+    )
+
+
+def test_maintain_non_positive_budget(cache):
+    cache.reset('cull_limit', 0)
+    assert cache.set('key', 'value', expire=1)
+
+    assert cache.maintain(limit=0) == dc.MaintenanceResult(0, 0, 0)
+    assert cache.maintain(limit=-1) == dc.MaintenanceResult(0, 0, 0)
+    assert len(cache) == 1
+
+
+def test_maintain_lock_retry(cache):
+    cache.reset('cull_limit', 0)
+    now = time.time()
+
+    with mock.patch('time.time', mock.Mock(return_value=now)):
+        for value in range(3):
+            assert cache.set(value, value, expire=1)
+
+    original_transact = cache._transact
+    calls = []
+
+    def locked_transact(retry=False, filename=None):
+        calls.append((retry, filename))
+        if len(calls) == 1:
+            raise dc.Timeout
+        return original_transact(retry=retry, filename=filename)
+
+    with mock.patch.object(cache, '_transact', locked_transact):
+        result = cache.maintain(now + 2, limit=10)
+        assert result == dc.MaintenanceResult(3, 0, 3)
+
+        result = cache.maintain(now + 2, limit=10)
+        assert result == dc.MaintenanceResult(3, 3, 0)
+
+    assert len(cache) == 0
+    assert len(cache.check()) == 0
+
+
+def test_maintain_retry_after_lock(cache):
+    cache.reset('cull_limit', 0)
+    now = time.time()
+
+    with mock.patch('time.time', mock.Mock(return_value=now)):
+        for value in range(3):
+            assert cache.set(value, value, expire=1)
+
+    original_transact = cache._transact
+    calls = []
+
+    def retry_transact(retry=False, filename=None):
+        calls.append(retry)
+        return original_transact(retry=retry, filename=filename)
+
+    with mock.patch.object(cache, '_transact', retry_transact):
+        result = cache.maintain(now + 2, limit=10, retry=True)
+
+    assert result == dc.MaintenanceResult(3, 3, 0)
+    assert calls == [True]
+    assert len(cache) == 0
+
+    for value in range(3):
+        assert cache.set(value, value, expire=1)
+
+    with mock.patch.object(
+        cache, '_transact', mock.Mock(side_effect=dc.Timeout)
+    ):
+        with pytest.raises(dc.Timeout):
+            cache.maintain(now + 2, limit=10, retry=True)
+
+
+def test_maintain_replaced_key_keeps_new_file(cache):
+    cache.reset('cull_limit', 0)
+    key = 'replaced-key'
+    large_value = b'old-value' * 2**15
+    now = time.time()
+
+    with mock.patch('time.time', mock.Mock(return_value=now)):
+        assert cache.set(key, large_value, expire=1)
+
+    old_filename = cache._sql(
+        'SELECT filename FROM Cache WHERE filename IS NOT NULL'
+    ).fetchone()[0]
+    old_path = op.join(cache.directory, old_filename)
+    assert op.exists(old_path)
+
+    candidates = cache._sql(
+        'SELECT rowid, key, raw, expire_time, filename FROM Cache'
+        ' WHERE ? < expire_time AND expire_time < ?',
+        (0, now + 2),
+    ).fetchall()
+    assert len(candidates) == 1
+
+    new_value = b'new-value' * 2**15
+
+    with mock.patch('time.time', mock.Mock(return_value=now + 2)):
+        assert cache.set(key, new_value, expire=60)
+
+    new_filename = cache._sql(
+        'SELECT filename FROM Cache'
+    ).fetchone()[0]
+    new_path = op.join(cache.directory, new_filename)
+    assert old_filename != new_filename
+    assert op.exists(new_path)
+
+    original_sql = cache._sql
+    original_remove = cache._disk.remove
+    removed_filenames = []
+
+    def record_remove(filename):
+        removed_filenames.append(filename)
+        return original_remove(filename)
+
+    def candidate_sql(statement, *args, **kwargs):
+        if statement.startswith(
+            'SELECT rowid, key, raw, expire_time, filename FROM Cache'
+        ) and 'LIMIT ?' in statement:
+            return mock.Mock(fetchall=mock.Mock(return_value=candidates))
+        return original_sql(statement, *args, **kwargs)
+
+    with mock.patch.object(
+        type(cache), '_sql', new_callable=mock.PropertyMock
+    ) as sql_property:
+        sql_property.return_value = candidate_sql
+        with mock.patch.object(cache._disk, 'remove', record_remove):
+            result = cache.maintain(now + 2, limit=10)
+
+    assert result == dc.MaintenanceResult(1, 0, 0)
+    assert removed_filenames == []
+    assert cache.get(key) == new_value
+    assert op.exists(new_path)
+    assert not op.exists(old_path)
+    assert len(cache.check()) == 0
+
+
+def test_expire_timeout_uses_maintain(cache):
+    with mock.patch.object(
+        cache,
+        'maintain',
+        mock.Mock(
+            side_effect=[
+                dc.MaintenanceResult(3, 3, 0),
+                dc.MaintenanceResult(2, 1, 2),
+            ]
+        ),
+    ) as maintain:
+        with pytest.raises(dc.Timeout) as exc_info:
+            cache.expire(123.4)
+
+    assert exc_info.value.args == (4,)
+    assert maintain.call_args_list == [
+        mock.call(123.4, limit=100, retry=False),
+        mock.call(123.4, limit=100, retry=False),
+    ]
+
+
 def test_tag_index():
     with dc.Cache(tag_index=True) as cache:
         assert cache.tag_index == 1

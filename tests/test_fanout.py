@@ -379,6 +379,44 @@ def test_expire(cache):
     assert cache.expire() == 100
 
 
+def test_maintain_budget(cache):
+    cache.reset('cull_limit', 0)
+    now = time.time()
+
+    with mock.patch('time.time', mock.Mock(return_value=now)):
+        for value in range(25):
+            assert cache.set(value, value, expire=1)
+
+    result = cache.maintain(now + 2, limit=10)
+    assert result == dc.MaintenanceResult(10, 10, 0)
+    assert len(cache) == 15
+
+    result = cache.maintain(now + 2, limit=10)
+    assert result == dc.MaintenanceResult(10, 10, 0)
+    assert len(cache) == 5
+
+    result = cache.maintain(now + 2, limit=10)
+    assert result == dc.MaintenanceResult(5, 5, 0)
+    assert len(cache) == 0
+
+
+def test_maintain_lock_result(cache):
+    shard_results = [
+        dc.MaintenanceResult(2, 2, 0),
+        dc.MaintenanceResult(3, 0, 3),
+    ]
+    shards = [mock.Mock(), mock.Mock()]
+    shards[0].maintain.side_effect = shard_results[:1]
+    shards[1].maintain.side_effect = shard_results[1:]
+
+    with mock.patch.object(cache, '_shards', new=tuple(shards)):
+        result = cache.maintain(123.4, limit=10)
+
+    assert result == dc.MaintenanceResult(5, 2, 3)
+    shards[0].maintain.assert_called_once_with(123.4, limit=10, retry=False)
+    shards[1].maintain.assert_called_once_with(123.4, limit=8, retry=False)
+
+
 def test_evict(cache):
     colors = ('red', 'blue', 'yellow')
 

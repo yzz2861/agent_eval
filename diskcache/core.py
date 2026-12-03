@@ -2,6 +2,7 @@
 """
 
 import codecs
+import collections as co
 import contextlib as cl
 import errno
 import functools as ft
@@ -38,6 +39,10 @@ class Constant(tuple):
 DBNAME = 'cache.db'
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
+
+MaintenanceResult = co.namedtuple(
+    'MaintenanceResult', ['found', 'removed', 'locked']
+)
 
 MODE_NONE = 0
 MODE_RAW = 1
@@ -2090,13 +2095,114 @@ class Cache:
         :raises Timeout: if database timeout occurs
 
         """
-        select = (
-            'SELECT rowid, expire_time, filename FROM Cache'
+        timestamp = time.time() if now is None else now
+        count = 0
+
+        while True:
+            result = self.maintain(timestamp, limit=100, retry=retry)
+            count += result.removed
+
+            if result.locked:
+                raise Timeout(count) from None
+
+            if not result.found:
+                break
+
+        return count
+
+    def maintain(self, now=None, limit=100, retry=False):
+        """Remove a bounded number of expired items from cache.
+
+        Expired rows are selected in one read and then removed in one short
+        write transaction. Rechecking each candidate inside the write
+        transaction prevents removing a row that was replaced by a foreground
+        write after the candidate selection.
+
+        File cleanup occurs only after the database transaction commits. Only
+        filenames belonging to rows deleted by that transaction are removed,
+        so replacing an expired key with a new value cannot cause the newer
+        value file to be deleted.
+
+        :param float now: current time (default None, ``time.time()`` used)
+        :param int limit: maximum number of expired rows to consider
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: counts of rows found, removed, and blocked by a lock
+        :raises Timeout: if database timeout occurs and retry is False
+
+        """
+        timestamp = time.time() if now is None else now
+
+        if limit <= 0:
+            return MaintenanceResult(0, 0, 0)
+
+        select_candidates = (
+            'SELECT rowid, key, raw, expire_time, filename FROM Cache'
             ' WHERE ? < expire_time AND expire_time < ?'
-            ' ORDER BY expire_time LIMIT ?'
+            ' ORDER BY expire_time, rowid LIMIT ?'
         )
-        args = [0, now or time.time(), 100]
-        return self._select_delete(select, args, row_index=1, retry=retry)
+        candidates = self._sql(
+            select_candidates, (0, timestamp, limit)
+        ).fetchall()
+
+        if not candidates:
+            return MaintenanceResult(0, 0, 0)
+
+        candidate_ids = [candidate[0] for candidate in candidates]
+        placeholders = ','.join('?' for _ in candidate_ids)
+        select_current = (
+            'SELECT rowid, key, raw, expire_time, filename FROM Cache'
+            ' WHERE rowid IN (%s) ORDER BY expire_time, rowid'
+        ) % placeholders
+        try:
+            with self._transact(retry) as (sql, cleanup):
+                current_rows = sql(select_current, candidate_ids).fetchall()
+                current_by_id = {row[0]: row for row in current_rows}
+                removable = []
+
+                for rowid, key, raw, expire_time, filename in candidates:
+                    current = current_by_id.get(rowid)
+
+                    if current is None:
+                        continue
+
+                    current_key = current[1]
+                    current_raw = current[2]
+                    current_expire = current[3]
+                    current_filename = current[4]
+
+                    if (
+                        current_key != key
+                        or current_raw != raw
+                        or current_expire != expire_time
+                        or current_filename != filename
+                        or current_expire is None
+                        or current_expire >= timestamp
+                    ):
+                        continue
+
+                    removable.append((rowid, filename))
+
+                if removable:
+                    delete_current = (
+                        'DELETE FROM Cache WHERE rowid IN (%s)' % (
+                            ','.join('?' for _ in removable)
+                        )
+                    )
+                    sql(
+                        delete_current,
+                        [rowid for rowid, _ in removable],
+                    )
+
+                    for _, filename in removable:
+                        cleanup(filename)
+        except Timeout:
+            if retry:
+                raise
+            return MaintenanceResult(len(candidates), 0, len(candidates))
+
+        return MaintenanceResult(
+            len(candidates), len(removable), 0
+        )
 
     def cull(self, retry=False):
         """Cull items from cache until volume is less than size limit.
