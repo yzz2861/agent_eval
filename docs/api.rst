@@ -18,6 +18,21 @@ Cursors
 .. autoclass:: aiosqlite.cursor.Cursor
     :special-members: __aiter__, __anext__, __aenter__, __aexit__
 
+User-defined functions
+----------------------
+
+.. autoclass:: FunctionRegistration
+    :members:
+
+.. autoclass:: FunctionRegistry
+    :members:
+
+.. autoclass:: FunctionStage
+    :members:
+
+.. autoclass:: FunctionStatus
+    :members:
+
 Errors
 ------
 
@@ -48,4 +63,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

@@ -333,6 +333,197 @@ class SmokeTest(IsolatedAsyncioTestCase):
             # Non-deterministic functions cannot be used in indexes
             await db.execute("create index t on foo(one_arg(bar))")
 
+    async def test_create_function_generation_blocked_by_partial_select(self):
+        """A partially consumed SELECT keeps the old payroll generation active.
+
+        Reproduces the hot-update failure: replacing the function while a
+        SELECT still has rows to consume makes SQLite reject the registration.
+        The failed attempt must report the ``register`` stage and leave the old
+        generation in effect, both in the registry and in SQL results.
+        """
+
+        def payroll_v1(hours):
+            return round(hours * 10.0, 2)
+
+        def payroll_v2(hours):
+            return round(hours * 12.5, 2)
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table shifts (hours real)")
+            await db.executemany(
+                "insert into shifts values (?)",
+                [(1.0,), (2.0,), (3.0,), (4.0,)],
+            )
+
+            self.assertEqual(await db.create_function("payroll", 1, payroll_v1), 1)
+            self.assertEqual(db.function_generation("payroll"), 1)
+
+            cursor = await db.execute(
+                "select payroll(hours) from shifts order by hours"
+            )
+            self.assertEqual(cursor.function_generation("payroll"), 1)
+            self.assertEqual(await cursor.fetchone(), (10.0,))
+            self.assertNotEqual(db.busy_cursors(), ())
+
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                await db.create_function("payroll", 1, payroll_v2)
+
+            error = caught.exception
+            self.assertEqual(error.function_name, "payroll")
+            self.assertEqual(error.function_stage, "register")
+            self.assertEqual(error.function_generation, 2)
+            self.assertEqual(error.function_active_generation, 1)
+
+            registration = db.function_registration("payroll")
+            self.assertIsNotNone(registration)
+            self.assertEqual(registration.status.value, "failed")
+            self.assertEqual(registration.stage.value, "register")
+            self.assertEqual(registration.generation, 2)
+            self.assertEqual(registration.active_generation, 1)
+            self.assertEqual(registration.effective_generation, 1)
+            self.assertFalse(registration.ok)
+            self.assertEqual(
+                registration.failed_stage, aiosqlite.FunctionStage.REGISTER
+            )
+            self.assertTrue(registration.blocking_cursors)
+            self.assertEqual(db.function_status("payroll")["status"], "failed")
+            blocking = db.busy_cursors()
+            self.assertEqual(
+                tuple(item.id for item in blocking), registration.blocking_cursors
+            )
+            self.assertIn("payroll", blocking[0].sql)
+
+            # SQL still executes the old implementation on both the same
+            # cursor and a freshly prepared statement.
+            self.assertEqual(await cursor.fetchone(), (20.0,))
+            async with db.execute("select payroll(5)") as probe:
+                self.assertEqual(await probe.fetchone(), (50.0,))
+                self.assertEqual(probe.function_generation("payroll"), 1)
+
+            # Cursor cleanup releases the statement that blocked registration.
+            self.assertEqual(await db.close_busy_cursors(), 1)
+            self.assertEqual(db.busy_cursors(), ())
+
+            self.assertEqual(await db.create_function("payroll", 1, payroll_v2), 2)
+            self.assertEqual(db.function_generation("payroll"), 2)
+            registration = db.function_registration("payroll")
+            self.assertEqual(registration.status.value, "active")
+            self.assertEqual(registration.stage.value, "complete")
+            self.assertEqual(registration.generation, 2)
+            self.assertTrue(registration.ok)
+            self.assertIsNone(registration.failed_stage)
+
+            async with db.execute("select payroll(5)") as probe:
+                self.assertEqual(await probe.fetchone(), (62.5,))
+                self.assertEqual(probe.function_generation("payroll"), 2)
+
+            versions = db.function_versions("payroll")
+            self.assertEqual(
+                [
+                    (item.attempt, item.generation, item.status.value)
+                    for item in versions
+                ],
+                [(1, 1, "superseded"), (2, 2, "failed"), (3, 2, "active")],
+            )
+
+    async def test_function_registry_queries(self):
+        """The registry exposes active, latest, historical and snapshot views."""
+
+        def identity(value):
+            return value
+
+        async with aiosqlite.connect(self.db) as db:
+            registry = db.function_registry
+            self.assertIsNone(db.function_generation("f"))
+            self.assertIsNone(db.function_registration("f"))
+            self.assertEqual(db.function_versions("f"), ())
+            self.assertEqual(registry.keys(), ())
+
+            self.assertEqual(await db.create_function("f", 1, identity), 1)
+            self.assertEqual(registry.active_generation("f"), 1)
+            self.assertEqual(registry.keys(), (("f", 1),))
+            self.assertEqual(registry.snapshot(), {("f", 1): 1})
+            active = registry.active("f")
+            self.assertIs(active, db.function_registration("f"))
+            self.assertTrue(active.ok)
+
+            cursor = await db.execute("select f(1), f(2)")
+            self.assertEqual(cursor.function_generations, {("f", 1): 1})
+            self.assertEqual(await cursor.fetchall(), [(1, 2)])
+
+    async def test_create_function_generation_after_exhausted_select(self):
+        """A fully consumed SELECT does not block the next generation."""
+
+        def old_rate(value):
+            return value + 1
+
+        def new_rate(value):
+            return value + 100
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.create_function("calc", 1, old_rate)
+
+            cursor = await db.execute("select calc(1), calc(2)")
+            self.assertEqual(await cursor.fetchall(), [(2, 3)])
+            self.assertEqual(db.busy_cursors(), ())
+
+            self.assertEqual(await db.create_function("calc", 1, new_rate), 2)
+            self.assertEqual(db.function_generation("calc"), 2)
+            self.assertEqual(db.function_registration("calc").status.value, "active")
+
+            # The exhausted cursor keeps the generation it executed against.
+            self.assertEqual(cursor.function_generation("calc"), 1)
+            async with db.execute("select calc(10)") as probe:
+                self.assertEqual(await probe.fetchone(), (110,))
+                self.assertEqual(probe.function_generation("calc"), 2)
+
+    async def test_create_function_failure_stage_before_queue(self):
+        """A closed connection fails before queueing and reports that stage."""
+
+        def rate(value):
+            return value
+
+        db = await aiosqlite.connect(":memory:")
+        await db.create_function("rate", 1, rate)
+        await db.close()
+
+        with self.assertRaisesRegex(ValueError, "Connection closed") as caught:
+            await db.create_function("rate", 1, rate)
+
+        self.assertEqual(getattr(caught.exception, "function_stage", None), "queue")
+        registration = db.function_registration("rate")
+        self.assertEqual(registration.status.value, "failed")
+        self.assertEqual(registration.stage.value, "queue")
+        self.assertEqual(registration.active_generation, 1)
+        self.assertEqual(db.function_generation("rate"), 1)
+
+    async def test_create_function_failed_update_is_not_logged_active(self):
+        """A rejected overwrite logs the failure stage, not a new registration."""
+
+        def payroll_v1(value):
+            return value
+
+        def payroll_v2(value):
+            return value + 1
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table t (x integer)")
+            await db.executemany("insert into t values (?)", [(1,), (2,), (3,)])
+            await db.create_function("payroll", 1, payroll_v1)
+            cursor = await db.execute("select payroll(x) from t order by x")
+            self.assertEqual(await cursor.fetchone(), (1,))
+
+            with self.assertLogs("aiosqlite", level="INFO") as captured:
+                with self.assertRaises(sqlite3.OperationalError):
+                    await db.create_function("payroll", 1, payroll_v2)
+
+            messages = "\n".join(captured.output)
+            self.assertIn("did not take effect at stage 'register'", messages)
+            self.assertIn("generation 1 remains active", messages)
+            self.assertNotIn("generation 2 registered", messages)
+
+            await cursor.close()
+
     async def test_set_trace_callback(self):
         statements = []
 

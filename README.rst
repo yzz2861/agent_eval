@@ -55,6 +55,43 @@ aiosqlite also replicates most of the advanced features of ``sqlite3``:
         assert db.total_changes > 0
 
 
+User-defined function updates
+-----------------------------
+
+``create_function`` tracks every registration as a generation.  The returned
+integer is the generation that became active, and ``function_generation`` /
+``function_status`` expose the live registration state.  SQLite refuses to
+replace a function while a statement that uses it still has rows to step, so a
+hot update can fail at the ``register`` stage while the previous generation
+remains in effect:
+
+.. code-block:: python
+
+    import sqlite3
+
+    async with aiosqlite.connect(...) as db:
+        await db.create_function('payroll', 1, old_rate)
+        cursor = await db.execute('SELECT payroll(hours) FROM shifts')
+        await cursor.fetchone()  # leaves rows to consume
+
+        try:
+            await db.create_function('payroll', 1, new_rate)
+        except sqlite3.OperationalError as error:
+            assert error.function_stage == 'register'
+            assert error.function_active_generation == 1
+            assert db.function_status('payroll')['status'] == 'failed'
+            assert db.function_generation('payroll') == 1
+
+        await db.close_busy_cursors()  # release the unfinished statement
+        await db.create_function('payroll', 1, new_rate)
+        assert db.function_generation('payroll') == 2
+
+The original exception type and ``create_function`` call signature are
+unchanged; generation details are attached to the exception
+(``function_stage``, ``function_generation``, ``function_active_generation``)
+and recorded in the connection's function registry.
+
+
 Install
 -------
 

@@ -8,6 +8,7 @@ Core implementation of aiosqlite proxies
 import asyncio
 import logging
 import sqlite3
+import weakref
 from collections.abc import AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
@@ -18,6 +19,7 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .functions import FunctionRegistration, FunctionRegistry, FunctionStage
 
 __all__ = ["connect", "Connection", "Cursor"]
 
@@ -88,6 +90,9 @@ class Connection:
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+        self._functions = FunctionRegistry()
+        self._cursor_sequence = 0
+        self._cursors = weakref.WeakValueDictionary()
 
         if loop is not None:
             warn(
@@ -159,6 +164,82 @@ class Connection:
 
         return await future
 
+    def _execute_tracked(self, fn, *args, **kwargs):
+        """Run ``fn`` on the worker thread and capture active generations."""
+        generations = self._functions.snapshot()
+        return fn(*args, **kwargs), generations
+
+    def _register_cursor(self, cursor: Cursor) -> int:
+        self._cursor_sequence += 1
+        cursor_id = self._cursor_sequence
+        self._cursors[cursor_id] = cursor
+        return cursor_id
+
+    def _unregister_cursor(self, cursor: Cursor) -> None:
+        self._cursors.pop(cursor._id, None)
+
+    def busy_cursors(self) -> tuple[Cursor, ...]:
+        """Return cursors whose statements are still active.
+
+        SQLite refuses to replace a user-defined function while a statement
+        that uses it has not been stepped to completion.  These cursors are the
+        ones that can block :meth:`create_function`.
+        """
+
+        return tuple(cursor for cursor in self._cursors.values() if cursor._busy)
+
+    async def close_busy_cursors(self) -> int:
+        """Close every cursor that still holds an unfinished statement.
+
+        Returns the number of cursors that were closed.  Unconsumed rows are
+        discarded; callers should fetch them first when that matters.
+        """
+
+        busy = self.busy_cursors()
+        for cursor in busy:
+            await cursor.close()
+        return len(busy)
+
+    def function_generation(
+        self, name: str, num_params: Optional[int] = None
+    ) -> Optional[int]:
+        """Return the generation of ``name`` that is currently in effect."""
+
+        return self._functions.active_generation(name, num_params)
+
+    def function_registration(
+        self, name: str, num_params: Optional[int] = None
+    ) -> Optional[FunctionRegistration]:
+        """Return the most recent registration attempt for ``name``.
+
+        The returned object records whether the attempt is ``active``,
+        ``failed`` or ``superseded``, the lifecycle ``stage`` it reached, the
+        generation that remains in effect, and any cursors that blocked it.
+        """
+
+        return self._functions.latest(name, num_params)
+
+    def function_versions(
+        self, name: str, num_params: Optional[int] = None
+    ) -> tuple[FunctionRegistration, ...]:
+        """Return every registration attempt recorded for ``name``."""
+
+        return self._functions.versions(name, num_params)
+
+    def function_status(
+        self, name: str, num_params: Optional[int] = None
+    ) -> Optional[dict[str, Any]]:
+        """Return the latest registration attempt as a plain dictionary."""
+
+        registration = self._functions.latest(name, num_params)
+        return None if registration is None else registration.as_dict()
+
+    @property
+    def function_registry(self) -> FunctionRegistry:
+        """The per-connection registry of user-defined function generations."""
+
+        return self._functions
+
     async def _connect(self) -> "Connection":
         """Connect to the actual sqlite database."""
         if self._connection is None:
@@ -186,7 +267,11 @@ class Connection:
     @contextmanager
     async def cursor(self) -> Cursor:
         """Create an aiosqlite cursor wrapping a sqlite3 cursor object."""
-        return Cursor(self, await self._execute(self._conn.cursor))
+        return Cursor(
+            self,
+            await self._execute(self._conn.cursor),
+            self._functions.snapshot(),
+        )
 
     async def commit(self) -> None:
         """Commit the current transaction."""
@@ -208,6 +293,9 @@ class Connection:
             LOG.info("exception occurred while closing connection")
             raise
         finally:
+            for cursor in self._cursors.values():
+                cursor._mark_closed_by_connection()
+            self._cursors.clear()
             self._connection = None
             future = self.stop()
             if future:
@@ -220,8 +308,10 @@ class Connection:
         """Helper to create a cursor and execute the given query."""
         if parameters is None:
             parameters = []
-        cursor = await self._execute(self._conn.execute, sql, parameters)
-        return Cursor(self, cursor)
+        cursor, generations = await self._execute(
+            self._execute_tracked, self._conn.execute, sql, parameters
+        )
+        return Cursor(self, cursor, generations, sql)
 
     @contextmanager
     async def execute_insert(
@@ -246,22 +336,64 @@ class Connection:
         self, sql: str, parameters: Iterable[Iterable[Any]]
     ) -> Cursor:
         """Helper to create a cursor and execute the given multiquery."""
-        cursor = await self._execute(self._conn.executemany, sql, parameters)
-        return Cursor(self, cursor)
+        cursor, generations = await self._execute(
+            self._execute_tracked, self._conn.executemany, sql, parameters
+        )
+        return Cursor(self, cursor, generations, sql)
 
     @contextmanager
     async def executescript(self, sql_script: str) -> Cursor:
         """Helper to create a cursor and execute a user script."""
-        cursor = await self._execute(self._conn.executescript, sql_script)
-        return Cursor(self, cursor)
+        cursor, generations = await self._execute(
+            self._execute_tracked, self._conn.executescript, sql_script
+        )
+        return Cursor(self, cursor, generations, sql_script)
 
     async def interrupt(self) -> None:
         """Interrupt pending queries."""
         return self._conn.interrupt()
 
+    def _register_function(self, registration: FunctionRegistration) -> int:
+        """Register the candidate generation on the worker thread."""
+
+        self._functions.set_stage(registration, FunctionStage.REGISTER)
+        self._conn.create_function(
+            registration.name,
+            registration.num_params,
+            registration.func,
+            deterministic=registration.deterministic,
+        )
+        return registration.generation
+
+    @staticmethod
+    def _annotate_function_error(
+        error: BaseException, registration: FunctionRegistration
+    ) -> None:
+        """Attach generation and failure-stage data to the original error."""
+
+        stage = registration.stage
+        setattr(error, "function_name", registration.name)
+        setattr(error, "function_attempt", registration.attempt)
+        setattr(error, "function_generation", registration.generation)
+        setattr(error, "function_active_generation", registration.active_generation)
+        setattr(error, "function_stage", stage)
+        setattr(error, "function_registration", registration)
+
+        note = (
+            f"function {registration.name!r} generation {registration.generation} "
+            f"did not take effect at stage {stage.value!r}; "
+            f"generation {registration.active_generation!r} remains active"
+        )
+        add_note = getattr(error, "add_note", None)
+        if add_note is not None:
+            try:
+                add_note(note)
+            except Exception:  # pragma: no cover - defensive for exotic exceptions
+                pass
+
     async def create_function(
         self, name: str, num_params: int, func: Callable, deterministic: bool = False
-    ) -> None:
+    ) -> int:
         """
         Create user-defined function that can be later used
         within SQL statements. Must be run within the same thread
@@ -272,14 +404,50 @@ class Connection:
         which allows SQLite to perform additional optimizations. This flag is supported
         by SQLite 3.8.3 or higher, ``NotSupportedError`` will be raised if used with
         older versions.
+
+        Each call is a new generation for ``(name, num_params)``.  The returned
+        integer is the generation that actually became active.  If SQLite refuses
+        the replacement, for example because a ``SELECT`` has rows left to
+        consume, the original exception is raised after marking the attempt as
+        failed and recording the stage where it stopped.  The previous generation
+        remains active in that case.
         """
-        await self._execute(
-            self._conn.create_function,
-            name,
-            num_params,
-            func,
-            deterministic=deterministic,
+        registration = self._functions.start(name, num_params, func, deterministic)
+
+        try:
+            self._functions.set_stage(registration, FunctionStage.QUEUE)
+            generation = await self._execute(self._register_function, registration)
+        except BaseException as error:
+            stage = registration.stage
+            if stage not in (
+                FunctionStage.QUEUE,
+                FunctionStage.REGISTER,
+                FunctionStage.VERIFY,
+            ):
+                stage = FunctionStage.QUEUE
+            blocking = tuple(cursor._id for cursor in self.busy_cursors())
+            self._functions.fail(registration, error, stage, blocking)
+            self._annotate_function_error(error, registration)
+            LOG.warning(
+                "function %r generation %d (attempt %d) did not take effect "
+                "at stage %r; generation %r remains active: %s",
+                registration.name,
+                registration.generation,
+                registration.attempt,
+                stage.value,
+                registration.active_generation,
+                error,
+            )
+            raise
+
+        self._functions.succeed(registration)
+        LOG.info(
+            "function %r generation %d registered (attempt %d)",
+            registration.name,
+            generation,
+            registration.attempt,
         )
+        return generation
 
     @property
     def in_transaction(self) -> bool:

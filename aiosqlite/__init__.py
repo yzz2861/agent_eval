@@ -22,6 +22,12 @@ from sqlite3 import (  # pylint: disable=redefined-builtin
 __author__ = "Amethyst Reese"
 from .__version__ import __version__
 from .core import connect, Connection, Cursor
+from .functions import (
+    FunctionRegistration,
+    FunctionRegistry,
+    FunctionStage,
+    FunctionStatus,
+)
 
 __all__ = [
     "__version__",
@@ -33,6 +39,10 @@ __all__ = [
     "connect",
     "Connection",
     "Cursor",
+    "FunctionRegistration",
+    "FunctionRegistry",
+    "FunctionStage",
+    "FunctionStatus",
     "Row",
     "Warning",
     "Error",
