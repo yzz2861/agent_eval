@@ -675,6 +675,54 @@ context. The trick is to combine a for loop and a context manager.
 You can configure every details of retry policy by configuring the Retrying
 object.
 
+Switching retry policies
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+When different failures need different retry budgets, declare the policies
+separately and let a policy switch route each failure.  In the example below a
+short rate limit uses a slower wait and its own attempt budget, while ordinary
+business errors keep the normal budget they had before the rate limit:
+
+.. code-block:: python
+
+    from tenacity import (
+        RetryPolicy,
+        policy_switch,
+        retry,
+        retry_if_exception_type,
+        stop_after_attempt,
+        wait_fixed,
+    )
+
+    class RateLimitError(Exception):
+        pass
+
+    class BusinessError(Exception):
+        pass
+
+    switch = policy_switch(
+        normal=RetryPolicy(
+            retry=retry_if_exception_type(BusinessError),
+            stop=stop_after_attempt(3),
+            wait=wait_fixed(1),
+        ),
+        slow=RetryPolicy(
+            retry=retry_if_exception_type(RateLimitError),
+            stop=stop_after_attempt(2),
+            wait=wait_fixed(5),
+        ),
+    )
+
+    @retry(policy_switch=switch)
+    def call_vendor():
+        ...
+
+``RetryCallState`` records the routing decision as ``current_policy``,
+``next_policy``, and ``stop_reason``.  ``attempt_number`` remains the total
+number of calls; policy-scoped stop and wait strategies see the policy's own
+business attempt count.  The same ``policy_switch=`` keyword works with
+``AsyncRetrying`` and async decorated functions.
+
 With async code you can use AsyncRetrying.
 
 .. testcode::

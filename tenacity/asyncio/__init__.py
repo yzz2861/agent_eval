@@ -93,6 +93,9 @@ class AsyncRetrying(BaseRetrying):
         | None = None,
         name: str | None = None,
         enabled: bool = True,
+        policies: t.Any = None,
+        policy: t.Any = None,
+        policy_switch: t.Any = None,
     ) -> None:
         super().__init__(
             sleep=sleep,  # type: ignore[arg-type]
@@ -107,6 +110,9 @@ class AsyncRetrying(BaseRetrying):
             retry_error_callback=retry_error_callback,
             name=name,
             enabled=enabled,
+            policies=policies,
+            policy=policy,
+            policy_switch=policy_switch,
         )
 
     @override
@@ -146,22 +152,45 @@ class AsyncRetrying(BaseRetrying):
 
     @override
     async def _run_retry(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
-        self.iter_state.retry_run_result = await _utils.wrap_to_async_func(self.retry)(
-            retry_state
+        if self.policy_switch is None:
+            self.iter_state.retry_run_result = await _utils.wrap_to_async_func(
+                self.retry
+            )(retry_state)
+            return
+
+        decision = await self.policy_switch.select_async(retry_state)
+        self.iter_state.retry_run_result = decision.retry
+        self.statistics["policy"] = (
+            None if decision.policy is None else decision.policy.label
         )
+        self.statistics["next_policy"] = (
+            None if decision.next_policy is None else decision.next_policy.label
+        )
+        self.statistics["stop_reason"] = decision.stop_reason
 
     @override
     async def _run_wait(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
-        retry_state.upcoming_sleep = await _utils.wrap_to_async_func(self.wait)(
-            retry_state
-        )
+        if self.policy_switch is None:
+            retry_state.upcoming_sleep = await _utils.wrap_to_async_func(self.wait)(
+                retry_state
+            )
+        else:
+            retry_state.upcoming_sleep = await self.policy_switch.wait_async(
+                retry_state
+            )
 
     @override
     async def _run_stop(self, retry_state: "RetryCallState") -> None:  # type: ignore[override]
         self.statistics["delay_since_first_attempt"] = retry_state.seconds_since_start
-        self.iter_state.stop_run_result = await _utils.wrap_to_async_func(self.stop)(
-            retry_state
-        )
+        if self.policy_switch is None:
+            self.iter_state.stop_run_result = await _utils.wrap_to_async_func(
+                self.stop
+            )(retry_state)
+        else:
+            self.iter_state.stop_run_result = await self.policy_switch.stop_async(
+                retry_state
+            )
+            self.statistics["stop_reason"] = retry_state.stop_reason
 
     @override
     async def iter(self, retry_state: "RetryCallState") -> DoAttempt | DoSleep | t.Any:

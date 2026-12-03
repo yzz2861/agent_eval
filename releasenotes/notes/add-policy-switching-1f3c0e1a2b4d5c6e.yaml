@@ -1,0 +1,8 @@
+---
+features:
+  - |
+    Added declarative retry policy switching. ``RetryPolicy`` bundles retry,
+    stop, and wait strategies, while ``PolicySwitch`` routes failures between
+    policy groups. Policy-scoped attempt counters keep business retry budgets
+    independent, and ``RetryCallState`` exposes the current policy, next
+    policy, and stop reason. Supported by ``Retrying`` and ``AsyncRetrying``.

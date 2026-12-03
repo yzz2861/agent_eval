@@ -82,3 +82,11 @@ Those functions can be used as the `wait` keyword argument of
 
 .. automodule:: tenacity.wait
    :members:
+
+Policy Switching
+----------------
+
+Declarative retry policies and the switch that routes failures between them.
+
+.. automodule:: tenacity.policy
+   :members:

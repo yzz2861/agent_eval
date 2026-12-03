@@ -40,6 +40,49 @@ from .before_sleep import before_sleep_log, before_sleep_nothing
 # Import all nap strategies for easier usage.
 from .nap import sleep, sleep_using_event
 
+# Import policy switching.  Kept after the individual strategy imports so the
+# policy module can reuse their public constructors without an import cycle.
+from .policy import (
+    STOP_REASON_NO_POLICY,
+    STOP_REASON_NOT_RETRYABLE,
+    STOP_REASON_RETRY,
+    STOP_REASON_STOP_CONDITION,
+    STOP_REASON_SUCCESS,
+    Policy,
+    PolicyDecision,
+    PolicyRouter,
+    PolicyRule,
+    PolicySet,
+    PolicySwitch,
+    PolicySwitcher,
+    PolicyTransition,
+    RetryPolicy,
+    RetryPolicyConfig,
+    RetryPolicyGroup,
+    RetryPolicyRouter,
+    RetryPolicySet,
+    RetryPolicySpec,
+    RetryPolicySwitch,
+    RetryPolicySwitcher,
+    RetryStrategySwitch,
+    RetryStrategySwitcher,
+    StrategySwitch,
+    SwitchPolicy,
+    policy_router,
+    policy_switch,
+    policy_transition,
+    retry_policy_router,
+    retry_policy_switch,
+    retry_policy_switcher,
+    retry_strategy_switch,
+    retry_switch,
+    switch,
+    switch_policies,
+    switch_policy,
+    switch_retry_policy,
+    switch_retry_strategy,
+)
+
 # Import all built-in retry strategies for easier usage.
 from .retry import (
     retry_all,
@@ -270,11 +313,33 @@ class BaseRetrying(ABC):
         retry_error_callback: t.Callable[["RetryCallState"], t.Any] | None = None,
         name: str | None = None,
         enabled: bool = True,
+        policies: "t.Mapping[str, t.Any] | t.Sequence[t.Any] | PolicySwitch | None" = None,
+        policy: "PolicySwitch | t.Mapping[str, t.Any] | t.Sequence[t.Any] | None" = None,
+        policy_switch: "PolicySwitch | t.Mapping[str, t.Any] | t.Sequence[t.Any] | None" = None,
     ) -> None:
         self.sleep = sleep
         self.stop = stop
         self.wait = wait_none() if _is_no_wait(wait) else wait
+        switch = policy_switch if policy_switch is not None else policy
+        if switch is None and isinstance(retry, PolicySwitch):
+            switch = retry
+        if switch is None and policies is not None:
+            switch = (
+                policies
+                if isinstance(policies, PolicySwitch)
+                else PolicySwitch(policies)
+            )
+        elif switch is not None and policies is not None:
+            # ``policies=`` and an explicit switch object are alternative
+            # spellings; reject the ambiguous combination instead of silently
+            # dropping one set of policies.
+            raise TypeError("pass either policies= or policy_switch=, not both")
+        if switch is not None and not isinstance(switch, PolicySwitch):
+            switch = PolicySwitch(switch)
+
         self.retry = retry
+        self.policy_switch: PolicySwitch | None = switch
+        self.policies = None if switch is None else switch.policies
         self.before = before
         self.after = after
         self.before_sleep = before_sleep
@@ -301,8 +366,20 @@ class BaseRetrying(ABC):
         | None = _unset,
         name: str | object | None = _unset,
         enabled: bool | object = _unset,
+        policies: object = _unset,
+        policy: object = _unset,
+        policy_switch: object = _unset,
     ) -> "Self":
         """Copy this object with some parameters changed if needed."""
+        if policies is not _unset:
+            next_policies, next_policy, next_switch = policies, None, None
+        elif policy is not _unset:
+            next_policies, next_policy, next_switch = None, policy, None
+        elif policy_switch is not _unset:
+            next_policies, next_policy, next_switch = None, None, policy_switch
+        else:
+            next_policies, next_policy = None, None
+            next_switch = self.policy_switch
         return self.__class__(
             sleep=_first_set(sleep, self.sleep),
             stop=_first_set(stop, self.stop),
@@ -318,6 +395,9 @@ class BaseRetrying(ABC):
             ),
             name=_first_set(name, self._name),
             enabled=_first_set(enabled, self.enabled),
+            policies=next_policies,
+            policy=next_policy,
+            policy_switch=next_switch,
         )
 
     # No @override: object.__getstate__ only exists from Python 3.11 on.
@@ -343,6 +423,7 @@ class BaseRetrying(ABC):
             f"retry={self.retry}, "
             f"before={self.before}, "
             f"after={self.after}, "
+            f"policy_switch={self.policy_switch}, "
             f"name={self._name!r})>"
         )
 
@@ -424,14 +505,33 @@ class BaseRetrying(ABC):
         self.iter_state.actions.append(fn)
 
     def _run_retry(self, retry_state: "RetryCallState") -> None:
-        self.iter_state.retry_run_result = self.retry(retry_state)
+        if self.policy_switch is None:
+            self.iter_state.retry_run_result = self.retry(retry_state)
+            return
+
+        decision = self.policy_switch.select(retry_state)
+        self.iter_state.retry_run_result = decision.retry
+        self.statistics["policy"] = (
+            None if decision.policy is None else decision.policy.label
+        )
+        self.statistics["next_policy"] = (
+            None if decision.next_policy is None else decision.next_policy.label
+        )
+        self.statistics["stop_reason"] = decision.stop_reason
 
     def _run_wait(self, retry_state: "RetryCallState") -> None:
-        retry_state.upcoming_sleep = self.wait(retry_state)
+        if self.policy_switch is None:
+            retry_state.upcoming_sleep = self.wait(retry_state)
+        else:
+            retry_state.upcoming_sleep = self.policy_switch.wait(retry_state)
 
     def _run_stop(self, retry_state: "RetryCallState") -> None:
         self.statistics["delay_since_first_attempt"] = retry_state.seconds_since_start
-        self.iter_state.stop_run_result = self.stop(retry_state)
+        if self.policy_switch is None:
+            self.iter_state.stop_run_result = self.stop(retry_state)
+        else:
+            self.iter_state.stop_run_result = self.policy_switch.stop(retry_state)
+            self.statistics["stop_reason"] = retry_state.stop_reason
 
     def iter(self, retry_state: "RetryCallState") -> DoAttempt | DoSleep | t.Any:
         self._begin_iter(retry_state)
@@ -459,11 +559,17 @@ class BaseRetrying(ABC):
 
     def _post_retry_check_actions(self, retry_state: "RetryCallState") -> None:
         if not (self.iter_state.is_explicit_retry or self.iter_state.retry_run_result):
+            if retry_state.outcome is not None and not retry_state.outcome.failed:
+                retry_state.stop_reason = STOP_REASON_SUCCESS
+                retry_state.termination_reason = STOP_REASON_SUCCESS
+                if self.policy_switch is not None:
+                    self.statistics["stop_reason"] = STOP_REASON_SUCCESS
             self._add_action_func(lambda rs: rs.outcome.result())
             return
 
-        if self.after is not None:
-            self._add_action_func(self.after)
+        after = self._policy_callback(retry_state, "after", self.after)
+        if after is not None:
+            self._add_action_func(after)
 
         self._add_action_func(self._run_wait)
         self._add_action_func(self._run_stop)
@@ -494,10 +600,28 @@ class BaseRetrying(ABC):
 
         self._add_action_func(next_action)
 
-        if self.before_sleep is not None:
-            self._add_action_func(self.before_sleep)
+        before_sleep = self._policy_callback(
+            retry_state, "before_sleep", self.before_sleep
+        )
+        if before_sleep is not None:
+            self._add_action_func(before_sleep)
 
         self._add_action_func(lambda rs: DoSleep(rs.upcoming_sleep))
+
+    def _policy_callback(
+        self,
+        retry_state: "RetryCallState",
+        name: str,
+        default: t.Callable[["RetryCallState"], t.Any] | None,
+    ) -> t.Callable[["RetryCallState"], t.Any] | None:
+        """Select a per-policy callback, falling back to the global one."""
+        if self.policy_switch is None:
+            return default
+        policy = retry_state.current_policy
+        if policy is None:
+            return default
+        callback = getattr(policy, name, None)
+        return callback if callback is not None else default
 
     def __iter__(self) -> t.Generator[AttemptManager, None, None]:
         if not self.enabled:
@@ -610,6 +734,8 @@ class RetryCallState:
 
         #: The number of the current attempt
         self.attempt_number: int = 1
+        #: Total number of calls, including attempts made under other policies.
+        self.total_attempt_number: int = 1
         #: Last outcome (result or exception) produced by the function
         self.outcome: Future | None = None
         #: Timestamp of the last outcome
@@ -620,6 +746,28 @@ class RetryCallState:
         self.next_action: RetryAction | None = None
         #: Next sleep time as decided by the retry manager.
         self.upcoming_sleep: float = 0.0
+
+        #: Policy routing information.  These stay ``None`` when the retrying
+        #: object does not use :class:`~tenacity.policy.PolicySwitch`.
+        self.policy: RetryPolicy | None = None
+        self.current_policy: RetryPolicy | None = None
+        self.next_policy: RetryPolicy | None = None
+        self.policy_name: str | None = None
+        self.current_policy_name: str | None = None
+        self.next_policy_name: str | None = None
+        #: Number of failures attributed to the current policy (business
+        #: attempts).  Unlike ``attempt_number`` this is not advanced by a
+        #: failure handled under a different policy.
+        self.policy_attempts: dict[str, int] = {}
+        self.policy_attempt_number: int = 0
+        self.current_policy_attempt_number: int = 0
+        #: Why the loop ended (``stop_condition``, ``not_retryable``,
+        #: ``no_policy`` or ``success``).
+        self.stop_reason: str | None = None
+        self.termination_reason: str | None = None
+        self.retry_reason: str | None = None
+        self.stop_reason_policy: str | None = None
+        self.stop_reason_strategy: str | None = None
 
     def get_fn_name(self) -> str:
         """Get the name of the function being retried.
@@ -642,6 +790,7 @@ class RetryCallState:
         self.outcome = None
         self.outcome_timestamp = None
         self.attempt_number += 1
+        self.total_attempt_number += 1
         self.next_action = None
 
     def set_result(self, val: t.Any) -> None:
@@ -749,6 +898,9 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = ...,
     enabled: bool = ...,
+    policies: t.Any = ...,
+    policy: t.Any = ...,
+    policy_switch: t.Any = ...,
 ) -> _AsyncRetryDecorator: ...
 
 
@@ -767,6 +919,9 @@ def retry(
     retry_error_callback: t.Callable[["RetryCallState"], t.Any | t.Awaitable[t.Any]]
     | None = None,
     enabled: bool = True,
+    policies: t.Any = None,
+    policy: t.Any = None,
+    policy_switch: t.Any = None,
 ) -> t.Callable[[t.Callable[P, R]], _RetryDecorated[P, R]]: ...
 
 
@@ -815,6 +970,11 @@ if _has_tornado():
 
 __all__ = [
     "NO_RESULT",
+    "STOP_REASON_NOT_RETRYABLE",
+    "STOP_REASON_NO_POLICY",
+    "STOP_REASON_RETRY",
+    "STOP_REASON_STOP_CONDITION",
+    "STOP_REASON_SUCCESS",
     "AsyncRetrying",
     "AttemptManager",
     "BaseAction",
@@ -822,10 +982,30 @@ __all__ = [
     "DoAttempt",
     "DoSleep",
     "Future",
+    "Policy",
+    "PolicyDecision",
+    "PolicyRouter",
+    "PolicyRule",
+    "PolicySet",
+    "PolicySwitch",
+    "PolicySwitcher",
+    "PolicyTransition",
     "RetryAction",
     "RetryCallState",
     "RetryError",
+    "RetryPolicy",
+    "RetryPolicyConfig",
+    "RetryPolicyGroup",
+    "RetryPolicyRouter",
+    "RetryPolicySet",
+    "RetryPolicySpec",
+    "RetryPolicySwitch",
+    "RetryPolicySwitcher",
+    "RetryStrategySwitch",
+    "RetryStrategySwitcher",
     "Retrying",
+    "StrategySwitch",
+    "SwitchPolicy",
     "TryAgain",
     "WrappedFn",
     "after_log",
@@ -834,6 +1014,9 @@ __all__ = [
     "before_nothing",
     "before_sleep_log",
     "before_sleep_nothing",
+    "policy_router",
+    "policy_switch",
+    "policy_transition",
     "retry",
     "retry_all",
     "retry_always",
@@ -848,6 +1031,11 @@ __all__ = [
     "retry_if_not_result",
     "retry_if_result",
     "retry_never",
+    "retry_policy_router",
+    "retry_policy_switch",
+    "retry_policy_switcher",
+    "retry_strategy_switch",
+    "retry_switch",
     "retry_unless_exception_type",
     "sleep",
     "sleep_using_event",
@@ -858,6 +1046,11 @@ __all__ = [
     "stop_before_delay",
     "stop_never",
     "stop_when_event_set",
+    "switch",
+    "switch_policies",
+    "switch_policy",
+    "switch_retry_policy",
+    "switch_retry_strategy",
     "wait_chain",
     "wait_combine",
     "wait_exception",
