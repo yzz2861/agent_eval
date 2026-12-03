@@ -169,6 +169,7 @@ from .__version__ import (
     __version__,
 )
 from .api import delete, get, head, options, patch, post, put, request
+from .events import RedirectDecision, RedirectObserver
 from .exceptions import (
     ConnectionError,
     ConnectTimeout,
@@ -192,6 +193,8 @@ __all__ = (
     "JSONDecodeError",
     "PreparedRequest",
     "ReadTimeout",
+    "RedirectDecision",
+    "RedirectObserver",
     "Request",
     "RequestException",
     "Response",

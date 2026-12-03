@@ -47,6 +47,20 @@ Request Sessions
    :inherited-members:
 
 
+Redirect Events
+---------------
+
+``Session.add_redirect_observer`` exposes every redirect decision as an
+immutable event, including next hops that are prepared but not sent. An
+observer that raises is logged and ignored, so it cannot affect the request.
+
+.. autoclass:: requests.events.RedirectDecision
+   :inherited-members:
+
+.. autodata:: requests.events.RedirectObserver
+   :annotation: callable(decision)
+
+
 Lower-Level Classes
 -------------------
 

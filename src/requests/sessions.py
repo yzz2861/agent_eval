@@ -27,6 +27,11 @@ from .cookies import (
     extract_cookies_to_jar,
     merge_cookies,
 )
+from .events import (
+    RedirectDecision,
+    RedirectObserver,
+    dispatch_redirect_observers,
+)
 from .exceptions import (
     ChunkedEncodingError,
     ContentDecodingError,
@@ -128,8 +133,33 @@ class SessionRedirectMixin:
     max_redirects: int
     trust_env: bool
     cookies: RequestsCookieJar
+    redirect_observers: list[RedirectObserver]
 
     def send(self, request: PreparedRequest, **kwargs: Any) -> Response: ...
+
+    def _emit_redirect_decision(
+        self,
+        *,
+        prepared_request: PreparedRequest,
+        response: Response,
+        previous_method: str,
+        body_retained: bool,
+        sent: bool,
+    ) -> None:
+        """Notify redirect observers, ignoring any failure they raise."""
+        dispatch_redirect_observers(
+            self.redirect_observers,
+            RedirectDecision(
+                status_code=response.status_code,
+                location=prepared_request.url,
+                method=prepared_request.method,
+                previous_method=previous_method,
+                body_retained=body_retained,
+                sent=sent,
+                request=prepared_request,
+                response=response,
+            ),
+        )
 
     def get_redirect_target(self, resp: Response) -> str | None:
         """Receives a Response. Returns a redirect URI or ``None``"""
@@ -203,6 +233,9 @@ class SessionRedirectMixin:
         previous_fragment = urlparse(req.url).fragment
         while url:
             prepared_request = req.copy()
+            previous_method = prepared_request.method
+            assert previous_method is not None
+            body_before_redirect = prepared_request.body
 
             # Update history and keep track of redirects.
             resp.history = hist[:]
@@ -257,6 +290,10 @@ class SessionRedirectMixin:
                     prepared_request.headers.pop(header, None)
                 prepared_request.body = None
 
+            body_retained = (
+                prepared_request.body is not None or body_before_redirect is None
+            )
+
             headers = prepared_request.headers
             headers.pop("Cookie", None)
 
@@ -287,8 +324,22 @@ class SessionRedirectMixin:
             req = prepared_request
 
             if yield_requests:
+                self._emit_redirect_decision(
+                    prepared_request=prepared_request,
+                    response=resp,
+                    previous_method=previous_method,
+                    body_retained=body_retained,
+                    sent=False,
+                )
                 yield req  # type: ignore[misc]  # Internal use only, returns PreparedRequest
             else:
+                self._emit_redirect_decision(
+                    prepared_request=prepared_request,
+                    response=resp,
+                    previous_method=previous_method,
+                    body_retained=body_retained,
+                    sent=True,
+                )
                 resp = self.send(
                     req,
                     stream=stream,
@@ -423,6 +474,7 @@ class Session(SessionRedirectMixin):
     trust_env: bool
     cookies: RequestsCookieJar
     adapters: MutableMapping[str, BaseAdapter]
+    redirect_observers: list[RedirectObserver]
 
     __attrs__: list[str] = [
         "headers",
@@ -502,11 +554,47 @@ class Session(SessionRedirectMixin):
         self.mount("https://", HTTPAdapter())
         self.mount("http://", HTTPAdapter())
 
+        #: Callables subscribed to redirect-decision events. See
+        #: :meth:`add_redirect_observer` and :class:`requests.events.RedirectDecision`.
+        self.redirect_observers: list[RedirectObserver] = []
+
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+    def add_redirect_observer(self, observer: RedirectObserver) -> RedirectObserver:
+        """Subscribe *observer* to every redirect decision made by this session.
+
+        The observer is called with an immutable
+        :class:`~requests.events.RedirectDecision` each time Requests
+        processes a redirect response, before the next hop is sent. It also
+        fires for next hops that are only prepared and never sent (see the
+        ``yield_requests`` path used by ``Response.next``), with
+        ``RedirectDecision.sent`` set accordingly.
+
+        Observers must not mutate the request or response. Exceptions raised
+        by an observer are logged and ignored, so they cannot change the
+        result of the request that triggered the event.
+
+        The same observer is only registered once; repeat registrations are
+        no-ops. The observer is returned so the method can be used as a
+        decorator. Use :meth:`remove_redirect_observer` to unsubscribe.
+        """
+        if observer not in self.redirect_observers:
+            self.redirect_observers.append(observer)
+        return observer
+
+    def remove_redirect_observer(self, observer: RedirectObserver) -> None:
+        """Unsubscribe a previously registered redirect observer.
+
+        Removing an observer that was never registered is a no-op.
+        """
+        try:
+            self.redirect_observers.remove(observer)
+        except ValueError:
+            pass
 
     def prepare_request(self, request: Request) -> PreparedRequest:
         """Constructs a :class:`PreparedRequest <PreparedRequest>` for
