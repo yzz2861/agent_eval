@@ -49,6 +49,8 @@ from . import dataset
 MODULES.append(dataset)
 from . import db_url
 MODULES.append(db_url)
+from . import dual_read
+MODULES.append(dual_read)
 from . import extra_fields
 MODULES.append(extra_fields)
 try:
