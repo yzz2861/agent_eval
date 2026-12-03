@@ -5958,6 +5958,27 @@ Queries
              # 20 users per page.
              return render('users.html', users=query.paginate(page, 20))
 
+.. class:: PaginationSession(query, page_size=20, refresh=True)
+
+   .. method:: get_page(page_number=None)
+
+      Return a :class:`Page`. Without a page number, return the next page in
+      the session. With a page number, return that page from the snapshot.
+
+   .. method:: next_page()
+
+      Return the next page in the session.
+
+   .. method:: get_pages()
+
+      Iterate over all pages in the snapshot.
+
+.. class:: Page(number, rows, keys, deleted, has_next, has_previous)
+
+   ``rows`` contains current model instances when refresh is enabled, or the
+   snapshot instances when it is disabled. ``keys`` contains every snapshot
+   key on the page and ``deleted`` contains keys whose entities are missing.
+
 
 .. class:: SelectQuery()
 
@@ -6051,6 +6072,13 @@ Queries
 .. class:: SelectBase()
 
    Base-class for :class:`Select` and :class:`CompoundSelectQuery` queries.
+
+   .. method:: pagination_session(page_size=20, refresh=True)
+
+      Create a :class:`PaginationSession` that captures the ordered primary
+      keys of the current model select query. Subsequent pages retain this
+      snapshot order while, by default, reloading current entity values.
+      Deleted primary keys are reported on the page that contains them.
 
    .. method:: peek(database, n=1)
 

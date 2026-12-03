@@ -129,6 +129,8 @@ __all__ = [
     'NotSupportedError',
     'OP',
     'OperationalError',
+    'Page',
+    'PaginationSession',
     'PostgresqlDatabase',
     'PrimaryKeyField',  # XXX: Deprecated, change to AutoField.
     'prefetch',
@@ -2331,6 +2333,164 @@ class Query(BaseQuery):
         return ctx
 
 
+Page = collections.namedtuple(
+    'Page', ('number', 'rows', 'keys', 'deleted', 'has_next', 'has_previous'))
+
+
+class PaginationSession(object):
+    def __init__(self, query, page_size=20, refresh=True):
+        if not isinstance(query, SelectBase):
+            raise ValueError('PaginationSession requires a select query.')
+        model = getattr(query, 'model', None)
+        if not is_model(model) or model._meta.primary_key is False:
+            raise ValueError('PaginationSession requires a model with a '
+                             'primary key.')
+        if getattr(query, '_group_by', None) is not None:
+            raise ValueError('PaginationSession does not support grouped '
+                             'queries.')
+        if (getattr(query, '_distinct', None) is not None or
+                getattr(query, '_simple_distinct', False) is True):
+            raise ValueError('PaginationSession does not support distinct '
+                             'queries.')
+        if getattr(query, '_windows', None) is not None:
+            raise ValueError('PaginationSession does not support window '
+                             'queries.')
+        if page_size < 1:
+            raise ValueError('page_size must be greater than zero.')
+
+        self.query = query.clone()
+        self.model = model
+        self.page_size = page_size
+        self.refresh = refresh
+        self._key_fields = model._meta.get_primary_keys()
+        self._keys = None
+        self._snapshots = {}
+        self._page_number = 0
+        self._ensure_deterministic_ordering()
+
+    def _ensure_deterministic_ordering(self):
+        order_by = list(self.query._order_by or ())
+        ordered_fields = set()
+        for item in order_by:
+            node = item.unwrap() if isinstance(item, Ordering) else item
+            while isinstance(node, WrappedNode):
+                node = node.unwrap()
+            if isinstance(node, FieldAlias):
+                node = node.field
+            if isinstance(node, Field):
+                ordered_fields.add(node)
+
+        for field in self._key_fields:
+            if field not in ordered_fields:
+                order_by.append(field.asc())
+        self.query._order_by = tuple(order_by)
+
+    def _row_key(self, row):
+        if isinstance(row, Model):
+            return tuple(getattr(row, field.name)
+                         for field in self._key_fields)
+        if len(self._key_fields) == 1:
+            return (row,)
+        return tuple(row)
+
+    def _public_key(self, key):
+        return key[0] if len(self._key_fields) == 1 else key
+
+    def _key_predicate(self, keys):
+        if len(self._key_fields) == 1:
+            return self._key_fields[0].in_([key[0] for key in keys])
+
+        predicate = None
+        for key in keys:
+            expression = reduce(operator.and_, [
+                field == value for field, value in zip(self._key_fields, key)])
+            predicate = (expression if predicate is None
+                         else predicate | expression)
+        return predicate
+
+    def _materialize_snapshot_keys(self):
+        key_query = self.query.clone()
+        key_query._cursor_wrapper = None
+        key_query._returning = tuple(self._key_fields)
+        self._keys = []
+        seen = set()
+        key_count = len(self._key_fields)
+        for row in key_query.tuples().execute():
+            key = (row[0],) if key_count == 1 else tuple(row[:key_count])
+            if key not in seen:
+                seen.add(key)
+                self._keys.append(key)
+
+    def _page_slice(self, page_number):
+        if page_number < 1:
+            raise ValueError('page_number must be greater than zero.')
+        if self._keys is None:
+            self._materialize_snapshot_keys()
+        start = (page_number - 1) * self.page_size
+        stop = start + self.page_size
+        return start, stop, self._keys[start:stop]
+
+    def _fetch_rows(self, keys):
+        if not keys:
+            return {}
+
+        row_query = self.query.clone()
+        row_query._cursor_wrapper = None
+        row_query._offset = None
+        if len(self._key_fields) == 1 and row_query._joins:
+            root_query = self.model.select().where(self._key_predicate(keys))
+            row_query = row_query.where(self._key_fields[0].in_(root_query))
+        else:
+            row_query = row_query.where(self._key_predicate(keys))
+
+        rows = {}
+        for row in row_query.execute():
+            rows[self._row_key(row)] = row
+        return rows
+
+    def get_page(self, page_number=None):
+        if page_number is None:
+            self._page_number += 1
+            page_number = self._page_number
+        else:
+            self._page_number = page_number
+        start, stop, keys = self._page_slice(page_number)
+        if self.refresh:
+            rows_by_key = self._fetch_rows(keys)
+            rows = [rows_by_key[key] for key in keys if key in rows_by_key]
+        else:
+            rows_by_key = self._fetch_rows(keys)
+            for key, row in rows_by_key.items():
+                self._snapshots.setdefault(key, row)
+            rows = [self._snapshots[key] for key in keys
+                    if key in self._snapshots]
+
+        found = set(self._row_key(row) for row in rows)
+        if self.refresh:
+            deleted = [self._public_key(key) for key in keys
+                       if key not in found]
+        else:
+            deleted = []
+        return Page(
+            number=page_number,
+            rows=rows,
+            keys=[self._public_key(key) for key in keys],
+            deleted=deleted,
+            has_next=stop < len(self._keys),
+            has_previous=start > 0)
+
+    def next_page(self):
+        return self.get_page()
+
+    def get_pages(self):
+        if self._keys is None:
+            self._materialize_snapshot_keys()
+        page_count = max(1, (len(self._keys) + self.page_size - 1) //
+                         self.page_size)
+        for current_page in range(1, page_count + 1):
+            yield self.get_page(current_page)
+
+
 def __compound_select__(operation, inverted=False):
     @__bind_database__
     def method(self, other):
@@ -2365,6 +2525,9 @@ class SelectQuery(Query):
 class SelectBase(_HashableSource, Source, SelectQuery):
     def _get_hash(self):
         return hash((self.__class__, self._alias or id(self)))
+
+    def pagination_session(self, page_size=20, refresh=True):
+        return PaginationSession(self, page_size=page_size, refresh=refresh)
 
     @database_required
     def peek(self, database, n=1):

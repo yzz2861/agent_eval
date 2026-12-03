@@ -333,6 +333,36 @@ Pagination, Limiting, and Offsetting
 .. attention::
    Page numbers are 1-based. Page 1 returns the first ``items_per_page`` rows.
 
+Stable pagination sessions
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Offset pagination can skip or repeat rows when the underlying data changes
+between requests. Use :meth:`~SelectBase.pagination_session` to capture the
+original query's ordered primary keys once:
+
+.. code-block:: python
+
+   query = (Supplier
+            .select()
+            .order_by(Supplier.score.desc(),
+                      Supplier.checked_at.desc(),
+                      Supplier.id))
+   session = query.pagination_session(page_size=20)
+
+   first_page = session.get_page()
+   second_page = session.next_page()
+
+The session keeps the original ordering even if a score changes. By default,
+each page reloads the current entity values while retaining the captured key
+order. Primary keys that no longer exist are returned in the page's
+``deleted`` attribute instead of causing later pages to shift. Pass
+``refresh=False`` to retain each entity's values from the first time that
+entity's page was read.
+
+Joined model selects are supported, including one-to-many joins that produce
+multiple SQL rows for the same root entity. Grouped queries are not supported
+because their rows do not represent a refreshable root entity.
+
 
 Counting
 --------
