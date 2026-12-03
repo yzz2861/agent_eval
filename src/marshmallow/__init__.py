@@ -8,7 +8,8 @@ from marshmallow.decorators import (
     validates_schema,
 )
 from marshmallow.exceptions import ValidationError
-from marshmallow.schema import Schema, SchemaOpts
+from marshmallow.fields import Historical
+from marshmallow.schema import Schema, SchemaOpts, VersionedSchema
 
 from . import fields
 
@@ -16,9 +17,11 @@ __all__ = [
     "EXCLUDE",
     "INCLUDE",
     "RAISE",
+    "Historical",
     "Schema",
     "SchemaOpts",
     "ValidationError",
+    "VersionedSchema",
     "fields",
     "missing",
     "post_dump",

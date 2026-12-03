@@ -147,7 +147,29 @@ class SchemaMeta(ABCMeta):
         :param inherited_fields: Inherited fields.
         :param dict_cls: dict-like class to use for dict output. Defaults to ``dict``.
         """
-        return dict_cls(inherited_fields + cls_fields)
+        fields = dict_cls(inherited_fields + cls_fields)
+        historical_fields = klass.opts.historical_fields
+        if isinstance(historical_fields, Mapping):
+            for field_name, field_value in historical_fields.items():
+                historical_field = (
+                    field_value()
+                    if isinstance(field_value, type)
+                    and issubclass(field_value, ma_fields.Field)
+                    else field_value
+                )
+                if not isinstance(historical_field, ma_fields.Field):
+                    raise TypeError(
+                        "Values in `historical_fields` must be Field instances."
+                    )
+                historical_field.historical = True
+                fields[field_name] = historical_field
+        else:
+            for field_name in historical_fields:
+                if field_name in fields:
+                    fields[field_name].historical = True
+                else:
+                    fields[field_name] = ma_fields.Historical()
+        return fields
 
     def __init__(cls, name, bases, attrs):
         super().__init__(name, bases, attrs)
@@ -220,6 +242,26 @@ class SchemaOpts:
         self.unknown = getattr(meta, "unknown", RAISE)
         self.register = getattr(meta, "register", True)
         self.many = getattr(meta, "many", False)
+        self.version = getattr(
+            meta,
+            "version",
+            getattr(meta, "schema_version", getattr(meta, "current_version", None)),
+        )
+        historical_fields = (
+            getattr(meta, "historical_fields", None)
+            or getattr(meta, "legacy_fields", None)
+            or getattr(meta, "preserve_fields", None)
+            or getattr(meta, "historic_fields", None)
+            or ()
+        )
+        if not isinstance(historical_fields, (Mapping, list, tuple, set, frozenset)):
+            raise ValueError(
+                "`historical_fields` must be a mapping or a collection of names."
+            )
+        self.historical_fields = historical_fields
+        self.version_migrations = getattr(
+            meta, "version_migrations", getattr(meta, "migrations", {})
+        )
 
 
 class Schema(metaclass=SchemaMeta):
@@ -268,6 +310,11 @@ class Schema(metaclass=SchemaMeta):
         will be ignored. Use dot delimiters to specify nested fields.
     :param unknown: Whether to exclude, include, or raise an error for unknown
         fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
+    :param version: Default wire version used by `load` and `dump` when no
+        version is passed explicitly. `load` treats it as the incoming
+        version (and upgrades it); `dump` treats it as the outgoing version
+        (and downgrades to it).
+    :param schema_version: Alias for ``version``.
 
     .. versionchanged:: 3.0.0
         Remove ``prefix`` parameter.
@@ -298,6 +345,11 @@ class Schema(metaclass=SchemaMeta):
     }
     #: Overrides for default schema-level error messages
     error_messages: dict[str, str] = {}
+
+    VERSION: typing.ClassVar[typing.Any] = None
+    """Default version of the wire representation. May also be set through
+    ``class Meta: version = ...``.
+    """
 
     _default_error_messages: dict[str, str] = {
         "type": "Invalid input type.",
@@ -398,6 +450,23 @@ class Schema(metaclass=SchemaMeta):
         """Whether to exclude, include, or raise an error for unknown fields in the data.
         Use `EXCLUDE`, `INCLUDE` or `RAISE`.
         """
+        version: typing.ClassVar[typing.Any]
+        """Version of the wire representation produced by this schema.
+
+        Used as the default target version for :meth:`Schema.dump` and the
+        default source version for :meth:`Schema.load`. If unset, versioned
+        operations still work, but callers should pass an explicit version.
+        """
+        historical_fields: typing.ClassVar[
+            Mapping[str, Field] | list[str] | tuple[str, ...]
+        ]
+        """Fields owned by older versions that must survive a round trip.
+
+        A sequence contains field names. Missing names are declared as
+        `Historical <marshmallow.fields.Historical>` fields. A mapping
+        contains field names mapped to field instances. These fields are
+        explicitly known, so they are not treated as unknown input.
+        """
         register: typing.ClassVar[bool]
         """Whether to register the `Schema <marshmallow.Schema>` with marshmallow's internal
         class registry. Must be `True` if you intend to refer to this `Schema <marshmallow.Schema>`
@@ -415,12 +484,28 @@ class Schema(metaclass=SchemaMeta):
         dump_only: types.StrSequenceOrSet = (),
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        version: typing.Any = None,
+        schema_version: typing.Any = None,
     ):
         # Raise error if only or exclude is passed as string, not list of strings
         if only is not None and not is_collection(only):
             raise StringNotCollectionError('"only" should be a list of strings')
         if not is_collection(exclude):
             raise StringNotCollectionError('"exclude" should be a list of strings')
+        if (
+            version is not None
+            and schema_version is not None
+            and version != schema_version
+        ):
+            raise ValueError("`version` and `schema_version` must match.")
+        declared_version = self._get_current_version()
+        operation_version = version if version is not None else schema_version
+        self.current_version = (
+            declared_version if declared_version is not None else operation_version
+        )
+        self.version = (
+            operation_version if operation_version is not None else self.current_version
+        )
         # copy declared fields from metaclass
         self.declared_fields = copy.deepcopy(self._declared_fields)
         self.many = self.opts.many if many is None else many
@@ -449,6 +534,39 @@ class Schema(metaclass=SchemaMeta):
 
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__}(many={self.many})>"
+
+    @classmethod
+    def _get_current_version(cls) -> typing.Any:
+        meta_version = getattr(cls.opts, "version", None)
+        if meta_version is not None:
+            return meta_version
+        for attr_name in (
+            "version",
+            "VERSION",
+            "CURRENT_VERSION",
+            "current_version",
+            "schema_version",
+            "__version__",
+        ):
+            version = getattr(cls, attr_name, None)
+            if version is not None:
+                return version
+        return None
+
+    def _get_operation_version(
+        self, version: typing.Any, schema_version: typing.Any
+    ) -> typing.Any:
+        if (
+            version is not None
+            and schema_version is not None
+            and version != schema_version
+        ):
+            raise ValueError("`version` and `schema_version` must match.")
+        if version is not None:
+            return version
+        if schema_version is not None:
+            return schema_version
+        return self.version
 
     @classmethod
     def from_dict(
@@ -505,6 +623,203 @@ class Schema(metaclass=SchemaMeta):
         """
         return get_value(obj, attr, default)
 
+    def upgrade(
+        self,
+        data: typing.Any,
+        *,
+        from_version: typing.Any,
+        to_version: typing.Any,
+        many: bool = False,
+        partial: bool | types.StrSequenceOrSet | None = None,
+    ) -> typing.Any:
+        """Transform incoming data from ``from_version`` to ``to_version``.
+
+        Called by :meth:`load` before deserialization whenever the source
+        version differs from :attr:`current_version`. The default is a
+        no-op. Override it, or define ``upgrade_<version>``, to rename or
+        reshape legacy wire fields. ``data`` is a single mapping (or whatever
+        the schema accepts); with ``many=True`` the hook is called once per
+        record.
+        """
+        return data
+
+    def downgrade(
+        self,
+        data: typing.Any,
+        *,
+        from_version: typing.Any,
+        to_version: typing.Any,
+        many: bool = False,
+        partial: bool | types.StrSequenceOrSet | None = None,
+    ) -> typing.Any:
+        """Transform serialized data from ``from_version`` to ``to_version``.
+
+        Called by :meth:`dump` after serialization whenever the target version
+        differs from :attr:`current_version`. The default is a no-op.
+        Override it, or define ``downgrade_<version>``, to reshape current wire
+        fields into the format expected by older peers.
+        """
+        return data
+
+    def _version_suffixes(self, version: typing.Any) -> list[str]:
+        text = str(version)
+        normalized = "".join(char if char.isalnum() else "_" for char in text).strip(
+            "_"
+        )
+        suffixes = []
+        if normalized:
+            suffixes.append(normalized)
+            if not normalized.startswith("v"):
+                suffixes.append(f"v{normalized}")
+            if normalized.startswith("v") and normalized[1:].isdigit():
+                suffixes.append(normalized[1:])
+        return suffixes
+
+    def _resolve_version_hook(
+        self, direction: str, version: typing.Any
+    ) -> typing.Callable[..., typing.Any] | None:
+        if version is None:
+            return None
+        aliases = {
+            "upgrade": ("upgrade", "migrate_up", "upgrade_data", "_upgrade"),
+            "downgrade": (
+                "downgrade",
+                "dowgrade",
+                "migrate_down",
+                "downgrade_data",
+                "_downgrade",
+            ),
+        }
+        base_names = aliases[direction]
+        suffixes = self._version_suffixes(version)
+        for suffix in suffixes:
+            for base_name in base_names:
+                method = getattr(self, f"{base_name}_{suffix}", None)
+                if callable(method):
+                    return method
+
+        migration = self.opts.version_migrations
+        if isinstance(migration, Mapping):
+            entry = migration.get(version)
+            if isinstance(entry, Mapping):
+                hook = entry.get(direction)
+            elif callable(entry):
+                hook = entry
+            else:
+                hook = None
+            if callable(hook):
+                return hook
+
+        for base_name in base_names:
+            method = getattr(self, base_name, None)
+            if callable(method):
+                return method
+        return None
+
+    @staticmethod
+    def _invoke_version_hook(
+        hook: typing.Callable[..., typing.Any],
+        data: typing.Any,
+        **kwargs: typing.Any,
+    ) -> typing.Any:
+        aliases = {
+            "from_version": ("from_version", "source_version", "old_version"),
+            "to_version": ("to_version", "target_version", "new_version"),
+            "version": ("version", "schema_version", "api_version"),
+            "direction": ("direction",),
+            "many": ("many",),
+            "partial": ("partial",),
+        }
+        try:
+            signature = inspect.signature(hook)
+        except (TypeError, ValueError):
+            return hook(data)
+        params = signature.parameters
+        if any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            hook_kwargs = kwargs
+        else:
+            hook_kwargs = {}
+            for canonical, names in aliases.items():
+                if canonical not in kwargs:
+                    continue
+                for name in names:
+                    if name in params:
+                        hook_kwargs[name] = kwargs[canonical]
+                        break
+        try:
+            signature.bind(data, **hook_kwargs)
+        except TypeError:
+            return hook(data)
+        return hook(data, **hook_kwargs)
+
+    def _apply_version_rule(
+        self,
+        data: typing.Any,
+        *,
+        direction: str,
+        entry_version: typing.Any,
+        many: bool = False,
+        partial: bool | types.StrSequenceOrSet | None = None,
+    ) -> typing.Any:
+        target_version = (
+            self.current_version if direction == "upgrade" else entry_version
+        )
+        source_version = (
+            entry_version if direction == "upgrade" else self.current_version
+        )
+        if entry_version is None or source_version == target_version:
+            return data
+        hook = self._resolve_version_hook(direction, entry_version)
+        if hook is None:
+            return data
+        hook_kwargs = {
+            "from_version": source_version,
+            "to_version": target_version,
+            "version": entry_version,
+            "direction": direction,
+            "many": many,
+            "partial": partial,
+        }
+        if many and is_sequence_but_not_string(data):
+            transformed = []
+            for item in data:
+                historical = self._extract_historical_fields(item)
+                transformed.append(
+                    self._restore_historical_fields(
+                        self._invoke_version_hook(hook, item, **hook_kwargs),
+                        historical,
+                    )
+                )
+            return transformed
+        historical = self._extract_historical_fields(data)
+        return self._restore_historical_fields(
+            self._invoke_version_hook(hook, data, **hook_kwargs),
+            historical,
+        )
+
+    def _extract_historical_fields(self, data: typing.Any) -> dict[str, typing.Any]:
+        if not isinstance(data, Mapping):
+            return {}
+        return {
+            field_obj.data_key or field_name: data[field_obj.data_key or field_name]
+            for field_name, field_obj in self.load_fields.items()
+            if field_obj.historical and (field_obj.data_key or field_name) in data
+        }
+
+    def _restore_historical_fields(
+        self, data: typing.Any, historical: Mapping[str, typing.Any]
+    ) -> typing.Any:
+        if not historical or not isinstance(data, Mapping):
+            return data
+        missing = {key: value for key, value in historical.items() if key not in data}
+        if not missing:
+            return data
+        restored = self.dict_class(data)
+        restored.update(missing)
+        return restored
+
     ##### Serialization/Deserialization API #####
 
     @staticmethod
@@ -527,7 +842,9 @@ class Schema(metaclass=SchemaMeta):
             return error.valid_data or missing
         return value
 
-    def _serialize(self, obj: typing.Any, *, many: bool = False):
+    def _serialize(
+        self, obj: typing.Any, *, many: bool = False, version: typing.Any = None
+    ):
         """Serialize ``obj``.
 
         :param obj: The object(s) to serialize.
@@ -535,23 +852,47 @@ class Schema(metaclass=SchemaMeta):
         :return: A dictionary of the serialized data
         """
         if many and obj is not None:
-            return [self._serialize(d, many=False) for d in obj]
+            return [self._serialize(d, many=False, version=version) for d in obj]
         ret = self.dict_class()
         for attr_name, field_obj in self.dump_fields.items():
-            value = field_obj.serialize(attr_name, obj, accessor=self.get_attribute)
+            if (
+                field_obj.historical
+                and self.current_version is not None
+                and (version is None or version == self.current_version)
+            ):
+                continue
+            serialize_kwargs: dict[str, typing.Any] = {"accessor": self.get_attribute}
+            if version is not None:
+                serialize_kwargs["version"] = version
+            value = field_obj.serialize(
+                attr_name,
+                obj,
+                **serialize_kwargs,
+            )
             if value is missing:
                 continue
             key = field_obj.data_key if field_obj.data_key is not None else attr_name
             ret[key] = value
         return ret
 
-    def dump(self, obj: typing.Any, *, many: bool | None = None):
+    def dump(
+        self,
+        obj: typing.Any,
+        *,
+        many: bool | None = None,
+        version: typing.Any = None,
+        schema_version: typing.Any = None,
+    ):
         """Serialize an object to native Python data types according to this
         Schema's fields.
 
         :param obj: The object to serialize.
         :param many: Whether to serialize `obj` as a collection. If `None`, the value
             for `self.many` is used.
+        :param version: Target wire version. If it differs from
+            :attr:`current_version`, :meth:`downgrade` is applied after
+            serialization.
+        :param schema_version: Alias for ``version``.
         :return: Serialized data
 
         .. versionchanged:: 3.0.0b7
@@ -562,6 +903,7 @@ class Schema(metaclass=SchemaMeta):
             Validation no longer occurs upon serialization.
         """
         many = self.many if many is None else bool(many)
+        target_version = self._get_operation_version(version, schema_version)
         if self._hooks[PRE_DUMP]:
             processed_obj = self._invoke_dump_processors(
                 PRE_DUMP, obj, many=many, original_data=obj
@@ -569,21 +911,37 @@ class Schema(metaclass=SchemaMeta):
         else:
             processed_obj = obj
 
-        result = self._serialize(processed_obj, many=many)
+        result = self._serialize(processed_obj, many=many, version=target_version)
 
         if self._hooks[POST_DUMP]:
             result = self._invoke_dump_processors(
                 POST_DUMP, result, many=many, original_data=obj
             )
 
-        return result
+        return self._apply_version_rule(
+            result,
+            direction="downgrade",
+            entry_version=target_version,
+            many=many,
+        )
 
-    def dumps(self, obj: typing.Any, *args, many: bool | None = None, **kwargs):
+    def dumps(
+        self,
+        obj: typing.Any,
+        *args,
+        many: bool | None = None,
+        version: typing.Any = None,
+        schema_version: typing.Any = None,
+        **kwargs,
+    ):
         """Same as :meth:`dump`, except return a JSON-encoded string.
 
         :param obj: The object to serialize.
         :param many: Whether to serialize `obj` as a collection. If `None`, the value
             for `self.many` is used.
+        :param version: Target wire version. If it differs from
+            :attr:`current_version`, :meth:`downgrade` is applied.
+        :param schema_version: Alias for ``version``.
         :return: A ``json`` string
 
         .. versionchanged:: 3.0.0b7
@@ -591,7 +949,12 @@ class Schema(metaclass=SchemaMeta):
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if ``obj`` is invalid.
         """
-        serialized = self.dump(obj, many=many)
+        serialized = self.dump(
+            obj,
+            many=many,
+            version=version,
+            schema_version=schema_version,
+        )
         return self.opts.render_module.dumps(serialized, *args, **kwargs)
 
     def _deserialize(
@@ -602,6 +965,7 @@ class Schema(metaclass=SchemaMeta):
         many: bool = False,
         partial=None,
         unknown: types.UnknownOption = RAISE,
+        version: typing.Any = None,
         index=None,
     ) -> typing.Any | list[typing.Any]:
         """Deserialize ``data``.
@@ -633,6 +997,7 @@ class Schema(metaclass=SchemaMeta):
                         many=False,
                         partial=partial,
                         unknown=unknown,
+                        version=version,
                         index=idx,
                     )
                     for idx, d in enumerate(data)
@@ -666,6 +1031,8 @@ class Schema(metaclass=SchemaMeta):
                     d_kwargs["partial"] = sub_partial
                 elif partial is not None:
                     d_kwargs["partial"] = partial
+                if version is not None:
+                    d_kwargs["version"] = version
 
                 def getter(
                     val, field_obj=field_obj, field_name=field_name, d_kwargs=d_kwargs
@@ -711,6 +1078,8 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        version: typing.Any = None,
+        schema_version: typing.Any = None,
     ):
         """Deserialize a data structure to an object defined by this Schema's fields.
 
@@ -724,6 +1093,10 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param version: Source wire version. If it differs from
+            :attr:`current_version`, :meth:`upgrade` is applied before
+            deserialization.
+        :param schema_version: Alias for ``version``.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -731,8 +1104,21 @@ class Schema(metaclass=SchemaMeta):
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if invalid data are passed.
         """
+        source_version = self._get_operation_version(version, schema_version)
+        data = self._apply_version_rule(
+            data,
+            direction="upgrade",
+            entry_version=source_version,
+            many=self.many if many is None else bool(many),
+            partial=partial,
+        )
         return self._do_load(
-            data, many=many, partial=partial, unknown=unknown, postprocess=True
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            version=source_version,
+            postprocess=True,
         )
 
     def loads(
@@ -743,6 +1129,8 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        version: typing.Any = None,
+        schema_version: typing.Any = None,
         **kwargs,
     ):
         """Same as :meth:`load`, except it uses `marshmallow.Schema.Meta.render_module` to deserialize
@@ -758,6 +1146,10 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param version: Source wire version. If it differs from
+            :attr:`current_version`, :meth:`upgrade` is applied before
+            deserialization.
+        :param schema_version: Alias for ``version``.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -768,7 +1160,14 @@ class Schema(metaclass=SchemaMeta):
             Rename ``json_module`` parameter to ``s``.
         """
         data = self.opts.render_module.loads(s, **kwargs)
-        return self.load(data, many=many, partial=partial, unknown=unknown)
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            version=version,
+            schema_version=schema_version,
+        )
 
     def _run_validator(
         self,
@@ -818,6 +1217,8 @@ class Schema(metaclass=SchemaMeta):
         *,
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
+        version: typing.Any = None,
+        schema_version: typing.Any = None,
     ) -> dict[str, list[str]]:
         """Validate `data` against the schema, returning a dictionary of
         validation errors.
@@ -829,10 +1230,26 @@ class Schema(metaclass=SchemaMeta):
             any fields declared. Propagates down to ``Nested`` fields as well. If
             its value is an iterable, only missing fields listed in that iterable
             will be ignored. Use dot delimiters to specify nested fields.
+        :param version: Source wire version.
+        :param schema_version: Alias for ``version``.
         :return: A dictionary of validation errors.
         """
         try:
-            self._do_load(data, many=many, partial=partial, postprocess=False)
+            source_version = self._get_operation_version(version, schema_version)
+            data = self._apply_version_rule(
+                data,
+                direction="upgrade",
+                entry_version=source_version,
+                many=self.many if many is None else bool(many),
+                partial=partial,
+            )
+            self._do_load(
+                data,
+                many=many,
+                partial=partial,
+                version=source_version,
+                postprocess=False,
+            )
         except ValidationError as exc:
             return typing.cast("dict[str, list[str]]", exc.messages)
         return {}
@@ -846,6 +1263,7 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        version: typing.Any = None,
         postprocess: bool = True,
     ):
         """Deserialize `data`, returning the deserialized result.
@@ -894,6 +1312,7 @@ class Schema(metaclass=SchemaMeta):
                 many=many,
                 partial=partial,
                 unknown=unknown,
+                version=version,
             )
             # Run field-level validation
             self._invoke_field_validators(
@@ -985,6 +1404,12 @@ class Schema(metaclass=SchemaMeta):
         """
         if self.opts.fields:
             available_field_names = self.set_class(self.opts.fields)
+            if not isinstance(self.opts.historical_fields, Mapping):
+                available_field_names |= self.set_class(self.opts.historical_fields)
+            else:
+                available_field_names |= self.set_class(
+                    self.opts.historical_fields.keys()
+                )
         else:
             available_field_names = self.set_class(self.declared_fields.keys())
 
@@ -1251,3 +1676,4 @@ class Schema(metaclass=SchemaMeta):
 
 
 BaseSchema = Schema  # for backwards compatibility
+VersionedSchema = Schema

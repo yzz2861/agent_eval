@@ -58,6 +58,7 @@ __all__ = [
     "Field",
     "Float",
     "Function",
+    "Historical",
     "IPInterface",
     "IPv4",
     "IPv4Interface",
@@ -65,6 +66,7 @@ __all__ = [
     "IPv6Interface",
     "Int",
     "Integer",
+    "Legacy",
     "List",
     "Mapping",
     "Method",
@@ -72,6 +74,7 @@ __all__ = [
     "Nested",
     "Number",
     "Pluck",
+    "Preserve",
     "Raw",
     "Str",
     "String",
@@ -102,6 +105,9 @@ class _BaseFieldKwargs(typing.TypedDict, total=False):
     dump_only: bool
     error_messages: types.ErrorMessages | None
     metadata: typing.Mapping[str, typing.Any] | None
+    historical: bool
+    legacy: bool
+    preserve: bool
 
 
 def _resolve_field_instance(cls_or_instance: Field | type[Field]) -> Field:
@@ -160,6 +166,12 @@ class Field(typing.Generic[_InternalT]):
         HTTP API, this effectively marks the field as "read-only".
     :param error_messages: Overrides for `Field.default_error_messages`.
     :param metadata: Extra information to be stored as field metadata.
+    :param historical: Mark this field as a historical field. Historical fields
+        are always accepted during deserialization and are serialized back out,
+        even when they are no longer part of the current schema's public API.
+        This is useful for preserving fields owned by older clients.
+    :param legacy: Alias for ``historical``.
+    :param preserve: Alias for ``historical``.
 
     .. versionchanged:: 3.0.0b8
         Add ``data_key`` parameter for specifying the key in the input and
@@ -209,6 +221,9 @@ class Field(typing.Generic[_InternalT]):
         dump_only: bool = False,
         error_messages: types.ErrorMessages | None = None,
         metadata: typing.Mapping[str, typing.Any] | None = None,
+        historical: bool = False,
+        legacy: bool = False,
+        preserve: bool = False,
     ) -> None:
         self.dump_default = dump_default
         self.load_default = load_default
@@ -241,6 +256,18 @@ class Field(typing.Generic[_InternalT]):
         self.parent: Field | Schema | None = None
         self.name: str | None = None
         self.root: Schema | None = None
+
+        # Historical fields are kept in the (de)serialization pipeline so that
+        # data owned by older peers survives a round trip through a newer
+        # schema. Unlike unknown fields, they are explicitly declared.
+        self.historical = bool(
+            historical
+            or legacy
+            or preserve
+            or metadata.get("historical")
+            or metadata.get("legacy")
+            or metadata.get("preserve")
+        )
 
     def __repr__(self) -> str:
         return (
@@ -477,6 +504,29 @@ class Raw(Field[typing.Any]):
     """Field that applies no formatting."""
 
 
+class Historical(Raw):
+    """A raw field that is explicitly owned by an older schema version.
+
+    Historical fields are part of the schema (so unknown-field handling still
+    rejects truly foreign input), but their values are accepted and written
+    back unchanged. Use this for legacy callback payload fields that the
+    current schema does not use yet still needs to hand back to older peers.
+
+    Example: ::
+
+        class AddressSchema(Schema):
+            city = fields.Str()
+            legacy_route_code = fields.Historical()
+
+    .. versionadded:: 4.4.0
+    """
+
+    def __init__(self, **kwargs: Unpack[_BaseFieldKwargs]) -> None:
+        kwargs.setdefault("allow_none", True)
+        kwargs["historical"] = True
+        super().__init__(**kwargs)
+
+
 class Nested(Field):
     """Allows you to nest a :class:`Schema <marshmallow.Schema>`
     inside a field.
@@ -627,7 +677,10 @@ class Nested(Field):
         if nested_obj is None:
             return None
         many = schema.many or self.many
-        return schema.dump(nested_obj, many=many)
+        version = kwargs.get("version")
+        if version is None:
+            return schema.dump(nested_obj, many=many)
+        return schema.dump(nested_obj, many=many, version=version)
 
     def _test_collection(self, value: typing.Any) -> None:
         many = self.schema.many or self.many
@@ -638,9 +691,20 @@ class Nested(Field):
         self,
         value: typing.Any,
         partial: bool | types.StrSequenceOrSet | None = None,  # noqa: FBT001
+        version: typing.Any = None,
     ):
         try:
-            valid_data = self.schema.load(value, unknown=self.unknown, partial=partial)
+            if version is None:
+                valid_data = self.schema.load(
+                    value, unknown=self.unknown, partial=partial
+                )
+            else:
+                valid_data = self.schema.load(
+                    value,
+                    unknown=self.unknown,
+                    partial=partial,
+                    version=version,
+                )
         except ValidationError as error:
             raise ValidationError(
                 error.messages, valid_data=error.valid_data
@@ -653,6 +717,7 @@ class Nested(Field):
         attr: str | None,
         data: typing.Mapping[str, typing.Any] | None,
         partial: bool | types.StrSequenceOrSet | None = None,  # noqa: FBT001
+        version: typing.Any = None,
         **kwargs,
     ):
         """Same as :meth:`Field._deserialize` with additional ``partial`` argument.
@@ -664,7 +729,7 @@ class Nested(Field):
             Add ``partial`` parameter.
         """
         self._test_collection(value)
-        return self._load(value, partial=partial)
+        return self._load(value, partial=partial, version=version)
 
 
 class Pluck(Nested):
@@ -2151,3 +2216,6 @@ URL = Url
 Str = String
 Bool = Boolean
 Int = Integer
+
+Legacy = Historical
+Preserve = Historical
