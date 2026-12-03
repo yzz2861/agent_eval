@@ -1,0 +1,1 @@
+Added an optional compensation protocol: non-wrapper hook implementations can return a rollback-capable result, and failed hook calls unwind those results in reverse completion order while preserving the original exception.

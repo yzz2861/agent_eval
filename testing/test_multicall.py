@@ -4,6 +4,7 @@ from collections.abc import Sequence
 
 import pytest
 
+from pluggy import Compensation
 from pluggy import HookCallError
 from pluggy import HookimplMarker
 from pluggy import HookspecMarker
@@ -479,3 +480,166 @@ def test_suppress_inner_wrapper_teardown_exc() -> None:
         "m2 suppress",
         "m1 finish",
     ]
+
+
+def test_compensation_rollback_order() -> None:
+    events = []
+
+    @hookimpl
+    def m1():
+        return Compensation("artifact-1", lambda: events.append("rollback-1"))
+
+    @hookimpl
+    def m2():
+        return Compensation("artifact-2", lambda: events.append("rollback-2"))
+
+    @hookimpl
+    def m3():
+        raise ValueError("m3")
+
+    with pytest.raises(ValueError, match="m3"):
+        MC([m3, m2, m1], {})
+
+    assert events == ["rollback-2", "rollback-1"]
+
+
+def test_successful_compensation_is_not_rolled_back() -> None:
+    events = []
+
+    @hookimpl
+    def m1():
+        return Compensation("artifact", lambda: events.append("rollback"))
+
+    result = MC([m1], {})
+    assert isinstance(result, list)
+    assert isinstance(result[0], Compensation)
+    assert result[0].result == "artifact"
+    assert events == []
+
+
+def test_custom_rollback_protocol() -> None:
+    events = []
+
+    class Artifact:
+        def rollback(self) -> None:
+            events.append("rollback")
+
+    @hookimpl
+    def m1():
+        return Artifact()
+
+    @hookimpl
+    def m2():
+        raise ValueError("m2")
+
+    with pytest.raises(ValueError, match="m2"):
+        MC([m2, m1], {})
+
+    assert events == ["rollback"]
+
+
+def test_failed_compensation_preserves_original_exception() -> None:
+    original = ValueError("original")
+    rollback_error = RuntimeError("rollback")
+
+    @hookimpl
+    def m1():
+        def rollback() -> None:
+            raise rollback_error
+
+        return Compensation("artifact", rollback)
+
+    @hookimpl
+    def m2():
+        raise original
+
+    with pytest.raises(ValueError) as excinfo:
+        MC([m2, m1], {})
+
+    assert excinfo.value is original
+    assert excinfo.value.__context__ is rollback_error
+
+
+def test_multiple_failed_compensations_continue_and_preserve_exception() -> None:
+    original = ValueError("original")
+    first_rollback_error = RuntimeError("first rollback")
+    second_rollback_error = OSError("second rollback")
+
+    @hookimpl
+    def m1():
+        def rollback() -> None:
+            raise first_rollback_error
+
+        return Compensation("artifact-1", rollback)
+
+    @hookimpl
+    def m2():
+        def rollback() -> None:
+            raise second_rollback_error
+
+        return Compensation("artifact-2", rollback)
+
+    @hookimpl
+    def m3():
+        raise original
+
+    with pytest.raises(ValueError) as excinfo:
+        MC([m3, m2, m1], {})
+
+    assert excinfo.value is original
+    assert excinfo.value.__context__ is first_rollback_error
+    assert excinfo.value.__context__.__context__ is second_rollback_error
+
+
+@pytest.mark.parametrize("hookwrapper", [True, False])
+def test_compensation_when_wrapper_unwraps_result(hookwrapper: bool) -> None:
+    events = []
+
+    if hookwrapper:
+
+        @hookimpl(hookwrapper=True)
+        def failing():
+            outcome = yield
+            raise KeyError(outcome.get_result()[0])
+
+    else:
+
+        @hookimpl(wrapper=True)
+        def failing():
+            result = yield
+            raise KeyError(result[0])
+
+    @hookimpl
+    def m1():
+        return Compensation("artifact-1", lambda: events.append("rollback-1"))
+
+    @hookimpl
+    def m2():
+        return Compensation("artifact-2", lambda: events.append("rollback-2"))
+
+    with pytest.raises(KeyError):
+        MC([m2, m1, failing], {})
+
+    assert events == ["rollback-2", "rollback-1"]
+
+
+def test_suppressed_exception_does_not_compensate_twice() -> None:
+    events = []
+
+    @hookimpl(wrapper=True)
+    def suppress():
+        try:
+            return (yield)
+        except ValueError:
+            return "fallback"
+
+    @hookimpl
+    def m1():
+        return Compensation("artifact", lambda: events.append("rollback"))
+
+    @hookimpl
+    def m2():
+        raise ValueError("m2")
+
+    assert MC([m2, m1, suppress], {}) == "fallback"
+    assert events == ["rollback"]

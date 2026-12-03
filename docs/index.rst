@@ -966,6 +966,40 @@ re-raised at the hook invocation point:
     # this raises RuntimeError due to Plugin2
     pm.hook.myhook(args=())
 
+Compensation
+------------
+A non-wrapper hook implementation can return an object implementing
+:class:`~pluggy.SupportsRollback` when it creates work that may need to be
+undone. Its ``rollback()`` method is registered only after the implementation
+returns successfully. :class:`~pluggy.Compensation` is a convenience wrapper
+for pairing an ordinary result object with a rollback function. If the hook
+call later fails, pluggy calls all registered rollbacks in the reverse order
+in which their implementations completed. Each rollback is called once.
+
+.. code-block:: python
+
+    from pluggy import Compensation, HookimplMarker
+
+    hookimpl = HookimplMarker("myproject")
+
+
+    class ArtifactPlugin:
+        @hookimpl
+        def create_artifact(self, name):
+            path = write_file(name)
+            return Compensation(path, lambda: remove_file(path))
+
+Wrappers participate through their normal post-``yield`` blocks. Pluggy first
+rolls back completed non-wrapper implementations, then unwinds wrappers in the
+same outer-to-inner order used for ordinary exception delivery. This means a
+wrapper that raises while inspecting or transforming its received result still
+triggers rollback for every non-wrapper implementation that completed before
+it.
+
+If a rollback itself fails, the original hook exception remains the exception
+raised by the hook call. Rollback failures are attached to its exception
+context; later rollbacks are still invoked.
+
 Historic calls
 --------------
 A *historic call* allows for all newly registered functions to receive all hook

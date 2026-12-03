@@ -1,4 +1,5 @@
 __all__ = [
+    "Compensation",
     "HookCallError",
     "HookCaller",
     "HookImpl",
@@ -12,8 +13,11 @@ __all__ = [
     "PluginManager",
     "PluginValidationError",
     "Result",
+    "SupportsRollback",
     "__version__",
 ]
+from ._compensation import Compensation
+from ._compensation import SupportsRollback
 from ._hooks import HookCaller
 from ._hooks import HookImpl
 from ._hooks import HookimplMarker

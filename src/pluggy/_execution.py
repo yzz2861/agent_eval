@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from typing import TypeAlias
 import warnings
 
+from ._compensation import SupportsRollback
 from ._impl import HookImpl
 from ._result import HookCallError
 from ._result import Result
@@ -22,6 +23,23 @@ from ._warnings import PluggyTeardownRaisedWarning
 # Need to distinguish between old- and new-style hook wrappers.
 # Wrapping with a tuple is the fastest type-safe way I found to do it.
 Teardown: TypeAlias = Generator[None, object, object]
+
+
+def _rollback_compensations(
+    compensations: list[SupportsRollback],
+    exception: BaseException | None,
+) -> BaseException | None:
+    while compensations:
+        compensation = compensations.pop()
+        try:
+            compensation.rollback()
+        except BaseException as rollback_exc:
+            if exception is None:
+                exception = rollback_exc
+            else:
+                rollback_exc.__context__ = exception.__context__
+                exception.__context__ = rollback_exc
+    return exception
 
 
 def run_old_style_hookwrapper(
@@ -100,6 +118,7 @@ def _multicall(
     __tracebackhide__ = True
     results: list[object] = []
     exception = None
+    compensations: list[SupportsRollback] = []
     teardowns: list[Teardown] = []
     try:  # run impl and wrapper setup functions in a loop
         for hook_impl in reversed(hook_impls):
@@ -149,11 +168,16 @@ def _multicall(
                     res = hook_impl.function(*args, **kwargs)
                 if res is not None:
                     results.append(res)
+                    if isinstance(res, SupportsRollback):
+                        compensations.append(res)
                     if firstresult:  # halt further impl calls
                         break
     except BaseException as exc:
         exception = exc
     finally:
+        if exception is not None:
+            exception = _rollback_compensations(compensations, exception)
+
         if firstresult:  # first result hooks return a single value
             result = results[0] if results else None
         else:
@@ -184,10 +208,18 @@ def _multicall(
                 teardown.close()
             except StopIteration as si:
                 result = si.value
-                exception = None
+                if exception is not None:
+                    exception = None
                 continue
             except BaseException as e:
-                exception = e
+                if exception is None:
+                    exception = _rollback_compensations(compensations, e)
+                    if e is exception:
+                        continue
+                if exception is not None:
+                    if exception.__context__ is not None:
+                        e.__context__ = exception.__context__
+                    exception = e
                 continue
             _raise_wrapfail(teardown, "has second yield")
 

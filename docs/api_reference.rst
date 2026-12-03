@@ -37,6 +37,14 @@ API Reference
     :show-inheritance:
     :members:
 
+.. autoclass:: pluggy.Compensation()
+    :show-inheritance:
+    :members:
+
+.. autoclass:: pluggy.SupportsRollback()
+    :show-inheritance:
+    :members:
+
 .. autoclass:: pluggy.HookImpl()
     :members:
 
