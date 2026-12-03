@@ -8,6 +8,11 @@ from .nodes import *
 from .loader import *
 from .dumper import *
 
+from .provenance import (
+    SourceStep, SourceChain, ProvenanceError, provenance_for_loader,
+)
+from .provenance import get_provenance as _get_provenance
+
 __version__ = '7.0.0.dev0'
 try:
     from .cyaml import *
@@ -123,6 +128,191 @@ def safe_load(stream):
     to be safe for untrusted input.
     """
     return load(stream, SafeLoader)
+
+
+def _load_once_with_loader(stream, Loader=SafeLoader):
+    loader = Loader(stream)
+    try:
+        data = loader.get_single_data()
+    except Exception:
+        loader.dispose()
+        raise
+    return data, loader
+
+
+class LoadedWithProvenance(tuple):
+    """Tuple-like result of :func:`load_with_provenance`.
+
+    It unpacks as ``(data, loader_or_chain)`` and also exposes ``.data`` and
+    ``.loader`` / ``.provenance`` attributes for readability.
+    """
+
+    def __new__(cls, data, secondary):
+        result = super().__new__(cls, (data, secondary))
+        result.data = data
+        result.secondary = secondary
+        return result
+
+    @property
+    def loader(self):
+        return self.secondary
+
+    @property
+    def provenance(self):
+        return self.secondary
+
+    @property
+    def chain(self):
+        return self.secondary
+
+    def get_provenance(self, path):
+        target = self.secondary
+        if hasattr(target, 'get_provenance'):
+            return target.get_provenance(path)
+        return target
+
+    def __call__(self, path):
+        return self.get_provenance(path)
+
+    def __getattr__(self, name):
+        secondary = object.__getattribute__(self, 'secondary')
+        return getattr(secondary, name)
+
+
+def load_with_provenance(stream, path=None, Loader=SafeLoader):
+    """Load a document and keep its loader available for provenance queries.
+
+    With no *path* this returns ``(data, loader)``.  With *path* it returns
+    ``(data, chain)`` where *chain* is the source chain for that path.
+    """
+    data, loader = _load_once_with_loader(stream, Loader=Loader)
+    try:
+        if path is not None:
+            return LoadedWithProvenance(data, loader.get_provenance(path))
+        return LoadedWithProvenance(data, loader)
+    finally:
+        loader.dispose()
+
+
+def safe_load_with_provenance(stream, path=None):
+    """SafeLoader version of :func:`load_with_provenance`."""
+    return load_with_provenance(stream, path=path, Loader=SafeLoader)
+
+
+def load_with_source_chain(stream, path=None, Loader=SafeLoader):
+    return load_with_provenance(stream, path=path, Loader=Loader)
+
+
+def safe_load_with_source_chain(stream, path=None):
+    return safe_load_with_provenance(stream, path=path)
+
+
+def load_with_source(stream, path=None, Loader=SafeLoader):
+    return load_with_provenance(stream, path=path, Loader=Loader)
+
+
+def safe_load_with_source(stream, path=None):
+    return safe_load_with_provenance(stream, path=path)
+
+
+def get_provenance(target=None, path=None, Loader=SafeLoader,
+        stream=None, source=None, data=None, **options):
+    """Return the source chain for *path*.
+
+    *target* may be YAML text/bytes/a file-like stream, a loader instance,
+    or a document returned by the pure Python SafeLoader.
+    """
+    if target is None:
+        target = stream if stream is not None else (
+            source if source is not None else data)
+    if path is None:
+        path = options.pop('provenance_path', None)
+        path = options.pop('source_path', None) if path is None else path
+
+    def finish(chain):
+        if options.get('as_text'):
+            return str(chain)
+        if options.get('as_dict'):
+            return chain.to_dict()
+        if options.get('as_list'):
+            return chain.as_list()
+        return chain
+
+    if hasattr(target, 'get_provenance') and not isinstance(target, (dict, list)):
+        return finish(target.get_provenance(path))
+    loader = getattr(target, '_yaml_loader', None)
+    if loader is not None:
+        return finish(loader.get_provenance(path))
+    # Prefer an already-loaded document (even a scalar one) over treating its
+    # text as a stream.
+    try:
+        return finish(_get_provenance(target, path))
+    except ProvenanceError:
+        pass
+    if isinstance(target, (str, bytes)) or hasattr(target, 'read'):
+        data, loader = _load_once_with_loader(target, Loader=Loader)
+        try:
+            return finish(loader.get_provenance(path))
+        finally:
+            loader.dispose()
+    raise ProvenanceError(
+        'the object was not produced by a provenance-aware SafeLoader')
+
+
+def source_chain(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def trace_path(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def explain_path(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def path_provenance(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def get_source_chain(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def get_path_provenance(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def find_provenance(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def provenance_chain(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def provenance_for_path(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def get_provenance_for_path(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def origin_chain(target, path, Loader=SafeLoader, **options):
+    return get_provenance(target, path, Loader=Loader, **options)
+
+
+def safe_load_provenance(stream, path):
+    return get_provenance(stream, path, Loader=SafeLoader)
+
+
+def safe_load_source_chain(stream, path):
+    return safe_load_provenance(stream, path)
+
+
+def load_provenance(stream, path, Loader=SafeLoader):
+    return get_provenance(stream, path, Loader=Loader)
 
 def safe_load_all(stream):
     """
@@ -387,4 +577,3 @@ class YAMLObject(metaclass=YAMLObjectMetaclass):
         """
         return dumper.represent_yaml_object(cls.yaml_tag, data, cls,
                 flow_style=cls.yaml_flow_style)
-

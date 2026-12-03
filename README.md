@@ -24,6 +24,23 @@ If you don't trust the input YAML stream, you should use:
 
     >>> yaml.safe_load(stream)
 
+## Source provenance
+
+The pure Python `SafeLoader` can explain where a selected value came from,
+including `<<` merges, `*` aliases and values that were later overridden:
+
+    >>> loader = yaml.SafeLoader(stream)
+    >>> data = loader.get_single_data()
+    >>> chain = loader.get_provenance("region_a.logging.level")
+    >>> for step in chain:
+    ...     print(step.kind, step.line, step.path)
+
+`yaml.safe_load_with_provenance(stream)` returns `(data, loader)` for later
+queries, and `yaml.get_provenance(stream, path)` is the one-shot form.  Paths
+may be dotted strings (`region_a.logging.level`) or tuples, with `[index]`
+for sequence items.  Provenance is opt-in output; ordinary `safe_load()`
+results and the libyaml/C loader are unchanged.
+
 ## Testing
 
 PyYAML includes a comprehensive test suite.

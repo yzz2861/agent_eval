@@ -12,6 +12,10 @@ class Composer:
 
     def __init__(self):
         self.anchors = {}
+        # Alias sites are kept separately because PyYAML composes aliases to
+        # the same node object as the anchor.  Provenance needs the position
+        # of the ``*name`` occurrence in addition to the anchor definition.
+        self.alias_uses = []
 
     def check_node(self):
         # Drop the STREAM-START event.
@@ -54,6 +58,14 @@ class Composer:
         # Compose the root node.
         node = self.compose_node(None, None)
 
+        # Keep a back-reference so composed nodes can explain their own paths.
+        try:
+            node._yaml_loader = self
+            if hasattr(self, '_yaml_root_node'):
+                self._yaml_root_node = node
+        except Exception:
+            pass
+
         # Drop the DOCUMENT-END event.
         self.get_event()
 
@@ -67,7 +79,11 @@ class Composer:
             if anchor not in self.anchors:
                 raise ComposerError(None, None, "found undefined alias %r"
                         % anchor, event.start_mark)
-            return self.anchors[anchor]
+            node = self.anchors[anchor]
+            from .provenance import _AliasUse
+            self.alias_uses.append(_AliasUse(
+                anchor, node, parent, index, event.start_mark))
+            return node
         event = self.peek_event()
         anchor = event.anchor
         if anchor is not None:
@@ -93,6 +109,7 @@ class Composer:
         node = ScalarNode(tag, event.value,
                 event.start_mark, event.end_mark, style=event.style)
         if anchor is not None:
+            node.anchor = anchor
             self.anchors[anchor] = node
         return node
 
@@ -105,6 +122,7 @@ class Composer:
                 start_event.start_mark, None,
                 flow_style=start_event.flow_style)
         if anchor is not None:
+            node.anchor = anchor
             self.anchors[anchor] = node
         index = 0
         while not self.check_event(SequenceEndEvent):
@@ -123,6 +141,7 @@ class Composer:
                 start_event.start_mark, None,
                 flow_style=start_event.flow_style)
         if anchor is not None:
+            node.anchor = anchor
             self.anchors[anchor] = node
         while not self.check_event(MappingEndEvent):
             #key_event = self.peek_event()
@@ -136,4 +155,3 @@ class Composer:
         end_event = self.get_event()
         node.end_mark = end_event.end_mark
         return node
-

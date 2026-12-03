@@ -26,6 +26,14 @@ class BaseConstructor:
         self.recursive_objects = {}
         self.state_generators = []
         self.deep_construct = False
+        # Provenance bookkeeping.  These are plain side tables consulted by
+        # get_provenance(); normal construction only pays for a handful of
+        # dict updates.
+        self._yaml_root_node = None
+        self._yaml_key_values = {}
+        self._yaml_constructed_values = {}
+        self._yaml_merge_records = {}
+        self._yaml_pair_origins = {}
 
     def check_data(self):
         # If there are more documents available?
@@ -52,6 +60,8 @@ class BaseConstructor:
         return None
 
     def construct_document(self, node):
+        self._yaml_root_node = node
+        node._yaml_loader = self
         data = self.construct_object(node)
         while self.state_generators:
             state_generators = self.state_generators
@@ -59,9 +69,20 @@ class BaseConstructor:
             for generator in state_generators:
                 for dummy in generator:
                     pass
+        # Keep a snapshot of constructed node values for provenance queries;
+        # the regular cache is intentionally cleared below.
+        self._yaml_constructed_values = {
+            id(node): value for node, value in self.constructed_objects.items()
+        }
         self.constructed_objects = {}
         self.recursive_objects = {}
         self.deep_construct = False
+        try:
+            from .provenance import register_document
+            register_document(data, self)
+        except Exception:
+            # Provenance is optional; it must never affect a normal load.
+            pass
         return data
 
     def construct_object(self, node, deep=False):
@@ -137,12 +158,68 @@ class BaseConstructor:
         mapping = {}
         for key_node, value_node in node.value:
             key = self.construct_object(key_node, deep=deep)
+            self._yaml_key_values[id(key_node)] = key
             if not isinstance(key, collections.abc.Hashable):
                 raise ConstructorError("while constructing a mapping", node.start_mark,
                         "found unhashable key", key_node.start_mark)
             value = self.construct_object(value_node, deep=deep)
             mapping[key] = value
         return mapping
+
+    # -- optional source provenance -------------------------------------
+
+    def get_provenance(self, path, include_overridden=True, as_text=False,
+            as_dict=False, as_list=False):
+        """Return the source chain for *path* in the loaded document.
+
+        *path* may be a dotted string (``services.api.log.level``), a list or
+        tuple of keys, or use bracket form for sequence indexes
+        (``services.servers[0].level``).  The returned object is a
+        :class:`yaml.SourceChain`, a list of :class:`yaml.SourceStep` entries.
+        It follows merge keys and aliases and records overridden values.
+        """
+        from .provenance import provenance_for_loader
+        chain = provenance_for_loader(self, path, include_overridden)
+        if as_text:
+            return str(chain)
+        if as_dict:
+            return chain.to_dict()
+        if as_list:
+            return chain.as_list()
+        return chain
+
+    def source_chain(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def trace_path(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def get_source_chain(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def get_path_provenance(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def find_provenance(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def explain_path(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def source_provenance(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def get_source_provenance(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def provenance_for_path(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def get_provenance_for_path(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
+
+    def __call__(self, path, include_overridden=True):
+        return self.get_provenance(path, include_overridden)
 
     def construct_pairs(self, node, deep=False):
         if not isinstance(node, MappingNode):
@@ -178,35 +255,47 @@ class SafeConstructor(BaseConstructor):
         return super().construct_scalar(node)
 
     def flatten_mapping(self, node):
+        from .provenance import (
+            _MergeRecord, _effective_pairs, _find_alias_use,
+        )
         merge = []
-        merge_key_ids = set()  # anchor referent node objects should have reference equality here
+        merge_key_ids = set()  # keys already claimed by an earlier merge source
         index = 0
         while index < len(node.value):
             key_node, value_node = node.value[index]
             if key_node.tag == 'tag:yaml.org,2002:merge':
                 del node.value[index]
+                record = _MergeRecord(node, key_node, value_node)
+                record.alias_use = _find_alias_use(
+                    self, node, key_node, value_node)
                 if isinstance(value_node, MappingNode):
                     self.flatten_mapping(value_node)
-                    for pair in value_node.value:
-                        if (key_id := id(pair[0].value)) not in merge_key_ids:
-                            merge_key_ids.add(key_id)
-                            merge.append(pair)
+                    effective, effective_ids = _effective_pairs(
+                        list(value_node.value))
+                    self._collect_merge_pairs(
+                        node, record, value_node, list(value_node.value),
+                        effective, effective_ids, merge_key_ids, merge)
                 elif isinstance(value_node, SequenceNode):
-                    for subnode in value_node.value:
+                    for sub_index, subnode in enumerate(value_node.value):
                         if not isinstance(subnode, MappingNode):
                             raise ConstructorError("while constructing a mapping",
                                     node.start_mark,
                                     "expected a mapping for merging, but found %s"
                                     % subnode.id, subnode.start_mark)
                         self.flatten_mapping(subnode)
-                        for pair in subnode.value:
-                            if (key_id := id(pair[0].value)) not in merge_key_ids:
-                                merge_key_ids.add(key_id)
-                                merge.append(pair)
+                        alias_use = _find_alias_use(
+                            self, value_node, sub_index, subnode)
+                        effective, effective_ids = _effective_pairs(
+                            list(subnode.value))
+                        self._collect_merge_pairs(
+                            node, record, subnode, list(subnode.value),
+                            effective, effective_ids, merge_key_ids, merge,
+                            extra_alias=alias_use)
                 else:
                     raise ConstructorError("while constructing a mapping", node.start_mark,
                             "expected a mapping or list of mappings for merging, but found %s"
                             % value_node.id, value_node.start_mark)
+                self._yaml_merge_records.setdefault(id(node), []).append(record)
             elif key_node.tag == 'tag:yaml.org,2002:value':
                 key_node.tag = 'tag:yaml.org,2002:str'
                 index += 1
@@ -214,6 +303,26 @@ class SafeConstructor(BaseConstructor):
                 index += 1
         if merge:
             node.value = merge + node.value
+
+    def _collect_merge_pairs(self, node, record, source, pairs, effective,
+            effective_ids, merge_key_ids, merge, extra_alias=None):
+        from .provenance import _MergeCandidate, _pair_key_id
+        candidates = {}
+        for pair in pairs:
+            candidate = _MergeCandidate(
+                record, pair, source, id(pair) not in effective_ids,
+                record.alias_use if source is record.value_node else extra_alias)
+            candidates[id(pair)] = candidate
+            record.candidates.append(candidate)
+        for pair in effective:
+            candidate = candidates[id(pair)]
+            key_id = _pair_key_id(pair)
+            if key_id in merge_key_ids:
+                candidate.dropped = True
+                continue
+            merge_key_ids.add(key_id)
+            merge.append(pair)
+            self._yaml_pair_origins[(id(node), id(pair))] = candidate
 
     def construct_mapping(self, node, deep=False):
         if isinstance(node, MappingNode):

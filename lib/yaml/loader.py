@@ -1,5 +1,9 @@
 
-__all__ = ['BaseLoader', 'FullLoader', 'SafeLoader', 'Loader', 'UnsafeLoader']
+__all__ = [
+    'BaseLoader', 'FullLoader', 'SafeLoader', 'Loader', 'UnsafeLoader',
+    'ProvenanceSafeLoader', 'SafeProvenanceLoader',
+    'SafeLoaderWithProvenance', 'ProvenanceLoader',
+]
 
 from .reader import *
 from .scanner import *
@@ -30,7 +34,7 @@ class FullLoader(Reader, Scanner, Parser, Composer, FullConstructor, Resolver):
 
 class SafeLoader(Reader, Scanner, Parser, Composer, SafeConstructor, Resolver):
 
-    def __init__(self, stream):
+    def __init__(self, stream, **provenance_options):
         Reader.__init__(self, stream)
         Scanner.__init__(self)
         Parser.__init__(self)
@@ -61,3 +65,16 @@ class UnsafeLoader(Reader, Scanner, Parser, Composer, Constructor, Resolver):
         Composer.__init__(self)
         Constructor.__init__(self)
         Resolver.__init__(self)
+
+
+# Friendly aliases for the opt-in provenance feature.  Provenance is
+# implemented by the pure-Python SafeConstructor, so these all use the safe
+# constructor as well.  Query it with ``loader.get_provenance(path)`` (or one
+# of its aliases) after loading.
+class ProvenanceSafeLoader(SafeLoader):
+    pass
+
+
+SafeProvenanceLoader = ProvenanceSafeLoader
+SafeLoaderWithProvenance = ProvenanceSafeLoader
+ProvenanceLoader = ProvenanceSafeLoader
