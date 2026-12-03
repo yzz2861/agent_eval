@@ -33,6 +33,12 @@ assert_type(jsonpatch.apply_patch(doc, json.dumps(ops)), Any)
 assert_type(jsonpatch.apply_patch(doc, json.dumps(ops).encode()), Any)
 assert_type(jsonpatch.make_patch(doc, {}), JsonPatch)
 assert_type(jsonpatch.make_patch(doc, {}, generate_test_ops=True), JsonPatch)
+assert_type(jsonpatch.make_parameterized_patch(doc, ops), JsonPatch)
+assert_type(jsonpatch.make_parameterized_patch(
+    doc, ops, params={'key': 'x'}), JsonPatch)
+assert_type(jsonpatch.parameterized_patch(doc, ops), JsonPatch)
+assert_type(jsonpatch.compile_parameterized_patch(doc, ops), JsonPatch)
+assert_type(jsonpatch.apply_parameterized_patch(doc, ops), Any)
 assert_type(jsonpatch.path_split('/foo/0'), tuple[str, ...])
 assert_type(jsonpatch.path_split('/foo', pointer_cls=JsonPointer), tuple[str, ...])
 assert_type(jsonpatch.path_join(['foo', 0]), str)
@@ -62,6 +68,7 @@ assert_type(JsonPatch.from_string('[]'), JsonPatch)
 assert_type(JsonPatch.from_string(b'[]', loads=json.loads), JsonPatch)
 assert_type(JsonPatch.from_string(bytearray(b'[]')), JsonPatch)
 assert_type(JsonPatch.from_diff(doc, {}, optimization=False), JsonPatch)
+assert_type(JsonPatch.from_parameterized(doc, ops), JsonPatch)
 assert_type(JsonPatch.operations['add'], type[PatchOperation])
 assert_type(JsonPatch.operations, MappingProxyType[str, type[PatchOperation]])
 
@@ -73,6 +80,14 @@ class MyPatch(JsonPatch):
 # the alternative constructors return instances of subclasses
 assert_type(MyPatch.from_string('[]'), MyPatch)
 assert_type(MyPatch.from_diff(doc, {}), MyPatch)
+assert_type(MyPatch.from_parameterized(doc, ops), MyPatch)
+
+parameterized = jsonpatch.ParameterizedPatch(ops)
+assert_type(parameterized.resolve(doc), list[dict[str, Any]])
+assert_type(parameterized.compile(doc), JsonPatch)
+assert_type(parameterized.apply(doc, in_place=True, atomic=True), Any)
+assert_type(jsonpatch.ParameterizedPatch.from_parameterized(doc, ops), JsonPatch)
+assert_type(jsonpatch.ParameterizedPatch.from_template(doc, ops), JsonPatch)
 
 # Inherited APIs and factory return types for the append extension
 append_patch = jsonpatch.JsonPatchWithAppend([

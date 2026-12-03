@@ -33,6 +33,21 @@ See the [tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.h
 for examples.
 Both sender and receiver must support the extension.
 
+Parameterized patch compilation
+-------------------------------
+`make_parameterized_patch(src, steps)` resolves business-key and wildcard
+selectors against `src`, then compiles the steps to ordinary RFC 6902
+operations in a standard `JsonPatch`. Batch changes such as
+`/details/*/amount` become one concrete `replace` per matched detail. When a
+step removes several array elements the removes are ordered from the highest
+index down, so the compiled patch can be applied independently. Explicit
+`{field=value}` selectors must match exactly one element; a shared name is a
+conflict, while the unique business key identifies the intended rule.
+
+See the
+[tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.html#parameterized-patch-compilation)
+for examples.
+
 Type hints
 ----------
 jsonpatch ships type stubs (in the `jsonpatch-stubs` directory, as

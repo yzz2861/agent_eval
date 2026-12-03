@@ -4447,6 +4447,132 @@ class StandardAppendIsolationTests(unittest.TestCase):
                          {'message': 'canonical'})
 
 
+class ParameterizedPatchTests(unittest.TestCase):
+
+    def test_batch_replaces_one_field_in_many_details(self):
+        doc = {'details': [
+            {'code': 'A', 'kind': 'service', 'amount': 10},
+            {'code': 'B', 'kind': 'service', 'amount': 20},
+            {'code': 'C', 'kind': 'goods', 'amount': 30},
+        ]}
+        original = copy.deepcopy(doc)
+        patch = jsonpatch.make_parameterized_patch(doc, [{
+            'op': 'replace', 'path': '/details/*/amount',
+            'match': {'kind': 'service'}, 'value': 0,
+        }])
+        self.assertEqual(patch.patch, [
+            {'op': 'replace', 'path': '/details/0/amount', 'value': 0},
+            {'op': 'replace', 'path': '/details/1/amount', 'value': 0},
+        ])
+        self.assertEqual(patch.apply(doc)['details'][0]['amount'], 0)
+        self.assertEqual(patch.apply(doc)['details'][1]['amount'], 0)
+        self.assertEqual(doc, original)
+
+    def test_same_name_rules_use_business_keys(self):
+        doc = {'feeRules': [
+            {'name': 'discount', 'ruleKey': 'R-OLD', 'rate': 0.2},
+            {'name': 'discount', 'ruleKey': 'R-KEEP', 'rate': 0.3},
+        ]}
+        steps = [
+            {'op': 'move', 'from': '/feeRules/{ruleKey=R-KEEP}',
+             'path': '/feeRules/0'},
+            {'op': 'remove', 'path': '/feeRules/{ruleKey=R-OLD}'},
+        ]
+        patch = jsonpatch.make_parameterized_patch(doc, steps)
+        self.assertEqual(patch.patch, [
+            {'op': 'move', 'from': '/feeRules/1', 'path': '/feeRules/0'},
+            {'op': 'remove', 'path': '/feeRules/1'},
+        ])
+        expected = {'feeRules': [
+            {'name': 'discount', 'ruleKey': 'R-KEEP', 'rate': 0.3},
+        ]}
+        self.assertEqual(patch.apply(doc), expected)
+        self.assertEqual(
+            jsonpatch.JsonPatch.from_string(patch.to_string()).apply(doc),
+            expected)
+
+    def test_shared_name_is_ambiguous(self):
+        doc = {'feeRules': [
+            {'name': 'discount', 'ruleKey': 'R-1'},
+            {'name': 'discount', 'ruleKey': 'R-2'},
+        ]}
+        with self.assertRaises(jsonpatch.JsonPatchConflict):
+            jsonpatch.make_parameterized_patch(doc, [
+                {'op': 'remove', 'path': '/feeRules/{name=discount}'},
+            ])
+        with self.assertRaises(jsonpatch.JsonPatchPathNotFound):
+            jsonpatch.make_parameterized_patch(doc, [
+                {'op': 'remove', 'path': '/feeRules/{ruleKey=missing}'},
+            ])
+
+    def test_removing_several_array_elements_descends(self):
+        doc = {'rules': [{'key': 1}, {'key': 1}, {'key': 1}]}
+        patch = jsonpatch.make_parameterized_patch(doc, [{
+            'op': 'remove', 'path': '/rules/*', 'match': {'key': 1},
+        }])
+        self.assertEqual([operation['path'] for operation in patch],
+                         ['/rules/2', '/rules/1', '/rules/0'])
+        self.assertEqual(patch.apply(doc), {'rules': []})
+
+    def test_select_mapping_and_parameter_list(self):
+        doc = {'details': [
+            {'code': 'A', 'amount': 10},
+            {'code': 'B', 'amount': 20},
+            {'code': 'C', 'amount': 30},
+        ]}
+        patch = jsonpatch.make_parameterized_patch(doc, [{
+            'op': 'replace',
+            'select': {'path': '/details', 'key': 'code', 'value': 'B'},
+            'path': '/amount', 'value': 5,
+        }])
+        self.assertEqual(patch.patch, [
+            {'op': 'replace', 'path': '/details/1/amount', 'value': 5},
+        ])
+        patch = jsonpatch.make_parameterized_patch(doc, [{
+            'op': 'replace', 'path': '/details/{code}/amount',
+            'params': [{'code': 'A'}, {'code': 'C'}], 'value': 0,
+        }])
+        self.assertEqual(patch.patch, [
+            {'op': 'replace', 'path': '/details/0/amount', 'value': 0},
+            {'op': 'replace', 'path': '/details/2/amount', 'value': 0},
+        ])
+
+    def test_wildcard_without_match_is_empty_unless_required(self):
+        doc = {'details': [{'code': 'A'}]}
+        patch = jsonpatch.make_parameterized_patch(doc, [{
+            'op': 'remove', 'path': '/details/*', 'match': {'code': 'missing'},
+        }])
+        self.assertEqual(patch.patch, [])
+        with self.assertRaises(jsonpatch.JsonPatchPathNotFound):
+            jsonpatch.make_parameterized_patch(doc, [{
+                'op': 'remove', 'path': '/details/*',
+                'match': {'code': 'missing'}, 'require_match': True,
+            }])
+
+    def test_overlapping_targets_are_conflicts(self):
+        doc = {'a': [{'b': 1}]}
+        with self.assertRaises(jsonpatch.JsonPatchConflict):
+            jsonpatch.make_parameterized_patch(doc, [{
+                'op': 'remove', 'path': '/a/*',
+            }, {
+                'op': 'remove', 'path': '/a/0/b',
+            }])
+
+    def test_standard_patch_and_entry_points(self):
+        doc = {'rules': [{'key': 'x', 'rate': 1}]}
+        steps = [{'op': 'replace', 'path': '/rules/{key=x}/rate', 'value': 2}]
+        patch = jsonpatch.parameterized_patch(doc, steps)
+        self.assertIsInstance(patch, jsonpatch.JsonPatch)
+        self.assertEqual(jsonpatch.apply_parameterized_patch(doc, steps),
+                         {'rules': [{'key': 'x', 'rate': 2}]})
+        self.assertEqual(
+            jsonpatch.JsonPatch.from_parameterized(doc, steps).apply(doc),
+            {'rules': [{'key': 'x', 'rate': 2}]})
+        self.assertEqual(
+            jsonpatch.JsonPatchWithParameters(steps).compile(doc).apply(doc),
+            {'rules': [{'key': 'x', 'rate': 2}]})
+
+
 def load_tests(loader, tests, pattern):
     """ Adds the doctests of jsonpatch to the tests of this module """
     tests.addTests(doctest.DocTestSuite(jsonpatch))

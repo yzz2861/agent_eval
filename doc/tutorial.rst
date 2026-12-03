@@ -564,3 +564,113 @@ diff behavior. ``optimization=False`` disables moves but retains suffix
 detection. ``generate_test_ops=True`` also tests the original string before
 appending. As with custom operations, ``in_place=True, atomic=True`` uses
 the existing copy-based rollback fallback.
+
+
+Parameterized patch compilation
+-------------------------------
+
+Hand-writing one pointer per detail is error-prone when a rule has to change
+the same field in many array elements. ``make_parameterized_patch`` resolves
+selectors against the source document first and then compiles them to ordinary
+RFC 6902 operations. The result is a normal ``JsonPatch``; it contains no
+selector syntax and can be serialized and sent to any RFC 6902 consumer.
+
+In a path, ``*`` selects all array elements and an object in ``match`` filters
+the element chosen by the last ``*``. ``{field=value}`` is a business-key
+selector and has to match exactly one element. The step can also name a
+relative path below the selected element with ``select``:
+
+.. code-block:: python
+
+    >>> invoice = {'details': [
+    ...     {'code': 'A', 'kind': 'service', 'amount': 10},
+    ...     {'code': 'B', 'kind': 'service', 'amount': 20},
+    ...     {'code': 'C', 'kind': 'goods', 'amount': 30},
+    ... ]}
+    >>> steps = [{
+    ...     'op': 'replace', 'path': '/details/*/amount',
+    ...     'match': {'kind': 'service'}, 'value': 0,
+    ... }]
+    >>> patch = jsonpatch.make_parameterized_patch(invoice, steps)
+    >>> patch.patch
+    [{'op': 'replace', 'path': '/details/0/amount', 'value': 0}, {'op': 'replace', 'path': '/details/1/amount', 'value': 0}]
+    >>> patch.apply(invoice)['details'][1]['amount']
+    0
+
+    >>> patch = jsonpatch.make_parameterized_patch(invoice, [{
+    ...     'op': 'replace',
+    ...     'select': {'path': '/details', 'key': 'code', 'value': 'B'},
+    ...     'path': '/amount', 'value': 5,
+    ... }])
+    >>> patch.patch
+    [{'op': 'replace', 'path': '/details/1/amount', 'value': 5}]
+
+``{field}`` takes its value from ``params``. A list of parameter mappings
+compiles the same step once per mapping, which is useful for a batch of
+business keys. Exact ``{name}`` strings in ``value`` are substituted from the
+matching parameter mapping as well. A mapping or list of mappings passed as
+the ``params`` argument of ``make_parameterized_patch`` provides defaults for
+steps that do not define their own ``params``.
+
+.. code-block:: python
+
+    >>> patch = jsonpatch.make_parameterized_patch(invoice, [{
+    ...     'op': 'replace', 'path': '/details/{code}/amount',
+    ...     'params': [{'code': 'A'}, {'code': 'C'}], 'value': 0,
+    ... }])
+    >>> patch.patch
+    [{'op': 'replace', 'path': '/details/0/amount', 'value': 0}, {'op': 'replace', 'path': '/details/2/amount', 'value': 0}]
+
+Array order and conflicts
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each step is resolved against the document produced by the preceding steps;
+the source document is never changed. A business key therefore still finds the
+same rule after another rule was removed or moved, and the compiled index is
+the index that applies when its operation runs. This is why a compiled patch
+can be executed independently, without retaining the selector or the source
+document.
+
+When one step removes several array elements, the concrete removes are emitted
+from the highest index to the lowest: an RFC 6902 remove shifts its following
+elements. Batch changes to object members are emitted in path order. A step
+may add, copy, or move only one array element at a time; several array
+insertions from one wildcard are rejected.
+
+An explicit business-key selector that matches nothing raises
+``JsonPatchPathNotFound``; one that matches several elements raises
+``JsonPatchConflict``. This is why two rules may share a name but must be
+addressed by a unique business key. A wildcard batch with no match emits no
+operation unless the step sets ``require_match=True``. Within a step, two
+generated operations may not have the same path or a path that is a prefix of
+another. ``move`` and ``copy`` also require exactly one source.
+
+.. code-block:: python
+
+    >>> rules = {'feeRules': [
+    ...     {'name': 'discount', 'ruleKey': 'R-OLD', 'rate': 0.2},
+    ...     {'name': 'discount', 'ruleKey': 'R-KEEP', 'rate': 0.3},
+    ... ]}
+    >>> steps = [
+    ...     {'op': 'move', 'from': '/feeRules/{ruleKey=R-KEEP}',
+    ...      'path': '/feeRules/0'},
+    ...     {'op': 'remove', 'path': '/feeRules/{ruleKey=R-OLD}'},
+    ... ]
+    >>> patch = jsonpatch.make_parameterized_patch(rules, steps)
+    >>> patch.patch
+    [{'op': 'move', 'from': '/feeRules/1', 'path': '/feeRules/0'}, {'op': 'remove', 'path': '/feeRules/1'}]
+    >>> patch.apply(rules)
+    {'feeRules': [{'name': 'discount', 'ruleKey': 'R-KEEP', 'rate': 0.3}]}
+    >>> jsonpatch.JsonPatch.from_string(patch.to_string()).apply(rules)
+    {'feeRules': [{'name': 'discount', 'ruleKey': 'R-KEEP', 'rate': 0.3}]}
+
+Selecting by the shared name is ambiguous and is reported as a conflict:
+
+.. code-block:: python
+
+    >>> jsonpatch.make_parameterized_patch(rules, [
+    ...     {'op': 'remove', 'path': '/feeRules/{name=discount}'},
+    ... ])
+    Traceback (most recent call last):
+    ...
+    jsonpatch.JsonPatchConflict: Selector matched 2 elements where one was required

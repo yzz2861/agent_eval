@@ -220,6 +220,85 @@ def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
                                generate_test_ops=generate_test_ops)
 
 
+def make_parameterized_patch(src, steps, pointer_cls=JsonPointer, params=None):
+    """Compiles parameterized patch steps against ``src``.
+
+    A parameterized step describes *where* a normal RFC 6902 operation has to
+    happen, but it can use business keys or a filter instead of a concrete
+    array index. The steps are resolved against ``src`` first, then turned
+    into a regular :class:`JsonPatch`. The returned patch never contains the
+    selector syntax, so it can be serialized and applied by any RFC 6902
+    implementation without knowing about this extension.
+
+    See :class:`ParameterizedPatch` for the step format and the rules for
+    array order and conflicts.
+
+    :param src: Source JSON document, including arrays and scalar values.
+    :type src: object
+
+    :param steps: Iterable of parameterized operation dictionaries.
+    :type steps: iterable
+
+    :param pointer_cls: JSON pointer class used for the generated paths.
+    :type pointer_cls: Type[JsonPointer]
+
+    :param params: Default parameters for steps that do not define their own
+                   ``params``. A mapping is shared by every step; a list of
+                   mappings compiles every such step once per mapping.
+    :type params: Mapping or list of mappings
+
+    :return: A standard :class:`JsonPatch`.
+    :rtype: JsonPatch
+
+    >>> doc = {'rules': [
+    ...     {'name': 'discount', 'key': 'old', 'rate': 0.2},
+    ...     {'name': 'discount', 'key': 'keep', 'rate': 0.3},
+    ... ]}
+    >>> steps = [
+    ...     {'op': 'move', 'from': '/rules/{key=keep}', 'path': '/rules/0'},
+    ...     {'op': 'remove', 'path': '/rules/{key=old}'},
+    ... ]
+    >>> patch = make_parameterized_patch(doc, steps)
+    >>> patch.patch
+    [{'op': 'move', 'from': '/rules/1', 'path': '/rules/0'}, {'op': 'remove', 'path': '/rules/1'}]
+    >>> patch.apply(doc)
+    {'rules': [{'name': 'discount', 'key': 'keep', 'rate': 0.3}]}
+    """
+    if params is None and isinstance(pointer_cls, (Mapping, list, tuple)):
+        params = pointer_cls
+        pointer_cls = JsonPointer
+    return ParameterizedPatch(steps, pointer_cls=pointer_cls,
+                              params=params).compile(src)
+
+
+def parameterized_patch(src, steps, pointer_cls=JsonPointer, params=None):
+    """Alias of :func:`make_parameterized_patch`."""
+    return make_parameterized_patch(src, steps, pointer_cls=pointer_cls,
+                                    params=params)
+
+
+compile_parameterized_patch = make_parameterized_patch
+
+
+def apply_parameterized_patch(doc, steps, in_place=False, atomic=False,
+                              pointer_cls=JsonPointer, params=None):
+    """Resolves parameterized ``steps`` against ``doc`` and applies them.
+
+    This is a convenience wrapper around :func:`make_parameterized_patch`.
+    The generated patch is a standard RFC 6902 patch; consequently, the
+    options are the same as for :meth:`JsonPatch.apply`.
+
+    :return: Resulting document, which may have a different type from ``doc``.
+    :rtype: object
+    """
+    if params is None and isinstance(in_place, (Mapping, list, tuple)):
+        params = in_place
+        in_place = False
+    patch = make_parameterized_patch(doc, steps, pointer_cls=pointer_cls,
+                                     params=params)
+    return patch.apply(doc, in_place=in_place, atomic=atomic)
+
+
 def path_split(path, pointer_cls=JsonPointer):
     """Splits the ``path`` (or ``from``) of an operation into its parts.
 
@@ -1027,6 +1106,39 @@ class JsonPatch:
         return cls(patch, pointer_cls=pointer_cls)
 
     @classmethod
+    def from_parameterized(cls, src, steps, pointer_cls=JsonPointer,
+                           params=None):
+        """Creates a standard patch from parameterized steps for ``src``.
+
+        This is the class-method counterpart of
+        :func:`make_parameterized_patch`. It can be used by subclasses of
+        :class:`JsonPatch` while the generated operations remain RFC 6902.
+        See :class:`ParameterizedPatch` for the step format.
+
+        :param src: Source JSON document used to resolve selectors.
+        :type src: object
+
+        :param steps: Iterable of parameterized operation dictionaries.
+        :type steps: iterable
+
+        :param pointer_cls: JSON pointer class used for the generated paths.
+        :type pointer_cls: Type[JsonPointer]
+
+        :param params: Default parameters for steps without their own.
+        :type params: Mapping or list of mappings
+
+        :return: An instance of ``cls``.
+        """
+        if params is None and isinstance(pointer_cls, (Mapping, list, tuple)):
+            params = pointer_cls
+            pointer_cls = JsonPointer
+        operations = ParameterizedPatch(
+            steps, pointer_cls=pointer_cls, params=params).resolve(src)
+        return cls(operations, pointer_cls=pointer_cls)
+
+    from_parameterized_patch = from_parameterized
+
+    @classmethod
     def from_diff(
             cls, src, dst, optimization=True, dumps=None,
             pointer_cls=JsonPointer, generate_test_ops=False,
@@ -1207,6 +1319,717 @@ class JsonPatchWithAppend(JsonPatch):
         builder._compare_values((), None, src, dst)
         ops = _json_copy(list(builder.execute()))
         return cls(ops, pointer_cls=pointer_cls)
+
+
+_LEAF_EXIST = 0
+_LEAF_ADD = 1
+
+
+class _SelectorToken:
+    """An array selector inside an otherwise ordinary path.
+
+    ``field`` is None for the ``*`` wildcard. For ``{field=value}`` tokens it
+    is the business key and ``value`` the expected value. ``unique`` is true
+    for explicit business-key selectors, which must identify one element.
+    """
+
+    __slots__ = ('field', 'value', 'unique', 'wildcard')
+
+    def __init__(self, field, value, unique=False, wildcard=False):
+        self.field = field
+        self.value = value
+        self.unique = unique
+        self.wildcard = wildcard
+
+    def __repr__(self):
+        if self.wildcard:
+            return '<wildcard>'
+        return '<selector {0}={1!r}>'.format(self.field, self.value)
+
+
+def _selector_scalar(raw):
+    """Reads the value of ``{field=value}`` in a parameterized path.
+
+    Unquoted text is kept as a string, so business keys such as ``01`` do not
+    lose their leading zero. Quoted strings and the JSON literals ``true``,
+    ``false`` and ``null`` keep their JSON types. Complex values should be
+    passed through ``params`` instead.
+    """
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] == '"':
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw[1:-1]
+    if len(raw) >= 2 and raw[0] == raw[-1] == "'":
+        return raw[1:-1].replace("\\'", "'")
+    if raw == 'true':
+        return True
+    if raw == 'false':
+        return False
+    if raw == 'null':
+        return None
+    return raw
+
+
+def _selector_from_part(part, params):
+    """Returns a selector token, or the original path part if it is plain."""
+    if isinstance(part, _SelectorToken):
+        return part
+    if not isinstance(part, str):
+        return part
+    if part == '*':
+        return _SelectorToken(None, None, wildcard=True)
+    if part.startswith('$') and len(part) > 1:
+        field = part[1:]
+        if field not in params:
+            raise InvalidJsonPatch(
+                "Unresolved parameter '${0}'; pass it in 'params'".format(field))
+        value = params[field]
+        return _SelectorToken(field, value,
+                              unique=not isinstance(value, (list, tuple)))
+    if len(part) >= 2 and part.startswith('{') and part.endswith('}'):
+        body = part[1:-1]
+        separator = '=' if '=' in body else ':' if ':' in body else None
+        if separator is not None:
+            field, raw = body.split(separator, 1)
+            field = field.strip()
+            if not field:
+                raise InvalidJsonPatch(
+                    "A selector in path '{0}' has no field name".format(part))
+            return _SelectorToken(field, _selector_scalar(raw), unique=True)
+        field = body.strip()
+        if not field or field not in params:
+            raise InvalidJsonPatch(
+                "Unresolved parameter '{{{0}}}'; pass it in 'params' or use "
+                "'{{field=value}}'".format(field))
+        value = params[field]
+        return _SelectorToken(field, value,
+                              unique=not isinstance(value, (list, tuple)))
+    return part
+
+
+def _condition_matches(candidate, condition):
+    """Whether a selected value satisfies a match condition.
+
+    A mapping requires all of its members, a callable is called with the
+    candidate, and a list or tuple requires all of its conditions. This is
+    deliberately small: selectors are for business keys, not a query language.
+    """
+    if callable(condition):
+        return bool(condition(candidate))
+    if isinstance(condition, (list, tuple)):
+        return all(_condition_matches(candidate, item) for item in condition)
+    if isinstance(condition, Mapping):
+        if not isinstance(candidate, Mapping):
+            return False
+        return all(key in candidate and _json_equal(candidate[key], value)
+                   for key, value in condition.items())
+    raise InvalidJsonPatch('A match condition must be a mapping, callable, '
+                           'or list of those')
+
+
+def _selector_equal(actual, expected):
+    """Compares business keys, tolerating string/number spelling differences.
+
+    Inline unquoted values in a path are strings. A caller writing
+    ``{code=10}`` therefore also finds a numeric ``10`` (and the other way
+    around), while ``1`` and ``true`` still stay distinct.
+    """
+    if _json_equal(actual, expected):
+        return True
+    if isinstance(expected, str) and isinstance(actual, (int, float)) and \
+            not isinstance(actual, bool):
+        return str(actual) == expected
+    if isinstance(actual, str) and isinstance(expected, (int, float)) and \
+            not isinstance(expected, bool):
+        return actual == str(expected)
+    return False
+
+
+def _merge_conditions(first, second):
+    if first is None:
+        return second
+    if second is None:
+        return first
+    if isinstance(first, Mapping) and isinstance(second, Mapping):
+        merged = dict(first)
+        merged.update(second)
+        return merged
+    return (first, second)
+
+
+def _condition_of(step):
+    conditions = [step[name] for name in ('match', 'where', 'filter', 'criteria')
+                  if name in step]
+    condition = None
+    for item in conditions:
+        condition = _merge_conditions(condition, item)
+    return condition
+
+
+def _node_at(doc, parts):
+    node = doc
+    for part in parts:
+        if isinstance(node, Mapping):
+            node = node[part]
+        elif isinstance(node, Sequence) and not isinstance(
+                node, (str, bytes, bytearray)):
+            node = node[int(part)]
+        else:
+            raise JsonPatchPathNotFound('Path does not resolve to a container')
+    return node
+
+
+def _parent_of(doc, parts):
+    if not parts:
+        return None, None
+    return _node_at(doc, parts[:-1]), parts[-1]
+
+
+def _substitute_value(value, params):
+    """Replaces exact ``{name}`` strings in a value with ``params[name]``.
+
+    Only whole strings are replaced, so ordinary text containing braces is
+    left alone. Mappings and lists are handled recursively for values that
+    take a small amount of structure from the parameters.
+    """
+    if isinstance(value, str):
+        if (len(value) >= 2 and value.startswith('{') and
+                value.endswith('}') and value[1:-1] in params):
+            return copy.deepcopy(params[value[1:-1]])
+        if len(value) > 1 and value.startswith('$') and value[1:] in params:
+            return copy.deepcopy(params[value[1:]])
+        return value
+    if isinstance(value, Mapping):
+        return {key: _substitute_value(item, params)
+                for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_substitute_value(item, params) for item in value)
+    return value
+
+
+def _is_array_element(doc, parts):
+    """Whether ``parts`` names an element (not a member) of an array."""
+    if not parts or not isinstance(parts[-1], int):
+        return False
+    try:
+        parent, _ = _parent_of(doc, parts)
+    except JsonPatchPathNotFound:
+        return False
+    return isinstance(parent, Sequence) and not isinstance(
+        parent, (str, bytes, bytearray))
+
+
+class ParameterizedPatch:
+    """A parameterized patch template, compiled against a source document.
+
+    A step is mostly a normal RFC 6902 operation dictionary. The difference is
+    its ``path`` (and, for ``move`` and ``copy``, its ``from``): array
+    positions may be selected instead of written as numbers. Resolution starts
+    from the source document and follows the effects of preceding steps, and
+    the result is a plain :class:`JsonPatch` whose operations only use concrete
+    JSON Pointers.
+
+    Selector syntax in a path
+    -------------------------
+
+    - ``*`` selects every element of an array. Combined with ``match`` it
+      selects the elements whose members satisfy the match; this is the batch
+      form used to change a field in many details at once.
+    - ``{field=value}`` selects the single array element whose ``field`` is
+      equal to ``value``. Unquoted values are strings; ``"..."``, ``true``,
+      ``false``, and ``null`` keep their JSON types. This is the business-key
+      form and it has to match exactly one element.
+    - ``{field}`` is the same, with the value taken from the step's ``params``.
+      A list of parameter mappings in ``params`` compiles the step once per
+      mapping, which avoids writing one step per detail.
+
+    A mapping in the step's ``match`` (also accepted as ``where``, ``filter``,
+    or ``criteria``) is tested against the element picked by the last ``*``.
+    A callable is accepted as well. When the path has no ``*`` but points to
+    an array, ``match`` selects elements of that array, so
+    ``{'op': 'remove', 'path': '/rules', 'match': {'key': 'old'}}`` works too.
+
+    Examples
+    --------
+
+    >>> doc = {'details': [
+    ...     {'code': 'A', 'kind': 'service', 'amount': 10},
+    ...     {'code': 'B', 'kind': 'service', 'amount': 20},
+    ...     {'code': 'C', 'kind': 'goods', 'amount': 30},
+    ... ]}
+    >>> steps = [{
+    ...     'op': 'replace', 'path': '/details/*/amount',
+    ...     'match': {'kind': 'service'}, 'value': 0,
+    ... }]
+    >>> patch = ParameterizedPatch(steps).compile(doc)
+    >>> patch.patch
+    [{'op': 'replace', 'path': '/details/0/amount', 'value': 0}, {'op': 'replace', 'path': '/details/1/amount', 'value': 0}]
+    >>> patch.apply(doc)['details'][0]['amount']
+    0
+
+    Array order and conflicts
+    -------------------------
+
+    Every match is resolved against the document state produced by the
+    preceding steps. The original source is never modified. Consequently a
+    business key still finds the same rule after another rule was removed or
+    moved, and the emitted index is the index at the time its operation
+    executes. This is what makes the resulting patch independently
+    executable.
+
+    When one step removes several array elements, their concrete removes are
+    emitted from the highest index to the lowest, because RFC 6902 removes
+    shift the following elements. Batch ``replace``, ``test``, and ``add`` of
+    object members are emitted in path order. A step may add, copy, or move
+    only one array element at a time; several array insertions from one
+    wildcard are rejected as a conflict.
+
+    Selectors check conflicts before any operation is emitted:
+
+    - An explicit ``{field=value}`` selector that matches nothing raises
+      :class:`JsonPatchPathNotFound`; one that matches more than one element
+      raises :class:`JsonPatchConflict`. A wildcard batch with no match emits
+      no operation unless the step has ``require_match=True``.
+    - Two generated operations of a step may not have the same path or a
+      path that is a prefix of another path.
+    - ``move`` and ``copy`` require exactly one source. A ``move`` also
+      requires exactly one destination.
+
+    Standard RFC 6902 conflicts (for example moving an object into its own
+    child, or a path that no longer exists) still surface while the compiler
+    validates the generated operations against the intermediate document.
+    """
+
+    def __init__(self, steps, pointer_cls=JsonPointer, params=None):
+        if params is None and isinstance(pointer_cls, (Mapping, list, tuple)):
+            params = pointer_cls
+            pointer_cls = JsonPointer
+        if params is not None and not isinstance(params, (Mapping, list, tuple)):
+            raise InvalidJsonPatch(
+                "'params' must be a mapping or a list of mappings")
+        self.pointer_cls = pointer_cls
+        self.params = params
+        if isinstance(steps, (str, bytes, Mapping)):
+            raise InvalidJsonPatch(
+                'Parameterized steps are expected to be a sequence of operations')
+        try:
+            steps = list(steps)
+        except TypeError:
+            raise InvalidJsonPatch(
+                'Parameterized steps are expected to be a sequence of operations')
+        for step in steps:
+            if not isinstance(step, Mapping):
+                raise InvalidJsonPatch(
+                    'Each parameterized step must be an object', op=step)
+        self.steps = steps
+
+    def resolve(self, src):
+        """Returns the compiled operations as plain RFC 6902 dictionaries."""
+        return self._compile_operations(src)
+
+    def compile(self, src, patch_cls=None):
+        """Returns a standard :class:`JsonPatch` for ``src``."""
+        patch_cls = JsonPatch if patch_cls is None else patch_cls
+        return patch_cls(self.resolve(src), pointer_cls=self.pointer_cls)
+
+    def apply(self, src, in_place=False, atomic=False):
+        """Compiles against ``src`` and applies the resulting patch to it."""
+        return self.compile(src).apply(src, in_place=in_place, atomic=atomic)
+
+    @classmethod
+    def from_parameterized(cls, src, steps, pointer_cls=JsonPointer,
+                           params=None):
+        """Compiles ``steps`` and returns a standard :class:`JsonPatch`."""
+        return cls(steps, pointer_cls=pointer_cls, params=params).compile(src)
+
+    from_template = from_parameterized
+
+    def _parameter_sets(self, step):
+        params = step.get('params', step.get('parameters'))
+        if params is None:
+            params = self.params
+        if params is None:
+            return [{}]
+        if isinstance(params, Mapping):
+            if isinstance(self.params, Mapping):
+                merged = dict(self.params)
+                merged.update(params)
+                return [merged]
+            if isinstance(self.params, (list, tuple)):
+                return [dict(item, **params) for item in self.params]
+            return [params]
+        if isinstance(params, (list, tuple)):
+            for item in params:
+                if not isinstance(item, Mapping):
+                    raise InvalidJsonPatch(
+                        "A list of 'params' must contain mappings")
+            if isinstance(self.params, Mapping):
+                return [dict(self.params, **item) for item in params]
+            return list(params)
+        raise InvalidJsonPatch("'params' must be a mapping or a list of mappings")
+
+    def _normalize_target(self, step, params, member):
+        """Returns (path parts, match condition) for ``member``.
+
+        ``member`` is ``'path'`` or ``'from'``. The optional ``select`` (or
+        ``from_select``) member separates the array that is searched from the
+        relative path inside the selected element.
+        """
+        if member == 'path':
+            select = step.get('select', step.get('target_selector',
+                                                step.get('target',
+                                                         step.get('selector'))))
+        else:
+            select = step.get('from_select', step.get('source_selector',
+                                                     step.get('source')))
+
+        path = step.get(member)
+        if member == 'path':
+            condition = _condition_of(step)
+        else:
+            condition = step.get('from_match', step.get('source_match'))
+
+        if select is not None:
+            if isinstance(select, str):
+                base_parts = self._path_parts(select)
+                child_parts = self._path_parts(path) if path else ()
+                parts = tuple(base_parts) + tuple(child_parts)
+            elif isinstance(select, Mapping):
+                field = select.get('field', select.get('key'))
+                select_condition = _condition_of(select)
+                if 'path' in select:
+                    base_parts = self._path_parts(select['path'])
+                    child_parts = (self._path_parts(path)
+                                   if path else ())
+                    condition = _merge_conditions(condition, select_condition)
+                else:
+                    base_parts = ()
+                    child_parts = ()
+                    if path is None:
+                        raise InvalidJsonPatch(
+                            "A select mapping without 'path' also needs a "
+                            "step 'path'")
+                    parts = self._path_parts(path)
+                    if field is None:
+                        # select={'key': ...} or select={'match': ...} beside
+                        # the step's own path selects elements of that path.
+                        condition = _merge_conditions(
+                            condition,
+                            select_condition if select_condition is not None
+                            else select)
+                        parts = tuple(_selector_from_part(part, params)
+                                      for part in parts)
+                        return parts, condition
+                    base_parts = self._path_parts(path)
+                    child_parts = ()
+
+                if field is None:
+                    if select_condition is not None:
+                        parts = (tuple(base_parts) +
+                                 (_SelectorToken(None, None, wildcard=True),) +
+                                 tuple(child_parts))
+                    else:
+                        parts = tuple(base_parts) + tuple(child_parts)
+                else:
+                    if 'value' in select:
+                        value = select['value']
+                    elif field in params:
+                        value = params[field]
+                    else:
+                        raise InvalidJsonPatch(
+                            "No value for selector field '{0}'".format(field))
+                    token = _SelectorToken(
+                        str(field), value,
+                        unique=select.get('unique',
+                                          not isinstance(value, (list, tuple))))
+                    parts = (tuple(base_parts) + (token,) +
+                             tuple(child_parts))
+            else:
+                raise InvalidJsonPatch(
+                    "'select' must be a path string or a mapping")
+        elif path is None:
+            raise InvalidJsonPatch(
+                "The operation does not contain a '{0}' member".format(member))
+        else:
+            parts = self._path_parts(path)
+
+        parts = tuple(_selector_from_part(part, params) for part in parts)
+        return parts, condition
+
+    def _path_parts(self, path):
+        if isinstance(path, (list, tuple)):
+            return tuple(path)
+        return tuple(path_split(path, self.pointer_cls))
+
+    def _walk(self, node, parts, index, chosen, condition, last_selector,
+              leaf_mode, allow_append):
+        """Yields concrete part tuples for a selector-bearing path."""
+        if index == len(parts):
+            yield tuple(chosen)
+            return
+
+        part = parts[index]
+        selected = index == last_selector and condition is not None
+
+        if isinstance(part, _SelectorToken):
+            if isinstance(node, Mapping):
+                if part.wildcard:
+                    for key in node:
+                        if selected and not _condition_matches(
+                                node[key], condition):
+                            continue
+                        yield from self._walk(node[key], parts, index + 1,
+                                              chosen + [key], condition,
+                                              last_selector, leaf_mode,
+                                              allow_append)
+                    return
+                key = part.value if part.value is not None else part.field
+                if key in node:
+                    if selected and not _condition_matches(
+                            node[key], condition):
+                        return
+                    yield from self._walk(node[key], parts, index + 1,
+                                          chosen + [key], condition,
+                                          last_selector, leaf_mode, allow_append)
+                return
+            if not isinstance(node, Sequence) or isinstance(
+                    node, (str, bytes, bytearray)):
+                return
+            for position, item in enumerate(node):
+                if part.field is not None:
+                    if not isinstance(item, Mapping) or part.field not in item:
+                        continue
+                    if isinstance(part.value, (list, tuple)):
+                        if not any(_selector_equal(item[part.field], value)
+                                   for value in part.value):
+                            continue
+                    elif not _selector_equal(item[part.field], part.value):
+                        continue
+                if selected and not _condition_matches(item, condition):
+                    continue
+                yield from self._walk(item, parts, index + 1,
+                                      chosen + [position], condition,
+                                      last_selector, leaf_mode, allow_append)
+            return
+
+        if isinstance(node, Mapping):
+            if part in node:
+                yield from self._walk(node[part], parts, index + 1,
+                                      chosen + [part], condition,
+                                      last_selector, leaf_mode, allow_append)
+            elif index == len(parts) - 1 and leaf_mode == _LEAF_ADD:
+                yield tuple(chosen + [part])
+            return
+
+        if isinstance(node, Sequence) and not isinstance(
+                node, (str, bytes, bytearray)):
+            if part == '-' and index == len(parts) - 1 and allow_append:
+                yield tuple(chosen + ['-'])
+                return
+            try:
+                position = int(part)
+            except (TypeError, ValueError):
+                return
+            if position < 0:
+                return
+            if position < len(node):
+                yield from self._walk(node[position], parts, index + 1,
+                                      chosen + [position], condition,
+                                      last_selector, leaf_mode, allow_append)
+            elif (index == len(parts) - 1 and leaf_mode == _LEAF_ADD and
+                  position == len(node)):
+                yield tuple(chosen + [position])
+
+    def _resolve_parts(self, doc, parts, condition, leaf_mode, allow_append):
+        selectors = [index for index, part in enumerate(parts)
+                     if isinstance(part, _SelectorToken)]
+        last_selector = selectors[-1] if selectors else None
+
+        if selectors and selectors[0] > 0:
+            prefix = tuple(parts[:selectors[0]])
+            if not list(self._walk(doc, prefix, 0, [], None, None,
+                                   _LEAF_EXIST, False)):
+                raise JsonPatchPathNotFound(
+                    'Path does not resolve to the selector-bearing location')
+
+        if condition is not None and not selectors:
+            base = list(self._walk(doc, parts, 0, [], None, None,
+                                   _LEAF_EXIST, False))
+            if not base:
+                raise JsonPatchPathNotFound(
+                    'Path does not resolve to a value to match against')
+            results = []
+            wildcard = _SelectorToken(None, None, wildcard=True)
+            for base_parts in base:
+                node = _node_at(doc, base_parts)
+                if isinstance(node, Sequence) and not isinstance(
+                        node, (str, bytes, bytearray)):
+                    results.extend(self._walk(
+                        doc, tuple(parts) + (wildcard,), 0, [], condition,
+                        len(parts), _LEAF_EXIST, False))
+                elif isinstance(node, Mapping):
+                    if _condition_matches(node, condition):
+                        results.append(tuple(base_parts))
+            return results
+
+        return list(self._walk(doc, parts, 0, [], condition, last_selector,
+                               leaf_mode, allow_append))
+
+    def _compile_operations(self, src):
+        work = copy.deepcopy(src)
+        compiled = []
+        blocked = []
+        for step in self.steps:
+            for params in self._parameter_sets(step):
+                operations = self._compile_step(work, step, params, blocked)
+                for operation in operations:
+                    compiled.append(operation)
+                    work = JsonPatch([operation], pointer_cls=self.pointer_cls).apply(
+                        work, in_place=True)
+                    self._update_blocked(blocked, operation)
+        return compiled
+
+    def _compile_step(self, work, step, params, blocked):
+        if 'op' not in step:
+            raise InvalidJsonPatch("The operation does not contain an 'op' member")
+        op = step['op']
+        if not isinstance(op, (str, bytes)) or op not in JsonPatch.operations:
+            raise InvalidJsonPatch('Unknown parameterized operation {0!r}'.format(op))
+
+        parts, condition = self._normalize_target(step, params, 'path')
+        has_key = any(isinstance(part, _SelectorToken) and part.field is not None
+                      for part in parts)
+        explicit = bool(has_key)
+        required = step.get('require_match', step.get('required'))
+        if required is None:
+            concrete = not any(isinstance(part, _SelectorToken)
+                               for part in parts)
+            required = explicit or (concrete and condition is None)
+        unique = step.get('unique')
+        if unique is None:
+            unique = any(isinstance(part, _SelectorToken) and part.unique
+                         for part in parts)
+        if step.get('multiple') or step.get('allow_multiple'):
+            unique = False
+
+        leaf_mode = _LEAF_ADD if op in ('add', 'move', 'copy') else _LEAF_EXIST
+        allow_append = op in ('add', 'move', 'copy')
+        targets = self._resolve_parts(work, parts, condition, leaf_mode,
+                                      allow_append)
+
+        from_part = step.get('from')
+        if op in ('move', 'copy'):
+            if from_part is None:
+                raise InvalidJsonPatch(
+                    "The operation does not contain a 'from' member")
+            from_parts, from_condition = self._normalize_target(
+                step, params, 'from')
+            sources = self._resolve_parts(work, from_parts, from_condition,
+                                          _LEAF_EXIST, False)
+            if not sources:
+                raise JsonPatchPathNotFound(
+                    "'from' selector matched no element", op=step)
+            if len(sources) > 1:
+                raise JsonPatchConflict(
+                    "'from' selector matched more than one element", op=step)
+        else:
+            sources = None
+
+        if not targets:
+            if not has_key and any(_is_prefix(path, parts) for path in blocked):
+                raise JsonPatchConflict(
+                    'A preceding step removed the target of this operation',
+                    op=step)
+            if required:
+                raise JsonPatchPathNotFound(
+                    "'path' selector matched no element", op=step)
+            return []
+        if unique and len(targets) > 1:
+            raise JsonPatchConflict(
+                "Selector matched {0} elements where one was required".format(
+                    len(targets)), op=step)
+        if op == 'move' and len(targets) > 1:
+            raise JsonPatchConflict(
+                'A move step must have exactly one destination', op=step)
+
+        targets = self._order_targets(work, op, targets)
+        if op in ('add', 'copy'):
+            array_targets = [target for target in targets
+                             if _is_array_element(work, target)]
+            if len(array_targets) > 1:
+                raise JsonPatchConflict(
+                    'Cannot insert more than one array element in a step', op=step)
+
+        self._check_target_conflicts(targets, step)
+
+        operations = []
+        for target in targets:
+            operation = {'op': op}
+            if op in ('move', 'copy'):
+                operation['from'] = path_join(sources[0], self.pointer_cls)
+            operation['path'] = path_join(target, self.pointer_cls)
+            if op in ('add', 'replace', 'test'):
+                if 'value' not in step:
+                    raise InvalidJsonPatch(
+                        "The operation does not contain a 'value' member", op=step)
+                operation['value'] = _substitute_value(
+                    copy.deepcopy(step['value']), params)
+            operations.append(operation)
+        return operations
+
+    def _update_blocked(self, blocked, operation):
+        """Tracks locations removed or moved away by an earlier step."""
+        op = operation['op']
+        if op == 'remove':
+            blocked.append(path_split(operation['path'], self.pointer_cls))
+        elif op == 'move':
+            blocked.append(path_split(operation['from'], self.pointer_cls))
+            self._unblock(blocked, path_split(operation['path'],
+                                             self.pointer_cls))
+        elif op in ('add', 'copy'):
+            self._unblock(blocked, path_split(operation['path'],
+                                             self.pointer_cls))
+
+    @staticmethod
+    def _unblock(blocked, location):
+        for path in list(blocked):
+            if _is_prefix(location, path) or _is_prefix(path, location):
+                blocked.remove(path)
+
+    def _order_targets(self, work, op, targets):
+        if op != 'remove':
+            return sorted(targets, key=self._parts_sort_key)
+
+        def key(parts):
+            if _is_array_element(work, parts):
+                return (0, path_join(parts[:-1], self.pointer_cls),
+                        -int(parts[-1]))
+            return (1, self._parts_sort_key(parts), 0)
+
+        return sorted(targets, key=key)
+
+    @staticmethod
+    def _parts_sort_key(parts):
+        # Array indices sort numerically, so details 2 and 10 keep the order
+        # they have in the array instead of sorting as strings.
+        return tuple((1, part) if isinstance(part, str) else (0, part)
+                     for part in parts)
+
+    def _check_target_conflicts(self, targets, step):
+        for index, target in enumerate(targets):
+            for other in targets[:index]:
+                if _is_prefix(target, other) or _is_prefix(other, target):
+                    raise JsonPatchConflict(
+                        'Overlapping parameterized targets: {0} and {1}'.format(
+                            path_join(target, self.pointer_cls),
+                            path_join(other, self.pointer_cls)), op=step)
+
+
+# Common longer spelling, for callers that want an explicit class name next to
+# JsonPatchWithAppend. The generated patch is still a standard JsonPatch.
+JsonPatchWithParameters = ParameterizedPatch
 
 
 class DiffBuilder:

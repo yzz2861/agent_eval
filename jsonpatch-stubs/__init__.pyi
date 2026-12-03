@@ -53,6 +53,27 @@ def make_patch(
     pointer_cls: type[JsonPointer] = ...,
     generate_test_ops: bool = False,
 ) -> JsonPatch: ...
+def make_parameterized_patch(
+    src: Any,
+    steps: Iterable[_Operation],
+    pointer_cls: type[JsonPointer] = ...,
+    params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+) -> JsonPatch: ...
+def parameterized_patch(
+    src: Any,
+    steps: Iterable[_Operation],
+    pointer_cls: type[JsonPointer] = ...,
+    params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+) -> JsonPatch: ...
+compile_parameterized_patch = make_parameterized_patch
+def apply_parameterized_patch(
+    doc: Any,
+    steps: Iterable[_Operation],
+    in_place: bool = False,
+    atomic: bool = False,
+    pointer_cls: type[JsonPointer] = ...,
+    params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+) -> Any: ...
 def path_split(path: str, pointer_cls: type[JsonPointer] = ...) -> tuple[str, ...]: ...
 def path_join(parts: Iterable[str | int], pointer_cls: type[JsonPointer] = ...) -> str: ...
 
@@ -111,6 +132,22 @@ class JsonPatch:
         pointer_cls: type[JsonPointer] = ...,
     ) -> Self: ...
     @classmethod
+    def from_parameterized(
+        cls,
+        src: Any,
+        steps: Iterable[_Operation],
+        pointer_cls: type[JsonPointer] = ...,
+        params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+    ) -> Self: ...
+    @classmethod
+    def from_parameterized_patch(
+        cls,
+        src: Any,
+        steps: Iterable[_Operation],
+        pointer_cls: type[JsonPointer] = ...,
+        params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+    ) -> Self: ...
+    @classmethod
     def from_diff(
         cls,
         src: Any,
@@ -124,6 +161,47 @@ class JsonPatch:
     def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
 
 class JsonPatchWithAppend(JsonPatch): ...
+
+class ParameterizedPatch:
+    pointer_cls: type[JsonPointer]
+    params: Mapping[str, Any] | list[Mapping[str, Any]] | None
+    steps: list[Mapping[str, Any]]
+    @classmethod
+    def from_parameterized(
+        cls,
+        src: Any,
+        steps: Iterable[_Operation],
+        pointer_cls: type[JsonPointer] = ...,
+        params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+    ) -> JsonPatch: ...
+    @classmethod
+    def from_template(
+        cls,
+        src: Any,
+        steps: Iterable[_Operation],
+        pointer_cls: type[JsonPointer] = ...,
+        params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+    ) -> JsonPatch: ...
+    def __init__(
+        self,
+        steps: Iterable[_Operation],
+        pointer_cls: type[JsonPointer] = ...,
+        params: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+    ) -> None: ...
+    def resolve(self, src: Any) -> list[dict[str, Any]]: ...
+    def compile(
+        self,
+        src: Any,
+        patch_cls: type[JsonPatch] | None = None,
+    ) -> JsonPatch: ...
+    def apply(
+        self,
+        src: Any,
+        in_place: bool = False,
+        atomic: bool = False,
+    ) -> Any: ...
+
+JsonPatchWithParameters = ParameterizedPatch
 
 # Computes the operations for JsonPatch.from_diff; mostly an implementation
 # detail, so its internal methods are typed loosely.
