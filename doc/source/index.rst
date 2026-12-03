@@ -737,6 +737,41 @@ You can use alternative event loops by passing the correct sleep function:
     async def my_async_trio_function_with_sleep():
         ...
 
+Coalescing keyed retries
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+When several callers refresh the same resource at once, retrying each caller
+independently multiplies the load on the backend. ``KeyedRetryCoalescer``
+runs one shared ``AsyncRetrying`` chain per key and lets callers subscribe to
+that chain with independent wait limits and cancellation:
+
+.. code-block:: python
+
+    from tenacity import (
+        AsyncRetrying,
+        KeyedRetryCoalescer,
+        stop_after_attempt,
+        wait_exponential,
+    )
+
+    coalescer = KeyedRetryCoalescer(
+        AsyncRetrying(
+            stop=stop_after_attempt(3),
+            wait=wait_exponential(multiplier=0.1, max=2),
+            reraise=True,
+        )
+    )
+
+    async def load_rate(symbol):
+        return await coalescer.run(symbol, fetch_rate, symbol, timeout=1.0)
+
+Timing out or cancelling one caller only removes that caller's subscription.
+If the chain's first caller leaves while others remain, the shared chain keeps
+its current attempt and retry state. The underlying chain is cancelled only
+when the last subscription for the key leaves while it is still running, so a
+pair of concurrent callers still produces the attempts of exactly one retry
+chain.
+
 Generators
 ~~~~~~~~~~
 

@@ -14,6 +14,12 @@ Retry Main API
 .. autoclass:: tenacity.AsyncRetrying
    :members:
 
+.. autoclass:: tenacity.KeyedRetryCoalescer
+   :members:
+
+.. autoclass:: tenacity.RetrySubscription
+   :members:
+
 .. autoclass:: tenacity.tornadoweb.TornadoRetrying
    :members:
 

@@ -1,0 +1,8 @@
+---
+features:
+  - |
+    Added ``KeyedRetryCoalescer``, an asyncio keyed retry coalescing layer.
+    Concurrent callers for the same key share one ``AsyncRetrying`` chain while
+    keeping independent wait timeouts and cancellation. The shared chain stops
+    only when its last subscriber leaves, and existing subscribers continue a
+    chain without restarting it when an earlier caller exits.

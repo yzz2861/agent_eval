@@ -241,9 +241,38 @@ class AsyncRetrying(BaseRetrying):
 
 __all__ = [
     "AsyncRetrying",
+    "CoalescedRetry",
+    "KeyedAsyncRetrying",
+    "KeyedRetry",
+    "KeyedRetryCoalescer",
+    "KeyedRetrying",
+    "RetryCoalescer",
+    "RetrySubscription",
     "WrappedFn",
+    "coalesced_retry",
+    "keyed_async_retry",
+    "keyed_coalescer",
+    "keyed_retry",
     "retry_all",
     "retry_any",
+    "retry_coalescer",
     "retry_if_exception",
     "retry_if_result",
+    "retry_keyed",
 ]
+
+from tenacity.coalesce import (  # noqa: E402
+    CoalescedRetry,
+    KeyedAsyncRetrying,
+    KeyedRetry,
+    KeyedRetryCoalescer,
+    KeyedRetrying,
+    RetryCoalescer,
+    RetrySubscription,
+    coalesced_retry,
+    keyed_async_retry,
+    keyed_coalescer,
+    keyed_retry,
+    retry_coalescer,
+    retry_keyed,
+)
