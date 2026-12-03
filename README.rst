@@ -1268,6 +1268,56 @@ This works with all parameter types. For dict-based parameters like ``NamedParam
     # sql: SELECT * FROM "customers" WHERE "status"=:param1
     # params: {'param1': 'active'}
 
+Compiling SQL with parameter records
+""""""""""""""""""""""""""""""""""""
+
+The compile() entry point is a convenience wrapper around get_sql(parameter=...).
+It returns a CompiledQuery holding the final SQL and the parameter records for the
+query dialect: a list for positional styles (question-mark for SQLite/MSSQL,
+percent-s for MySQL/PostgreSQL, :1 for Oracle) and a dict for named styles.  The
+result also unpacks as (sql, parameters) and exposes records (one record per
+placeholder occurrence) and logical_parameters (grouping of sites by logical
+parameter).
+
+.. code-block:: python
+
+    from pypika import SQLLiteQuery, Table
+
+    orders = Table('orders')
+    q = SQLLiteQuery.from_(orders).select(orders.id, orders.amount).where(orders.amount >= 10)
+
+    compiled = q.compile()
+    # compiled.sql: SELECT "id","amount" FROM "orders" WHERE "amount">=?
+    # compiled.parameters: [10]
+    cursor.execute(compiled.sql, compiled.parameters)
+
+A logical parameter referenced from several places (for example a tax rate used
+both in a CTE and in the outer formula) is declared once with LogicalParameter and
+reused at every site.  Compilation records every occurrence and binds the same
+value at all positions, so a rate placed at three sites yields three ordered
+records sharing one logical binding (and three repeated positional values).
+Distinct parameters that share a name but carry different values are split into
+separate groups, and raw Parameter terms / ParameterValueWrapper nodes already in
+the query are integrated.  Use style='named' to reuse one named placeholder
+across all references, or style='raw' to preserve the original tokens.
+
+.. code-block:: python
+
+    from pypika import LogicalParameter
+
+    tax_rate = LogicalParameter('tax_rate')  # value resolved from bindings
+    query = build_tax_query(tax_rate)       # same instance used at 3 sites
+
+    compiled = query.compile({'tax_rate': 0.13})
+    # SQLite qmark: SQL has three ? placeholders and parameters == [0.13, 0.13, 0.13]
+    # compiled.logical['tax_rate'].occurrences == (0, 1, 2)
+
+    named = query.compile({'tax_rate': 0.13}, style='named')
+    # SQL reuses :tax_rate at all three sites; named.parameters == {'tax_rate': 0.13}
+
+The module-level compile_query() function and the pypika.compile alias accept the
+same arguments; sql_with_params() is a method alias that unpacks directly.
+
 Temporal support
 ^^^^^^^^^^^^^^^^
 

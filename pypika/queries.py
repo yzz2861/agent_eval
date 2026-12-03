@@ -15,6 +15,7 @@ from pypika.terms import (
     Function,
     Index,
     Node,
+    Parameter,
     PeriodCriterion,
     Rollup,
     Star,
@@ -671,6 +672,12 @@ class _SetOperation(Selectable, Term):
             return format_alias_sql(querystring, self.alias or self._table_name, **kwargs)
 
         return querystring
+
+    def compile(self, bindings: Any = None, **kwargs: Any) -> Any:
+        """Compile a set-operation query (UNION/INTERSECT/...) with parameter records."""
+        from pypika.compiler import compile_query
+
+        return compile_query(self, bindings, **kwargs)
 
     def _orderby_sql(self, quote_char: str | None = None, **kwargs: Any) -> str:
         """
@@ -1388,6 +1395,55 @@ class QueryBuilder(Selectable, Term):
             return format_alias_sql(querystring, self.alias, **kwargs)
 
         return querystring
+
+    def compile(
+        self,
+        bindings: Any = None,
+        *,
+        params: Any = None,
+        parameters: Any = None,
+        dialect: Dialects | str | None = None,
+        style: str | type[Parameter] | Parameter | None = None,
+        parameter: Parameter | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Compile the query and return SQL together with dialect parameter records.
+
+        This is the optional compilation entry point.  It wraps ``get_sql`` with
+        a recording parameter context and returns a
+        :class:`pypika.compiler.CompiledQuery` whose ``sql`` is the final
+        statement and whose ``parameters`` are ready to pass to a DB-API
+        driver (a list for ``?``, ``%s`` or ``:1`` styles and a dict for named
+        styles).  Logical parameters referenced from several sites keep their
+        grouping in ``records`` / ``logical_parameters``.
+
+        :param bindings: Mapping of parameter name to value (prefix-insensitive)
+            or a positional sequence for unresolved embedded parameters.
+        :param dialect: Override the dialect used to choose the placeholder
+            style (defaults to the query's dialect).
+        :param style: Force a placeholder style (``qmark``, ``format``,
+            ``numeric``, ``named``, ``pyformat``, ``raw``) or a Parameter class.
+        :param parameter: Use a classic ``Parameter`` accumulator instead of the
+            logical recording compiler.
+        """
+        from pypika.compiler import compile_query
+
+        binding_input = bindings if bindings is not None else (params if params is not None else parameters)
+        return compile_query(
+            self,
+            binding_input,
+            dialect=dialect,
+            style=style,
+            parameter=parameter,
+            **kwargs,
+        )
+
+    def sql_with_params(self, bindings: Any = None, **kwargs: Any) -> Any:
+        """Compile and return the SQL plus driver-ready parameter records.
+
+        Alias for the compile method; the result unpacks as (sql, parameters).
+        """
+        return self.compile(bindings, **kwargs)
 
     def _apply_pagination(self, querystring: str, **kwargs) -> str:
         if self._limit is not None:

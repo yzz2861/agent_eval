@@ -35,6 +35,11 @@ __email__ = "theys@kayak.com"
 NodeT = TypeVar("NodeT", bound="Node")
 
 
+#: Sentinel for parameter terms whose value is supplied at compilation/binding
+#: time rather than carried inline.
+PARAMETER_VALUE_UNSET: Any = object()
+
+
 class Node:
     is_aggregate = None
 
@@ -319,6 +324,9 @@ class Parameter(Term):
         return self._placeholder
 
     def get_sql(self, **kwargs: Any) -> str:
+        compiler = kwargs.get("_pypika_compiler")
+        if compiler is not None and not kwargs.get("_pypika_wrapper_site"):
+            return compiler.render_parameter_term(self, **kwargs)
         return str(self.placeholder)
 
     def update_parameters(self, param_key: Any, param_value: Any, **kwargs):
@@ -326,6 +334,35 @@ class Parameter(Term):
 
     def get_param_key(self, placeholder: Any, **kwargs):
         return placeholder
+
+
+class LogicalParameter(Parameter):
+    """A logical bind parameter that may be referenced at multiple sites.
+
+    Reusing the same instance in several expressions denotes a single logical
+    parameter: the optional compilation entry records every reference and binds
+    the same value at each site (repeating the value for positional styles).
+
+    ``name`` is the logical/display name used for named placeholders and binding
+    lookups; ``value`` may be supplied inline or resolved later from the
+    ``bindings`` mapping passed to ``QueryBuilder.compile``.  ``key`` overrides
+    the grouping identity when two parameters share a name but must remain
+    distinct (same name, different values).
+    """
+
+    def __init__(
+        self,
+        name: str | None = None,
+        value: Any = PARAMETER_VALUE_UNSET,
+        *,
+        key: str | None = None,
+        placeholder: str | int | None = None,
+    ) -> None:
+        token = placeholder if placeholder is not None else (f":{name}" if name else "?")
+        super().__init__(token)
+        self.name = name
+        self.value = value
+        self.logical_key = key or name
 
 
 class ListParameter(Parameter):
@@ -471,7 +508,7 @@ class ValueWrapper(Term):
         else:
             value_sql = self.get_value_sql(quote_char=quote_char, **kwargs)
         param_sql, param_key = self._get_param_data(parameter, **kwargs)
-        parameter.update_parameters(param_key=param_key, value=value_sql, **kwargs)
+        parameter.update_parameters(param_key=param_key, value=value_sql, param_sql=param_sql, **kwargs)
 
         return format_alias_sql(param_sql, self.alias, quote_char=quote_char, **kwargs)
 
@@ -482,7 +519,7 @@ class ParameterValueWrapper(ValueWrapper):
         self._parameter = parameter
 
     def _get_param_data(self, parameter: Parameter, **kwargs) -> tuple[str, str]:
-        param_sql = self._parameter.get_sql(**kwargs)
+        param_sql = self._parameter.get_sql(**kwargs, _pypika_wrapper_site=True)
         param_key = self._parameter.get_param_key(placeholder=param_sql)
 
         return param_sql, param_key

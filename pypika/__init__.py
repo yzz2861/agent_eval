@@ -94,6 +94,7 @@ from pypika.terms import (
     FormatParameter,
     Index,
     Interval,
+    LogicalParameter,
     NamedParameter,
     Not,
     NullValue,
@@ -104,6 +105,15 @@ from pypika.terms import (
     Rollup,
     SystemTimeValue,
     Tuple,
+)
+
+from pypika.compiler import (
+    CompiledQuery,
+    CompiledSQL,
+    LogicalBinding,
+    ParameterRecord,
+    compile_query,
+    compile_sql,
 )
 
 # noinspection PyUnresolvedReferences
@@ -123,6 +133,9 @@ __version__ = "0.51.1"
 
 NULL = NullValue()
 SYSTEM_TIME = SystemTimeValue()
+
+# Convenience alias for pypika.compile(query, ...).
+compile = compile_query
 
 __all__ = (
     'ClickHouseQuery',
@@ -154,6 +167,7 @@ __all__ = (
     'Field',
     'Index',
     'Interval',
+    'LogicalParameter',
     'JSON',
     'Not',
     'NullValue',
@@ -164,6 +178,13 @@ __all__ = (
     'NamedParameter',
     'FormatParameter',
     'PyformatParameter',
+    'CompiledQuery',
+    'CompiledSQL',
+    'ParameterRecord',
+    'LogicalBinding',
+    'compile_query',
+    'compile',
+    'compile_sql',
     'Rollup',
     'Tuple',
     'CustomFunction',
