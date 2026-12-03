@@ -100,6 +100,83 @@ class TestPluginManagement(tools.ServerTestBase):
         self.assertBody('plugin;global-2;global-1', '/a')
         self.assertBody('plugin;local-2;local-1;global-2;global-1', '/b')
 
+    def test_plugin_dependency_order(self):
+        plugin_a = MyPlugin()
+        plugin_a.name = 'a'
+        plugin_a.add_content = ';a'
+        plugin_a.depends = ['b']
+        plugin_b = MyPlugin()
+        plugin_b.name = 'b'
+        plugin_b.add_content = ';b'
+
+        # Installing the dependent plugin after its dependency would normally
+        # apply ``a`` before ``b``.
+        self.app.install(plugin_b)
+        self.app.install(plugin_a)
+
+        @self.app.route('/')
+        def route():
+            return 'plugin'
+
+        self.assertBody('plugin;b;a', '/')
+
+    def test_route_plugin_can_depend_on_app_plugin(self):
+        plugin_b = MyPlugin()
+        plugin_b.name = 'b'
+        plugin_b.add_content = ';b'
+        self.app.install(plugin_b)
+
+        plugin_a = MyPlugin()
+        plugin_a.name = 'a'
+        plugin_a.add_content = ';a'
+        plugin_a.depends = ['b']
+
+        @self.app.route('/', apply=[plugin_a])
+        def route():
+            return 'plugin'
+
+        self.assertBody('plugin;b;a', '/')
+
+    def test_dependency_cycle_keeps_previous_chain(self):
+        plugin_a = MyPlugin()
+        plugin_a.name = 'a'
+        plugin_a.add_content = ';a'
+        plugin_b = MyPlugin()
+        plugin_b.name = 'b'
+        plugin_b.add_content = ';b'
+        self.app.install(plugin_a)
+        self.app.install(plugin_b)
+
+        @self.app.route('/')
+        def route():
+            return 'plugin'
+
+        self.assertBody('plugin;b;a', '/')
+        plugin_a.depends = ['b']
+        plugin_b.depends = ['a']
+        self.app.reset()
+        self.assertBody('plugin;b;a', '/')
+
+    def test_failed_rebuild_keeps_previous_chain(self):
+        plugin = MyPlugin()
+        plugin.add_content = ';good'
+        self.app.install(plugin)
+
+        @self.app.route('/')
+        def route():
+            return 'plugin'
+
+        self.assertBody('plugin;good', '/')
+
+        class BrokenPlugin(object):
+            name = 'broken'
+            def apply(self, callback, route):
+                raise RuntimeError('broken plugin')
+
+        self.app.install(BrokenPlugin())
+        self.app.reset()
+        self.assertBody('plugin;good', '/')
+
     def test_skip_by_instance(self):
         g1 = self.app.install(MyPlugin())
         g1.add_content = ';global-1'

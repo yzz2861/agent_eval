@@ -165,6 +165,113 @@ def makelist(data):  # This is just too handy
         return []
 
 
+# Attributes a plugin may use to declare dependencies or relative ordering.
+# Dependencies are applied before the plugin that declares them, so callbacks
+# inside the dependency are wrapped by the dependent plugin.
+_PLUGIN_DEPENDENCY_ATTRS = (
+    'depends', 'depends_on', 'dependencies', 'requires',
+    'requires_plugins', '_depends'
+)
+
+
+def _plugin_name(plugin):
+    """ Return the most useful identifier for a plugin. """
+    name = getattr(plugin, 'name', None)
+    if name:
+        return name
+    return getattr(plugin, '__name__', None) or type(plugin).__name__
+
+
+def _plugin_matches(plugin, ref):
+    """ Check if ``ref`` identifies the given plugin instance. """
+    if ref is plugin:
+        return True
+    if isinstance(ref, str):
+        return (getattr(plugin, 'name', None) == ref or
+                getattr(plugin, '__name__', None) == ref or
+                type(plugin).__name__ == ref)
+    if isinstance(ref, type):
+        return isinstance(plugin, ref) or plugin is ref
+    ref_name = getattr(ref, 'name', None)
+    if ref_name is not None:
+        return getattr(plugin, 'name', None) == ref_name
+    return False
+
+
+def _plugin_refs(plugin, attrs):
+    """ Collect plugin references from one or more declaration attributes. """
+    refs = []
+    for attr in attrs:
+        value = getattr(plugin, attr, None)
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            refs.extend(value.keys())
+        else:
+            refs.extend(makelist(value))
+    return refs
+
+
+def _resolve_plugin_order(plugins):
+    """ Order plugins so declared dependencies are applied first.
+
+    The original order is preserved whenever it does not conflict with a
+    declaration. A cyclic dependency raises :class:`PluginError` before any
+    plugin is applied, allowing the caller to keep its previous callback chain.
+    """
+    plugins = list(plugins)
+    count = len(plugins)
+    if not count:
+        return plugins
+
+    dependency_refs = [
+        _plugin_refs(plugin, _PLUGIN_DEPENDENCY_ATTRS) for plugin in plugins
+    ]
+    before_refs = [_plugin_refs(plugin, ('before',)) for plugin in plugins]
+    after_refs = [_plugin_refs(plugin, ('after',)) for plugin in plugins]
+    if not any(dependency_refs) and not any(before_refs) and not any(after_refs):
+        return plugins
+
+    edges = [set() for _ in range(count)]  # edge i->j: plugin i is applied first
+    indegree = [0] * count
+
+    def add_edge(first, second):
+        if second not in edges[first]:
+            edges[first].add(second)
+            indegree[second] += 1
+
+    for index, plugin in enumerate(plugins):
+        # ``depends`` and ``after`` both mean the referenced plugin wraps the
+        # declaring plugin, i.e. it has to be applied first.
+        for ref in dependency_refs[index] + after_refs[index]:
+            for other_index, other in enumerate(plugins):
+                if _plugin_matches(other, ref):
+                    add_edge(other_index, index)
+        # ``before`` puts the declaring plugin inside the referenced plugin.
+        for ref in before_refs[index]:
+            for other_index, other in enumerate(plugins):
+                if _plugin_matches(other, ref):
+                    add_edge(index, other_index)
+
+    ready = [index for index in range(count) if indegree[index] == 0]
+    ordered = []
+    while ready:
+        index = ready.pop(0)
+        ordered.append(plugins[index])
+        for next_index in sorted(edges[index]):
+            indegree[next_index] -= 1
+            if indegree[next_index] == 0:
+                ready.append(next_index)
+        ready.sort()
+
+    if len(ordered) != count:
+        cyclic = [_plugin_name(plugins[i]) for i in range(count)
+                  if indegree[i] > 0]
+        raise PluginError("Circular plugin dependency detected: %s" %
+                          ', '.join(cyclic))
+    return ordered
+
+
 class DictProperty:
     """ Property that maps to a key in a local dict-like attribute. """
 
@@ -493,17 +600,40 @@ class Route:
         #: plugin configuration and meta-data.
         self.config = app.config._make_overlay()
         self.config.load_dict(config)
+        # The callback cache is only replaced after a full plugin chain has
+        # been built successfully. A failed rebuild keeps the previous chain.
+        self._call_dirty = True
+        self._call_lock = threading.RLock()
 
-    @cached_property
+    @property
     def call(self):
         """ The route callback with all plugins applied. This property is
             created on demand and then cached to speed up subsequent requests."""
-        return self._make_callback()
+        with self._call_lock:
+            if 'call' in self.__dict__ and not self._call_dirty:
+                return self.__dict__['call']
+            previous = self.__dict__.get('call', _UNSET)
+            try:
+                callback = self._make_callback()
+            except (KeyboardInterrupt, SystemExit, MemoryError):
+                raise
+            except Exception:
+                # The new wrapping chain could not be built (e.g. a plugin
+                # dependency cycle). Keep serving the last known-good chain
+                # and retry on the next request.
+                if previous is _UNSET:
+                    raise
+                return previous
+            self.__dict__['call'] = callback
+            self._call_dirty = False
+            return callback
 
     def reset(self):
         """ Forget any cached values. The next time :attr:`call` is accessed,
-            all plugins are re-applied. """
-        self.__dict__.pop('call', None)
+            all plugins are re-applied. The old cached callback stays in place
+            until the rebuild succeeds. """
+        with self._call_lock:
+            self._call_dirty = True
 
     def prepare(self):
         """ Do all on-demand work immediately (useful for debugging)."""
@@ -512,13 +642,16 @@ class Route:
     def all_plugins(self):
         """ Yield all Plugins affecting this route. """
         unique = set()
+        plugins = []
         for p in reversed(self.app.plugins + self.plugins):
             if True in self.skiplist: break
             name = getattr(p, 'name', False)
             if name and (name in self.skiplist or name in unique): continue
             if p in self.skiplist or type(p) in self.skiplist: continue
             if name: unique.add(name)
-            yield p
+            plugins.append(p)
+        for plugin in _resolve_plugin_order(plugins):
+            yield plugin
 
     def _make_callback(self):
         callback = self.callback

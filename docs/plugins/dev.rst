@@ -26,6 +26,12 @@ Any callable that accepts a function and returns a function is a valid plugin. T
 
         The Plugin API is still evolving. This integer attribute tells bottle which version to use. If it is missing, bottle defaults to the first version. The current version is ``2``. See :ref:`plugin-changelog` for details.
 
+    .. attribute:: depends
+
+        Optional list of plugins this plugin depends on. Entries may be plugin names, classes or instances. A dependency is applied before the declaring plugin, so the declaring plugin wraps around it. Dependencies are resolved across application-wide and route-specific plugins, which makes the resulting order independent of installation order. ``depends_on`` and ``dependencies`` are accepted as aliases. The same ordering can be expressed as ``after`` or, in the other direction, ``before``.
+
+        A circular dependency raises :class:`PluginError` before any plugin is applied. If a route already has a working callback chain, Bottle keeps serving that chain and retries the rebuild on the next request.
+
     .. method:: setup(self, app: Bottle)
 
         Called as soon as the plugin is installed to an application via :meth:`Bottle.install`. The only parameter is the application object the plugin is installed to. This method is *not* called for plugins that were applied to routes via `apply`, but only for plugins installed to an application.
@@ -79,6 +85,8 @@ Once all plugins are applied to a route, the wrapped route callback is cached to
 For performance reasons however, it might be worthwhile to return a different wrapper based on current needs, work with closures, or enable or disable a plugin at runtime. Let's take the built-in ``HooksPlugin`` as an example: If no hooks are installed, the plugin removes itself from all routes and has virtually no overhead. As soon as you install the first hook, the plugin activates itself and takes effect again.
 
 To achieve this, you need control over the callback cache: :meth:`Route.reset` clears the cache for a single route and :meth:`Bottle.reset` clears all caches for all routes of an application at once. On the next request, all plugins are re-applied to the route as if it were requested for the first time.
+
+The rebuild is atomic: the previous callback chain remains active until the new chain has been built completely. If a plugin raises or a dependency cycle is detected during the rebuild, Bottle keeps serving the previous chain and tries again on the next request.
 
 
 Common patterns
@@ -196,4 +204,3 @@ This plugin is just an example, but actually usable::
         return "Switched DB to %s.db" % db
 
 The first route needs a database connection and tells the plugin to create a handle by accepting a ``db`` keyword argument. The second route does not need a database and is therefore ignored by the plugin. The third route does expect a 'db' keyword argument, but explicitly skips the sqlite plugin. This way the argument is not overruled by the plugin and still contains the value of the same-named url argument.
-

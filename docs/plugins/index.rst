@@ -55,7 +55,7 @@ Explicitly applying decorators to every single route in a growing application qu
     def timed():
         ...
 
-The :func:`install` method registries a plugin to be automatically applied to all routes in an application. It does not matter if you call :func:`install` before or after binding routes, all plugins are always applied to all routes. The order of :func:`install` calls is important though. If there are multiple plugins, they are applied in the same order the were installed.
+The :func:`install` method registries a plugin to be automatically applied to all routes in an application. It does not matter if you call :func:`install` before or after binding routes, all plugins are always applied to all routes. By default, plugins are applied in installation order. If the order matters, plugins can declare dependencies instead of relying on the order of :func:`install` calls (see :ref:`plugindev`).
 
 Any callable object that works as a route callback decorator is a valid plugin. This includes normal decorators, classes, callables instances, but also plugins that implement the extended :class:`Plugin` API. See :ref:`plugindev` for details. 
 
@@ -85,7 +85,7 @@ To apply a decorator or plugin to just a single route, do not :func:`install` it
     def timed():
         ...
 
-Route-level plugins are applied first (before application-wide plugins) but handled exactly like normal plugins otherwise.
+Route-level plugins are applied first (before application-wide plugins) but handled exactly like normal plugins otherwise. Declared dependencies are resolved across both levels.
 
 You can also explicitly disable an installed plugin for a number of routes. The :func:`route` decorator has a ``skip`` parameter for this purpose::
 
