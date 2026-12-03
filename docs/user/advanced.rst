@@ -483,6 +483,38 @@ be called on every request made to the session.  For example::
 A ``Session`` can have multiple hooks, which will be called in the order
 they are added.
 
+.. _alternate-responses:
+
+Alternate Replica Responses
+---------------------------
+
+When a service fronts two read-only replicas, the first replica may return
+``200 OK`` while a response header identifies the payload as an older
+snapshot.  Pass ``alternates`` and a ``selector`` to make that choice
+explicit::
+
+    def is_current(response):
+        return response.headers.get("X-Snapshot") == "current"
+
+    r = requests.get(
+        "http://replica-a/data",
+        alternates=["http://replica-b/data"],
+        selector=is_current,
+        stream=True,
+    )
+
+The selector receives each candidate after its headers have been parsed but
+before its body is read.  Returning a truthy value keeps the candidate;
+returning a falsy value closes it and tries the next replica.  It may also
+return a replacement URL.  Connection failures on the initial replica fall
+through to the alternates automatically.  If every candidate is rejected,
+``requests.exceptions.AlternateResponseError`` contains the rejected
+``responses`` and any connection ``errors``.
+
+With ``stream=True`` the selected body is left unread for the caller.  With
+``stream=False`` Requests reads the selected body before returning, as it
+does for a normal request.
+
 .. _custom-auth:
 
 Custom Authentication

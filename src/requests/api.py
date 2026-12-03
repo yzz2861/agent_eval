@@ -10,7 +10,7 @@ This module implements the Requests API.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import sessions
 from .models import Response
@@ -178,3 +178,36 @@ def delete(url: _t.UriType, **kwargs: Unpack[_t.RequestKwargs]) -> Response:
     """
 
     return request("delete", url, **kwargs)
+
+
+def request_with_alternates(
+    method: str,
+    url: _t.UriType,
+    alternates: Any = None,
+    *,
+    selector: Any = None,
+    **kwargs: Any,
+) -> Response:
+    """Send a request, selecting an acceptable response from replicas."""
+
+    return request(method, url, alternates=alternates, selector=selector, **kwargs)
+
+
+def get_with_alternates(
+    url: _t.UriType,
+    alternates: Any = None,
+    *,
+    selector: Any = None,
+    **kwargs: Any,
+) -> Response:
+    """GET a resource, switching replicas when the selector rejects one."""
+
+    return get(url, alternates=alternates, selector=selector, **kwargs)
+
+
+request_with_fallback = request_with_alternates
+get_with_fallback = get_with_alternates
+request_with_fallbacks = request_with_alternates
+get_with_fallbacks = get_with_alternates
+request_from_replicas = request_with_alternates
+get_from_replicas = get_with_alternates

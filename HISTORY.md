@@ -4,7 +4,10 @@ Release History
 dev
 ---
 
-- \[Short description of non-trivial change.\]
+- Added explicit alternate-replica selection through ``alternates`` and a
+  ``selector`` callback.  Candidates are inspected from headers before their
+  bodies are read, rejected responses are closed, and initial connection
+  errors fall through to the next replica.
 
 
 2.34.2 (2026-05-14)

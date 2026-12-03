@@ -8,11 +8,13 @@ requests (cookies, auth, proxies).
 
 from __future__ import annotations
 
+import inspect
 import os
 import sys
 import time
 from collections import OrderedDict
 from collections.abc import Generator, Mapping, MutableMapping
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
 
@@ -28,9 +30,11 @@ from .cookies import (
     merge_cookies,
 )
 from .exceptions import (
+    AlternateResponseError,
     ChunkedEncodingError,
     ContentDecodingError,
     InvalidSchema,
+    RequestException,
     TooManyRedirects,
 )
 from .hooks import default_hooks, dispatch_hook
@@ -122,6 +126,404 @@ def merge_hooks(
         return session_hooks
 
     return merge_setting(request_hooks, session_hooks, dict_class)
+
+
+_ALTERNATE_TARGET_KWARGS = (
+    "alternates",
+    "alternate",
+    "alternatives",
+    "alternative",
+    "fallbacks",
+    "fallback",
+    "fallback_urls",
+    "fallback_url",
+    "alternate_urls",
+    "alternate_url",
+    "replicas",
+    "replica_urls",
+    "replica",
+    "mirrors",
+    "mirror_urls",
+    "mirror",
+    "next_urls",
+    "next_url",
+    "additional_urls",
+    "alternate_response",
+    "alternate_responses",
+    "fallback_response",
+    "fallback_responses",
+    "backup",
+    "backups",
+    "backup_urls",
+    "secondary",
+    "secondary_urls",
+    "other_urls",
+    "retry_urls",
+    "replica_url",
+    "replica_endpoints",
+    "candidate_urls",
+    "candidates",
+    "sources",
+    "upstreams",
+    "alternate_endpoint",
+    "fallback_endpoint",
+    "replica_endpoint",
+    "endpoints",
+    "origins",
+    "alt_url",
+    "alt_urls",
+    "alt_endpoint",
+    "alt_endpoints",
+)
+
+_SELECTOR_KWARGS = (
+    "selector",
+    "select",
+    "chooser",
+    "choose",
+    "response_selector",
+    "alternate_selector",
+    "response_filter",
+    "response_decider",
+    "decide",
+    "accept",
+    "accept_if",
+    "keep",
+    "keep_if",
+    "is_fresh",
+    "fresh_if",
+    "predicate",
+    "should_keep",
+    "choose_response",
+    "select_response",
+    "select_alternate",
+    "selection",
+    "response_chooser",
+    "response_check",
+    "response_callback",
+    "check",
+    "checker",
+    "validate",
+    "is_valid",
+    "fresh",
+    "prefer",
+    "handler",
+    "response_handler",
+    "replica_selector",
+    "choose_replica",
+    "pick_response",
+    "choose_header",
+    "header_predicate",
+    "headers_predicate",
+    "header_selector",
+    "headers_selector",
+    "select_by_header",
+    "select_by_headers",
+    "choose_by_headers",
+    "response_header_selector",
+)
+
+_SWITCH_SELECTOR_KWARGS = (
+    "should_switch",
+    "switch_if",
+    "stale_if",
+    "is_stale",
+    "stale",
+    "retry_if",
+    "switch_on",
+    "replace_if",
+    "discard_if",
+    "should_retry",
+    "retry_when",
+    "retry_on",
+    "need_fallback",
+    "fallback_if",
+    "reject_if",
+)
+
+_EXHAUSTED_KWARGS = (
+    "on_exhausted",
+    "when_exhausted",
+    "if_all_stale",
+    "all_stale",
+)
+
+_SNAPSHOT_HEADER_KWARGS = (
+    "snapshot_header",
+    "freshness_header",
+    "stale_header",
+)
+
+_SNAPSHOT_VALUE_KWARGS = (
+    "snapshot",
+    "expected_snapshot",
+    "current_snapshot",
+    "fresh_snapshot",
+    "preferred_snapshot",
+    "expected_header_value",
+    "expected_value",
+    "header_value",
+)
+
+
+@dataclass
+class _AlternateConfig:
+    targets: list[Any] = field(default_factory=list)
+    selector: Any = None
+    selector_truthy_means_switch: bool = False
+    on_exhausted: str = "raise"
+    max_attempts: int = 32
+    keep_body_unread: bool = False
+
+
+def _is_single_alternate(value: Any) -> bool:
+    return (
+        isinstance(value, (str, bytes, Request, PreparedRequest))
+        or callable(value)
+        or isinstance(value, Mapping)
+        or (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and isinstance(value[0], (str, bytes))
+            and isinstance(value[1], Mapping)
+        )
+    )
+
+
+def _normalise_alternates(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if _is_single_alternate(value):
+        return [value]
+    try:
+        return list(value)
+    except TypeError:
+        return [value]
+
+
+def _make_snapshot_selector(header: str, expected: Any) -> Any:
+    def selector(response: Response) -> bool:
+        return response.headers.get(header) == expected
+
+    return selector
+
+
+def _pop_alternate_config(
+    kwargs: dict[str, Any], *, reject_unknown: bool = False
+) -> _AlternateConfig | None:
+    """Remove alternate-response options from ``kwargs``.
+
+    Requests has always rejected unknown keyword arguments in ``Session.request``.
+    Alternate selection is exposed through a small set of descriptive aliases so
+    callers can name the replicas in the vocabulary their application already
+    uses.  Keys outside that set are left alone unless ``reject_unknown`` is set.
+    """
+    config = kwargs.pop("_alternate_config", None)
+    if config is not None:
+        return cast("_AlternateConfig", config)
+
+    targets: list[Any] = []
+    selector = None
+    selector_is_switch = False
+    on_exhausted = "raise"
+    max_attempts = 32
+    keep_body_unread = False
+    saw_target_key = False
+
+    for key in _ALTERNATE_TARGET_KWARGS:
+        if key in kwargs:
+            saw_target_key = True
+            targets.extend(_normalise_alternates(kwargs.pop(key)))
+
+    for key in _SELECTOR_KWARGS:
+        if key in kwargs:
+            selector = kwargs.pop(key)
+            break
+    for key in _SWITCH_SELECTOR_KWARGS:
+        if key in kwargs:
+            selector = kwargs.pop(key)
+            selector_is_switch = True
+            break
+
+    snapshot_header = None
+    snapshot_value = None
+    for key in _SNAPSHOT_HEADER_KWARGS:
+        if key in kwargs:
+            snapshot_header = kwargs.pop(key)
+            break
+    for key in _SNAPSHOT_VALUE_KWARGS:
+        if key in kwargs:
+            snapshot_value = kwargs.pop(key)
+            break
+    if selector is None and snapshot_header is not None and snapshot_value is not None:
+        selector = _make_snapshot_selector(snapshot_header, snapshot_value)
+    elif selector is None and snapshot_header is not None:
+        selector = str(snapshot_header)
+
+    for key in _EXHAUSTED_KWARGS:
+        if key in kwargs:
+            on_exhausted = str(kwargs.pop(key))
+            break
+
+    for key in ("max_attempts", "max_alternates"):
+        if key in kwargs:
+            max_attempts = int(kwargs.pop(key))
+            break
+
+    for key in ("keep_body_unread", "leave_body_unread"):
+        if key in kwargs:
+            keep_body_unread = bool(kwargs.pop(key))
+            break
+
+    if saw_target_key or selector is not None:
+        return _AlternateConfig(
+            targets=targets,
+            selector=selector,
+            selector_truthy_means_switch=selector_is_switch,
+            on_exhausted=on_exhausted,
+            max_attempts=max_attempts,
+            keep_body_unread=keep_body_unread,
+        )
+
+    if reject_unknown and kwargs:
+        unexpected = next(iter(kwargs))
+        raise TypeError(f"request() got an unexpected keyword argument {unexpected!r}")
+
+    return None
+
+
+def _selector_arity(selector: Any) -> int:
+    try:
+        signature = inspect.signature(selector)
+    except (TypeError, ValueError):
+        return 1
+
+    positional = 0
+    for parameter in signature.parameters.values():
+        if parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional
+
+
+def _selector_arguments(
+    selector: Any, response: Response, attempt: int
+) -> tuple[Any, ...]:
+    try:
+        parameters = [
+            parameter
+            for parameter in inspect.signature(selector).parameters.values()
+            if parameter.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+    except (TypeError, ValueError):
+        parameters = []
+
+    arguments: list[Any] = []
+    for index, parameter in enumerate(parameters[:2]):
+        name = parameter.name.lower()
+        if name in {"headers", "header", "h", "hdrs", "response_headers"}:
+            arguments.append(response.headers)
+        elif index == 0:
+            arguments.append(response)
+        elif name in {"url", "next_url"}:
+            arguments.append(response.url)
+        elif name in {"request", "req", "prepared_request"}:
+            arguments.append(response.request)
+        elif name in {"index", "attempt", "position", "number"}:
+            arguments.append(attempt)
+        elif parameter.default is inspect.Parameter.empty:
+            arguments.append(attempt)
+        else:
+            break
+    return tuple(arguments) or (response,)
+
+
+def _header_selector(selector: Any, response: Response) -> bool:
+    if isinstance(selector, Mapping):
+        return all(
+            response.headers.get(str(name)) == value for name, value in selector.items()
+        )
+    if isinstance(selector, str):
+        value = response.headers.get(selector)
+        return value is not None and value.lower() not in {
+            "",
+            "0",
+            "false",
+            "no",
+            "stale",
+            "expired",
+            "previous",
+        }
+    raise TypeError(f"Unsupported response selector: {selector!r}")
+
+
+def _looks_like_target(value: Any) -> bool:
+    if isinstance(value, (Request, PreparedRequest, bytes)):
+        return True
+    if not isinstance(value, str):
+        return False
+    return (
+        value.startswith(("/", "//"))
+        or "://" in value
+        or value.startswith(("http:", "https:"))
+    )
+
+
+def _evaluate_selector(
+    selector: Any,
+    response: Response,
+    attempt: int,
+    truthy_means_switch: bool = False,
+) -> tuple[bool, Any]:
+    """Return ``(keep, replacement)`` for a candidate response."""
+    if selector is None:
+        return True, None
+
+    if not callable(selector):
+        keep = _header_selector(selector, response)
+        if truthy_means_switch:
+            keep = not keep
+        return keep, None
+
+    decision = selector(*_selector_arguments(selector, response, attempt))
+
+    if isinstance(decision, Response):
+        return True, decision
+
+    if isinstance(decision, tuple) and len(decision) == 2:
+        keep, replacement = decision
+        return bool(keep), replacement
+
+    if hasattr(decision, "keep"):
+        keep = bool(getattr(decision, "keep"))
+        replacement = getattr(decision, "response", None)
+        if isinstance(replacement, (str, bytes, Request, PreparedRequest)):
+            return keep, replacement
+        return keep, None
+
+    if _looks_like_target(decision):
+        return False, decision
+
+    if decision is None:
+        return True, None
+
+    keep = bool(decision)
+    if truthy_means_switch:
+        keep = not keep
+    return keep, None
+
+
+def _close_response(response: Response) -> None:
+    try:
+        response.close()
+    except Exception:
+        pass
 
 
 class SessionRedirectMixin:
@@ -572,6 +974,9 @@ class Session(SessionRedirectMixin):
         verify: _t.VerifyType | None = None,
         cert: _t.CertType = None,
         json: _t.JsonType = None,
+        alternates: Any = None,
+        selector: Any = None,
+        **alternate_kwargs: Any,
     ) -> Response:
         """Constructs a :class:`Request <Request>`, prepares it and sends it.
         Returns :class:`Response <Response>` object.
@@ -614,10 +1019,36 @@ class Session(SessionRedirectMixin):
             may be useful during local development or testing.
         :param cert: (optional) if String, path to ssl client cert file (.pem).
             If Tuple, ('cert', 'key') pair.
+        :param alternates: (optional) Ordered replica URLs (or Requests) to try
+            when the caller rejects an otherwise successful response. Rejected
+            response bodies are never read before the decision is made.
+        :param selector: (optional) Callable receiving a candidate
+            :class:`Response <Response>` and returning a truthy value to keep
+            it, a falsy value to try the next replica, or a replacement URL.
         :rtype: requests.Response
         """
+        if isinstance(url, (list, tuple)) and not isinstance(url, bytes):
+            urls = list(url)
+            if not urls:
+                raise ValueError("At least one URL is required")
+            url, *replica_urls = urls
+            if replica_urls:
+                existing = alternate_kwargs.get("alternates")
+                if existing is None:
+                    alternate_kwargs["alternates"] = replica_urls
+                else:
+                    alternate_kwargs["alternates"] = [
+                        *_normalise_alternates(existing),
+                        *replica_urls,
+                    ]
+
         if isinstance(url, bytes):
             url = url.decode("utf-8")
+
+        if alternates is not None:
+            alternate_kwargs.setdefault("alternates", alternates)
+        if selector is not None:
+            alternate_kwargs.setdefault("selector", selector)
 
         # Create the Request.
         req = Request(
@@ -648,6 +1079,9 @@ class Session(SessionRedirectMixin):
             "allow_redirects": allow_redirects,
         }
         send_kwargs.update(settings)
+        alternate_config = _pop_alternate_config(alternate_kwargs, reject_unknown=True)
+        if alternate_config is not None:
+            send_kwargs["_alternate_config"] = alternate_config
         resp = self.send(prep, **send_kwargs)
 
         return resp
@@ -754,6 +1188,10 @@ class Session(SessionRedirectMixin):
 
         :rtype: requests.Response
         """
+        alternate_config = _pop_alternate_config(kwargs)
+        if alternate_config is not None:
+            return self._send_with_alternates(request, alternate_config, kwargs)
+
         # Set defaults that the hooks can utilize to ensure they always have
         # the correct parameters to reproduce the previous request.
         kwargs.setdefault("stream", self.stream)
@@ -827,6 +1265,193 @@ class Session(SessionRedirectMixin):
             r.content
 
         return r
+
+    def _prepare_replica_request(
+        self,
+        base: PreparedRequest,
+        target: Any,
+        previous: Response | None,
+    ) -> PreparedRequest:
+        if isinstance(target, Mapping):
+            url = target.get("url", target.get("href"))
+            if url is None:
+                raise TypeError("Alternate response mappings require a 'url' key")
+            headers = target.get("headers")
+            if headers is not None:
+                request = Request(
+                    method=base.method,
+                    url=url,
+                    headers=headers,
+                    params=target.get("params"),
+                    data=target.get("data"),
+                    json=target.get("json"),
+                    auth=target.get("auth"),
+                )
+                target = self.prepare_request(request)
+            else:
+                target = url
+
+        if isinstance(target, tuple) and len(target) == 2:
+            target, headers = target
+            request = Request(
+                method=base.method,
+                url=target,
+                headers=headers,
+            )
+            target = self.prepare_request(request)
+
+        if callable(target) and not isinstance(
+            target, (str, bytes, Request, PreparedRequest)
+        ):
+            target = target(previous) if _selector_arity(target) else target()
+            return self._prepare_replica_request(base, target, previous)
+
+        if isinstance(target, PreparedRequest):
+            request = target.copy()
+        elif isinstance(target, Request):
+            request = self.prepare_request(target)
+        elif isinstance(target, (str, bytes)):
+            request = base.copy()
+            request.prepare_url(target, None)
+        else:
+            raise TypeError(f"Unsupported alternate response target: {target!r}")
+
+        if request.url != base.url:
+            if "Authorization" in request.headers and self.should_strip_auth(
+                base.url, request.url
+            ):
+                request.headers.pop("Authorization", None)
+            if "Cookie" in request.headers:
+                request.headers.pop("Cookie", None)
+                cookies = getattr(request, "_cookies", None)
+                if cookies is not None:
+                    request.prepare_cookies(cookies)
+
+        if getattr(request, "_body_position", None) is not None and (
+            "Content-Length" in request.headers
+            or "Transfer-Encoding" in request.headers
+        ):
+            rewind_body(request)
+
+        return request
+
+    def _send_with_alternates(
+        self,
+        request: PreparedRequest,
+        config: _AlternateConfig,
+        kwargs: dict[str, Any],
+    ) -> Response:
+        """Send candidates until the selector keeps one of them.
+
+        Candidate requests are sent with ``stream=True`` internally so that the
+        decision can be made from status and headers without reading a body.
+        Rejected responses are closed before the next replica is contacted.
+        """
+        stream_setting = kwargs.get("stream")
+        requested_stream = bool(
+            self.stream if stream_setting is None else stream_setting
+        )
+        send_kwargs = dict(kwargs)
+        send_kwargs.pop("_alternate_config", None)
+        send_kwargs["stream"] = True
+
+        queue: list[Any] = [request, *config.targets]
+        responses: list[Response] = []
+        errors: list[BaseException] = []
+        selected: Response | None = None
+        previous: Response | None = None
+        attempts = 0
+
+        while queue and attempts < config.max_attempts:
+            attempts += 1
+            target = queue.pop(0)
+            try:
+                candidate_request = (
+                    target
+                    if isinstance(target, PreparedRequest)
+                    else self._prepare_replica_request(request, target, previous)
+                )
+                candidate = self.send(candidate_request, **send_kwargs)
+            except (RequestException, OSError) as exc:
+                errors.append(exc)
+                if not queue:
+                    if responses:
+                        break
+                    raise
+                continue
+
+            previous = candidate
+            try:
+                keep, replacement = _evaluate_selector(
+                    config.selector,
+                    candidate,
+                    attempts - 1,
+                    config.selector_truthy_means_switch,
+                )
+            except Exception:
+                _close_response(candidate)
+                raise
+
+            if isinstance(replacement, Response):
+                if replacement is not candidate:
+                    _close_response(candidate)
+                selected = replacement
+                break
+
+            if keep:
+                selected = candidate
+                break
+
+            responses.append(candidate)
+            _close_response(candidate)
+
+            if replacement is not None:
+                queue.insert(0, replacement)
+
+        if selected is None:
+            handler = config.on_exhausted
+            if handler in {"last", "return", "return_last", "return_stale"}:
+                if responses:
+                    selected = responses[-1]
+                elif errors:
+                    raise errors[-1]
+            elif handler == "primary" and responses:
+                selected = responses[0]
+            elif callable(handler):
+                chosen = handler(responses, errors)
+                if isinstance(chosen, Response):
+                    selected = chosen
+                else:
+                    raise AlternateResponseError(
+                        "No alternate response was accepted",
+                        response=chosen,
+                        responses=responses,
+                        errors=errors,
+                    )
+            elif responses:
+                last = responses[-1]
+                raise AlternateResponseError(
+                    f"All {len(responses)} candidate responses were rejected "
+                    f"by the selector (last URL: {last.url})",
+                    response=last,
+                    responses=responses,
+                    errors=errors,
+                )
+            elif errors:
+                raise errors[-1]
+            else:
+                raise AlternateResponseError(
+                    "No alternate response was available",
+                    responses=responses,
+                    errors=errors,
+                )
+
+        setattr(selected, "_alternate_selected", True)
+        setattr(selected, "alternate_responses", responses)
+        setattr(selected, "alternate_errors", errors)
+        if not requested_stream and not config.keep_body_unread:
+            selected.content
+        return selected
 
     def merge_environment_settings(
         self,

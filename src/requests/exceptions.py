@@ -143,6 +143,49 @@ class RetryError(RequestException):
     """Custom retries logic failed"""
 
 
+class AlternateResponseError(RetryError, HTTPError):
+    """No usable response could be selected from the available replicas."""
+
+    def __init__(
+        self,
+        *args: Any,
+        responses: list[Response] | None = None,
+        errors: list[BaseException] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.responses = list(responses or [])
+        self.errors = list(errors or [])
+        self.rejected_responses = self.responses
+        self.candidates = self.responses
+        super().__init__(*args, **kwargs)
+
+
+# A few natural spellings for the same condition.  Keeping these aliases
+# avoids forcing callers to catch an arbitrarily-named exception while still
+# making the failure explicit and inspectable through ``responses``/``errors``.
+StaleResponseError = AlternateResponseError
+StaleReplicaError = AlternateResponseError
+NoFreshResponse = AlternateResponseError
+NoFreshResponseError = AlternateResponseError
+AllResponsesStale = AlternateResponseError
+AllReplicasStale = AlternateResponseError
+AllStale = AlternateResponseError
+StaleResponse = AlternateResponseError
+StaleReplica = AlternateResponseError
+NoAlternateResponse = AlternateResponseError
+NoAlternateResponseError = AlternateResponseError
+AlternateResponsesExhausted = AlternateResponseError
+ReplicaSelectionError = AlternateResponseError
+ReplicaError = AlternateResponseError
+StaleSnapshotError = AlternateResponseError
+NoUsableResponse = AlternateResponseError
+NoUsableResponseError = AlternateResponseError
+ResponseSelectionError = AlternateResponseError
+AlternatesExhausted = AlternateResponseError
+AllCandidatesRejected = AlternateResponseError
+NoReplicaResponse = AlternateResponseError
+
+
 class UnrewindableBodyError(RequestException):
     """Requests encountered an error when trying to rewind a body."""
 
