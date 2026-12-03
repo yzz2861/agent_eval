@@ -1,9 +1,11 @@
 import copy
+import contextvars
 import datetime
 import inspect
 import itertools
 import logging
 import re
+import threading
 import time
 import traceback
 import uuid
@@ -48,6 +50,13 @@ from huey.utils import utcnow
 
 logger = logging.getLogger('huey')
 _sentinel = object()
+
+# The composite cancellation scope active for the task currently executing in
+# this context. Running tasks use it to hand the same cancellation state to
+# subtasks they enqueue while they run.
+_active_cancel_id = contextvars.ContextVar('huey_active_cancel_id', default=None)
+_current_huey = contextvars.ContextVar('huey_current_huey', default=None)
+_current_task = contextvars.ContextVar('huey_current_task', default=None)
 
 
 class Huey(object):
@@ -126,6 +135,8 @@ class Huey(object):
         self._signal = S.Signal()
         self._tasks_in_flight = set()
         self._timeout_handler = None  # This is consumer-specific.
+        self._cancel_scopes = {}
+        self._cancel_lock = threading.RLock()
 
     def get_task_wrapper_class(self):
         return TaskWrapper
@@ -307,6 +318,11 @@ class Huey(object):
         elif isinstance(task, chord):
             return self._enqueue_chord(task)
 
+        # Tasks created and enqueued from within a running task inherit the
+        # composite cancellation scope of the task that spawned them, so a
+        # chain-wide cancel is visible to dynamically-added subtasks too.
+        self._adopt_cancel_scope(task)
+
         # Resolve the expiration time when the task is enqueued.
         if task.expires:
             task.resolve_expires(self.utc)
@@ -327,13 +343,18 @@ class Huey(object):
     def _enqueue_chord(self, chord_obj):
         cid = str(uuid.uuid4())
         size = len(chord_obj.tasks)
+        cancel_id = (getattr(chord_obj, 'cancel_id', None) or
+                     _active_cancel_id.get(None))
+        if cancel_id:
+            chord_obj.cancel_id = cancel_id
+            self._stamp_cancel_tree(chord_obj, cancel_id)
         results = []
         for i, task in enumerate(chord_obj.tasks):
             if isinstance(task, group):
                 raise ValueError('cannot use `group` as a chord member - '
                                  'use .then() to convert to a `chord` first.')
 
-            config = ChordConfig(cid, size, i, chord_obj.callback)
+            config = ChordConfig(cid, size, i, chord_obj.callback, cancel_id)
             results.append(self._enqueue_chord_member(task, config))
 
         if not size:
@@ -355,6 +376,8 @@ class Huey(object):
         while tail.on_complete is not None:
             tail = tail.on_complete
         tail.chord_config = config
+        if getattr(config, 'cancel_id', None):
+            self._stamp_cancel_tree(head, config.cancel_id)
 
         if isinstance(task, chord):
             self._enqueue_chord(task)
@@ -418,7 +441,21 @@ class Huey(object):
             self.add_schedule(task)
         elif self.is_revoked(task, timestamp, False):
             logger.warning('Task %s was revoked, not executing', task)
+            chain_cid = self._cancel_id_for_task(task)
+            if chain_cid and self.is_chain_cancelled(chain_cid, timestamp):
+                self._record_chain_member(
+                    task, 'skipped', cid=chain_cid,
+                    reason='chain-cancelled-before-execution')
+                self._emit(S.SIGNAL_CHAIN_CANCELLED, task, chain_cid)
             self._emit(S.SIGNAL_REVOKED, task)
+            self._abort_chord_member(task, SKIPPED)
+        elif self._chain_scope_cancelled(task, timestamp):
+            logger.warning('Task %s is part of cancelled chain %s; not '
+                           'executing', task, task.cancel_id)
+            self._record_chain_member(
+                task, 'skipped', reason='chain-cancelled-before-execution')
+            self._emit(S.SIGNAL_REVOKED, task)
+            self._emit(S.SIGNAL_CHAIN_CANCELLED, task, task.cancel_id)
             self._abort_chord_member(task, SKIPPED)
         elif task.expires_resolved and task.expires_resolved < timestamp:
             logger.info('Task %s expired, not executing.', task)
@@ -430,11 +467,23 @@ class Huey(object):
             return self._execute(task, timestamp)
 
     def _execute(self, task, timestamp):
+        huey_token = _current_huey.set(self)
+        scope_token = _active_cancel_id.set(task.cancel_id)
+        task_token = _current_task.set(task)
+        try:
+            return self._execute_task(task, timestamp)
+        finally:
+            _current_task.reset(task_token)
+            _active_cancel_id.reset(scope_token)
+            _current_huey.reset(huey_token)
+
+    def _execute_task(self, task, timestamp):
         if self._pre_execute:
             try:
                 self._run_pre_execute(task)
-            except CancelExecution:
+            except CancelExecution as exc:
                 self._emit(S.SIGNAL_CANCELED, task)
+                self._record_chain_cancel_exception(task, exc)
                 self._abort_chord_member(task, SKIPPED)
                 return
 
@@ -491,6 +540,7 @@ class Huey(object):
                 msg = '(aborted, will not be retried)'
             logger.warning('Task %s raised CancelExecution %s.', task.id, msg)
             self._emit(S.SIGNAL_CANCELED, task)
+            self._record_chain_cancel_exception(task, exc)
             exception = exc
         except KeyboardInterrupt:
             logger.warning('Received exit signal, %s did not finish.', task.id)
@@ -514,9 +564,12 @@ class Huey(object):
                 self.put_result(task.id, task_value)
             self._run_post_execute(task, task_value, exception)
             self._emit(S.SIGNAL_COMPLETE, task)
+            if getattr(task, 'cancel_id', None):
+                self._record_chain_member(task, 'completed')
             if task.on_complete:
                 task.on_complete.extend_data(task_value)
-                self.enqueue(task.on_complete)
+                if self._chain_continuation_allowed(task, task.on_complete):
+                    self.enqueue(task.on_complete)
             if task.chord_config is not None:
                 self._check_chord(task.chord_config, task_value)
         else:
@@ -566,6 +619,19 @@ class Huey(object):
                 self.delete(key)
 
             callback = cc.callback
+            cancel_id = getattr(cc, 'cancel_id', None) or \
+                getattr(callback, 'cancel_id', None)
+            if cancel_id and self.is_chain_cancelled(cancel_id):
+                # The composite cancellation won before the chord converged.
+                # Do not start the downstream (packaging) callback; record it
+                # as cancelled so the chain report can say where it stopped.
+                self._mark_chain_tree_cancelled(
+                    callback, cancel_id,
+                    reason='chain-cancelled-before-chord-callback')
+                self._emit(S.SIGNAL_REVOKED, callback)
+                self._emit(S.SIGNAL_CHAIN_CANCELLED, callback, cancel_id)
+                return
+
             callback.extend_data((results,))
             self.enqueue(callback)
 
@@ -648,6 +714,302 @@ class Huey(object):
 
     def restore_by_id(self, id):
         return self.restore(Task(id=id))
+
+    # ------------------------------------------------------------------
+    # Composite (chain-wide) cancellation
+    # ------------------------------------------------------------------
+
+    def chain_cancellation(self, cid=None, name=None, reason=None):
+        """
+        Return a :class:`ChainCancellation` handle for a logical chain /
+        export job identified by ``cid`` (default: a fresh id). The handle
+        is the composite revocation entry point: it tracks every task in
+        the chain and persists one cancellation marker that pending tasks,
+        retries and newly-spawned subtasks all observe.
+        """
+        if cid is None:
+            cid = 'chain-%s' % uuid.uuid4().hex
+        scope = self._cancel_scopes.get(cid)
+        if scope is None:
+            scope = ChainCancellation(self, cid, name=name or cid,
+                                      reason=reason)
+            self._cancel_scopes[cid] = scope
+        else:
+            if name is not None:
+                scope.name = name
+            if reason is not None:
+                scope.reason = reason
+        return scope
+
+    cancel_scope = chain_cancellation
+    cancel_token = chain_cancellation
+    revocation_chain = chain_cancellation
+
+    def revoke_chain(self, chain=None, cid=None, reason=None,
+                     revoke_until=None, revoke_once=False, name=None):
+        """
+        Composite revocation entry point. Cancel an entire task chain /
+        export job instead of a single Huey task id, which cannot reach the
+        downstream packaging task or subtasks added later.
+
+        ``chain`` may be a :class:`ChainCancellation`, a cancellation id
+        string, a :class:`Task`, :class:`Result`, :class:`ResultGroup`,
+        :class:`group` or :class:`chord`, a :class:`TaskWrapper`, or an
+        iterable of task ids / tasks. Known graph nodes are stamped with
+        the shared cancellation id and each known task id also receives a
+        legacy revocation marker so tasks already queued are caught at
+        once. A durable chain marker is then written; retries and subtasks
+        spawned afterwards inherit the scope and see the cancelled state at
+        the execution entry point and at explicit checkpoints.
+
+        Returns the :class:`ChainCancellation` handle; ``scope.status()``
+        reports where every member stopped.
+        """
+        if (isinstance(chain, (list, tuple, set, frozenset)) and chain and
+                all(isinstance(item, str) for item in chain)):
+            # A plain collection of task ids fans the revocation out to tasks.
+            chain = [Task(id=item) for item in chain]
+
+        scope = self._resolve_cancel_scope(chain, cid, name, reason)
+        cid = scope.cid
+
+        nodes = list(self._iter_chain_tasks(chain)) if chain is not None else []
+        task_nodes = [node for node in nodes if isinstance(node, Task)]
+        class_nodes = [node for node in nodes
+                       if isinstance(node, TaskWrapper) or inspect.isclass(node)]
+
+        with self._cancel_lock:
+            for node in task_nodes:
+                if not node.cancel_id:
+                    node.cancel_id = cid
+                scope.track(node, state='pending')
+                self.put(self._cancel_member_key(node.id), cid)
+                self.revoke(node, revoke_until=revoke_until,
+                            revoke_once=revoke_once)
+            for node in class_nodes:
+                self.revoke_all(node, revoke_until=revoke_until,
+                                 revoke_once=revoke_once)
+            scope.cancel(reason=reason, revoke_until=revoke_until)
+
+        return scope
+
+    cancel_chain = revoke_chain
+    revoke_pipeline = revoke_chain
+
+    def restore_chain(self, chain=None, cid=None):
+        """Clear a composite cancellation and its per-task revocation
+        markers. Returns the scope handle, or ``None`` if no scope exists."""
+        scope = self._resolve_cancel_scope(chain, cid, create=False)
+        if scope is None:
+            return None
+        with self._cancel_lock:
+            status = scope.status()
+            for member in status.get('members', {}).values():
+                member_id = member.get('id')
+                if member_id:
+                    self.restore(Task(id=member_id))
+                    self.delete(self._cancel_member_key(member_id))
+            scope.restore()
+        return scope
+
+    def _cancel_member_key(self, task_id):
+        return 'cancel-member:%s' % task_id
+
+    def _cancel_id_for_task(self, task):
+        cid = getattr(task, 'cancel_id', None)
+        if cid:
+            return cid
+        linked = self.get(self._cancel_member_key(task.id), peek=True)
+        return linked if isinstance(linked, str) else None
+
+    unrevoke_chain = restore_chain
+
+    def _resolve_cancel_scope(self, chain, cid, name=None, reason=None,
+                              create=True):
+        if isinstance(chain, ChainCancellation):
+            return chain
+        if isinstance(chain, str):
+            cid = chain
+        if cid is None and chain is not None:
+            for node in self._iter_chain_tasks(chain):
+                if isinstance(node, Task) and node.cancel_id:
+                    cid = node.cancel_id
+                    break
+        if cid is None:
+            cid = 'chain-%s' % uuid.uuid4().hex
+        if not create and cid not in self._cancel_scopes:
+            return ChainCancellation(self, cid, name=name or cid, reason=reason)
+        return self.chain_cancellation(cid, name=name, reason=reason)
+
+    def is_chain_cancelled(self, cid, timestamp=None):
+        """Return whether the composite scope ``cid`` currently has an
+        active cancellation marker."""
+        if not cid:
+            return False
+        return ChainCancellation(self, cid).is_cancelled(timestamp)
+
+    chain_is_cancelled = is_chain_cancelled
+
+    def chain_status(self, cid):
+        """Return the persisted member status report for scope ``cid``."""
+        return ChainCancellation(self, cid).status()
+
+    def check_cancelled(self, task=None, checkpoint=None, scope=None,
+                        **detail):
+        """
+        Cooperative cancellation point for use inside a task body. When the
+        task's composite chain has been revoked, records the stop at
+        ``checkpoint`` (with optional ``detail``) and raises a non-retrying
+        :class:`CancelExecution`. Returns ``False`` when the chain is still
+        active and the task should keep running.
+        """
+        cid = None
+        if scope is not None:
+            cid = getattr(scope, 'cid', None)
+        elif isinstance(task, Task):
+            cid = task.cancel_id or self._cancel_id_for_task(task)
+        if cid is None:
+            cid = _active_cancel_id.get(None)
+        if not cid or not self.is_chain_cancelled(cid):
+            return False
+
+        if task is None:
+            task = _current_task.get(None)
+        message = detail.pop('message', None)
+        if message is None:
+            message = 'Chain %s cancelled' % cid
+            if checkpoint:
+                message += ' at checkpoint %s' % checkpoint
+
+        exc = CancelExecution(message, retry=False)
+        exc.chain_cancelled = True
+        exc.cancel_id = cid
+        exc.checkpoint = checkpoint
+        exc.cancel_detail = detail
+        raise exc
+
+    def _chain_scope_cancelled(self, task, timestamp=None):
+        return bool(getattr(task, 'cancel_id', None)) and \
+            self.is_chain_cancelled(task.cancel_id, timestamp)
+
+    def _adopt_cancel_scope(self, task):
+        # A task enqueued without an explicit scope inherits the scope of
+        # the task currently executing (covers subtasks added at runtime).
+        if not isinstance(task, Task):
+            return task
+        cid = task.cancel_id or _active_cancel_id.get(None)
+        if not cid:
+            return task
+        task.cancel_id = cid
+        node = task.on_complete
+        while isinstance(node, Task):
+            if not node.cancel_id:
+                node.cancel_id = cid
+            node = node.on_complete
+        return task
+
+    def _stamp_cancel_tree(self, obj, cid):
+        for node in self._iter_chain_tasks(obj):
+            if isinstance(node, Task) and not node.cancel_id:
+                node.cancel_id = cid
+        return obj
+
+    def _chain_continuation_allowed(self, parent, child):
+        cid = (getattr(parent, 'cancel_id', None) or
+               getattr(child, 'cancel_id', None) or
+               _active_cancel_id.get(None))
+        if not cid:
+            return True
+        if isinstance(child, Task) and not child.cancel_id:
+            child.cancel_id = cid
+        if self.is_chain_cancelled(cid):
+            self._mark_chain_tree_cancelled(
+                child, cid, reason='chain-cancelled-before-continuation')
+            self._emit(S.SIGNAL_REVOKED, child)
+            self._emit(S.SIGNAL_CHAIN_CANCELLED, child, cid)
+            return False
+        return True
+
+    def _mark_chain_tree_cancelled(self, task, cid, reason):
+        node = task
+        while isinstance(node, Task):
+            if not node.cancel_id:
+                node.cancel_id = cid
+            self._record_chain_member(node, 'cancelled', reason=reason)
+            node = node.on_complete
+
+    def _record_chain_member(self, task, state, cid=None, **fields):
+        cid = cid or getattr(task, 'cancel_id', None) or \
+            self._cancel_id_for_task(task)
+        if not cid:
+            return None
+        return ChainCancellation(self, cid).record(task, state, **fields)
+
+    def _record_chain_cancel_exception(self, task, exc):
+        if exc is None or not getattr(exc, 'chain_cancelled', False):
+            return
+        cid = getattr(task, 'cancel_id', None) or self._cancel_id_for_task(task)
+        if not cid:
+            return
+        detail = getattr(exc, 'cancel_detail', None) or {}
+        self._record_chain_member(
+            task, 'stopped', cid=cid, stage=getattr(exc, 'checkpoint', None),
+            message=str(exc), **detail)
+
+    def _iter_chain_tasks(self, obj, seen=None):
+        """Yield every task-like node reachable from a chain entry point.
+        Walks linear ``on_complete``/``on_error`` links as well as
+        ``group``/``chord`` members and chord callbacks.
+        """
+        if seen is None:
+            seen = set()
+        if obj is None:
+            return
+        if isinstance(obj, ChainCancellation):
+            obj = getattr(obj, 'root', None)
+            if obj is None:
+                return
+        if isinstance(obj, Result):
+            yield from self._iter_chain_tasks(obj.task, seen)
+            return
+        if isinstance(obj, ResultGroup):
+            for result in obj._results:
+                yield from self._iter_chain_tasks(result, seen)
+            return
+        if isinstance(obj, ChordResult):
+            yield from self._iter_chain_tasks(obj.results, seen)
+            if obj.callback is not None:
+                yield from self._iter_chain_tasks(obj.callback, seen)
+            if obj.pipeline_results is not None:
+                yield from self._iter_chain_tasks(obj.pipeline_results, seen)
+            return
+        if isinstance(obj, group):
+            for member in obj.tasks:
+                yield from self._iter_chain_tasks(member, seen)
+            return
+        if isinstance(obj, chord):
+            for member in obj.tasks:
+                yield from self._iter_chain_tasks(member, seen)
+            yield from self._iter_chain_tasks(obj.callback, seen)
+            return
+        if isinstance(obj, (TaskWrapper, type)):
+            yield obj
+            return
+        if isinstance(obj, Task):
+            if obj.id in seen:
+                return
+            seen.add(obj.id)
+            yield obj
+            yield from self._iter_chain_tasks(obj.on_complete, seen)
+            yield from self._iter_chain_tasks(obj.on_error, seen)
+            chord_config = getattr(obj, 'chord_config', None)
+            if chord_config is not None:
+                yield from self._iter_chain_tasks(
+                    getattr(chord_config, 'callback', None), seen)
+            return
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            for item in obj:
+                yield from self._iter_chain_tasks(item, seen)
 
     def _check_revoked(self, data, timestamp=None, peek=True):
         """
@@ -803,7 +1165,8 @@ class Task(object):
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
                  on_complete=None, on_error=None, expires_resolved=None,
-                 timeout=None, chord_config=None, retry_backoff=None):
+                 timeout=None, chord_config=None, retry_backoff=None,
+                 cancel_id=None):
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
@@ -825,6 +1188,10 @@ class Task(object):
 
         self.on_complete = on_complete
         self.on_error = on_error
+        # Composite chain-cancellation scope this task belongs to. ``None``
+        # means the task is only governed by the legacy per-id/per-class
+        # revocation mechanism.
+        self.cancel_id = cancel_id
 
     @property
     def data(self):
@@ -877,6 +1244,20 @@ class Task(object):
     def check_timeout(self):
         if self.is_timed_out:
             raise TaskTimeout('timeout %ss' % self.timeout)
+
+    def check_cancelled(self, checkpoint=None, **detail):
+        """
+        Cooperative cancellation point. When the composite chain this task
+        belongs to has been revoked, records the stop at ``checkpoint`` and
+        raises :class:`CancelExecution` (non-retrying). Returns ``False`` when
+        the chain is still active so the task can continue.
+        """
+        huey = _current_huey.get(None)
+        if huey is None:
+            raise ConfigurationError(
+                'Task.check_cancelled() must be called while Huey is '
+                'executing the task.')
+        return huey.check_cancelled(self, checkpoint=checkpoint, **detail)
 
     def extend_data(self, data):
         if data is None or data == ():
@@ -1057,7 +1438,8 @@ class TaskWrapper(object):
                                retry_backoff=kwargs.pop('retry_backoff', None),
                                priority=kwargs.pop('priority', None),
                                expires=kwargs.pop('expires', None),
-                               timeout=kwargs.pop('timeout', None))
+                               timeout=kwargs.pop('timeout', None),
+                               cancel_id=kwargs.pop('cancel_id', None))
 
 
 class TaskLock(object):
@@ -1298,7 +1680,8 @@ class Result(object):
             timeout=self.task.timeout,
             chord_config=self.task.chord_config,
             on_complete=on_complete,
-            on_error=on_error)
+            on_error=on_error,
+            cancel_id=self.task.cancel_id)
         return self.huey.enqueue(task)
 
     def reset(self):
@@ -1345,6 +1728,217 @@ class ChordResult(object):
 
     def reset(self):
         self.callback.reset()
+
+
+class ChainCancellation(object):
+    """
+    Handle for a composite, chain-wide revocation of an export job or task
+    chain.
+
+    A scope is identified by a stable ``cid`` (often the application's export
+    job id). Cancelling the scope writes one durable marker in the storage
+    backend. Every task carrying ``cancel_id == cid`` -- tasks waiting in the
+    queue or schedule, retries requeued with the same identity, and subtasks
+    spawned while the chain runs -- observes the marker at Huey's execution
+    entry point or at an explicit :meth:`checkpoint`.
+
+    Tasks that are already running are never killed mid-flight; they exit
+    cooperatively by calling :meth:`checkpoint` (or
+    :meth:`huey.Huey.check_cancelled`) at a safe point and raising
+    :class:`CancelExecution`. Member outcomes are recorded in a status
+    document, so ``status()`` / :meth:`describe` report exactly where each
+    subtask stopped.
+    """
+
+    MARKER_PREFIX = 'cancel:'
+    STATUS_SUFFIX = ':status'
+    TERMINAL_STATES = ('stopped', 'skipped', 'cancelled', 'completed',
+                       'failed')
+
+    def __init__(self, huey, cid, name=None, reason=None):
+        self.huey = huey
+        self.cid = cid
+        self.name = name or cid
+        self.reason = reason
+        self._token = None
+        self.root = None
+
+    @property
+    def marker_key(self):
+        return '%s%s' % (self.MARKER_PREFIX, self.cid)
+
+    @property
+    def status_key(self):
+        return '%s%s%s' % (self.MARKER_PREFIX, self.cid, self.STATUS_SUFFIX)
+
+    def _timestamp(self):
+        return self.huey._get_timestamp()
+
+    def cancel(self, reason=None, revoke_until=None):
+        """Activate the composite cancellation marker."""
+        reason = reason or self.reason
+        if revoke_until is not None:
+            revoke_until = normalize_time(revoke_until, utc=self.huey.utc)
+        payload = {
+            'cid': self.cid,
+            'name': self.name,
+            'reason': reason,
+            'cancelled_at': self._timestamp(),
+            'revoke_until': revoke_until,
+        }
+        self.huey.put(self.marker_key, payload)
+        with self.huey._cancel_lock:
+            status = self.status()
+            status.setdefault('cid', self.cid)
+            status['name'] = self.name
+            status['state'] = 'cancelled'
+            status['reason'] = reason
+            status['cancelled_at'] = payload['cancelled_at']
+            self._write_status(status)
+        return self
+
+    def restore(self):
+        """Clear the cancellation marker; recorded member history is kept."""
+        self.huey.delete(self.marker_key)
+        with self.huey._cancel_lock:
+            status = self.status()
+            status['state'] = 'restored'
+            status['restored_at'] = self._timestamp()
+            self._write_status(status)
+        return self
+
+    def is_cancelled(self, timestamp=None):
+        """Return whether the marker is active; honors revoke_until."""
+        data = self.huey.get_raw(self.marker_key, peek=True)
+        if data is EmptyData:
+            return False
+        payload = self.huey.serializer.deserialize(data)
+        if isinstance(payload, dict):
+            until = payload.get('revoke_until')
+            if until is not None:
+                if timestamp is None:
+                    timestamp = self._timestamp()
+                if until <= timestamp:
+                    return False
+        return True
+
+    def marker(self):
+        data = self.huey.get_raw(self.marker_key, peek=True)
+        if data is EmptyData:
+            return None
+        return self.huey.serializer.deserialize(data)
+
+    def status(self):
+        """Return the persisted member report (dict with ``members``)."""
+        data = self.huey.get_raw(self.status_key, peek=True)
+        if data is EmptyData:
+            return {'cid': self.cid, 'name': self.name,
+                    'state': 'active', 'members': {}}
+        status = self.huey.serializer.deserialize(data)
+        if not isinstance(status, dict):
+            return {'cid': self.cid, 'name': self.name,
+                    'state': 'active', 'members': {}}
+        status.setdefault('members', {})
+        return status
+
+    def _write_status(self, status):
+        self.huey.put(self.status_key, status)
+
+    def track(self, task, state='pending', **fields):
+        """Upsert a member task's state in the status report."""
+        member_id = task.id if isinstance(task, Task) else str(task)
+        with self.huey._cancel_lock:
+            status = self.status()
+            members = status.setdefault('members', {})
+            member = members.get(member_id) or {'id': member_id}
+            if isinstance(task, Task):
+                member.setdefault('name', type(task).__name__)
+            member['id'] = member_id
+            existing_state = member.get('state')
+            if state and not (state == 'pending' and
+                    existing_state in ChainCancellation.TERMINAL_STATES):
+                member['state'] = state
+            member['updated_at'] = self._timestamp()
+            for key, value in fields.items():
+                if value is not None:
+                    member[key] = value
+            members[member_id] = member
+            self._write_status(status)
+        return member
+
+    def record(self, task, state, **fields):
+        return self.track(task, state=state, **fields)
+
+    def member(self, task_id):
+        return self.status().get('members', {}).get(str(task_id))
+
+    def members(self):
+        return list(self.status().get('members', {}).values())
+
+    def __getitem__(self, key):
+        return self.status()[key]
+
+    def get(self, key, default=None):
+        return self.status().get(key, default)
+
+    def checkpoint(self, checkpoint=None, **detail):
+        """Explicit cooperative exit point inside a running task."""
+        return self.huey.check_cancelled(scope=self, checkpoint=checkpoint,
+                                          **detail)
+
+    def raise_if_cancelled(self, checkpoint=None, **detail):
+        return self.checkpoint(checkpoint, **detail)
+
+    def bind(self, chain):
+        """Stamp a task/chain graph with this scope and track its tasks."""
+        self.root = chain
+        self.huey._stamp_cancel_tree(chain, self.cid)
+        for node in self.huey._iter_chain_tasks(chain):
+            if isinstance(node, Task):
+                self.track(node, state='pending')
+        return chain
+
+    def describe(self):
+        """Human-readable summary of where every member stopped."""
+        return format_chain_cancellation_report(self.status())
+
+    def __enter__(self):
+        self._token = _active_cancel_id.set(self.cid)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._token is not None:
+            _active_cancel_id.reset(self._token)
+            self._token = None
+
+    def __repr__(self):
+        return '<ChainCancellation: %s state=%s>' % (
+            self.cid, self.status().get('state'))
+
+
+def format_chain_cancellation_report(status):
+    """Render a :class:`ChainCancellation` status document as text."""
+    lines = ['Chain cancellation %s (%s) state=%s' % (
+        status.get('cid'), status.get('name') or status.get('cid'),
+        status.get('state', 'active'))]
+    members = status.get('members', {})
+    if not members:
+        lines.append('  no tracked members')
+    for member in members.values():
+        where = (member.get('stage') or member.get('checkpoint') or
+                 member.get('reason') or 'not reported')
+        lines.append('  - %s (%s): %s at %s' % (
+            member.get('name', 'task'), member.get('id'),
+            member.get('state', 'unknown'), where))
+    return '\n'.join(lines)
+
+
+# Descriptive aliases for the composite revocation entry point.
+CancelGroup = ChainCancellation
+RevocationChain = ChainCancellation
+ChainRevocation = ChainCancellation
+CancelToken = ChainCancellation
+CancelScope = ChainCancellation
 
 
 dash_re = re.compile(r'(\d+)-(\d+)(?:/(\d+))?')

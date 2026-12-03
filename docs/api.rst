@@ -864,6 +864,47 @@ Huey object
 
             For task functions, use :py:meth:`TaskWrapper.is_revoked`.
 
+    .. py:method:: chain_cancellation(cid=None, name=None, reason=None)
+
+        Return (and cache) a ChainCancellation handle for a logical chain /
+        export job identified by cid (default: a fresh id).
+
+    .. py:method:: revoke_chain(chain=None, cid=None, reason=None, revoke_until=None, revoke_once=False, name=None)
+
+        Composite revocation entry point that cancels an entire task chain
+        rather than a single task id. chain may be a ChainCancellation, a scope
+        id string, a Task, Result or ResultGroup, a group or chord, a task
+        wrapper, or an iterable of task ids. Known graph nodes are stamped
+        with the shared cancellation id and each known task id also receives a
+        legacy revocation marker; a durable chain marker is then written so
+        pending tasks, retries and newly-spawned subtasks all observe the
+        cancelled state. Returns the ChainCancellation handle, whose
+        status() reports where every member stopped. Aliases: cancel_chain and
+        revoke_pipeline.
+
+    .. py:method:: restore_chain(chain=None, cid=None)
+
+        Clear a chain cancellation marker and the per-task revocation markers
+        recorded for its members. Returns the scope handle or None. Alias:
+        unrevoke_chain.
+
+    .. py:method:: is_chain_cancelled(cid, timestamp=None)
+
+        Return whether the composite scope cid currently has an active
+        cancellation marker. Alias: chain_is_cancelled.
+
+    .. py:method:: chain_status(cid)
+
+        Return the persisted member status report dict for scope cid.
+
+    .. py:method:: check_cancelled(task=None, checkpoint=None, scope=None, **detail)
+
+        Cooperative cancellation point for use inside a task body. When the
+        task's chain scope is cancelled, records the stop at checkpoint (with
+        optional detail) and raises a non-retrying CancelExecution annotated
+        with the scope id and checkpoint. Returns False when the chain is
+        still active.
+
     .. py:method:: result(id, blocking=False, timeout=None, backoff=1.15, max_delay=1.0, revoke_on_timeout=False, preserve=False)
 
         :param id: the task's unique identifier.
@@ -1393,7 +1434,7 @@ Huey object
 
 
 
-.. py:class:: Task(args=None, kwargs=None, id=None, eta=None, retries=None, retry_delay=None, priority=None, expires=None, on_complete=None, on_error=None, expires_resolved=None, timeout=None, chord_config=None, retry_backoff=None)
+.. py:class:: Task(args=None, kwargs=None, id=None, eta=None, retries=None, retry_delay=None, priority=None, expires=None, on_complete=None, on_error=None, expires_resolved=None, timeout=None, chord_config=None, retry_backoff=None, cancel_id=None)
 
     :param tuple args: arguments for the function call.
     :param dict kwargs: keyword arguments for the function call.
@@ -1924,6 +1965,61 @@ Huey object
 
         Reset the callback result and allow re-fetching a new result for the
         given task (i.e. after a task error and subsequent retry).
+
+Chain cancellation
+------------------
+
+.. py:class:: ChainCancellation(huey, cid, name=None, reason=None)
+
+    Handle for a composite, chain-wide revocation of an export job or task
+    chain. Returned by Huey.chain_cancellation and Huey.revoke_chain; state
+    is persisted in the storage backend so the cancellation is visible to
+    consumer processes and to retries and subtasks. The class is also
+    available under the aliases CancelToken, CancelScope, RevocationChain and
+    ChainRevocation.
+
+    .. py:attribute:: cid
+
+        Stable scope identifier, often the application's export job id.
+
+    .. py:method:: cancel(reason=None, revoke_until=None)
+
+        Activate the durable cancellation marker and mark the scope cancelled.
+
+    .. py:method:: restore()
+
+        Clear the cancellation marker; recorded member history is retained.
+
+    .. py:method:: is_cancelled(timestamp=None)
+
+        Return whether the marker is active (honours revoke_until).
+
+    .. py:method:: status()
+
+        Return the member status report dict. Member records are keyed by task
+        id in the members mapping and carry states such as pending, skipped,
+        stopped, completed and cancelled, plus stage/reason/detail fields.
+
+    .. py:method:: members()
+
+        Return the list of tracked member status dicts.
+
+    .. py:method:: describe()
+
+        Return a human-readable summary of where each member stopped.
+
+    .. py:method:: checkpoint(checkpoint=None, **detail)
+
+        Explicit cooperative exit point inside a running task; delegates to
+        Huey.check_cancelled and raises CancelExecution when the scope is
+        cancelled. Alias: raise_if_cancelled.
+
+    .. py:method:: bind(chain)
+
+        Stamp every task node in a Task / Result / group / chord graph with
+        this scope id and track the nodes in the status report. The handle
+        also works as a context manager, propagating the scope to tasks
+        enqueued while the context is active.
 
 Result
 ------
@@ -2543,4 +2639,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

@@ -3,9 +3,11 @@ __license__ = 'MIT'
 __version__ = '3.5.4'
 
 from huey.api import BlackHoleHuey
+from huey.api import ChainCancellation
 from huey.api import CySqliteHuey
 from huey.api import Huey
 from huey.api import FileHuey
+from huey.api import format_chain_cancellation_report
 from huey.api import MemoryHuey
 from huey.api import PostgresHuey
 from huey.api import PriorityRedisExpireHuey

@@ -690,8 +690,70 @@ either within a :py:meth:`~Huey.pre_execute` hook or within the body of a
 
 For more information, see: :py:class:`CancelExecution`.
 
+Revoking an entire chain (composite cancellation)
+-------------------------------------------------
+
+Revoking a single task id only cancels that one task. In an export workflow
+where a page fans out into several subtasks and a downstream packaging task
+is chained behind them, cancelling the root task leaves the other subtasks and
+the packaging callback free to run; tasks retried or added while the chain is
+in flight do not inherit the revocation either.
+
+Huey provides a composite cancellation scope, ChainCancellation, reached
+through Huey.chain_cancellation and the Huey.revoke_chain entry point:
+
+.. code-block:: python
+
+    job = huey.chain_cancellation('export-job-42', name='export-page')
+
+    chain = group([export_shard.s('a'), export_shard.s('b')]).then(
+        package_export)
+    job.bind(chain)  # Stamp every node with the shared scope id.
+    huey.enqueue(chain)
+
+    # The export page Cancel handler calls the single composite entry.
+    scope = huey.revoke_chain(cid='export-job-42',
+                              reason='user cancelled the export')
+
+The scope writes one durable cancellation marker. Every task carrying the
+scope id (tasks waiting in the queue or schedule, retries requeued with the
+same task identity, and subtasks enqueued from inside a running task through
+the execution context) observes the cancelled state at Huey's execution entry
+point and is skipped; pipeline and chord continuations that would start the
+downstream packaging task are suppressed when the scope is cancelled.
+
+revoke_chain also accepts a root Result, Task, ResultGroup, group or chord, a
+task wrapper, or an iterable of task ids. In that form it walks the whole
+graph, stamps the nodes with the new scope id, and writes legacy per-task
+revocation markers for the known ids as well, so tasks already sitting in the
+queue are caught immediately.
+
+Tasks that are already running are never killed mid-flight. They exit only at
+explicit cooperation points by calling Huey.check_cancelled (or
+Task.check_cancelled on context=True tasks, or ChainCancellation.checkpoint).
+When the scope is cancelled the call records the stop and raises a
+non-retrying CancelExecution:
+
+.. code-block:: python
+
+    @huey.task()
+    def export_shard(shard):
+        path = write_shard_file(shard)  # Side effect already on disk.
+        huey.check_cancelled(checkpoint='after_write', output=path)
+        return path
+
+After cancellation, scope.status() and scope.describe() report the state and
+stop location of every member. In the two-shard scenario the shard that wrote
+its file is recorded as stopped at the after_write checkpoint (the file is
+retained), the shard that was still waiting is recorded as skipped at the
+execution entry point (its body never ran), and the packaging callback is
+recorded as cancelled at the chord convergence point and never enqueued. A
+runnable walkthrough is in examples/export_cancel_demo.py and the scenario is
+covered by huey.tests.test_chain_cancellation. Use Huey.restore_chain to
+clear a scope and its per-task revocation markers.
+
 Canceling or pausing periodic tasks
------------------------------------
+------------------------------------
 
 The :py:meth:`~TaskWrapper.revoke` method accepts two optional parameters:
 

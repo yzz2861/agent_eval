@@ -5,6 +5,16 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* Add composite (chain-wide) cancellation via Huey.revoke_chain and the
+  ChainCancellation handle (aliases cancel_chain/revoke_pipeline,
+  CancelToken/CancelScope/RevocationChain/ChainRevocation). A single scope
+  marker is visible to queued tasks, retries and subtasks added at runtime;
+  already-running tasks exit at explicit Huey.check_cancelled /
+  Task.check_cancelled checkpoints, chord and pipeline continuations are
+  suppressed, and ChainCancellation.status/describe report where every
+  member stopped. Includes huey/tests/test_chain_cancellation.py and the
+  examples/export_cancel_demo.py scenario.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

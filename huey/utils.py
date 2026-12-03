@@ -33,7 +33,11 @@ class _Skipped(object):
 
 SKIPPED = _Skipped()
 
-ChordConfig = namedtuple('ChordConfig', ('cid', 'size', 'idx', 'callback'))
+ChordConfig = namedtuple('ChordConfig',
+                          ('cid', 'size', 'idx', 'callback', 'cancel_id'))
+# The trailing field is optional so chord configs created without a composite
+# cancellation scope keep working.
+ChordConfig.__new__.__defaults__ = (None,)
 
 
 def load_class(s):
