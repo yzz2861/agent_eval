@@ -20,7 +20,7 @@ class Config(Structure):
 
 @utils.coroutine
 def basic_parse_basecoro(target, allow_comments=False, multiple_values=False,
-                         use_float=False):
+                         use_float=False, raw_numbers=False, **config):
     '''
     Iterator yielding unprefixed events.
 
@@ -33,7 +33,14 @@ def basic_parse_basecoro(target, allow_comments=False, multiple_values=False,
     '''
     if multiple_values:
         raise ValueError("yajl backend doesn't support multiple_values")
-    callbacks, _keepalive, pending = _yajl2_ctypes_common.make_callbaks(target.send, use_float, 1)
+    if raw_numbers:
+        config['raw_numbers'] = True
+    config = common._normalize_config(config)
+    common._check_raw_numbers_capability(globals(), config)
+    raw_numbers = config['raw_numbers']
+    callbacks, _keepalive, pending = _yajl2_ctypes_common.make_callbaks(
+        target.send, use_float, 1, raw_numbers
+    )
     config = Config(allow_comments, True)
     handle = yajl.yajl_alloc(byref(callbacks), byref(config), None, None)
     try:

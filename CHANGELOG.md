@@ -2,6 +2,12 @@
 
 ## Development
 
+* Added an opt-in `raw_numbers` option to all parsing functions. When enabled,
+  `number` events carry the exact number spelling from the JSON document as a
+  string (for example `"1.00"` or `"1e0"`) instead of converting it to
+  `int`, `float` or `Decimal`. Backends advertise support through the
+  `raw_numbers` capability and reject the option with `ValueError` when it is
+  unavailable. The default number conversion behavior is unchanged.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).

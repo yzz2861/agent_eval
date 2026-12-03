@@ -17,7 +17,12 @@ C_STR = CFUNCTYPE(c_int, c_void_p, POINTER(c_ubyte), c_uint)
 _all_cfunct_types = (C_EMPTY, C_INT, C_LONG, C_LONGLONG, C_DOUBLE, C_STR)
 
 
-def _get_callback_data(yajl_version):
+def _get_callback_data(yajl_version, raw_numbers=False):
+    number_converter = (
+        (lambda v, l: string_at(v, l).decode("utf-8"))
+        if raw_numbers
+        else (lambda v, l: common.integer_or_decimal(string_at(v, l).decode("utf-8")))
+    )
     return  [
         # Mapping of JSON parser events to callback C types and value converters.
         # Used to define the Callbacks structure and actual callback functions
@@ -26,7 +31,7 @@ def _get_callback_data(yajl_version):
         ('boolean', 'boolean', C_INT, lambda v: bool(v)),
         ('integer', 'number', C_LONG if yajl_version == 1 else C_LONGLONG, lambda v: int(v)),
         ('double', 'number', C_DOUBLE, lambda v: v),
-        ('number', 'number', C_STR, lambda v, l: common.integer_or_decimal(string_at(v, l).decode("utf-8"))),
+        ('number', 'number', C_STR, number_converter),
         ('string', 'string', C_STR, lambda v, l: string_at(v, l).decode('utf-8')),
         ('start_map', 'start_map', C_EMPTY, lambda: None),
         ('map_key', 'map_key', C_STR, lambda v, l: string_at(v, l).decode('utf-8')),
@@ -62,8 +67,8 @@ class PendingException:
         if exception is not None:
             raise exception
 
-def _make_callback(send, use_float, pending, field, event, func_type, func):
-    if use_float and field == 'number':
+def _make_callback(send, use_float, raw_numbers, pending, field, event, func_type, func):
+    if use_float and not raw_numbers and field == 'number':
         return func_type()
     def c_callback(_context, *args):
         try:
@@ -74,12 +79,12 @@ def _make_callback(send, use_float, pending, field, event, func_type, func):
         return 1
     return func_type(c_callback)
 
-def make_callbaks(send, use_float, yajl_version):
-    callback_data = _get_callback_data(yajl_version)
+def make_callbaks(send, use_float, yajl_version, raw_numbers=False):
+    callback_data = _get_callback_data(yajl_version, raw_numbers)
     class Callbacks(Structure):
         _fields_ = [(name, type) for name, _, type, _ in callback_data]
     pending = PendingException()
-    callbacks = Callbacks(*[_make_callback(send, use_float, pending, *data) for data in callback_data])
+    callbacks = Callbacks(*[_make_callback(send, use_float, raw_numbers, pending, *data) for data in callback_data])
     return callbacks, _all_cfunct_types, pending
 
 def yajl_get_error(yajl, handle, buffer):

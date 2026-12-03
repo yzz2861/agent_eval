@@ -23,6 +23,32 @@ class IncompleteJSONError(JSONError):
     pass
 
 
+_RAW_NUMBER_ALIASES = ('raw', 'use_raw', 'use_raw_numbers', 'raw_number', 'use_raw_number')
+
+
+def _normalize_config(config):
+    '''
+    Normalizes parser configuration shared by all backends.
+
+    ``raw_numbers`` is the canonical option name; a few older/alternative
+    spellings are accepted as aliases.  The returned dictionary is a copy so
+    callers can safely pass it through the parsing pipeline.
+    '''
+    normalized = dict(config)
+    raw_numbers = bool(normalized.pop('raw_numbers', False))
+    for alias in _RAW_NUMBER_ALIASES:
+        if alias in normalized:
+            raw_numbers = raw_numbers or bool(normalized.pop(alias))
+    normalized['raw_numbers'] = raw_numbers
+    return normalized
+
+
+def _check_raw_numbers_capability(backend, config):
+    '''Reject raw-number requests for backends that don't advertise support.'''
+    if config.get('raw_numbers') and not backend['capabilities'].raw_numbers:
+        raise ValueError("Raw number spelling output is not supported by the %s backend" % backend['backend_name'])
+
+
 @utils.coroutine
 def parse_basecoro(target):
     '''
@@ -34,13 +60,16 @@ def parse_basecoro(target):
 
     ('null', None)
     ('boolean', <True or False>)
-    ('number', <int or Decimal>)
+    ('number', <int or Decimal or str>)
     ('string', <unicode>)
     ('map_key', <str>)
     ('start_map', None)
     ('end_map', None)
     ('start_array', None)
     ('end_array', None)
+
+    The ``raw_numbers=True`` parsing option makes number values carry the
+    original token spelling as a ``str`` instead of a converted number.
 
     Prefixes represent the path to the nested elements from the root of the JSON
     document. For example, given this document::
@@ -232,6 +261,8 @@ def file_source(f, buf_size=64*1024):
 
 
 def _basic_parse_pipeline(backend, config):
+    config = _normalize_config(config)
+    _check_raw_numbers_capability(backend, config)
     return (
         (backend['basic_parse_basecoro'], [], config),
     )
@@ -262,6 +293,8 @@ def _kvitems_pipeline(backend, prefix, map_type, config):
 
 def _make_basic_parse_coro(backend):
     def basic_parse_coro(target, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.chain(
             target,
             *_basic_parse_pipeline(backend, config)
@@ -271,6 +304,8 @@ def _make_basic_parse_coro(backend):
 
 def _make_parse_coro(backend):
     def parse_coro(target, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.chain(
             target,
             *_parse_pipeline(backend, config)
@@ -280,6 +315,8 @@ def _make_parse_coro(backend):
 
 def _make_items_coro(backend):
     def items_coro(target, prefix, map_type=None, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.chain(
             target,
             *_items_pipeline(backend, prefix, map_type, config)
@@ -289,6 +326,8 @@ def _make_items_coro(backend):
 
 def _make_kvitems_coro(backend):
     def kvitems_coro(target, prefix, map_type=None, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.chain(
             target,
             *_kvitems_pipeline(backend, prefix, map_type, config)
@@ -332,6 +371,8 @@ def _get_source(source):
 
 def _make_basic_parse_gen(backend):
     def basic_parse_gen(file_obj, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_basic_parse_pipeline(backend, config)
@@ -341,6 +382,8 @@ def _make_basic_parse_gen(backend):
 
 def _make_parse_gen(backend):
     def parse_gen(file_obj, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_parse_pipeline(backend, config)
@@ -350,6 +393,8 @@ def _make_parse_gen(backend):
 
 def _make_items_gen(backend):
     def items_gen(file_obj, prefix, map_type=None, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_items_pipeline(backend, prefix, map_type, config)
@@ -359,6 +404,8 @@ def _make_items_gen(backend):
 
 def _make_kvitems_gen(backend):
     def kvitems_gen(file_obj, prefix, map_type=None, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_kvitems_pipeline(backend, prefix, map_type, config)
@@ -368,6 +415,8 @@ def _make_kvitems_gen(backend):
 
 def _make_basic_parse(backend):
     def basic_parse(source, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         source = _get_source(source)
         if is_async_file(source):
             return backend['basic_parse_async'](
@@ -383,6 +432,8 @@ def _make_basic_parse(backend):
 
 def _make_parse(backend):
     def parse(source, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         source = _get_source(source)
         if is_async_file(source):
             return backend['parse_async'](
@@ -402,6 +453,8 @@ def _make_parse(backend):
 
 def _make_items(backend):
     def items(source, prefix, map_type=None, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         source = _get_source(source)
         if is_async_file(source):
             return backend['items_async'](
@@ -421,6 +474,8 @@ def _make_items(backend):
 
 def _make_kvitems(backend):
     def kvitems(source, prefix, map_type=None, buf_size=64*1024, **config):
+        config = _normalize_config(config)
+        _check_raw_numbers_capability(backend, config)
         source = _get_source(source)
         if is_async_file(source):
             return backend['kvitems_async'](
@@ -481,6 +536,7 @@ class BackendCapabilities:
         'invalid_leading_zeros_detection': 'Detection of leading zeros in numbers, marking them as invalid',
         'incomplete_json_tokens_detection': 'Documents with incomplete JSON tokens',
         'int64': '64 bit integers supported when running with ``use_float=True``',
+        'raw_numbers': 'Original number spelling returned as strings via ``raw_numbers=True``',
     }
 
     def __init__(self):
@@ -489,6 +545,7 @@ class BackendCapabilities:
         self.invalid_leading_zeros_detection = True
         self.incomplete_json_tokens_detection = True
         self.int64 = True
+        self.raw_numbers = True
 
 
 def enrich_backend(backend, **capabilities_overrides):

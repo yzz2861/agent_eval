@@ -10,6 +10,7 @@ import codecs
 
 LEXEME_RE = re.compile(r'[a-z0-9eE\.\+-]+|\S')
 INTEGER_RE = re.compile(r'-?[0-9]+')
+NUMBER_RE = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z')
 UNARY_LEXEMES = set('[]{},')
 EOF = -1, None
 
@@ -140,7 +141,7 @@ inf = float("inf")
 neg_inf = float("-inf")
 
 @utils.coroutine
-def parse_value(target, multivalue, use_float):
+def parse_value(target, multivalue, use_float, use_raw):
     """
     Parses results coming out of the Lexer into ijson events, which are sent to
     `target`. A stack keeps track of the type of object being parsed at the time
@@ -233,22 +234,34 @@ def parse_value(target, multivalue, use_float):
                 dot = symbol.find('.')
                 if dot != -1 and not (symbol[dot - 1:dot].isdigit() and symbol[dot + 1:dot + 2].isdigit()):
                     raise common.JSONError('Invalid JSON number: %s' % (symbol,))
-                try:
-                    number = to_number(symbol)
-                    if number == inf or number == neg_inf:
-                        raise common.JSONError("float overflow: %s" % (symbol,))
-                except:
-                    if 'true'.startswith(symbol) or 'false'.startswith(symbol) or 'null'.startswith(symbol):
-                        raise common.IncompleteJSONError('Incomplete JSON content')
-                    # a well-formed integer that int() still refused is one
-                    # longer than sys.get_int_max_str_digits(); let that
-                    # error through as the other backends do
-                    if INTEGER_RE.fullmatch(symbol):
-                        raise
-                    raise UnexpectedSymbol(symbol, pos)
-                else:
+                if use_raw:
+                    # Preserve the exact spelling, but make sure it is still a
+                    # syntactically valid JSON number (and not, for example,
+                    # an incomplete keyword or a stray identifier).
+                    if not NUMBER_RE.fullmatch(symbol):
+                        if 'true'.startswith(symbol) or 'false'.startswith(symbol) or 'null'.startswith(symbol):
+                            raise common.IncompleteJSONError('Incomplete JSON content')
+                        raise UnexpectedSymbol(symbol, pos)
+                    number = symbol
                     send(('number', number))
                     pop()
+                else:
+                    try:
+                        number = to_number(symbol)
+                        if number == inf or number == neg_inf:
+                            raise common.JSONError("float overflow: %s" % (symbol,))
+                    except:
+                        if 'true'.startswith(symbol) or 'false'.startswith(symbol) or 'null'.startswith(symbol):
+                            raise common.IncompleteJSONError('Incomplete JSON content')
+                        # a well-formed integer that int() still refused is one
+                        # longer than sys.get_int_max_str_digits(); let that
+                        # error through as the other backends do
+                        if INTEGER_RE.fullmatch(symbol):
+                            raise
+                        raise UnexpectedSymbol(symbol, pos)
+                    else:
+                        send(('number', number))
+                        pop()
 
         elif state == _PARSE_OBJECT_KEY:
             if symbol[0] != '"':
@@ -289,7 +302,7 @@ def parse_string(symbol):
 
 
 def basic_parse_basecoro(target, multiple_values=False, allow_comments=False,
-                         use_float=False):
+                         use_float=False, raw_numbers=False, **config):
     '''
     Iterator yielding unprefixed events.
 
@@ -297,9 +310,14 @@ def basic_parse_basecoro(target, multiple_values=False, allow_comments=False,
 
     - file: a readable file-like object with JSON input
     '''
+    if raw_numbers:
+        config['raw_numbers'] = True
+    config = common._normalize_config(config)
+    common._check_raw_numbers_capability(globals(), config)
+    raw_numbers = config['raw_numbers']
     if allow_comments:
         raise ValueError("Comments are not supported by the python backend")
-    return utf8_encoder(Lexer(parse_value(target, multiple_values, use_float)))
+    return utf8_encoder(Lexer(parse_value(target, multiple_values, use_float, raw_numbers)))
 
 
 common.enrich_backend(globals(), c_comments=False)

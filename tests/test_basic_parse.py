@@ -6,6 +6,7 @@ import threading
 from decimal import Decimal
 
 import pytest
+import ijson
 from ijson import common
 
 from .test_base import ARRAY_JSON, EMBEDDED_NUL_JSON, ARRAY_JSON_EVENTS, INCOMPLETE_JSONS, INCOMPLETE_JSON_TOKENS, INVALID_JSONS, JSON, JSON_EVENTS, SCALAR_JSON, SURROGATE_PAIRS_JSON, STRINGS_JSON
@@ -87,6 +88,36 @@ def test_numbers(adaptor, json, expected_float_type, expected_numbers, use_float
     assert 1 == len(float_types)
     assert expected_float_type == next(iter(float_types))
     assert expected_numbers == numbers
+
+
+def test_raw_numbers(adaptor):
+    """Raw number spelling is opt-in and distinct from JSON string values."""
+    events = adaptor.basic_parse(b'[1.00, 1e0, "1.00", -0.5, 42]', raw_numbers=True)
+    assert [
+        ('start_array', None),
+        ('number', '1.00'),
+        ('number', '1e0'),
+        ('string', '1.00'),
+        ('number', '-0.5'),
+        ('number', '42'),
+        ('end_array', None),
+    ] == events
+
+
+def test_raw_numbers_across_chunks(backend):
+    """A raw number split over chunks stays distinct from a quoted number."""
+    events = ijson.sendable_list()
+    coro = backend.basic_parse_coro(events, raw_numbers=True)
+    for chunk in (b'[12', b'.3', b'45,"12', b'.345",1e', b'0]'):
+        coro.send(chunk)
+    coro.close()
+    assert [
+        ('start_array', None),
+        ('number', '12.345'),
+        ('string', '12.345'),
+        ('number', '1e0'),
+        ('end_array', None),
+    ] == events
 
 
 def test_32bit_ints(adaptor):

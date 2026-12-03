@@ -15,16 +15,26 @@ from . import _yajl2
 
 _get_buf_size = lambda kwargs: kwargs.pop('buf_size', 64 * 1024)
 
+
+def _prepare_config(kwargs):
+    kwargs = common._normalize_config(kwargs)
+    common._check_raw_numbers_capability(globals(), kwargs)
+    return kwargs
+
+
 @utils.coroutine
 def basic_parse_basecoro(target, **kwargs):
+    kwargs = _prepare_config(kwargs)
     return _yajl2.basic_parse_basecoro(target.send, **kwargs)
 
 def basic_parse_gen(file, **kwargs):
+    kwargs = _prepare_config(kwargs)
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.basic_parse(f, buf_size, **kwargs)
 
 def basic_parse_async(file, **kwargs):
+    kwargs = _prepare_config(kwargs)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.basic_parse_async(file, buf_size, **kwargs)
 
@@ -33,11 +43,13 @@ def parse_basecoro(target, **kwargs):
     return _yajl2.parse_basecoro(target.send, **kwargs)
 
 def parse_gen(file, **kwargs):
+    kwargs = _prepare_config(kwargs)
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.parse(f, buf_size, **kwargs)
 
 def parse_async(file, **kwargs):
+    kwargs = _prepare_config(kwargs)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.parse_async(file, buf_size, **kwargs)
 
@@ -46,11 +58,13 @@ def kvitems_basecoro(target, prefix, map_type=None, **kwargs):
     return _yajl2.kvitems_basecoro(target.send, prefix, map_type, **kwargs)
 
 def kvitems_gen(file, prefix, map_type=None, **kwargs):
+    kwargs = _prepare_config(kwargs)
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.kvitems(f, buf_size, prefix, map_type, **kwargs)
 
 def kvitems_async(file, prefix, map_type=None, **kwargs):
+    kwargs = _prepare_config(kwargs)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.kvitems_async(file, buf_size, prefix, map_type, **kwargs)
 
@@ -59,11 +73,13 @@ def items_basecoro(target, prefix, map_type=None, **kwargs):
     return _yajl2.items_basecoro(target.send, prefix, map_type, **kwargs)
 
 def items_gen(file, prefix, map_type=None, **kwargs):
+    kwargs = _prepare_config(kwargs)
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.items(f, buf_size, prefix, map_type, **kwargs)
 
 def items_async(file, prefix, map_type=None, **kwargs):
+    kwargs = _prepare_config(kwargs)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.items_async(file, buf_size, prefix, map_type, **kwargs)
 

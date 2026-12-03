@@ -119,6 +119,12 @@ def number(val, length):
     return common.integer_or_decimal(ffi.string(val, maxlen=length).decode("utf-8"))
 
 
+@ffi.callback('int(void *ctx, const char *numberVal, size_t numberLen)')
+@append_event_to_ctx('number')
+def raw_number(val, length):
+    return ffi.buffer(val, length)[:].decode("utf-8")
+
+
 @ffi.callback('int(void *ctx, const unsigned char *stringVal, size_t stringLen)')
 @append_event_to_ctx('string')
 def string(val, length):
@@ -161,17 +167,25 @@ _decimal_callback_data = (
     start_map, map_key, end_map, start_array, end_array
 )
 
+_raw_callback_data = (
+    null, boolean, ffi.NULL, ffi.NULL, raw_number, string,
+    start_map, map_key, end_map, start_array, end_array
+)
+
 _float_callback_data = (
     null, boolean, integer, double, ffi.NULL, string,
     start_map, map_key, end_map, start_array, end_array
 )
 
 
-def yajl_init(scope, send, allow_comments=False, multiple_values=False, use_float=False):
+def yajl_init(scope, send, allow_comments=False, multiple_values=False, use_float=False,
+              raw_numbers=False):
     scope.send = send
     scope.exception = None
     scope.ctx = ffi.new_handle(scope)
-    if use_float:
+    if raw_numbers:
+        scope.callbacks = ffi.new('yajl_callbacks*', _raw_callback_data)
+    elif use_float:
         scope.callbacks = ffi.new('yajl_callbacks*', _float_callback_data)
     else:
         scope.callbacks = ffi.new('yajl_callbacks*', _decimal_callback_data)
@@ -225,6 +239,8 @@ def basic_parse_basecoro(target, **config):
     # are kept alive until this function is done
     scope = Container()
 
+    config = common._normalize_config(config)
+    common._check_raw_numbers_capability(globals(), config)
     handle = yajl_init(scope, target.send, **config)
     try:
         while True:

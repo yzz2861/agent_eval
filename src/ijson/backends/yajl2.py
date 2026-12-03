@@ -17,7 +17,7 @@ YAJL_MULTIPLE_VALUES = 8
 
 @utils.coroutine
 def basic_parse_basecoro(target, allow_comments=False, multiple_values=False,
-                         use_float=False):
+                         use_float=False, raw_numbers=False, **config):
     '''
     Iterator yielding unprefixed events.
 
@@ -28,7 +28,14 @@ def basic_parse_basecoro(target, allow_comments=False, multiple_values=False,
     - buf_size: a size of an input buffer
     - multiple_values: allows the parser to parse multiple JSON objects
     '''
-    callbacks, _keepalive, pending = _yajl2_ctypes_common.make_callbaks(target.send, use_float, 2)
+    if raw_numbers:
+        config['raw_numbers'] = True
+    config = common._normalize_config(config)
+    common._check_raw_numbers_capability(globals(), config)
+    raw_numbers = config['raw_numbers']
+    callbacks, _keepalive, pending = _yajl2_ctypes_common.make_callbaks(
+        target.send, use_float, 2, raw_numbers
+    )
     handle = yajl.yajl_alloc(byref(callbacks), None, None)
     if allow_comments:
         yajl.yajl_config(handle, YAJL_ALLOW_COMMENTS, 1)

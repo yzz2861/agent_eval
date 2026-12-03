@@ -67,6 +67,12 @@ static int yajl_double(void *ctx, double val)
 
 static int number(void * ctx, const char *numberVal, size_t numberLen) {
 
+	PyObject *val;
+	if (((yajl_parse_context *)ctx)->raw_numbers) {
+		Z_N(val = PyUnicode_FromStringAndSize(numberVal, numberLen));
+		return add_event_and_value(ctx, get_enames(ctx).number_ename, val);
+	}
+
 	// If original string has a dot or an "e/E" we return a Decimal
 	// just like in the common module
 	int is_decimal = 0;
@@ -80,7 +86,6 @@ static int number(void * ctx, const char *numberVal, size_t numberLen) {
 		}
 	}
 
-	PyObject *val;
 	if( !is_decimal ) {
 		char *nval = (char *)malloc(numberLen + 1);
 		memcpy(nval, numberVal, numberLen);
@@ -186,17 +191,25 @@ static int basic_parse_basecoro_init(BasicParseBasecoro *self, PyObject *args, P
 	PyObject *allow_comments = Py_False;
 	PyObject *multiple_values = Py_False;
 	PyObject *use_float = Py_False;
+	PyObject *raw_numbers = Py_False;
 	PyObject *target_send = NULL;
 
 	self->h = NULL;
+	self->ctx.raw_numbers = 0;
 
 	char *kwlist[] = {"target_send", "allow_comments", "multiple_values",
-	                  "use_float", NULL};
-	if( !PyArg_ParseTupleAndKeywords(args, kwargs, "O|OOO", kwlist,
+	                  "use_float", "raw_numbers", NULL};
+	if( !PyArg_ParseTupleAndKeywords(args, kwargs, "O|OOOO", kwlist,
 	                                 &target_send, &allow_comments,
-	                                 &multiple_values, &use_float) ) {
+	                                 &multiple_values, &use_float,
+	                                 &raw_numbers) ) {
 		return -1;
 	}
+	int raw = PyObject_IsTrue(raw_numbers);
+	if (raw == -1) {
+		return -1;
+	}
+	self->ctx.raw_numbers = raw;
 	self->ctx.target_send = target_send;
 	Py_INCREF(self->ctx.target_send);
 	M1_N(self->ctx.module_state = get_state_from_imported_module());

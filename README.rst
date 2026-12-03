@@ -393,6 +393,18 @@ to give users more fine-grained control over certain operations:
   Future versions of ijson
   might change the default value of this option
   to ``True``.
+- The ``raw_numbers`` option (defaults to ``False``)
+  makes ``number`` events carry the exact number spelling
+  from the JSON document as a string,
+  instead of converting it to ``int``, ``float`` or ``Decimal``.
+  For example, ``1.00`` and ``1e0`` are emitted as
+  ``('number', '1.00')`` and ``('number', '1e0')``,
+  while a JSON string containing the same text
+  is still emitted as a ``string`` event.
+  This option takes precedence over ``use_float``
+  and does not perform numeric conversion or overflow checks.
+  Backends advertise support through the ``raw_numbers`` capability;
+  requesting it from a backend without that capability raises ``ValueError``.
 - The ``multiple_values`` option (defaults to ``False``)
   controls whether multiple top-level values are supported.
   JSON content should contain a single top-level value
@@ -524,6 +536,8 @@ It contains the following members:
   raising an ``IncompleteJSONError``.
 * ``int64``: when using ``use_float=True``,
     values greater than or equal to ``2^32`` are correctly returned.
+* ``raw_numbers``: original number spellings are available
+  through the ``raw_numbers=True`` option.
 
 These capabilities are supported by all backends,
 with the following exceptions:
@@ -594,6 +608,9 @@ FAQ
    Since 3.1 a new ``use_float`` option (defaults to ``False``)
    is available to return ``float`` values instead.
    See the options_ section for details.
+   If the exact number spelling matters,
+   use ``raw_numbers=True`` to receive the original token as a string
+   while keeping the ``number`` event type.
 
 #. **Q**: I'm getting an ``UnicodeDecodeError``, or an ``IncompleteJSONError`` with no message
 
