@@ -68,6 +68,10 @@ from pypika.enums import (
 # noinspection PyUnresolvedReferences
 from pypika.queries import (
     AliasedQuery,
+    AsofJoin,
+    AsofJoiner,
+    AsOfJoin,
+    AsOfJoiner,
     Column,
     Database,
     Query,
@@ -109,6 +113,7 @@ from pypika.terms import (
 # noinspection PyUnresolvedReferences
 from pypika.utils import (
     CaseException,
+    DialectNotSupported,
     FunctionException,
     GroupingException,
     JoinException,
@@ -139,6 +144,10 @@ __all__ = (
     'JoinType',
     'Order',
     'AliasedQuery',
+    'AsOfJoin',
+    'AsOfJoiner',
+    'AsofJoin',
+    'AsofJoiner',
     'Query',
     'Schema',
     'Table',
@@ -168,6 +177,7 @@ __all__ = (
     'Tuple',
     'CustomFunction',
     'CaseException',
+    'DialectNotSupported',
     'GroupingException',
     'JiraQuery',
     'JoinException',

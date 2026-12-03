@@ -677,6 +677,12 @@ class Field(Criterion, JSON):
         with_namespace = kwargs.pop("with_namespace", False)
         quote_char = kwargs.pop("quote_char", None)
 
+        asof_lookups = kwargs.pop("_pypika_asof_lookups", None)
+        if asof_lookups is not None:
+            lookup = asof_lookups.lookup_for(self)
+            if lookup is not None:
+                return lookup.get_sql(with_alias=with_alias, quote_char=quote_char, **kwargs)
+
         field_sql = format_quotes(self.name, quote_char)
 
         # Need to add namespace if the table has an alias
@@ -714,6 +720,10 @@ class Star(Field):
     def get_sql(
         self, with_alias: bool = False, with_namespace: bool = False, quote_char: str | None = None, **kwargs: Any
     ) -> str:
+        asof_lookups = kwargs.pop("_pypika_asof_lookups", None)
+        if asof_lookups is not None:
+            asof_lookups.lookup_for(self)
+
         if self.table and (with_namespace or self.table.alias):
             namespace = self.table.alias or getattr(self.table, "_table_name")
             return "{}.*".format(format_quotes(namespace, quote_char))

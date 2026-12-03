@@ -65,6 +65,10 @@ class JoinType(Enum):
     full_outer = "FULL OUTER"
     cross = "CROSS"
     hash = "HASH"
+    asof = "ASOF"
+    as_of = "ASOF"
+    left_asof = "LEFT ASOF"
+    left_as_of = "LEFT ASOF"
 
 
 class ReferenceOption(Enum):
@@ -146,6 +150,7 @@ class Dialects(Enum):
     POSTGRESQL = "postgresql"
     REDSHIFT = "redshift"
     SQLLITE = "sqllite"
+    SQLITE = "sqllite"
     SNOWFLAKE = "snowflake"
 
 

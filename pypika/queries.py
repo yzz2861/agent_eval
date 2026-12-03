@@ -6,9 +6,10 @@ from copy import copy
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
-from pypika.enums import Dialects, JoinType, ReferenceOption, SetOperation
+from pypika.enums import Boolean, Dialects, Equality, JoinType, Order, ReferenceOption, SetOperation
 from pypika.terms import (
     ArithmeticExpression,
+    Bracket,
     Criterion,
     EmptyCriterion,
     Field,
@@ -23,6 +24,7 @@ from pypika.terms import (
     ValueWrapper,
 )
 from pypika.utils import (
+    DialectNotSupported,
     JoinException,
     QueryException,
     RollupException,
@@ -1043,6 +1045,16 @@ class QueryBuilder(Selectable, Term):
     def join(
         self, item: Table | QueryBuilder | AliasedQuery | Selectable, how: JoinType = JoinType.inner
     ) -> Joiner[Self]:
+        if isinstance(item, AsOfJoin):
+            self.do_join(item)
+            return self
+
+        if how in (JoinType.asof, JoinType.as_of, JoinType.left_asof, JoinType.left_as_of):
+            mapped = JoinType.left if how in (JoinType.left_asof, JoinType.left_as_of) else JoinType.inner
+            join = AsOfJoin(item, how=mapped)
+            self.do_join(join)
+            return AsOfJoiner(self, join)
+
         if isinstance(item, Table):
             return Joiner(self, item, how, type_label="table")
 
@@ -1058,6 +1070,93 @@ class QueryBuilder(Selectable, Term):
             return Joiner(self, item, how, type_label="subquery")
 
         raise ValueError("Cannot join on type '%s'" % type(item))
+
+    @builder
+    def asof_join(
+        self, item: Table | QueryBuilder | AliasedQuery | Selectable, *args: Any, **kwargs: Any
+    ) -> AsOfJoiner[Self]:
+        """Add an explicit as-of join and return a small configuration helper."""
+        how = kwargs.pop("how", JoinType.inner)
+        if args and isinstance(args[0], JoinType):
+            how = args[0]
+            args = args[1:]
+        if isinstance(item, AsOfJoin):
+            join = item
+            if args or kwargs:
+                join = copy(join)
+                join.configure(*args, **kwargs)
+        else:
+            if isinstance(item, QueryBuilder) and item.alias is None:
+                self._tag_subquery(item)
+            join = AsOfJoin(item, how=how, **kwargs)
+            if args:
+                join.configure(*args)
+        self.do_join(join)
+        return AsOfJoiner(self, join)
+
+    as_of_join = asof_join
+    join_asof = asof_join
+
+    def _last_asof_join(self) -> AsOfJoin | None:
+        for join in reversed(self._joins):
+            if isinstance(join, AsOfJoin):
+                return join
+        return None
+
+    @builder
+    def as_of(self, *args: Any, **kwargs: Any) -> Any:
+        """Configure the most recent join as an as-of join, or add temporal data to a term."""
+        join = self._last_asof_join()
+        if join is not None:
+            configured = copy(join)
+            configured.configure(*args, **kwargs)
+            self._joins = [configured if existing is join else existing for existing in self._joins]
+            return None
+
+        if self._joins and isinstance(self._joins[-1], JoinOn):
+            old_join = self._joins[-1]
+            configured = AsOfJoin(old_join.item, old_join.how, old_join.criterion)
+            configured.configure(*args, **kwargs)
+            self._joins[-1] = configured
+            return None
+
+        return super().as_of(*args, **kwargs)
+
+    asof = as_of
+
+    @builder
+    def until(self, column: Term) -> None:
+        join = self._last_asof_join()
+        if join is None:
+            raise JoinException("No as-of join is available to configure a cutoff")
+        configured = copy(join)
+        configured.configure(right_until=column)
+        self._joins = [configured if existing is join else existing for existing in self._joins]
+
+    cutoff = until
+
+    @builder
+    def tie_breaker(self, *columns: Term) -> None:
+        join = self._last_asof_join()
+        if join is None:
+            raise JoinException("No as-of join is available to configure a tie breaker")
+        configured = copy(join)
+        tie_breaker = list(columns) if len(columns) > 1 else columns[0]
+        configured.configure(tie_breaker=tie_breaker)
+        self._joins = [configured if existing is join else existing for existing in self._joins]
+
+    deterministic_by = tie_breaker
+
+    @builder
+    def on(self, criterion: Criterion, *args: Any, **kwargs: Any) -> None:
+        join = self._last_asof_join()
+        if join is None:
+            raise JoinException("No as-of join is available to configure a criterion")
+        configured = copy(join)
+        configured.criterion = _asof_combine_criteria(criterion)
+        if args or kwargs:
+            configured.configure(*args, **kwargs)
+        self._joins = [configured if existing is join else existing for existing in self._joins]
 
     def inner_join(self, item: Table | QueryBuilder | AliasedQuery) -> Joiner[Self]:
         return self.join(item, JoinType.inner)
@@ -1264,8 +1363,42 @@ class QueryBuilder(Selectable, Term):
         kwargs.setdefault("as_keyword", self.as_keyword)
         kwargs.setdefault("dialect", self.dialect)
 
+    def _asof_get_sql(self, with_alias: bool = False, subquery: bool = False, **kwargs: Any) -> str:
+        asof_joins = [join for join in self._joins if isinstance(join, AsOfJoin)]
+        query = copy(self)
+        query._joins = [join for join in self._joins if not isinstance(join, AsOfJoin)]
+
+        criteria = []
+        for join in asof_joins:
+            join._ensure_complete()
+            if join.how in (JoinType.inner, JoinType.hash):
+                criteria.append(AsOfExistsCriterion(join))
+
+        wheres = query._wheres
+        for criterion in criteria:
+            if wheres is None:
+                wheres = criterion
+            else:
+                wheres = ComplexCriterion(Boolean.and_, Bracket(wheres), Bracket(criterion))
+        query._wheres = wheres
+
+        kwargs["_pypika_asof_lookups"] = AsOfLookupContext(asof_joins, self)
+        return QueryBuilder.get_sql(query, with_alias=with_alias, subquery=subquery, **kwargs)
+
     def get_sql(self, with_alias: bool = False, subquery: bool = False, **kwargs: Any) -> str:
         self._set_kwargs_defaults(kwargs)
+        asof_joins = [join for join in self._joins if isinstance(join, AsOfJoin)]
+        if asof_joins:
+            effective_dialect = self.dialect if self.dialect is not None else kwargs.get("dialect")
+            if not _is_sqlite_dialect(effective_dialect):
+                raise DialectNotSupported(
+                    "AS OF joins cannot be expressed by the {dialect} dialect. "
+                    "SQLLiteQuery provides a correlated single-row lookup emulation.".format(
+                        dialect=getattr(effective_dialect, "value", effective_dialect)
+                    )
+                )
+            return self._asof_get_sql(with_alias=with_alias, subquery=subquery, **kwargs)
+
         if not (self._selects or self._insert_table or self._delete_from or self._update_table):
             return ""
         if self._insert_table and not (self._selects or self._values):
@@ -1776,6 +1909,620 @@ class JoinUsing(Join):
         """
         self.item = new_table if self.item == current_table else self.item
         self.fields = [field.replace_table(current_table, new_table) for field in self.fields]
+
+
+def _is_sqlite_dialect(dialect: Any) -> bool:
+    if dialect == Dialects.SQLLITE:
+        return True
+    return isinstance(dialect, str) and dialect.lower() in ("sqllite", "sqlite")
+
+
+def _asof_first(*values: Any) -> Any:
+    """Return the first value which is not ``None``."""
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def _asof_wrap_field(value: Any, table: Any = None) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return Field(value, table=table)
+    return value
+
+
+def _asof_combine_criteria(criteria: Any) -> Criterion | None:
+    if criteria is None:
+        return None
+    if isinstance(criteria, (list, tuple)):
+        return Criterion.all(criteria)
+    return criteria
+
+
+class AsOfJoin(Join):
+    """Explicit description of an as-of (temporal lookup) join.
+
+    An as-of join looks up at most one row from the right-hand table for each
+    row of the left-hand table.  The match is constrained by an optional key
+    criterion and by the left-hand as-of time.  A right-hand row is eligible
+    when ``right_time <= left_time``.  When ``right_until`` is supplied the
+    interval is half-open by default (``left_time < right_until``), which is
+    what is meant by an open cutoff.  ``right_until=None`` means that the
+    newest record has no cutoff.
+
+    If several right-hand rows are eligible, the row with the greatest
+    ``right_time`` wins.  ``tie_breaker`` (or a sequence of tie breakers) can
+    be used to resolve equal timestamps deterministically.
+
+    SQLite has no native ``ASOF JOIN`` syntax.  ``SQLLiteQuery`` emulates the
+    join with a correlated, single-row lookup.  Other dialects reject the
+    construct with :class:`pypika.utils.DialectNotSupported` instead of
+    silently emitting a different (and potentially duplicate-producing) join.
+    """
+
+    _is_asof_join = True
+
+    def __init__(
+        self,
+        item: Term,
+        how: JoinType = JoinType.inner,
+        on: Criterion | None = None,
+        left_time: Term | None = None,
+        right_time: Term | None = None,
+        right_until: Term | None = None,
+        tie_breaker: Term | Sequence[Term] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not isinstance(how, (JoinType, str)):
+            shifted_on = how
+            shifted_left = on
+            shifted_right = left_time
+            shifted_until = right_time
+            shifted_tie_breaker = right_until
+            how = JoinType.inner
+            on = shifted_on
+            left_time = shifted_left
+            right_time = shifted_right
+            right_until = shifted_until
+            tie_breaker = _asof_first(shifted_tie_breaker, tie_breaker)
+        if isinstance(how, str):
+            lowered = how.lower()
+            how = JoinType.left if lowered in ("left", "left_asof", "left_outer") else JoinType.inner
+        if how in (JoinType.asof, JoinType.as_of):
+            how = JoinType.inner
+        elif how in (JoinType.left_asof, JoinType.left_as_of):
+            how = JoinType.left
+        super().__init__(item, how)
+
+        on = _asof_first(
+            on,
+            kwargs.pop("criterion", None),
+            kwargs.pop("on_criterion", None),
+            kwargs.pop("key_criterion", None),
+            kwargs.pop("join_on", None),
+            kwargs.pop("on_", None),
+            kwargs.pop("key", None),
+            kwargs.pop("keys", None),
+        )
+
+        as_of_value = kwargs.pop("as_of", None)
+        if as_of_value is not None:
+            if isinstance(as_of_value, (list, tuple)):
+                values = list(as_of_value)
+                if left_time is None and values:
+                    left_time = values[0]
+                if right_time is None and len(values) > 1:
+                    right_time = values[1]
+                if right_until is None and len(values) > 2:
+                    right_until = values[2]
+                if tie_breaker is None and len(values) > 3:
+                    tie_breaker = values[3]
+            elif isinstance(as_of_value, Criterion) and not isinstance(as_of_value, (Field, Star)):
+                on = _asof_first(on, as_of_value)
+            elif left_time is None:
+                left_time = as_of_value
+
+        left_time = _asof_first(
+            left_time,
+            kwargs.pop("left_as_of", None),
+            kwargs.pop("as_of_left", None),
+            kwargs.pop("left_on", None),
+            kwargs.pop("left_time_field", None),
+            kwargs.pop("left_column", None),
+            kwargs.pop("as_of_time", None),
+            kwargs.pop("left", None),
+            kwargs.pop("left_ts", None),
+            kwargs.pop("left_timestamp", None),
+            kwargs.pop("event_time", None),
+        )
+        right_time = _asof_first(
+            right_time,
+            kwargs.pop("right_as_of", None),
+            kwargs.pop("as_of_right", None),
+            kwargs.pop("right_on", None),
+            kwargs.pop("right", None),
+            kwargs.pop("right_ts", None),
+            kwargs.pop("right_timestamp", None),
+            kwargs.pop("right_from", None),
+            kwargs.pop("right_start", None),
+            kwargs.pop("from_time", None),
+            kwargs.pop("valid_from", None),
+            kwargs.pop("effective_from", None),
+            kwargs.pop("start", None),
+        )
+        right_until = _asof_first(
+            right_until,
+            kwargs.pop("until", None),
+            kwargs.pop("cutoff", None),
+            kwargs.pop("cutoff_column", None),
+            kwargs.pop("valid_to", None),
+            kwargs.pop("effective_to", None),
+            kwargs.pop("right_to", None),
+            kwargs.pop("right_until_column", None),
+            kwargs.pop("right_end", None),
+            kwargs.pop("to_time", None),
+            kwargs.pop("valid_to_time", None),
+            kwargs.pop("end", None),
+            kwargs.pop("expiry", None),
+        )
+        tie_breaker = _asof_first(
+            tie_breaker,
+            kwargs.pop("tie_breakers", None),
+            kwargs.pop("tiebreak", None),
+            kwargs.pop("tiebreaker", None),
+            kwargs.pop("deterministic_by", None),
+            kwargs.pop("tie_field", None),
+            kwargs.pop("deterministic", None),
+            kwargs.pop("sequence", None),
+            kwargs.pop("version", None),
+            kwargs.pop("revision", None),
+            kwargs.pop("latest_by", None),
+        )
+
+        right_inclusive = kwargs.pop("right_inclusive", None)
+        if right_inclusive is None:
+            right_inclusive = not kwargs.pop("right_exclusive", False)
+        cutoff_inclusive = kwargs.pop("cutoff_inclusive", None)
+        if cutoff_inclusive is None:
+            cutoff_inclusive = not kwargs.pop("cutoff_exclusive", True)
+        if "until_inclusive" in kwargs:
+            cutoff_inclusive = kwargs.pop("until_inclusive")
+
+        self.criterion = _asof_combine_criteria(on)
+        self.left_time = _asof_wrap_field(left_time)
+        self.right_time = _asof_wrap_field(right_time, item if isinstance(item, Selectable) else None)
+        self.right_until = _asof_wrap_field(right_until, item if isinstance(item, Selectable) else None)
+        self.right_inclusive = right_inclusive
+        self.cutoff_inclusive = cutoff_inclusive
+        self.null_until = kwargs.pop("null_until", kwargs.pop("allow_null_until", True))
+        self.tie_breaker_order = kwargs.pop("tie_breaker_order", kwargs.pop("tie_order", None))
+        self.tie_breaker = self._normalise_tie_breakers(tie_breaker)
+        self.partition_by = kwargs.pop("partition_by", None)
+        self._extra = kwargs
+
+    def _normalise_tie_breakers(self, value: Any) -> list[Term]:
+        self._tie_breaker_orders = []
+        if value is None:
+            return []
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[1], Order):
+            self._tie_breaker_orders = [value[1]]
+            value = [value[0]]
+        if not isinstance(value, (list, tuple)):
+            value = [value]
+        fields = []
+        for item in value:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], Order):
+                self._tie_breaker_orders.append(item[1])
+                item = item[0]
+            fields.append(_asof_wrap_field(item, self.item if isinstance(self.item, Selectable) else None))
+        return fields
+
+    def _normalise_order(self) -> list[Order]:
+        value = self.tie_breaker_order
+        if value is None:
+            if self._tie_breaker_orders:
+                orders = list(self._tie_breaker_orders)
+                orders += [orders[-1]] * (len(self.tie_breaker) - len(orders))
+                return orders
+            return [Order.desc] * len(self.tie_breaker)
+        if isinstance(value, str):
+            value = Order.desc if value.lower() == "desc" else Order.asc
+        if isinstance(value, Order):
+            return [value] * len(self.tie_breaker)
+        orders = list(value)
+        if len(orders) < len(self.tie_breaker):
+            orders += [orders[-1] if orders else Order.desc] * (len(self.tie_breaker) - len(orders))
+        return orders
+
+    def configure(self, *args: Any, **kwargs: Any) -> None:
+        """Apply temporal configuration to this join description in place.
+
+        The positional form is ``(left_time, right_time, right_until=None,
+        tie_breaker=None)``.  A leading criterion is also accepted when the
+        key criterion has not been supplied yet.
+        """
+        if args and isinstance(args[0], Criterion) and not isinstance(args[0], (Field, Star)):
+            candidate = args[0]
+            comparator = getattr(candidate, "comparator", None)
+            if (
+                self.left_time is None
+                and self.right_time is None
+                and comparator in (Equality.gt, Equality.gte, Equality.lt, Equality.lte)
+            ):
+                if comparator in (Equality.gt, Equality.gte):
+                    self.left_time = candidate.left
+                    self.right_time = candidate.right
+                    self.right_inclusive = comparator == Equality.gte
+                else:
+                    self.left_time = candidate.left
+                    self.right_until = candidate.right
+                    self.cutoff_inclusive = comparator == Equality.lte
+            else:
+                self.criterion = _asof_combine_criteria(candidate)
+            args = args[1:]
+
+        if args:
+            self.left_time = _asof_wrap_field(_asof_first(args[0], self.left_time))
+        if len(args) > 1:
+            self.right_time = _asof_wrap_field(
+                _asof_first(args[1], self.right_time), self.item if isinstance(self.item, Selectable) else None
+            )
+        if len(args) > 2:
+            self.right_until = _asof_wrap_field(
+                _asof_first(args[2], self.right_until), self.item if isinstance(self.item, Selectable) else None
+            )
+        if len(args) > 3:
+            self.tie_breaker = self._normalise_tie_breakers(args[3])
+        if len(args) > 4:
+            raise JoinException("Too many arguments supplied to as-of join configuration")
+
+        if kwargs:
+            as_of_value = kwargs.pop("as_of", None)
+            if as_of_value is not None:
+                if isinstance(as_of_value, (list, tuple)):
+                    values = list(as_of_value)
+                    if self.left_time is None and values:
+                        self.left_time = _asof_wrap_field(values[0])
+                    if self.right_time is None and len(values) > 1:
+                        self.right_time = _asof_wrap_field(
+                            values[1], self.item if isinstance(self.item, Selectable) else None
+                        )
+                    if self.right_until is None and len(values) > 2:
+                        self.right_until = _asof_wrap_field(
+                            values[2], self.item if isinstance(self.item, Selectable) else None
+                        )
+                    if self.tie_breaker is None or not self.tie_breaker:
+                        if len(values) > 3:
+                            self.tie_breaker = self._normalise_tie_breakers(values[3])
+                elif isinstance(as_of_value, Criterion) and not isinstance(as_of_value, (Field, Star)):
+                    self.criterion = _asof_combine_criteria(as_of_value)
+                elif self.left_time is None:
+                    self.left_time = _asof_wrap_field(as_of_value)
+            left_time = _asof_first(
+                kwargs.pop("left_time", None),
+                kwargs.pop("left_as_of", None),
+                kwargs.pop("as_of_left", None),
+                kwargs.pop("left_on", None),
+                kwargs.pop("left", None),
+                kwargs.pop("left_ts", None),
+                kwargs.pop("event_time", None),
+            )
+            right_time = _asof_first(
+                kwargs.pop("right_time", None),
+                kwargs.pop("right_as_of", None),
+                kwargs.pop("as_of_right", None),
+                kwargs.pop("right_on", None),
+                kwargs.pop("right", None),
+                kwargs.pop("right_ts", None),
+                kwargs.pop("valid_from", None),
+                kwargs.pop("effective_from", None),
+            )
+            right_until = _asof_first(
+                kwargs.pop("right_until", None),
+                kwargs.pop("until", None),
+                kwargs.pop("cutoff", None),
+                kwargs.pop("valid_to", None),
+                kwargs.pop("effective_to", None),
+                kwargs.pop("end", None),
+            )
+            tie_breaker = _asof_first(
+                kwargs.pop("tie_breaker", None),
+                kwargs.pop("tie_breakers", None),
+                kwargs.pop("tiebreak", None),
+                kwargs.pop("tiebreaker", None),
+                kwargs.pop("deterministic_by", None),
+                kwargs.pop("sequence", None),
+                kwargs.pop("version", None),
+                kwargs.pop("revision", None),
+            )
+            if "cutoff_inclusive" in kwargs:
+                self.cutoff_inclusive = kwargs.pop("cutoff_inclusive")
+            if "until_inclusive" in kwargs:
+                self.cutoff_inclusive = kwargs.pop("until_inclusive")
+            if "cutoff_exclusive" in kwargs:
+                self.cutoff_inclusive = not kwargs.pop("cutoff_exclusive")
+            if "right_inclusive" in kwargs:
+                self.right_inclusive = kwargs.pop("right_inclusive")
+            if "right_exclusive" in kwargs:
+                self.right_inclusive = not kwargs.pop("right_exclusive")
+            if "null_until" in kwargs:
+                self.null_until = kwargs.pop("null_until")
+            if "allow_null_until" in kwargs:
+                self.null_until = kwargs.pop("allow_null_until")
+            if "tie_breaker_order" in kwargs:
+                self.tie_breaker_order = kwargs.pop("tie_breaker_order")
+            if left_time is not None:
+                self.left_time = _asof_wrap_field(left_time)
+            if right_time is not None:
+                self.right_time = _asof_wrap_field(right_time, self.item if isinstance(self.item, Selectable) else None)
+            if right_until is not None:
+                self.right_until = _asof_wrap_field(
+                    right_until, self.item if isinstance(self.item, Selectable) else None
+                )
+            if tie_breaker is not None:
+                self.tie_breaker = self._normalise_tie_breakers(tie_breaker)
+            self._extra.update(kwargs)
+
+    def _ensure_complete(self) -> None:
+        if self.how in (
+            JoinType.right,
+            JoinType.right_outer,
+            JoinType.full_outer,
+            JoinType.outer,
+            JoinType.cross,
+            JoinType.hash,
+        ):
+            raise JoinException("An as-of join supports only INNER and LEFT join semantics")
+        if self.criterion is not None:
+            for node in self.criterion.nodes_():
+                if not isinstance(node, Criterion):
+                    continue
+                comparator = getattr(node, "comparator", None)
+                if comparator not in (Equality.gt, Equality.gte, Equality.lt, Equality.lte):
+                    continue
+                if self.left_time is None and self.right_time is None and comparator in (Equality.gt, Equality.gte):
+                    self.left_time = node.left
+                    self.right_time = node.right
+                    self.right_inclusive = comparator == Equality.gte
+                elif self.right_until is None and comparator in (Equality.lt, Equality.lte):
+                    self.left_time = self.left_time or node.left
+                    self.right_until = node.right
+                    self.cutoff_inclusive = comparator == Equality.lte
+        if self.left_time is None or self.right_time is None:
+            raise JoinException(
+                "An as-of join requires left_time (the left as-of time) and " "right_time (the right interval start)"
+            )
+
+    def references_item(self, table: Any) -> bool:
+        if table is None:
+            return False
+        if table is self.item:
+            return True
+        if isinstance(table, Table) and isinstance(self.item, Table):
+            return table == self.item
+        table_alias = getattr(table, "alias", None)
+        item_alias = getattr(self.item, "alias", None)
+        return table_alias is not None and table_alias == item_alias
+
+    def _clean_kwargs(self, kwargs: dict) -> dict:
+        return {
+            key: value
+            for key, value in kwargs.items()
+            if key not in ("with_alias", "with_namespace", "subquery", "_pypika_asof_lookups")
+        }
+
+    def _from_sql(self, **kwargs: Any) -> str:
+        return self.item.get_sql(subquery=True, with_alias=True, **self._clean_kwargs(kwargs))
+
+    def _predicate_sql(self, **kwargs: Any) -> str:
+        self._ensure_complete()
+        clean = self._clean_kwargs(kwargs)
+        parts = []
+        if self.criterion is not None:
+            parts.append("({criterion})".format(criterion=self.criterion.get_sql(with_namespace=True, **clean)))
+
+        left_sql = self.left_time.get_sql(with_namespace=True, **clean)
+        right_sql = self.right_time.get_sql(with_namespace=True, **clean)
+        operator = "<=" if self.right_inclusive else "<"
+        parts.append("({right} {operator} {left})".format(right=right_sql, operator=operator, left=left_sql))
+
+        if self.right_until is not None:
+            until_sql = self.right_until.get_sql(with_namespace=True, **clean)
+            operator = ">=" if self.cutoff_inclusive else "<"
+            if self.null_until:
+                parts.append(
+                    "(({until} IS NULL) OR ({left} {operator} {until}))".format(
+                        until=until_sql, left=left_sql, operator=operator
+                    )
+                )
+            else:
+                parts.append("({left} {operator} {until})".format(left=left_sql, operator=operator, until=until_sql))
+
+        return " AND ".join(parts)
+
+    def _order_sql(self, **kwargs: Any) -> str:
+        self._ensure_complete()
+        clean = self._clean_kwargs(kwargs)
+        clauses = ["{field} DESC".format(field=self.right_time.get_sql(with_namespace=True, **clean))]
+        orders = self._normalise_order()
+        for tie_breaker, order in zip(self.tie_breaker, orders):
+            clauses.append(
+                "{field} {order}".format(field=tie_breaker.get_sql(with_namespace=True, **clean), order=order.value)
+            )
+        return " ORDER BY " + ",".join(clauses)
+
+    def lookup_sql(self, field: Field, **kwargs: Any) -> str:
+        self._ensure_complete()
+        clean = self._clean_kwargs(kwargs)
+        field_sql = field.get_sql(with_namespace=True, **clean)
+        return "(SELECT {field} FROM {table} WHERE {predicate}{order} LIMIT 1)".format(
+            field=field_sql,
+            table=self._from_sql(**kwargs),
+            predicate=self._predicate_sql(**kwargs),
+            order=self._order_sql(**kwargs),
+        )
+
+    def exists_sql(self, **kwargs: Any) -> str:
+        return "EXISTS (SELECT 1 FROM {table} WHERE {predicate})".format(
+            table=self._from_sql(**kwargs), predicate=self._predicate_sql(**kwargs)
+        )
+
+    def get_sql(self, **kwargs: Any) -> str:
+        dialect = kwargs.get("dialect")
+        if _is_sqlite_dialect(dialect):
+            raise DialectNotSupported(
+                "An as-of join cannot be rendered as a standalone SQLite JOIN. "
+                "Use SQLLiteQuery so it can be emulated as a correlated lookup."
+            )
+        raise DialectNotSupported(
+            "AS OF joins cannot be expressed by the {dialect} dialect. "
+            "SQLLiteQuery provides a correlated lookup emulation.".format(dialect=getattr(dialect, "value", dialect))
+        )
+
+    def validate(self, _from: Sequence[Table], _joins: Sequence[Table]) -> None:
+        if self.criterion is None:
+            return
+        criterion_tables = set(field.table for field in self.criterion.fields_())
+        available_tables = set(_from) | {join.item for join in _joins} | {self.item}
+        missing_tables = {table for table in criterion_tables if table is not None and table not in available_tables}
+        if missing_tables:
+            raise JoinException(
+                "Invalid as-of join criterion. Fields must come from the selected table, "
+                "an existing join, or the as-of joined item. Found [{tables}]".format(
+                    tables=", ".join(map(str, missing_tables))
+                )
+            )
+
+    @builder
+    def replace_table(self, current_table: Table | None, new_table: Table | None) -> None:
+        self.item = new_table if self.item == current_table else self.item
+        if self.criterion is not None:
+            self.criterion = self.criterion.replace_table(current_table, new_table)
+        if self.left_time is not None:
+            self.left_time = self.left_time.replace_table(current_table, new_table)
+        if self.right_time is not None:
+            self.right_time = self.right_time.replace_table(current_table, new_table)
+        if self.right_until is not None:
+            self.right_until = self.right_until.replace_table(current_table, new_table)
+        self.tie_breaker = [term.replace_table(current_table, new_table) for term in self.tie_breaker]
+
+
+class AsOfExistsCriterion(Criterion):
+    """Existential predicate used to give an inner as-of join inner-join semantics."""
+
+    def __init__(self, join: AsOfJoin) -> None:
+        super().__init__()
+        self.join = join
+
+    def get_sql(self, **kwargs: Any) -> str:
+        return self.join.exists_sql(**kwargs)
+
+    @builder
+    def replace_table(self, current_table: Table | None, new_table: Table | None) -> None:
+        self.join = self.join.replace_table(current_table, new_table)
+
+
+class AsOfLookup(Term):
+    """A single-value correlated lookup of one right-hand as-of field."""
+
+    def __init__(self, field: Field, join: AsOfJoin) -> None:
+        super().__init__(alias=field.alias)
+        self.field = field
+        self.join = join
+
+    def get_sql(self, **kwargs: Any) -> str:
+        with_alias = kwargs.pop("with_alias", False)
+        quote_char = kwargs.get("quote_char")
+        sql = self.join.lookup_sql(self.field, **kwargs)
+        if with_alias:
+            alias = self.field.alias or self.field.name
+            return format_alias_sql(
+                sql,
+                alias,
+                quote_char=quote_char,
+                alias_quote_char=kwargs.get("alias_quote_char"),
+                as_keyword=kwargs.get("as_keyword", False),
+            )
+        return sql
+
+
+class AsOfLookupContext:
+    """Maps fields belonging to an as-of joined item to unique lookups."""
+
+    def __init__(self, joins: Sequence[AsOfJoin], outer: QueryBuilder) -> None:
+        self.joins = joins
+        self.outer = outer
+
+    def lookup_for(self, field: Field) -> AsOfLookup | None:
+        if isinstance(field, Star):
+            for join in self.joins:
+                if join.references_item(field.table):
+                    raise QueryException(
+                        "An as-of joined table cannot be expanded with '*'. Select explicit fields instead."
+                    )
+            return None
+        for join in self.joins:
+            if join.references_item(field.table):
+                return AsOfLookup(field, join)
+        return None
+
+
+class AsOfJoiner(Generic[QB]):
+    """Small fluent wrapper returned by ``QueryBuilder.asof_join``."""
+
+    def __init__(self, query: QB, join: AsOfJoin) -> None:
+        self.query = query
+        self.join = join
+
+    def on(self, criterion: Criterion | None, *args: Any, **kwargs: Any) -> QB:
+        if criterion is None:
+            raise JoinException("Parameter 'criterion' is required for an as-of JOIN")
+        self.join.criterion = _asof_combine_criteria(criterion)
+        if args or kwargs:
+            self.join.configure(*args, **kwargs)
+        return self.query
+
+    def on_field(self, *fields: Any, **kwargs: Any) -> QB:
+        if not fields:
+            raise JoinException("Parameter 'fields' is required for an as-of JOIN")
+        criterion = None
+        for field in fields:
+            constituent = Field(field, table=self.query._from[0]) == Field(field, table=self.join.item)
+            criterion = constituent if criterion is None else criterion & constituent
+        return self.on(criterion, **kwargs)
+
+    def as_of(self, *args: Any, **kwargs: Any) -> QB:
+        self.join.configure(*args, **kwargs)
+        return self.query
+
+    asof = as_of
+
+    def until(self, column: Term, **kwargs: Any) -> QB:
+        self.join.configure(right_until=column, **kwargs)
+        return self.query
+
+    cutoff = until
+
+    def tie_breaker(self, *columns: Term, **kwargs: Any) -> QB:
+        self.join.configure(tie_breaker=list(columns) if len(columns) > 1 else columns[0], **kwargs)
+        return self.query
+
+    def get_sql(self, **kwargs: Any) -> str:
+        return self.query.get_sql(**kwargs)
+
+    def __str__(self) -> str:
+        return str(self.query)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError("'%s' object has no attribute '%s'" % (self.__class__.__name__, name))
+        return getattr(self.query, name)
+
+
+AsofJoin = AsOfJoin
+AsofJoiner = AsOfJoiner
 
 
 class CreateQueryBuilder:
