@@ -17,6 +17,47 @@ In most cases there's no need to set the `encoding` parameter. If
 is encoded either in utf-8 or latin-1.
 
 
+Usage Graphs
+------------
+
+The usage-graph API is a conservative, position-aware analysis for a named
+identifier such as amount. It reports output-alias declarations, local
+input-column references, and correlated references to enclosing query scopes.
+It does not access schema metadata or execute SQL; when qualifier binding,
+quoting rules, or dialect visibility are ambiguous, the occurrence is returned
+with kind unknown and a machine-readable reason.
+
+.. autofunction:: sqlparse.analyze_usage
+
+.. autoclass:: sqlparse.UsageGraph
+   :members:
+
+.. autoclass:: sqlparse.UsageOccurrence
+   :members:
+
+.. autoclass:: sqlparse.UsageScope
+   :members:
+
+Example::
+
+    from sqlparse import analyze_usage
+
+    sql = """
+    SELECT amount AS amount,
+           (SELECT o.amount FROM orders AS o
+             WHERE o.customer_id = c.id) AS order_amount
+    FROM customers AS c
+    """
+    graph = analyze_usage(sql)
+    for occurrence in graph.occurrences:
+        print(
+            occurrence.kind.value,
+            occurrence.position.line,
+            occurrence.position.column,
+            occurrence.scope_id,
+        )
+
+
 .. _formatting:
 
 Formatting of SQL Statements
