@@ -19,6 +19,23 @@ from .croniter import (
     datetime_to_timestamp,
 )
 
+from .coverage import (
+    AMBIGUOUS,
+    COVERED,
+    UNCOVERED,
+    Candidate,
+    CoverageBoundsError,
+    CoverageChecker,
+    CoverageError,
+    CoverageFinding,
+    CoverageReport,
+    SourceRule,
+    TimeEvidence,
+    check_coverage,
+    find_first_uncovered,
+    first_uncovered_at,
+)
+
 __all__ = [
     "DAY_FIELD",
     "HOUR_FIELD",
@@ -28,6 +45,17 @@ __all__ = [
     "SECOND_FIELD",
     "UTC_DT",
     "YEAR_FIELD",
+    "AMBIGUOUS",
+    "COVERED",
+    "UNCOVERED",
+    "Candidate",
+    "CoverageBoundsError",
+    "CoverageChecker",
+    "CoverageError",
+    "CoverageFinding",
+    "CoverageReport",
+    "SourceRule",
+    "TimeEvidence",
     "CroniterBadCronError",
     "CroniterBadDateError",
     "CroniterBadTypeRangeError",
@@ -37,5 +65,8 @@ __all__ = [
     "cron_m",
     "croniter",
     "croniter_range",
+    "check_coverage",
     "datetime_to_timestamp",
+    "find_first_uncovered",
+    "first_uncovered_at",
 ]

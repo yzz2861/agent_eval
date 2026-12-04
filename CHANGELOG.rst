@@ -4,6 +4,14 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+* Add croniter.coverage: bounded coverage-responsibility validation for a
+  baseline cron and independently declared source crons. Baseline occurrences
+  are assigned by UTC-instant matching; the highest-priority covering rule
+  owns each point, equal winning priorities are reported as ambiguous, and
+  the first uncovered point is returned. Findings include local and UTC
+  evidence, including month-end 'L' rules and DST fall-back fold times.
+
+
 
 7.0.0 (2026-11-08)
 ------------------
@@ -994,4 +1002,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-

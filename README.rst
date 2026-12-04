@@ -452,6 +452,76 @@ List the first Saturday of every month in 2019::
     >>>     print(dt)
 
 
+Coverage responsibility checks
+==============================
+
+When several on-call systems declare their own cron schedules independently, a
+hand-over gap is hard to spot by reading the expressions. The
+croniter.coverage module adds a bounded assignment check: the baseline cron
+defines the shifts that must be covered, and every baseline occurrence is
+assigned to the highest-priority source cron that fires at the same absolute
+instant. When several covering rules share the winning priority tier the
+point is reported as ambiguous instead of guessing an owner, and the first
+uncovered point is returned directly.
+
+Coverage is matched on UTC instants, so the two wall times created by a DST
+fall-back stay distinct instead of collapsing into one naive comparison. Every
+finding carries both local evidence (ISO-8601 with offset and fold) and UTC
+evidence (the Z suffix). The scan is always bounded by an end window or a
+limit of baseline occurrences, plus a max_occurrences safety cap.
+
+Month-end-only rule and the late-month hand-over gap (Asia/Shanghai has no
+DST, so the UTC conversion is the offset evidence)::
+
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from croniter.coverage import SourceRule, check_coverage
+
+    report = check_coverage(
+        '0 0 * * *',
+        [
+            SourceRule('month_end_crew', '0 0 L * *', priority=1),
+            SourceRule('early_month_crew', '0 0 1-27 * *', priority=10),
+        ],
+        start=datetime(2026, 1, 1, tzinfo=ZoneInfo('Asia/Shanghai')),
+        end=datetime(2026, 2, 6, tzinfo=ZoneInfo('Asia/Shanghai')),
+        tz='Asia/Shanghai',
+    )
+    print(report.summary())
+    # {'total': 36, 'covered': 33, 'ambiguous': 0, 'uncovered': 3, ...}
+    print(report.first_uncovered.local, report.first_uncovered.utc)
+    # 2026-01-28T00:00:00+08:00 2026-01-27T16:00:00Z
+
+The '0 0 L * *' rule is assigned exactly the month-end occurrences
+(2026-01-31, 2026-02-28 and so on); the uncovered points are the 28th-30th
+of January, the gap between the day 1-27 rule and the month-end rule.
+
+A rule that crosses the America/New_York fall-back covers both repeated
+01:30 instants, and the report keeps the local offset and UTC evidence
+for each fold::
+
+    dst = check_coverage(
+        '30 1 * * *',
+        [SourceRule('fallback_watch', '30 1 * * *', priority=1)],
+        start=datetime(2025, 11, 2, tzinfo=ZoneInfo('America/New_York')),
+        end=datetime(2025, 11, 3, tzinfo=ZoneInfo('America/New_York')),
+        tz='America/New_York',
+    )
+    for finding in dst.findings:
+        print(finding.local, finding.utc, finding.status, finding.owner)
+    # 2025-11-02T01:30:00-04:00 2025-11-02T05:30:00Z covered fallback_watch
+    # 2025-11-02T01:30:00-05:00 2025-11-02T06:30:00Z covered fallback_watch
+
+The same check reports an ambiguous finding (with tied_rules) when
+equal-priority sources overlap. report.render_text() prints the full evidence
+report, while report.to_dict() and report.to_json() provide machine-readable
+output. Sources accept SourceRule instances, mappings (name/expr/priority/tz),
+or (name, expr, priority) tuples; each source may declare its own timezone and
+is still compared by UTC instant. The croniter.check_coverage package-level
+alias and the croniter.coverage_check / croniter.responsibility modules
+re-export the same API.
+
+
 Hashed expressions
 ==================
 
