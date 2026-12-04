@@ -143,6 +143,71 @@ Linebreaks and surrounding whitespace can be automatically trimmed by
 enabling the ``ext.i18n.trimmed`` :ref:`policy <ext-i18n-trimmed>`.
 
 
+.. _i18n-placeholder-check:
+
+Placeholder Contract Review
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 3.2
+
+At deployment review time, the optional :mod:`jinja2.i18n_check` module
+correlates the named ``%(name)s`` placeholders used by ``{% trans %}``
+blocks and inline ``gettext``/``ngettext`` calls with the placeholders
+declared by the message catalogs for the languages being deployed. This
+catches translations that drop, rename or add a placeholder in a singular
+or plural form -- a mismatch that can stay hidden until the affected
+language or plural branch is rendered (for example the plural branch only
+selected for particular counts).
+
+The check is opt-in and read-only. Templates are parsed with an
+environment that has the i18n extension loaded, but templates are never
+rendered and the runtime translation and escaping behavior of the
+extension is unchanged.
+
+Command line
+^^^^^^^^^^^^
+
+.. code-block:: shell
+
+    python -m jinja2.i18n_check templates/ \
+        --catalog locales/zh_CN/LC_MESSAGES/messages.po \
+        --catalog locales/en_US/LC_MESSAGES/messages.po \
+        --language zh_CN --verbose
+
+Each finding is anchored at the template call site with a
+``path:line:column`` location so it can be opened directly in an editor.
+Findings are classified as ``missing`` (a template placeholder absent
+from the catalog message) or ``extra`` (a catalog placeholder absent from
+the template call). ``--json`` writes a machine-readable report. The exit
+status is ``0`` when all contracts match, ``1`` when placeholder
+mismatches are found, and ``2`` for usage or file errors.
+
+Python API
+^^^^^^^^^^
+
+.. autofunction:: jinja2.i18n_check.check_files
+
+.. autofunction:: jinja2.i18n_check.check_source
+
+.. autoclass:: jinja2.i18n_check.CheckReport
+    :members:
+
+.. autoclass:: jinja2.i18n_check.PlaceholderIssue
+    :members:
+
+.. autoclass:: jinja2.i18n_check.MessageCatalog
+    :members:
+
+The same check is available as
+:meth:`jinja2.ext.InternationalizationExtension.check_placeholders`, which
+runs against the extension's own environment and therefore honors custom
+delimiters, policies and ``newstyle_gettext``.
+
+A runnable example with one clean singular catalog entry and one plural
+catalog entry with a missing parameter is shipped in
+``examples/i18n_check/``.
+
+
 .. _newstyle-gettext:
 
 New Style Gettext

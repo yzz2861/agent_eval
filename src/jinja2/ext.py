@@ -20,6 +20,7 @@ from .utils import pass_context
 if t.TYPE_CHECKING:
     import typing_extensions as te
 
+    from .i18n_check import CheckReport
     from .lexer import Token
     from .lexer import TokenStream
     from .parser import Parser
@@ -331,6 +332,40 @@ class InternationalizationExtension(Extension):
         if isinstance(source, str):
             source = self.environment.parse(source)
         return extract_from_ast(source, gettext_functions)
+
+    def check_placeholders(
+        self,
+        source: str,
+        catalogs: t.Any,
+        *,
+        name: str | None = None,
+        languages: t.Sequence[str] | None = None,
+    ) -> "CheckReport":
+        """Check named placeholders in *source* against catalog contracts.
+
+        This is an optional deployment-review helper built on top of the
+        i18n extension's parser.  It correlates the ``%(name)s`` placeholders
+        used by ``{% trans %}`` blocks and inline translation calls with the
+        placeholders in the given catalogs (``.po`` paths or
+        :class:`~jinja2.i18n_check.MessageCatalog` objects) for the requested
+        languages.  The returned
+        :class:`~jinja2.i18n_check.CheckReport` lists missing and extra
+        parameters with the template file and line of each call site.
+
+        The check is read-only and never renders a template; the runtime
+        translation and escaping behavior of the extension is unchanged.
+
+        .. versionadded:: 3.2
+        """
+        from .i18n_check import check_source
+
+        return check_source(
+            source,
+            catalogs,
+            name=name,
+            languages=languages,
+            environment=self.environment,
+        )
 
     def parse(self, parser: "Parser") -> nodes.Node | list[nodes.Node]:
         """Parse a translatable tag."""

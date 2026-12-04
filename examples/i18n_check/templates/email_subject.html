@@ -1,0 +1,6 @@
+{# Email subject for billing-period notifications.
+   The plural branch ({% pluralize %}) is selected by the invoice count;
+   in production it is the branch that runs for the even billing periods.
+   The zh_CN plural catalog entry is missing the customer name placeholder
+   and instead uses an undefined account placeholder. #}
+{% trans count=invoices|length %}Billing notice for {{ customer }}: period {{ period }}, {{ count }} invoice{% pluralize count %}Billing notice for {{ customer }}: period {{ period }}, {{ count }} invoices{% endtrans %}

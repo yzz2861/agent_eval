@@ -1,0 +1,30 @@
+# Demo catalog for the jinja2.i18n_check deployment review example.
+# - The first entry is a normal singular message whose placeholders match
+#   templates/welcome.html exactly.
+# - The second entry is the plural email-subject contract. Its zh_CN
+#   translation omits %(customer)s (the name that must be replaced on the
+#   plural branch) and introduces %(account)s, which the template call never
+#   supplies. The checker reports the former as a missing parameter and the
+#   latter as an extra parameter at the template call site.
+msgid ""
+msgstr ""
+"Project-Id-Version: jinja2-i18n-check-demo 1.0\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-05 10:00+0800\n"
+"PO-Revision-Date: 2026-12-05 10:00+0800\n"
+"Last-Translator: Demo <demo@example.com>\n"
+"Language-Team: Chinese (Simplified)\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#: templates/welcome.html:3
+msgid "Welcome, %(name)s!"
+msgstr "欢迎，%(name)s！"
+
+#: templates/email_subject.html:6
+msgid "Billing notice for %(customer)s: period %(period)s, %(count)s invoice"
+msgid_plural "Billing notice for %(customer)s: period %(period)s, %(count)s invoices"
+msgstr[0] "账单通知：账期 %(period)s 共 %(count)s 张账单（账户 %(account)s）"

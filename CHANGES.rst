@@ -13,6 +13,12 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add the optional ``jinja2.i18n_check`` deployment-review module and
+    ``InternationalizationExtension.check_placeholders``. It correlates
+    named ``%(name)s`` placeholders in ``{% trans %}`` and inline gettext
+    call sites with language catalog contracts, reporting missing and extra
+    parameters at the template file and line of the call. Runtime
+    translation and escaping behavior is unchanged.
 
 
 Version 3.1.6
