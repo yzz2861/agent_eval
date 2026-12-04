@@ -6,9 +6,15 @@ from threading import Condition, Event
 import pytest
 
 import dramatiq
-from dramatiq import group, middleware, pipeline
+from dramatiq import Worker, branch, clear_branch_rules, group, middleware, pipeline, register_branch
 from dramatiq.middleware import GroupCallbacks
 from dramatiq.results import Results, ResultTimeout
+
+
+@pytest.fixture(autouse=True)
+def clean_branch_rules():
+    yield
+    clear_branch_rules()
 
 
 def test_messages_can_be_piped(stub_broker):
@@ -507,3 +513,182 @@ def test_groups_of_pipelines_can_have_completion_callbacks(stub_broker, stub_wor
 
     # And the callback should run after all the messages
     assert sorted(do_nothing_times)[-1] <= finalize_times[0]
+
+
+def test_branch_composes_only_the_selected_path(stub_broker):
+    # Given a registered branch rule with two accounting paths
+    @dramatiq.actor
+    def start():
+        pass
+
+    @dramatiq.actor
+    def path_a():
+        pass
+
+    @dramatiq.actor
+    def path_a_next():
+        pass
+
+    @dramatiq.actor
+    def path_b():
+        pass
+
+    register_branch(
+        "payout",
+        {
+            "A": path_a.message() | path_a_next.message(),
+            "B": path_b.message(),
+        },
+    )
+
+    # When I explicitly select A while composing a pipeline
+    pipe = pipeline([start.message(), branch("payout", key="A")])
+
+    # Then only A's messages should be part of the pipeline
+    assert [message.actor_name for message in pipe.messages] == ["start", "path_a", "path_a_next"]
+
+    # And the actual selection should be recorded on the message that
+    # carries the continuation target
+    first = pipe.messages[0]
+    assert first.options["pipe_branch"] == "payout"
+    assert first.options["pipe_branch_key"] == "A"
+    assert first.options["pipe_target"] == pipe.messages[1].asdict()
+
+
+def test_branch_selection_survives_rule_changes_for_queued_messages(stub_broker):
+    # Given two distinct continuations
+    calls = []
+
+    @dramatiq.actor
+    def start():
+        calls.append("start")
+
+    @dramatiq.actor
+    def path_a(_):
+        calls.append("a")
+
+    @dramatiq.actor
+    def path_a_next(_):
+        calls.append("a_next")
+
+    @dramatiq.actor
+    def path_b(_):
+        calls.append("b")
+
+    @dramatiq.actor
+    def path_b_next(_):
+        calls.append("b_next")
+
+    register_branch(
+        "payout",
+        {
+            "A": path_a.message() | path_a_next.message(),
+            "B": path_b.message() | path_b_next.message(),
+        },
+    )
+
+    # When the first run selects A and queues the message
+    pipe = pipeline([start.message(), branch("payout", key="A")])
+    pipe.run()
+
+    # And the rule is changed before the queued message is processed
+    register_branch(
+        "payout",
+        {
+            "A": path_b.message() | path_b_next.message(),
+            "B": path_a.message() | path_a_next.message(),
+        },
+    )
+
+    worker = Worker(stub_broker, worker_timeout=100, worker_threads=4)
+    worker.start()
+    stub_broker.join("default", timeout=10 * 1000)
+    worker.join()
+
+    # Then the queued message should still follow the originally selected path
+    assert calls == ["start", "a", "a_next"]
+    worker.stop()
+
+
+def test_held_message_keeps_its_selection_when_recomposed(stub_broker):
+    # Given a pipeline that selected A and a held copy of its first message
+    @dramatiq.actor
+    def start():
+        pass
+
+    @dramatiq.actor
+    def path_a():
+        pass
+
+    @dramatiq.actor
+    def path_b():
+        pass
+
+    register_branch("payout", {"A": path_a.message(), "B": path_b.message()})
+    pipe = pipeline([start.message(), branch("payout", key="A")])
+    held = pipe.messages[0]
+
+    # When the rule changes and the held message is composed again
+    register_branch("payout", {"A": path_b.message(), "B": path_a.message()})
+    resumed = pipeline([held, branch("payout")])
+
+    # Then the held message should still target A's continuation
+    assert resumed.messages[0].options["pipe_target"]["actor_name"] == "path_a"
+    assert resumed.messages[0].options["pipe_branch_key"] == "A"
+
+
+def test_branch_rule_can_select_from_the_preceding_message(stub_broker):
+    # Given a rule whose selector reads the preceding message's arguments
+    @dramatiq.actor
+    def start(method):
+        pass
+
+    @dramatiq.actor
+    def path_a():
+        pass
+
+    @dramatiq.actor
+    def path_b():
+        pass
+
+    register_branch(
+        "payout",
+        {"A": path_a.message(), "B": path_b.message()},
+        select=lambda context: context.message.args[0],
+    )
+
+    # When I compose a branch without an explicit key
+    pipe = pipeline([start.message("A"), branch("payout")])
+
+    # Then the selector should choose A from the preceding message
+    assert [message.actor_name for message in pipe.messages] == ["start", "path_a"]
+
+
+def test_individually_registered_rules_keep_the_held_selection(stub_broker):
+    # Given rules A and B registered as individual continuations
+    @dramatiq.actor
+    def start():
+        pass
+
+    @dramatiq.actor
+    def path_a():
+        pass
+
+    @dramatiq.actor
+    def path_b():
+        pass
+
+    register_branch("A", path_a.message())
+    register_branch("B", path_b.message())
+
+    # When the first composition selects A
+    pipe = pipeline([start.message(), branch("A")])
+    held = pipe.messages[0]
+    assert [message.actor_name for message in pipe.messages] == ["start", "path_a"]
+
+    # And rule A is later pointed at a different continuation
+    register_branch("A", path_b.message())
+
+    # Then a held message still targets the original continuation
+    resumed = pipeline([held, branch("A")])
+    assert [message.actor_name for message in resumed.messages][:2] == ["start", "path_a"]

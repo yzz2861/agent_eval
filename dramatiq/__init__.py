@@ -21,7 +21,25 @@ import warnings
 
 from .actor import Actor, actor
 from .broker import Broker, Consumer, MessageProxy, get_broker, set_broker
-from .composition import group, pipeline
+from .composition import (
+    Branch,
+    BranchRule,
+    branch,
+    branch_registry,
+    branch_rule,
+    branch_rules,
+    clear_branch_rules,
+    get_branch_rule,
+    group,
+    pipeline,
+    register_branch,
+    register_branch_rule,
+    route,
+    select,
+    switch,
+    unregister_branch,
+    unregister_branch_rule,
+)
 from .encoder import Encoder, JSONEncoder, PickleEncoder
 from .errors import (
     ActorNotFound,
@@ -54,8 +72,23 @@ __all__ = [
     "get_broker",
     "set_broker",
     # Composition
+    "Branch",
+    "BranchRule",
+    "branch",
+    "branch_registry",
+    "branch_rule",
+    "branch_rules",
+    "clear_branch_rules",
+    "get_branch_rule",
     "group",
     "pipeline",
+    "register_branch",
+    "register_branch_rule",
+    "route",
+    "select",
+    "switch",
+    "unregister_branch",
+    "unregister_branch_rule",
     # Encoding
     "Encoder",
     "JSONEncoder",

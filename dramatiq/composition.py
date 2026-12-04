@@ -16,8 +16,11 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 from __future__ import annotations
 
+import inspect
 import time
-from typing import TYPE_CHECKING, Iterable
+from collections.abc import Iterable as IterableABC
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Iterable
 from uuid import uuid4
 
 from .broker import get_broker
@@ -28,32 +31,413 @@ if TYPE_CHECKING:
     from .message import Message
 
 
+_MISSING = object()
+
+
+class BranchRule:
+    """A named rule that selects one branch of a composition.
+
+    Rules may either be given an explicit case mapping, or a callable
+    that returns the case key.  Callables are invoked with a
+    :class:`BranchContext` when they accept an argument.
+    """
+
+    def __init__(self, name: str | None, cases=None, *, select=None, default: Any = _MISSING):
+        self.name = name
+        self.cases = cases
+        self.select = select
+        self.default = default
+
+    def resolve_key(self, context: BranchContext) -> str:
+        if self.select is None:
+            raise ValueError("Branch rule %r does not define a selection callable." % (self.name,))
+        if not callable(self.select):
+            return self.select
+        return _call_selector(self.select, context)
+
+
+class BranchContext:
+    """Information made available to a branch rule's selector."""
+
+    def __init__(self, rule: BranchRule | None, message: Message | None, messages: list[Message]):
+        self.rule = rule
+        self.message = message
+        self.messages = messages
+
+    @property
+    def previous(self) -> Message | None:
+        return self.message
+
+    def __getitem__(self, name: str) -> Any:
+        if self.message is None:
+            raise KeyError(name)
+        return self.message.options[name]
+
+    def __getattr__(self, name: str) -> Any:
+        message = self.__dict__.get("message")
+        if message is None:
+            raise AttributeError(name)
+        return getattr(message, name)
+
+
+#: Registered, named branch rules.  Branch descriptors look their rule
+#: up at composition time so that changes made afterwards cannot affect
+#: messages that have already been composed.
+branch_rules: dict[str, BranchRule] = {}
+
+
+def register_branch(
+    name: str | BranchRule,
+    cases=None,
+    *args,
+    select=None,
+    selector=None,
+    branches=None,
+    default: Any = _MISSING,
+) -> BranchRule:
+    """Register a branch rule under ``name`` and return it.
+
+    Parameters:
+      name(str): The name used to refer to this rule.
+      cases(Mapping[str, Composition]): The compositions keyed by case
+        name.  A callable may be passed instead, in which case it is
+        used as the selector.
+      select(callable): A callable that returns the selected case key.
+      default(Composition): The composition to use when the selected
+        key is not present in ``cases``.
+    """
+    if isinstance(name, BranchRule):
+        registered = name
+        name = registered.name
+        if cases is None:
+            cases = registered.cases
+        if select is None:
+            select = registered.select
+        if default is _MISSING:
+            default = registered.default
+
+    if not isinstance(name, str):
+        raise TypeError("Branch rule names must be strings.")
+
+    if branches is not None:
+        cases = branches
+    for arg in args:
+        if callable(arg) and select is None and selector is None:
+            select = arg
+        elif isinstance(arg, Mapping) and cases is None:
+            cases = arg
+        else:
+            raise TypeError("Unexpected positional branch rule argument: %r" % (arg,))
+
+    if selector is not None and select is None:
+        select = selector
+
+    if cases is not None and callable(cases) and select is None:
+        select, cases = cases, None
+    if cases is not None and not isinstance(cases, Mapping) and not callable(cases):
+        cases = {name: cases}
+
+    rule = BranchRule(name, cases, select=select, default=default)
+    branch_rules[name] = rule
+    return rule
+
+
+def unregister_branch(name: str) -> None:
+    """Remove a previously-registered branch rule."""
+    branch_rules.pop(name, None)
+
+
+def get_branch_rule(name: str) -> BranchRule:
+    """Look up a registered branch rule by name."""
+    try:
+        return branch_rules[name]
+    except KeyError:
+        raise KeyError("No branch rule named %r is registered." % (name,)) from None
+
+
+def clear_branch_rules() -> None:
+    """Remove all registered branch rules."""
+    branch_rules.clear()
+
+
+# Common aliases so the feature is easy to discover.
+register_branch_rule = register_branch
+unregister_branch_rule = unregister_branch
+
+
+def _call_selector(selector, context: BranchContext):
+    """Invoke a selector with as much of the branch context as it wants."""
+    try:
+        signature = inspect.signature(selector)
+    except (TypeError, ValueError):
+        return selector(context)
+
+    positional = [
+        parameter
+        for parameter in signature.parameters.values()
+        if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(parameter.kind is parameter.VAR_POSITIONAL for parameter in signature.parameters.values())
+
+    if not positional and not has_varargs:
+        return selector()
+    if len(positional) == 1 or has_varargs:
+        return selector(context)
+    if len(positional) == 2:
+        return selector(context.message, context.messages)
+    return selector(context, context.messages)
+
+
+def _flatten_composition(composition, messages: list[Message] | None = None) -> list[Message]:
+    """Return copies of all messages described by ``composition``."""
+    from .message import Message
+
+    messages = messages if messages is not None else []
+    if isinstance(composition, Message):
+        return [composition.copy()]
+    if isinstance(composition, pipeline):
+        return [message.copy() for message in composition.messages]
+    if isinstance(composition, branch):
+        _, selected = composition.resolve(messages)
+        return [message.copy() for message in selected]
+    if isinstance(composition, (str, bytes)):
+        raise TypeError("Branch cases must be messages, pipelines, branches, or iterables of those.")
+    if isinstance(composition, IterableABC):
+        flattened = []
+        for child in composition:
+            flattened.extend(_flatten_composition(child, messages + flattened))
+        return flattened
+    raise TypeError("Unsupported branch case %r." % (composition,))
+
+
+def _expand_pipe_target(target: dict[str, Any]) -> list[Message]:
+    """Reconstruct a message chain from a persisted ``pipe_target``."""
+    from .message import Message
+
+    messages = []
+    seen = set()
+    while target is not None:
+        message = Message(**target)
+        if message.message_id in seen:
+            break
+        seen.add(message.message_id)
+        messages.append(message.copy())
+        target = message.options.get("pipe_target")
+
+    return messages
+
+
+class branch:
+    """Select one of several continuation compositions.
+
+    A branch can be placed anywhere a message or pipeline can be placed
+    inside a :class:`pipeline`.  The selected path is resolved while the
+    pipeline is being composed and is stored in the preceding message's
+    options, alongside ``pipe_target``.  Later changes to the registered
+    rule therefore cannot change messages that have already been
+    composed.
+
+    Parameters:
+      rule(str|BranchRule|Mapping): A registered rule name, a
+        :class:`BranchRule` instance, or a case mapping.  When a mapping
+        is given, the mapping *is* the case mapping.
+      key(str): Explicitly select a case.  When omitted, the rule's
+        selector is used.
+      cases(Mapping[str, Composition]): An explicit case mapping that
+        overrides the one registered with the rule.
+      default(Composition): The composition to use when the selected
+        key has no case.  Defaults to raising an error.
+      option(str): Read the selected key from this option on the
+        preceding message when no explicit key or selector is set.
+      select(callable): An explicit selector for this descriptor.
+    """
+
+    def __init__(
+        self,
+        rule=None,
+        *args,
+        key: str | None = None,
+        cases=None,
+        default: Any = _MISSING,
+        option: str | None = None,
+        select=None,
+        **kwargs,
+    ):
+        if cases is None and "branches" in kwargs:
+            cases = kwargs.pop("branches")
+        if key is None and "value" in kwargs:
+            key = kwargs.pop("value")
+        if select is None and "selector" in kwargs:
+            select = kwargs.pop("selector")
+        if "name" in kwargs:
+            name = kwargs.pop("name")
+            if name is not None:
+                rule = name if rule is None else rule
+
+        for arg in args:
+            if isinstance(arg, str):
+                if key is None:
+                    key = arg
+            elif isinstance(arg, Mapping):
+                if cases is None:
+                    cases = arg
+            elif isinstance(arg, BranchRule):
+                rule = arg
+            else:
+                kwargs.setdefault("case", arg)
+
+        if kwargs:
+            unexpected = ", ".join(sorted(kwargs))
+            raise TypeError("Unexpected branch argument(s): %s" % unexpected)
+
+        self.rule: BranchRule | None = None
+        self.name: str | None = None
+        if isinstance(rule, BranchRule):
+            self.rule = rule
+            self.name = rule.name
+        elif isinstance(rule, str):
+            self.name = rule
+        elif isinstance(rule, Mapping):
+            if cases is None:
+                cases = rule
+            self.rule = BranchRule(None, cases)
+        elif rule is not None:
+            self.rule = BranchRule(None, cases, select=rule)
+        elif cases is not None:
+            self.rule = BranchRule(None, cases)
+
+        if self.rule is not None and self.name is None:
+            self.name = self.rule.name
+
+        self.key = key
+        self.cases = cases if cases is not None else (self.rule.cases if self.rule else None)
+        self.default = default
+        self.option = option
+        self.select = select if select is not None else (self.rule.select if self.rule else None)
+
+    def __len__(self):
+        return 1
+
+    def __or__(self, other):
+        """Append another composition after the selected branch."""
+        return pipeline([self, other])
+
+    def resolve(self, messages: list[Message], *, message: Message | None = None) -> tuple[Any, list[Message]]:
+        """Resolve this branch to ``(selected_key, messages)``."""
+        rule = self.rule
+        if rule is None and self.name is not None:
+            rule = branch_rules.get(self.name)
+
+        cases = self.cases
+        if cases is None and rule is not None:
+            cases = rule.cases
+        if cases is None:
+            raise ValueError("Branch %r does not define any cases." % (self.name,))
+
+        context_message = message if message is not None else (messages[-1] if messages else None)
+        selected = self.key
+        if selected is None and self.option is not None and context_message is not None:
+            selected = _lookup_option(context_message, self.option)
+        if selected is None and callable(self.select):
+            selected = _call_selector(self.select, BranchContext(rule, context_message, messages))
+        elif selected is None and self.select is not None:
+            selected = self.select
+        elif selected is None and rule is not None and rule.select is not None:
+            selected = rule.resolve_key(BranchContext(rule, context_message, messages))
+        if selected is None and context_message is not None:
+            selected = _lookup_branch_option(context_message)
+        if selected is None:
+            if len(cases) == 1:
+                selected = next(iter(cases))
+            else:
+                raise ValueError("Branch %r did not select a case." % (self.name,))
+
+        default = self.default
+        if default is _MISSING and rule is not None:
+            default = rule.default
+        if selected in cases:
+            case = cases[selected]
+        elif default is not _MISSING:
+            case = default
+        else:
+            raise KeyError("Branch %r has no case %r." % (self.name, selected))
+
+        return selected, _flatten_composition(case, messages)
+
+
+def _lookup_option(message: Message, name: str):
+    if name in message.options:
+        return message.options[name]
+    if name in message.kwargs:
+        return message.kwargs[name]
+    return None
+
+
+def _lookup_branch_option(message: Message):
+    for name in ("pipe_branch_key", "branch_key", "branch"):
+        value = message.options.get(name)
+        if isinstance(value, str):
+            return value
+    return None
+
+
 class pipeline:
     """Chain actors together, passing the result of one actor to the
     next one in line.
 
     Parameters:
-      children(Iterable[Message|pipeline]): A sequence of messages or
-        pipelines.  Child pipelines are flattened into the resulting
-        pipeline.
+      children(Iterable[Message|pipeline|branch]): A sequence of
+        messages, pipelines, or branches.  Child pipelines are
+        flattened into the resulting pipeline and branches are resolved
+        against their registered rules.
       broker(Broker): The broker to run the pipeline on.  Defaults to
         the current global broker.
     """
 
     messages: list[Message]
 
-    def __init__(self, children: Iterable[Message | pipeline], *, broker=None):
+    def __init__(self, children: Iterable[Message | pipeline | branch], *, broker=None):
         self.broker = broker or get_broker()
         messages: list[Message]
         self.messages = messages = []
 
         for child in children:
-            if isinstance(child, pipeline):
+            if isinstance(child, branch):
+                previous = messages[-1] if messages else None
+
+                # If this message was composed before, it already carries
+                # the path that was selected for it.  Never replace that
+                # selection with one computed from current rules.
+                held = (
+                    previous is not None
+                    and "pipe_target" in previous.options
+                    and previous.options.get("pipe_branch_key") is not None
+                )
+                if held:
+                    selected_key = previous.options["pipe_branch_key"]
+                    selected_messages = _expand_pipe_target(previous.options["pipe_target"])
+                else:
+                    selected_key, selected_messages = child.resolve(messages)
+
+                if previous is not None:
+                    if held:
+                        previous.options.setdefault("pipe_branch", child.name)
+                        previous.options.setdefault("pipe_branch_key", selected_key)
+                        previous.options.setdefault("pipe_branch_selection", selected_key)
+                    else:
+                        previous.options["pipe_branch"] = child.name
+                        previous.options["pipe_branch_key"] = selected_key
+                        previous.options["pipe_branch_selection"] = selected_key
+
+                messages.extend(message.copy() for message in selected_messages)
+            elif isinstance(child, pipeline):
                 messages.extend(message.copy() for message in child.messages)
             else:
                 messages.append(child.copy())
 
         for message, next_message in zip(messages, messages[1:]):
+            if "pipe_target" in message.options and "pipe_branch_key" in message.options:
+                continue
             message.options["pipe_target"] = next_message.asdict()
 
     def __len__(self):
@@ -121,6 +505,33 @@ class pipeline:
         delay = max(delay or 0, self.messages[0].options.get("delay") or 0) or None
         self.broker.enqueue(self.messages[0], delay=delay)
         return self
+
+    def resume(self, message=None, *, delay=None):
+        """Continue a pipeline from an already-held message.
+
+        Messages that have already been composed keep their persisted
+        ``pipe_target`` (and branch selection), even if the registered
+        branch rule has changed since then.
+
+        Parameters:
+          message(Message): The message to enqueue.  Defaults to the
+            first message in this pipeline.
+          delay(int): The minimum amount of time, in milliseconds, to
+            delay the message by.
+
+        Returns:
+          pipeline: Itself.
+        """
+        if message is None:
+            message = self.messages[0]
+
+        delay = max(delay or 0, message.options.get("delay") or 0) or None
+        self.broker.enqueue(message, delay=delay)
+        return self
+
+    continue_from = resume
+    resume_from = resume
+    run_from = resume
 
     def get_result(self, *, block=False, timeout=None):
         """Get the result of this pipeline.
@@ -372,3 +783,12 @@ class group:
         """
         for _ in self.get_results(block=True, timeout=timeout):  # pragma: no cover
             pass
+
+
+# Alternate spellings for callers that prefer class-style composition names.
+Branch = branch
+branch_rule = branch
+branch_registry = branch_rules
+route = branch
+select = branch
+switch = branch

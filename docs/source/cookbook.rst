@@ -144,6 +144,32 @@ call |pipeline_get_results|::
   for res in pipe.get_results(block=True):
       ...
 
+Branches
+^^^^^^^^
+
+Sometimes a pipeline needs to follow one of several possible paths.
+Register a named branch rule and use |branch| anywhere a message or
+pipeline can appear in a composition::
+
+  register_branch("payout_method", {
+      "cash": cash_pipeline,
+      "medical": medical_pipeline,
+  })
+
+  pipe = pipeline([
+      confirm_payout.message(payout),
+      branch("payout_method", key=payout.method),
+      record_payout.message(payout),
+  ])
+
+The branch is resolved when the pipeline is composed.  The selected
+path is stored next to the message's ``pipe_target``, so messages that
+have already been queued keep using the path that was selected for
+them even if the registered rule is later changed.  A rule may also be
+given a ``select`` callable instead of an explicit ``key``; the
+callable receives a branch context whose ``message`` attribute is the
+preceding message.
+
 Asyncio Actors
 --------------
 

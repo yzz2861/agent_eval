@@ -35,8 +35,15 @@ Message Composition
 
 .. autoclass:: group
    :members:
+.. autoclass:: branch
+   :members:
 .. autoclass:: pipeline
    :members:
+
+.. autofunction:: register_branch
+.. autofunction:: unregister_branch
+.. autofunction:: get_branch_rule
+.. autofunction:: clear_branch_rules
 
 Message Encoders
 ^^^^^^^^^^^^^^^^
