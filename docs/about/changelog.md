@@ -12,6 +12,8 @@ toc_depth: 2
 ### 🚀 Features
 
 - feat: `INFO` command (server, clients, persistence, replication, cluster and keyspace sections) #654
+- feat(testing): opt-in response delay hook that holds a command's reply after its state has been written back, scoped
+  to one-shot `XREADGROUP` deliveries for pending-entry tests
 
 ### 🐛 Bug Fixes
 

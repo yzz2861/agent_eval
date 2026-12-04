@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import os
 import platform
@@ -9,10 +11,17 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from fakeredis._core._database import Database
+from fakeredis._core._response_delay import (
+    ResponseDelay,
+    ResponseDelayHook,
+    accepts_command_argument,
+    call_with_supported_args,
+)
 from fakeredis._typing import ServerType, VersionType
 from fakeredis.model import AccessControlList, Hash
 
@@ -123,6 +132,8 @@ class FakeServer:
         version: VersionType = (8,),
         server_type: ServerType = "redis",
         config: dict[bytes, bytes] | None = None,
+        response_delay: ResponseDelay | ResponseDelayHook | float | None = None,
+        response_delay_hook: ResponseDelayHook | None = None,
     ) -> None:
         """Initialize a new FakeServer instance.
         :param version: The version of the server (e.g. 6, 7.4, "7.4.1", can also be a tuple)
@@ -156,6 +167,15 @@ class FakeServer:
         self.acl: AccessControlList = AccessControlList()
         self.clients: dict[str, dict[str, Any]] = {}
         self._next_client_id = 1
+        # An opt-in test hook. It is consulted after a command has written back its state but before its reply is
+        # queued.
+        # `response_delay_hook` is kept as a separate alias because it is the name used by older ad-hoc test helpers.
+        if response_delay is not None and response_delay_hook is not None:
+            raise ValueError("give response_delay or response_delay_hook, not both")
+        self.response_delay: ResponseDelay | ResponseDelayHook | float | None = (
+            response_delay if response_delay is not None else response_delay_hook
+        )
+        self.response_delay_hook: ResponseDelayHook | None = response_delay_hook
         # CLIENT PAUSE state. Recorded so CLIENT PAUSE/UNPAUSE validate and round-trip, but command processing is never
         # actually suspended (see CLIENT PAUSE docs).
         self.pause_until: float = 0.0
@@ -165,6 +185,95 @@ class FakeServer:
         self.scan_cursors: OrderedDict[tuple[Any, int], tuple[list[Any], int]] = OrderedDict()
 
     SCAN_CURSORS_LIMIT: ClassVar[int] = 1024
+
+    def delay_response(
+        self,
+        command: str | bytes | Iterable[str | bytes] | None = "XREADGROUP",
+        delay: Any = 0.0,
+        gate: Any = None,
+        when: Callable[..., bool] | None = None,
+        scope: Callable[..., bool] | None = None,
+        once: bool = True,
+        *,
+        seconds: float | None = None,
+    ) -> ResponseDelay:
+        """Enable a response delay hook and return the handle that controls it.
+
+        A `delay` that is an event (rather than a number) is treated as the release `gate`, so a test can write
+        `server.delay_response("XREADGROUP", release)` and release the held reply with `release.set()`.
+        """
+        if seconds is not None:
+            if delay:
+                raise ValueError("give delay or seconds, not both")
+            delay = seconds
+        if isinstance(delay, (threading.Event, asyncio.Event)) or (
+            not isinstance(delay, (int, float)) and callable(delay)
+        ):
+            if gate is not None:
+                raise ValueError("give a release gate once")
+            gate, delay = delay, 0.0
+        spec = ResponseDelay(command=command, seconds=float(delay), gate=gate, when=when, scope=scope, once=once)
+        self.response_delay = spec
+        return spec
+
+    def set_response_delay(
+        self,
+        command: str | bytes | Iterable[str | bytes] | None = "XREADGROUP",
+        delay: Any = 0.0,
+        gate: Any = None,
+        when: Callable[..., bool] | None = None,
+        scope: Callable[..., bool] | None = None,
+        once: bool = True,
+        *,
+        seconds: float | None = None,
+    ) -> ResponseDelay:
+        """Alias for :meth:`delay_response`."""
+        return self.delay_response(command, delay, gate, when, scope, once, seconds=seconds)
+
+    def clear_response_delay(self) -> None:
+        """Remove the current response delay hook."""
+        self.response_delay = None
+        self.response_delay_hook = None
+
+    def response_delay_for(
+        self, socket: Any, command: str, args: tuple[bytes, ...], reply: Any
+    ) -> ResponseDelay | None:
+        """Return the delay that applies to this reply, if any."""
+        hook = self.response_delay if self.response_delay is not None else self.response_delay_hook
+        if hook is None:
+            return None
+        if isinstance(hook, ResponseDelay):
+            return hook if hook.matches(socket, command, args, reply) else None
+        if isinstance(hook, (int, float)) and not isinstance(hook, bool):
+            # A bare duration is expressed on the server rather than through delay_response(), so keep it on the stream
+            # delivery boundary this hook exists for and make it one-shot.
+            spec = ResponseDelay(command="XREADGROUP", seconds=float(hook))
+            return spec if spec.matches(socket, command, args, reply) else None
+        if isinstance(hook, (threading.Event, asyncio.Event)):
+            # A bare event would otherwise pause connection setup; scope it the way the stream tests need it.
+            spec = ResponseDelay(command="XREADGROUP", gate=hook)
+            return spec if spec.matches(socket, command, args, reply) else None
+        if callable(hook):
+            if command.upper() != "XREADGROUP" and not accepts_command_argument(hook):
+                # A reply-only callback cannot choose its command, so keep it on the stream delivery boundary. A callback
+                # that takes `command` (or `*args`) can deliberately opt into the wider behaviour.
+                return None
+            result = call_with_supported_args(hook, command=command, args=args, reply=reply, socket=socket)
+            if result is None or result is False:
+                return None
+            if isinstance(result, ResponseDelay):
+                return result
+            if isinstance(result, (threading.Event, asyncio.Event)):
+                return ResponseDelay(gate=result, once=False)
+            if isinstance(result, bool):
+                # The hook has already done any waiting it wanted to do.
+                return None
+            if isinstance(result, (int, float)):
+                return ResponseDelay(seconds=float(result)) if result > 0 else None
+            if inspect.isawaitable(result):
+                # Async sockets understand this marker and await the hook result themselves.
+                return ResponseDelay(gate=result, once=False)
+        return None
 
     def info_server_fields(self) -> dict[str, Any]:
         """

@@ -70,6 +70,8 @@ class BaseFakeSocket(NotificationsMixin):
         self.responses: queue.Queue[bytes] | None = queue.Queue()
         # Set whenever a response is queued or the socket closes, so FakeSelector can wait for one instead of polling.
         self.response_ready = threading.Event()
+        # Set only on close, so a deliberately delayed reply can stop waiting for a socket that went away.
+        self._closed_event = threading.Event()
         # Prevents parser from processing commands. Not used in this module, but set by aioredis module to prevent new
         # commands being processed while handling a blocking command.
         self._paused = False
@@ -113,11 +115,19 @@ class BaseFakeSocket(NotificationsMixin):
     def server_type(self) -> ServerType:
         return self._server.server_type
 
-    def put_response(self, msg: Any) -> None:
+    def put_response(self, msg: Any, *, command: str | None = None, args: tuple[bytes, ...] = ()) -> None:
         """Put a response message into the queue of responses.
 
         :param msg: The response message.
+        :param command: The command whose reply this is, when it is already known. It lets an opt-in test hook hold the
+            reply back after the command has written its effects, without blocking the server lock.
+        :param args: The command arguments, passed to the response delay hook.
         """
+        server = self._server
+        if server is not None and command is not None:
+            delay = server.response_delay_for(self, command, args, msg)
+            if delay is not None:
+                delay.wait(self)
         # redis.Connection.__del__ might call self.close at any time, which will set self.responses to None. We assume
         # this will happen atomically, and the code below then protects us against this.
         responses = self.responses
@@ -163,6 +173,7 @@ class BaseFakeSocket(NotificationsMixin):
         self._server = None  # type: ignore
         self._db = None  # type: ignore
         self.responses = None
+        self._closed_event.set()
         # Wake a FakeSelector waiting for a response that will now never come.
         self.response_ready.set()
 
@@ -280,7 +291,7 @@ class BaseFakeSocket(NotificationsMixin):
         self._reply_skip, self._reply_skip_next = self._reply_skip_next, False
         if suppressed or isinstance(result, NoResponse):
             return
-        self.put_response(result)
+        self.put_response(result, command=cmd if from_run_command else None, args=tuple(cmd_arguments))
 
     def _run_command(
         self, func: Callable[[Any], Any] | None, sig: Signature, args: list[Any], from_script: bool

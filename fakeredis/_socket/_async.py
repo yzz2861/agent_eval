@@ -22,7 +22,20 @@ class AsyncFakeSocket(FakeSocket):
         self._event_loop = asyncio.get_running_loop()
         self._loop_thread_ident = threading.get_ident()
 
-    def put_response(self, msg: Any) -> None:
+    def put_response(self, msg: Any, *, command: str | None = None, args: tuple[bytes, ...] = ()) -> None:
+        server = self._server
+        if server is not None and command is not None:
+            delay = server.response_delay_for(self, command, args, msg)
+            if delay is not None:
+                self._event_loop.create_task(self._put_delayed_response(delay, msg))
+                return
+        self._enqueue_response(msg)
+
+    async def _put_delayed_response(self, delay: Any, msg: Any) -> None:
+        await delay.async_wait(self)
+        self._enqueue_response(msg)
+
+    def _enqueue_response(self, msg: Any) -> None:
         if not self.responses:
             return
         self.responses.put_nowait(msg)

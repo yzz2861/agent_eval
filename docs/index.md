@@ -174,6 +174,29 @@ ConnectionError: FakeRedis is emulating a connection error.
 True
 ```
 
+### Delaying a reply
+
+Tests can hold a command's reply back after the command has already changed server state. This is useful for checking
+what another connection can observe while the first client is still waiting for its application-level reply. The hook
+is opt-in and one-shot by default:
+
+```python
+import threading
+import fakeredis
+
+server = fakeredis.FakeServer()
+release = threading.Event()
+server.delay_response("XREADGROUP", release, when=lambda args, reply: bool(reply))
+
+# The first XREADGROUP has already claimed an entry, so XPENDING/XREADGROUP ... 0 can see it from another client.
+# release.set() lets the held response reach the first client.
+```
+
+The wait happens outside the server lock, after the command's effects and pending entry list changes are written back.
+For async clients, pass an `asyncio.Event`; the wait yields to the event loop instead of blocking it. Delays are scoped
+to commands and replies selected by `command` and `when`, and `release()`/`cancel()` can open the gate from the handle
+returned by `delay_response`.
+
 Fakeredis implements the same interface as `redis-py`, the popular
 redis client for python, and models the responses of redis 6.x or 7.x.
 
