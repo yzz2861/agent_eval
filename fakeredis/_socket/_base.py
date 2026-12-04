@@ -13,6 +13,7 @@ import redis
 from fakeredis import _msgs as msgs
 from fakeredis._commands import SUPPORTED_COMMANDS, Signature
 from fakeredis._core import CommandItem, FakeServer
+from fakeredis._core._scheduling import SchedulingGate
 from fakeredis._helpers import QUEUED, NoResponse, SimpleError, SimpleString
 from fakeredis._socket._dragonfly import (
     DRAGONFLY_NO_SCRIPT_COMMANDS,
@@ -38,6 +39,7 @@ def _get_next_file_no() -> int:
 class BaseFakeSocket(NotificationsMixin):
     abort_transaction: Callable[[], None]
     _forget_transaction: Callable[[], None]
+    _clear_watches: Callable[[], None]
     _queueing: bool
     ACCEPTED_COMMANDS_WHILE_PUBSUB: ClassVar[set[str]] = {
         "ping",
@@ -226,10 +228,14 @@ class BaseFakeSocket(NotificationsMixin):
         if not fields:
             return
         result: Any
+        occurrence: int | None = None
         cmd, cmd_arguments = extract_command(fields)
         from_run_command = False
         unknown_command = False
         try:
+            scheduling_probe = self._server.scheduling_probe
+            if scheduling_probe is not None:
+                occurrence = scheduling_probe.record_execution(self, cmd)
             try:
                 func, sig = self._name_to_func(cmd)
             except SimpleError:
@@ -273,6 +279,8 @@ class BaseFakeSocket(NotificationsMixin):
                 self._forget_transaction()
                 self._clear_watches()
             result = exc
+        if occurrence is not None and self._server.scheduling_probe is not None:
+            self._server.scheduling_probe.record_completion(self, cmd, occurrence)
         result = self._decode_result(result)
         suppressed = self._reply_off or self._reply_skip
         # Mirror redis' resetClient(): the SKIP armed by CLIENT REPLY SKIP takes effect on the command *after* it, then
@@ -280,7 +288,27 @@ class BaseFakeSocket(NotificationsMixin):
         self._reply_skip, self._reply_skip_next = self._reply_skip_next, False
         if suppressed or isinstance(result, NoResponse):
             return
+        self._deliver_response(result, cmd, occurrence)
+
+    def _deliver_response(self, result: Any, command: str, occurrence: int | None) -> None:
+        scheduling_probe = self._server.scheduling_probe
+        if scheduling_probe is None or occurrence is None:
+            self.put_response(result)
+            return
+        gate = scheduling_probe.take_delivery_gate(self, command, occurrence)
+        if gate is None:
+            scheduling_probe.record_delivery(self, command, occurrence)
+            self.put_response(result)
+            return
+        self._schedule_delivery(gate)
+        scheduling_probe.record_delivery(self, command, occurrence)
         self.put_response(result)
+
+    def _schedule_delivery(
+        self,
+        gate: SchedulingGate,
+    ) -> None:
+        gate.wait()
 
     def _run_command(
         self, func: Callable[[Any], Any] | None, sig: Signature, args: list[Any], from_script: bool

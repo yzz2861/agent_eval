@@ -7,6 +7,7 @@ from typing import Any, Callable
 import redis.asyncio as redis_async
 
 from fakeredis._helpers import NoResponse, SimpleError
+from fakeredis._core._scheduling import SchedulingGate
 from fakeredis._socket._fakesocket import FakeSocket
 from fakeredis._typing import async_timeout
 
@@ -21,6 +22,22 @@ class AsyncFakeSocket(FakeSocket):
         self._response_available: asyncio.Event = asyncio.Event()
         self._event_loop = asyncio.get_running_loop()
         self._loop_thread_ident = threading.get_ident()
+        self._scheduled_delivery_tasks: set[asyncio.Task[None]] = set()
+
+    def _schedule_delivery(
+        self,
+        gate: SchedulingGate,
+    ) -> None:
+        async def wait_for_gate() -> None:
+            try:
+                await gate.wait_async()
+            finally:
+                self.resume()
+
+        self.pause()
+        task = asyncio.ensure_future(wait_for_gate())
+        self._scheduled_delivery_tasks.add(task)
+        task.add_done_callback(self._scheduled_delivery_tasks.discard)
 
     def put_response(self, msg: Any) -> None:
         if not self.responses:
@@ -83,7 +100,7 @@ class AsyncFakeSocket(FakeSocket):
     def _blocking(
         self,
         timeout: float | None,
-        func: Callable[[bool], None],
+        func: Callable[[bool], Any],
         shape: Callable[[Any], Any] | None = None,
     ) -> Any:
         # A command only ever blocks from inside the client's running event loop.

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from fakeredis._core._database import Database
+from fakeredis._core._scheduling import SchedulingProbe
 from fakeredis._typing import ServerType, VersionType
 from fakeredis.model import AccessControlList, Hash
 
@@ -163,6 +164,18 @@ class FakeServer:
         # Where each recent SCAN-family cursor resumes: (the iteration's sorted snapshot, the position in it), keyed by
         # (scan state, cursor). See `_scan`.
         self.scan_cursors: OrderedDict[tuple[Any, int], tuple[list[Any], int]] = OrderedDict()
+        self.scheduling_probe: SchedulingProbe | None = None
+
+    def enable_scheduling_probe(self) -> SchedulingProbe:
+        if self.scheduling_probe is None:
+            self.scheduling_probe = SchedulingProbe()
+        return self.scheduling_probe
+
+    def disable_scheduling_probe(self) -> None:
+        if self.scheduling_probe is not None:
+            probe = self.scheduling_probe
+            self.scheduling_probe = None
+            probe.close()
 
     SCAN_CURSORS_LIMIT: ClassVar[int] = 1024
 
