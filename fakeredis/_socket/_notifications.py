@@ -28,13 +28,13 @@ class NotificationsMixin(CommandsMixinBase):
     ) -> None:
         msg = [b"message", channel, message]
         subs: Iterable[Any] = self._server.subscribers.get(channel, set())
-        for sock in subs:
+        for sock in list(subs):
             sock.put_response(msg)
 
         for pattern, regex in pattern_regex.items():
             if regex.match(channel):
                 pmsg = [b"pmessage", pattern, channel, message]
-                for sock in self._server.psubscribers[pattern]:
+                for sock in list(self._server.psubscribers.get(pattern, ())):
                     sock.put_response(pmsg)
 
     def _keyspace_notifications(self, command_items: list[CommandItem], event: bytes) -> None:

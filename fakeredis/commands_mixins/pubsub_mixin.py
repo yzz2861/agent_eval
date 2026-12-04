@@ -13,7 +13,8 @@ DRAGONFLY_NON_CLUSTER_MSG = "ERR PUBSUB {} is not supported in non cluster mode"
 
 
 class PubSubCommandsMixin(CommandsMixinBase):
-    put_response: Callable[[Any], None]
+    put_response: Callable[[Any], bool]
+    _pubsub_terminated: bool
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -21,6 +22,8 @@ class PubSubCommandsMixin(CommandsMixinBase):
 
     def _subscribe(self, channels: Iterable[bytes], subscribers: dict[bytes, Any], mtype: bytes) -> NoResponse:
         for channel in channels:
+            if self._pubsub_terminated:
+                break
             subs = subscribers[channel]
             if self not in subs:
                 subs.add(self)
@@ -30,6 +33,8 @@ class PubSubCommandsMixin(CommandsMixinBase):
         return NoResponse()
 
     def _unsubscribe(self, channels: Iterable[bytes], subscribers: dict[bytes, Any], mtype: bytes) -> NoResponse:
+        if self._pubsub_terminated:
+            return NoResponse()
         if not channels:
             channels = []
             for channel, subs in subscribers.items():
@@ -44,6 +49,8 @@ class PubSubCommandsMixin(CommandsMixinBase):
                 self._pubsub -= 1
             msg = [mtype, channel, self._pubsub]
             self.put_response(msg)
+            if self._pubsub_terminated:
+                break
         return NoResponse()
 
     def _numsub(self, subscribers: dict[bytes, Any], *channels: bytes) -> list[Any]:
@@ -94,16 +101,16 @@ class PubSubCommandsMixin(CommandsMixinBase):
         receivers = 0
         msg = [b"message", channel, message]
         subs: Iterable[Any] = self._server.subscribers.get(channel, set())
-        for sock in subs:
-            sock.put_response(msg)
-            receivers += 1
-        for pattern, socks in self._server.psubscribers.items():
+        for sock in list(subs):
+            if sock.put_response(msg):
+                receivers += 1
+        for pattern, socks in list(self._server.psubscribers.items()):
             regex = compile_pattern(pattern)
             if regex.match(channel):
                 msg = [b"pmessage", pattern, channel, message]
-                for sock in socks:
-                    sock.put_response(msg)
-                    receivers += 1
+                for sock in list(socks):
+                    if sock.put_response(msg):
+                        receivers += 1
         return receivers
 
     @command((bytes, bytes))
@@ -111,16 +118,16 @@ class PubSubCommandsMixin(CommandsMixinBase):
         receivers = 0
         msg = [b"smessage", channel, message]
         subs: Iterable[Any] = self._shard_subscribers.get(channel, set())
-        for sock in subs:
-            sock.put_response(msg)
-            receivers += 1
-        for pattern, socks in self._server.psubscribers.items():
+        for sock in list(subs):
+            if sock.put_response(msg):
+                receivers += 1
+        for pattern, socks in list(self._server.psubscribers.items()):
             regex = compile_pattern(pattern)
             if regex.match(channel):
                 msg = [b"pmessage", pattern, channel, message]
-                for sock in socks:
-                    sock.put_response(msg)
-                    receivers += 1
+                for sock in list(socks):
+                    if sock.put_response(msg):
+                        receivers += 1
         return receivers
 
     @command(name="PUBSUB NUMPAT", fixed=(), repeat=())

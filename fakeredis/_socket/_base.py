@@ -30,6 +30,12 @@ _file_no_counter = itertools.count(8)
 # Exact types (not subclasses) of reply elements that `_decode_result` has nothing to do for.
 _PLAIN_RESULT_TYPES = frozenset((bytes, int, float, type(None)))
 
+# Pub/Sub replies the queue pressure model counts against its two independent budgets.
+_PUBSUB_ACK_TYPES = frozenset(
+    {b"subscribe", b"unsubscribe", b"psubscribe", b"punsubscribe", b"ssubscribe", b"sunsubscribe", b"pong"}
+)
+_PUBSUB_MESSAGE_TYPES = frozenset({b"message", b"pmessage", b"smessage"})
+
 
 def _get_next_file_no() -> int:
     return next(_file_no_counter)
@@ -89,6 +95,12 @@ class BaseFakeSocket(NotificationsMixin):
         self._unblock_reason: bytes | None = None
         self._subkey_events = []
         self._fieldsets = {}
+        # Test-only Pub/Sub queue pressure accounting. Both counters stay at zero when no model is configured.
+        self._pubsub_pending_acks = 0
+        self._pubsub_pending_messages = 0
+        self._pubsub_terminated = False
+        self._pubsub_termination_reason: str | None = None
+        self._pubsub_queue_lock = threading.Lock()
         self._parser = self._parse_commands()
         self._parser.send(None)
         # Assigned elsewhere
@@ -113,17 +125,99 @@ class BaseFakeSocket(NotificationsMixin):
     def server_type(self) -> ServerType:
         return self._server.server_type
 
-    def put_response(self, msg: Any) -> None:
+    @staticmethod
+    def _pubsub_queue_kind(msg: Any) -> str | None:
+        if not isinstance(msg, (list, tuple)) or not msg:
+            return None
+        reply_type = msg[0]
+        if not isinstance(reply_type, bytes):
+            return None
+        if reply_type in _PUBSUB_ACK_TYPES:
+            return "ack"
+        if reply_type in _PUBSUB_MESSAGE_TYPES:
+            return "message"
+        return None
+
+    def _account_pubsub_response(self, msg: Any) -> bool:
+        """Reserve a placeholder for ``msg``; return False if the queue limit drops it and this subscriber."""
+        if self._pubsub_terminated:
+            return False
+        model = self._server.pubsub_queue_pressure if self._server is not None else None
+        if model is None or not model.enabled:
+            return True
+        kind = self._pubsub_queue_kind(msg)
+        if kind is None:
+            return True
+        limit = model.limit_for(kind)
+        with self._pubsub_queue_lock:
+            if kind == "ack":
+                self._pubsub_pending_acks += 1
+                pending = self._pubsub_pending_acks
+            else:
+                self._pubsub_pending_messages += 1
+                pending = self._pubsub_pending_messages
+            if limit is not None and pending > limit:
+                # The overflowing reply is not delivered, so it must not keep occupying a placeholder.
+                if kind == "ack":
+                    self._pubsub_pending_acks -= 1
+                else:
+                    self._pubsub_pending_messages -= 1
+                self._terminate_pubsub(f"{msgs.PUBSUB_QUEUE_LIMIT_MSG}: {kind} limit {limit}")
+                return False
+        return True
+
+    def _mark_pubsub_response_consumed(self, msg: Any) -> None:
+        kind = self._pubsub_queue_kind(msg)
+        if kind is None:
+            return
+        with self._pubsub_queue_lock:
+            if kind == "ack" and self._pubsub_pending_acks:
+                self._pubsub_pending_acks -= 1
+            elif kind == "message" and self._pubsub_pending_messages:
+                self._pubsub_pending_messages -= 1
+
+    def _terminate_pubsub(self, reason: str) -> None:
+        """Drop this subscriber only: its registrations go away, its socket becomes a connection error."""
+        if self._pubsub_terminated:
+            return
+        self._pubsub_terminated = True
+        self._pubsub_termination_reason = reason
+        self._pubsub = 0
+        self.kill()
+
+    @property
+    def pubsub_pending_acks(self) -> int:
+        return self._pubsub_pending_acks
+
+    @property
+    def pubsub_pending_messages(self) -> int:
+        return self._pubsub_pending_messages
+
+    @property
+    def pubsub_termination_reason(self) -> str | None:
+        return self._pubsub_termination_reason
+
+    @property
+    def connection_error_message(self) -> str:
+        if self._pubsub_termination_reason is None:
+            return msgs.CONNECTION_ERROR_MSG
+        return f"{msgs.CONNECTION_ERROR_MSG} ({self._pubsub_termination_reason})"
+
+    def put_response(self, msg: Any) -> bool:
         """Put a response message into the queue of responses.
 
         :param msg: The response message.
         """
+        if not self._account_pubsub_response(msg):
+            return False
         # redis.Connection.__del__ might call self.close at any time, which will set self.responses to None. We assume
         # this will happen atomically, and the code below then protects us against this.
         responses = self.responses
         if responses:
             responses.put(msg)
             self.response_ready.set()
+            return True
+        return False
 
     def pause(self) -> None:
         self._paused = True
@@ -151,6 +245,8 @@ class BaseFakeSocket(NotificationsMixin):
         except ValueError:  # already closed by its owner
             pass
         self._cleanup(self._server)
+        # Wake sync readers (and let AsyncFakeSocket's override wake its event loop).
+        self.response_ready.set()
 
     def close(self) -> None:
         # Mark ourselves for cleanup. This might be called from redis.Connection.__del__, which the garbage collection

@@ -13,6 +13,9 @@ class FakeSelector:
         return responses is not None and responses.qsize() > 0
 
     def check_can_read(self, timeout: float | None) -> bool:
+        if getattr(self.sock, "_pubsub_terminated", False):
+            # A killed socket still has a terminal connection error to report, so the client must read it.
+            return True
         if self._has_response():
             return True
         if timeout is not None and timeout <= 0:

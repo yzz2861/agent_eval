@@ -12,6 +12,8 @@ toc_depth: 2
 ### 🚀 Features
 
 - feat: `INFO` command (server, clients, persistence, replication, cluster and keyspace sections) #654
+- feat: test-only Pub/Sub queue pressure model for `FakeServer`: independent acknowledgement and message placeholders,
+  per-subscriber termination at the configured limit, and `PUBLISH` counts that exclude terminated subscribers
 
 ### 🐛 Bug Fixes
 

@@ -8,11 +8,18 @@ import struct
 import threading
 import time
 import weakref
+from collections.abc import Mapping
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from fakeredis._core._database import Database
+from fakeredis._core._pubsub import (
+    PubSubQueuePressureModel,
+    _key_kind,
+    coerce_pubsub_queue_pressure,
+    model_from_options,
+)
 from fakeredis._typing import ServerType, VersionType
 from fakeredis.model import AccessControlList, Hash
 
@@ -123,6 +130,8 @@ class FakeServer:
         version: VersionType = (8,),
         server_type: ServerType = "redis",
         config: dict[bytes, bytes] | None = None,
+        pubsub_queue_pressure: Any = None,
+        **kwargs: Any,
     ) -> None:
         """Initialize a new FakeServer instance.
         :param version: The version of the server (e.g. 6, 7.4, "7.4.1", can also be a tuple)
@@ -132,7 +141,17 @@ class FakeServer:
         Configuration options:
         - `requirepass`: The password required to authenticate to the server.
         - `aclfile`: The path to the ACL file.
+        - `pubsub_queue_pressure`: Test-only Pub/Sub outbound queue model. See
+          :class:`PubSubQueuePressureModel`; it is never enabled unless configured.
         """
+        options = dict(kwargs)
+        if pubsub_queue_pressure is not None:
+            options["pubsub_queue_pressure"] = pubsub_queue_pressure
+        pressure, remaining = model_from_options(options, config=config)
+        if remaining:
+            unexpected = ", ".join(sorted(remaining))
+            raise TypeError(f"unexpected FakeServer argument(s): {unexpected}")
+
         self.lock = threading.Lock()
         self.dbs: dict[int, Database] = defaultdict(lambda: Database(self.lock))
         # Maps channel/pattern to a weak set of sockets
@@ -163,8 +182,74 @@ class FakeServer:
         # Where each recent SCAN-family cursor resumes: (the iteration's sorted snapshot, the position in it), keyed by
         # (scan state, cursor). See `_scan`.
         self.scan_cursors: OrderedDict[tuple[Any, int], tuple[list[Any], int]] = OrderedDict()
+        self._pubsub_queue_pressure = pressure
 
     SCAN_CURSORS_LIMIT: ClassVar[int] = 1024
+
+    @property
+    def pubsub_queue_pressure(self) -> PubSubQueuePressureModel | None:
+        return self._pubsub_queue_pressure
+
+    @pubsub_queue_pressure.setter
+    def pubsub_queue_pressure(self, value: Any) -> None:
+        self._pubsub_queue_pressure = coerce_pubsub_queue_pressure(value)
+
+    # Common spellings for the same model, usable both as constructor keywords (handled above) and as attributes.
+    pubsub_pressure = pubsub_queue_pressure
+    pubsub_queue_model = pubsub_queue_pressure
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "pubsub_queue_limits":
+            self.pubsub_queue_pressure = value
+            return
+        if name.startswith("pubsub") and name not in (
+            "pubsub_queue_pressure",
+            "pubsub_pressure",
+            "pubsub_queue_model",
+            "pubsub_queue_limits",
+        ):
+            kind = _key_kind(name)
+            if kind is not None:
+                if isinstance(value, (Mapping, PubSubQueuePressureModel)):
+                    self.pubsub_queue_pressure = value
+                    return
+                model = getattr(self, "_pubsub_queue_pressure", None) or PubSubQueuePressureModel()
+                if kind == "ack":
+                    model.ack_limit = value
+                elif kind == "message":
+                    model.message_limit = value
+                else:
+                    model.ack_limit = value
+                    model.message_limit = value
+                object.__setattr__(self, "_pubsub_queue_pressure", model)
+                return
+        object.__setattr__(self, name, value)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("pubsub"):
+            kind = _key_kind(name)
+            model = object.__getattribute__(self, "_pubsub_queue_pressure")
+            if kind is not None:
+                if model is None:
+                    return None
+                if kind == "both":
+                    if model.command_ack_limit == model.business_message_limit:
+                        return model.command_ack_limit
+                    return model.command_ack_limit, model.business_message_limit
+                return model.limit_for(kind)
+        raise AttributeError(name)
+
+    def configure_pubsub_queue_pressure(
+        self, pressure: Any = None, /, **limits: Any
+    ) -> PubSubQueuePressureModel | None:
+        """Install or replace the test-only queue pressure model after construction."""
+        if pressure is None and limits:
+            pressure = PubSubQueuePressureModel(**limits)
+        self.pubsub_queue_pressure = pressure
+        return self.pubsub_queue_pressure
+
+    set_pubsub_queue_pressure = configure_pubsub_queue_pressure
+    enable_pubsub_queue_pressure = configure_pubsub_queue_pressure
 
     def info_server_fields(self) -> dict[str, Any]:
         """

@@ -20,7 +20,9 @@ class FakeReader:
         self._socket = socket
 
     async def read(self, _: int) -> bytes:
-        return await self._socket.responses.get()  # type:ignore
+        response = await self._socket.responses.get()  # type:ignore
+        self._socket._mark_pubsub_response_consumed(response)
+        return response
 
     def at_eof(self) -> bool:
         return self._socket.responses.empty() and not self._socket._server.connected
@@ -97,6 +99,8 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
     async def can_read(self, timeout: float | None = 0) -> bool:
         if not self.is_connected:
             await self.connect()
+        if self._sock is not None and getattr(self._sock, "_pubsub_terminated", False):
+            return True
         if timeout == 0:
             return self._sock is not None and not self._sock.responses.empty()
         # asyncio.Queue has no "wait until non-empty without consuming" API, so wait on the socket's _response_available
@@ -111,6 +115,8 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
         while True:
             if self._sock is None:
                 return False
+            if getattr(self._sock, "_pubsub_terminated", False):
+                return True
             if not self._sock.responses.empty():
                 return True
             self._sock._response_available.clear()
@@ -151,6 +157,8 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
     async def _read_response(self, **kwargs: Any) -> Any:
         if not self._sock:
             raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
+        if getattr(self._sock, "_pubsub_terminated", False):
+            raise self._connection_error_class(self._sock.connection_error_message)
         if not self._server.connected:
             try:
                 return self._sock.responses.get_nowait()
@@ -160,6 +168,8 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
                 raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
         timeout: float | None = kwargs.pop("timeout", None)
         can_read = await self.can_read(timeout)
+        if self._sock is not None and getattr(self._sock, "_pubsub_terminated", False):
+            raise self._connection_error_class(self._sock.connection_error_message)
         return await self._reader.read(0) if can_read and self._reader else None
 
 

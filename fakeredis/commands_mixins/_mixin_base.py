@@ -177,7 +177,8 @@ class CommandsMixinBase:
 
         This is called with the server lock held, but it may be some time after self.close.
         """
-        for subs in server.subscribers.values():
-            subs.discard(self)
-        for subs in server.psubscribers.values():
-            subs.discard(self)
+        for registry in (server.subscribers, server.psubscribers, server.ssubscribers):
+            for channel, subs in list(registry.items()):
+                subs.discard(self)
+                if not subs:
+                    del registry[channel]

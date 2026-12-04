@@ -56,6 +56,8 @@ class FakeBaseConnection(FakeBaseConnectionMixin):
         )
 
     def can_read(self, timeout: float | None = 0) -> bool:
+        if self._sock is not None and getattr(self._sock, "_pubsub_terminated", False):
+            return True
         if not self._server.connected:
             return True
         if not self._sock:
@@ -68,6 +70,8 @@ class FakeBaseConnection(FakeBaseConnectionMixin):
     def read_response(self, **kwargs: Any) -> Any:
         if not self._sock:
             raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
+        if getattr(self._sock, "_pubsub_terminated", False):
+            raise self._connection_error_class(self._sock.connection_error_message)
         if not self._server.connected:
             try:
                 response = self._sock.responses.get_nowait()
@@ -78,6 +82,7 @@ class FakeBaseConnection(FakeBaseConnectionMixin):
         else:
             response = self._sock.responses.get()
 
+        self._sock._mark_pubsub_response_consumed(response)
         self._defer_health_check(self._health_check_clock())
         if isinstance(response, RaiseErrorTypes):
             raise response

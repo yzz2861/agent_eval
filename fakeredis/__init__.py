@@ -9,6 +9,7 @@ from ._clients import (
     TcpFakeServer,
 )
 from ._core import FakeServer
+from ._core import PubSubPressureModel, PubSubQueueModel, PubSubQueuePressure, PubSubQueuePressureModel
 from .aioredis import FakeConnection as FakeAsyncConnection
 
 __version__ = _typing.lib_version
@@ -28,6 +29,10 @@ __all__ = [
     "FakeRedisConnection",
     "FakeServer",
     "FakeStrictRedis",
+    "PubSubPressureModel",
+    "PubSubQueueModel",
+    "PubSubQueuePressure",
+    "PubSubQueuePressureModel",
     "TcpFakeServer",
 ]
 

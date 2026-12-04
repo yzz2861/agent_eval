@@ -93,6 +93,7 @@ DRAGONFLY_COMMAND_IN_SCRIPT_MSG = "ERR This Redis command is not allowed from sc
 BAD_SUBCOMMAND_MSG = "ERR Unknown {} subcommand or wrong # of args."
 BAD_COMMAND_IN_PUBSUB_MSG = "ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context"
 CONNECTION_ERROR_MSG = "FakeRedis is emulating a connection error."
+PUBSUB_QUEUE_LIMIT_MSG = "PubSub outbound queue limit exceeded"
 REQUIRES_MORE_ARGS_MSG = "ERR {} requires {} arguments or more."
 LOG_INVALID_DEBUG_LEVEL_MSG = "ERR Invalid debug level."
 LUA_COMMAND_ARG_MSG6 = "ERR Lua redis() command arguments must be strings or integers"

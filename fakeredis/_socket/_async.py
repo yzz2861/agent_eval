@@ -22,9 +22,11 @@ class AsyncFakeSocket(FakeSocket):
         self._event_loop = asyncio.get_running_loop()
         self._loop_thread_ident = threading.get_ident()
 
-    def put_response(self, msg: Any) -> None:
+    def put_response(self, msg: Any) -> bool:
+        if not self._account_pubsub_response(msg):
+            return False
         if not self.responses:
-            return
+            return False
         self.responses.put_nowait(msg)
         if threading.get_ident() == self._loop_thread_ident:
             self._response_available.set()
@@ -36,6 +38,18 @@ class AsyncFakeSocket(FakeSocket):
                 self._event_loop.call_soon_threadsafe(self._response_available.set)
             except RuntimeError:  # the loop is already closed
                 pass
+        return True
+
+    def kill(self) -> None:
+        super().kill()
+        # A subscriber can be terminated by another thread's PUBLISH, so wake any coroutine blocked in can_read().
+        try:
+            if threading.get_ident() == self._loop_thread_ident:
+                self._response_available.set()
+            else:
+                self._event_loop.call_soon_threadsafe(self._response_available.set)
+        except RuntimeError:  # the loop is already closed
+            pass
 
     async def _async_blocking(
         self,

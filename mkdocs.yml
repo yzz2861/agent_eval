@@ -96,6 +96,7 @@ nav:
   - Guides:
       - Implementing support for a command: guides/implement-command.md
       - Write a new test case: guides/test-case.md
+      - Pub/Sub queue pressure: guides/pubsub-queue-pressure.md
   - About:
       - Release Notes: about/changelog.md
       - Contributing: about/contributing.md
