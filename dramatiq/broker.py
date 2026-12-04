@@ -108,23 +108,29 @@ class Broker:
         for m in middleware:
             self.add_middleware(m)
 
-    def emit_before(self, signal: str, *args: Any, **kwargs: Any) -> None:
+    def emit_before(self, signal: str, *args: Any, **kwargs: Any) -> Any:
         signal = "before_" + signal
+        result = None
         for middleware in self.middleware:
             try:
-                getattr(middleware, signal)(self, *args, **kwargs)
+                middleware_result = getattr(middleware, signal)(self, *args, **kwargs)
+                result = result if result is not None else middleware_result
             except MiddlewareError:
                 raise
             except Exception:
                 self.logger.critical("Unexpected failure in %s of %r.", signal, middleware, exc_info=True)
+        return result
 
-    def emit_after(self, signal: str, *args: Any, **kwargs: Any) -> None:
+    def emit_after(self, signal: str, *args: Any, **kwargs: Any) -> Optional[BaseException]:
         signal = "after_" + signal
+        error = None
         for middleware in reversed(self.middleware):
             try:
                 getattr(middleware, signal)(self, *args, **kwargs)
-            except Exception:
+            except Exception as exception:
                 self.logger.critical("Unexpected failure in %s of %r.", signal, middleware, exc_info=True)
+                error = error or exception
+        return error
 
     def add_middleware(
         self,
@@ -396,9 +402,13 @@ class MessageProxy:
         options: dict[str, Any]
         message_id: str
         message_timestamp: int
+        rejected: bool
+        rejection: Optional[Any]
 
     def __init__(self, message: Message) -> None:
         self.failed = False
+        self.rejected = False
+        self.rejection: Optional[Any] = None
         self._message = message
         self._exception: Optional[BaseException] = None
 

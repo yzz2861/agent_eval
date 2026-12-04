@@ -22,7 +22,7 @@ from .asyncio import AsyncIO
 from .callbacks import Callbacks
 from .current_message import CurrentMessage
 from .group_callbacks import GroupCallbacks
-from .middleware import Middleware, MiddlewareError, SkipMessage
+from .middleware import MessageRejected, Middleware, MiddlewareError, RejectMessage, SkipMessage
 from .pipelines import Pipelines
 from .retries import Retries
 from .shutdown import Shutdown, ShutdownNotifications
@@ -34,6 +34,7 @@ __all__ = [
     "Middleware",
     "MiddlewareError",
     "SkipMessage",
+    "RejectMessage",
     # Threading
     "Interrupt",
     "raise_thread_exception",

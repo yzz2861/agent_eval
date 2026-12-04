@@ -30,7 +30,7 @@ from .broker import Broker, Consumer, MessageProxy
 from .common import current_millis, iter_queue, join_all, q_name
 from .errors import ActorNotFound, BrokerConnectionError, RateLimitExceeded, Retry
 from .logging import get_logger
-from .middleware import Middleware, SkipMessage
+from .middleware import MessageRejected, Middleware, RejectMessage, SkipMessage
 from .results.middleware import Results
 
 #: The number of milliseconds to wait before restarting consumers
@@ -552,7 +552,14 @@ class WorkerThread(Thread):
         actor = None
         try:
             self.logger.debug("Received message %s with id %r.", message, message.message_id)
-            self.broker.emit_before("process_message", message)
+            rejection = self.broker.emit_before("process_message", message)
+            if rejection is not None:
+                if not isinstance(rejection, RejectMessage):
+                    raise TypeError(
+                        f"{type(rejection).__name__} is not a RejectMessage; "
+                        "before_process_message must return RejectMessage or None"
+                    )
+                raise MessageRejected(rejection)
 
             res = None
             if not message.failed:
@@ -577,6 +584,15 @@ class WorkerThread(Thread):
                 message.stuff_exception(e)
             self.logger.warning("Message %s was skipped.", message)
             self.broker.emit_after("skip_message", message)
+
+        except MessageRejected as e:
+            message.rejected = True
+            message.rejection = e.decision
+            self.logger.warning("Message %s was rejected: %s.", message, e.decision.code)
+            rejection_error = self.broker.emit_after("reject_message", message, decision=e.decision)
+            if rejection_error is not None:
+                message.fail()
+                message.stuff_exception(rejection_error)
 
         except BaseException as e:
             message.stuff_exception(e)

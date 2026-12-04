@@ -170,6 +170,14 @@ class Prometheus(Middleware):
 
     after_skip_message = after_process_message
 
+    def after_reject_message(self, broker, message, *, decision):
+        labels = (message.queue_name, message.actor_name)
+        message_start_time = self.message_start_times.pop(message.message_id, current_millis())
+        message_duration = current_millis() - message_start_time
+        self.message_durations.labels(*labels).observe(message_duration)
+        self.inprogress_messages.labels(*labels).dec()
+        self.total_messages.labels(*labels).inc()
+
 
 class _metrics_handler(BaseHTTPRequestHandler):
     def do_GET(self):

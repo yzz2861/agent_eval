@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
@@ -35,6 +36,33 @@ class SkipMessage(MiddlewareError):
     """An exception that may be raised by Middleware inside the
     ``before_process_message`` hook in order to skip a message.
     """
+
+
+@dataclasses.dataclass(frozen=True)
+class RejectMessage:
+    """A structured decision returned by middleware to reject a message.
+
+    Middleware may return an instance of this class from
+    ``before_process_message`` to prevent the actor from being called.
+    The original message keeps its identity and is acknowledged or
+    rejected by the normal post-processing hooks after the middleware
+    has handled the decision.
+
+    Parameters:
+      code: A stable, machine-readable rejection code.
+      reason: A human-readable explanation of the rejection.
+    """
+
+    code: str
+    reason: str = ""
+
+
+class MessageRejected(MiddlewareError):
+    """Internal control-flow exception for a RejectMessage decision."""
+
+    def __init__(self, decision: RejectMessage):
+        self.decision = decision
+        super().__init__(decision.reason or decision.code)
 
 
 class Middleware:
@@ -98,8 +126,16 @@ class Middleware:
     def before_delay_message(self, broker: Broker, message: MessageProxy) -> None:
         """Called before a message has been delayed in worker memory."""
 
-    def before_process_message(self, broker: Broker, message: MessageProxy) -> None:
+    def before_process_message(
+        self,
+        broker: Broker,
+        message: MessageProxy,
+    ) -> Optional[RejectMessage]:
         """Called before a message is processed.
+
+        Returns:
+          RejectMessage: If the current message should be rejected
+            before its actor is called.
 
         Raises:
           SkipMessage: If the current message should be skipped.  When
@@ -121,6 +157,15 @@ class Middleware:
         """Called instead of ``after_process_message`` after a message
         has been skipped.
         """
+
+    def after_reject_message(
+        self,
+        broker: Broker,
+        message: MessageProxy,
+        *,
+        decision: RejectMessage,
+    ) -> None:
+        """Called after a message has been rejected before processing."""
 
     def after_process_boot(self, broker: Broker) -> None:
         """Called immediately after subprocess start up."""

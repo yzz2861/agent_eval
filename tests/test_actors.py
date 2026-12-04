@@ -11,7 +11,7 @@ import dramatiq
 import dramatiq.worker
 from dramatiq import Message, Middleware
 from dramatiq.errors import ActorNotFound, RateLimitExceeded
-from dramatiq.middleware import CurrentMessage, SkipMessage, TimeLimitExceeded
+from dramatiq.middleware import CurrentMessage, RejectMessage, SkipMessage, TimeLimitExceeded
 
 from .common import skip_on_pypy, worker
 
@@ -393,6 +393,86 @@ def test_middleware_can_decide_to_skip_messages(stub_broker, stub_worker):
 
     # And the skipped_messages list to contain one item
     assert sum(skipped_messages) == 1
+
+
+def test_middleware_can_reject_messages_before_they_are_processed(stub_broker, stub_worker):
+    manual_inbox = []
+    calls = []
+
+    class RejectUnsupportedWeighingDevice(Middleware):
+        def before_process_message(self, broker, message):
+            if message.kwargs.get("device_type") == "unsupported-scale":
+                return RejectMessage(
+                    code="UNSUPPORTED_WEIGHING_DEVICE",
+                    reason="This weighing device requires manual processing.",
+                )
+
+        def after_reject_message(self, broker, message, *, decision):
+            manual_inbox.append(
+                {
+                    "code": decision.code,
+                    "reason": decision.reason,
+                    "actor_name": message.actor_name,
+                    "message_id": message.message_id,
+                }
+            )
+
+    stub_broker.add_middleware(RejectUnsupportedWeighingDevice())
+
+    @dramatiq.actor
+    def weigh_container(device_type):
+        calls.append(device_type)
+
+    sent_message = weigh_container.send(device_type="unsupported-scale")
+
+    stub_broker.join(weigh_container.queue_name)
+    stub_worker.join()
+
+    assert calls == []
+    assert stub_broker.dead_letters == []
+    assert manual_inbox[0]["code"] == "UNSUPPORTED_WEIGHING_DEVICE"
+    assert manual_inbox == [
+        {
+            "code": "UNSUPPORTED_WEIGHING_DEVICE",
+            "reason": "This weighing device requires manual processing.",
+            "actor_name": weigh_container.actor_name,
+            "message_id": sent_message.message_id,
+        }
+    ]
+
+
+def test_rejected_messages_have_a_destination_when_manual_inbox_writes_fail(stub_broker, stub_worker):
+    calls = []
+
+    class RejectAndFailManualInbox(Middleware):
+        def before_process_message(self, broker, message):
+            return RejectMessage(
+                code="UNSUPPORTED_WEIGHING_DEVICE",
+                reason="This weighing device requires manual processing.",
+            )
+
+        def after_reject_message(self, broker, message, *, decision):
+            raise RuntimeError("manual inbox is unavailable")
+
+    stub_broker.add_middleware(RejectAndFailManualInbox())
+
+    @dramatiq.actor
+    def weigh_container(device_type):
+        calls.append(device_type)
+
+    sent_message = weigh_container.send(device_type="unsupported-scale")
+
+    stub_broker.join(weigh_container.queue_name, fail_fast=False)
+    stub_worker.join()
+
+    assert calls == []
+    assert len(stub_broker.dead_letters) == 1
+
+    dead_letter = stub_broker.dead_letters[0]
+    assert dead_letter.message_id == sent_message.message_id
+    assert dead_letter.actor_name == weigh_container.actor_name
+    assert dead_letter.rejection.code == "UNSUPPORTED_WEIGHING_DEVICE"
+    assert isinstance(dead_letter._exception, RuntimeError)
 
 
 def test_workers_can_be_paused(stub_broker, stub_worker):

@@ -84,6 +84,9 @@ and can be subclassed to implement custom middleware.
 .. autoclass:: Middleware
    :members:
    :member-order: bysource
+.. autoclass:: dramatiq.RejectMessage
+   :members:
+   :member-order: bysource
 
 .. _default-middleware:
 
