@@ -35,33 +35,80 @@ class JsonPatchException(Exception):
     def __init__(self, *args: object, op: Any = None) -> None: ...
 
 class InvalidJsonPatch(JsonPatchException): ...
+class InvalidJsonNumber(InvalidJsonPatch, ValueError): ...
 class JsonPatchConflict(JsonPatchException): ...
 class JsonPatchPathNotFound(JsonPatchConflict): ...
 class JsonPatchTestFailed(JsonPatchException, AssertionError): ...
 
 def multidict(ordered_pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]: ...
+
+class NumberContract:
+    precision: int | None
+    scale: int | None
+    mode: str
+    allow_nonfinite: bool
+    def __init__(
+        self,
+        precision: int | None = ...,
+        scale: int | None = ...,
+        mode: str = ...,
+        allow_nonfinite: bool = ...,
+        context: Any = ...,
+        max_digits: int | None = ...,
+        decimal_places: int | None = ...,
+        quantum: Any = ...,
+        min_unit: Any = ...,
+        smallest_unit: Any = ...,
+        **unknown: Any,
+    ) -> None: ...
+    @staticmethod
+    def is_number(value: Any) -> bool: ...
+    def to_decimal(self, value: Any) -> Any: ...
+    def check(self, value: Any, _seen: set[int] | None = ...) -> Any: ...
+    def validate(self, value: Any, _seen: set[int] | None = ...) -> Any: ...
+    def check_patch(self, patch: Iterable[_Operation]) -> Iterable[_Operation]: ...
+    def numeric_equal(self, first: Any, second: Any) -> bool: ...
+    def equal(self, first: Any, second: Any) -> bool: ...
+    def key(self, value: Any, _seen: set[int] | None = ...) -> Any: ...
+    def canonical(self, value: Any, _seen: set[int] | None = ...) -> Any: ...
+
+NumericContract = NumberContract
+NumberPolicy = NumberContract
+DEFAULT_NUMBER_CONTRACT: NumberContract
+
 def apply_patch(
     doc: Any,
     patch: str | bytes | Iterable[_Operation],
     in_place: bool = False,
     pointer_cls: type[JsonPointer] = ...,
     atomic: bool = False,
+    numbers: NumberContract | None = ...,
+    **number_aliases: Any,
 ) -> Any: ...
 def make_patch(
     src: Any,
     dst: Any,
     pointer_cls: type[JsonPointer] = ...,
     generate_test_ops: bool = False,
+    numbers: NumberContract | None = ...,
+    **number_aliases: Any,
 ) -> JsonPatch: ...
 def path_split(path: str, pointer_cls: type[JsonPointer] = ...) -> tuple[str, ...]: ...
 def path_join(parts: Iterable[str | int], pointer_cls: type[JsonPointer] = ...) -> str: ...
 
 class PatchOperation:
     pointer_cls: type[JsonPointer]
+    number_contract: NumberContract
     location: str
     pointer: JsonPointer
     operation: dict[str, Any]
-    def __init__(self, operation: _Operation, pointer_cls: type[JsonPointer] = ...) -> None: ...
+    def __init__(
+        self,
+        operation: _Operation,
+        pointer_cls: type[JsonPointer] = ...,
+        numbers: NumberContract | None = ...,
+        **number_aliases: Any,
+    ) -> None: ...
     def apply(self, obj: Any) -> Any: ...
     def __hash__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
@@ -97,8 +144,15 @@ class JsonPatch:
     json_loader: ClassVar[Callable[..., Any]]
     operations: ClassVar[MappingProxyType[str, type[PatchOperation]]]
     pointer_cls: type[JsonPointer]
+    number_contract: NumberContract
     patch: list[dict[str, Any]]
-    def __init__(self, patch: Iterable[_Operation], pointer_cls: type[JsonPointer] = ...) -> None: ...
+    def __init__(
+        self,
+        patch: Iterable[_Operation],
+        pointer_cls: type[JsonPointer] = ...,
+        numbers: NumberContract | None = ...,
+        **number_aliases: Any,
+    ) -> None: ...
     def __bool__(self) -> bool: ...
     def __iter__(self) -> Iterator[dict[str, Any]]: ...
     def __hash__(self) -> int: ...
@@ -109,6 +163,8 @@ class JsonPatch:
         patch_str: str | bytes | bytearray,
         loads: Callable[[Any], Any] | None = None,
         pointer_cls: type[JsonPointer] = ...,
+        numbers: NumberContract | None = ...,
+        **number_aliases: Any,
     ) -> Self: ...
     @classmethod
     def from_diff(
@@ -119,9 +175,18 @@ class JsonPatch:
         dumps: Callable[[Any], str] | None = None,
         pointer_cls: type[JsonPointer] = ...,
         generate_test_ops: bool = False,
+        numbers: NumberContract | None = ...,
+        **number_aliases: Any,
     ) -> Self: ...
     def to_string(self, dumps: Callable[[Any], str] | None = None) -> str: ...
-    def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
+    def apply(
+        self,
+        obj: Any,
+        in_place: bool = False,
+        atomic: bool = False,
+        numbers: NumberContract | None = ...,
+        **number_aliases: Any,
+    ) -> Any: ...
 
 class JsonPatchWithAppend(JsonPatch): ...
 
@@ -132,6 +197,7 @@ class DiffBuilder:
     pointer_cls: type[JsonPointer]
     optimization: bool
     generate_test_ops: bool
+    number_contract: NumberContract
     src_doc: Any
     dst_doc: Any
     def __init__(
@@ -142,6 +208,8 @@ class DiffBuilder:
         pointer_cls: type[JsonPointer] = ...,
         optimization: bool = True,
         generate_test_ops: bool = False,
+        numbers: NumberContract | None = ...,
+        **number_aliases: Any,
     ) -> None: ...
     def store_index(self, value: Any, index: Any, st: int) -> None: ...
     def take_index(self, value: Any, st: int) -> Any: ...

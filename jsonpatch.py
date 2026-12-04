@@ -35,8 +35,10 @@
 import bisect
 import collections
 import copy
+import decimal
 import functools
 import json
+import math
 from collections.abc import (Mapping, MutableMapping, MutableSequence,
                              Sequence)
 from difflib import SequenceMatcher
@@ -83,6 +85,17 @@ class JsonPatchException(Exception):
 
 class InvalidJsonPatch(JsonPatchException):
     """ Raised if an invalid JSON Patch is created """
+
+
+class InvalidJsonNumber(InvalidJsonPatch, ValueError):
+    """Raised for numbers that do not have a valid JSON representation.
+
+    JSON numbers are finite decimals.  The values ``NaN``, ``Infinity``
+    and ``-Infinity``, including their ``decimal.Decimal`` counterparts,
+    are not JSON numbers, so a patch that has to carry one is rejected.
+    The class is also a :class:`ValueError`, so callers can catch the problem
+    as either a patch error or an invalid value.
+    """
 
 
 class JsonPatchConflict(JsonPatchException):
@@ -135,8 +148,361 @@ def multidict(ordered_pairs):
 _jsonloads = functools.partial(json.loads, object_pairs_hook=multidict)
 
 
+def _json_dumps_numbers(value):
+    """Serialize a patch like json.dumps, but keep Decimal as a number.
+
+    The stdlib encoder has no hook for emitting a number with more precision
+    than a float can hold.  Decimal values are replaced by an unlikely string
+    marker for the stdlib encoder, then put back as raw JSON numbers, which
+    preserves both precision and exponent (``Decimal('0.10')`` stays
+    ``0.10``).  Non-finite values are rejected instead of being emitted as the
+    non-JSON tokens ``NaN``/``Infinity``.
+    """
+    decimals = []
+
+    def convert(item):
+        if isinstance(item, decimal.Decimal):
+            if not item.is_finite():
+                raise InvalidJsonNumber(
+                    'non-finite numbers are not valid JSON: {0!r}'.format(item))
+            marker = '\x00jsonpatch-number-{0}-{1}\x00'.format(
+                id(item), len(decimals))
+            decimals.append((json.dumps(marker), str(item)))
+            return marker
+        if isinstance(item, Mapping):
+            return {key: convert(member) for key, member in item.items()}
+        if isinstance(item, Sequence) and \
+                not isinstance(item, (str, bytes, bytearray)):
+            return [convert(member) for member in item]
+        if isinstance(item, float) and not math.isfinite(item):
+            raise InvalidJsonNumber(
+                'non-finite numbers are not valid JSON: {0!r}'.format(item))
+        return item
+
+    encoded = json.dumps(convert(value))
+    for marker, number in decimals:
+        encoded = encoded.replace(marker, number)
+    return encoded
+
+
+class NumberContract:
+    """The explicit contract for JSON numbers used by this module.
+
+    Python has two useful representations of a decimal number: the
+    ``int`` and ``float`` values that :mod:`json` produces by default, and
+    :class:`decimal.Decimal`, which is what a server commonly gets when it
+    decodes a string from an upstream system.  This class defines how those
+    values are compared and how they are kept when patches are generated.
+
+    The contract is:
+
+    * Booleans are not numbers.  ``True`` is only equal to ``True`` and
+      ``False`` only to ``False``; neither is equal to ``1`` or ``0``.
+    * ``int``, ``float`` and ``Decimal`` values are compared by their exact
+      decimal value.  ``0.10`` and ``0.1`` are equal, and a float is read
+      through its shortest round-tripping decimal representation, so
+      ``Decimal('0.1')`` equals the JSON number ``0.1`` without picking up
+      binary floating-point noise.
+    * The value stored in a generated patch keeps the type and exponent of
+      the destination value.  In particular, ``Decimal('0.10')`` remains
+      ``Decimal('0.10')``, which preserves the smallest billing unit even
+      though it compares equal to ``Decimal('0.1')``.
+    * Finite numbers only.  ``NaN``, ``sNaN``, ``Infinity`` and
+      ``-Infinity`` have no legal JSON representation and raise
+      :class:`InvalidJsonNumber` when a patch is generated, built or
+      applied.
+
+    Optional limits can make the boundary explicit.  ``precision`` is the
+    maximum number of significant decimal digits and ``scale`` is the
+    maximum number of decimal places.  A number outside either limit raises
+    :class:`InvalidJsonNumber` rather than being rounded silently.
+
+    ``mode='exact'`` (the default) keeps the destination's number
+    representation when deciding whether the documents differ, like the
+    historical ``json.dumps`` based diff.  ``mode='value'`` compares all
+    numbers by numeric value only, so ``1``, ``1.0`` and ``Decimal('1.00')``
+    are treated as the same value by :meth:`JsonPatch.from_diff` as well.
+    :class:`TestOperation` always compares numbers by value, independent of
+    this mode.
+    """
+
+    _MODES = ('exact', 'value')
+
+    def __init__(self, precision=None, scale=None, mode='exact',
+                 allow_nonfinite=False, context=None, max_digits=None,
+                 decimal_places=None, quantum=None, min_unit=None,
+                 smallest_unit=None, **unknown):
+        if unknown:
+            unexpected = next(iter(unknown))
+            raise TypeError("unexpected keyword argument '{0}'"
+                            .format(unexpected))
+        if context is not None:
+            if precision is not None:
+                raise TypeError('precision given with context')
+            precision = context.prec
+        for value, name in ((max_digits, 'max_digits'),
+                            (decimal_places, 'decimal_places')):
+            if value is not None:
+                if name == 'max_digits':
+                    if precision is not None:
+                        raise TypeError('precision given more than once')
+                    precision = value
+                else:
+                    if scale is not None:
+                        raise TypeError('scale given more than once')
+                    scale = value
+        units = [unit for unit in (quantum, min_unit, smallest_unit)
+                 if unit is not None]
+        if units:
+            if len(units) > 1:
+                raise TypeError('the smallest unit was given more than once')
+            if scale is not None:
+                raise TypeError('scale given with a smallest unit')
+            unit = units[0]
+            if not isinstance(unit, decimal.Decimal):
+                unit = decimal.Decimal(str(unit))
+            if not unit.is_finite() or unit <= 0:
+                raise ValueError('the smallest unit must be a positive '
+                                 'finite number')
+            exponent = unit.as_tuple().exponent
+            if isinstance(exponent, str):
+                raise ValueError('the smallest unit must be a decimal')
+            scale = max(0, -exponent)
+        if precision is not None:
+            if isinstance(precision, bool) or not isinstance(precision, int):
+                raise TypeError('precision must be an int or None')
+            if precision < 1:
+                raise ValueError('precision must be at least 1')
+        if scale is not None:
+            if isinstance(scale, bool) or not isinstance(scale, int):
+                raise TypeError('scale must be an int or None')
+            if scale < 0:
+                raise ValueError('scale must not be negative')
+        if mode not in self._MODES:
+            raise ValueError('mode must be one of {0}'.format(self._MODES))
+        self.precision = precision
+        self.scale = scale
+        self.mode = mode
+        self.allow_nonfinite = allow_nonfinite
+
+    def __repr__(self):
+        return ('NumberContract(precision={0!r}, scale={1!r}, mode={2!r}, '
+                'allow_nonfinite={3!r})').format(
+                    self.precision, self.scale, self.mode,
+                    self.allow_nonfinite)
+
+    @staticmethod
+    def is_number(value):
+        """Return whether value is a JSON number, never a boolean."""
+        return not isinstance(value, bool) and \
+            isinstance(value, (int, float, decimal.Decimal))
+
+    def to_decimal(self, value):
+        """Return value as a Decimal, using the contract's float reading."""
+        if isinstance(value, bool) or not self.is_number(value):
+            raise TypeError('{0!r} is not a JSON number'.format(value))
+        if isinstance(value, decimal.Decimal):
+            return value
+        if isinstance(value, int):
+            return decimal.Decimal(value)
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                self._reject(value, 'non-finite numbers are not valid JSON')
+            # repr() is the shortest decimal that round-trips to the same
+            # float.  It keeps 0.1 as 0.1 instead of the binary expansion.
+            return decimal.Decimal(repr(value))
+        raise TypeError('{0!r} is not a JSON number'.format(value))
+
+    def _reject(self, value, reason):
+        raise InvalidJsonNumber('{0}: {1!r}'.format(reason, value))
+
+    def _check_number(self, value):
+        if isinstance(value, bool):
+            return
+        if isinstance(value, float) and not math.isfinite(value):
+            self._reject(value, 'non-finite numbers are not valid JSON')
+        number = self.to_decimal(value)
+        if not number.is_finite() and not self.allow_nonfinite:
+            self._reject(value, 'non-finite numbers are not valid JSON')
+        if self.precision is not None:
+            digits = len(number.as_tuple().digits) if number else 1
+            if digits > self.precision:
+                self._reject(value, 'number exceeds precision {0}'.format(
+                    self.precision))
+        if self.scale is not None and number.is_finite():
+            exponent = number.as_tuple().exponent
+            if exponent < -self.scale and number != 0:
+                self._reject(value, 'number exceeds scale {0}'.format(
+                    self.scale))
+
+    def check(self, value, _seen=None):
+        """Validate a JSON value, recursively, and return it unchanged."""
+        if self.is_number(value):
+            self._check_number(value)
+            return value
+        if value is None or isinstance(value, (str, bytes, bool)):
+            return value
+        if _seen is None:
+            _seen = set()
+        value_id = id(value)
+        if value_id in _seen:
+            return value
+        if isinstance(value, Mapping):
+            _seen.add(value_id)
+            for item in value.values():
+                self.check(item, _seen)
+            return value
+        if isinstance(value, Sequence):
+            _seen.add(value_id)
+            for item in value:
+                self.check(item, _seen)
+            return value
+        return value
+
+    validate = check
+
+    def check_patch(self, patch):
+        """Validate the values carried by patch operations."""
+        for operation in patch:
+            if isinstance(operation, Mapping) and 'value' in operation:
+                self.check(operation['value'])
+        return patch
+
+    def numeric_equal(self, first, second):
+        """Compare two numbers by exact decimal value."""
+        self._check_number(first)
+        self._check_number(second)
+        first_decimal = self.to_decimal(first)
+        second_decimal = self.to_decimal(second)
+        return first_decimal == second_decimal
+
+    def coerce(self, existing, value):
+        """Keep a Decimal destination's unit when the patch uses a float.
+
+        A patch decoded from standard JSON has floats where the same patch
+        built from ``Decimal`` values has Decimals.  When it replaces an
+        existing Decimal, convert the incoming int or float to Decimal and
+        keep the existing exponent if the value fits it exactly.  If it does
+        not fit, the incoming value is kept with its own precision rather
+        than being rounded silently.
+        """
+        if not isinstance(existing, decimal.Decimal) or \
+                isinstance(value, decimal.Decimal) or \
+                not self.is_number(value):
+            return value
+        converted = self.to_decimal(value)
+        exponent = existing.as_tuple().exponent
+        if not isinstance(exponent, int):
+            return converted
+        try:
+            quantum = decimal.Decimal(1).scaleb(exponent)
+            quantized = converted.quantize(quantum)
+        except decimal.DecimalException:
+            return converted
+        if quantized == converted:
+            return quantized
+        return converted
+
+    def equal(self, first, second):
+        """Compare JSON values using this number contract."""
+        return _json_equal(first, second, self)
+
+    @staticmethod
+    def _decimal_text(value):
+        # str() preserves a Decimal's exponent: Decimal('0.10') -> '0.10'.
+        return str(value)
+
+    @classmethod
+    def _member_key(cls, key):
+        # Object members are compared independently of their order.  Non-
+        # string keys are only legal in some pre-JSON dictionaries; keep
+        # their Python type distinct rather than silently colliding with a
+        # string such as '1'.
+        if isinstance(key, str):
+            return ('str', key)
+        return ('key', type(key).__module__, type(key).__qualname__,
+                repr(key))
+
+    def key(self, value, _seen=None):
+        """Return a hashable representation used to match equal values.
+
+        In exact mode this preserves the number type and Decimal exponent.
+        In value mode it uses only the numeric value.  Containers are
+        traversed independently of object member order.
+        """
+        if isinstance(value, bool):
+            return ('bool', value)
+        if self.is_number(value):
+            self._check_number(value)
+            if self.mode == 'value':
+                return ('number', self._decimal_text(
+                    self.to_decimal(value).normalize()))
+            if isinstance(value, decimal.Decimal):
+                return ('decimal', self._decimal_text(value))
+            if isinstance(value, int):
+                return ('int', str(value))
+            return ('float', repr(value))
+        if value is None:
+            return ('null',)
+        if isinstance(value, str):
+            return ('string', value)
+        if isinstance(value, bytes):
+            return ('bytes', value)
+        if _seen is None:
+            _seen = set()
+        value_id = id(value)
+        if value_id in _seen:
+            raise TypeError('cyclic values have no JSON representation')
+        if isinstance(value, Mapping):
+            _seen.add(value_id)
+            members = tuple(sorted(
+                (self._member_key(key), self.key(item, _seen))
+                for key, item in value.items()))
+            _seen.remove(value_id)
+            return ('object', members)
+        if isinstance(value, Sequence):
+            _seen.add(value_id)
+            items = tuple(self.key(item, _seen) for item in value)
+            _seen.remove(value_id)
+            return ('array', items)
+        raise TypeError('{0!r} has no JSON representation'.format(value))
+
+    canonical = key
+
+
+DEFAULT_NUMBER_CONTRACT = NumberContract()
+
+# Names used by callers for the same explicit contract.
+NumericContract = NumberContract
+NumberPolicy = NumberContract
+
+
+def _number_contract(numbers=None, **aliases):
+    """Resolve the public spellings of the number contract argument."""
+    for name in ('number_contract', 'numeric_contract', 'number_policy',
+                 'numeric_policy', 'decimal_contract', 'contract'):
+        if name in aliases:
+            if numbers is not None:
+                raise TypeError('number contract given more than once')
+            numbers = aliases.pop(name)
+    if aliases:
+        unexpected = next(iter(aliases))
+        raise TypeError("unexpected keyword argument '{0}'"
+                        .format(unexpected))
+    if numbers is None:
+        return DEFAULT_NUMBER_CONTRACT
+    if isinstance(numbers, NumberContract):
+        return numbers
+    if isinstance(numbers, decimal.Context):
+        return NumberContract(precision=numbers.prec)
+    if isinstance(numbers, Mapping):
+        return NumberContract(**numbers)
+    raise TypeError('numbers must be a NumberContract, decimal.Context '
+                    'or a mapping of NumberContract options')
+
+
 def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
-                atomic=False):
+                atomic=False, numbers=None, **number_aliases):
     """Apply patch operations to the specified JSON document.
 
     :param doc: JSON document, including arrays and scalar values.
@@ -158,6 +524,11 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
                    :meth:`JsonPatch.apply`.
     :type atomic: bool
 
+    :param numbers: The :class:`NumberContract` used by ``test`` operations
+                    and to validate values carried by the patch. By default
+                    :data:`DEFAULT_NUMBER_CONTRACT` is used.
+    :type numbers: NumberContract or None
+
     :return: Resulting document, which may have a different type from ``doc``.
     :rtype: object
 
@@ -175,14 +546,17 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
     True
     """
 
+    contract = _number_contract(numbers, **number_aliases)
     if isinstance(patch, (str, bytes)):
-        patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+        patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls,
+                                      numbers=contract)
     else:
-        patch = JsonPatch(patch, pointer_cls=pointer_cls)
-    return patch.apply(doc, in_place, atomic=atomic)
+        patch = JsonPatch(patch, pointer_cls=pointer_cls, numbers=contract)
+    return patch.apply(doc, in_place, atomic=atomic, numbers=contract)
 
 
-def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
+def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False,
+               numbers=None, **number_aliases):
     """Generates patch by comparing two document objects. Actually is
     a proxy to :meth:`JsonPatch.from_diff` method. The resulting patch
     transforms `src` into `dst`, so it has to be applied to `src` (or to a
@@ -205,6 +579,10 @@ def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
                               fails on documents that differ from `src` there.
     :type generate_test_ops: bool
 
+    :param numbers: The :class:`NumberContract` used to compare numbers and
+                    to decide how generated values are represented.
+    :type numbers: NumberContract or None
+
     :raises TypeError: if the documents differ in an object member whose
                        name is not a string, see :meth:`JsonPatch.from_diff`.
 
@@ -217,7 +595,8 @@ def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
     """
 
     return JsonPatch.from_diff(src, dst, pointer_cls=pointer_cls,
-                               generate_test_ops=generate_test_ops)
+                               generate_test_ops=generate_test_ops,
+                               numbers=_number_contract(numbers, **number_aliases))
 
 
 def path_split(path, pointer_cls=JsonPointer):
@@ -460,8 +839,10 @@ def _plain_operation(operation, pointer_cls):
 class PatchOperation:
     """A single operation inside a JSON Patch."""
 
-    def __init__(self, operation, pointer_cls=JsonPointer):
+    def __init__(self, operation, pointer_cls=JsonPointer, numbers=None,
+                 **number_aliases):
         self.pointer_cls = pointer_cls
+        self.number_contract = _number_contract(numbers, **number_aliases)
 
         if not operation.__contains__('path'):
             raise InvalidJsonPatch("Operation must have a 'path' member", op=operation)
@@ -478,6 +859,7 @@ class PatchOperation:
 
         # Setters update operation members, even when the input is read-only.
         self.operation = operation if isinstance(operation, dict) else dict(operation)
+        self.number_contract.check_patch([self.operation])
 
     def _from_pointer(self):
         """Builds the pointer of the 'from' member like __init__ builds the
@@ -521,7 +903,8 @@ class PatchOperation:
         # and paths are equal to pointer objects for them
         return _json_equal(
             _plain_operation(self.operation, self.pointer_cls),
-            _plain_operation(other.operation, other.pointer_cls))
+            _plain_operation(other.operation, other.pointer_cls),
+            self.number_contract)
 
     @property
     def path(self):
@@ -629,6 +1012,8 @@ class AddOperation(PatchOperation):
                 journal.insert(subobj, part, value)
 
         elif isinstance(subobj, MutableMapping):
+            if part in subobj:
+                value = self.number_contract.coerce(subobj[part], value)
             journal.setitem(subobj, part, value)
 
         else:
@@ -670,6 +1055,7 @@ class ReplaceOperation(PatchOperation):
         else:
             raise JsonPatchConflict("unable to fully resolve json pointer {0}, part {1}".format(self.location, part), op=self)
 
+        value = self.number_contract.coerce(subobj[part], value)
         journal.setitem(subobj, part, value)
         return obj
 
@@ -773,7 +1159,7 @@ class TestOperation(PatchOperation):
             raise InvalidJsonPatch(
                 "The operation does not contain a 'value' member", op=self)
 
-        if not _json_equal(val, value):
+        if not _json_equal(val, value, self.number_contract):
             msg = '{0} ({1}) is not equal to tested value {2} ({3})'
             raise JsonPatchTestFailed(msg.format(val, type(val),
                                                  value, type(value)), op=self)
@@ -954,8 +1340,10 @@ class JsonPatch:
         'copy': CopyOperation,
     })
 
-    def __init__(self, patch, pointer_cls=JsonPointer):
+    def __init__(self, patch, pointer_cls=JsonPointer, numbers=None,
+                 **number_aliases):
         self.pointer_cls = pointer_cls
+        self.number_contract = _number_contract(numbers, **number_aliases)
 
         if isinstance(patch, (str, bytes, Mapping)):
             raise InvalidJsonPatch("Document is expected to be sequence of operations")
@@ -963,6 +1351,8 @@ class JsonPatch:
             self.patch = list(patch)
         except TypeError:
             raise InvalidJsonPatch("Document is expected to be sequence of operations")
+
+        self.number_contract.check_patch(self.patch)
 
         # Verify that the structure of the patch document
         # is correct by retrieving each patch element.
@@ -1007,7 +1397,8 @@ class JsonPatch:
         return self._ops == other._ops
 
     @classmethod
-    def from_string(cls, patch_str, loads=None, pointer_cls=JsonPointer):
+    def from_string(cls, patch_str, loads=None, pointer_cls=JsonPointer,
+                    numbers=None, **number_aliases):
         """Creates JsonPatch instance from string source.
 
         :param patch_str: JSON patch as raw string.
@@ -1020,16 +1411,30 @@ class JsonPatch:
         :param pointer_cls: JSON pointer class to use.
         :type pointer_cls: Type[JsonPointer]
 
+        :param numbers: The :class:`NumberContract` used for values in the
+                        patch. When it is given and no ``loads`` function is
+                        supplied, numbers with a decimal point are loaded as
+                        :class:`decimal.Decimal`, preserving their precision
+                        and exponent.
+        :type numbers: NumberContract or None
+
         :return: :class:`JsonPatch` instance.
         """
-        json_loader = loads or cls.json_loader
+        contract = _number_contract(numbers, **number_aliases)
+        if loads is None and numbers is not None:
+            json_loader = functools.partial(
+                json.loads, object_pairs_hook=multidict,
+                parse_float=decimal.Decimal)
+        else:
+            json_loader = loads or cls.json_loader
         patch = json_loader(patch_str)
-        return cls(patch, pointer_cls=pointer_cls)
+        return cls(patch, pointer_cls=pointer_cls, numbers=contract)
 
     @classmethod
     def from_diff(
             cls, src, dst, optimization=True, dumps=None,
             pointer_cls=JsonPointer, generate_test_ops=False,
+            numbers=None, **number_aliases,
     ):
         """Creates JsonPatch instance based on comparison of two document
         objects. Json patch would be created for `src` argument against `dst`
@@ -1064,6 +1469,11 @@ class JsonPatch:
                                   fails on documents that differ from `src` there.
         :type generate_test_ops: bool
 
+        :param numbers: The :class:`NumberContract` used to compare numbers
+                        and to decide how generated values are represented.
+                        By default :data:`DEFAULT_NUMBER_CONTRACT` is used.
+        :type numbers: NumberContract or None
+
         :return: :class:`JsonPatch` instance.
 
         :raises TypeError: if the documents differ in, or inside of, an
@@ -1080,24 +1490,33 @@ class JsonPatch:
         >>> new == dst
         True
         """
+        contract = _number_contract(numbers, **number_aliases)
+        contract.check(src)
+        contract.check(dst)
         json_dumper = dumps or cls.json_dumper
         builder = DiffBuilder(src, dst, json_dumper, pointer_cls=pointer_cls,
                               optimization=optimization,
-                              generate_test_ops=generate_test_ops)
+                              generate_test_ops=generate_test_ops,
+                              numbers=contract)
         builder._compare_values((), None, src, dst)
         ops = _json_copy(list(builder.execute()))
-        return cls(ops, pointer_cls=pointer_cls)
+        return cls(ops, pointer_cls=pointer_cls, numbers=contract)
 
     def to_string(self, dumps=None):
         """Returns patch set as JSON string."""
         json_dumper = dumps or self.json_dumper
+        if dumps is None and json_dumper is json.dumps:
+            # Keep Decimal values as JSON numbers instead of requiring a
+            # custom encoder.  For all other values the output is unchanged.
+            json_dumper = _json_dumps_numbers
         return json_dumper(self.patch)
 
     @property
     def _ops(self):
         return tuple(map(self._get_operation, self.patch))
 
-    def apply(self, obj, in_place=False, atomic=False):
+    def apply(self, obj, in_place=False, atomic=False, numbers=None,
+              **number_aliases):
         """Applies the patch to a given object.
 
         :param obj: JSON document, including arrays and scalar values.
@@ -1122,6 +1541,10 @@ class JsonPatch:
                        has no effect.
         :type atomic: bool
 
+        :param numbers: Overrides the :class:`NumberContract` used by
+                        ``test`` operations for this application.
+        :type numbers: NumberContract or None
+
         :return: Resulting document. Use this return value even with
                  ``in_place=True``, because a root replacement returns a new
                  value rather than modifying the original container.
@@ -1131,7 +1554,14 @@ class JsonPatch:
             obj = copy.deepcopy(obj)
             atomic = False
 
+        contract = self.number_contract
+        if numbers is not None or number_aliases:
+            contract = _number_contract(numbers, **number_aliases)
         ops = self._ops
+        if contract is not self.number_contract:
+            ops = tuple(type(operation)(
+                operation.operation, pointer_cls=operation.pointer_cls,
+                numbers=contract) for operation in ops)
 
         if not atomic:
             for operation in ops:
@@ -1161,7 +1591,7 @@ class JsonPatch:
 
         return obj
 
-    def _get_operation(self, operation):
+    def _get_operation(self, operation, numbers=None):
         if not isinstance(operation, Mapping):
             raise InvalidJsonPatch("Operation must be an object", op=operation)
 
@@ -1177,7 +1607,8 @@ class JsonPatch:
             raise InvalidJsonPatch("Unknown operation {0!r}".format(op), op=operation)
 
         cls = self.operations[op]
-        return cls(operation, pointer_cls=self.pointer_cls)
+        return cls(operation, pointer_cls=self.pointer_cls,
+                   numbers=numbers or self.number_contract)
 
 
 class JsonPatchWithAppend(JsonPatch):
@@ -1192,7 +1623,8 @@ class JsonPatchWithAppend(JsonPatch):
 
     @classmethod
     def from_diff(cls, src, dst, optimization=True, dumps=None,
-                  pointer_cls=JsonPointer, generate_test_ops=False):
+                  pointer_cls=JsonPointer, generate_test_ops=False,
+                  numbers=None, **number_aliases):
         """Creates a patch, using append for string growth in object members.
 
         Root strings and scalar array elements retain standard diff behavior.
@@ -1200,20 +1632,31 @@ class JsonPatchWithAppend(JsonPatch):
         while append remains enabled. With generate_test_ops=True, an append
         is preceded by a test of the original string.
         """
+        contract = _number_contract(numbers, **number_aliases)
+        contract.check(src)
+        contract.check(dst)
         json_dumper = dumps or cls.json_dumper
         builder = _AppendDiffBuilder(src, dst, json_dumper, pointer_cls=pointer_cls,
                                      optimization=optimization,
-                                     generate_test_ops=generate_test_ops)
+                                     generate_test_ops=generate_test_ops,
+                                     numbers=contract)
         builder._compare_values((), None, src, dst)
         ops = _json_copy(list(builder.execute()))
-        return cls(ops, pointer_cls=pointer_cls)
+        return cls(ops, pointer_cls=pointer_cls, numbers=contract)
 
 
 class DiffBuilder:
 
     def __init__(self, src_doc, dst_doc, dumps=json.dumps, pointer_cls=JsonPointer,
-                 optimization=True, generate_test_ops=False):
+                 optimization=True, generate_test_ops=False,
+                 numbers=None, **number_aliases):
         self.dumps = dumps
+        self.number_contract = _number_contract(numbers, **number_aliases)
+        # With the standard dumper, values are keyed by the explicit number
+        # contract.  A custom dumper keeps deciding which custom values are
+        # the same, with the contract as a fallback for values it cannot
+        # serialize (such as Decimal without a custom encoder).
+        self._use_number_contract = dumps is json.dumps
         # json.dumps builds a JSONEncoder for every call; the default dumps
         # is called once per added and removed value, so cache its encoder
         self._canonical_dumps = (json.JSONEncoder(sort_keys=True).encode
@@ -1235,6 +1678,17 @@ class DiffBuilder:
     def _move_key(self, value):
         """ A key of value, which is equal for values that are equal in JSON,
         so that e.g. [1] is not moved where [true] is added """
+        return self._value_key(value)
+
+    def _value_key(self, value):
+        """Canonical key for a value, independent of object member order."""
+        if self._use_number_contract:
+            try:
+                return self.number_contract.key(value)
+            except TypeError:
+                # Custom containers that the contract does not know may still
+                # be serializable by the configured dumper.
+                pass
         if self._canonical_dumps is not None:
             try:
                 # sort_keys gives the same string as _sorted_members for JSON
@@ -1250,8 +1704,12 @@ class DiffBuilder:
             # Serialized like in _differing_runs
             return self.dumps(_sorted_members(value))
         except (TypeError, ValueError, RecursionError):
-            # Values that cannot be serialized, e.g. as they contain
-            # themselves, are only moved where they are added unchanged
+            try:
+                return self.number_contract.key(value)
+            except (TypeError, ValueError, RecursionError, InvalidJsonNumber):
+                # Values that cannot be serialized, e.g. as they contain
+                # themselves, are only moved where they are added unchanged
+                pass
             return id(value)
 
     def store_index(self, value, index, st):
@@ -1474,10 +1932,10 @@ class DiffBuilder:
         Without matching up the items they both have, inserting an item in
         front of arrays or objects would change all of them that follow. """
         try:
-            # Serialized like in _compare_values, so e.g. 1 and True differ,
-            # but independent of the order of object members
-            src_keys = [self.dumps(_sorted_members(item)) for item in src]
-            dst_keys = [self.dumps(_sorted_members(item)) for item in dst]
+            # Keyed like in _compare_values, so e.g. 1 and True differ, but
+            # independent of the order of object members
+            src_keys = [self._value_key(item) for item in src]
+            dst_keys = [self._value_key(item) for item in dst]
         except (TypeError, ValueError, RecursionError):
             # Items that cannot be serialized are compared by position
             return [(0, len(src), 0, len(dst))]
@@ -1551,7 +2009,7 @@ class DiffBuilder:
                 # To ensure we catch changes to JSON, we can't rely on a
                 # simple old == new, because it would not recognize the
                 # difference between 1 and True, among other things.
-                elif self.dumps(old) == self.dumps(new):
+                elif self._value_key(old) == self._value_key(new):
                     continue
 
                 else:
@@ -1575,12 +2033,10 @@ class DiffBuilder:
 
         # To ensure we catch changes to JSON, we can't rely on a simple
         # src == dst, because it would not recognize the difference between
-        # 1 and True, among other things. Using json.dumps is the most
-        # fool-proof way to ensure we catch type changes that matter to JSON
-        # and ignore those that don't. The performance of this could be
-        # improved by doing more direct type checks, but we'd need to be
-        # careful to accept type changes that don't matter when JSONified.
-        elif self.dumps(src) == self.dumps(dst):
+        # 1 and True, among other things. The number contract keys values by
+        # their exact JSON representation, and a custom dumper can still
+        # define the identity of other custom types.
+        elif self._value_key(src) == self._value_key(dst):
             return
 
         else:
@@ -1646,22 +2102,26 @@ def _positional_cost(old, new):
     return 1
 
 
-def _json_equal(first, second):
+def _json_equal(first, second, numbers=None):
     """ Compares values the way RFC 6902, 4.6 does: numbers by value, but
     literals like true only with themselves, which Python considers equal to
     1, and arrays and objects member by member """
     if isinstance(first, bool) or isinstance(second, bool):
         return isinstance(first, bool) and isinstance(second, bool) and \
             first == second
+    if numbers is not None and numbers.is_number(first) and \
+            numbers.is_number(second):
+        return numbers.numeric_equal(first, second)
     if isinstance(first, Mapping) and isinstance(second, Mapping):
         return len(first) == len(second) and all(
-            key in second and _json_equal(first[key], second[key])
+            key in second and _json_equal(first[key], second[key], numbers)
             for key in first)
     if isinstance(first, Sequence) and isinstance(second, Sequence) and \
             not isinstance(first, (str, bytes)) and \
             not isinstance(second, (str, bytes)):
         return len(first) == len(second) and all(
-            _json_equal(*items) for items in zip(first, second))
+            _json_equal(*items, numbers=numbers)
+            for items in zip(first, second))
     return first == second
 
 

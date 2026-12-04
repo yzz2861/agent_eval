@@ -766,6 +766,104 @@ class EqualityTestCase(unittest.TestCase):
         self.assertEqual(json.dumps(patch_obj), patch.to_string())
 
 
+class NumberContractTestCase(unittest.TestCase):
+
+    def test_test_compares_decimal_and_json_number_by_value(self):
+        cases = [
+            ({'rate': decimal.Decimal('0.10')}, 0.1),
+            ({'rate': 0.1}, decimal.Decimal('0.10')),
+            ({'rate': [decimal.Decimal('1.00')]}, [1]),
+        ]
+        for doc, value in cases:
+            with self.subTest(doc=doc, value=value):
+                jsonpatch.apply_patch(
+                    doc, [{'op': 'test', 'path': '/rate', 'value': value}])
+
+    def test_test_keeps_literals_apart_from_numbers(self):
+        for doc, value in [({'a': 1}, True), ({'a': True}, 1),
+                           ({'a': [False]}, [0])]:
+            with self.subTest(doc=doc, value=value):
+                with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+                    jsonpatch.apply_patch(
+                        doc, [{'op': 'test', 'path': '/a', 'value': value}])
+
+    def test_patch_equality_compares_decimal_and_float_by_value(self):
+        decimal_patch = jsonpatch.JsonPatch([
+            {'op': 'test', 'path': '/rate',
+             'value': decimal.Decimal('0.10')},
+        ])
+        float_patch = jsonpatch.JsonPatch([
+            {'op': 'test', 'path': '/rate', 'value': 0.1},
+        ])
+        self.assertEqual(decimal_patch, float_patch)
+        self.assertEqual(hash(decimal_patch), hash(float_patch))
+
+    def test_from_diff_supports_decimal_without_custom_dumps(self):
+        src = {'rate': decimal.Decimal('0.10')}
+        dst = {'rate': decimal.Decimal('0.11')}
+        patch = jsonpatch.make_patch(src, dst, generate_test_ops=True)
+        self.assertEqual(patch.patch, [
+            {'op': 'test', 'path': '/rate', 'value': decimal.Decimal('0.10')},
+            {'op': 'replace', 'path': '/rate',
+             'value': decimal.Decimal('0.11')},
+        ])
+        self.assertEqual(patch.apply(src), dst)
+        # A test generated from Decimal('0.10') also guards the standard
+        # JSON representation of the same value.
+        self.assertEqual(patch.apply({'rate': 0.1}), dst)
+
+    def test_from_diff_preserves_the_smallest_billing_unit(self):
+        src = {'rate': decimal.Decimal('0.1')}
+        dst = {'rate': decimal.Decimal('0.10')}
+        patch = jsonpatch.make_patch(src, dst)
+        result = patch.apply(src)['rate']
+        self.assertEqual(result, dst['rate'])
+        self.assertEqual(str(result), '0.10')
+
+    def test_precision_and_scale_boundaries(self):
+        contract = jsonpatch.NumberContract(precision=3, scale=2)
+        for value in (decimal.Decimal('0.10'), decimal.Decimal('100'),
+                      decimal.Decimal('1e3')):
+            with self.subTest(value=value):
+                self.assertIs(contract.check(value), value)
+        for value in (decimal.Decimal('0.100'), decimal.Decimal('1234')):
+            with self.subTest(value=value):
+                with self.assertRaises(jsonpatch.InvalidJsonNumber):
+                    contract.check(value)
+
+    def test_non_finite_numbers_are_rejected(self):
+        for value in (float('nan'), float('inf'),
+                      decimal.Decimal('NaN'),
+                      decimal.Decimal('Infinity')):
+            with self.subTest(value=value):
+                with self.assertRaises(jsonpatch.InvalidJsonNumber):
+                    jsonpatch.make_patch({}, {'rate': value})
+                with self.assertRaises(jsonpatch.InvalidJsonNumber):
+                    jsonpatch.apply_patch(
+                        {}, [{'op': 'add', 'path': '/rate', 'value': value}])
+
+    def test_decimal_serialization_round_trip(self):
+        patch = jsonpatch.make_patch(
+            {}, {'rate': decimal.Decimal('0.10')})
+        self.assertEqual(
+            patch.to_string(),
+            '[{"op": "add", "path": "/rate", "value": 0.10}]')
+        loaded = jsonpatch.JsonPatch.from_string(
+            patch.to_string(), numbers=jsonpatch.NumberContract())
+        self.assertEqual(loaded.apply({}), {'rate': decimal.Decimal('0.10')})
+
+    def test_float_patch_keeps_decimal_destination_unit(self):
+        patch = jsonpatch.make_patch(
+            {'rate': decimal.Decimal('0.10')},
+            {'rate': decimal.Decimal('0.20')})
+        # With the standard loader the patch carries 0.20 as a float; the
+        # destination Decimal still keeps its two-decimal billing unit.
+        loaded = jsonpatch.JsonPatch.from_string(patch.to_string())
+        result = loaded.apply({'rate': decimal.Decimal('0.10')})
+        self.assertEqual(str(result['rate']), '0.20')
+        self.assertIsInstance(result['rate'], decimal.Decimal)
+
+
 def custom_types_dumps(obj):
     def default(obj):
         if isinstance(obj, decimal.Decimal):

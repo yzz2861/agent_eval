@@ -525,6 +525,39 @@ and a load function to ``from_string``:
     {'foo': 1, 'bar': Decimal('1.10')}
 
 
+Explicit Number Contract
+------------------------
+
+Patches can also carry ``decimal.Decimal`` values without a custom dump
+function.  ``NumberContract`` defines how numbers are compared and kept:
+
+* ``bool`` is never a number; ``True`` and ``1`` remain different.
+* ``int``, ``float`` and ``Decimal`` are compared by exact decimal value.
+  ``Decimal('0.10')`` and the standard JSON number ``0.1`` test as the same
+  value, but the generated patch keeps ``Decimal('0.10')`` exactly, so the
+  smallest billing unit is not lost.
+* ``NaN``, ``Infinity`` and ``-Infinity`` have no legal JSON number
+  representation and raise ``InvalidJsonNumber``.
+
+Optional ``precision`` (significant digits) and ``scale`` (decimal places)
+limits reject numbers outside the declared boundary instead of rounding
+them.  The same contract is accepted by ``make_patch``, ``from_diff``,
+``apply_patch``, ``JsonPatch.apply`` and ``from_string``, under the
+``numbers=`` keyword:
+
+.. code-block:: python
+
+    import decimal
+    import jsonpatch
+
+    contract = jsonpatch.NumberContract(precision=6, scale=2)
+    patch = jsonpatch.make_patch({}, {'rate': decimal.Decimal('0.10')},
+                                 numbers=contract)
+    text = patch.to_string()          # value is the JSON number 0.10
+    restored = jsonpatch.JsonPatch.from_string(text, numbers=contract)
+    restored.apply({})                # {'rate': Decimal('0.10')}
+
+
 String append extension
 -----------------------
 
