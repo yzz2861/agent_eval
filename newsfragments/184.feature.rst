@@ -1,0 +1,7 @@
+Add ``Connection.read_condition()``, a non-destructive probe that reports
+what the receive parser is waiting for (headers, a framing line such as a
+chunk-size line, fixed-length/chunked body bytes, or EOF), along with the
+number of bytes already buffered and the outstanding byte count when known.
+It returns a :class:`h11.ReadCondition` with an explicit condition kind
+and never consumes data or advances parser state, so repeated probes are
+stable and ``next_event`` delivery is unaffected.

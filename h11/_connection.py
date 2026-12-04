@@ -23,6 +23,30 @@ from ._events import (
     Response,
 )
 from ._headers import get_comma_header, has_expect_100_continue, set_comma_header
+from ._read_condition import (
+    describe_read_condition,
+    NEED_BODY,
+    NEED_EOF,
+    NEED_HEADERS,
+    NEED_LINE,
+    NEED_UNKNOWN,
+    READ_BODY,
+    READ_EOF,
+    READ_HEADERS,
+    READ_LINE,
+    READ_UNKNOWN,
+    ReadCondition,
+    ReadConditionInfo,
+    ReadConditionKind,
+    ReadConditionType,
+    ReadRequirement,
+    ReadStatus,
+    WAIT_BODY,
+    WAIT_EOF,
+    WAIT_HEADERS,
+    WAIT_LINE,
+    WAIT_UNKNOWN,
+)
 from ._readers import READERS, ReadersType
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
@@ -45,7 +69,32 @@ from ._util import (  # Import the internal things we need
 from ._writers import WRITERS, WritersType
 
 # Everything in __all__ gets re-exported as part of the h11 public API.
-__all__ = ["Connection", "NEED_DATA", "PAUSED"]
+__all__ = [
+    "Connection",
+    "NEED_DATA",
+    "PAUSED",
+    "ReadCondition",
+    "ReadConditionType",
+    "NEED_HEADERS",
+    "NEED_LINE",
+    "NEED_BODY",
+    "NEED_EOF",
+    "NEED_UNKNOWN",
+    "READ_HEADERS",
+    "READ_LINE",
+    "READ_BODY",
+    "READ_EOF",
+    "READ_UNKNOWN",
+    "WAIT_HEADERS",
+    "WAIT_LINE",
+    "WAIT_BODY",
+    "WAIT_EOF",
+    "WAIT_UNKNOWN",
+    "ReadConditionKind",
+    "ReadConditionInfo",
+    "ReadStatus",
+    "ReadRequirement",
+]
 
 
 class NEED_DATA(Sentinel, metaclass=Sentinel):
@@ -360,6 +409,77 @@ class Connection:
         See :ref:`switching-protocols` for discussion of why you'd want this.
         """
         return (bytes(self._receive_buffer), self._receive_buffer_closed)
+
+    def read_condition(self) -> ReadCondition:
+        """Inspect what the receive parser is currently waiting for.
+
+        When :meth:`next_event` returns :data:`NEED_DATA` it does not say
+        whether more bytes are needed to finish a line (request/status line
+        or a chunk-size line), to complete a body (fixed length or chunked
+        data), or to reach EOF (for length-less bodies).  This method
+        returns a :class:`~h11.ReadCondition` describing that condition,
+        together with how many bytes are already buffered and how many are
+        still outstanding when the framing knows a fixed count.
+
+        This is a *non-destructive* probe: it only inspects the state
+        machine, the selected reader and the receive buffer.  It never
+        consumes data, advances parser state, or raises for a mere lack of
+        data, so calling it repeatedly (for example twice in a row before
+        reading more from the socket) yields equal results and does not
+        affect a subsequent :meth:`next_event` call.
+
+        The returned condition's ``kind`` is one of:
+
+        - :data:`NEED_HEADERS`: waiting for the request/status line and
+          header block (the blank line terminator).
+        - :data:`NEED_LINE`: waiting for a single framing line, such as the
+          chunk-size line or chunk trailer lines.
+        - :data:`NEED_BODY`: waiting for body octets (Content-Length
+          remainder, chunk data, or chunk footer).  ``remaining`` gives the
+          outstanding byte count when known.
+        - :data:`NEED_EOF`: waiting for the peer to close the connection to
+          finish a length-less body or to wind the connection down.
+        - :data:`PAUSED`: the same paused situations that make
+          :meth:`next_event` return :data:`PAUSED` (a finished cycle with
+          buffered trailing data, or a protocol switch).
+        - :data:`CLOSED` / :data:`ERROR`: the receive side is already
+          closed or in the error state.
+        - :data:`NEED_UNKNOWN`: the state cannot be classified more
+          precisely; treat it like the generic :data:`NEED_DATA`.
+
+        Use ``condition.buffered`` (or ``len(conn.trailing_data[0])``) to
+        see the partial data already held by h11, and
+        ``condition.read_size_hint`` as an optional upper bound for the
+        next socket read.
+
+        Returns:
+            A :class:`~h11.ReadCondition` snapshot.
+        """
+        return describe_read_condition(self)
+
+    def get_read_condition(self) -> ReadCondition:
+        """Alias for :meth:`read_condition`."""
+        return self.read_condition()
+
+    def peek_read_condition(self) -> ReadCondition:
+        """Non-destructive alias for :meth:`read_condition`."""
+        return self.read_condition()
+
+    def probe_read_condition(self) -> ReadCondition:
+        """Non-destructive probe alias for :meth:`read_condition`."""
+        return self.read_condition()
+
+    def read_requirement(self) -> ReadCondition:
+        """Alias for :meth:`read_condition` describing the next read need."""
+        return self.read_condition()
+
+    def read_status(self) -> ReadCondition:
+        """Alias for :meth:`read_condition` (read-status vocabulary)."""
+        return self.read_condition()
+
+    def get_read_status(self) -> ReadCondition:
+        """Alias for :meth:`read_condition` (read-status vocabulary)."""
+        return self.read_condition()
 
     def receive_data(self, data: bytes) -> None:
         """Add data to our internal receive buffer.

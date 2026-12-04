@@ -389,6 +389,56 @@ type(event).__name__)``. Not that this kind of dispatch-based strategy
 is always the best approach -- but the option is there if you want it.
 
 
+Read conditions
+---------------
+
+When :meth:`Connection.next_event` returns :data:`NEED_DATA`, h11 is
+asking for more bytes, but it does not say what those bytes are needed
+for.  A network service that wants to choose how much to read next can
+call :meth:`Connection.read_condition`, which returns a
+:class:`ReadCondition` snapshot without consuming any data or changing
+any parser state.  Calling it repeatedly therefore returns equal
+results, and a later :meth:`Connection.next_event` behaves exactly as
+if the probe had never run.
+
+.. autoclass:: ReadCondition
+
+The ``kind`` attribute is one of the following sentinel constants
+(all available as ``h11.NEED_*`` and as the shorter ``h11.READ_*``
+aliases):
+
+.. data:: NEED_HEADERS
+
+   Waiting for the request/status line and the header block, i.e. for
+   the blank line that terminates the headers.
+
+.. data:: NEED_LINE
+
+   Waiting for a single delimited line inside body framing, such as the
+   chunk-size line or chunk trailer lines.
+
+.. data:: NEED_BODY
+
+   Waiting for body octets with known framing (Content-Length remainder,
+   chunk data, or the chunk footer).  :attr:`ReadCondition.remaining`
+   gives the outstanding byte count when known.
+
+.. data:: NEED_EOF
+
+   Waiting for the peer to close the connection, which finishes a
+   length-less (HTTP/1.0-style) body or winds the connection down.
+
+.. data:: NEED_UNKNOWN
+
+   The current state cannot be classified more precisely; treat it like
+   the generic :data:`NEED_DATA`.
+
+Whenever the parser is paused, ``kind`` is the existing :data:`PAUSED`
+sentinel (or :data:`CLOSED` / :data:`ERROR` for the terminal states).
+The ``buffered`` attribute reports how many bytes are already in h11's
+receive buffer, including any partial line or body bytes.
+
+
 The Connection object
 ---------------------
 
@@ -396,6 +446,7 @@ The Connection object
 
    .. automethod:: receive_data
    .. automethod:: next_event
+   .. automethod:: read_condition
    .. automethod:: send
    .. automethod:: send_with_data_passthrough
    .. automethod:: send_failed
