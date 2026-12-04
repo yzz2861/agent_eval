@@ -397,6 +397,83 @@ Named Signals
    :members: signal
 
 
+Subscription inventories
+++++++++++++++++++++++++
+
+Subscriptions can be exchanged between processes as plain data. A sender is
+only transferable after an identity has been declared locally in each process.
+The identity registry holds weak references, so it never keeps a sender alive.
+
+.. code-block:: python
+
+  from blinker import SenderRegistry, SubscriptionInventory, signal
+
+  order_created = signal("order-created")
+  sender_registry = SenderRegistry()
+  sender_registry.declare("payments", payments_source)
+
+  inventory = SubscriptionInventory()
+  inventory.add(
+      order_created,
+      handle_order,
+      payments_source,
+      weak=False,
+      sender_registry=sender_registry,
+  )
+  data = inventory.to_dict()
+
+In the importing process, declare the local object that owns the same business
+identity and bind the validated inventory.
+
+.. code-block:: python
+
+  sender_registry = SenderRegistry()
+  sender_registry.declare("payments", local_payments_source)
+  SubscriptionInventory.from_dict(data).bind(
+      sender_registry=sender_registry
+  )
+
+Anonymous senders without a declared identity cannot be exported. An imported
+identity that is unknown locally or whose weak reference has expired raises an
+import error and no subscriptions from that inventory are connected. The
+``ANY`` sender is represented explicitly by the inventory and does not use the
+sender registry.
+
+.. autoclass:: SenderRegistry
+   :members:
+
+.. autoclass:: SubscriptionInventory
+   :members:
+
+.. autofunction:: import_subscriptions
+
+.. autoclass:: Subscription
+   :members:
+
+.. autoclass:: SubscriptionError
+   :show-inheritance:
+
+.. autoclass:: SubscriptionValidationError
+   :show-inheritance:
+
+.. autoclass:: SubscriptionImportError
+   :show-inheritance:
+
+.. autoclass:: UnsupportedSenderError
+   :show-inheritance:
+
+.. autoclass:: DuplicateSenderError
+   :show-inheritance:
+
+.. autoclass:: SenderNotDeclaredError
+   :show-inheritance:
+
+.. autoclass:: UnknownSenderError
+   :show-inheritance:
+
+.. autoclass:: DeadSenderError
+   :show-inheritance:
+
 Changes
 =======
 

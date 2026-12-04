@@ -3,6 +3,9 @@ Version 1.10.0
 
 Unreleased
 
+-   Add exchangeable subscription inventories and weak-reference sender
+    identity registries for importing subscriptions across processes.
+
 
 Version 1.9.0
 -------------
