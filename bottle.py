@@ -676,30 +676,122 @@ class Bottle:
 
         return decorator
 
-    def _mount_wsgi(self, prefix, app, **options):
+    def _mount_wsgi(self, prefix, app, error_codes=None, **options):
         segments = [p for p in prefix.split('/') if p]
         if not segments:
             raise ValueError('WSGI applications cannot be mounted to "/".')
         path_depth = len(segments)
 
         def mountpoint_wrapper():
+            child_response = None
+            child_body = None
+            child_body_closed = False
+            committed = False
+
+            def track_body(body):
+                nonlocal child_body_closed
+                try:
+                    for chunk in body:
+                        if chunk:
+                            committed = True
+                        yield chunk
+                except Exception:
+                    if committed:
+                        return
+                    raise
+                finally:
+                    if hasattr(body, 'close') and not child_body_closed:
+                        _try_close(body)
+                        child_body_closed = True
+
+            def resolve_error(key, context=None):
+                if not error_codes:
+                    return None
+
+                translation = error_codes.get(key)
+                if translation is None and isinstance(key, type):
+                    for error_type, candidate in error_codes.items():
+                        if isinstance(error_type, type) and issubclass(key, error_type):
+                            translation = candidate
+                            break
+
+                if translation is None:
+                    return None
+
+                if isinstance(translation, type) and issubclass(translation, HTTPResponse):
+                    translation = translation()
+                elif callable(translation):
+                    callback_context = context if context is not None else child_response or key
+                    translation = translation(callback_context)
+                    if translation is None:
+                        return None
+
+                if isinstance(translation, HTTPError):
+                    return translation
+                return translation.copy() if isinstance(translation, HTTPResponse) else translation
+
+            def translate_error(key, context=None):
+                nonlocal child_body_closed
+                translation = resolve_error(key, context)
+                if translation is None or committed:
+                    return None
+
+                if isinstance(translation, HTTPResponse):
+                    if hasattr(child_body, 'close') and not child_body_closed:
+                        _try_close(child_body)
+                        child_body_closed = True
+                    return translation
+
+                if child_response is not None:
+                    child_response.status = translation
+                    return child_response
+                error = HTTPError(translation)
+                if isinstance(context, Exception):
+                    error.exception = context
+                return error
+
             try:
                 request.path_shift(path_depth)
                 rs = HTTPResponse([])
 
                 def start_response(status, headerlist, exc_info=None):
+                    nonlocal child_response
                     if exc_info:
                         _raise(*exc_info)
                     status = _wsgi_recode(status)
                     headerlist = [(k, _wsgi_recode(v)) for (k, v) in headerlist]
                     rs.status = status
+                    rs._headers = {}
+                    rs._cookies = None
                     for name, value in headerlist:
                         rs.add_header(name, value)
+                    child_response = rs
                     return rs.body.append
 
-                body = app(request.environ, start_response)
-                rs.body = itertools.chain(rs.body, body) if rs.body else body
-                return rs
+                try:
+                    if error_codes is not None:
+                        request.environ['bottle.mount.error_codes'] = error_codes
+                    child_body = app(request.environ, start_response)
+                    tracked_body = track_body(child_body)
+                    rs.body = itertools.chain(rs.body, tracked_body) if rs.body else tracked_body
+                    child_response = rs
+                    if rs._status_code >= 400:
+                        translated = translate_error(rs._status_code)
+                        if translated is not None:
+                            return translated
+                    return rs
+                except HTTPResponse as error:
+                    translated = translate_error(type(error), error) or translate_error(error.status_code)
+                    if translated is not None:
+                        request.environ['bottle.exc_info'] = sys.exc_info()
+                        return translated
+                    raise
+                except Exception as error:
+                    translated = translate_error(type(error), error)
+                    if translated is not None:
+                        request.environ['bottle.exc_info'] = sys.exc_info()
+                        return translated
+                    raise
             finally:
                 request.path_shift(-path_depth)
 
@@ -743,6 +835,13 @@ class Bottle:
 
             :param prefix: path prefix or `mount-point`.
             :param app: an instance of :class:`Bottle` or a WSGI application.
+            :param error_codes: Optional mapping for WSGI mounts. Keys may be
+                HTTP status codes or exception classes. Integer values change
+                only the status and keep the child response body, while
+                :class:`HTTPResponse` values replace the child representation.
+                The dictionary is also exposed to the mounted application in
+                ``request.environ['bottle.mount.error_codes']``. Responses that
+                already produced content are not translated.
 
             Plugins from the parent application are not applied to the routes
             of the mounted child application. If you need plugins in the child
