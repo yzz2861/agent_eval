@@ -12,6 +12,7 @@ Table of Contents
   :maxdepth: 1
 
   userguide
+  parameter_versioning
   integrations
   versionhistory
   migration

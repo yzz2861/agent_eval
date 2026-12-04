@@ -325,3 +325,39 @@ class JobReleased(SchedulerEvent):
     def marshal(self) -> dict[str, Any]:
         marshalled = super().marshal()
         return marshalled
+
+
+@attrs.define(kw_only=True, frozen=True)
+class ParameterAdaptationFailed(SchedulerEvent):
+    """
+    Signals that a worker could not adapt a queued job's parameters to the
+    version its local task handler accepts.
+
+    This event is published *in addition* to the normal
+    :class:`JobReleased` (with :attr:`JobOutcome.error`) so that parameter
+    adaptation failures can be recorded and monitored separately from ordinary
+    task execution failures.
+
+    :ivar job_id: the ID of the job whose parameters could not be adapted
+    :ivar scheduler_id: the identity of the worker that claimed the job (the
+        original execution identity)
+    :ivar task_id: ID of the task the job belongs to
+    :ivar stage: the stage at which adaptation failed (``version_resolution``,
+        ``adapter_missing`` or ``adapter_execution``)
+    :ivar source_version: the parameter version carried by the job, if known
+    :ivar target_version: the parameter version the worker's handler accepts,
+        if known
+    :ivar adapter_name: the name of the declared adapter that was required, if any
+    :ivar reason: a human-readable description of the failure
+    :ivar error_type: the fully qualified name of the exception, if any
+    """
+
+    job_id: UUID = attrs.field(converter=as_uuid)
+    scheduler_id: str
+    task_id: str
+    stage: str
+    source_version: int | None = None
+    target_version: int | None = None
+    adapter_name: str | None = None
+    reason: str
+    error_type: str | None = None

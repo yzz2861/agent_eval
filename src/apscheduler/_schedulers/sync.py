@@ -21,6 +21,7 @@ from .._events import Event, T_Event
 from .._structures import Job, JobResult, MetadataType, Schedule, Task, TaskDefaults
 from .._utils import UnsetValue, create_repr, unset
 from ..abc import DataStore, EventBroker, JobExecutor, Subscription, Trigger
+from ..versioning import AdaptationRule
 from .async_ import AsyncScheduler, TaskType
 
 
@@ -240,6 +241,9 @@ class Scheduler:
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
         max_running_jobs: int | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        param_version: int | None | UnsetValue = unset,
+        parameter_adapters: Sequence[AdaptationRule | Mapping[str, Any]]
+        | UnsetValue = unset,
     ) -> Task:
         portal = self._ensure_services_ready()
         return portal.call(
@@ -251,6 +255,8 @@ class Scheduler:
                 misfire_grace_time=misfire_grace_time,
                 max_running_jobs=max_running_jobs,
                 metadata=metadata,
+                param_version=param_version,
+                parameter_adapters=parameter_adapters,
             )
         )
 

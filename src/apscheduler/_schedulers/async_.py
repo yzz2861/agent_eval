@@ -66,6 +66,11 @@ from ..eventbrokers.local import LocalEventBroker
 from ..executors.async_ import AsyncJobExecutor
 from ..executors.subprocess import ProcessPoolJobExecutor
 from ..executors.thread import ThreadPoolJobExecutor
+from ..versioning import (
+    AdaptationRule,
+    TaskParameterVersioning,
+    coerce_adaptation_rules,
+)
 
 _microsecond_delta = timedelta(microseconds=1)
 _zero_timedelta = timedelta()
@@ -312,6 +317,9 @@ class AsyncScheduler:
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
         max_running_jobs: int | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        param_version: int | None | UnsetValue = unset,
+        parameter_adapters: Sequence[AdaptationRule | Mapping[str, Any]]
+        | UnsetValue = unset,
     ) -> Task:
         """
         Add or update a :ref:`task <task>` definition.
@@ -403,6 +411,47 @@ class AsyncScheduler:
         task_params.metadata = merge_metadata(
             self.task_defaults.metadata, task_params.metadata, metadata
         )
+
+        # Declare the accepted parameter version and the adaptation relations on
+        # the task configuration. Explicit arguments (or @task parameters) take
+        # precedence; an existing declaration already present in the merged
+        # metadata (from a Task instance or a stored task) is preserved.
+        explicit_version = (
+            param_version if param_version is not unset else task_params.param_version
+        )
+        explicit_rules = (
+            parameter_adapters
+            if parameter_adapters is not unset
+            else task_params.parameter_adapters
+        )
+        existing_versioning = TaskParameterVersioning.from_metadata(
+            task_params.metadata
+        )
+        if explicit_version is not unset and explicit_version is not None:
+            versioning = TaskParameterVersioning(
+                current_version=int(explicit_version),
+                adaptations=coerce_adaptation_rules(
+                    () if explicit_rules is unset else explicit_rules
+                ),
+            )
+            task_params.metadata = {
+                **task_params.metadata,
+                **versioning.to_metadata(),
+            }
+        elif explicit_rules is not unset:
+            if existing_versioning is None:
+                raise ValueError(
+                    "parameter_adapters requires param_version to declare the "
+                    "task current parameter version"
+                )
+            versioning = TaskParameterVersioning(
+                current_version=existing_versioning.current_version,
+                adaptations=coerce_adaptation_rules(explicit_rules),
+            )
+            task_params.metadata = {
+                **task_params.metadata,
+                **versioning.to_metadata(),
+            }
 
         if callable(func):
             self._task_callables[task_params.id] = func

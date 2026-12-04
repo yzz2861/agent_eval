@@ -159,3 +159,23 @@ Support classes for unset options
     Sentinel value for unset option values.
 
 .. autoclass:: apscheduler.UnsetValue
+
+Parameter versioning and adaptation
+-----------------------------------
+
+.. autoclass:: apscheduler.TaskParameterVersioning
+.. autoclass:: apscheduler.AdaptationRule
+.. autoclass:: apscheduler.ParameterAdapter
+.. autoclass:: apscheduler.CallableParameterAdapter
+.. autofunction:: apscheduler.function_adapter
+.. autoclass:: apscheduler.AdapterRegistry
+.. autoclass:: apscheduler.VersionedWorker
+.. autoclass:: apscheduler.WorkerJobRecord
+.. autoclass:: apscheduler.FailureLedger
+.. autoclass:: apscheduler.AdaptationFailureRecord
+.. autoclass:: apscheduler.ParameterAdaptationFailed
+.. autoexception:: apscheduler.ParameterVersioningError
+.. autoexception:: apscheduler.VersioningDeclarationError
+.. autoexception:: apscheduler.UnsupportedParameterVersionError
+.. autoexception:: apscheduler.AdapterNotInstalledError
+.. autoexception:: apscheduler.ParameterAdaptationError
