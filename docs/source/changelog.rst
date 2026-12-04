@@ -16,6 +16,22 @@ Fixed
   as a closed connection instead of an unexpected error.
   (`#894`_, `#895`_, `@HardMax71`_, `@LincolnPuzey`_)
 
+Added
+^^^^^
+
+* Added optional deadline semantics to messages and to ``pipeline`` /
+  ``group`` compositions via the new default
+  :class:`~dramatiq.middleware.Deadlines` middleware.  Deadlines are
+  absolute millisecond timestamps (``deadline``) or relative budgets
+  (``deadline_timeout``), propagate across pipeline hops and retries,
+  and may be tightened by downstream messages.  Once a deadline is
+  exceeded the chain reaches a terminal state: the actor is skipped when
+  already expired, later pipeline steps and success callbacks are
+  suppressed, retries are not attempted, and the expiry is observable via
+  result backends (``DeadlineExceeded``), the ``on_deadline_exceeded``
+  callback option and the middleware's ``events`` log.  A pluggable clock
+  (including ``dramatiq.deadline.FakeClock``) supports deterministic tests.
+
 .. _#894: https://github.com/Bogdanp/dramatiq/issues/894
 .. _#895: https://github.com/Bogdanp/dramatiq/pull/895
 .. _@HardMax71: https://github.com/HardMax71

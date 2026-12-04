@@ -25,6 +25,7 @@ from typing import Any, Generic, Optional, TypeVar
 
 from .broker import get_broker
 from .composition import pipeline
+from .deadline import DEADLINE_OPTION, normalize_deadline_options
 from .encoder import Encoder, JSONEncoder
 from .errors import DecodeError
 from .results import ResultBackend
@@ -89,6 +90,18 @@ class Message(Generic[R]):
             # The class is marked frozen, so we have to use the
             # primitive setattr here.  Direct assignment would fail.
             object.__setattr__(self, "args", tuple(self.args))
+
+        # Resolve optional deadline configuration (relative budgets and
+        # aliases) into the canonical absolute ``deadline`` option so
+        # the value remains stable across retries and propagation.
+        normalize_deadline_options(self.options)
+
+    @property
+    def deadline(self) -> Optional[int]:
+        """The absolute deadline for this message in UNIX
+        milliseconds, or ``None`` when no deadline was set.
+        """
+        return self.options.get(DEADLINE_OPTION)
 
     def __or__(self, other) -> pipeline:
         """Combine this message into a pipeline with "other"."""

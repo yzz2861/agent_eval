@@ -89,6 +89,46 @@ class Retry(DramatiqError):
         self.delay = delay
 
 
+class DeadlineExceeded(DramatiqError):
+    """Raised (or recorded) when a message or the composition it belongs
+    to passes its optional deadline before it can reach a terminal
+    state.
+
+    Deadline expiry is always terminal: the message is not retried and
+    neither pipeline propagation nor success callbacks run.  The
+    expiry is still observable through result backends, the
+    ``on_deadline_exceeded`` callback option and the
+    :class:`Deadlines<dramatiq.middleware.Deadlines>` middleware's event
+    log.
+
+    Parameters:
+      message(str): A human-readable description of the expiry.
+      deadline(Optional[int]): The absolute deadline, in UNIX
+        milliseconds, that was exceeded.
+      now(Optional[int]): The clock reading, in UNIX milliseconds, at
+        which the expiry was detected.
+      phase(Optional[str]): Where the expiry was detected (for example
+        ``before_process`` or ``after_process``).
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        deadline: Optional[int] = None,
+        now: Optional[int] = None,
+        phase: Optional[str] = None,
+    ):  # noqa: B042
+        super().__init__(message or "Message deadline exceeded")
+        self.deadline = deadline
+        self.now = now
+        self.phase = phase
+
+
+#: Backwards-compatible alias for :class:`DeadlineExceeded`.
+DeadlineExceededError = DeadlineExceeded
+
+
 def __getattr__(name):
     if name == "ConnectionError":
         warnings.warn(

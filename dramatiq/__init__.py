@@ -29,6 +29,8 @@ from .errors import (
     BrokerError,
     ConnectionClosed,
     ConnectionFailed,
+    DeadlineExceeded,
+    DeadlineExceededError,
     DecodeError,
     DramatiqError,
     QueueJoinTimeout,
@@ -39,7 +41,7 @@ from .errors import (
 from .generic import GenericActor
 from .logging import get_logger
 from .message import Message, get_encoder, set_encoder
-from .middleware import Middleware
+from .middleware import Deadline, Deadlines, Middleware
 from .worker import ConsumerThread, Worker, WorkerThread
 
 __all__ = [
@@ -72,6 +74,8 @@ __all__ = [
     "ConnectionFailed",
     "RateLimitExceeded",
     "Retry",
+    "DeadlineExceeded",
+    "DeadlineExceededError",
     # Logging
     "get_logger",
     # Messages
@@ -80,6 +84,8 @@ __all__ = [
     "set_encoder",
     # Middlware
     "Middleware",
+    "Deadlines",
+    "Deadline",
     # Workers
     "Worker",
     "ConsumerThread",

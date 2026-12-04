@@ -121,7 +121,7 @@ class Actor(Generic[P, R]):
         Returns:
           Message: A message that can be enqueued on a broker.
         """
-        for name in ["on_failure", "on_success"]:
+        for name in ["on_failure", "on_success", "on_deadline_exceeded"]:
             callback = options.get(name)
             if isinstance(callback, Actor):
                 options[name] = callback.actor_name

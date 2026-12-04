@@ -94,6 +94,7 @@ The following middleware classes are all enabled by default, with their default 
 
 .. autoclass:: dramatiq.middleware.AgeLimit
 .. autoclass:: dramatiq.middleware.Callbacks
+.. autoclass:: dramatiq.middleware.Deadlines
 .. autoclass:: dramatiq.middleware.Pipelines
 .. autoclass:: dramatiq.middleware.Retries
 .. autoclass:: dramatiq.middleware.ShutdownNotifications
@@ -145,6 +146,20 @@ The class hierarchy for middleware exceptions:
    :show-inheritance:
 .. autoexception:: dramatiq.middleware.Shutdown
    :show-inheritance:
+
+Deadline Clocks
+^^^^^^^^^^^^^^^
+
+Deadline checks read the current time through a clock.  The default
+clock uses the system wall clock; tests can supply a fake clock to
+:class:`dramatiq.middleware.Deadlines` or install one process-wide.
+
+.. autoclass:: dramatiq.deadline.FakeClock
+   :members:
+.. autofunction:: dramatiq.deadline.use_clock
+.. autofunction:: dramatiq.deadline.set_clock
+.. autofunction:: dramatiq.deadline.resolve_deadline
+.. autofunction:: dramatiq.deadline.tighten_deadline
 
 
 Results
@@ -253,6 +268,9 @@ Errors
    :members:
    :show-inheritance:
 .. autoexception:: Retry
+   :members:
+   :show-inheritance:
+.. autoexception:: DeadlineExceeded
    :members:
    :show-inheritance:
 .. autoexception:: dramatiq.results.ResultError

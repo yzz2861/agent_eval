@@ -21,11 +21,26 @@ from typing import TYPE_CHECKING, Iterable
 from uuid import uuid4
 
 from .broker import get_broker
+from .deadline import DEADLINE_OPTION, resolve_deadline, tighten_deadline
 from .rate_limits import Barrier
 from .results import ResultMissing
 
 if TYPE_CHECKING:
     from .message import Message
+
+
+def _apply_deadline_to_child(child, deadline: int) -> None:
+    """Apply a composition-level absolute deadline to a group/pipeline
+    child, tightening any deadline the child already carries.
+    """
+    if isinstance(child, pipeline):
+        for message in child.messages:
+            message.options[DEADLINE_OPTION] = tighten_deadline(deadline, message.options.get(DEADLINE_OPTION))
+    elif isinstance(child, group):
+        for grandchild in child.children:
+            _apply_deadline_to_child(grandchild, deadline)
+    else:
+        child.options[DEADLINE_OPTION] = tighten_deadline(deadline, child.options.get(DEADLINE_OPTION))
 
 
 class pipeline:
@@ -38,11 +53,26 @@ class pipeline:
         pipeline.
       broker(Broker): The broker to run the pipeline on.  Defaults to
         the current global broker.
+      deadline(Optional[int|datetime|timedelta]): An optional absolute
+        deadline (UNIX milliseconds, a datetime, or a relative
+        timedelta) for the whole chain.  It is propagated to every
+        message and carried across hops; a per-message deadline may
+        tighten it.
+      deadline_timeout(Optional[int|timedelta]): An optional relative
+        budget in milliseconds (or timedelta) from construction time.
+        When combined with ``deadline`` the earlier value wins.
     """
 
     messages: list[Message]
 
-    def __init__(self, children: Iterable[Message | pipeline], *, broker=None):
+    def __init__(
+        self,
+        children: Iterable[Message | pipeline],
+        *,
+        broker=None,
+        deadline=None,
+        deadline_timeout=None,
+    ):
         self.broker = broker or get_broker()
         messages: list[Message]
         self.messages = messages = []
@@ -52,6 +82,14 @@ class pipeline:
                 messages.extend(message.copy() for message in child.messages)
             else:
                 messages.append(child.copy())
+
+        composition_deadline = resolve_deadline(deadline=deadline, deadline_timeout=deadline_timeout)
+        if composition_deadline is not None:
+            for message in messages:
+                message.options[DEADLINE_OPTION] = tighten_deadline(
+                    composition_deadline,
+                    message.options.get(DEADLINE_OPTION),
+                )
 
         for message, next_message in zip(messages, messages[1:]):
             message.options["pipe_target"] = next_message.asdict()
@@ -106,7 +144,7 @@ class pipeline:
 
         return count
 
-    def run(self, *, delay=None):
+    def run(self, *, delay=None, deadline=None, deadline_timeout=None):
         """Run this pipeline.
 
         Parameters:
@@ -114,11 +152,24 @@ class pipeline:
             pipeline should be delayed by. If both pipeline's delay and
             first message's delay are provided, the bigger value will be
             used.
+          deadline: An optional absolute deadline (UNIX milliseconds,
+            datetime or timedelta) applied to the first message and
+            propagated along the chain.  This overrides/tightens any
+            deadline already set on the first message.
+          deadline_timeout: An optional relative budget in milliseconds
+            (or timedelta) from run time.
 
         Returns:
           pipeline: Itself.
         """
         delay = max(delay or 0, self.messages[0].options.get("delay") or 0) or None
+        if deadline is not None or deadline_timeout is not None:
+            run_deadline = resolve_deadline(deadline=deadline, deadline_timeout=deadline_timeout)
+            first_message = self.messages[0]
+            first_message.options[DEADLINE_OPTION] = tighten_deadline(
+                run_deadline,
+                first_message.options.get(DEADLINE_OPTION),
+            )
         self.broker.enqueue(self.messages[0], delay=delay)
         return self
 
@@ -186,12 +237,18 @@ class group:
         messages, groups or pipelines.
       broker(Broker): The broker to run the group on.  Defaults to the
         current global broker.
+      deadline: An optional absolute deadline applied to every child.
+      deadline_timeout: An optional relative deadline budget.
     """
 
-    def __init__(self, children, *, broker=None):
+    def __init__(self, children, *, broker=None, deadline=None, deadline_timeout=None):
         self.children = list(children)
         self.broker = broker or get_broker()
         self.completion_callbacks = []
+        composition_deadline = resolve_deadline(deadline=deadline, deadline_timeout=deadline_timeout)
+        if composition_deadline is not None:
+            for child in self.children:
+                _apply_deadline_to_child(child, composition_deadline)
 
     def __len__(self):
         """Returns the size of the group."""
@@ -259,16 +316,24 @@ class group:
 
         return count
 
-    def run(self, *, delay=None):
+    def run(self, *, delay=None, deadline=None, deadline_timeout=None):
         """Run the actors in this group.
 
         Parameters:
           delay(int): The minimum amount of time, in milliseconds,
             each message in the group should be delayed by.
+          deadline: An optional absolute deadline applied to every
+            child at run time, tightening existing deadlines.
+          deadline_timeout: An optional relative deadline budget.
 
         Returns:
           group: This same group.
         """
+        if deadline is not None or deadline_timeout is not None:
+            run_deadline = resolve_deadline(deadline=deadline, deadline_timeout=deadline_timeout)
+            for child in self.children:
+                _apply_deadline_to_child(child, run_deadline)
+
         if self.completion_callbacks:
             from .middleware.group_callbacks import GroupCallbacks
 

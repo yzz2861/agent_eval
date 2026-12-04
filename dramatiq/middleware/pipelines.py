@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from ..deadline import merge_propagated_deadline
 from .middleware import Middleware
 
 
@@ -54,5 +55,11 @@ class Pipelines(Middleware):
             pipe_ignore = next_message.options.get("pipe_ignore") or actor.options.get("pipe_ignore")
             if not pipe_ignore:
                 next_message = next_message.copy(args=next_message.args + (result,))
+            # Carry the upstream deadline into the next hop.  A
+            # deadline explicitly configured on the next message may
+            # tighten it (the earlier absolute deadline wins).
+            merged_deadline = merge_propagated_deadline(message.options, next_message.options)
+            if merged_deadline is not None and merged_deadline != next_message.deadline:
+                next_message = next_message.copy(options={"deadline": merged_deadline})
 
             broker.enqueue(next_message, delay=next_message.options.get("delay"))

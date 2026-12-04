@@ -21,6 +21,7 @@ from .age_limit import AgeLimit
 from .asyncio import AsyncIO
 from .callbacks import Callbacks
 from .current_message import CurrentMessage
+from .deadlines import DeadlineMiddleware, Deadlines
 from .group_callbacks import GroupCallbacks
 from .middleware import Middleware, MiddlewareError, SkipMessage
 from .pipelines import Pipelines
@@ -42,6 +43,9 @@ __all__ = [
     "AsyncIO",
     "Callbacks",
     "CurrentMessage",
+    "Deadline",
+    "DeadlineMiddleware",
+    "Deadlines",
     "GroupCallbacks",
     "Pipelines",
     "Retries",
@@ -60,4 +64,8 @@ default_middleware = [
     Callbacks,
     Pipelines,
     Retries,
+    Deadlines,
 ]
+
+#: Short alias for :class:`Deadlines`.
+Deadline = Deadlines

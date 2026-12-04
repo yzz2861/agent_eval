@@ -40,7 +40,12 @@ class Callbacks(Middleware):
 
     def after_process_message(self, broker, message, *, result=None, exception=None):
         actor = broker.get_actor(message.actor_name)
-        if exception is None:
+        # A message may have been marked failed by an earlier
+        # after-process hook (for example the Deadlines middleware
+        # terminating an expired chain after the actor returned).
+        # Such messages reached a terminal failure state and must not
+        # trigger success callbacks.
+        if exception is None and not message.failed:
             target_actor_name = message.options.get("on_success") or actor.options.get("on_success")
             if target_actor_name:
                 target_actor = broker.get_actor(target_actor_name)

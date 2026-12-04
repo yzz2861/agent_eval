@@ -22,7 +22,8 @@ import traceback
 from typing import Callable, Optional
 
 from ..common import compute_backoff
-from ..errors import Retry
+from ..deadline import DEADLINE_EXPIRED_MARKER
+from ..errors import DeadlineExceeded, Retry
 from ..logging import get_logger
 from .middleware import Middleware
 
@@ -96,6 +97,17 @@ class Retries(Middleware):
 
     def after_process_message(self, broker, message, *, result=None, exception=None):
         if exception is None:
+            return
+
+        # Deadline expiry is always terminal: the deadline was given
+        # by upstream and no amount of backoff can make the work
+        # relevant again.  The Deadlines middleware runs before this
+        # hook (it is registered last) and marks the message with
+        # ``deadline_expired``; actor-raised DeadlineExceeded errors
+        # are handled here directly as well.
+        if isinstance(exception, DeadlineExceeded) or message.options.get(DEADLINE_EXPIRED_MARKER):
+            self.logger.warning("Deadline exceeded for message %r; not retrying.", message.message_id)
+            message.fail()
             return
 
         actor = broker.get_actor(message.actor_name)

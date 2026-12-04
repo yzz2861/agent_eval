@@ -320,6 +320,70 @@ wrap its source code in a try block and catch |TimeLimitExceeded|::
           teardown_missiles()  # <- this will run
 
 
+Message Deadlines
+-----------------
+
+Some workflows run several steps in sequence (for example, a chain of
+verification actors for one ticket) and the whole chain is only
+meaningful while an upstream review deadline is still in the future.
+The default |Deadlines| middleware lets you attach an optional
+absolute deadline, in UNIX milliseconds, to a message or to an entire
+|pipeline|::
+
+  deadline = int(time.time() * 1000) + 60_000
+  pipe = (
+      verify_one.message(ticket)
+      | verify_two.message()
+      | verify_three.message()
+  )
+  pipe.run(deadline=deadline)
+
+The deadline is stored in the message options, so it stays visible
+across retries and is propagated from each step to the next one.  A
+downstream message can explicitly tighten the propagated deadline by
+setting an earlier ``deadline`` of its own (the earliest deadline
+wins)::
+
+  pipe = pipeline([
+      verify_one.message_with_options(deadline=upstream_deadline),
+      verify_two.message_with_options(deadline=tighter_deadline),
+      verify_three.message(),
+  ])
+
+Use ``deadline_timeout`` (milliseconds or a
+:class:`~datetime.timedelta`) instead of an absolute ``deadline`` to
+express a relative budget; when both are provided the earlier value
+wins.  You can also pass ``deadline`` / ``deadline_timeout`` to the
+``pipeline`` and ``group`` constructors.
+
+Once a deadline is exceeded the composition reaches a terminal state:
+the actor is not invoked when the deadline has already passed before
+processing, later pipeline steps are not enqueued, ``on_success``
+callbacks are suppressed and the message is not retried (ordinary
+retries for messages without a deadline are unchanged).  The expiry
+is observable through the result backend as a ``DeadlineExceeded``
+failure, through the ``on_deadline_exceeded`` actor option, and through
+the ``events`` log on the |Deadlines| middleware instance::
+
+  @dramatiq.actor
+  def report_deadline(message_data, deadline_data):
+      metrics.increment("review.deadline_exceeded")
+
+  verify_two.send_with_options(
+      args=(ticket,),
+      deadline=deadline,
+      on_deadline_exceeded=report_deadline,
+  )
+
+Deadline checks read time through a clock.  In tests, pass a
+:class:`~dramatiq.deadline.FakeClock` to the |Deadlines| middleware or
+install one process-wide with :func:`~dramatiq.deadline.use_clock`,
+and use a ``threading.Event`` to make the waiting step block until the
+test advances the clock and releases it.  ``tests/test_deadlines.py``
+contains a complete stub-broker example where the first step succeeds,
+the second waits and then expires, and the third actor is never called.
+
+
 Scheduling Messages
 -------------------
 
