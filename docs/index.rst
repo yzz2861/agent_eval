@@ -352,6 +352,80 @@ Please note that ``ordered_set`` is a PyPI package and is not
 installed with blinker.
 
 
+Call metering and owner accounting
+----------------------------------
+
+The number of connected receivers is not the number of times post-processing
+actually runs: a signal is sent once per image, and receivers may re-enter
+the same signals recursively. The optional :class:`Meter` records every
+receiver invocation that actually happens and bills each event to the owner
+declared when the receiver was connected.
+
+A meter is opt-in. Dispatch behavior is unchanged when no meter is active,
+and metering stores only primitive labels and identifiers; it never keeps a
+strong reference to a receiver, so weak receiver tracking still works.
+
+Declare the owning plugin with the ``owner`` argument of
+:meth:`Signal.connect` or :meth:`Signal.connect_via`:
+
+.. code-block:: python
+
+    from blinker import Meter, signal
+
+    post_process = signal('image.postprocess')
+    route = signal('image.route')
+    meter = Meter(name='IMG-001')
+
+    def plugin_a(image):
+        if image['hops'] == 0:
+            route.send(image)
+
+    def plugin_b(image):
+        image['hops'] += 1
+        post_process.send(image)
+
+    post_process.connect(plugin_a, owner='A', weak=False)
+    route.connect(plugin_b, owner='B', weak=False)
+
+    with meter:
+        post_process.send({'id': 'IMG-001', 'hops': 0})
+
+    print(meter.render_tree())
+    print(meter.format_bills())
+    meter.assert_reconciled()
+
+For the chain above (outer A calls B, and B recursively triggers A once),
+the tree links the three execution events and the books agree: A is billed
+2 calls, B is billed 1, and the total of 3 equals both the sum of owner
+bills and the sum of terminal statuses.
+
+Each :class:`CallRecord` carries correlation identifiers: ``trace_id`` groups
+one outermost run, ``dispatch_id`` identifies a single :meth:`Signal.send`
+or :meth:`Signal.send_async`, and ``parent_event_id`` links a call to the
+receiver call inside which its dispatch was triggered. Nested recursive
+sends share the trace and appear as children in :meth:`Meter.tree` and
+:meth:`Meter.render_tree`. Sync ``send`` and async ``send_async`` events are
+tagged with their mode and keep independent correlation chains; a top-level
+``send_async`` starts its own trace.
+
+The terminal :class:`CallStatus` distinguishes ``success``, ``error`` (the
+receiver raised) and ``cancelled`` (for example
+:class:`asyncio.CancelledError`). The exception is still propagated with the
+usual Blinker semantics; the meter only observes and records it.
+
+Activate a meter with the context manager (scoped to one image run), with
+:meth:`Meter.start` and :meth:`Meter.stop`, or bind it to long-lived signals
+with :meth:`Meter.attach`, which is also useful across worker threads. Query
+the books with :meth:`Meter.counts_by_owner`, :meth:`Meter.bills`,
+:meth:`Meter.by_status`, :meth:`Meter.reconcile` and
+:meth:`Meter.snapshot` or :meth:`Meter.to_json`.
+
+The repository includes a runnable, self-checking walkthrough at
+``examples/meter_trace_demo.py`` that prints the A to B to recursive A tree
+and reconciliation, then exercises independent ``send_async`` correlation
+together with failure and cancellation reporting.
+
+
 API Documentation
 -----------------
 
@@ -395,6 +469,28 @@ Named Signals
 .. autoclass:: Namespace
    :show-inheritance:
    :members: signal
+
+
+Call Metering
++++++++++++++
+
+.. autoclass:: Meter
+   :members:
+
+.. autoclass:: CallRecord
+   :members:
+
+.. autoclass:: CallStatus
+   :members:
+
+.. autoclass:: CallNode
+   :members:
+
+.. autoclass:: OwnerBill
+   :members:
+
+.. autoclass:: Reconciliation
+   :members:
 
 
 Changes

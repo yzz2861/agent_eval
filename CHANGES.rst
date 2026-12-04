@@ -3,6 +3,15 @@ Version 1.10.0
 
 Unreleased
 
+-   Add an optional :class:`blinker.Meter` call meter. It records one event
+    per receiver invocation that actually runs and bills it to the owner
+    declared with the new ``owner`` argument of :meth:`Signal.connect` and
+    :meth:`Signal.connect_via`. Events carry sync/async mode, correlation and
+    parent links for recursive and ``send_async`` dispatches, and
+    ``success``/``error``/``cancelled`` outcomes; totals, per-owner bills and
+    status counts reconcile. A runnable A-to-B-to-recursive-A walkthrough is
+    provided at ``examples/meter_trace_demo.py``.
+
 
 Version 1.9.0
 -------------

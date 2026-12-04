@@ -12,6 +12,8 @@ from inspect import iscoroutinefunction
 from ._utilities import make_id
 from ._utilities import make_ref
 from ._utilities import Symbol
+from .meter import call_scope
+from .meter import dispatch_scope
 
 F = t.TypeVar("F", bound=c.Callable[..., t.Any])
 
@@ -70,7 +72,7 @@ class Signal:
         """
         return Signal(doc="Emitted after a receiver disconnects.")
 
-    def __init__(self, doc: str | None = None) -> None:
+    def __init__(self, doc: str | None = None, *, meter: t.Any | None = None) -> None:
         if doc:
             self.__doc__ = doc
 
@@ -87,8 +89,20 @@ class Signal:
         self._by_receiver: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._by_sender: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._weak_senders: dict[t.Any, weakref.ref[t.Any]] = {}
+        # Declared billing owner per receiver id, populated by
+        # ``connect(..., owner=...)``. Only primitive labels are stored, so
+        # this never keeps a receiver alive.
+        self._owner_by_receiver: dict[t.Any, t.Any] = {}
+        # Optional Meter explicitly attached to this signal.
+        self._blinker_meter: t.Any = meter
 
-    def connect(self, receiver: F, sender: t.Any = ANY, weak: bool = True) -> F:
+    def connect(
+        self,
+        receiver: F,
+        sender: t.Any = ANY,
+        weak: bool = True,
+        owner: t.Any = None,
+    ) -> F:
         """Connect ``receiver`` to be called when the signal is sent by
         ``sender``.
 
@@ -103,6 +117,10 @@ class Signal:
             be automatically disconnected when it is garbage collected. When
             connecting a receiver defined within a function, set to ``False``,
             otherwise it will be disconnected when the function scope ends.
+        :param owner: Optional billing owner (for example a plugin name) used by
+            an attached :class:`~blinker.meter.Meter`. Every actual invocation
+            of the receiver is recorded against this owner. The value is kept
+            as a label only and does not affect weak reference tracking.
         """
         receiver_id = make_id(receiver)
         sender_id = ANY_ID if sender is ANY else make_id(sender)
@@ -116,6 +134,7 @@ class Signal:
 
         self._by_sender[sender_id].add(receiver_id)
         self._by_receiver[receiver_id].add(sender_id)
+        self._owner_by_receiver[receiver_id] = owner
 
         if sender is not ANY and sender_id not in self._weak_senders:
             # store a cleanup for weakref-able senders
@@ -138,7 +157,9 @@ class Signal:
 
         return receiver
 
-    def connect_via(self, sender: t.Any, weak: bool = False) -> c.Callable[[F], F]:
+    def connect_via(
+        self, sender: t.Any, weak: bool = False, owner: t.Any = None
+    ) -> c.Callable[[F], F]:
         """Connect the decorated function to be called when the signal is sent
         by ``sender``.
 
@@ -153,13 +174,15 @@ class Signal:
         :param weak: Track the receiver with a :mod:`weakref`. The receiver will
             be automatically disconnected when it is garbage collected. When
             connecting a receiver defined within a function, set to ``False``,
-            otherwise it will be disconnected when the function scope ends.=
+            otherwise it will be disconnected when the function scope ends.
+
+        :param owner: Optional billing owner passed to :meth:`connect`.
 
         .. versionadded:: 1.1
         """
 
         def decorator(fn: F) -> F:
-            self.connect(fn, sender, weak)
+            self.connect(fn, sender=sender, weak=weak, owner=owner)
             return fn
 
         return decorator
@@ -239,16 +262,29 @@ class Signal:
 
         results = []
 
-        for receiver in self.receivers_for(sender):
-            if iscoroutinefunction(receiver):
-                if _async_wrapper is None:
-                    raise RuntimeError("Cannot send to a coroutine function.")
+        with dispatch_scope(self, sender, "sync") as meter:
+            for receiver in self.receivers_for(sender):
+                owner = self._owner_by_receiver.get(make_id(receiver))
 
-                result = _async_wrapper(receiver)(sender, **kwargs)
-            else:
-                result = receiver(sender, **kwargs)
+                if iscoroutinefunction(receiver):
+                    if _async_wrapper is None:
+                        raise RuntimeError("Cannot send to a coroutine function.")
 
-            results.append((receiver, result))
+                    invoked = _async_wrapper(receiver)
+
+                    with call_scope(
+                        meter, self, receiver, owner, "sync", sender
+                    ) as call:
+                        result = invoked(sender, **kwargs)
+                        call.succeed(result)
+                else:
+                    with call_scope(
+                        meter, self, receiver, owner, "sync", sender
+                    ) as call:
+                        result = receiver(sender, **kwargs)
+                        call.succeed(result)
+
+                results.append((receiver, result))
 
         return results
 
@@ -289,16 +325,29 @@ class Signal:
 
         results = []
 
-        for receiver in self.receivers_for(sender):
-            if not iscoroutinefunction(receiver):
-                if _sync_wrapper is None:
-                    raise RuntimeError("Cannot send to a non-coroutine function.")
+        with dispatch_scope(self, sender, "async") as meter:
+            for receiver in self.receivers_for(sender):
+                owner = self._owner_by_receiver.get(make_id(receiver))
 
-                result = await _sync_wrapper(receiver)(sender, **kwargs)
-            else:
-                result = await receiver(sender, **kwargs)
+                if not iscoroutinefunction(receiver):
+                    if _sync_wrapper is None:
+                        raise RuntimeError("Cannot send to a non-coroutine function.")
 
-            results.append((receiver, result))
+                    invoked = _sync_wrapper(receiver)
+
+                    with call_scope(
+                        meter, self, receiver, owner, "async", sender
+                    ) as call:
+                        result = await invoked(sender, **kwargs)
+                        call.succeed(result)
+                else:
+                    with call_scope(
+                        meter, self, receiver, owner, "async", sender
+                    ) as call:
+                        result = await receiver(sender, **kwargs)
+                        call.succeed(result)
+
+                results.append((receiver, result))
 
         return results
 
@@ -392,6 +441,7 @@ class Signal:
                     bucket.discard(receiver_id)
 
             self.receivers.pop(receiver_id, None)
+            self._owner_by_receiver.pop(receiver_id, None)
         else:
             self._by_sender[sender_id].discard(receiver_id)
             self._by_receiver[receiver_id].discard(sender_id)
@@ -459,6 +509,7 @@ class Signal:
         self.receivers.clear()
         self._by_sender.clear()
         self._by_receiver.clear()
+        self._owner_by_receiver.clear()
 
 
 class NamedSignal(Signal):
@@ -469,8 +520,10 @@ class NamedSignal(Signal):
     :param doc: The docstring for the signal.
     """
 
-    def __init__(self, name: str, doc: str | None = None) -> None:
-        super().__init__(doc)
+    def __init__(
+        self, name: str, doc: str | None = None, *, meter: t.Any | None = None
+    ) -> None:
+        super().__init__(doc, meter=meter)
 
         #: The name of this signal.
         self.name: str = name
