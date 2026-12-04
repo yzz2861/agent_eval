@@ -30,6 +30,7 @@ from .._events import (
     JobAcquired,
     JobAdded,
     JobReleased,
+    JobRemoved,
     ScheduleAdded,
     ScheduleRemoved,
     ScheduleUpdated,
@@ -180,6 +181,7 @@ class MongoDBDataStore(BaseExternalDataStore):
             await self._schedules.create_index("acquired_by", session=session)
             await self._jobs.create_index("task_id", session=session)
             await self._jobs.create_index("schedule_id", session=session)
+            await self._jobs.create_index("group_id", session=session)
             await self._jobs.create_index("created_at", session=session)
             await self._jobs.create_index("acquired_by", session=session)
             await self._jobs_results.create_index("expires_at", session=session)
@@ -512,6 +514,32 @@ class MongoDBDataStore(BaseExternalDataStore):
         )
         await self._event_broker.publish(event)
 
+    async def add_jobs(self, jobs: Sequence[Job]) -> None:
+        jobs = list(jobs)
+        if not jobs:
+            return
+
+        # Marshal the entire group first so a serialization failure cannot leave a
+        # partially visible submission behind.
+        documents = []
+        for job in jobs:
+            document = job.marshal(self.serializer)
+            marshal_document(document)
+            documents.append(document)
+
+        async for attempt in self._retry():
+            with attempt:
+                await self._jobs.insert_many(documents, ordered=True)
+
+        for job in jobs:
+            await self._event_broker.publish(
+                JobAdded(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                )
+            )
+
     async def get_jobs(self, ids: Iterable[UUID] | None = None) -> list[Job]:
         filters = {"_id": {"$in": list(ids)}} if ids is not None else {}
         async for attempt in self._retry():
@@ -532,6 +560,50 @@ class MongoDBDataStore(BaseExternalDataStore):
                         jobs.append(job)
 
         return jobs
+
+    async def remove_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        group_id: str | None = None,
+    ) -> list[UUID]:
+        if isinstance(ids, str) and group_id is None:
+            group_id, ids = ids, None
+
+        if ids is None and group_id is None:
+            return []
+
+        filters: dict[str, Any] = {"acquired_by": {"$exists": False}}
+        if ids is not None:
+            job_ids = list(ids)
+            if not job_ids:
+                return []
+            filters["_id"] = {"$in": job_ids}
+        if group_id is not None:
+            filters["group_id"] = group_id
+
+        removed_jobs: list[tuple[UUID, str]] = []
+        async for attempt in self._retry():
+            with attempt:
+                async with self._jobs.find(
+                    filters, projection=["task_id"]
+                ) as cursor:
+                    removed_jobs.extend(
+                        [
+                            (document["_id"], document["task_id"])
+                            async for document in cursor
+                        ]
+                    )
+
+                if removed_jobs:
+                    await self._jobs.delete_many(filters)
+
+        for job_id, task_id in removed_jobs:
+            await self._event_broker.publish(
+                JobRemoved(job_id=job_id, task_id=task_id)
+            )
+
+        return [job_id for job_id, _ in removed_jobs]
 
     async def acquire_jobs(
         self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None

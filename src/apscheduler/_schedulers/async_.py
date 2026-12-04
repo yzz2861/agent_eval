@@ -654,6 +654,8 @@ class AsyncScheduler:
         job_executor: str | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
         result_expiration_time: timedelta | float = 0,
+        group_id: str | None = None,
+        group: str | None = None,
     ) -> UUID:
         """
         Add a job to the data store.
@@ -670,10 +672,36 @@ class AsyncScheduler:
         :param result_expiration_time: the minimum time (as seconds, or timedelta) to
             keep the result of the job available for fetching (the result won't be
             saved at all if that time is 0)
+        :param group_id: optional identifier of the job group this job belongs to
         :return: the ID of the newly created job
 
         """
         self._check_initialized()
+        _, job = await self._prepare_job(
+            func_or_task_id,
+            args=args,
+            kwargs=kwargs,
+            job_executor=job_executor,
+            metadata=metadata,
+            result_expiration_time=result_expiration_time,
+            group_id=group_id or group,
+        )
+        await self.data_store.add_job(job)
+        return job.id
+
+    async def _prepare_job(
+        self,
+        func_or_task_id: TaskType,
+        *,
+        args: Iterable[Any] | None = None,
+        kwargs: Mapping[str, Any] | None = None,
+        job_executor: str | UnsetValue = unset,
+        metadata: MetadataType | UnsetValue = unset,
+        result_expiration_time: timedelta | float = 0,
+        job_id: UUID | None = None,
+        group_id: str | None = None,
+        func: Callable[..., Any] | UnsetValue = unset,
+    ) -> tuple[Task, Job]:
         args = tuple(args or ())
         kwargs = dict(kwargs or {})
 
@@ -697,22 +725,264 @@ class AsyncScheduler:
             method_class = type(func_or_task_id.__self__)
             func_or_task_id = getattr(method_class, func_or_task_id.__name__)
 
-        task = await self.configure_task(func_or_task_id)
+        task = await self.configure_task(func_or_task_id, func=func)
         job = Job(
+            id=job_id or uuid4(),
             task_id=task.id,
             args=args or (),
             kwargs=kwargs or {},
+            group_id=group_id,
             executor=task.job_executor if job_executor is unset else job_executor,
             result_expiration_time=result_expiration_time,
             metadata=merge_metadata(task.metadata, metadata),
         )
-        await self.data_store.add_job(job)
-        return job.id
+        return task, job
+
+    async def add_jobs(
+        self,
+        jobs: Iterable[Job | Mapping[str, Any] | tuple[Any, ...] | TaskType] | Job,
+        *more_jobs: Job | Mapping[str, Any] | tuple[Any, ...] | TaskType,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        """
+        Add a group of jobs to the data store as a single atomic submission.
+
+        Each item can be a :class:`Job`, a mapping describing a job (using the same
+        options as :meth:`add_job`), a ``(target, kwargs)`` or
+        ``(target, args, kwargs)`` tuple, or a task ID/callable. All jobs are validated
+        before anything is stored, and the entire group is then committed atomically. If
+        no ``group_id`` is given, a new one is generated for the submission.
+
+        Once committed, the jobs are independent: each can be acquired, run and report
+        its result separately. Removing the group later only removes members that have
+        not yet been acquired by a worker.
+
+        :param jobs: the jobs or job specifications to submit
+        :param more_jobs: additional job specifications (for variadic use)
+        :param group_id: optional identifier used to cancel the group later
+        :return: the IDs of the newly created jobs, in submission order
+        """
+        self._check_initialized()
+        group_id = group_id or group
+
+        if (
+            isinstance(jobs, tuple)
+            and any(isinstance(item, (Job, Mapping)) for item in jobs)
+        ):
+            items = [*jobs, *more_jobs]
+        elif isinstance(jobs, (Job, Task, Mapping, tuple)) or isinstance(
+            jobs, (str, bytes)
+        ):
+            items = [jobs, *more_jobs]
+        elif callable(jobs):
+            items = [jobs, *more_jobs]
+        else:
+            items = [*jobs, *more_jobs]
+
+        if not items:
+            return []
+
+        batch_group_id = group_id or str(uuid4())
+        prepared: list[tuple[Task, Job]] = []
+
+        # Preflight pure task lookups so a missing task cannot cause earlier members
+        # of the group to be configured/stored. Validate any known executors at the
+        # same time so an unsupported executor cannot leave partial task configuration
+        # behind either.
+        for item in items:
+            target, has_func = self._get_job_spec_target(item)
+            executor = self._get_explicit_executor(item)
+            if executor is not unset:
+                self._validate_executor(executor)
+
+            task: Task | None = None
+            if isinstance(item, Job):
+                task = await self.data_store.get_task(item.task_id)
+            elif isinstance(target, str) and not has_func:
+                task = await self.data_store.get_task(target)
+
+            if task is not None and executor is unset:
+                self._validate_executor(task.job_executor)
+
+        for item in items:
+            item_group_id = batch_group_id
+            if isinstance(item, Job):
+                if item.group_id is not None:
+                    item_group_id = item.group_id
+                else:
+                    item = attrs.evolve(item, group_id=item_group_id)
+
+                prepared.append((await self.data_store.get_task(item.task_id), item))
+                continue
+
+            if isinstance(item, Mapping):
+                target = item.get(
+                    "func_or_task_id", item.get("task_id", item.get("func"))
+                )
+                if target is None:
+                    raise ValueError(
+                        "each job mapping must define func_or_task_id, task_id or func"
+                    )
+
+                func = unset
+                if "func" in item and callable(item["func"]):
+                    func = item["func"]
+
+                item_group_id = item.get(
+                    "group_id", item.get("group", item_group_id)
+                )
+                task, job = await self._prepare_job(
+                    target,
+                    args=item.get("args"),
+                    kwargs=item.get("kwargs"),
+                    job_executor=item.get("job_executor", item.get("executor", unset)),
+                    metadata=item.get("metadata", unset),
+                    result_expiration_time=item.get("result_expiration_time", 0),
+                    job_id=item.get("id"),
+                    group_id=item_group_id,
+                    func=func,
+                )
+            elif isinstance(item, tuple):
+                if len(item) == 2:
+                    target, kwargs = item
+                    args = None
+                elif len(item) == 3:
+                    target, args, kwargs = item
+                else:
+                    raise ValueError(
+                        "job tuples must be (target, kwargs) or (target, args, kwargs)"
+                    )
+
+                task, job = await self._prepare_job(
+                    target,
+                    args=args,
+                    kwargs=kwargs,
+                    group_id=item_group_id,
+                )
+            else:
+                task, job = await self._prepare_job(
+                    item, group_id=item_group_id
+                )
+
+            prepared.append((task, job))
+
+        jobs_to_add = [job for _, job in prepared]
+        job_ids = [job.id for job in jobs_to_add]
+        if len(set(job_ids)) != len(job_ids):
+            raise ValueError("Job IDs in a job group must be unique")
+
+        # Validate that this scheduler can actually execute every member before any
+        # job is made visible to workers.
+        for task, job in prepared:
+            self._validate_executor(job.executor)
+
+            self._get_task_callable(task)
+
+        await self.data_store.add_jobs(jobs_to_add)
+        return job_ids
+
+    def _validate_executor(self, executor: str) -> None:
+        if executor not in self.job_executors:
+            valid_executors = ", ".join(self.job_executors)
+            raise ValueError(
+                f"unknown job executor {executor!r}; valid executors are "
+                f"{valid_executors}"
+            )
+
+    def _get_explicit_executor(self, item: Any) -> str | UnsetValue:
+        if isinstance(item, Job):
+            return item.executor
+        if isinstance(item, Mapping):
+            return item.get("job_executor", item.get("executor", unset))
+
+        return unset
+
+    def _get_job_spec_target(
+        self, item: Any
+    ) -> tuple[str | Callable[..., Any] | Task | None, bool]:
+        """Return the target and whether an explicit callable was supplied."""
+        if isinstance(item, Job):
+            return item.task_id, False
+        if isinstance(item, Mapping):
+            target = item.get("func_or_task_id", item.get("task_id"))
+            has_func = target is not None and (
+                callable(target) or isinstance(target, Task)
+            )
+            has_func = has_func or callable(item.get("func"))
+            if target is None and callable(item.get("func")):
+                target = item["func"]
+                has_func = True
+            return target, has_func
+        if isinstance(item, tuple):
+            if len(item) in (2, 3):
+                target = item[0]
+                return target, callable(target) or isinstance(target, Task)
+            return None, False
+
+        return item, callable(item) or isinstance(item, Task)
+
+    async def add_job_group(
+        self,
+        jobs: Iterable[Job | Mapping[str, Any] | tuple[Any, ...] | TaskType] | Job,
+        *more_jobs: Job | Mapping[str, Any] | tuple[Any, ...] | TaskType,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        return await self.add_jobs(jobs, *more_jobs, group_id=group_id, group=group)
 
     async def get_jobs(self) -> Sequence[Job]:
         """Retrieve all jobs from the data store."""
         self._check_initialized()
         return await self.data_store.get_jobs()
+
+    async def remove_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        job_ids: Iterable[UUID] | None = None,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        """
+        Cancel pending jobs that have not yet been acquired by a worker.
+
+        Jobs that have already been acquired are left to run and report their results.
+
+        :param ids: the identifiers of the jobs to remove
+        :param job_ids: alias for ``ids``
+        :param group_id: remove every unacquired member of this job group
+        :return: the identifiers of the jobs that were actually removed
+        """
+        self._check_initialized()
+        group_id = group_id or group
+        if ids is None:
+            ids = job_ids
+        elif job_ids is not None:
+            raise ValueError("pass either ids or job_ids, not both")
+
+        if isinstance(ids, str) and group_id is None:
+            group_id, ids = ids, None
+
+        return await self.data_store.remove_jobs(ids, group_id=group_id)
+
+    async def cancel_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        job_ids: Iterable[UUID] | None = None,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        return await self.remove_jobs(
+            ids, job_ids=job_ids, group_id=group_id, group=group
+        )
+
+    async def remove_job_group(self, group_id: str) -> list[UUID]:
+        return await self.remove_jobs(group_id=group_id)
+
+    async def cancel_job_group(self, group_id: str) -> list[UUID]:
+        return await self.remove_jobs(group_id=group_id)
 
     async def get_job_result(
         self, job_id: UUID, *, wait: bool = True

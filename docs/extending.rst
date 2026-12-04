@@ -131,9 +131,11 @@ several abstract methods:
 * :meth:`~abc.DataStore.release_schedules`
 * :meth:`~abc.DataStore.get_next_schedule_run_time`
 * :meth:`~abc.DataStore.add_job`
+* :meth:`~abc.DataStore.add_jobs`
 * :meth:`~abc.DataStore.get_jobs`
 * :meth:`~abc.DataStore.acquire_jobs`
 * :meth:`~abc.DataStore.release_job`
+* :meth:`~abc.DataStore.remove_jobs`
 * :meth:`~abc.DataStore.get_job_result`
 * :meth:`~abc.DataStore.extend_acquired_schedule_leases`
 * :meth:`~abc.DataStore.extend_acquired_job_leases`

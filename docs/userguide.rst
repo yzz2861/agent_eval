@@ -521,6 +521,14 @@ you need to pass an appropriate ``result_expiration_time`` parameter to
 :meth:`~Scheduler.get_job_result` with the job ID you got from
 :meth:`~Scheduler.add_job` to retrieve the result.
 
+When several jobs need to be queued as a unit (for example, one job per settlement
+region), use :meth:`~Scheduler.add_jobs`. All members are validated before anything is
+stored, and the group is then committed atomically, so a worker can never observe only
+part of it. Once committed, each job runs independently and reports its own result.
+Pass a ``group_id`` if you want to refer to the group later, or let the scheduler
+generate one. :meth:`~Scheduler.remove_jobs` can cancel the whole group, but only the
+members that have not yet been acquired by a worker are removed.
+
 Context variables
 =================
 

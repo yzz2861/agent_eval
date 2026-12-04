@@ -33,6 +33,7 @@ from sqlalchemy import (
     and_,
     bindparam,
     create_engine,
+    delete,
     false,
     or_,
     select,
@@ -61,6 +62,7 @@ from .._events import (
     JobAdded,
     JobDeserializationFailed,
     JobReleased,
+    JobRemoved,
     ScheduleAdded,
     ScheduleDeserializationFailed,
     ScheduleRemoved,
@@ -370,6 +372,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("args", LargeBinary, nullable=False),
             Column("kwargs", LargeBinary, nullable=False),
             Column("schedule_id", Unicode(500), index=True),
+            Column("group_id", Unicode(500), index=True),
             Column("scheduled_fire_time", timestamp_type),
             Column("executor", Unicode(500), nullable=False),
             Column("jitter", interval_type),
@@ -855,6 +858,29 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         )
         await self._event_broker.publish(event)
 
+    async def add_jobs(self, jobs: Sequence[Job]) -> None:
+        jobs = list(jobs)
+        if not jobs:
+            return
+
+        # Serialize all jobs before starting the transaction so that an invalid
+        # payload cannot result in a partially visible group.
+        marshalled_jobs = [job.marshal(self.serializer) for job in jobs]
+        insert = self._t_jobs.insert()
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    await self._execute(conn, insert, marshalled_jobs)
+
+        for job in jobs:
+            await self._event_broker.publish(
+                JobAdded(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                )
+            )
+
     async def get_jobs(self, ids: Iterable[UUID] | None = None) -> list[Job]:
         query = self._t_jobs.select().order_by(self._t_jobs.c.id)
         if ids:
@@ -867,6 +893,52 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                     result = await self._execute(conn, query)
 
         return await self._deserialize_jobs(result)
+
+    async def remove_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        group_id: str | None = None,
+    ) -> list[UUID]:
+        if isinstance(ids, str) and group_id is None:
+            group_id, ids = ids, None
+
+        if ids is None and group_id is None:
+            return []
+
+        query = select(self._t_jobs.c.id, self._t_jobs.c.task_id).where(
+            self._t_jobs.c.acquired_by.is_(None)
+        )
+        if ids is not None:
+            job_ids = list(ids)
+            if not job_ids:
+                return []
+            query = query.where(self._t_jobs.c.id.in_(job_ids))
+        if group_id is not None:
+            query = query.where(self._t_jobs.c.group_id == group_id)
+
+        removed_rows = []
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    result = await self._execute(conn, query)
+                    removed_rows = list(result)
+                    if removed_rows:
+                        removed_ids = [row.id for row in removed_rows]
+                        await self._execute(
+                            conn,
+                            delete(self._t_jobs).where(
+                                self._t_jobs.c.id.in_(removed_ids),
+                                self._t_jobs.c.acquired_by.is_(None),
+                            ),
+                        )
+
+        for row in removed_rows:
+            await self._event_broker.publish(
+                JobRemoved(job_id=row.id, task_id=row.task_id)
+            )
+
+        return [row.id for row in removed_rows]
 
     async def acquire_jobs(
         self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None

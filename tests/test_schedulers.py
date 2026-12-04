@@ -823,6 +823,56 @@ class TestAsyncScheduler:
             with pytest.raises(JobLookupError), fail_after(1):
                 await scheduler.get_job_result(job_id, wait=False)
 
+    async def test_add_jobs_atomic_group(self) -> None:
+        async with AsyncScheduler(cleanup_interval=None) as scheduler:
+            await scheduler.configure_task(
+                "batch_job", func=dummy_async_job, max_running_jobs=3
+            )
+            jobs = [
+                Job(task_id="batch_job", executor="async", args=(region,))
+                for region in ("a", "b", "c")
+            ]
+            job_ids = await scheduler.add_jobs(jobs, group_id="regions")
+
+            stored_jobs = await scheduler.get_jobs()
+            assert len(stored_jobs) == 3
+            assert len({job.id for job in stored_jobs}) == 3
+            assert {job.id for job in stored_jobs} == set(job_ids)
+            assert {job.group_id for job in stored_jobs} == {"regions"}
+
+    async def test_add_jobs_validates_before_storing(self) -> None:
+        async with AsyncScheduler(cleanup_interval=None) as scheduler:
+            await scheduler.configure_task("batch_job", func=dummy_async_job)
+            with pytest.raises(ValueError, match="unknown job executor"):
+                await scheduler.add_jobs(
+                    [
+                        Job(task_id="batch_job", executor="async"),
+                        Job(task_id="batch_job", executor="async"),
+                        Job(task_id="batch_job", executor="missing"),
+                    ],
+                    group_id="bad",
+                )
+
+            assert await scheduler.get_jobs() == []
+
+    async def test_remove_jobs_keeps_acquired_members(self) -> None:
+        async with AsyncScheduler(cleanup_interval=None) as scheduler:
+            await scheduler.configure_task(
+                "batch_job", func=dummy_async_job, max_running_jobs=3
+            )
+            job_ids = await scheduler.add_jobs(
+                [Job(task_id="batch_job", executor="async") for _ in range(3)],
+                group_id="regions",
+            )
+            acquired = await scheduler.data_store.acquire_jobs(
+                "worker", timedelta(seconds=30), 1
+            )
+            assert [job.id for job in acquired] == [job_ids[0]]
+
+            removed = await scheduler.remove_jobs(group_id="regions")
+            assert removed == job_ids[1:]
+            assert [job.id for job in await scheduler.get_jobs()] == [job_ids[0]]
+
     async def test_add_job_not_rewriting_task_config(
         self, raw_datastore: DataStore
     ) -> None:

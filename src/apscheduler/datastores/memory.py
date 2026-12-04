@@ -15,6 +15,7 @@ from .._events import (
     JobAcquired,
     JobAdded,
     JobReleased,
+    JobRemoved,
     ScheduleAdded,
     ScheduleRemoved,
     ScheduleUpdated,
@@ -210,10 +211,7 @@ class MemoryDataStore(BaseDataStore):
         return None
 
     async def add_job(self, job: Job) -> None:
-        self._jobs_by_id[job.id] = job
-        self._jobs_by_task_id[job.task_id].add(job)
-        if job.schedule_id is not None:
-            self._jobs_by_schedule_id[job.schedule_id].add(job)
+        self._store_job(job)
 
         event = JobAdded(
             job_id=job.id,
@@ -221,6 +219,55 @@ class MemoryDataStore(BaseDataStore):
             schedule_id=job.schedule_id,
         )
         await self._event_broker.publish(event)
+
+    def _store_job(self, job: Job) -> None:
+        self._jobs_by_id[job.id] = job
+        self._jobs_by_task_id[job.task_id].add(job)
+        if job.schedule_id is not None:
+            self._jobs_by_schedule_id[job.schedule_id].add(job)
+
+    def _remove_job(self, job: Job) -> None:
+        del self._jobs_by_id[job.id]
+
+        task_jobs = self._jobs_by_task_id[job.task_id]
+        task_jobs.remove(job)
+        if not task_jobs:
+            del self._jobs_by_task_id[job.task_id]
+
+        if job.schedule_id:
+            schedule_jobs = self._jobs_by_schedule_id[job.schedule_id]
+            schedule_jobs.remove(job)
+            if not schedule_jobs:
+                del self._jobs_by_schedule_id[job.schedule_id]
+
+    async def add_jobs(self, jobs: Sequence[Job]) -> None:
+        jobs = list(jobs)
+        if not jobs:
+            return
+
+        seen_ids: set[UUID] = set()
+        for job in jobs:
+            if job.id in seen_ids or job.id in self._jobs_by_id:
+                raise ValueError(f"Duplicate job ID {job.id} in the job group")
+
+            if job.task_id not in self._tasks:
+                raise TaskLookupError(job.task_id)
+
+            seen_ids.add(job.id)
+
+        # Store everything before publishing any events so that no job processing
+        # loop can observe a partially submitted group.
+        for job in jobs:
+            self._store_job(job)
+
+        for job in jobs:
+            await self._event_broker.publish(
+                JobAdded(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                )
+            )
 
     async def get_jobs(self, ids: Iterable[UUID] | None = None) -> list[Job]:
         if ids is not None:
@@ -232,6 +279,38 @@ class MemoryDataStore(BaseDataStore):
         return [
             job for job in self._jobs_by_id.values() if ids is None or job.id in ids
         ]
+
+    async def remove_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        group_id: str | None = None,
+    ) -> list[UUID]:
+        if isinstance(ids, str) and group_id is None:
+            group_id, ids = ids, None
+
+        if ids is None and group_id is None:
+            return []
+
+        ids = frozenset(ids) if ids is not None else None
+        removed_jobs: list[Job] = []
+        for job in list(self._jobs_by_id.values()):
+            if job.acquired_by is not None:
+                continue
+            if ids is not None and job.id not in ids:
+                continue
+            if group_id is not None and job.group_id != group_id:
+                continue
+
+            self._remove_job(job)
+            removed_jobs.append(job)
+
+        for job in removed_jobs:
+            await self._event_broker.publish(
+                JobRemoved(job_id=job.id, task_id=job.task_id)
+            )
+
+        return [job.id for job in removed_jobs]
 
     async def acquire_jobs(
         self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
@@ -308,21 +387,8 @@ class MemoryDataStore(BaseDataStore):
             self._tasks[job.task_id].running_jobs -= 1
 
         # Delete the job
-        job = self._jobs_by_id.pop(result.job_id)
-
-        # Remove the job from the jobs belonging to its task
-        task_jobs = self._jobs_by_task_id[job.task_id]
-        task_jobs.remove(job)
-        if not task_jobs:
-            del self._jobs_by_task_id[job.task_id]
-
-        # If this was a scheduled job, remove the job from the set of jobs belonging to
-        # this schedule
-        if job.schedule_id:
-            schedule_jobs = self._jobs_by_schedule_id[job.schedule_id]
-            schedule_jobs.remove(job)
-            if not schedule_jobs:
-                del self._jobs_by_schedule_id[job.schedule_id]
+        job = self._jobs_by_id[result.job_id]
+        self._remove_job(job)
 
         # Notify other schedulers
         await self._event_broker.publish(

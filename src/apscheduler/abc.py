@@ -300,6 +300,18 @@ class DataStore(metaclass=ABCMeta):
         """
 
     @abstractmethod
+    async def add_jobs(self, jobs: Sequence[Job]) -> None:
+        """
+        Add a group of jobs to be executed by eligible schedulers.
+
+        The jobs must be stored atomically: either all of them become visible to job
+        processing, or none of them do. The data store must publish ``JobAdded``
+        events only after the entire group has been committed.
+
+        :param jobs: the jobs to add
+        """
+
+    @abstractmethod
     async def get_jobs(self, ids: Iterable[UUID] | None = None) -> list[Job]:
         """
         Get the list of pending jobs.
@@ -334,6 +346,29 @@ class DataStore(metaclass=ABCMeta):
         :param scheduler_id: unique identifier of the scheduler
         :param job: the job to be released
         :param result: the result of the job
+        """
+
+    @abstractmethod
+    async def remove_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        group_id: str | None = None,
+    ) -> list[UUID]:
+        """
+        Remove pending jobs that have not yet been acquired for execution.
+
+        Jobs that are already acquired by a scheduler are left untouched so that
+        their results are still delivered. Exactly one of ``ids`` and ``group_id``
+        should be provided; when both are omitted, nothing is removed.
+
+        A :class:`~apscheduler.JobRemoved` event must be published for each removed
+        job.
+
+        :param ids: identifiers of the jobs to remove
+        :param group_id: identifier of the job group whose unacquired members should
+            be removed
+        :return: the identifiers of the jobs that were actually removed
         """
 
     @abstractmethod

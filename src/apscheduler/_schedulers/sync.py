@@ -335,6 +335,8 @@ class Scheduler:
         job_executor: str | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
         result_expiration_time: timedelta | float = 0,
+        group_id: str | None = None,
+        group: str | None = None,
     ) -> UUID:
         portal = self._ensure_services_ready()
         return portal.call(
@@ -346,12 +348,77 @@ class Scheduler:
                 job_executor=job_executor,
                 metadata=metadata,
                 result_expiration_time=result_expiration_time,
+                group_id=group_id or group,
             )
         )
+
+    def add_jobs(
+        self,
+        jobs: Iterable[Any] | Any,
+        *more_jobs: Any,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(
+                self._async_scheduler.add_jobs,
+                jobs,
+                *more_jobs,
+                group_id=group_id or group,
+            )
+        )
+
+    def add_job_group(
+        self,
+        jobs: Iterable[Any] | Any,
+        *more_jobs: Any,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        return self.add_jobs(jobs, *more_jobs, group_id=group_id, group=group)
 
     def get_jobs(self) -> Sequence[Job]:
         portal = self._ensure_services_ready()
         return portal.call(self._async_scheduler.get_jobs)
+
+    def remove_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        job_ids: Iterable[UUID] | None = None,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        portal = self._ensure_services_ready()
+        group_id = group_id or group
+        if ids is None:
+            ids = job_ids
+        elif job_ids is not None:
+            raise ValueError("pass either ids or job_ids, not both")
+
+        if isinstance(ids, str) and group_id is None:
+            group_id, ids = ids, None
+
+        return portal.call(
+            partial(self._async_scheduler.remove_jobs, ids, group_id=group_id)
+        )
+
+    def cancel_jobs(
+        self,
+        ids: Iterable[UUID] | None = None,
+        *,
+        job_ids: Iterable[UUID] | None = None,
+        group_id: str | None = None,
+        group: str | None = None,
+    ) -> list[UUID]:
+        return self.remove_jobs(ids, job_ids=job_ids, group_id=group_id, group=group)
+
+    def remove_job_group(self, group_id: str) -> list[UUID]:
+        return self.remove_jobs(group_id=group_id)
+
+    def cancel_job_group(self, group_id: str) -> list[UUID]:
+        return self.remove_jobs(group_id=group_id)
 
     def get_job_result(self, job_id: UUID, *, wait: bool = True) -> JobResult | None:
         portal = self._ensure_services_ready()

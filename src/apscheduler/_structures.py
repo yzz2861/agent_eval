@@ -269,6 +269,8 @@ class Job:
     :var dict[str, Any] kwargs: keyword arguments to pass to the task callable
     :var str schedule_id: unique identifier of the associated schedule
         (if the job was derived from a schedule)
+    :var str | None group_id: identifier of the job group this job belongs to
+        (if it was submitted as part of a group)
     :var ~datetime.datetime | None scheduled_fire_time: the time the job was scheduled
         to run at (if the job was derived from a schedule; includes jitter)
     :var ~datetime.timedelta | None jitter: the time that was randomly added to the
@@ -294,6 +296,11 @@ class Job:
         converter=dict, factory=dict, repr=False, on_setattr=frozen
     )
     schedule_id: str | None = attrs.field(default=None, on_setattr=frozen)
+    group_id: str | None = attrs.field(
+        default=None,
+        validator=optional(instance_of(str)),
+        on_setattr=frozen,
+    )
     scheduled_fire_time: datetime | None = attrs.field(
         converter=as_aware_datetime, default=None, on_setattr=frozen
     )
@@ -325,6 +332,11 @@ class Job:
             return None
 
         return self.scheduled_fire_time - self.jitter
+
+    @property
+    def group(self) -> str | None:
+        """Alias for :attr:`group_id`."""
+        return self.group_id
 
     def marshal(self, serializer: Serializer) -> dict[str, Any]:
         marshalled = attrs.asdict(self, recurse=False, value_serializer=serialize)
