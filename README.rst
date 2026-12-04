@@ -101,6 +101,42 @@ Here's how to process all European cities:
 
 For how to build a prefix see the prefix_ section below.
 
+Multiplexing prefixes
+~~~~~~~~~~~~~~~~~~~~~
+
+When more than one prefix is needed from the same JSON document,
+``multiplex`` parses the source once and gives each prefix its own
+output stream.
+Ancestor and descendant prefixes can be selected at the same time,
+and each route declares an explicit ``window``
+with the maximum number of completed objects buffered for that consumer.
+
+.. code-block:: python
+
+    import ijson
+
+    result = ijson.multiplex(
+        f,
+        ijson.Route("products.item", window=4),
+        ijson.Route("products.item.price", window=2),
+    )
+    products, prices = result.streams
+
+    for product in products:
+        save_product(product)
+    for price in prices:
+        index_price(price)
+
+A slow consumer applies backpressure through its own window,
+while another consumer can still receive every object that fits in
+that other consumer's independent window.
+Call ``close()`` on a synchronous stream, or ``aclose()`` on an
+asynchronous stream, to explicitly unsubscribe from that route.
+The parser stops reading once all routes are closed,
+while objects already completed for still-active routes remain available.
+Use ``multiplex_async`` (or ``multiplex`` with an asynchronous file)
+for asynchronous sources, and close the whole result with ``aclose()``.
+
 Other times it might be useful to iterate over object members
 rather than objects themselves (e.g., when objects are too big).
 In that case one can use the ``kvitems`` function instead:

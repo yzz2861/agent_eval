@@ -2,6 +2,10 @@
 
 ## Development
 
+* Added `multiplex`, `multiplex_async`, and `Route` for selecting objects from
+  multiple prefixes during a single parse. Each route has an explicit buffering
+  window and can be closed independently, including when ancestor and descendant
+  prefixes are consumed together.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).
