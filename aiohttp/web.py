@@ -120,6 +120,7 @@ from .web_server import Server
 from .web_urldispatcher import (
     AbstractResource,
     AbstractRoute,
+    AdmissionPolicy,
     DynamicResource,
     PlainResource,
     PrefixedSubAppResource,
@@ -248,6 +249,7 @@ __all__ = (
     # web_urldispatcher
     "AbstractResource",
     "AbstractRoute",
+    "AdmissionPolicy",
     "DynamicResource",
     "PlainResource",
     "PrefixedSubAppResource",

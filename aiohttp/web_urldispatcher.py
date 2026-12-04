@@ -21,6 +21,7 @@ from collections.abc import (
     Mapping,
     Sized,
 )
+from enum import Enum
 from pathlib import Path
 from re import Pattern
 from types import MappingProxyType
@@ -56,6 +57,7 @@ __all__ = (
     "ResourceRoute",
     "StaticResource",
     "View",
+    "AdmissionPolicy",
 )
 
 
@@ -78,6 +80,36 @@ _ExpectHandler = Callable[[Request], Awaitable[StreamResponse | None]]
 _Resolve = tuple["UrlMappingMatchInfo | None", set[str]]
 
 html_escape = functools.partial(html.escape, quote=True)
+
+
+class AdmissionPolicy(str, Enum):
+    """How a route responds when a request misses its admission deadline."""
+
+    REJECT = "reject"
+    CLOSE = "close"
+
+
+def _normalize_admission_policy(value: "AdmissionPolicy | str") -> AdmissionPolicy:
+    if isinstance(value, AdmissionPolicy):
+        return value
+    try:
+        return AdmissionPolicy(value.lower())
+    except (AttributeError, ValueError):
+        raise ValueError(
+            "admission_policy must be one of 'reject' or 'close', " f"got {value!r}"
+        ) from None
+
+
+def _normalize_admission_timeout(value: float | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        timeout = float(value)
+    except (TypeError, ValueError):
+        raise TypeError("admission_timeout must be a number or None") from None
+    if timeout < 0:
+        raise ValueError("admission_timeout must be non-negative")
+    return timeout
 
 
 class _InfoDict(TypedDict, total=False):
@@ -154,6 +186,9 @@ class AbstractRoute(abc.ABC):
         *,
         expect_handler: _ExpectHandler | None = None,
         resource: AbstractResource | None = None,
+        admission_timeout: float | None = None,
+        admission_policy: AdmissionPolicy | str = AdmissionPolicy.REJECT,
+        admission_status: int = 503,
     ) -> None:
         if expect_handler is None:
             expect_handler = _default_expect_handler
@@ -181,6 +216,9 @@ class AbstractRoute(abc.ABC):
         self._handler = handler
         self._expect_handler = expect_handler
         self._resource = resource
+        self._admission_timeout = _normalize_admission_timeout(admission_timeout)
+        self._admission_policy = _normalize_admission_policy(admission_policy)
+        self._admission_status = int(admission_status)
 
     @property
     def method(self) -> str:
@@ -189,6 +227,32 @@ class AbstractRoute(abc.ABC):
     @property
     def handler(self) -> Handler:
         return self._handler
+
+    @property
+    def admission_timeout(self) -> float | None:
+        """Seconds a request may wait before entering the handler."""
+        return self._admission_timeout
+
+    @admission_timeout.setter
+    def admission_timeout(self, value: float | None) -> None:
+        self._admission_timeout = _normalize_admission_timeout(value)
+
+    @property
+    def admission_policy(self) -> AdmissionPolicy:
+        """Action to take when a request misses its admission deadline."""
+        return self._admission_policy
+
+    @admission_policy.setter
+    def admission_policy(self, value: AdmissionPolicy | str) -> None:
+        self._admission_policy = _normalize_admission_policy(value)
+
+    @property
+    def admission_status(self) -> int:
+        return self._admission_status
+
+    @admission_status.setter
+    def admission_status(self, value: int) -> None:
+        self._admission_status = int(value)
 
     @property
     @abc.abstractmethod
@@ -319,6 +383,9 @@ class Resource(AbstractResource):
         handler: type[AbstractView] | Handler,
         *,
         expect_handler: _ExpectHandler | None = None,
+        admission_timeout: float | None = None,
+        admission_policy: AdmissionPolicy | str = AdmissionPolicy.REJECT,
+        admission_status: int = 503,
     ) -> "ResourceRoute":
         if route := self._routes.get(method, self._any_route):
             raise RuntimeError(
@@ -327,7 +394,15 @@ class Resource(AbstractResource):
                 "registered"
             )
 
-        route_obj = ResourceRoute(method, handler, self, expect_handler=expect_handler)
+        route_obj = ResourceRoute(
+            method,
+            handler,
+            self,
+            expect_handler=expect_handler,
+            admission_timeout=admission_timeout,
+            admission_policy=admission_policy,
+            admission_status=admission_status,
+        )
         self.register_route(route_obj)
         return route_obj
 
@@ -513,6 +588,9 @@ class StaticResource(PrefixResource):
         show_index: bool = False,
         break_symlink_sandbox: bool = False,
         append_version: bool = False,
+        admission_timeout: float | None = None,
+        admission_policy: AdmissionPolicy | str = AdmissionPolicy.REJECT,
+        admission_status: int = 503,
     ) -> None:
         super().__init__(prefix, name=name)
         try:
@@ -530,13 +608,28 @@ class StaticResource(PrefixResource):
         self._break_symlink_sandbox = break_symlink_sandbox
         self._expect_handler = expect_handler
         self._append_version = append_version
+        self._admission_timeout = _normalize_admission_timeout(admission_timeout)
+        self._admission_policy = _normalize_admission_policy(admission_policy)
+        self._admission_status = int(admission_status)
 
         self._routes = {
             "GET": ResourceRoute(
-                "GET", self._handle, self, expect_handler=expect_handler
+                "GET",
+                self._handle,
+                self,
+                expect_handler=expect_handler,
+                admission_timeout=admission_timeout,
+                admission_policy=admission_policy,
+                admission_status=admission_status,
             ),
             "HEAD": ResourceRoute(
-                "HEAD", self._handle, self, expect_handler=expect_handler
+                "HEAD",
+                self._handle,
+                self,
+                expect_handler=expect_handler,
+                admission_timeout=admission_timeout,
+                admission_policy=admission_policy,
+                admission_status=admission_status,
             ),
         }
         self._allowed_methods = set(self._routes)
@@ -597,7 +690,13 @@ class StaticResource(PrefixResource):
         if "OPTIONS" in self._routes:
             raise RuntimeError("OPTIONS route was set already")
         route = ResourceRoute(
-            "OPTIONS", handler, self, expect_handler=self._expect_handler
+            "OPTIONS",
+            handler,
+            self,
+            expect_handler=self._expect_handler,
+            admission_timeout=self._admission_timeout,
+            admission_policy=self._admission_policy,
+            admission_status=self._admission_status,
         )
         self._routes["OPTIONS"] = route
         self._allowed_methods.add("OPTIONS")
@@ -877,9 +976,18 @@ class ResourceRoute(AbstractRoute):
         resource: AbstractResource,
         *,
         expect_handler: _ExpectHandler | None = None,
+        admission_timeout: float | None = None,
+        admission_policy: AdmissionPolicy | str = AdmissionPolicy.REJECT,
+        admission_status: int = 503,
     ) -> None:
         super().__init__(
-            method, handler, expect_handler=expect_handler, resource=resource
+            method,
+            handler,
+            expect_handler=expect_handler,
+            resource=resource,
+            admission_timeout=admission_timeout,
+            admission_policy=admission_policy,
+            admission_status=admission_status,
         )
 
     def __repr__(self) -> str:
@@ -1141,9 +1249,19 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         *,
         name: str | None = None,
         expect_handler: _ExpectHandler | None = None,
+        admission_timeout: float | None = None,
+        admission_policy: AdmissionPolicy | str = AdmissionPolicy.REJECT,
+        admission_status: int = 503,
     ) -> AbstractRoute:
         resource = self.add_resource(path, name=name)
-        return resource.add_route(method, handler, expect_handler=expect_handler)
+        return resource.add_route(
+            method,
+            handler,
+            expect_handler=expect_handler,
+            admission_timeout=admission_timeout,
+            admission_policy=admission_policy,
+            admission_status=admission_status,
+        )
 
     def add_static(
         self,
@@ -1157,6 +1275,9 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         show_index: bool = False,
         break_symlink_sandbox: bool = False,
         append_version: bool = False,
+        admission_timeout: float | None = None,
+        admission_policy: AdmissionPolicy | str = AdmissionPolicy.REJECT,
+        admission_status: int = 503,
     ) -> StaticResource:
         """Add static files view.
 
@@ -1177,6 +1298,9 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
             show_index=show_index,
             break_symlink_sandbox=break_symlink_sandbox,
             append_version=append_version,
+            admission_timeout=admission_timeout,
+            admission_policy=admission_policy,
+            admission_status=admission_status,
         )
         self.register_resource(resource)
         return resource

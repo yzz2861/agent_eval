@@ -196,6 +196,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         "_keepalive_timeout",
         "_lingering_time",
         "_messages",
+        "_message_times",
         "_max_msg_queue_size",
         "_msg_queue_resume_size",
         "_message_tail",
@@ -280,6 +281,9 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         self._lingering_time = float(lingering_time)
 
         self._messages: deque[_MsgType] = deque()
+        # Monotonic parse timestamps aligned with ``_messages``.  They let a
+        # route tell a queued request from one whose handler has started.
+        self._message_times: deque[float] = deque()
         self._message_tail = b""
         self._data_received_cb: Callable[[], None] | None = None
 
@@ -503,9 +507,11 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                 upgraded = False
                 tail = b""
 
+            now = self._loop.time()
             for msg, payload in messages:
                 self._request_count += 1
                 self._messages.append((msg, payload))
+                self._message_times.append(now)
 
             waiter = self._waiter
             if messages and waiter is not None and not waiter.done():
@@ -601,9 +607,11 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         # A further upgrade request in the tail buffers its own remainder.
         self._upgraded = upgraded
         self._message_tail = tail
+        now = self._loop.time()
         for msg, payload in messages:
             self._request_count += 1
             self._messages.append((msg, payload))
+            self._message_times.append(now)
 
         if len(self._messages) >= self._max_msg_queue_size:
             # Pause the transport, like in data_received().
@@ -751,6 +759,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                     self._waiter = None
 
             message, payload = self._messages.popleft()
+            received_at = self._message_times.popleft()
 
             # Free a parser slot; resume reading once drained to low water so
             # pipelining keeps flowing while this request is handled.
@@ -789,6 +798,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                 self._task_handler or asyncio.current_task(loop),  # type: ignore[arg-type]
                 pre_handler_error,
             )
+            request._received_at = received_at
             try:
                 # a new task is used for copy context vars (#3406)
                 coro = self._handle_request(request, start, self._request_handler)

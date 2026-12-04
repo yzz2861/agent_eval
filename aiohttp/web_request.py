@@ -135,6 +135,8 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
     _post: MultiDictProxy[str | bytes | FileField] | None = None
     _read_bytes: bytes | None = None
     _pre_handler_error: HTTPBadRequest | None = None
+    _received_at: float | None = None
+    _admission_deadline: float | None = None
 
     def __init__(
         self,
@@ -253,7 +255,7 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
         if client_max_fields is sentinel:
             client_max_fields = self._client_max_fields
 
-        return self.__class__(
+        new_request = self.__class__(
             message,
             self._payload,
             self._protocol,  # type: ignore[arg-type]
@@ -266,6 +268,9 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
             pre_handler_error=self._pre_handler_error,
             **kwargs,
         )
+        new_request._received_at = self._received_at
+        new_request._admission_deadline = self._admission_deadline
+        return new_request
 
     @property
     def task(self) -> "asyncio.Task[None]":
@@ -286,6 +291,16 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
     @property
     def client_max_size(self) -> int:
         return self._client_max_size
+
+    @property
+    def received_at(self) -> float | None:
+        """Monotonic time when the request was parsed, if known."""
+        return self._received_at
+
+    @property
+    def admission_deadline(self) -> float | None:
+        """Monotonic deadline for entering the matched route's handler."""
+        return self._admission_deadline
 
     @property
     def client_max_fields(self) -> int:

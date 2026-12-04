@@ -1893,7 +1893,9 @@ Application and Router
                :class:`DynamicResource`).
 
    .. method:: add_route(method, path, handler, *, \
-                         name=None, expect_handler=None)
+                         name=None, expect_handler=None, \
+                         admission_timeout=None, admission_policy='reject', \
+                         admission_status=503)
 
       Append :ref:`handler<aiohttp-web-handler>` to the end of route table.
 
@@ -1918,6 +1920,21 @@ Application and Router
       :param str name: optional route name.
 
       :param collections.abc.Coroutine expect_handler: optional *expect* header handler.
+
+      :param float admission_timeout: optional number of seconds a request may
+         wait before its handler is entered.  The deadline starts when the
+         request is parsed, so it covers time spent queued on a reused
+         connection.  A handler that has already started is not interrupted.
+         ``None`` (the default) disables the deadline.
+
+      :param admission_policy: what to do when the deadline is missed:
+         ``'reject'`` (the default) returns an error response and keeps the
+         connection reusable, while ``'close'`` returns the error response and
+         closes the connection.  :class:`AdmissionPolicy` contains the two
+         values.
+
+      :param int admission_status: status code used for a missed deadline.
+         Defaults to ``503``.
 
       :returns: new :class:`AbstractRoute` instance.
 
@@ -2258,7 +2275,9 @@ Resource classes hierarchy::
    A base class for new-style resources, inherits :class:`AbstractResource`.
 
 
-   .. method:: add_route(method, handler, *, expect_handler=None)
+   .. method:: add_route(method, handler, *, expect_handler=None, \
+                         admission_timeout=None, admission_policy='reject', \
+                         admission_status=503)
 
       Add a :term:`web-handler` to resource.
 
@@ -2275,6 +2294,14 @@ Resource classes hierarchy::
       :param collections.abc.Callable handler: route handler.
 
       :param collections.abc.Coroutine expect_handler: optional *expect* header handler.
+
+      :param float admission_timeout: optional seconds a request may wait
+         before entering the handler.
+
+      :param admission_policy: ``'reject'`` or ``'close'`` when the deadline
+         is missed.
+
+      :param int admission_status: response status for a missed deadline.
 
       :returns: new :class:`ResourceRoute` instance.
 
@@ -2417,6 +2444,20 @@ Route classes hierarchy::
 :class:`SystemRoute` serves URL resolving errors like *404 Not Found*
 and *405 Method Not Allowed*.
 
+.. class:: AdmissionPolicy
+   :canonical: aiohttp.web_urldispatcher.AdmissionPolicy
+
+   Policy for a request that misses a route's :attr:`AbstractRoute.admission_timeout`.
+
+   .. attribute:: REJECT
+
+      Return the configured error response and keep the connection reusable.
+
+   .. attribute:: CLOSE
+
+      Return the configured error response with ``Connection: close`` and
+      close the connection so queued requests after it are not processed.
+
 .. class:: AbstractRoute
    :canonical: aiohttp.web_urldispatcher.AbstractRoute
 
@@ -2438,6 +2479,20 @@ and *405 Method Not Allowed*.
 
       Resource instance which holds the route, ``None`` for
       :class:`SystemRoute`.
+
+   .. attribute:: admission_timeout
+
+      Number of seconds a request may wait before entering the handler, or
+      ``None`` when the deadline is disabled.  The deadline is measured from
+      the monotonic time at which the request was parsed.
+
+   .. attribute:: admission_policy
+
+      :class:`AdmissionPolicy` used when the deadline is missed.
+
+   .. attribute:: admission_status
+
+      HTTP status used for a missed deadline (``503`` by default).
 
    .. method:: url_for(*args, **kwargs)
 

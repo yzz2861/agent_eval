@@ -1,0 +1,7 @@
+Added route-level admission deadlines so requests queued on a reused
+HTTP/1.1 connection can be rejected or the connection closed when they
+wait too long before entering the handler.  The deadline uses the
+monotonic request arrival time and never interrupts a handler that has
+already started.
+
+-- by :user:`yzz`

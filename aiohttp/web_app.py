@@ -25,11 +25,12 @@ from .typedefs import Handler, Middleware
 from .web_exceptions import NotAppKeyWarning
 from .web_middlewares import _fix_request_current_app
 from .web_request import Request
-from .web_response import StreamResponse
+from .web_response import Response, StreamResponse
 from .web_routedef import AbstractRouteDef
 from .web_urldispatcher import (
     AbstractResource,
     AbstractRoute,
+    AdmissionPolicy,
     Domain,
     MaskDomain,
     MatchedSubAppResource,
@@ -368,6 +369,38 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
         yield from reversed(self._middlewares)
         yield _fix_request_current_app(self)
 
+    def _admission_response(
+        self, request: Request, route: AbstractRoute
+    ) -> StreamResponse | None:
+        admission_timeout = route.admission_timeout
+        received_at = request.received_at
+        if admission_timeout is None or received_at is None:
+            return None
+
+        deadline = received_at + admission_timeout
+        request._admission_deadline = deadline
+        if asyncio.get_running_loop().time() < deadline:
+            return None
+
+        response = Response(
+            status=route.admission_status,
+            text="Request admission timed out.\n",
+            content_type="text/plain",
+        )
+        if route.admission_policy is AdmissionPolicy.CLOSE:
+            response.force_close()
+        return response
+
+    def _guard_admission(self, handler: Handler, route: AbstractRoute) -> Handler:
+        async def guarded(request: Request) -> StreamResponse:
+            # Middlewares may queue before calling the route handler; the
+            # deadline applies right up to the actual handler entry.
+            if (response := self._admission_response(request, route)) is not None:
+                return response
+            return await handler(request)
+
+        return guarded
+
     async def _handle(self, request: Request) -> StreamResponse:
         match_info: UrlMappingMatchInfo
         if (err := request._pre_handler_error) is not None:
@@ -379,6 +412,11 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
 
         request._match_info = match_info
 
+        if (
+            response := self._admission_response(request, match_info.route)
+        ) is not None:
+            return response
+
         if request.headers.get(hdrs.EXPECT):
             resp = await match_info.expect_handler(request)
             await request.writer.drain()
@@ -386,6 +424,8 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
                 return resp
 
         handler = match_info.handler
+        if match_info.route.admission_timeout is not None:
+            handler = self._guard_admission(handler, match_info.route)
 
         if self._run_middlewares:
             # If its a SystemRoute, don't cache building the middlewares since
