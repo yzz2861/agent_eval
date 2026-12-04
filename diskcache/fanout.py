@@ -3,18 +3,90 @@
 import contextlib as cl
 import functools
 import itertools as it
+import json
 import operator
+import os
 import os.path as op
 import sqlite3
 import tempfile
 import time
+import uuid
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
 from .persistent import Deque, Index
 
 
+class FreezeIncomplete(Exception):
+    """A multi-shard freeze or unfreeze stopped before convergence.
+
+    Fanout shards are independent SQLite databases, so applying a state to
+    every shard cannot be one atomic transaction.  When a shard fails, the
+    remaining shards are left unchanged, the recovery intent file is kept,
+    and this exception carries the observed mixed status.  ``recover_freeze``
+    is idempotent and completes the interrupted operation.
+
+    :param dict status: :meth:`FanoutCache.freeze_status` result
+    :param str message: optional detail
+
+    """
+
+    def __init__(self, status, message=None):
+        self.status = status
+        if message is None:
+            message = 'fanout freeze incomplete; state=%s' % status.get(
+                'state'
+            )
+        super().__init__(message)
+
+
+class FanoutWriteLease:
+    """A short instance-local lease covering every shard of a fanout cache.
+
+    It is a convenience wrapper around one :class:`WriteLease` per shard.
+    Like individual shard leases, it is in-memory only and does not survive
+    process restart.
+
+    """
+
+    def __init__(self, leases, reason=None):
+        self._leases = tuple(leases)
+        self.reason = reason
+        self.expires_at = min(
+            (lease.expires_at for lease in self._leases), default=None
+        )
+
+    @property
+    def active(self):
+        """True only while every shard lease remains active."""
+        return bool(self._leases) and all(
+            lease.active for lease in self._leases
+        )
+
+    @property
+    def remaining(self):
+        """Seconds until the first shard lease expires."""
+        if not self._leases:
+            return 0.0
+        return min(lease.remaining for lease in self._leases)
+
+    def release(self):
+        """Release every shard lease."""
+        for lease in self._leases:
+            lease.release()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        self.release()
+
+
 class FanoutCache:
     """Cache that shards keys and values."""
+
+    # pylint: disable=too-many-public-methods
+
+    FREEZE_INTENT = '.maintenance-write-freeze.json'
 
     def __init__(
         self, directory=None, shards=8, timeout=0.010, disk=Disk, **settings
@@ -66,6 +138,479 @@ class FanoutCache:
         assert valid_name, 'cannot access {} in cache shard'.format(name)
         return getattr(self._shards[0], name)
 
+    @property
+    def _freeze_intent_path(self):
+        return op.join(self._directory, self.FREEZE_INTENT)
+
+    def _read_freeze_intent(self):
+        """Return (intent, error) for the fanout recovery marker."""
+        path = self._freeze_intent_path
+
+        try:
+            with open(path, 'r', encoding='utf-8') as reader:
+                intent = json.load(reader)
+        except FileNotFoundError:
+            return None, None
+        except (OSError, ValueError) as error:
+            return None, str(error)
+
+        if not isinstance(intent, dict):
+            return None, 'freeze intent is not a JSON object'
+
+        return intent, None
+
+    def _write_freeze_intent(self, intent):
+        """Atomically persist the fanout recovery marker."""
+        os.makedirs(self._directory, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(
+            prefix='.freeze-intent-', dir=self._directory
+        )
+
+        try:
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as writer:
+                json.dump(intent, writer, sort_keys=True)
+                writer.flush()
+                os.fsync(writer.fileno())
+            os.replace(temporary, self._freeze_intent_path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:  # pragma: no cover
+                pass
+            raise
+
+    def _clear_freeze_intent(self):
+        try:
+            os.unlink(self._freeze_intent_path)
+        except OSError:
+            pass
+
+    def freeze_status(self):
+        """Return aggregate and per-shard maintenance freeze status.
+
+        Fanout shards are separate SQLite databases.  Each shard freezes
+        atomically, but a multi-shard operation is not atomic.  This method
+        never hides a partially applied state: ``state`` is ``"frozen"`` only
+        when every shard is frozen, ``"unfrozen"`` when every shard allows
+        writes, ``"mixed"`` when the shards disagree, ``"invalid"`` when a
+        freeze record is corrupt (treated fail-closed), and ``"unknown"``
+        when a shard could not be inspected.
+
+        ``intent`` is the persisted recovery marker written before a
+        multi-shard change.  It is normally absent after a successful
+        operation and remains present after a crash or incomplete operation.
+        ``consistent`` is True only when every shard agrees and no recovery
+        marker is pending.
+
+        :return: aggregate status dictionary with a ``shards`` list
+
+        """
+        shards = []
+        states = []
+        rejected = 0
+        errors = False
+        invalid = False
+
+        for index, shard in enumerate(self._shards):
+            try:
+                status = shard.freeze_status()
+            except (OSError, sqlite3.Error) as error:
+                errors = True
+                status = {
+                    'frozen': False,
+                    'state': 'error',
+                    'reason': None,
+                    'owner': None,
+                    'since': None,
+                    'until': None,
+                    'min_size': None,
+                    'id': None,
+                    'rejected': 0,
+                    'error': str(error),
+                }
+
+            status = dict(status)
+            status['shard'] = index
+            shards.append(status)
+            states.append(status['state'])
+            rejected += status.get('rejected', 0)
+            invalid = invalid or status['state'] == 'invalid'
+
+        frozen_count = sum(1 for status in shards if status['frozen'])
+        clear_states = {'unfrozen', 'expired'}
+
+        if errors:
+            state = 'unknown'
+        elif invalid:
+            state = 'invalid'
+        elif frozen_count == len(shards):
+            state = 'frozen'
+        elif all(value in clear_states for value in states):
+            state = (
+                'expired'
+                if all(value == 'expired' for value in states)
+                else 'unfrozen'
+            )
+        elif all(value in clear_states | {'frozen'} for value in states):
+            state = 'mixed'
+        else:
+            state = 'unknown'
+
+        intent, intent_error = self._read_freeze_intent()
+
+        frozen_shards = [status for status in shards if status['frozen']]
+
+        def uniform(field):
+            values = {status.get(field) for status in frozen_shards}
+            return values.pop() if len(values) == 1 else None
+
+        return {
+            'state': state,
+            'frozen': frozen_count > 0,
+            'fully_frozen': frozen_count == len(shards),
+            'consistent': (
+                state in {'frozen', 'unfrozen', 'expired'}
+                and intent is None
+                and intent_error is None
+            ),
+            'frozen_shards': frozen_count,
+            'total_shards': len(shards),
+            'reason': uniform('reason'),
+            'owner': uniform('owner'),
+            'until': uniform('until'),
+            'min_size': uniform('min_size'),
+            'id': uniform('id'),
+            'rejected': rejected,
+            'shards': shards,
+            'intent': intent,
+            'intent_error': intent_error,
+            'now': time.time(),
+        }
+
+    @property
+    def writes_frozen(self):
+        """True when at least one shard currently rejects writes."""
+        return self.freeze_status()['frozen']
+
+    write_frozen = writes_frozen
+
+    def freeze_writes(
+        self,
+        reason=None,
+        *,
+        owner=None,
+        ttl=None,
+        until=None,
+        min_size=None,
+        retry=False,
+        replace=False
+    ):
+        """Freeze writes across all fanout shards.
+
+        Consistency and failure recovery
+        -------------------------------
+
+        Every shard is its own SQLite database; the cross-shard operation is
+        not one transaction.  Before touching a shard, an intent marker is
+        atomically written to the fanout root.  Shards are then frozen
+        one-by-one.  If the process crashes or a shard raises, some shards
+        may remain unfrozen and the marker remains.  That is a fail-closed
+        ``"mixed"`` state, not a silent success.
+
+        Reopen the cache and inspect :meth:`freeze_status` to see the exact
+        per-shard reasons.  Then call :meth:`recover_freeze` to converge to
+        either ``"frozen"`` or ``"unfrozen"``.  Recovery is idempotent and
+        resumes from the marker, so it does not need the original arguments.
+        Reads and expiration/removal operations remain available on every
+        shard throughout.
+
+        The freeze covers the shards used by the fanout cache API.  Separate
+        caches, deques, and indexes returned by :meth:`cache`, :meth:`deque`,
+        and :meth:`index` are independent databases and must be frozen
+        individually if they are also written by offline tasks.
+
+        If a valid frozen marker already exists and ``replace`` is False,
+        this call resumes the original freeze (same reason, owner, id, and
+        deadline) rather than starting a new one.  ``replace=True`` starts a
+        new freeze on every shard and clears rejection history.
+
+        :param str reason: why writes are frozen (shown to rejected writers)
+        :param str owner: operator or component that applied the freeze
+        :param float ttl: seconds until the freeze expires automatically
+        :param float until: absolute expiry timestamp (default None)
+        :param int min_size: minimum stored size blocked (default None, all)
+        :param bool retry: retry if a shard database timeout occurs
+        :param bool replace: replace existing freeze records
+        :return: aggregate :meth:`freeze_status` after convergence
+        :raises FreezeIncomplete: when one or more shards did not change
+
+        """
+        now = time.time()
+        intent, intent_error = self._read_freeze_intent()
+
+        if ttl is not None and until is not None:
+            raise ValueError('ttl and until are mutually exclusive')
+
+        if ttl is not None:
+            ttl = float(ttl)
+            if ttl <= 0:
+                raise ValueError('ttl must be greater than zero')
+            until = now + ttl
+
+        if until is not None:
+            until = float(until)
+            if until <= now:
+                raise ValueError('until must be in the future')
+
+        if min_size is not None:
+            min_size = int(min_size)
+            if min_size < 0:
+                raise ValueError('min_size must be non-negative')
+
+        if reason is None or reason == '':
+            reason = 'maintenance write freeze'
+        else:
+            reason = str(reason)
+
+        resume = (
+            intent is not None
+            and intent_error is None
+            and intent.get('state') == 'frozen'
+            and not replace
+        )
+
+        if resume:
+            details = intent
+        else:
+            details = {
+                'state': 'frozen',
+                'id': uuid.uuid4().hex,
+                'reason': reason,
+                'owner': None if owner is None else str(owner),
+                'since': now,
+                'until': until,
+                'min_size': min_size,
+            }
+            self._write_freeze_intent(details)
+
+        for shard in self._shards:
+            try:
+                shard.freeze_writes(
+                    details.get('reason'),
+                    owner=details.get('owner'),
+                    until=details.get('until'),
+                    min_size=details.get('min_size'),
+                    freeze_id=details.get('id'),
+                    retry=retry,
+                    force=replace,
+                )
+            except Exception as error:  # pylint: disable=broad-except
+                status = self.freeze_status()
+                raise FreezeIncomplete(status) from error
+
+        self._clear_freeze_intent()
+        return self.freeze_status()
+
+    def unfreeze_writes(self, retry=False):
+        """Lift the maintenance write freeze across all fanout shards.
+
+        An unfrozen intent marker is written before changing shards.  If the
+        process exits midway, the next client sees a ``"mixed"`` status and
+        can finish with :meth:`recover_freeze` (which defaults to the marker's
+        ``"unfrozen"`` target).
+
+        :param bool retry: retry if a shard database timeout occurs
+        :return: aggregate :meth:`freeze_status` after convergence
+        :raises FreezeIncomplete: when one or more shards did not change
+
+        """
+        intent, intent_error = self._read_freeze_intent()
+        resume = (
+            intent is not None
+            and intent_error is None
+            and intent.get('state') == 'unfrozen'
+        )
+
+        if not resume:
+            self._write_freeze_intent(
+                {
+                    'state': 'unfrozen',
+                    'since': time.time(),
+                    'id': uuid.uuid4().hex,
+                }
+            )
+
+        for shard in self._shards:
+            try:
+                shard.unfreeze_writes(retry=retry)
+            except Exception as error:  # pylint: disable=broad-except
+                status = self.freeze_status()
+                raise FreezeIncomplete(status) from error
+
+        self._clear_freeze_intent()
+        return self.freeze_status()
+
+    def recover_freeze(
+        self,
+        target=None,
+        *,
+        reason=None,
+        owner=None,
+        until=None,
+        min_size=None,
+        retry=False
+    ):
+        """Converge all shards to one explicit freeze state.
+
+        ``target`` is ``"frozen"`` or ``"unfrozen"``.  When omitted, the
+        persisted intent marker from an interrupted operation is used.  If
+        there is no marker, ``target`` is required.
+
+        Recovery is idempotent.  For ``"frozen"``, already frozen shards are
+        left untouched and missing shards receive the marker's reason,
+        owner, id, deadline, and size threshold.  If no marker exists, those
+        details come from the optional keyword arguments or the first frozen
+        shard.  For ``"unfrozen"``, every shard is thawed.
+
+        :param str target: ``"frozen"`` or ``"unfrozen"`` (default marker)
+        :param str reason: reason used when no marker or frozen shard exists
+        :param str owner: owner used when no marker or frozen shard exists
+        :param float until: absolute deadline used when no marker exists
+        :param int min_size: size threshold used when no marker exists
+        :param bool retry: retry if a shard database timeout occurs
+        :return: aggregate :meth:`freeze_status` after convergence
+        :raises ValueError: for an unknown target or missing freeze details
+        :raises FreezeIncomplete: when one or more shards did not change
+
+        """
+        intent, intent_error = self._read_freeze_intent()
+
+        if target is None:
+            if intent is None or intent_error is not None:
+                raise ValueError(
+                    'target is required when no valid freeze intent exists'
+                )
+            target = intent.get('state')
+
+        if target not in {'frozen', 'unfrozen'}:
+            raise ValueError('target must be "frozen" or "unfrozen"')
+
+        if target == 'unfrozen':
+            return self.unfreeze_writes(retry=retry)
+
+        if (
+            intent is not None
+            and intent_error is None
+            and (intent.get('state') == 'frozen')
+        ):
+            details = intent
+        else:
+            status = self.freeze_status()
+            frozen_shards = [
+                shard
+                for shard in status['shards']
+                if shard.get('state') == 'frozen'
+            ]
+
+            if frozen_shards:
+                first = frozen_shards[0]
+                details = {
+                    'state': 'frozen',
+                    'id': first.get('id'),
+                    'reason': first.get('reason'),
+                    'owner': first.get('owner'),
+                    'since': first.get('since'),
+                    'until': first.get('until'),
+                    'min_size': first.get('min_size'),
+                }
+            elif reason is not None:
+                now = time.time()
+                details = {
+                    'state': 'frozen',
+                    'id': uuid.uuid4().hex,
+                    'reason': str(reason),
+                    'owner': None if owner is None else str(owner),
+                    'since': now,
+                    'until': until,
+                    'min_size': min_size,
+                }
+            else:
+                raise ValueError(
+                    'reason is required to recover to frozen with no marker'
+                )
+
+            self._write_freeze_intent(details)
+
+        if details.get('until') is not None:
+            details = dict(details)
+            details['until'] = float(details['until'])
+
+            if details['until'] <= time.time():
+                raise ValueError(
+                    'freeze intent expired; recover target must be unfrozen'
+                )
+
+        for shard in self._shards:
+            try:
+                shard.freeze_writes(
+                    details.get('reason'),
+                    owner=details.get('owner'),
+                    until=details.get('until'),
+                    min_size=details.get('min_size'),
+                    freeze_id=details.get('id'),
+                    retry=retry,
+                )
+            except Exception as error:  # pylint: disable=broad-except
+                status = self.freeze_status()
+                raise FreezeIncomplete(status) from error
+
+        self._clear_freeze_intent()
+        return self.freeze_status()
+
+    def freeze_rejections(self, limit=20):
+        """Return recent rejected writes from all shards, newest first.
+
+        Each row includes a ``shard`` field so operators can correlate the
+        rejection with :meth:`freeze_status`.
+
+        :param int limit: maximum rows to return
+        :return: list of rejection dictionaries
+
+        """
+        limit = int(limit)
+
+        if limit <= 0:
+            return []
+
+        rows = []
+
+        for index, shard in enumerate(self._shards):
+            for row in shard.freeze_rejections(limit):
+                row = dict(row)
+                row['shard'] = index
+                rows.append(row)
+
+        rows.sort(key=lambda row: row.get('timestamp') or 0, reverse=True)
+        return rows[:limit]
+
+    def request_write_lease(self, seconds, reason=None):
+        """Request a short instance-local write lease on every shard.
+
+        The leases are held in memory by this FanoutCache instance only.  They
+        override the shared freeze for bounded critical writes and disappear
+        on process exit.  Other clients remain frozen.
+
+        :param float seconds: lease duration in seconds
+        :param str reason: optional description for local diagnostics
+        :return: :class:`FanoutWriteLease` context manager
+
+        """
+        leases = [
+            shard.request_write_lease(seconds, reason=reason)
+            for shard in self._shards
+        ]
+        return FanoutWriteLease(leases, reason=reason)
+
     @cl.contextmanager
     def transact(self, retry=True):
         """Context manager to perform a transaction by locking the cache.
@@ -116,6 +661,7 @@ class FanoutCache:
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was set
+        :raises WriteFrozen: if maintenance freeze blocks the write
 
         """
         index = self._hash(key) % self._count
@@ -149,6 +695,7 @@ class FanoutCache:
             (default None, no expiry)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if key was touched
+        :raises WriteFrozen: if maintenance freeze blocks the write
 
         """
         index = self._hash(key) % self._count
@@ -180,6 +727,7 @@ class FanoutCache:
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was added
+        :raises WriteFrozen: if maintenance freeze blocks the write
 
         """
         index = self._hash(key) % self._count
@@ -210,6 +758,7 @@ class FanoutCache:
         :param int default: value if key is missing (default 0)
         :param bool retry: retry if database timeout occurs (default False)
         :return: new value for item on success else None
+        :raises WriteFrozen: if maintenance freeze blocks the write
         :raises KeyError: if key is not found and default is None
 
         """
@@ -244,6 +793,7 @@ class FanoutCache:
         :param int default: value if key is missing (default 0)
         :param bool retry: retry if database timeout occurs (default False)
         :return: new value for item on success else None
+        :raises WriteFrozen: if maintenance freeze blocks the write
         :raises KeyError: if key is not found and default is None
 
         """

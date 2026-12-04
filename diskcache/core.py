@@ -16,6 +16,7 @@ import struct
 import tempfile
 import threading
 import time
+import uuid
 import warnings
 import zlib
 
@@ -38,6 +39,10 @@ class Constant(tuple):
 DBNAME = 'cache.db'
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
+
+FREEZE_KEY = 'maintenance_write_freeze'
+FREEZE_REJECTIONS_KEY = 'maintenance_write_freeze_rejections'
+FREEZE_REJECTION_LIMIT = 100
 
 MODE_NONE = 0
 MODE_RAW = 1
@@ -376,6 +381,108 @@ class Timeout(Exception):
     """Database timeout expired."""
 
 
+class WriteFrozen(Exception):
+    """Cache write was rejected by an active maintenance freeze.
+
+    The exception carries the persisted freeze metadata so a caller can
+    explain the rejection without opening another database connection.  The
+    ``status`` attribute carries the metadata fields returned by
+    :meth:`Cache.freeze_status`.
+
+    :param str operation: cache operation that was rejected
+    :param key: key passed to the operation, if any
+    :param int size: value size in bytes, when known
+    :param dict status: freeze status at the time of rejection
+
+    """
+
+    def __init__(self, operation=None, key=None, size=None, status=None):
+        self.operation = operation
+        self.key = key
+        self.size = size
+        self.status = dict(status or {})
+
+        message = 'cache write rejected'
+        if operation is not None:
+            message = 'cache write %r rejected' % operation
+        if self.reason:
+            message += ': maintenance write freeze (%s)' % self.reason
+        else:
+            message += ': maintenance write freeze'
+        if self.owner:
+            message += '; owner=%s' % self.owner
+        if self.until is not None:
+            message += '; until=%s' % self.until
+        super().__init__(message)
+
+    @property
+    def reason(self):
+        """Persisted reason for the freeze, if present."""
+        return self.status.get('reason')
+
+    @property
+    def owner(self):
+        """Persisted freeze owner, if present."""
+        return self.status.get('owner')
+
+    @property
+    def since(self):
+        """Absolute time at which the freeze began."""
+        return self.status.get('since')
+
+    @property
+    def until(self):
+        """Absolute time at which the freeze expires, if any."""
+        return self.status.get('until')
+
+    @property
+    def freeze_id(self):
+        """Persisted freeze identifier."""
+        return self.status.get('id')
+
+
+class WriteLease:
+    """Short-lived, instance-local permission to write during a freeze.
+
+    A lease is intentionally not persisted.  It lives only in the process
+    that requested it and expires after ``seconds``.  Use it to let one
+    instance finish a small critical operation without lifting the shared
+    maintenance freeze for every cache client.
+
+    """
+
+    def __init__(self, cache, token, deadline, expires_at, reason):
+        self._cache = cache
+        self._token = token
+        self._deadline = deadline
+        self.expires_at = expires_at
+        self.reason = reason
+
+    @property
+    def active(self):
+        """True while this lease still permits writes."""
+        return self._cache._lease_active(self._token)
+
+    @property
+    def remaining(self):
+        """Seconds remaining on this lease, or zero when inactive."""
+        remaining = self._deadline - time.monotonic()
+        return max(0.0, remaining) if self.active else 0.0
+
+    def release(self):
+        """Release this lease early."""
+        self._cache.release_write_lease(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        self.release()
+
+
+CacheFrozen = WriteFrozen
+
+
 class UnknownFileWarning(UserWarning):
     """Warning used by Cache.check for unknown files."""
 
@@ -417,6 +524,8 @@ def args_to_key(base, args, kwargs, typed, ignore):
 class Cache:
     """Disk and file backed cache."""
 
+    # pylint: disable=too-many-instance-attributes,too-many-public-methods
+
     def __init__(self, directory=None, timeout=60, disk=Disk, **settings):
         """Initialize cache instance.
 
@@ -441,6 +550,10 @@ class Cache:
         self._timeout = 0  # Manually handle retries during initialization.
         self._local = threading.local()
         self._txn_id = None
+        self._lease_lock = threading.Lock()
+        self._lease_token = 0
+        self._lease_deadline = None
+        self._lease_reason = None
 
         if not op.isdir(directory):
             try:
@@ -463,6 +576,12 @@ class Cache:
             )
         except sqlite3.OperationalError:
             current_settings = {}
+
+        # Maintenance state is authoritative in the database.  Never echo it
+        # back from this client's startup snapshot: another process may have
+        # frozen or thawed the cache between the read and the writes below.
+        current_settings.pop(FREEZE_KEY, None)
+        current_settings.pop(FREEZE_REJECTIONS_KEY, None)
 
         sets = DEFAULT_SETTINGS.copy()
         sets.update(current_settings)
@@ -527,6 +646,18 @@ class Cache:
         sql(
             'CREATE UNIQUE INDEX IF NOT EXISTS Cache_key_raw ON'
             ' Cache(key, raw)'
+        )
+
+        sql(
+            'CREATE TABLE IF NOT EXISTS MaintenanceRejections ('
+            ' rowid INTEGER PRIMARY KEY,'
+            ' timestamp REAL NOT NULL,'
+            ' operation TEXT NOT NULL,'
+            ' key TEXT,'
+            ' size INTEGER,'
+            ' reason TEXT,'
+            ' owner TEXT,'
+            ' freeze_id TEXT)'
         )
 
         sql(
@@ -644,6 +775,40 @@ class Cache:
         return con
 
     @property
+    def _audit_con(self):
+        """Best-effort short-timeout connection for rejection auditing.
+
+        Rejections must fail fast even when another client is holding a write
+        lock.  A dedicated connection with a small busy timeout means the
+        audit write never delays a ``WriteFrozen`` exception.
+
+        """
+        local_pid = getattr(self._local, 'audit_pid', None)
+        pid = os.getpid()
+
+        if local_pid != pid:
+            con = getattr(self._local, 'audit_con', None)
+            if con is not None:
+                con.close()
+            try:
+                delattr(self._local, 'audit_con')
+            except AttributeError:
+                pass
+            self._local.audit_pid = pid
+
+        con = getattr(self._local, 'audit_con', None)
+
+        if con is None:
+            con = sqlite3.connect(
+                op.join(self._directory, DBNAME),
+                timeout=0.05,
+                isolation_level=None,
+            )
+            self._local.audit_con = con
+
+        return con
+
+    @property
     def _sql(self):
         return self._con.execute
 
@@ -736,6 +901,8 @@ class Cache:
                 assert self._txn_id == tid
                 self._txn_id = None
                 sql('ROLLBACK')
+            if filename is not None:
+                _disk_remove(filename)
             raise
         else:
             if begin:
@@ -745,6 +912,474 @@ class Cache:
             for name in filenames:
                 if name is not None:
                     _disk_remove(name)
+
+    def _read_freeze(self, sql=None):
+        """Return the persisted freeze record, or None when thawed."""
+        if sql is None:
+            sql = self._sql
+
+        rows = sql(
+            'SELECT value FROM Settings WHERE key = ?', (FREEZE_KEY,)
+        ).fetchall()
+
+        if not rows:
+            return None
+
+        value = rows[0][0]
+
+        if isinstance(value, bytes):
+            try:
+                value = value.decode('utf-8')
+            except UnicodeDecodeError:
+                return {
+                    'invalid': True,
+                    'reason': 'maintenance write freeze record is corrupt',
+                }
+
+        try:
+            record = json.loads(value)
+        except (TypeError, ValueError):
+            return {
+                'invalid': True,
+                'reason': 'maintenance write freeze record is corrupt',
+            }
+
+        if not isinstance(record, dict):
+            return {
+                'invalid': True,
+                'reason': 'maintenance write freeze record is corrupt',
+            }
+
+        return record
+
+    def _freeze_status_from_record(self, record, now=None):
+        """Convert a stored record to the public status dictionary."""
+        now = time.time() if now is None else now
+
+        if record is None:
+            return {
+                'frozen': False,
+                'state': 'unfrozen',
+                'reason': None,
+                'owner': None,
+                'since': None,
+                'until': None,
+                'min_size': None,
+                'id': None,
+                'now': now,
+            }
+
+        if record.get('invalid'):
+            return {
+                'frozen': True,
+                'state': 'invalid',
+                'reason': record.get(
+                    'reason', 'maintenance write freeze record is corrupt'
+                ),
+                'owner': None,
+                'since': None,
+                'until': None,
+                'min_size': None,
+                'id': None,
+                'now': now,
+            }
+
+        until = record.get('until')
+
+        try:
+            until_value = None if until is None else float(until)
+        except (TypeError, ValueError):
+            return {
+                'frozen': True,
+                'state': 'invalid',
+                'reason': 'maintenance write freeze record is corrupt',
+                'owner': record.get('owner'),
+                'since': record.get('since'),
+                'until': until,
+                'min_size': record.get('min_size'),
+                'id': record.get('id'),
+                'now': now,
+            }
+
+        frozen = until_value is None or now < until_value
+
+        return {
+            'frozen': frozen,
+            'state': 'frozen' if frozen else 'expired',
+            'reason': record.get('reason'),
+            'owner': record.get('owner'),
+            'since': record.get('since'),
+            'until': until_value,
+            'min_size': record.get('min_size'),
+            'id': record.get('id'),
+            'now': now,
+        }
+
+    def _freeze_rejection_count(self):
+        try:
+            rows = self._sql(
+                'SELECT value FROM Settings WHERE key = ?',
+                (FREEZE_REJECTIONS_KEY,),
+            ).fetchall()
+        except sqlite3.Error:
+            return 0
+
+        if not rows:
+            return 0
+
+        try:
+            return int(rows[0][0])
+        except (TypeError, ValueError):
+            return 0
+
+    def freeze_status(self):
+        """Return the current maintenance write-freeze status.
+
+        The status is read from the cache's SQLite ``Settings`` table, so it
+        is visible to every client, process, and restarted instance that
+        opens the same cache directory.
+
+        ``state`` is one of ``"unfrozen"``, ``"frozen"``, ``"expired"``, or
+        ``"invalid"``.  ``frozen`` is True when writes are currently blocked
+        (including when a corrupt freeze record is treated fail-closed).
+        ``rejected`` is the number of writes rejected since the most recent
+        freeze began; rejection history is available with
+        :meth:`freeze_rejections`.
+
+        :return: status dictionary
+
+        >>> cache = Cache()
+        >>> cache.freeze_status()['state']
+        'unfrozen'
+        >>> _ = cache.freeze_writes('settlement')
+        >>> cache.freeze_status()['state']
+        'frozen'
+        >>> cache.unfreeze_writes()['state']
+        'unfrozen'
+
+        """
+        record = self._read_freeze()
+        status = self._freeze_status_from_record(record)
+        status['rejected'] = self._freeze_rejection_count()
+        return status
+
+    write_freeze_status = freeze_status
+
+    @property
+    def writes_frozen(self):
+        """True when shared maintenance freeze currently blocks writes."""
+        return self.freeze_status()['frozen']
+
+    write_frozen = writes_frozen
+
+    def freeze_writes(
+        self,
+        reason=None,
+        *,
+        owner=None,
+        ttl=None,
+        until=None,
+        min_size=None,
+        freeze_id=None,
+        retry=False,
+        force=False
+    ):
+        # pylint: disable=too-many-arguments
+        """Freeze cache writes for maintenance until explicitly thawed.
+
+        The freeze record is stored in the cache database, so it survives
+        process exit, crashes, and reopening the cache from another client.
+        Reads, iteration, statistics, and removal operations such as
+        :meth:`expire`, :meth:`cull`, :meth:`evict`, :meth:`clear`, and
+        :meth:`delete` remain available.  Inflow writes (:meth:`set`,
+        :meth:`add`, :meth:`incr`, :meth:`decr`, :meth:`touch`, and
+        :meth:`push`) raise :exc:`WriteFrozen` while the freeze is active.
+
+        When ``min_size`` is set, only writes whose stored size is at least
+        ``min_size`` bytes are rejected.  Values stored inline by SQLite may
+        report size zero; use a small threshold with care.  The gate is
+        re-checked inside each write transaction, so a write that starts
+        after a committed freeze cannot slip through.
+
+        Calls are idempotent: if an active freeze already exists and
+        ``force`` is False, the existing record (including its reason and
+        start time) is preserved.  A new freeze clears prior rejection audit
+        rows.  ``ttl`` and ``until`` are mutually exclusive; ``until`` is an
+        absolute ``time.time()`` value and makes recovery deterministic
+        across processes.
+
+        :param str reason: why writes are frozen (shown to rejected writers)
+        :param str owner: operator or component that applied the freeze
+        :param float ttl: seconds until the freeze expires automatically
+        :param float until: absolute expiry timestamp (default None)
+        :param int min_size: minimum stored size blocked (default None, all)
+        :param str freeze_id: stable identifier used by Fanout recovery
+        :param bool retry: retry if database timeout occurs (default False)
+        :param bool force: replace an existing active freeze (default False)
+        :return: freeze status
+        :raises Timeout: if database timeout occurs
+
+        """
+        now = time.time()
+
+        if ttl is not None and until is not None:
+            raise ValueError('ttl and until are mutually exclusive')
+
+        if ttl is not None:
+            ttl = float(ttl)
+            if ttl <= 0:
+                raise ValueError('ttl must be greater than zero')
+            until = now + ttl
+
+        if until is not None:
+            until = float(until)
+            if until <= now:
+                raise ValueError('until must be in the future')
+
+        if min_size is not None:
+            min_size = int(min_size)
+            if min_size < 0:
+                raise ValueError('min_size must be non-negative')
+
+        if reason is None or reason == '':
+            reason = 'maintenance write freeze'
+        else:
+            reason = str(reason)
+
+        record = {
+            'id': str(freeze_id) if freeze_id else uuid.uuid4().hex,
+            'reason': reason,
+            'owner': None if owner is None else str(owner),
+            'since': now,
+            'until': until,
+            'min_size': min_size,
+        }
+
+        with self._transact(retry=retry) as (sql, _):
+            existing = self._read_freeze(sql)
+            existing_status = self._freeze_status_from_record(existing, now)
+
+            if not (existing_status['state'] == 'frozen' and not force):
+                sql(
+                    'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+                    (FREEZE_KEY, json.dumps(record, sort_keys=True)),
+                )
+                sql(
+                    'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+                    (FREEZE_REJECTIONS_KEY, 0),
+                )
+                sql('DELETE FROM MaintenanceRejections')
+
+        return self.freeze_status()
+
+    def unfreeze_writes(self, retry=False):
+        """Lift a shared maintenance write freeze.
+
+        The operation is idempotent.  Rejection audit history is retained so
+        operators can still inspect why writes were rejected after recovery;
+        the next :meth:`freeze_writes` call starts a fresh audit.
+
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: freeze status
+        :raises Timeout: if database timeout occurs
+
+        """
+        with self._transact(retry=retry) as (sql, _):
+            sql('DELETE FROM Settings WHERE key = ?', (FREEZE_KEY,))
+
+        return self.freeze_status()
+
+    def freeze_rejections(self, limit=20):
+        """Return recent writes rejected by the maintenance freeze.
+
+        Rows are bounded to the most recent 100 rejections per cache shard.
+        They are persisted in the cache database, so another client can
+        inspect them after the original writer or freeze process exited.
+
+        :param int limit: maximum rows to return (default 20)
+        :return: list of rejection dictionaries, newest first
+
+        """
+        if limit <= 0:
+            return []
+
+        try:
+            rows = self._sql(
+                'SELECT timestamp, operation, key, size, reason, owner,'
+                ' freeze_id FROM MaintenanceRejections'
+                ' ORDER BY timestamp DESC, rowid DESC LIMIT ?',
+                (int(limit),),
+            ).fetchall()
+        except sqlite3.Error:
+            return []
+
+        fields = (
+            'timestamp',
+            'operation',
+            'key',
+            'size',
+            'reason',
+            'owner',
+            'freeze_id',
+        )
+        return [dict(zip(fields, row)) for row in rows]
+
+    def _check_write_freeze(
+        self, operation, key=None, size=UNKNOWN, sql=None, audit=True
+    ):
+        try:
+            record = self._read_freeze(sql)
+        except sqlite3.OperationalError:
+            if sql is not None:
+                raise
+            # The write transaction will retry/handle database contention and
+            # re-check the freeze before making any change.
+            return None
+
+        if record is None:
+            return None
+
+        status = self._freeze_status_from_record(record)
+
+        if not status['frozen']:
+            return None
+
+        min_size = record.get('min_size')
+
+        if min_size is not None:
+            if size is UNKNOWN or size < min_size:
+                return status
+
+        if self._lease_active():
+            return status
+
+        error = WriteFrozen(
+            operation,
+            key,
+            None if size is UNKNOWN else size,
+            status,
+        )
+
+        if audit:
+            self._record_rejection(error)
+
+        raise error
+
+    def _record_rejection(self, error):
+        """Best-effort persistence of a rejected write."""
+        try:
+            con = self._audit_con
+        except (OSError, sqlite3.Error):
+            return
+
+        key = error.key
+
+        try:
+            key = repr(key)[:120]
+        except Exception:  # pylint: disable=broad-except
+            key = '<unrepresentable key>'
+
+        status = error.status
+
+        try:
+            con.execute('BEGIN IMMEDIATE')
+            cursor = con.execute(
+                'INSERT INTO MaintenanceRejections'
+                ' (timestamp, operation, key, size, reason, owner, freeze_id)'
+                ' VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (
+                    time.time(),
+                    error.operation,
+                    key,
+                    error.size,
+                    status.get('reason'),
+                    status.get('owner'),
+                    status.get('id'),
+                ),
+            )
+            rowid = cursor.lastrowid
+            con.execute(
+                'INSERT OR IGNORE INTO Settings VALUES (?, 0)',
+                (FREEZE_REJECTIONS_KEY,),
+            )
+            con.execute(
+                'UPDATE Settings SET value = value + 1 WHERE key = ?',
+                (FREEZE_REJECTIONS_KEY,),
+            )
+            con.execute(
+                'DELETE FROM MaintenanceRejections WHERE rowid <= ?',
+                (rowid - FREEZE_REJECTION_LIMIT,),
+            )
+            con.execute('COMMIT')
+        except Exception:  # pylint: disable=broad-except
+            try:
+                con.execute('ROLLBACK')
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+    def request_write_lease(self, seconds, reason=None):
+        """Request a short, instance-local write lease.
+
+        The lease is held in memory only.  It overrides a shared maintenance
+        freeze for this cache instance until it expires or is released.  It
+        never affects other clients and never survives process restart.  This
+        is intended for finishing a bounded critical write, not for bulk
+        offline ingestion.
+
+        :param float seconds: lease duration in seconds
+        :param str reason: optional description for local diagnostics
+        :return: :class:`WriteLease` context manager
+        :raises ValueError: if seconds is not positive
+
+        >>> cache = Cache()
+        >>> _ = cache.freeze_writes('settlement')
+        >>> with cache.request_write_lease(1):
+        ...     cache.set('critical', 1)
+        True
+
+        """
+        seconds = float(seconds)
+
+        if seconds <= 0:
+            raise ValueError('seconds must be greater than zero')
+
+        deadline = time.monotonic() + seconds
+        expires_at = time.time() + seconds
+
+        with self._lease_lock:
+            self._lease_token += 1
+            token = self._lease_token
+            self._lease_deadline = deadline
+            self._lease_reason = reason
+
+        return WriteLease(self, token, deadline, expires_at, reason)
+
+    def release_write_lease(self, lease=None):
+        """Release an instance-local write lease.
+
+        When ``lease`` is omitted, any active local lease is cleared.  Passing
+        an older lease object will not clear a newer lease.
+
+        :param WriteLease lease: lease returned by `request_write_lease`
+
+        """
+        with self._lease_lock:
+            if lease is not None and lease._token != self._lease_token:
+                return
+            self._lease_token += 1
+            self._lease_deadline = None
+            self._lease_reason = None
+
+    def _lease_active(self, token=None):
+        if token is not None and token != self._lease_token:
+            return False
+        deadline = self._lease_deadline
+        return deadline is not None and time.monotonic() < deadline
+
+    @property
+    def write_lease_active(self):
+        """True while this instance holds an unexpired local write lease."""
+        return self._lease_active()
 
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.
@@ -763,13 +1398,25 @@ class Cache:
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was set
+        :raises WriteFrozen: if maintenance freeze blocks the write
         :raises Timeout: if database timeout occurs
 
         """
         now = time.time()
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
+
+        status = self._check_write_freeze('set', key)
         size, mode, filename, db_value = self._disk.store(value, read, key=key)
+
+        if status is not None and status.get('min_size') is not None:
+            try:
+                self._check_write_freeze('set', key, size)
+            except WriteFrozen:
+                if filename is not None:
+                    self._disk.remove(filename)
+                raise
+
         columns = (expire_time, tag, size, mode, filename, db_value)
 
         # The order of SELECT, UPDATE, and INSERT is important below.
@@ -794,6 +1441,8 @@ class Cache:
         # need cleanup.
 
         with self._transact(retry, filename) as (sql, cleanup):
+            self._check_write_freeze('set', key, size, sql=sql, audit=False)
+
             rows = sql(
                 'SELECT rowid, filename FROM Cache'
                 ' WHERE key = ? AND raw = ?',
@@ -935,6 +1584,7 @@ class Cache:
             (default None, no expiry)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if key was touched
+        :raises WriteFrozen: if maintenance freeze blocks the write
         :raises Timeout: if database timeout occurs
 
         """
@@ -942,7 +1592,11 @@ class Cache:
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
 
+        self._check_write_freeze('touch', key)
+
         with self._transact(retry) as (sql, _):
+            self._check_write_freeze('touch', key, sql=sql, audit=False)
+
             rows = sql(
                 'SELECT rowid, expire_time FROM Cache'
                 ' WHERE key = ? AND raw = ?',
@@ -983,16 +1637,30 @@ class Cache:
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
         :return: True if item was added
+        :raises WriteFrozen: if maintenance freeze blocks the write
         :raises Timeout: if database timeout occurs
 
         """
         now = time.time()
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
+
+        status = self._check_write_freeze('add', key)
         size, mode, filename, db_value = self._disk.store(value, read, key=key)
+
+        if status is not None and status.get('min_size') is not None:
+            try:
+                self._check_write_freeze('add', key, size)
+            except WriteFrozen:
+                if filename is not None:
+                    self._disk.remove(filename)
+                raise
+
         columns = (expire_time, tag, size, mode, filename, db_value)
 
         with self._transact(retry, filename) as (sql, cleanup):
+            self._check_write_freeze('add', key, size, sql=sql, audit=False)
+
             rows = sql(
                 'SELECT rowid, filename, expire_time FROM Cache'
                 ' WHERE key = ? AND raw = ?',
@@ -1037,6 +1705,7 @@ class Cache:
         :param bool retry: retry if database timeout occurs (default False)
         :return: new value for item
         :raises KeyError: if key is not found and default is None
+        :raises WriteFrozen: if maintenance freeze blocks the write
         :raises Timeout: if database timeout occurs
 
         """
@@ -1047,7 +1716,11 @@ class Cache:
             ' WHERE key = ? AND raw = ?'
         )
 
+        self._check_write_freeze('incr', key)
+
         with self._transact(retry) as (sql, cleanup):
+            self._check_write_freeze('incr', key, sql=sql, audit=False)
+
             rows = sql(select, (db_key, raw)).fetchall()
 
             if not rows:
@@ -1433,6 +2106,7 @@ class Cache:
         :param str tag: text to associate with key (default None)
         :param bool retry: retry if database timeout occurs (default False)
         :return: key for item in cache
+        :raises WriteFrozen: if maintenance freeze blocks the write
         :raises Timeout: if database timeout occurs
 
         """
@@ -1446,7 +2120,18 @@ class Cache:
         now = time.time()
         raw = True
         expire_time = None if expire is None else now + expire
+
+        status = self._check_write_freeze('push', prefix)
         size, mode, filename, db_value = self._disk.store(value, read)
+
+        if status is not None and status.get('min_size') is not None:
+            try:
+                self._check_write_freeze('push', prefix, size)
+            except WriteFrozen:
+                if filename is not None:
+                    self._disk.remove(filename)
+                raise
+
         columns = (expire_time, tag, size, mode, filename, db_value)
         order = {'back': 'DESC', 'front': 'ASC'}
         select = (
@@ -1456,6 +2141,10 @@ class Cache:
         ) % order[side]
 
         with self._transact(retry, filename) as (sql, cleanup):
+            self._check_write_freeze(
+                'push', prefix, size, sql=sql, audit=False
+            )
+
             rows = sql(select, (min_key, max_key, raw)).fetchall()
 
             if rows:
@@ -2339,6 +3028,16 @@ class Cache:
 
     def close(self):
         """Close database connection."""
+        audit_con = getattr(self._local, 'audit_con', None)
+
+        if audit_con is not None:
+            audit_con.close()
+
+            try:
+                delattr(self._local, 'audit_con')
+            except AttributeError:
+                pass
+
         con = getattr(self._local, 'con', None)
 
         if con is None:

@@ -686,6 +686,114 @@ cross-thread and cross-process communication:
 .. _threading: https://docs.python.org/3/library/threading.html
 .. _multiprocessing: https://docs.python.org/3/library/multiprocessing.html
 
+.. _tutorial-maintenance-freeze:
+
+Maintenance Write Freeze
+------------------------
+
+The maintenance write freeze stops new values from entering a cache while
+leaving reads and expiration/removal work available. It is persisted in the
+cache database, so every process and every restarted client sees the same
+state. Inflow writes raise :exc:`WriteFrozen <diskcache.WriteFrozen>` and carry
+the persisted reason, owner, and deadline.
+
+    >>> from diskcache import Cache, WriteFrozen
+    >>> freeze_cache = Cache()
+    >>> status = freeze_cache.freeze_writes(
+    ...     'settlement: pause offline ingestion',
+    ...     owner='settlement-job', ttl=60,
+    ... )
+    >>> status['state'], status['frozen']
+    ('frozen', True)
+    >>> try:
+    ...     freeze_cache.set('large-value', b'x' * 100000)
+    ... except WriteFrozen as error:
+    ...     print(error.operation, '|', error.reason)
+    set | settlement: pause offline ingestion
+    >>> freeze_cache.get('large-value') is None  # Reads stay available.
+    True
+    >>> def rejected_state():
+    ...     try:
+    ...         freeze_cache.set('small', 1)
+    ...     except WriteFrozen as error:
+    ...         return error.status['state']
+    >>> rejected_state()
+    'frozen'
+
+Use ``min_size`` when only large values should be blocked. The size is the
+stored size in bytes; values written inline by SQLite may report zero.
+
+An instance may request a short local lease to finish a bounded critical
+write without lifting the shared freeze for every client. The lease is kept in
+memory only and disappears when the process exits:
+
+    >>> lease = freeze_cache.request_write_lease(
+    ...     1, reason='finish settlement write'
+    ... )
+    >>> freeze_cache.set('critical', 'ok')
+    True
+    >>> lease.release()
+    >>> lease.active
+    False
+
+Rejections are audited in the database. Another client can inspect them after
+the writer or freeze process has exited:
+
+    >>> rejected = freeze_cache.freeze_rejections(limit=1)[0]
+    >>> rejected['operation'], rejected['reason']
+    ('set', 'settlement: pause offline ingestion')
+    >>> freeze_cache.freeze_status()['rejected'] >= 1
+    True
+
+Expiration, culling, eviction, deletion, and clearing remain available during
+the freeze. Reopen the cache from another client to verify persisted state:
+
+    >>> freeze_cache.expire()
+    0
+    >>> freeze_cache.delete('critical')
+    True
+    >>> freeze_cache.close()
+    >>> reopened = Cache(freeze_cache.directory)
+    >>> reopened.freeze_status()['state']
+    'frozen'
+    >>> reopened.freeze_status()['reason']
+    'settlement: pause offline ingestion'
+    >>> reopened.unfreeze_writes()['state']
+    'unfrozen'
+    >>> reopened.set('large-value', b'x' * 100000)
+    True
+    >>> reopened.close()
+
+For :class:`FanoutCache <diskcache.FanoutCache>`, every shard is a separate
+SQLite database, so a multi-shard freeze is not one atomic transaction. The
+fanout cache writes an intent marker before changing shards, then freezes each
+shard atomically. If the process exits or a shard fails midway, the overall
+state is reported as ``"mixed"`` rather than hidden as success. Each shard's
+status includes its own reason, so a reopened client can explain which writes
+were rejected. :meth:`recover_freeze
+<diskcache.FanoutCache.recover_freeze>` is idempotent: without a target it
+uses the persisted intent, and with ``target='frozen'`` or
+``target='unfrozen'`` it converges every shard to that explicit state. The
+freeze covers the fanout shards; named subcaches, deques, and indexes created
+from the fanout cache are independent databases and need their own freeze.
+
+    >>> from diskcache import FanoutCache
+    >>> fanout = FanoutCache(shards=4)
+    >>> _ = fanout.freeze_writes('settlement', owner='ops', ttl=60)
+    >>> status = fanout.freeze_status()
+    >>> status['state'], status['fully_frozen'], status['consistent']
+    ('frozen', True, True)
+    >>> _ = fanout._shards[0].unfreeze_writes()  # Simulate a partial freeze.
+    >>> fanout.freeze_status()['state']
+    'mixed'
+    >>> fanout.freeze_status()['shards'][1]['reason']
+    'settlement'
+    >>> fanout.recover_freeze(target='frozen')['state']
+    'frozen'
+    >>> fanout.recover_freeze(target='unfrozen')['state']
+    'unfrozen'
+    >>> fanout.close()
+
 .. _tutorial-settings:
 
 Settings

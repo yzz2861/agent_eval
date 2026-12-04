@@ -11,13 +11,16 @@ from .core import (
     EVICTION_POLICY,
     UNKNOWN,
     Cache,
+    CacheFrozen,
     Disk,
     EmptyDirWarning,
     JSONDisk,
     Timeout,
     UnknownFileWarning,
+    WriteFrozen,
+    WriteLease,
 )
-from .fanout import FanoutCache
+from .fanout import FanoutCache, FreezeIncomplete
 from .persistent import Deque, Index
 from .recipes import (
     Averager,
@@ -33,6 +36,7 @@ __all__ = [
     'Averager',
     'BoundedSemaphore',
     'Cache',
+    'CacheFrozen',
     'DEFAULT_SETTINGS',
     'Deque',
     'Disk',
@@ -40,6 +44,7 @@ __all__ = [
     'EVICTION_POLICY',
     'EmptyDirWarning',
     'FanoutCache',
+    'FreezeIncomplete',
     'Index',
     'JSONDisk',
     'Lock',
@@ -47,6 +52,8 @@ __all__ = [
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',
+    'WriteFrozen',
+    'WriteLease',
     'barrier',
     'memoize_stampede',
     'throttle',

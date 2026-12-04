@@ -3,13 +3,16 @@
 import collections as co
 import hashlib
 import io
+import json
 import os
 import os.path as op
 import pathlib
 import pickle
 import shutil
 import subprocess as sp
+import sys
 import tempfile
+import textwrap
 import threading
 import time
 import warnings
@@ -88,6 +91,424 @@ def test_set_get_delete(cache):
     assert len(cache) == 0
 
     cache.check()
+
+
+def test_freeze_gate(cache):
+    assert cache.set('keep', 'value')
+    assert cache.set('expires', 'old', expire=0.02)
+    status = cache.freeze_writes('settlement', owner='ops', ttl=60)
+
+    assert status['state'] == 'frozen'
+    assert status['fully_frozen'] is True
+    assert status['consistent'] is True
+    assert status['frozen_shards'] == status['total_shards']
+    assert status['intent'] is None
+
+    blocked = [
+        lambda: cache.set('new', 'value'),
+        lambda: cache.add('new', 'value'),
+        lambda: cache.incr('counter'),
+        lambda: cache.decr('counter'),
+        lambda: cache.touch('keep', expire=10),
+        lambda: cache.__setitem__('new', 'value'),
+    ]
+
+    for operation in blocked:
+        with pytest.raises(dc.WriteFrozen) as info:
+            operation()
+        assert info.value.reason == 'settlement'
+        assert info.value.status['state'] == 'frozen'
+
+    assert cache.get('keep') == 'value'
+    assert 'keep' in cache
+
+    time.sleep(0.05)
+    assert cache.expire() == 1
+    assert cache.delete('keep')
+
+    rejections = cache.freeze_rejections()
+    assert len(rejections) == len(blocked)
+    assert all(row['reason'] == 'settlement' for row in rejections)
+    assert {row['shard'] for row in rejections} <= set(range(cache._count))
+
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+    assert cache.set('new', 'value')
+    assert len(cache.freeze_rejections()) == len(blocked)
+    assert cache.check() == []
+
+
+def test_freeze_partial_and_recover(cache):
+    _ = cache.freeze_writes('settlement', owner='ops', ttl=60)
+    _ = cache._shards[0].unfreeze_writes()  # Simulate a partial freeze.
+
+    status = cache.freeze_status()
+    assert status['state'] == 'mixed'
+    assert status['consistent'] is False
+    assert status['frozen_shards'] == cache._count - 1
+    assert status['shards'][0]['state'] == 'unfrozen'
+    assert status['shards'][1]['reason'] == 'settlement'
+
+    frozen = [shard['shard'] for shard in status['shards'] if shard['frozen']]
+    open_shard = 0
+    key_frozen = next(
+        key for key in range(1000) if cache._hash(key) % cache._count in frozen
+    )
+    key_open = next(
+        key
+        for key in range(1000)
+        if cache._hash(key) % cache._count == open_shard
+    )
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set(key_frozen, 'blocked')
+    assert cache.set(key_open, 'allowed')  # One shard is still open.
+
+    frozen_status = cache.recover_freeze(target='frozen')
+    assert frozen_status['state'] == 'frozen'
+    assert frozen_status['consistent'] is True
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set(key_open, 'blocked')
+
+    unfrozen_status = cache.recover_freeze(target='unfrozen')
+    assert unfrozen_status['state'] == 'unfrozen'
+    assert unfrozen_status['consistent'] is True
+    assert cache.set(key_open, 'allowed-again')
+    assert cache.check() == []
+
+
+def test_freeze_incomplete_intent(cache):
+    original = cache._shards[-1].freeze_writes
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('simulated shard failure')
+
+    cache._shards[-1].freeze_writes = fail
+
+    try:
+        with pytest.raises(dc.FreezeIncomplete) as info:
+            cache.freeze_writes('settlement', owner='ops', ttl=60)
+    finally:
+        cache._shards[-1].freeze_writes = original
+
+    assert info.value.status['state'] == 'mixed'
+    assert info.value.status['intent']['state'] == 'frozen'
+    assert info.value.status['intent']['reason'] == 'settlement'
+
+    recovered = cache.recover_freeze()
+    assert recovered['state'] == 'frozen'
+    assert recovered['consistent'] is True
+    assert recovered['intent'] is None
+
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+    assert cache.set('after', 'ok')
+
+
+def test_freeze_lease(cache):
+    _ = cache.freeze_writes('settlement')
+    lease = cache.request_write_lease(0.2, reason='finish settlement')
+
+    assert lease.active
+    assert lease.remaining > 0
+    assert lease.expires_at is not None
+    assert cache.set('critical', 1)
+    lease.release()
+    assert not lease.active
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set('critical-2', 2)
+
+    with cache.request_write_lease(0.2):
+        assert cache.set('critical-3', 3)
+
+    empty = dc.fanout.FanoutWriteLease([])
+    assert not empty.active
+    assert empty.remaining == 0.0
+    empty.release()
+
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_freeze_status_branches(cache):
+    assert cache.writes_frozen is False
+
+    cache._shards[0]._sql(
+        'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+        (dc.core.FREEZE_KEY, 'not-json'),
+    )
+    status = cache.freeze_status()
+    assert status['state'] == 'invalid'
+    assert status['frozen'] is True
+    assert status['consistent'] is False
+    assert cache.writes_frozen is True
+
+    _ = cache._shards[0].unfreeze_writes()
+
+    original = cache._shards[1].freeze_status
+
+    def fail():
+        raise OSError('simulated read failure')
+
+    cache._shards[1].freeze_status = fail
+
+    try:
+        status = cache.freeze_status()
+    finally:
+        cache._shards[1].freeze_status = original
+
+    assert status['state'] == 'unknown'
+    assert status['shards'][1]['state'] == 'error'
+    assert status['consistent'] is False
+    assert cache.freeze_rejections(0) == []
+
+    original = cache._shards[2].freeze_status
+    cache._shards[2].freeze_status = lambda: {
+        'frozen': False,
+        'state': 'unexpected',
+        'rejected': 0,
+    }
+
+    try:
+        status = cache.freeze_status()
+    finally:
+        cache._shards[2].freeze_status = original
+
+    assert status['state'] == 'unknown'
+
+
+def test_freeze_validation(cache):
+    with pytest.raises(ValueError):
+        cache.freeze_writes('both', ttl=1, until=time.time() + 1)
+    with pytest.raises(ValueError):
+        cache.freeze_writes('zero ttl', ttl=0)
+    with pytest.raises(ValueError):
+        cache.freeze_writes('past until', until=time.time() - 1)
+    with pytest.raises(ValueError):
+        cache.freeze_writes('bad size', min_size=-1)
+
+    status = cache.freeze_writes()
+    assert status['state'] == 'frozen'
+    assert status['reason'] == 'maintenance write freeze'
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_freeze_intent_corrupt_and_recover(cache):
+    path = cache._freeze_intent_path
+
+    with open(path, 'w', encoding='utf-8') as writer:
+        writer.write('{not-json')
+
+    status = cache.freeze_status()
+    assert status['intent'] is None
+    assert status['intent_error'] is not None
+
+    with pytest.raises(ValueError):
+        cache.recover_freeze()
+
+    with open(path, 'w', encoding='utf-8') as writer:
+        writer.write('[]')
+
+    status = cache.freeze_status()
+    assert status['intent_error'] == 'freeze intent is not a JSON object'
+
+    with pytest.raises(ValueError):
+        cache.recover_freeze()
+    with pytest.raises(ValueError):
+        cache.recover_freeze(target='bogus')
+    with pytest.raises(ValueError):
+        cache.recover_freeze(target='frozen')
+
+    recovered = cache.recover_freeze(target='frozen', reason='operator')
+    assert recovered['state'] == 'frozen'
+    assert recovered['shards'][0]['reason'] == 'operator'
+
+    with open(path, 'w', encoding='utf-8') as writer:
+        json.dump(
+            {'state': 'frozen', 'reason': 'old', 'until': time.time() - 1},
+            writer,
+        )
+
+    with pytest.raises(ValueError):
+        cache.recover_freeze(target='frozen')
+
+    status = cache.recover_freeze(target='unfrozen')
+    assert status['state'] == 'unfrozen'
+
+
+def test_freeze_intent_io_errors(cache):
+    with mock.patch.object(
+        dc.fanout.os, 'replace', side_effect=OSError('simulated write error')
+    ):
+        with pytest.raises(OSError):
+            cache.freeze_writes('settlement')
+
+    leftovers = [
+        name
+        for name in os.listdir(cache._directory)
+        if name.startswith('.freeze-intent-')
+    ]
+    assert leftovers == []
+    assert cache.freeze_status()['state'] == 'unfrozen'
+
+    _ = cache.freeze_writes('settlement')
+
+    with mock.patch.object(
+        dc.fanout.os, 'unlink', side_effect=OSError('simulated remove error')
+    ):
+        status = cache.unfreeze_writes()
+
+    assert status['state'] == 'unfrozen'
+
+    try:
+        os.unlink(cache._freeze_intent_path)
+    except OSError:
+        pass
+
+
+def test_freeze_resume_and_replace(cache):
+    original = cache._shards[-1].freeze_writes
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('simulated shard failure')
+
+    cache._shards[-1].freeze_writes = fail
+
+    try:
+        with pytest.raises(dc.FreezeIncomplete):
+            cache.freeze_writes('settlement', owner='ops', ttl=60)
+    finally:
+        cache._shards[-1].freeze_writes = original
+
+    resumed = cache.freeze_writes('different reason', ttl=60)
+    assert resumed['state'] == 'frozen'
+    assert resumed['reason'] == 'settlement'
+    assert all(shard['reason'] == 'settlement' for shard in resumed['shards'])
+
+    replaced = cache.freeze_writes(
+        'replacement', owner='new-ops', ttl=60, replace=True
+    )
+    assert replaced['state'] == 'frozen'
+    assert replaced['reason'] == 'replacement'
+    assert replaced['owner'] == 'new-ops'
+    assert all(
+        shard['reason'] == 'replacement' for shard in replaced['shards']
+    )
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_recover_incomplete(cache):
+    original = cache._shards[-1].freeze_writes
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('simulated shard failure')
+
+    cache._shards[-1].freeze_writes = fail
+
+    try:
+        with pytest.raises(dc.FreezeIncomplete) as info:
+            cache.recover_freeze(target='frozen', reason='operator')
+    finally:
+        cache._shards[-1].freeze_writes = original
+
+    assert info.value.status['state'] == 'mixed'
+    assert info.value.status['intent']['state'] == 'frozen'
+
+    recovered = cache.recover_freeze()
+    assert recovered['state'] == 'frozen'
+    assert recovered['consistent'] is True
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_unfreeze_incomplete_intent(cache):
+    _ = cache.freeze_writes('settlement', ttl=60)
+    original = cache._shards[-1].unfreeze_writes
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('simulated shard failure')
+
+    cache._shards[-1].unfreeze_writes = fail
+
+    try:
+        with pytest.raises(dc.FreezeIncomplete) as info:
+            cache.unfreeze_writes()
+    finally:
+        cache._shards[-1].unfreeze_writes = original
+
+    assert info.value.status['state'] == 'mixed'
+    assert info.value.status['intent']['state'] == 'unfrozen'
+
+    recovered = cache.recover_freeze()
+    assert recovered['state'] == 'unfrozen'
+    assert recovered['consistent'] is True
+    assert recovered['intent'] is None
+    assert cache.set('after', 'ok')
+
+
+def test_freeze_crash_and_recover(tmp_path):
+    code = textwrap.dedent('''
+        import os
+        import sys
+
+        import diskcache as dc
+
+        cache = dc.FanoutCache(sys.argv[1], shards=4)
+        original = cache._shards[2].freeze_writes
+
+        def crash(*args, **kwargs):
+            for key in range(1000):
+                if cache._hash(key) % 4 == 0:
+                    try:
+                        cache.set(key, b'x' * 100000)
+                    except dc.WriteFrozen:
+                        break
+                    else:
+                        raise SystemExit('write was not blocked')
+            os._exit(17)
+
+        cache._shards[2].freeze_writes = crash
+        cache.freeze_writes(
+            'settlement backpressure', owner='freeze-job', ttl=3600
+        )
+        os._exit(99)
+        ''')
+    cwd = op.dirname(op.dirname(op.abspath(__file__)))
+    result = sp.run(
+        [sys.executable, '-c', code, str(tmp_path)],
+        cwd=cwd,
+        stdout=sp.PIPE,
+        stderr=sp.PIPE,
+        universal_newlines=True,
+    )
+
+    assert result.returncode == 17
+
+    with dc.FanoutCache(str(tmp_path), shards=4) as reopened:
+        status = reopened.freeze_status()
+        assert status['state'] == 'mixed'
+        assert status['consistent'] is False
+        assert status['frozen_shards'] == 2
+        assert status['shards'][0]['reason'] == 'settlement backpressure'
+        assert status['shards'][1]['reason'] == 'settlement backpressure'
+        assert status['intent']['state'] == 'frozen'
+        assert status['intent']['reason'] == 'settlement backpressure'
+        assert status['intent']['owner'] == 'freeze-job'
+
+        rejections = reopened.freeze_rejections()
+        assert len(rejections) == 1
+        assert rejections[0]['operation'] == 'set'
+        assert rejections[0]['reason'] == 'settlement backpressure'
+        assert rejections[0]['size'] is None
+
+        recovered = reopened.recover_freeze()
+        assert recovered['state'] == 'frozen'
+        assert recovered['consistent'] is True
+        assert recovered['reason'] == 'settlement backpressure'
+        assert recovered['intent'] is None
+
+        assert reopened.unfreeze_writes()['state'] == 'unfrozen'
+        assert reopened.set('after', 'ok')
+        assert reopened.get('after') == 'ok'
+        assert reopened.check() == []
 
 
 def test_set_timeout(cache):

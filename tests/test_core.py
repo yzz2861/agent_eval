@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import io
+import json
 import os
 import os.path as op
 import pathlib
@@ -10,7 +11,9 @@ import pickle
 import shutil
 import sqlite3
 import subprocess as sp
+import sys
 import tempfile
+import textwrap
 import threading
 import time
 import warnings
@@ -21,6 +24,11 @@ import pytest
 import diskcache as dc
 
 pytestmark = pytest.mark.filterwarnings('ignore', category=dc.EmptyDirWarning)
+
+
+class BadKey:
+    def __repr__(self):
+        raise RuntimeError('no repr')
 
 
 @pytest.fixture
@@ -226,6 +234,338 @@ def test_getsetdel(cache):
     assert len(cache) == 0
 
     cache.check()
+
+
+def test_write_freeze_gate(cache):
+    assert cache.set('keep', 'value')
+    assert cache.set('expires', 'old', expire=0.02)
+    status = cache.freeze_writes('settlement', owner='ops', ttl=60)
+
+    assert status['state'] == 'frozen'
+    assert status['frozen'] is True
+    assert status['reason'] == 'settlement'
+    assert status['owner'] == 'ops'
+
+    blocked = [
+        lambda: cache.set('new', 'value'),
+        lambda: cache.add('new', 'value'),
+        lambda: cache.incr('counter'),
+        lambda: cache.decr('counter'),
+        lambda: cache.touch('keep', expire=10),
+        lambda: cache.push('queued'),
+        lambda: cache.__setitem__('new', 'value'),
+    ]
+
+    for operation in blocked:
+        with pytest.raises(dc.WriteFrozen) as info:
+            operation()
+        assert info.value.reason == 'settlement'
+        assert info.value.owner == 'ops'
+        assert info.value.status['state'] == 'frozen'
+
+    assert cache.get('keep') == 'value'
+    assert 'keep' in cache
+    assert cache.peek() == (None, None)
+
+    time.sleep(0.05)
+    assert cache.expire() == 1
+    assert cache.delete('keep')
+    assert cache.freeze_status()['rejected'] == len(blocked)
+
+    rejections = cache.freeze_rejections()
+    assert len(rejections) == len(blocked)
+    assert {row['operation'] for row in rejections} == {
+        'set',
+        'add',
+        'incr',
+        'touch',
+        'push',
+    }
+
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+    assert cache.set('new', 'value')
+    assert cache.get('new') == 'value'
+    assert len(cache.freeze_rejections()) == len(blocked)
+    cache.check()
+
+
+def test_write_freeze_min_size(cache):
+    cache.set('small', 'x')
+    cache.set('large', b'x' * (2**16 + 1))
+    status = cache.freeze_writes('large values only', min_size=2**16)
+    assert status['min_size'] == 2**16
+
+    assert cache.set('small-2', 'x')
+    assert cache.add('small-3', 'x')
+    assert cache.incr('counter') == 1
+
+    with pytest.raises(dc.WriteFrozen) as info:
+        cache.set('large-2', b'x' * (2**16 + 1))
+    assert info.value.size == 2**16 + 1
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.add('large-3', b'x' * (2**16 + 1))
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.push(b'x' * (2**16 + 1))
+
+    assert cache.get('large')[0:2] == b'xx'
+    assert len(cache.freeze_rejections()) == 3
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+    assert cache.check() == []
+
+
+def test_write_lease(cache):
+    cache.freeze_writes('settlement')
+    lease = cache.request_write_lease(0.2, reason='finish settlement')
+
+    assert lease.active
+    assert lease.reason == 'finish settlement'
+    assert cache.write_lease_active is True
+    assert cache.set('critical', 1)
+
+    lease.release()
+    assert not lease.active
+    assert not cache.write_lease_active
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set('critical-2', 2)
+
+    with cache.request_write_lease(0.2):
+        assert cache.set('critical-3', 3)
+
+    expired = cache.request_write_lease(0.02)
+    time.sleep(0.05)
+    assert not expired.active
+    assert not cache.write_lease_active
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set('critical-4', 4)
+
+    with pytest.raises(ValueError):
+        cache.request_write_lease(0)
+
+
+def test_write_lease_release_order(cache):
+    cache.freeze_writes('settlement')
+    first = cache.request_write_lease(0.2)
+    second = cache.request_write_lease(0.2)
+
+    first.release()
+    assert cache.write_lease_active
+    assert second.active
+    assert cache.set('critical', 1)
+
+    second.release()
+    assert not cache.write_lease_active
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_write_freeze_audit_failures(cache):
+    cache.freeze_writes('settlement')
+
+    with mock.patch.object(
+        dc.Cache, '_audit_con', new_callable=mock.PropertyMock
+    ) as audit_con:
+        audit_con.side_effect = OSError('audit unavailable')
+        with pytest.raises(dc.WriteFrozen):
+            cache.set('blocked', 1)
+
+    assert cache.freeze_status()['rejected'] == 0
+
+    con = mock.Mock()
+    con.execute.side_effect = sqlite3.OperationalError('audit locked')
+    cache._local.audit_pid = os.getpid()
+    cache._local.audit_con = con
+
+    try:
+        with pytest.raises(dc.WriteFrozen):
+            cache.set('blocked-2', 2)
+    finally:
+        del cache._local.audit_con
+        del cache._local.audit_pid
+
+    assert cache.freeze_status()['rejected'] == 0
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_write_freeze_database_errors(cache):
+    cache.freeze_writes('settlement')
+
+    with mock.patch.object(
+        dc.Cache, '_sql', new_callable=mock.PropertyMock
+    ) as sql:
+        sql.side_effect = sqlite3.OperationalError('database unavailable')
+        assert cache._freeze_rejection_count() == 0
+        assert cache.freeze_rejections() == []
+
+    with mock.patch.object(
+        cache, '_read_freeze', side_effect=sqlite3.OperationalError('boom')
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            cache.set('file-backed', b'x' * 100000)
+
+    assert cache.check() == []
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_write_freeze_expiry(cache):
+    status = cache.freeze_writes('short settlement', ttl=0.2)
+    assert status['until'] is not None
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set('blocked', 1)
+
+    time.sleep(0.3)
+    assert cache.freeze_status()['state'] == 'expired'
+    assert cache.set('allowed', 2)
+    assert cache.get('allowed') == 2
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_write_freeze_corrupt_fails_closed(cache):
+    cache._sql(
+        'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+        (dc.core.FREEZE_KEY, 'not-json'),
+    )
+
+    status = cache.freeze_status()
+    assert status['state'] == 'invalid'
+    assert status['frozen'] is True
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set('blocked', 1)
+
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+    assert cache.set('allowed', 2)
+
+
+def test_write_freeze_validation_and_force(cache):
+    assert cache.writes_frozen is False
+    assert cache.write_frozen is False
+
+    with pytest.raises(ValueError):
+        cache.freeze_writes('both', ttl=1, until=time.time() + 1)
+    with pytest.raises(ValueError):
+        cache.freeze_writes('zero ttl', ttl=0)
+    with pytest.raises(ValueError):
+        cache.freeze_writes('past until', until=time.time() - 1)
+    with pytest.raises(ValueError):
+        cache.freeze_writes('bad size', min_size=-1)
+
+    status = cache.freeze_writes()
+    assert status['reason'] == 'maintenance write freeze'
+    assert cache.writes_frozen is True
+    assert cache.write_frozen is True
+    assert cache.freeze_rejections(0) == []
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set('blocked', 1)
+    assert cache.freeze_status()['rejected'] == 1
+
+    unchanged = cache.freeze_writes('ignored while frozen', owner='new')
+    assert unchanged['reason'] == 'maintenance write freeze'
+    assert unchanged['owner'] is None
+    assert unchanged['rejected'] == 1
+
+    replaced = cache.freeze_writes('replacement', owner='ops', force=True)
+    assert replaced['reason'] == 'replacement'
+    assert replaced['owner'] == 'ops'
+    assert replaced['rejected'] == 0
+    assert cache.freeze_rejections() == []
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_write_freeze_invalid_records(cache):
+    values = [
+        b'\xff',
+        'not-json',
+        '[]',
+        json.dumps({'reason': 'bad until', 'until': 'not-a-number'}),
+    ]
+
+    for value in values:
+        cache._sql(
+            'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+            (dc.core.FREEZE_KEY, value),
+        )
+        status = cache.freeze_status()
+        assert status['state'] == 'invalid'
+        assert status['frozen'] is True
+
+        with pytest.raises(dc.WriteFrozen):
+            cache.set('blocked', value)
+
+        repaired = cache.freeze_writes('repair')
+        assert repaired['state'] == 'frozen'
+        assert repaired['reason'] == 'repair'
+        assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+    cache._sql(
+        'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+        (dc.core.FREEZE_REJECTIONS_KEY, 'not-an-integer'),
+    )
+    assert cache.freeze_status()['rejected'] == 0
+
+
+def test_write_freeze_unrepresentable_key(cache):
+    cache.freeze_writes('settlement')
+
+    with pytest.raises(dc.WriteFrozen):
+        cache.set(BadKey(), 'value')
+
+    rejection = cache.freeze_rejections(limit=1)[0]
+    assert rejection['key'] == '<unrepresentable key>'
+    assert cache.unfreeze_writes()['state'] == 'unfrozen'
+
+
+def test_write_freeze_crash_and_restart(tmp_path):
+    code = textwrap.dedent('''
+        import os
+        import sys
+
+        import diskcache as dc
+
+        cache = dc.Cache(sys.argv[1])
+        cache.freeze_writes(
+            'settlement backpressure', owner='freeze-job', ttl=3600
+        )
+        try:
+            cache.set('large', b'x' * 100000)
+        except dc.WriteFrozen:
+            pass
+        else:
+            raise SystemExit('write was not blocked')
+        os._exit(17)
+        ''')
+    cwd = op.dirname(op.dirname(op.abspath(__file__)))
+    result = sp.run(
+        [sys.executable, '-c', code, str(tmp_path)],
+        cwd=cwd,
+        stdout=sp.PIPE,
+        stderr=sp.PIPE,
+        universal_newlines=True,
+    )
+
+    assert result.returncode == 17
+
+    with dc.Cache(str(tmp_path)) as reopened:
+        status = reopened.freeze_status()
+        assert status['state'] == 'frozen'
+        assert status['reason'] == 'settlement backpressure'
+        assert status['owner'] == 'freeze-job'
+        assert status['rejected'] == 1
+
+        rejections = reopened.freeze_rejections()
+        assert len(rejections) == 1
+        assert rejections[0]['operation'] == 'set'
+        assert rejections[0]['reason'] == 'settlement backpressure'
+
+        assert reopened.unfreeze_writes()['state'] == 'unfrozen'
+        assert reopened.set('large', b'x' * 100000)
+        assert reopened.get('large') == b'x' * 100000
+        assert reopened.freeze_status()['rejected'] == 1
+        assert reopened.check() == []
 
 
 def test_get_keyerror1(cache):

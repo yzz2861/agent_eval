@@ -130,3 +130,15 @@ Timeout
 -------
 
 .. autoexception:: diskcache.Timeout
+
+WriteFrozen
+-----------
+
+.. autoexception:: diskcache.WriteFrozen
+
+.. autoexception:: diskcache.CacheFrozen
+
+FreezeIncomplete
+----------------
+
+.. autoexception:: diskcache.FreezeIncomplete
