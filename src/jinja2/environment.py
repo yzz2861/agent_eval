@@ -58,6 +58,8 @@ from .utils import missing
 if t.TYPE_CHECKING:
     import typing_extensions as te
 
+    from .attachments import AttachmentCollector
+    from .attachments import RenderResult
     from .bccache import BytecodeCache
     from .ext import Extension
     from .loaders import BaseLoader
@@ -362,10 +364,11 @@ class Environment:
         # configurable policies
         self.policies = DEFAULT_POLICIES.copy()
 
+        self.is_async = enable_async
+
         # load extensions
         self.extensions = load_extensions(self, extensions)
 
-        self.is_async = enable_async
         _environment_config_check(self)
 
     def add_extension(self, extension: str | type["Extension"]) -> None:
@@ -444,14 +447,14 @@ class Environment:
         else:
             rv.cache = copy_cache(self.cache)
 
+        if enable_async is not missing:
+            rv.is_async = enable_async
+
         rv.extensions = {}
         for key, value in self.extensions.items():
             rv.extensions[key] = value.bind(rv)
         if extensions is not missing:
             rv.extensions.update(load_extensions(rv, extensions))
-
-        if enable_async is not missing:
-            rv.is_async = enable_async
 
         return _environment_config_check(rv)
 
@@ -1129,6 +1132,24 @@ class Environment:
 
         return ChainMap(d, self.globals)
 
+    def render_attachments(
+        self,
+        source: str | nodes.Template,
+        *args: t.Any,
+        collector: "AttachmentCollector | None" = None,
+        **kwargs: t.Any,
+    ) -> "RenderResult":
+        """Compile ``source`` and render it together with its attachments.
+
+        Convenience wrapper around :meth:`from_string` and
+        :meth:`Template.render_attachments`.  To render a template loaded
+        through :attr:`loader`, call :meth:`get_template` followed by
+        :meth:`Template.render_attachments` directly.
+        """
+        return self.from_string(source).render_attachments(
+            *args, collector=collector, **kwargs
+        )
+
 
 class Template:
     """A compiled template that can be rendered.
@@ -1313,6 +1334,80 @@ class Template:
             )
         except Exception:
             return self.environment.handle_exception()
+
+    def render_attachments(
+        self,
+        *args: t.Any,
+        collector: "AttachmentCollector | None" = None,
+        **kwargs: t.Any,
+    ) -> "RenderResult":
+        """Render the body and collect named attachments.
+
+        This works like :meth:`render` but, in addition to the rendered
+        body string, it makes every attachment produced by an
+        ``attachment`` tag available on the returned
+        :class:`~jinja2.attachments.RenderResult`.  A fresh
+        :class:`~jinja2.attachments.AttachmentCollector` is created unless
+        one is supplied, which is useful for collecting into an existing
+        object.  The body itself is identical to what :meth:`render`
+        returns; attachment tags contribute nothing to it.
+        """
+        from .attachments import ATTACHMENT_CONTEXT_VAR
+        from .attachments import AttachmentCollector
+
+        if self.environment.is_async:
+            import asyncio
+
+            return asyncio.run(
+                self.render_attachments_async(*args, collector=collector, **kwargs)
+            )
+
+        if collector is None:
+            collector = AttachmentCollector()
+        data = dict(*args, **kwargs)
+        data[ATTACHMENT_CONTEXT_VAR] = collector
+        ctx = self.new_context(data)
+
+        collector.begin_render()
+        try:
+            body = self.environment.concat(self.root_render_func(ctx))
+        except Exception:
+            collector.rollback_render()
+            self.environment.handle_exception()
+        collector.commit_render()
+        return collector.finalize(body)  # type: ignore[possibly-undefined]
+
+    async def render_attachments_async(
+        self,
+        *args: t.Any,
+        collector: "AttachmentCollector | None" = None,
+        **kwargs: t.Any,
+    ) -> "RenderResult":
+        """Async variant of :meth:`render_attachments`."""
+        from .attachments import ATTACHMENT_CONTEXT_VAR
+        from .attachments import AttachmentCollector
+
+        if not self.environment.is_async:
+            raise RuntimeError(
+                "The environment was not created with async mode enabled."
+            )
+
+        if collector is None:
+            collector = AttachmentCollector()
+        data = dict(*args, **kwargs)
+        data[ATTACHMENT_CONTEXT_VAR] = collector
+        ctx = self.new_context(data)
+
+        collector.begin_render()
+        try:
+            body = self.environment.concat(
+                [n async for n in self.root_render_func(ctx)]  # type: ignore
+            )
+        except Exception:
+            collector.rollback_render()
+            return self.environment.handle_exception()
+        collector.commit_render()
+        return collector.finalize(body)
 
     def stream(self, *args: t.Any, **kwargs: t.Any) -> "TemplateStream":
         """Works exactly like :meth:`generate` but returns a

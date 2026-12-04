@@ -258,6 +258,65 @@ available filters and tests. This is useful to see what's available to
 use in the template without setting up a debugger.
 
 
+.. _attachment-extension:
+
+Attachment Extension
+--------------------
+
+**Import name:** ``jinja2.AttachmentExtension``
+
+Some documents render a main body together with a number of additional
+outputs, such as a notification email plus several summary files. Instead
+of communicating those extra outputs through global callbacks or other
+side effects, the attachment extension adds an explicit, named output
+channel: the ``attachment`` block tag.
+
+Everything inside an ``attachment`` tag is rendered with access to the
+current scope, exactly like ordinary template content, but it is not
+appended to the rendered body. It is submitted to an
+:class:`~jinja2.attachments.AttachmentCollector` under the given name::
+
+    env = Environment(extensions=[AttachmentExtension])
+    template = env.from_string(
+        "{% attachment 'summary' %}Hello {{ name }}!{% endattachment %}"
+        "The body."
+    )
+    result = template.render_attachments(name="World")
+    result.body
+    # 'The body.'
+    result.attachments[0].name
+    # 'summary'
+    result.attachments[0].content
+    # 'Hello World!'
+
+Optional keyword arguments are stored on the attachment as ``metadata``::
+
+    {% attachment "summary", format="text" %}...{% endattachment %}
+
+Use :meth:`~jinja2.Template.render_attachments` (or the
+:meth:`~jinja2.Environment.render_attachments` convenience method) to render
+the body and collect attachments. A plain :meth:`~jinja2.Template.render`
+call keeps its original behavior and returns only the body string; in that
+case attachment tags are evaluated but produce no output.
+
+Attachments from included or inherited templates are collected by the same
+collector. Each :class:`~jinja2.attachments.Attachment` records the name of
+the template that produced it, making the origin of parent and child
+attachments unambiguous.
+
+Nested attachments use savepoints. If rendering fails, the whole render is
+rolled back and none of its attachments are committed; the partial output is
+available through :attr:`~jinja2.attachments.RenderResult.uncommitted`.
+When two attachments use the same name, rendering continues but the
+duplicate is left uncommitted and a human-readable explanation is recorded.
+:attr:`~jinja2.attachments.RenderResult.committed` is ``False`` in that case::
+
+    result = template.render_attachments()
+    if not result.committed:
+        for message in result.conflicts:
+            log.warning(message)
+
+
 .. _writing-extensions:
 
 Writing Extensions

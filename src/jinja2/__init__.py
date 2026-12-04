@@ -7,6 +7,12 @@ from __future__ import annotations
 
 import typing as t
 
+from .attachmentext import AttachmentExtension as AttachmentExtension
+from .attachments import Attachment as Attachment
+from .attachments import AttachmentCollector as AttachmentCollector
+from .attachments import AttachmentConflictError as AttachmentConflictError
+from .attachments import AttachmentError as AttachmentError
+from .attachments import RenderResult as RenderResult
 from .bccache import BytecodeCache as BytecodeCache
 from .bccache import FileSystemBytecodeCache as FileSystemBytecodeCache
 from .bccache import MemcachedBytecodeCache as MemcachedBytecodeCache

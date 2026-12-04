@@ -215,6 +215,10 @@ useful if you want to dig deeper into Jinja or :ref:`develop extensions
 
     .. automethod:: generate_async([context])
 
+    .. automethod:: render_attachments([context])
+
+    .. automethod:: render_attachments_async([context])
+
 
 .. autoclass:: jinja2.environment.TemplateStream()
     :members: disable_buffering, enable_buffering, dump
@@ -602,6 +606,24 @@ functions to a Jinja environment.
 .. autofunction:: jinja2.is_undefined
 
 
+Attachments
+-----------
+
+See :ref:`attachment-extension` for an introduction and examples.
+
+.. autoclass:: jinja2.AttachmentCollector
+    :members:
+
+.. autoclass:: jinja2.Attachment
+    :members:
+
+.. autoclass:: jinja2.RenderResult
+    :members:
+
+.. autoclass:: jinja2.AttachmentExtension
+    :members:
+
+
 Exceptions
 ----------
 
@@ -635,6 +657,10 @@ Exceptions
 .. autoexception:: jinja2.TemplateRuntimeError
 
 .. autoexception:: jinja2.TemplateAssertionError
+
+.. autoexception:: jinja2.AttachmentError
+
+.. autoexception:: jinja2.AttachmentConflictError
 
 
 .. _writing-filters:

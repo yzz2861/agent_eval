@@ -13,6 +13,13 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add the :class:`AttachmentExtension`, which provides an explicit
+    ``attachment`` block tag for producing named outputs alongside the
+    rendered body. Attachments are collected by an
+    :class:`AttachmentCollector` through
+    :meth:`Template.render_attachments`, with savepoint-based rollback on
+    failure and uncommitted state on name conflicts. Ordinary
+    :meth:`Template.render` calls continue to return only the body string.
 
 
 Version 3.1.6
