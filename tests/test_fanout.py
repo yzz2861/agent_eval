@@ -354,6 +354,28 @@ def test_read(cache):
         assert reader is not None
 
 
+def test_multipart(cache):
+    image = b'image' * 2**20
+    cache.set_parts(
+        'document',
+        ['report', 'summary', image],
+    )
+
+    assert cache.get_parts('document') == [
+        'report',
+        'summary',
+        image,
+    ]
+    assert cache.get_part('document', 1) == 'summary'
+
+    with cache.read_part('document', 2) as reader:
+        assert reader.read() == image
+
+    assert cache.delete('document')
+    assert cache.get_parts('document') is None
+    assert cache.check() == []
+
+
 def test_read_keyerror(cache):
     with pytest.raises(KeyError):
         with cache.read(0):

@@ -5,6 +5,7 @@ import codecs
 import contextlib as cl
 import errno
 import functools as ft
+import inspect
 import io
 import json
 import os
@@ -44,6 +45,7 @@ MODE_RAW = 1
 MODE_BINARY = 2
 MODE_TEXT = 3
 MODE_PICKLE = 4
+MODE_MULTIPART = 5
 
 DEFAULT_SETTINGS = {
     'statistics': 0,  # False
@@ -176,13 +178,14 @@ class Disk:
         else:
             return pickle.load(io.BytesIO(key))
 
-    def store(self, value, read, key=UNKNOWN):
+    def store(self, value, read, key=UNKNOWN, filename=UNKNOWN):
         """Convert `value` to fields size, mode, filename, and value for Cache
         table.
 
         :param value: value to convert
         :param bool read: True when value is file-like object
         :param key: key for item (default UNKNOWN)
+        :param filename: external filename to use (default UNKNOWN)
         :return: (size, mode, filename, value) tuple for Cache table
 
         """
@@ -203,17 +206,26 @@ class Disk:
             if len(value) < min_file_size:
                 return 0, MODE_RAW, None, sqlite3.Binary(value)
             else:
-                filename, full_path = self.filename(key, value)
+                if filename is UNKNOWN:
+                    filename, full_path = self.filename(key, value)
+                else:
+                    full_path = op.join(self._directory, filename)
                 self._write(full_path, io.BytesIO(value), 'xb')
                 return len(value), MODE_BINARY, filename, None
         elif type_value is str:
-            filename, full_path = self.filename(key, value)
+            if filename is UNKNOWN:
+                filename, full_path = self.filename(key, value)
+            else:
+                full_path = op.join(self._directory, filename)
             self._write(full_path, io.StringIO(value), 'x', 'UTF-8')
             size = op.getsize(full_path)
             return size, MODE_TEXT, filename, None
         elif read:
             reader = ft.partial(value.read, 2**22)
-            filename, full_path = self.filename(key, value)
+            if filename is UNKNOWN:
+                filename, full_path = self.filename(key, value)
+            else:
+                full_path = op.join(self._directory, filename)
             iterator = iter(reader, b'')
             size = self._write(full_path, iterator, 'xb')
             return size, MODE_BINARY, filename, None
@@ -223,7 +235,10 @@ class Disk:
             if len(result) < min_file_size:
                 return 0, MODE_PICKLE, None, sqlite3.Binary(result)
             else:
-                filename, full_path = self.filename(key, value)
+                if filename is UNKNOWN:
+                    filename, full_path = self.filename(key, value)
+                else:
+                    full_path = op.join(self._directory, filename)
                 self._write(full_path, io.BytesIO(result), 'xb')
                 return len(result), MODE_PICKLE, filename, None
 
@@ -309,6 +324,14 @@ class Disk:
         full_path = op.join(self._directory, filename)
         return filename, full_path
 
+    def part_filename(self, key, index):
+        """Return filename and full-path tuple for a multi-part value."""
+        filename, full_path = self.filename((key, index))
+        base, extension = op.splitext(filename)
+        filename = '%s-%d%s' % (base, index, extension)
+        full_path = op.join(self._directory, filename)
+        return filename, full_path
+
     def remove(self, file_path):
         """Remove a file given by `file_path`.
 
@@ -359,11 +382,15 @@ class JSONDisk(Disk):
         data = super().get(key, raw)
         return json.loads(zlib.decompress(data).decode('utf-8'))
 
-    def store(self, value, read, key=UNKNOWN):
+    def store(
+        self, value, read, key=UNKNOWN, filename=UNKNOWN
+    ):
         if not read:
             json_bytes = json.dumps(value).encode('utf-8')
             value = zlib.compress(json_bytes, self.compress_level)
-        return super().store(value, read, key=key)
+        return super().store(
+            value, read, key=key, filename=filename
+        )
 
     def fetch(self, mode, filename, value, read):
         data = super().fetch(mode, filename, value, read)
@@ -527,6 +554,18 @@ class Cache:
         sql(
             'CREATE UNIQUE INDEX IF NOT EXISTS Cache_key_raw ON'
             ' Cache(key, raw)'
+        )
+
+        sql(
+            'CREATE TABLE IF NOT EXISTS CachePart ('
+            ' rowid INTEGER PRIMARY KEY,'
+            ' cache_rowid INTEGER NOT NULL,'
+            ' part_index INTEGER NOT NULL,'
+            ' size INTEGER DEFAULT 0,'
+            ' mode INTEGER DEFAULT 0,'
+            ' filename TEXT,'
+            ' value BLOB,'
+            ' UNIQUE(cache_rowid, part_index))'
         )
 
         sql(
@@ -795,14 +834,19 @@ class Cache:
 
         with self._transact(retry, filename) as (sql, cleanup):
             rows = sql(
-                'SELECT rowid, filename FROM Cache'
+                'SELECT rowid, mode, filename FROM Cache'
                 ' WHERE key = ? AND raw = ?',
                 (db_key, raw),
             ).fetchall()
 
             if rows:
-                ((rowid, old_filename),) = rows
-                cleanup(old_filename)
+                ((rowid, old_mode, old_filename),) = rows
+
+                if old_mode == MODE_MULTIPART:
+                    self._cleanup_row(sql, cleanup, rowid)
+                else:
+                    cleanup(old_filename)
+
                 self._row_update(rowid, now, columns)
             else:
                 self._row_insert(db_key, raw, now, columns)
@@ -821,6 +865,154 @@ class Cache:
 
         """
         self.set(key, value, retry=True)
+
+    def _snapshot_files(self):
+        return {
+            op.join(dirpath, filename)
+            for dirpath, _, files in os.walk(self._directory)
+            for filename in files
+            if not filename.startswith(DBNAME)
+        }
+
+    def set_parts(
+        self, key, parts, reads=False, expire=None, tag=None, retry=False
+    ):
+        """Atomically set a multi-part `key` and `parts` item in cache.
+
+        Each part is stored using the configured disk's inline or external
+        file mechanism. All parts are written before the cache record is
+        committed, so a failed write leaves any previously stored value for
+        `key` unchanged.
+
+        :param key: key for item
+        :param parts: iterable of part values
+        :param reads: bool or iterable of bools selecting file-like parts
+        :param float expire: seconds until item expires
+            (default None, no expiry)
+        :param str tag: text to associate with key (default None)
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: True if item was set
+        :raises ValueError: if no parts are supplied
+        :raises Timeout: if database timeout occurs
+
+        """
+        parts = list(parts)
+
+        if not parts:
+            raise ValueError('parts must not be empty')
+
+        if isinstance(reads, bool):
+            reads = (reads,) * len(parts)
+        else:
+            reads = tuple(reads)
+
+        if len(reads) != len(parts):
+            raise ValueError('reads and parts must have the same length')
+
+        now = time.time()
+        db_key, raw = self._disk.put(key)
+        expire_time = None if expire is None else now + expire
+        stored_parts = []
+        new_filenames = []
+
+        try:
+            for index, (part, read) in enumerate(zip(parts, reads)):
+                part_key = (key, index)
+                expected_filename = None
+                supports_filename = (
+                    'filename'
+                    in inspect.signature(self._disk.store).parameters
+                )
+
+                if read or type(part) in (bytes, str):
+                    expected_filename, _ = self._disk.part_filename(
+                        key, index
+                    )
+
+                try:
+                    if supports_filename:
+                        size, mode, filename, db_value = self._disk.store(
+                            part,
+                            read,
+                            key=part_key,
+                            filename=expected_filename,
+                        )
+                    else:
+                        before_files = self._snapshot_files()
+                        size, mode, filename, db_value = self._disk.store(
+                            part, read, key=part_key
+                        )
+                except BaseException:
+                    if expected_filename is not None:
+                        self._disk.remove(expected_filename)
+                        if not supports_filename:
+                            for full_path in (
+                                self._snapshot_files() - before_files
+                            ):
+                                with cl.suppress(OSError):
+                                    os.remove(full_path)
+                    raise
+
+                stored_parts.append((index, size, mode, filename, db_value))
+
+                if filename is not None:
+                    new_filenames.append(filename)
+        except BaseException:
+            for filename in new_filenames:
+                self._disk.remove(filename)
+            raise
+
+        total_size = sum(part[1] for part in stored_parts)
+        columns = (
+            expire_time,
+            tag,
+            total_size,
+            MODE_MULTIPART,
+            None,
+            None,
+        )
+
+        try:
+            with self._transact(retry) as (sql, cleanup):
+                rows = sql(
+                    'SELECT rowid FROM Cache WHERE key = ? AND raw = ?',
+                    (db_key, raw),
+                ).fetchall()
+
+                if rows:
+                    ((rowid,),) = rows
+                    self._cleanup_row(sql, cleanup, rowid)
+                    self._row_update(rowid, now, columns)
+                else:
+                    self._row_insert(db_key, raw, now, columns)
+                    ((rowid,),) = sql(
+                        'SELECT rowid FROM Cache WHERE key = ? AND raw = ?',
+                        (db_key, raw),
+                    ).fetchall()
+
+                self._con.executemany(
+                    'INSERT INTO CachePart('
+                    ' cache_rowid, part_index, size, mode, filename, value'
+                    ') VALUES (?, ?, ?, ?, ?, ?)',
+                    [
+                        (
+                            rowid,
+                            index,
+                            size,
+                            mode,
+                            filename,
+                            db_value,
+                        )
+                        for index, size, mode, filename, db_value in stored_parts
+                    ],
+                )
+                self._cull(now, sql, cleanup)
+        except BaseException:
+            for filename in new_filenames:
+                self._disk.remove(filename)
+            raise
+
+        return True
 
     def _row_update(self, rowid, now, columns):
         sql = self._sql
@@ -874,6 +1066,69 @@ class Cache:
             ),
         )
 
+    def _cleanup_row(self, sql, cleanup, rowid):
+        rows = sql(
+            'SELECT mode, filename FROM Cache WHERE rowid = ?',
+            (rowid,),
+        ).fetchall()
+
+        if not rows:
+            return
+
+        ((mode, filename),) = rows
+
+        if mode == MODE_MULTIPART:
+            part_rows = sql(
+                'SELECT filename FROM CachePart WHERE cache_rowid = ?',
+                (rowid,),
+            ).fetchall()
+            sql('DELETE FROM CachePart WHERE cache_rowid = ?', (rowid,))
+
+            for (part_filename,) in part_rows:
+                cleanup(part_filename)
+        else:
+            cleanup(filename)
+
+    def _delete_rows(self, sql, cleanup, rowids):
+        if not rowids:
+            return
+
+        placeholders = ','.join('?' for _ in rowids)
+        rows = sql(
+            'SELECT rowid, mode, filename FROM Cache'
+            ' WHERE rowid IN (%s)' % placeholders,
+            tuple(rowids),
+        ).fetchall()
+        multipart_rowids = []
+
+        for rowid, mode, filename in rows:
+            if mode == MODE_MULTIPART:
+                multipart_rowids.append(rowid)
+            else:
+                cleanup(filename)
+
+        if multipart_rowids:
+            part_placeholders = ','.join('?' for _ in multipart_rowids)
+            part_rows = sql(
+                'SELECT filename FROM CachePart'
+                ' WHERE cache_rowid IN (%s)'
+                ' AND filename IS NOT NULL' % part_placeholders,
+                tuple(multipart_rowids),
+            ).fetchall()
+            sql(
+                'DELETE FROM CachePart'
+                ' WHERE cache_rowid IN (%s)' % part_placeholders,
+                tuple(multipart_rowids),
+            )
+
+            for (filename,) in part_rows:
+                cleanup(filename)
+
+        sql(
+            'DELETE FROM Cache WHERE rowid IN (%s)' % placeholders,
+            tuple(rowids),
+        )
+
     def _cull(self, now, sql, cleanup, limit=None):
         cull_limit = self.cull_limit if limit is None else limit
 
@@ -888,17 +1143,12 @@ class Cache:
             ' ORDER BY expire_time LIMIT ?'
         )
 
-        select_expired = select_expired_template % 'filename'
+        select_expired = select_expired_template % 'rowid'
         rows = sql(select_expired, (now, cull_limit)).fetchall()
 
         if rows:
-            delete_expired = 'DELETE FROM Cache WHERE rowid IN (%s)' % (
-                select_expired_template % 'rowid'
-            )
-            sql(delete_expired, (now, cull_limit))
-
-            for (filename,) in rows:
-                cleanup(filename)
+            rowids = [row[0] for row in rows]
+            self._delete_rows(sql, cleanup, rowids)
 
             cull_limit -= len(rows)
 
@@ -912,17 +1162,11 @@ class Cache:
         if select_policy is None or self.volume() < self.size_limit:
             return
 
-        select_filename = select_policy.format(fields='filename', now=now)
-        rows = sql(select_filename, (cull_limit,)).fetchall()
+        select_rowid = select_policy.format(fields='rowid', now=now)
+        rows = sql(select_rowid, (cull_limit,)).fetchall()
 
         if rows:
-            delete = 'DELETE FROM Cache WHERE rowid IN (%s)' % (
-                select_policy.format(fields='rowid', now=now)
-            )
-            sql(delete, (cull_limit,))
-
-            for (filename,) in rows:
-                cleanup(filename)
+            self._delete_rows(sql, cleanup, [row[0] for row in rows])
 
     def touch(self, key, expire=None, retry=False):
         """Touch `key` in cache and update `expire` time.
@@ -942,7 +1186,7 @@ class Cache:
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
 
-        with self._transact(retry) as (sql, _):
+        with self._transact(retry) as (sql, cleanup):
             rows = sql(
                 'SELECT rowid, expire_time FROM Cache'
                 ' WHERE key = ? AND raw = ?',
@@ -994,19 +1238,23 @@ class Cache:
 
         with self._transact(retry, filename) as (sql, cleanup):
             rows = sql(
-                'SELECT rowid, filename, expire_time FROM Cache'
+                'SELECT rowid, mode, filename, expire_time FROM Cache'
                 ' WHERE key = ? AND raw = ?',
                 (db_key, raw),
             ).fetchall()
 
             if rows:
-                ((rowid, old_filename, old_expire_time),) = rows
+                ((rowid, old_mode, old_filename, old_expire_time),) = rows
 
                 if old_expire_time is None or old_expire_time > now:
                     cleanup(filename)
                     return False
 
-                cleanup(old_filename)
+                if old_mode == MODE_MULTIPART:
+                    self._cleanup_row(sql, cleanup, rowid)
+                else:
+                    cleanup(old_filename)
+
                 self._row_update(rowid, now, columns)
             else:
                 self._row_insert(db_key, raw, now, columns)
@@ -1043,7 +1291,7 @@ class Cache:
         now = time.time()
         db_key, raw = self._disk.put(key)
         select = (
-            'SELECT rowid, expire_time, filename, value FROM Cache'
+            'SELECT rowid, expire_time, mode, filename, value FROM Cache'
             ' WHERE key = ? AND raw = ?'
         )
 
@@ -1062,7 +1310,10 @@ class Cache:
                 self._cull(now, sql, cleanup)
                 return value
 
-            ((rowid, expire_time, filename, value),) = rows
+            ((rowid, expire_time, mode, filename, value),) = rows
+
+            if mode == MODE_MULTIPART:
+                raise TypeError('cannot increment multi-part cache value')
 
             if expire_time is not None and expire_time < now:
                 if default is None:
@@ -1072,6 +1323,7 @@ class Cache:
                 columns = (None, None) + self._disk.store(
                     value, False, key=key
                 )
+                self._cleanup_row(sql, cleanup, rowid)
                 self._row_update(rowid, now, columns)
                 self._cull(now, sql, cleanup)
                 cleanup(filename)
@@ -1169,6 +1421,9 @@ class Cache:
 
             ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
 
+            if mode == MODE_MULTIPART:
+                raise TypeError('use get_parts to read a multi-part value')
+
             try:
                 value = self._disk.fetch(mode, filename, db_value, read)
             except IOError:
@@ -1194,6 +1449,11 @@ class Cache:
                 (
                     (rowid, db_expire_time, db_tag, mode, filename, db_value),
                 ) = rows  # noqa: E127
+
+                if mode == MODE_MULTIPART:
+                    raise TypeError(
+                        'use get_parts to read a multi-part value'
+                    )
 
                 try:
                     value = self._disk.fetch(mode, filename, db_value, read)
@@ -1252,6 +1512,137 @@ class Cache:
             raise KeyError(key)
         return handle
 
+    def get_parts(
+        self,
+        key,
+        default=None,
+        read=False,
+        expire_time=False,
+        tag=False,
+        retry=False,
+    ):
+        """Retrieve all parts of a multi-part value from cache.
+
+        When `read` is True, external binary parts are returned as open file
+        handles while inline parts are returned directly.
+
+        :param key: key for item
+        :param default: value to return if key is missing
+        :param bool read: return external binary parts as file handles
+        :param bool expire_time: if True, return expire_time in tuple
+        :param bool tag: if True, return tag in tuple
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: list of parts or default if key is not found
+        :raises TypeError: if key stores a regular value
+        :raises Timeout: if database timeout occurs
+
+        """
+        db_key, raw = self._disk.put(key)
+        select = (
+            'SELECT rowid, expire_time, tag, mode FROM Cache'
+            ' WHERE key = ? AND raw = ?'
+            ' AND (expire_time IS NULL OR expire_time > ?)'
+        )
+        row = self._sql(select, (db_key, raw, time.time())).fetchall()
+
+        if not row:
+            if expire_time and tag:
+                return default, None, None
+            if expire_time or tag:
+                return default, None
+            return default
+
+        ((rowid, db_expire_time, db_tag, mode),) = row
+
+        if mode != MODE_MULTIPART:
+            raise TypeError('key does not store a multi-part value')
+
+        part_rows = self._sql(
+            'SELECT mode, filename, value FROM CachePart'
+            ' WHERE cache_rowid = ? ORDER BY part_index',
+            (rowid,),
+        ).fetchall()
+        parts = [
+            self._disk.fetch(part_mode, filename, db_value, read)
+            for part_mode, filename, db_value in part_rows
+        ]
+
+        if expire_time and tag:
+            return parts, db_expire_time, db_tag
+        if expire_time:
+            return parts, db_expire_time
+        if tag:
+            return parts, db_tag
+        return parts
+
+    def get_part(
+        self, key, index, default=ENOVAL, read=False, retry=False
+    ):
+        """Retrieve one part of a multi-part value from cache.
+
+        External binary parts can be lazily read by setting `read` to True.
+
+        :param key: key for item
+        :param int index: zero-based part index
+        :param default: value to return if part is missing
+        :param bool read: return external binary part as a file handle
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: part value, open file, or default
+        :raises TypeError: if key stores a regular value
+        :raises KeyError: if key is missing and no default is supplied
+        :raises IndexError: if part index is missing and no default supplied
+        :raises Timeout: if database timeout occurs
+
+        """
+        db_key, raw = self._disk.put(key)
+        select = (
+            'SELECT Cache.rowid, Cache.mode, CachePart.mode,'
+            ' CachePart.filename, CachePart.value FROM Cache'
+            ' LEFT JOIN CachePart ON Cache.rowid = CachePart.cache_rowid'
+            ' AND CachePart.part_index = ?'
+            ' WHERE Cache.key = ? AND Cache.raw = ?'
+            ' AND (Cache.expire_time IS NULL'
+            ' OR Cache.expire_time > ?)'
+        )
+        row = self._sql(
+            select, (index, db_key, raw, time.time())
+        ).fetchall()
+
+        if not row:
+            if default is ENOVAL:
+                raise KeyError((key, index))
+            return default
+
+        ((_, root_mode, part_mode, filename, value),) = row
+
+        if root_mode != MODE_MULTIPART:
+            raise TypeError('key does not store a multi-part value')
+
+        if part_mode is None:
+            if default is ENOVAL:
+                raise IndexError(index)
+            return default
+
+        return self._disk.fetch(part_mode, filename, value, read)
+
+    def read_part(self, key, index, retry=False):
+        """Return one external binary part as an open binary file handle.
+
+        Inline parts are returned directly because they have no file handle.
+
+        :param key: key for item
+        :param int index: zero-based part index
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: file open for reading in binary mode or inline value
+        :raises KeyError: if key is missing
+        :raises IndexError: if part index is missing
+        :raises Timeout: if database timeout occurs
+
+        """
+        return self.get_part(
+            key, index, default=ENOVAL, read=True, retry=retry
+        )
+
     def __contains__(self, key):
         """Return `True` if `key` matching item is found in cache.
 
@@ -1305,7 +1696,7 @@ class Cache:
         elif expire_time or tag:
             default = default, None
 
-        with self._transact(retry) as (sql, _):
+        with self._transact(retry) as (sql, cleanup):
             rows = sql(select, (db_key, raw, time.time())).fetchall()
 
             if not rows:
@@ -1313,16 +1704,32 @@ class Cache:
 
             ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
 
-            sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+            if mode == MODE_MULTIPART:
+                part_rows = sql(
+                    'SELECT mode, filename, value FROM CachePart'
+                    ' WHERE cache_rowid = ? ORDER BY part_index',
+                    (rowid,),
+                ).fetchall()
+                self._cleanup_row(sql, cleanup, rowid)
+                sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+                value = [
+                    self._disk.fetch(
+                        part_mode, part_filename, part_value, False
+                    )
+                    for part_mode, part_filename, part_value in part_rows
+                ]
+            else:
+                sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
-        try:
-            value = self._disk.fetch(mode, filename, db_value, False)
-        except IOError:
-            # Key was deleted before we could retrieve result.
-            return default
-        finally:
-            if filename is not None:
-                self._disk.remove(filename)
+        if mode != MODE_MULTIPART:
+            try:
+                value = self._disk.fetch(mode, filename, db_value, False)
+            except IOError:
+                # Key was deleted before we could retrieve result.
+                return default
+            finally:
+                if filename is not None:
+                    self._disk.remove(filename)
 
         if expire_time and tag:
             return value, db_expire_time, db_tag
@@ -1349,7 +1756,7 @@ class Cache:
 
         with self._transact(retry) as (sql, cleanup):
             rows = sql(
-                'SELECT rowid, filename FROM Cache'
+                'SELECT rowid, mode, filename FROM Cache'
                 ' WHERE key = ? AND raw = ?'
                 ' AND (expire_time IS NULL OR expire_time > ?)',
                 (db_key, raw, time.time()),
@@ -1358,9 +1765,14 @@ class Cache:
             if not rows:
                 raise KeyError(key)
 
-            ((rowid, filename),) = rows
+            ((rowid, mode, filename),) = rows
+
+            if mode == MODE_MULTIPART:
+                self._cleanup_row(sql, cleanup, rowid)
+            else:
+                cleanup(filename)
+
             sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
-            cleanup(filename)
 
             return True
 
@@ -1566,6 +1978,8 @@ class Cache:
             default = default, None
 
         while True:
+            part_rows = None
+
             while True:
                 with self._transact(retry) as (sql, cleanup):
                     rows = sql(select, (min_key, max_key)).fetchall()
@@ -1577,12 +1991,43 @@ class Cache:
                         (rowid, key, db_expire, db_tag, mode, name, db_value),
                     ) = rows
 
-                    sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
-
                     if db_expire is not None and db_expire < time.time():
-                        cleanup(name)
+                        if mode == MODE_MULTIPART:
+                            part_rows = sql(
+                                'SELECT mode, filename, value FROM CachePart'
+                                ' WHERE cache_rowid = ? ORDER BY part_index',
+                                (rowid,),
+                            ).fetchall()
+                        self._cleanup_row(sql, cleanup, rowid)
+                        sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
                     else:
+                        if mode == MODE_MULTIPART:
+                            part_rows = sql(
+                                'SELECT mode, filename, value FROM CachePart'
+                                ' WHERE cache_rowid = ? ORDER BY part_index',
+                                (rowid,),
+                            ).fetchall()
+                            self._cleanup_row(sql, cleanup, rowid)
+                            sql(
+                                'DELETE FROM Cache WHERE rowid = ?', (rowid,)
+                            )
+                            value = [
+                                self._disk.fetch(
+                                    part_mode, filename, db_value, False
+                                )
+                                for part_mode, filename, db_value in part_rows
+                            ]
+                        else:
+                            sql(
+                                'DELETE FROM Cache WHERE rowid = ?', (rowid,)
+                            )
+                            part_rows = None
                         break
+
+            if mode == MODE_MULTIPART:
+                if part_rows is None:
+                    continue
+                break
 
             try:
                 value = self._disk.fetch(mode, name, db_value, False)
@@ -1693,10 +2138,24 @@ class Cache:
                     ) = rows
 
                     if db_expire is not None and db_expire < time.time():
+                        self._cleanup_row(sql, cleanup, rowid)
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
-                        cleanup(name)
                     else:
                         break
+
+            if mode == MODE_MULTIPART:
+                part_rows = self._sql(
+                    'SELECT mode, filename, value FROM CachePart'
+                    ' WHERE cache_rowid = ? ORDER BY part_index',
+                    (rowid,),
+                ).fetchall()
+                value = [
+                    self._disk.fetch(
+                        part_mode, filename, db_value, False
+                    )
+                    for part_mode, filename, db_value in part_rows
+                ]
+                break
 
             try:
                 value = self._disk.fetch(mode, name, db_value, False)
@@ -1769,12 +2228,26 @@ class Cache:
                     ) = rows
 
                     if db_expire is not None and db_expire < time.time():
+                        self._cleanup_row(sql, cleanup, rowid)
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
-                        cleanup(name)
                     else:
                         break
 
             key = self._disk.get(db_key, raw)
+
+            if mode == MODE_MULTIPART:
+                part_rows = self._sql(
+                    'SELECT mode, filename, value FROM CachePart'
+                    ' WHERE cache_rowid = ? ORDER BY part_index',
+                    (rowid,),
+                ).fetchall()
+                value = [
+                    self._disk.fetch(
+                        part_mode, filename, db_value, False
+                    )
+                    for part_mode, filename, db_value in part_rows
+                ]
+                break
 
             try:
                 value = self._disk.fetch(mode, name, db_value, False)
@@ -1929,10 +2402,10 @@ class Cache:
                 filenames = set()
                 select = (
                     'SELECT rowid, size, filename FROM Cache'
-                    ' WHERE filename IS NOT NULL'
+                    ' WHERE filename IS NOT NULL AND mode != ?'
                 )
 
-                rows = sql(select).fetchall()
+                rows = sql(select, (MODE_MULTIPART,)).fetchall()
 
                 for rowid, size, filename in rows:
                     full_path = op.join(self._directory, filename)
@@ -1959,6 +2432,90 @@ class Cache:
 
                     if fix:
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+
+                # Check CachePart references against the file system.
+
+                part_select = (
+                    'SELECT CachePart.rowid, CachePart.size,'
+                    ' CachePart.filename, Cache.rowid FROM CachePart'
+                    ' JOIN Cache ON Cache.rowid = CachePart.cache_rowid'
+                    ' WHERE CachePart.filename IS NOT NULL'
+                )
+                part_rows = sql(part_select).fetchall()
+
+                for part_rowid, size, filename, cache_rowid in part_rows:
+                    full_path = op.join(self._directory, filename)
+                    filenames.add(full_path)
+
+                    if op.exists(full_path):
+                        real_size = op.getsize(full_path)
+
+                        if size != real_size:
+                            message = 'wrong file size: %s, %d != %d'
+                            args = full_path, real_size, size
+                            warnings.warn(message % args)
+
+                            if fix:
+                                sql(
+                                    'UPDATE CachePart SET size = ?'
+                                    ' WHERE rowid = ?',
+                                    (real_size, part_rowid),
+                                )
+
+                        continue
+
+                    warnings.warn('file not found: %s' % full_path)
+
+                    if fix:
+                        remaining = sql(
+                            'SELECT COUNT(*) FROM CachePart'
+                            ' WHERE cache_rowid = ?',
+                            (cache_rowid,),
+                        ).fetchone()
+                        sql(
+                            'DELETE FROM CachePart WHERE rowid = ?',
+                            (part_rowid,),
+                        )
+
+                        if remaining[0] == 1:
+                            sql(
+                                'DELETE FROM Cache WHERE rowid = ?',
+                                (cache_rowid,),
+                            )
+
+                orphan_parts = sql(
+                    'SELECT CachePart.rowid FROM CachePart'
+                    ' LEFT JOIN Cache ON Cache.rowid = CachePart.cache_rowid'
+                    ' WHERE Cache.rowid IS NULL'
+                ).fetchall()
+
+                if orphan_parts:
+                    warnings.warn('orphan cache parts found')
+
+                    if fix:
+                        sql(
+                            'DELETE FROM CachePart WHERE rowid IN (%s)'
+                            % ','.join(str(row[0]) for row in orphan_parts)
+                        )
+
+                multipart_sizes = sql(
+                    'SELECT Cache.rowid, Cache.size,'
+                    ' COALESCE(SUM(CachePart.size), 0) FROM Cache'
+                    ' LEFT JOIN CachePart ON Cache.rowid = CachePart.cache_rowid'
+                    ' WHERE Cache.mode = ?'
+                    ' GROUP BY Cache.rowid, Cache.size'
+                    ' HAVING Cache.size != COALESCE(SUM(CachePart.size), 0)',
+                    (MODE_MULTIPART,),
+                ).fetchall()
+
+                for rowid, _, actual_part_size in multipart_sizes:
+                    warnings.warn('wrong multi-part size: %s' % rowid)
+
+                    if fix:
+                        sql(
+                            'UPDATE Cache SET size = ? WHERE rowid = ?',
+                            (actual_part_size, rowid),
+                        )
 
                 # Check file system against Cache.filename.
 
@@ -2129,25 +2686,18 @@ class Cache:
         if select_policy is None:
             return 0
 
-        select_filename = select_policy.format(fields='filename', now=now)
+        select_rowid = select_policy.format(fields='rowid', now=now)
 
         try:
             while self.volume() > self.size_limit:
                 with self._transact(retry) as (sql, cleanup):
-                    rows = sql(select_filename, (10,)).fetchall()
+                    rows = sql(select_rowid, (10,)).fetchall()
 
                     if not rows:
                         break
 
                     count += len(rows)
-                    delete = (
-                        'DELETE FROM Cache WHERE rowid IN (%s)'
-                        % select_policy.format(fields='rowid', now=now)
-                    )
-                    sql(delete, (10,))
-
-                    for (filename,) in rows:
-                        cleanup(filename)
+                    self._delete_rows(sql, cleanup, [row[0] for row in rows])
         except Timeout:
             raise Timeout(count) from None
 
@@ -2183,7 +2733,6 @@ class Cache:
         self, select, args, row_index=0, arg_index=0, retry=False
     ):
         count = 0
-        delete = 'DELETE FROM Cache WHERE rowid IN (%s)'
 
         try:
             while True:
@@ -2194,11 +2743,10 @@ class Cache:
                         break
 
                     count += len(rows)
-                    sql(delete % ','.join(str(row[0]) for row in rows))
+                    self._delete_rows(sql, cleanup, [row[0] for row in rows])
 
                     for row in rows:
                         args[arg_index] = row[row_index]
-                        cleanup(row[-1])
 
         except Timeout:
             raise Timeout(count) from None

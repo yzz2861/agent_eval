@@ -313,6 +313,94 @@ class FanoutCache:
             raise KeyError(key)
         return handle
 
+    def set_parts(
+        self, key, parts, reads=False, expire=None, tag=None, retry=False
+    ):
+        """Atomically set a multi-part `key` and `parts` item in cache.
+
+        :param key: key for item
+        :param parts: iterable of part values
+        :param reads: bool or iterable of bools selecting file-like parts
+        :param float expire: seconds until the key expires
+        :param str tag: text to associate with key
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: True if item was set
+
+        """
+        index = self._hash(key) % self._count
+        shard = self._shards[index]
+        try:
+            return shard.set_parts(
+                key, parts, reads, expire, tag, retry
+            )
+        except Timeout:
+            return False
+
+    def get_parts(
+        self,
+        key,
+        default=None,
+        read=False,
+        expire_time=False,
+        tag=False,
+        retry=False,
+    ):
+        """Retrieve all parts of a multi-part value from cache.
+
+        :param key: key for item
+        :param default: return value if key is missing
+        :param bool read: return external binary parts as file handles
+        :param bool expire_time: if True, return expire_time in tuple
+        :param tag: if True, return tag in tuple
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: list of parts if key is found else default
+
+        """
+        index = self._hash(key) % self._count
+        shard = self._shards[index]
+        try:
+            return shard.get_parts(
+                key, default, read, expire_time, tag, retry
+            )
+        except (Timeout, sqlite3.OperationalError):
+            return default
+
+    def get_part(
+        self, key, part_index, default=ENOVAL, read=False, retry=False
+    ):
+        """Retrieve one part of a multi-part value from cache.
+
+        :param key: key for item
+        :param int part_index: zero-based part index
+        :param default: value to return if part is missing
+        :param bool read: return external binary part as a file handle
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: part value, open file, or default
+
+        """
+        index = self._hash(key) % self._count
+        shard = self._shards[index]
+        try:
+            return shard.get_part(
+                key, part_index, default, read, retry
+            )
+        except (Timeout, sqlite3.OperationalError):
+            if default is ENOVAL:
+                raise KeyError((key, part_index))
+            return default
+
+    def read_part(self, key, part_index):
+        """Return one external binary part as an open binary file handle.
+
+        :param key: key for item
+        :param int part_index: zero-based part index
+        :return: file open for reading in binary mode or inline value
+
+        """
+        return self.get_part(
+            key, part_index, default=ENOVAL, read=True, retry=True
+        )
+
     def __contains__(self, key):
         """Return `True` if `key` matching item is found in cache.
 

@@ -250,6 +250,216 @@ def test_read(cache):
         assert reader is not None
 
 
+def test_multipart_set_get_and_read(cache):
+    report = 'report'
+    summary = 'summary'
+    image = io.BytesIO(b'abcd' * 2**20)
+
+    assert cache.set_parts(
+        'document', [report, summary, image], reads=[False, False, True]
+    )
+
+    assert cache.get_parts('document') == [report, summary, b'abcd' * 2**20]
+    assert cache.get_part('document', 1) == summary
+
+    with cache.read_part('document', 2) as reader:
+        assert reader.read() == b'abcd' * 2**20
+
+    with pytest.raises(TypeError):
+        cache.get('document')
+
+    assert cache.get_parts('missing', 'default') == 'default'
+    assert cache.get_part('document', 3, 'default') == 'default'
+    assert len(cache.check()) == 0
+
+
+def test_multipart_replaces_and_deletes_all_parts(cache):
+    old_image = b'old-image' * 2**20
+    new_image = b'new-image' * 2**20
+
+    cache.set_parts('document', ['old-report', 'old-summary', old_image])
+    old_filenames = [
+        row[0]
+        for row in cache._sql(
+            'SELECT filename FROM CachePart WHERE filename IS NOT NULL'
+        ).fetchall()
+    ]
+
+    cache.set_parts('document', ['new-report', 'new-summary', new_image])
+
+    assert cache.get_parts('document') == [
+        'new-report',
+        'new-summary',
+        new_image,
+    ]
+    assert all(
+        not op.exists(op.join(cache.directory, filename))
+        for filename in old_filenames
+    )
+
+    assert cache.delete('document')
+    assert cache.get_parts('document') is None
+    assert len(cache.check()) == 0
+
+
+def test_multipart_eviction_and_expiry(cache):
+    cache.set_parts('keep', ['keep-summary', b'keep-image'], tag='keep')
+    cache.set_parts(
+        'drop',
+        ['drop-summary', b'drop-image'],
+        expire=0.001,
+        tag='drop',
+    )
+
+    assert cache.evict('drop') == 1
+    assert cache.get_parts('drop') is None
+    assert cache.get_parts('keep') == ['keep-summary', b'keep-image']
+
+    cache.set_parts(
+        'expired',
+        ['expired-summary', b'expired-image'],
+        expire=0.001,
+    )
+    time.sleep(0.01)
+    assert cache.expire() == 1
+    assert cache.get_parts('expired') is None
+    assert len(cache.check()) == 0
+
+
+def test_multipart_pop_and_manual_cull(cache):
+    image = b'image' * 2**20
+    cache.set_parts('document', ['report', 'summary', image])
+
+    assert cache.pop('document') == ['report', 'summary', image]
+    assert cache.get_parts('document') is None
+    assert len(cache.check()) == 0
+
+    cache.reset('cull_limit', 0)
+    cache.reset('size_limit', 0)
+    cache.set_parts('large', ['large-summary', image])
+    cache.reset('cull_limit', 10)
+    assert cache.cull() >= 1
+    assert cache.get_parts('large') is None
+    assert len(cache.check()) == 0
+
+
+def test_multipart_pull_and_peek(cache):
+    key = cache.push(0)
+    cache.set_parts(
+        key,
+        ['queue-summary', b'queue-image'],
+    )
+
+    pulled_key, value = cache.pull()
+    assert pulled_key == key
+    assert value == ['queue-summary', b'queue-image']
+    assert cache.get_parts(key) is None
+
+    cache.set_parts(key, ['peek-summary', b'peek-image'])
+    assert cache.peek() == (
+        key,
+        ['peek-summary', b'peek-image'],
+    )
+    assert cache.get_parts(key) == ['peek-summary', b'peek-image']
+    assert len(cache.check()) == 0
+
+
+def test_multipart_failed_second_part_preserves_old_record(tmp_path):
+    cache_dir = tmp_path / 'cache'
+    old_image = b'old-image' * 2**20
+    new_image = b'new-image' * 2**20
+
+    with dc.Cache(str(cache_dir), disk_min_file_size=0) as cache:
+        cache.set_parts(
+            'document',
+            ['old-report', 'old-summary', old_image],
+            reads=[False, False, True],
+        )
+        old_size = cache.volume()
+        old_files = {
+            op.join(dirpath, filename)
+            for dirpath, _, files in os.walk(cache.directory)
+            for filename in files
+            if filename != dc.core.DBNAME
+        }
+
+        original_store = cache.disk.store
+        calls = []
+
+        def failing_store(value, read, key=dc.UNKNOWN, filename=dc.UNKNOWN):
+            calls.append(key)
+            result = original_store(
+                value, read, key=key, filename=filename
+            )
+
+            if len(calls) == 2:
+                raise RuntimeError('second part failure')
+
+            return result
+
+        cache.disk.store = failing_store
+
+        with pytest.raises(RuntimeError, match='second part failure'):
+            cache.set_parts(
+                'document',
+                ['new-report', 'new-summary', io.BytesIO(new_image)],
+                reads=[False, False, True],
+            )
+
+    with dc.Cache(str(cache_dir), disk_min_file_size=0) as cache:
+        assert cache.get_parts('document') == [
+            'old-report',
+            'old-summary',
+            old_image,
+        ]
+        assert cache.volume() == old_size
+        assert len(cache.check(fix=True)) == 0
+
+        current_files = {
+            op.join(dirpath, filename)
+            for dirpath, _, files in os.walk(cache.directory)
+            for filename in files
+            if filename != dc.core.DBNAME
+        }
+        assert current_files == old_files
+
+
+def test_multipart_legacy_disk_store_signature(tmp_path):
+    class LegacyDisk(dc.Disk):
+        def store(self, value, read, key=dc.UNKNOWN):
+            return super().store(value, read, key=key)
+
+    with dc.Cache(str(tmp_path), disk=LegacyDisk) as cache:
+        image = b'image' * 2**20
+        cache.set_parts('document', ['report', 'summary', image])
+        assert cache.get_parts('document') == ['report', 'summary', image]
+        assert len(cache.check()) == 0
+
+        original_store = cache.disk.store
+        calls = []
+
+        def failing_store(value, read, key=dc.UNKNOWN):
+            calls.append(key)
+            result = original_store(value, read, key=key)
+
+            if len(calls) == 2:
+                raise RuntimeError('legacy second part failure')
+
+            return result
+
+        cache.disk.store = failing_store
+
+        with pytest.raises(RuntimeError, match='legacy second part failure'):
+            cache.set_parts(
+                'document',
+                ['new-report', 'new-summary', image],
+            )
+
+    with dc.Cache(str(tmp_path), disk=LegacyDisk) as cache:
+        assert cache.get_parts('document') == ['report', 'summary', image]
+        assert cache.check(fix=True) == []
+
+
 def test_read_keyerror(cache):
     with pytest.raises(KeyError):
         with cache.read(0):
