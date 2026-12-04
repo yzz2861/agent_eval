@@ -48,6 +48,7 @@ from falcon._typing import ErrorReporter
 from falcon._typing import ErrorSerializer
 from falcon._typing import FindMethod
 from falcon._typing import ProcessResponseMethod
+from falcon._typing import RequestAnalyzerMethod
 from falcon._typing import ResponderCallable
 from falcon._typing import SinkCallable
 from falcon._typing import SinkPrefix
@@ -199,6 +200,14 @@ class App(Generic[_ReqT, _RespT]):
             to use in lieu of the default engine.
             (See also: :ref:`Custom Routers <routing_custom>`)
 
+        request_analyzer (callable): An optional synchronous callable invoked
+            after a route is matched, but before resource middleware and the
+            responder run. It receives the same arguments as a resource
+            middleware method: ``req``, ``resp``, the routed resource, and
+            the route params. It may inspect the path, headers, and query
+            string, store analysis results on ``req.context`` for the
+            responder, or raise an error before the request body is read.
+
         independent_middleware (bool): Set to ``False`` if response
             middleware should not be executed independently of whether or
             not request middleware raises an exception (default
@@ -240,6 +249,7 @@ class App(Generic[_ReqT, _RespT]):
     )
 
     __slots__ = (
+        '_request_analyzer',
         '_cors_enable',
         '_error_handlers',
         '_independent_middleware',
@@ -264,6 +274,7 @@ class App(Generic[_ReqT, _RespT]):
     _independent_middleware: bool
     _middleware: helpers.PreparedMiddlewareResult
     _report_error: ErrorReporter[_ReqT] | None
+    _request_analyzer: RequestAnalyzerMethod | None
     _request_type: type[_ReqT]
     _response_type: type[_RespT]
     _router_search: FindMethod
@@ -308,6 +319,7 @@ class App(Generic[_ReqT, _RespT]):
         | Iterable[SyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: RequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -323,6 +335,7 @@ class App(Generic[_ReqT, _RespT]):
         | Iterable[SyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: RequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -338,6 +351,7 @@ class App(Generic[_ReqT, _RespT]):
         | Iterable[SyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: RequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -353,6 +367,7 @@ class App(Generic[_ReqT, _RespT]):
         | Iterable[SyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: RequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -367,11 +382,23 @@ class App(Generic[_ReqT, _RespT]):
         | Iterable[SyncMiddleware[_ReqT, _RespT]]
         | None = None,
         router: routing.CompiledRouter | None = None,
+        request_analyzer: RequestAnalyzerMethod | None = None,
         independent_middleware: bool = True,
         cors_enable: bool = False,
         sink_before_static_route: bool = True,
     ) -> None:
+        if (
+            not self._ASGI
+            and request_analyzer is not None
+            and iscoroutinefunction(request_analyzer)
+        ):
+            raise CompatibilityError(
+                'The request analyzer may not be a coroutine and remain '
+                'compatible with WSGI apps.'
+            )
+
         self._cors_enable = cors_enable
+        self._request_analyzer = request_analyzer
         self._sink_before_static_route = sink_before_static_route
         self._sinks = []
         self._static_routes = []
@@ -465,6 +492,9 @@ class App(Generic[_ReqT, _RespT]):
                 # HTTP exception signalling the problem, e.g. a 404.
                 responder: ResponderCallable
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
+
+                if resource is not None and self._request_analyzer is not None:
+                    self._request_analyzer(req, resp, resource, params)
         except Exception as ex:
             if not self._handle_exception(req, resp, ex, params):
                 raise

@@ -160,6 +160,9 @@ ProcessRequestMethod = Callable[['Request', 'Response'], None]
 ProcessResourceMethod = Callable[
     ['Request', 'Response', Optional[Resource], dict[str, Any]], None
 ]
+RequestAnalyzerMethod = Callable[
+    ['Request', 'Response', Resource, dict[str, Any]], None
+]
 ProcessResponseMethod = Callable[
     ['Request', 'Response', Optional[Resource], bool], None
 ]
@@ -193,6 +196,9 @@ AsgiSend = Callable[['AsgiSendMsg'], Awaitable[None]]
 AsgiProcessRequestMethod = Callable[['AsgiRequest', 'AsgiResponse'], Awaitable[None]]
 AsgiProcessResourceMethod = Callable[
     ['AsgiRequest', 'AsgiResponse', Optional[Resource], dict[str, Any]], Awaitable[None]
+]
+AsgiRequestAnalyzerMethod = Callable[
+    ['AsgiRequest', 'AsgiResponse', Resource, dict[str, Any]], Awaitable[None]
 ]
 AsgiProcessResponseMethod = Callable[
     ['AsgiRequest', 'AsgiResponse', Optional[Resource], bool], Awaitable[None]

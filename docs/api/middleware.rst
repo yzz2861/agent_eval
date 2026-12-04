@@ -303,6 +303,29 @@ the following example:
     are intended to hold request and response data specific to your app as it
     passes through the framework.
 
+Request Analyzer
+----------------
+
+An app may also be configured with a single ``request_analyzer`` callback.
+The callback runs after a route has been matched, but before any
+*process_resource* middleware or the responder runs. It receives the request,
+response, routed resource, and route params. The WSGI callback is synchronous,
+while the ASGI callback is normally an awaitable coroutine. Synchronous ASGI
+callbacks are only accepted when Falcon's non-coroutine test wrapping is enabled.
+
+This location is useful for lightweight admission checks that only need the
+request path, headers, and query string. For example, an analyzer may reject a
+request for a temporarily disabled resource without reading the request body.
+Values needed by the responder can be stored on ``req.context``. The analyzer
+is skipped for unmatched routes, sinks, and static routes.
+
+Exceptions raised by the analyzer use the normal error handler path. After the
+error handler updates the response, *process_response* middleware runs and the
+response is finalized in the same way as an exception raised by resource
+middleware or a responder. Consequently, the routed responder is not called,
+and an analyzer that does not access ``req.stream`` or ``req.bounded_stream``
+does not cause the request body to be read.
+
 Each component's *process_request*, *process_resource*, and
 *process_response* methods are executed hierarchically, as a stack, following
 the ordering of the list passed via the `middleware` kwarg of

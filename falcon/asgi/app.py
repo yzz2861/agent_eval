@@ -40,6 +40,7 @@ from falcon._typing import _ExcT
 from falcon._typing import _UNSET
 from falcon._typing import AsgiErrorHandler
 from falcon._typing import AsgiReceive
+from falcon._typing import AsgiRequestAnalyzerMethod
 from falcon._typing import AsgiResponderCallable
 from falcon._typing import AsgiResponderWsCallable
 from falcon._typing import AsgiSend
@@ -311,6 +312,13 @@ class App(falcon.app.App[_ReqT, _RespT]):
             to use in lieu of the default engine.
             (See also: :ref:`Custom Routers <routing_custom>`)
 
+        request_analyzer (callable): An optional awaitable callable invoked
+            after a route is matched, but before resource middleware and the
+            responder run. It receives ``req``, ``resp``, the routed
+            resource, and the route params. It may inspect the path, headers,
+            and query string, store analysis results on ``req.context`` for
+            the responder, or raise an error before the request body is read.
+
         independent_middleware (bool): Set to ``False`` if response
             middleware should not be executed independently of whether or
             not request middleware raises an exception (default
@@ -373,6 +381,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         | Iterable[AsyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: AsgiRequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -388,6 +397,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         | Iterable[AsyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: AsgiRequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -403,6 +413,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         | Iterable[AsyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: AsgiRequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -418,6 +429,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         | Iterable[AsyncMiddleware[_ReqT, _RespT]]
         | None = ...,
         router: routing.CompiledRouter | None = ...,
+        request_analyzer: AsgiRequestAnalyzerMethod | None = ...,
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
@@ -432,16 +444,29 @@ class App(falcon.app.App[_ReqT, _RespT]):
         | Iterable[AsyncMiddleware[_ReqT, _RespT]]
         | None = None,
         router: routing.CompiledRouter | None = None,
+        request_analyzer: AsgiRequestAnalyzerMethod | None = None,
         independent_middleware: bool = True,
         cors_enable: bool = False,
         sink_before_static_route: bool = True,
     ) -> None:
+        if (
+            request_analyzer is not None
+            and not iscoroutinefunction(request_analyzer)
+            and not _should_wrap_non_coroutines()
+            and is_python_func(request_analyzer)
+        ):
+            raise CompatibilityError(
+                'The request analyzer must be implemented as an awaitable '
+                'coroutine in order to be used safely with an ASGI app.'
+            )
+
         super().__init__(
             media_type,
             request_type or Request,  # type: ignore[arg-type]
             response_type or Response,  # type: ignore[arg-type]
             middleware,  # type: ignore[arg-type]
             router,
+            _wrap_non_coroutine_unsafe(request_analyzer),  # type: ignore[arg-type]
             independent_middleware,
             cors_enable,
             sink_before_static_route,
@@ -561,6 +586,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 # HTTP exception signaling the problem, e.g. a 404.
                 responder: AsgiResponderCallable
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
+
+                if resource is not None and self._request_analyzer is not None:
+                    await self._request_analyzer(req, resp, resource, params)
 
         except Exception as ex:
             if not await self._handle_exception(req, resp, ex, params):
