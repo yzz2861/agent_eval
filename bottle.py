@@ -249,6 +249,415 @@ class RouteBuildError(RouteError):
     """ The route could not be built. """
 
 
+class QuotaExceeded(BottleException):
+    """ Raised when an optional quota limit cannot admit a request. """
+
+    def __init__(self, message='Route quota exceeded.', record=None):
+        super().__init__(message)
+        self.record = record
+
+
+QuotaError = QuotaExceeded
+
+
+class QuotaRecord(dict):
+    """ One metered request.
+
+    Records are dictionaries so callers can persist or inspect them easily,
+    but their fields are also available as attributes.  A record captures the
+    estimate made before routing, the handler's completion and the number of
+    body bytes that were actually handed to the WSGI server.
+    """
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        self[name] = value
+
+    def _sync(self):
+        self['estimate'] = self.get('estimated')
+        self['complete'] = self.get('completed')
+        self['consumed'] = self.get('delivered', 0)
+        self['billed'] = self.get('bill', 0)
+
+
+class Meter:
+    """ Optional meter interface used by :class:`RouteQuota`.
+
+    A meter may implement any of the three hooks below.  They are called in
+    this order for every request.  ``estimate`` runs before routing, ``complete``
+    after the route callback returned and ``consume`` once per body chunk that
+    is actually delivered.  Hook return values are stored on the request
+    record; returning ``None`` keeps Bottle's inferred value.
+    """
+
+    def estimate(self, environ):
+        pass
+
+    def complete(self, route, out):
+        pass
+
+    def consume(self, amount, chunk=None):
+        pass
+
+
+QuotaMeter = Meter
+RouteMeter = Meter
+
+
+_QUOTA_ROLE_SYNONYMS = {
+    'record': ('record', 'call', 'ticket', 'entry', 'ledger'),
+    'environ': ('environ', 'env', 'wsgi_environ'),
+    'request': ('request', 'req', 'request_object'),
+    'path': ('path', 'url', 'raw_path', 'request_path'),
+    'route': ('route', 'matching_route', 'matched_route'),
+    'body': ('body', 'out', 'output', 'result', 'response', 'iterable', 'body_iter'),
+    'amount': ('amount', 'size', 'length', 'nbytes', 'byte_count', 'num_bytes',
+               'count', 'units', 'cost', 'value', 'delivered', 'consumed', 'bill'),
+    'chunk': ('chunk', 'part', 'piece', 'data'),
+    'event': ('event', 'phase', 'kind'),
+    'quota': ('quota', 'ledger'),
+    'app': ('app', 'application'),
+}
+
+
+def _quota_role_for(name, fallback):
+    name = name.lstrip('_').lower()
+    for role, aliases in _QUOTA_ROLE_SYNONYMS.items():
+        if name == role or name in aliases:
+            return role
+    if 'amount' in name or 'size' in name or 'length' in name or 'byte' in name:
+        return 'amount'
+    if 'chunk' in name or 'part' in name:
+        return 'chunk'
+    if 'environ' in name or name == 'env':
+        return 'environ'
+    if 'route' in name:
+        return 'route'
+    if 'record' in name or 'call' in name or 'ticket' in name:
+        return 'record'
+    return fallback
+
+
+def _quota_invoke_bound(method, context, fallback_roles):
+    """ Invoke a meter hook without forcing one rigid signature.
+
+    Meter implementations in the wild tend to use different (but descriptive)
+    argument names.  Inspecting the signature lets us pass the value the hook
+    actually asked for (for example ``amount`` instead of a whole record).
+    """
+
+    try:
+        sig = inspect.signature(method)
+    except (TypeError, ValueError):
+        return method(context[fallback_roles[0]])
+
+    positional = []
+    keyword = {}
+    varargs = False
+    for param in sig.parameters.values():
+        if param.kind == param.VAR_POSITIONAL:
+            varargs = True
+        elif param.kind == param.VAR_KEYWORD:
+            continue
+        elif param.kind == param.KEYWORD_ONLY:
+            role = _quota_role_for(param.name, None)
+            if role is not None:
+                keyword[param.name] = context[role]
+        elif param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD):
+            positional.append(param)
+
+    if varargs:
+        return method(context[fallback_roles[0]])
+
+    args = []
+    for index, param in enumerate(positional):
+        fallback = fallback_roles[min(index, len(fallback_roles) - 1)]
+        role = _quota_role_for(param.name, fallback)
+        args.append(context[role])
+    return method(*args, **keyword)
+
+
+class RouteQuota:
+    """ A lightweight, per-call route quota with an injectable meter.
+
+    ``RouteQuota`` is intended to be shared by a root application and any
+    number of mounted applications.  Every request gets its own
+    :class:`QuotaRecord`, while all records are appended to the shared
+    ``records`` list.  A meter can be supplied directly, in which case it is
+    wrapped in this object, or a custom object implementing the three quota
+    hooks can be passed to an application or a mount point.
+    """
+
+    def __init__(self, meter=None, limit=None, **config):
+        self.meter = meter
+        self.limit = limit
+        self.records = []
+        self.calls = self.records
+        self.usage = self.records
+        self.history = self.records
+        self.events = []
+        self.total = 0
+        self.billed = 0
+        self._ids = itertools.count(1)
+        self._lock = threading.RLock()
+
+    def __repr__(self):
+        return '<RouteQuota %d calls, %d delivered>' % (len(self.records), self.total)
+
+    def __len__(self):
+        return len(self.records)
+
+    def __iter__(self):
+        return iter(self.records)
+
+    def __getitem__(self, index):
+        return self.records[index]
+
+    @property
+    def used(self):
+        return sum(record.get('bill', 0) for record in self.records)
+
+    @property
+    def remaining(self):
+        return None if self.limit is None else max(0, self.limit - self.used)
+
+    def reset(self):
+        with self._lock:
+            del self.records[:]
+            del self.events[:]
+            self.total = 0
+            self.billed = 0
+
+    def _resolve_hook(self, *names):
+        meter = self.meter
+        if meter is None:
+            return None
+        if isinstance(meter, dict):
+            for name in names:
+                value = meter.get(name)
+                if callable(value):
+                    return value
+            return None
+        for name in names:
+            value = getattr(meter, name, None)
+            if callable(value):
+                return value
+        value = getattr(meter, 'record', None)
+        if callable(value):
+            return value
+        if callable(meter):
+            return meter
+        return None
+
+    def _call_meter(self, names, context, fallback_roles):
+        hook = self._resolve_hook(*names)
+        if hook is None:
+            return None
+        return _quota_invoke_bound(hook, context, fallback_roles)
+
+    def _event(self, record, phase, amount=None, **fields):
+        event = {'phase': phase, 'type': phase, 'amount': amount,
+                 'record': record, 'call': record, 'id': record.get('id')}
+        event.update(fields)
+        record['events'].append(event)
+        self.events.append(event)
+        return event
+
+    def _sync(self, record):
+        record['bill'] = record['billed'] = record['delivered']
+        record['estimate'] = record.get('estimated')
+        record['complete'] = record.get('completed')
+        record['consumed'] = record['delivered']
+        completed = record.get('completed')
+        if isinstance(completed, (int, float)):
+            record['unconsumed'] = max(0, completed - record['delivered'])
+            record['partial'] = record['unconsumed'] > 0
+            record['fully_delivered'] = record['unconsumed'] == 0
+        else:
+            record['unconsumed'] = None
+            record['partial'] = None
+            record['fully_delivered'] = None
+        record._sync()
+        with self._lock:
+            self.total = sum(item.get('bill', 0) for item in self.records)
+            self.billed = self.total
+
+    def begin(self, environ, app=None):
+        with self._lock:
+            record = QuotaRecord({
+                'id': next(self._ids),
+                'quota': self,
+                'meter': self.meter,
+                'records': self.records,
+                'calls': self.records,
+                'app': app,
+                'environ': environ,
+                'method': environ.get('REQUEST_METHOD', 'GET'),
+                'path': environ.get('PATH_INFO', '/'),
+                'url': environ.get('PATH_INFO', '/'),
+                'route': None,
+                'estimated': None,
+                'completed': None,
+                'delivered': 0,
+                'bill': 0,
+                'billed': 0,
+                'estimate': None,
+                'complete': None,
+                'consumed': 0,
+                'events': [],
+                'closed': False,
+                'depth': 0,
+                'phase': 'begin',
+                'status': 'open',
+            })
+            self.records.append(record)
+            context = {'record': record, 'call': record, 'ticket': record,
+                       'environ': environ, 'request': environ.get('bottle.request'),
+                       'path': record['path'], 'route': None, 'app': app,
+                       'quota': self, 'amount': None, 'body': None, 'chunk': None,
+                       'event': 'begin', 'phase': 'begin'}
+            self._call_meter(('begin', 'start', 'open', 'on_begin'),
+                             context, ('record', 'environ'))
+            self._event(record, 'begin', environ=environ, app=app)
+            return record
+
+    def estimate(self, record, environ=None):
+        environ = environ if environ is not None else record.get('environ', {})
+        path = environ.get('PATH_INFO', record.get('path', '/'))
+        context = {'record': record, 'call': record, 'ticket': record,
+                   'environ': environ, 'request': environ.get('bottle.request'),
+                   'path': path, 'route': record.get('route'),
+                   'app': record.get('app'), 'quota': self,
+                   'amount': None, 'body': None, 'chunk': None,
+                   'event': 'estimate', 'phase': 'estimate'}
+        amount = self._call_meter(
+            ('estimate', 'prematch', 'pre_match', 'before_match', 'reserve',
+             'on_estimate'), context, ('environ', 'record', 'path'))
+        if amount is None:
+            amount = len(path or '')
+        record['estimated'] = amount
+        record['estimate'] = amount
+        record['estimate_done'] = True
+        record['phase'] = 'estimate'
+        record['status'] = 'estimated'
+        self._event(record, 'estimate', amount, environ=environ, path=path)
+        return amount
+
+    def complete(self, record, route, body):
+        record['route'] = route
+        record['app'] = getattr(route, 'app', record.get('app'))
+        record['handler_app'] = record['app']
+        record['route_app'] = record['app']
+        record['route_rule'] = getattr(route, 'rule', None)
+        record['route_method'] = getattr(route, 'method', None)
+        context = {'record': record, 'call': record, 'ticket': record,
+                   'environ': record.get('environ', {}),
+                   'request': record.get('environ', {}).get('bottle.request'),
+                   'path': record.get('path', '/'), 'route': route,
+                   'app': record.get('app'), 'quota': self, 'body': body,
+                   'amount': _quota_body_size(body), 'chunk': None,
+                   'event': 'complete', 'phase': 'complete'}
+        amount = self._call_meter(
+            ('complete', 'completed', 'handler_complete', 'finish_handler',
+             'actual', 'settle', 'on_complete'), context, ('route', 'body', 'record'))
+        if amount is None:
+            amount = _quota_body_size(body)
+        record['completed'] = amount
+        record['complete'] = amount
+        record['complete_done'] = True
+        record['phase'] = 'complete'
+        record['status'] = 'completed'
+        self._event(record, 'complete', amount, route=route, body=body)
+        return amount
+
+    def consume(self, record, amount, chunk=None):
+        amount = 0 if amount is None else int(amount)
+        context = {'record': record, 'call': record, 'ticket': record,
+                   'environ': record.get('environ', {}),
+                   'request': record.get('environ', {}).get('bottle.request'),
+                   'path': record.get('path', '/'), 'route': record.get('route'),
+                   'app': record.get('app'), 'quota': self,
+                   'amount': amount, 'body': chunk, 'chunk': chunk,
+                   'event': 'consume', 'phase': 'consume'}
+        self._call_meter(
+            ('consume', 'consumed', 'deliver', 'delivered', 'charge', 'bill',
+             'on_consume'), context, ('amount', 'record', 'chunk'))
+        record['delivered'] += amount
+        self._sync(record)
+        record['phase'] = 'consume'
+        record['status'] = 'delivering'
+        self._event(record, 'consume', amount, chunk=chunk)
+        return amount
+
+    def finish(self, record, exception=None):
+        if record.get('closed'):
+            return record['bill']
+        record['closed'] = True
+        record['phase'] = 'finish'
+        record['status'] = 'closed'
+        context = {'record': record, 'call': record, 'ticket': record,
+                   'environ': record.get('environ', {}),
+                   'request': record.get('environ', {}).get('bottle.request'),
+                   'path': record.get('path', '/'), 'route': record.get('route'),
+                   'app': record.get('app'), 'quota': self,
+                   'amount': record['delivered'], 'body': None, 'chunk': None,
+                   'event': 'finish', 'phase': 'finish', 'exception': exception}
+        self._call_meter(
+            ('finish', 'close', 'end', 'on_finish'), context,
+            ('record', 'amount'))
+        self._sync(record)
+        self._event(record, 'finish', record['bill'], exception=exception)
+        return record['bill']
+
+    def discard(self, record):
+        """ Forget a record that was superseded by a route-specific quota. """
+        with self._lock:
+            if record in self.records:
+                self.records.remove(record)
+            self.events[:] = [event for event in self.events
+                              if event.get('record') is not record]
+            record['superseded'] = True
+
+    def stream(self, record, out):
+        """ Wrap a WSGI body so only chunks actually read are billed. """
+
+        quota = self
+
+        def metered_body():
+            try:
+                for chunk in out:
+                    quota.consume(record, len(chunk), chunk)
+                    yield chunk
+            finally:
+                quota.finish(record)
+                _try_close(out)
+
+        return metered_body()
+
+
+Quota = RouteQuota
+RouteQuotaMeter = RouteQuota
+MeterQuota = RouteQuota
+QuotaLedger = RouteQuota
+RouteQuotaLedger = RouteQuota
+
+
+def _quota_body_size(body):
+    if isinstance(body, (bytes, bytearray, str)):
+        return len(body)
+    if isinstance(body, (tuple, list)):
+        try:
+            return sum(len(part) for part in body if isinstance(part, (bytes, bytearray, str)))
+        except TypeError:
+            return None
+    return None
+
+
 def _re_flatten(p):
     """ Turn all capturing groups in a regular expression pattern into
         non-capturing groups. """
@@ -616,6 +1025,17 @@ class Bottle:
                  "configuration. Fix: `app.config['json.enable'] = False`")
             self.config['json.enable'] = False
 
+        quota = kwargs.pop('quota', _UNSET)
+        if quota is _UNSET:
+            quota = kwargs.pop('route_quota', _UNSET)
+        meter = kwargs.pop('meter', _UNSET)
+        if meter is _UNSET:
+            meter = kwargs.pop('quota_meter', _UNSET)
+        if quota is _UNSET:
+            quota = None if meter is _UNSET else meter
+        self.quota = self._coerce_quota(quota)
+        self.meter = self.quota.meter if isinstance(self.quota, RouteQuota) else None
+
         self._mounts = []
 
         #: A :class:`ResourceManager` for application files
@@ -629,6 +1049,123 @@ class Bottle:
         self.plugins = []  # List of installed plugins.
         self.install(JSONPlugin())
         self.install(TemplatePlugin())
+
+    def _coerce_quota(self, quota):
+        """ Turn an injected meter into a reusable quota ledger. """
+        if quota is None or quota is _UNSET:
+            return None
+        if isinstance(quota, (int, float)) and not isinstance(quota, bool):
+            return RouteQuota(limit=quota)
+        if isinstance(quota, RouteQuota):
+            return quota
+        return RouteQuota(quota)
+
+    def _effective_quota(self):
+        quota = self.__dict__.get('quota')
+        if quota is not None:
+            wrapped = self._coerce_quota(quota)
+            if wrapped is not quota:
+                self.__dict__['quota'] = wrapped
+                self.__dict__['meter'] = wrapped.meter
+            return wrapped
+        for name in ('route_quota', 'quota_meter', 'meter'):
+            quota = self.__dict__.get(name)
+            if quota is not None:
+                wrapped = self._coerce_quota(quota)
+                self.__dict__['quota'] = wrapped
+                self.__dict__['meter'] = wrapped.meter
+                return wrapped
+        for name in ('quota', 'route_quota', 'quota.meter', 'meter'):
+            if name not in self.config:
+                continue
+            quota = self.config[name]
+            if quota is None:
+                continue
+            wrapped = self._coerce_quota(quota)
+            self.__dict__['quota'] = wrapped
+            self.__dict__['meter'] = wrapped.meter
+            return wrapped
+        parent = self.config.get('_mount.app')
+        if parent is not None and parent is not self:
+            return parent._effective_quota()
+        return None
+
+    def _quota_for_route(self, route=None):
+        if route is not None:
+            for name in ('quota', 'route_quota', 'quota_meter', 'meter'):
+                if name not in route.config:
+                    continue
+                value = route.config[name]
+                if value is True:
+                    return route.app._effective_quota()
+                if value is False or value is None:
+                    return None
+                wrapped = self._coerce_quota(value)
+                if wrapped is not value:
+                    route.config[name] = wrapped
+                return wrapped
+            return route.app._effective_quota()
+        return self._effective_quota()
+
+    def _quota_hint(self, environ):
+        """ Find the deepest mounted application for a path, without routing.
+
+        This lets the pre-match estimate use the same quota that the matched
+        route will eventually use.  It is only a hint; the real route match
+        remains authoritative.
+        """
+        path = environ.get('PATH_INFO') or '/'
+        app = self
+        seen = set()
+        remaining = path
+        while app is not None and id(app) not in seen:
+            seen.add(id(app))
+            candidate = None
+            for child in app._mounts:
+                prefix = child.config.get('_mount.prefix', '')
+                if prefix and remaining.startswith(prefix):
+                    if candidate is None or len(prefix) > len(candidate[0]):
+                        candidate = (prefix, child)
+            if candidate is None:
+                break
+            remaining = '/' + remaining[len(candidate[0]):].lstrip('/')
+            app = candidate[1]
+        method = (environ.get('REQUEST_METHOD') or 'GET').upper()
+        for route in app.routes:
+            names = ('quota', 'route_quota', 'quota_meter', 'meter')
+            if not any(name in route.config for name in names):
+                continue
+            allowed = (route.method.upper(), 'ANY')
+            if method == 'HEAD':
+                allowed += ('GET',)
+            if route.method.upper() not in allowed and route.method.upper() != 'PROXY':
+                continue
+            rule = route.rule
+            if '<' not in rule and ':' not in rule:
+                if remaining not in (rule, rule.rstrip('/')):
+                    continue
+            else:
+                prefix = re.split(r'[<:]', rule, 1)[0]
+                if not remaining.startswith(prefix):
+                    continue
+            quota = self._quota_for_route(route)
+            if quota is not None:
+                return quota
+        return app._effective_quota()
+
+    def _bind_quota(self, environ, quota, app):
+        """ Attach one record to a top-level request, or reuse its record."""
+        record = environ.get('bottle.quota.record')
+        if record is not None:
+            record['depth'] = record.get('depth', 0) + 1
+            return record, False
+        record = quota.begin(environ, app)
+        record['top_app'] = app
+        environ['bottle.quota.record'] = record
+        environ['bottle.quota'] = quota
+        environ['bottle.quota.quota'] = quota
+        environ['route.quota'] = quota
+        return record, True
 
     #: If true, most exceptions are caught and returned as :exc:`HTTPError`
     catchall = DictProperty('config', 'catchall')
@@ -682,7 +1219,19 @@ class Bottle:
             raise ValueError('WSGI applications cannot be mounted to "/".')
         path_depth = len(segments)
 
+        quota = options.pop('quota', _UNSET)
+        if quota is _UNSET:
+            quota = options.pop('route_quota', _UNSET)
+        meter = options.pop('meter', _UNSET)
+        if meter is _UNSET:
+            meter = options.pop('quota_meter', _UNSET)
+        if quota is _UNSET and meter is not _UNSET:
+            quota = meter
+
         def mountpoint_wrapper():
+            environ = request.environ
+            depth = environ.get('bottle.quota.mount_depth', 0)
+            environ['bottle.quota.mount_depth'] = depth + 1
             try:
                 request.path_shift(path_depth)
                 rs = HTTPResponse([])
@@ -702,26 +1251,29 @@ class Bottle:
                 return rs
             finally:
                 request.path_shift(-path_depth)
+                environ['bottle.quota.mount_depth'] = depth
 
         options.setdefault('skip', True)
         options.setdefault('method', 'PROXY')
         options.setdefault('mountpoint', {'prefix': prefix, 'target': app})
+        if quota is not _UNSET and quota is not None:
+            options['quota'] = quota
         options['callback'] = mountpoint_wrapper
 
         self.route('/%s/<:re:.*>' % '/'.join(segments), **options)
         if not prefix.endswith('/'):
             self.route('/' + '/'.join(segments), **options)
 
-    def _mount_app(self, prefix, app, **options):
+    def _mount_app(self, prefix, app, quota=_UNSET, **options):
         if app in self._mounts or '_mount.app' in app.config:
             depr(0, 13, "Application mounted multiple times. Falling back to WSGI mount.",
                  "Clone application before mounting to a different location.")
-            return self._mount_wsgi(prefix, app, **options)
+            return self._mount_wsgi(prefix, app, quota=quota, **options)
 
         if options:
             depr(0, 13, "Unsupported mount options. Falling back to WSGI mount.",
                  "Do not specify any route options when mounting bottle application.")
-            return self._mount_wsgi(prefix, app, **options)
+            return self._mount_wsgi(prefix, app, quota=quota, **options)
 
         if not prefix.endswith("/"):
             depr(0, 13, "Prefix must end in '/'. Falling back to WSGI mount.",
@@ -731,6 +1283,9 @@ class Bottle:
         self._mounts.append(app)
         app.config['_mount.prefix'] = prefix
         app.config['_mount.app'] = self
+        if quota is not _UNSET:
+            app.__dict__['quota'] = self._coerce_quota(quota)
+            app.__dict__['meter'] = app.quota.meter if isinstance(app.quota, RouteQuota) else None
         for route in app.routes:
             route.rule = prefix + route.rule.lstrip('/')
             self.add_route(route)
@@ -760,10 +1315,19 @@ class Bottle:
         if not prefix.startswith('/'):
             raise ValueError("Prefix must start with '/'")
 
+        quota = options.pop('quota', _UNSET)
+        if quota is _UNSET:
+            quota = options.pop('route_quota', _UNSET)
+        meter = options.pop('meter', _UNSET)
+        if meter is _UNSET:
+            meter = options.pop('quota_meter', _UNSET)
+        if quota is _UNSET and meter is not _UNSET:
+            quota = meter
+
         if isinstance(app, Bottle):
-            return self._mount_app(prefix, app, **options)
+            return self._mount_app(prefix, app, quota=quota, **options)
         else:
-            return self._mount_wsgi(prefix, app, **options)
+            return self._mount_wsgi(prefix, app, quota=quota, **options)
 
     def merge(self, routes):
         """ Merge the routes of another :class:`Bottle` application or a list of
@@ -780,6 +1344,14 @@ class Bottle:
             applied to all routes of this application. A plugin may be a simple
             decorator or an object that implements the :class:`Plugin` API.
         """
+        if isinstance(plugin, (RouteQuota, Meter)) or (
+                hasattr(plugin, 'estimate') and hasattr(plugin, 'complete')
+                and hasattr(plugin, 'consume')
+                and not hasattr(plugin, 'apply')):
+            quota = self._coerce_quota(plugin)
+            self.__dict__['quota'] = quota
+            self.__dict__['meter'] = quota.meter if isinstance(quota, RouteQuota) else plugin
+            return plugin
         if hasattr(plugin, 'setup'): plugin.setup(self)
         if not callable(plugin) and not hasattr(plugin, 'apply'):
             raise TypeError("Plugins must be callable or implement .apply()")
@@ -948,6 +1520,14 @@ class Bottle:
         request.bind(environ)
         response.bind()
         out = None
+        route = None
+
+        quota = self._quota_hint(environ)
+        record = None
+        if quota is not None:
+            record, created = self._bind_quota(environ, quota, self)
+            if created and not record.get('estimate_done'):
+                quota.estimate(record, environ)
 
         try:
             try:
@@ -956,6 +1536,30 @@ class Bottle:
                 environ['route.handle'] = route
                 environ['bottle.route'] = route
                 environ['route.url_args'] = args
+
+                route_quota = self._quota_for_route(route)
+                if route_quota is not None:
+                    if record is None:
+                        record, created = self._bind_quota(environ, route_quota, self)
+                        if not record.get('estimate_done'):
+                            route_quota.estimate(record, environ)
+                    elif record.get('quota') is not route_quota \
+                         and record.get('top_app') is self:
+                        old_quota = record.get('quota')
+                        top_app = record.get('top_app', self)
+                        depth = record.get('depth', 0)
+                        if hasattr(old_quota, 'discard'):
+                            old_quota.discard(record)
+                        record = route_quota.begin(environ, self)
+                        record['top_app'] = top_app
+                        record['depth'] = depth
+                        environ['bottle.quota.record'] = record
+                        environ['bottle.quota'] = route_quota
+                        environ['bottle.quota.quota'] = route_quota
+                        environ['route.quota'] = route_quota
+                        route_quota.estimate(record, environ)
+                    else:
+                        record['route_quota'] = route_quota
                 out = route.call(**args)
             except HTTPResponse as E:
                 out = E
@@ -978,6 +1582,11 @@ class Bottle:
             environ['bottle.exc_info'] = sys.exc_info()
             out = HTTPError(500, "Internal Server Error", E, stacktrace)
             out.apply(response)
+
+        if record is not None and route is not None \
+           and not route.config.get('mountpoint') \
+           and not record.get('complete_done'):
+            record['quota'].complete(record, route, out)
 
         return out
 
@@ -1061,20 +1670,34 @@ class Bottle:
         out = None
         try:
             out = self._cast(self._handle(environ))
+            record = environ.get('bottle.quota.record')
+            quota = record.get('quota') if record else None
+            meter_body = record is not None and quota is not None \
+                and environ.get('bottle.quota.mount_depth', 0) == 0
             # rfc2616 section 4.3
             if response._status_code in (100, 101, 204, 304) \
                or environ['REQUEST_METHOD'] == 'HEAD':
                 if hasattr(out, 'close'): out.close()
                 out = []
+                if meter_body:
+                    quota.finish(record)
             exc_info = environ.get('bottle.exc_info')
             if exc_info is not None:
                 del environ['bottle.exc_info']
             start_response(response._wsgi_status_line(), response.headerlist, exc_info)
+            if meter_body and out:
+                out = quota.stream(record, out)
+            elif meter_body:
+                quota.finish(record)
             return out
         except (KeyboardInterrupt, SystemExit, MemoryError):
             raise
         except Exception as E:
             _try_close(out)
+            record = environ.get('bottle.quota.record')
+            quota = record.get('quota') if record else None
+            if quota is not None and not record.get('closed'):
+                quota.finish(record, E)
             if not self.catchall: raise
             err = '<h1>Critical error while processing request: %s</h1>' \
                   % html_escape(environ.get('PATH_INFO', '/'))
@@ -1101,6 +1724,17 @@ class Bottle:
         default_app.pop()
 
     def __setattr__(self, name, value):
+        if name in ('quota', 'meter', 'route_quota', 'quota_meter'):
+            if name in ('quota', 'route_quota'):
+                wrapped = self._coerce_quota(value)
+                object.__setattr__(self, name, wrapped)
+                object.__setattr__(self, 'meter',
+                                   wrapped.meter if isinstance(wrapped, RouteQuota) else wrapped)
+            else:
+                object.__setattr__(self, name, value)
+                if name == 'meter' and self.__dict__.get('quota') is None:
+                    object.__setattr__(self, 'quota', self._coerce_quota(value))
+            return
         if name in self.__dict__:
             raise AttributeError("Attribute %s already defined. Plugin conflict?" % name)
         object.__setattr__(self, name, value)
@@ -1145,6 +1779,18 @@ class BaseRequest:
     def url_args(self):
         """ The arguments extracted from the URL. """
         raise RuntimeError('This request is not connected to a route.')
+
+    @DictProperty('environ', 'bottle.quota.record', read_only=True)
+    def quota(self):
+        """ The quota record for this request, if metering is enabled. """
+        raise RuntimeError('This request is not connected to a quota.')
+
+    quota_record = quota
+
+    @DictProperty('environ', 'bottle.quota', read_only=True)
+    def quota_ledger(self):
+        """ The shared :class:`RouteQuota` ledger for this request. """
+        raise RuntimeError('This request is not connected to a quota.')
 
     @property
     def path(self):

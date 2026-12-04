@@ -113,3 +113,39 @@ In fact, any :class:`Bottle` instance routing can be configured same way::
     app = Bottle()
     setup_routing(app)
 
+
+Route Quotas
+--------------------------------------------------------------------------------
+
+An application, a route, or a mount point may be associated with a
+:class:`RouteQuota`. The quota keeps one :class:`QuotaRecord` per actual
+request and delegates accounting to an injectable :class:`Meter`. The meter
+receives an estimate before routing, the callback result when the handler
+completes, and the size of each body chunk that is actually delivered to the
+WSGI server. A response body that is only partially consumed is therefore
+billed only for the delivered prefix.
+
+::
+
+    class BillingMeter(Meter):
+        def __init__(self):
+            self.total = 0
+
+        def estimate(self, environ):
+            return len(environ['PATH_INFO'])
+
+        def complete(self, route, out):
+            return None
+
+        def consume(self, amount, chunk=None):
+            self.total += amount
+
+    quota = RouteQuota(BillingMeter())
+    app = Bottle(quota=quota)
+    app.mount('/devices/v1/', child, quota=quota)
+
+Mounted Bottle applications inherit the quota of their mount parent unless
+`quota=`, `route_quota=`, `meter=` or `quota_meter=` is passed explicitly.
+Route decorators accept the same keywords to override the application quota
+for a single rule. Records are also available through `request.quota`.
+
