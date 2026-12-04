@@ -3,6 +3,10 @@ Version 1.10.0
 
 Unreleased
 
+-   Add explicit request/reply APIs with request identity, deadlines,
+    cancellation, late and unanswered reply states, and mixed sync/async
+    receiver support.
+
 
 Version 1.9.0
 -------------

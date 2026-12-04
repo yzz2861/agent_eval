@@ -334,6 +334,51 @@ event loop the following example can be used:
    await sig.send(_async_wrapper=wrapper)
 
 
+Request and reply
+-----------------
+
+Use :meth:`~Signal.request` when receivers must send an explicit answer back
+to the caller. Blinker creates a :class:`Request` with a unique identity and
+optional deadline, then passes it to each connected receiver as the
+``request`` argument. Receivers pass their connected callable as their reply
+identity.
+
+.. code-block:: python
+
+   sig = blinker.Signal()
+
+   def reviewer(sender, request):
+       request.reply(reviewer, "approved")
+
+   sig.connect(reviewer)
+   response = sig.request(timeout=5)
+   response.wait()
+
+   for reply in response.replies:
+       print(reply.receiver, reply.status, reply.value)
+
+The returned :class:`Response` snapshots the receivers at dispatch time. A
+receiver that is disconnected later remains part of that response, so an
+answer sent afterwards can still be attributed to it. Replies before the
+deadline are ``received``. At the deadline, pending receivers are
+``unanswered``; an answer that arrives afterwards changes that entry to
+``late``. Cancelling the request marks pending receivers as ``cancelled``;
+those terminal entries do not accept later replies.
+
+Use :meth:`~Signal.request_async` to schedule sync and async receivers
+concurrently. Sync receivers require the same kind of ``_sync_wrapper`` used
+by :meth:`~Signal.send_async`.
+
+.. code-block:: python
+
+   async def async_reviewer(sender, request):
+       request.reply(async_reviewer, "approved")
+
+   sig.connect(async_reviewer)
+   response = await sig.request_async(timeout=5)
+   await response.wait_async()
+
+
 Call receivers in order of registration
 ---------------------------------------
 
@@ -367,6 +412,21 @@ Basic Signals
     Symbol for "any sender".
 
 .. autoclass:: Signal
+   :members:
+
+Request and Reply Objects
++++++++++++++++++++++++++
+
+.. autoclass:: Request
+   :members:
+
+.. autoclass:: Response
+   :members:
+
+.. autoclass:: Reply
+   :members:
+
+.. autoclass:: ReplyStatus
    :members:
 
 Named Signals

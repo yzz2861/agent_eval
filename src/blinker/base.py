@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import collections.abc as c
 import sys
 import typing as t
@@ -12,6 +13,8 @@ from inspect import iscoroutinefunction
 from ._utilities import make_id
 from ._utilities import make_ref
 from ._utilities import Symbol
+from .request import make_response
+from .request import Response
 
 F = t.TypeVar("F", bound=c.Callable[..., t.Any])
 
@@ -302,6 +305,95 @@ class Signal:
 
         return results
 
+    def request(
+        self,
+        sender: t.Any | None = None,
+        /,
+        *,
+        timeout: float | None = None,
+        _async_wrapper: c.Callable[
+            [c.Callable[..., c.Coroutine[t.Any, t.Any, t.Any]]], c.Callable[..., t.Any]
+        ]
+        | None = None,
+        **kwargs: t.Any,
+    ) -> Response:
+        """Send an explicit request and return an object that tracks replies.
+
+        Receivers are called with the sender and a ``request`` keyword
+        argument. They reply by calling ``request.reply(receiver, value)``.
+        A snapshot of the current receivers is used, so disconnecting a
+        receiver after dispatch does not remove it from an in-flight response.
+
+        :param sender: Call receivers connected to this sender, in addition to
+            those connected to :data:`ANY`.
+        :param timeout: Seconds until receivers that have not replied are
+            considered unanswered. Replies after this point are marked late.
+        :param _async_wrapper: Will be called on any receivers that are async
+            coroutines to turn them into sync callables.
+        :param kwargs: Extra keyword arguments to pass to each receiver.
+        """
+        if self.is_muted:
+            return make_response(self, sender, [], timeout)
+
+        receivers = list(self.receivers_for(sender))
+        response = make_response(self, sender, receivers, timeout)
+
+        for receiver in receivers:
+            if iscoroutinefunction(receiver):
+                if _async_wrapper is None:
+                    raise RuntimeError("Cannot send to a coroutine function.")
+
+                _async_wrapper(receiver)(sender, request=response.request, **kwargs)
+            else:
+                receiver(sender, request=response.request, **kwargs)
+
+        return response
+
+    async def request_async(
+        self,
+        sender: t.Any | None = None,
+        /,
+        *,
+        timeout: float | None = None,
+        _sync_wrapper: c.Callable[
+            [c.Callable[..., t.Any]], c.Callable[..., c.Coroutine[t.Any, t.Any, t.Any]]
+        ]
+        | None = None,
+        **kwargs: t.Any,
+    ) -> Response:
+        """Asynchronously send an explicit request and track replies.
+
+        Sync and async receivers are scheduled concurrently. Each receiver can
+        reply immediately or retain the request and reply after awaiting other
+        work. Use :meth:`Response.wait_async` to await the request deadline or
+        all replies.
+        """
+        if self.is_muted:
+            return make_response(self, sender, [], timeout)
+
+        receivers = list(self.receivers_for(sender))
+        response = make_response(self, sender, receivers, timeout)
+
+        async def invoke(receiver: c.Callable[..., t.Any]) -> None:
+            if iscoroutinefunction(receiver):
+                await receiver(sender, request=response.request, **kwargs)
+            else:
+                if _sync_wrapper is None:
+                    raise RuntimeError("Cannot send to a non-coroutine function.")
+
+                await _sync_wrapper(receiver)(
+                    sender, request=response.request, **kwargs
+                )
+
+        response._tasks = [
+            asyncio.create_task(invoke(receiver)) for receiver in receivers
+        ]
+
+        for task in response._tasks:
+            task.add_done_callback(_consume_task_exception)
+
+        return response
+
     def has_receivers_for(self, sender: t.Any) -> bool:
         """Check if there is at least one receiver that will be called with the
         given ``sender``. A receiver connected to :data:`ANY` will always be
@@ -510,3 +602,11 @@ signal: _PNamespaceSignal = default_namespace.signal
 ``name``, creating it if required. Repeated calls with the same name return the
 same signal.
 """
+
+
+def _consume_task_exception(task: asyncio.Task[t.Any]) -> None:
+    if not task.cancelled():
+        try:
+            task.exception()
+        except asyncio.CancelledError:
+            pass
