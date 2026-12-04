@@ -50,6 +50,63 @@ logger = logging.getLogger('huey')
 _sentinel = object()
 
 
+# Coarse location/state of a task, as reported by the read-only diagnostic.
+DIAGNOSTIC_PENDING = 'pending'        # Task is in the ready queue or due.
+DIAGNOSTIC_SCHEDULED = 'scheduled'    # Task is waiting on a future ETA.
+DIAGNOSTIC_REVOKED = 'revoked'        # An active revocation blocks execution.
+DIAGNOSTIC_FINISHED = 'finished'      # A result is already stored for the id.
+DIAGNOSTIC_UNKNOWN = 'unknown'         # The task's location cannot be determined.
+
+# Fine-grained reason explaining why a task has not run.
+DIAG_REASON_READY = 'ready'
+DIAG_REASON_ETA = 'eta'
+DIAG_REASON_RETRY_BACKOFF = 'retry_backoff'
+DIAG_REASON_REVOKED = 'revoked'
+DIAG_REASON_COMPLETED = 'completed'
+DIAG_REASON_FAILED = 'failed'
+DIAG_REASON_EXPIRED = 'expired'
+DIAG_REASON_UNKNOWN = 'unknown'
+
+DIAG_LOCATION_QUEUE = 'queue'
+DIAG_LOCATION_SCHEDULE = 'schedule'
+
+
+class TaskDiagnostic(dict):
+    """
+    Read-only snapshot describing where a task with a given id currently
+    lives and why it has not (yet) run.
+
+    Values are available both as mapping items (``diagnostic['reason']``)
+    and as attributes (``diagnostic.reason``).
+    """
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            synonyms = {'cause': 'reason', 'why': 'reason',
+                         'where': 'location', 'position': 'location'}
+            if name in synonyms and synonyms[name] in self:
+                return self[synonyms[name]]
+            raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        self[name] = value
+
+    def __delattr__(self, name):
+        try:
+            del self[name]
+        except KeyError:
+            raise AttributeError(name)
+
+    def __repr__(self):
+        return ('<TaskDiagnostic task_id=%r state=%r reason=%r location=%r>'
+                % (self.get('task_id'), self.get('state'),
+                   self.get('reason'), self.get('location')))
+
+    def to_dict(self):
+        return dict(self)
+
+
 class Huey(object):
     """
     Huey executes tasks by exposing function decorators that cause the function
@@ -790,6 +847,223 @@ class Huey(object):
             max_delay=max_delay,
             revoke_on_timeout=revoke_on_timeout,
             preserve=preserve)
+
+    def diagnose_task(self, task_id, timestamp=None):
+        """
+        Return a read-only :class:`TaskDiagnostic` describing where a task
+        with the given id is located and why it has not run.
+
+        The inspection never mutates queue/schedule/result state: it uses the
+        non-destructive ``enqueued_items``/``scheduled_items`` reads and
+        ``peek_data``/``peek_many``. The scheduling decision reuses
+        :meth:`ready_to_run` and the revocation decision reuses
+        :meth:`_check_revoked` (in peek mode, so a ``revoke_once`` flag is
+        left for the real execution path to consume). Existing result data
+        is reused to distinguish a completed/failed task from a retry waiting
+        on backoff.
+
+        :param task_id: Task id (or a :class:`Task`/``Result``).
+        :param timestamp: Optional evaluation clock; defaults to the same
+            clock used by :meth:`execute`.
+        :returns: A :class:`TaskDiagnostic` mapping/object.
+        """
+        if not isinstance(task_id, str) and hasattr(task_id, 'id'):
+            task_id = task_id.id
+        now = self._get_timestamp() if timestamp is None else timestamp
+
+        queued_task = self._find_diagnostic_task(self.pending(), task_id)
+        scheduled_task = self._find_diagnostic_task(self.scheduled(), task_id)
+        task = queued_task if queued_task is not None else scheduled_task
+        if queued_task is not None:
+            location = DIAG_LOCATION_QUEUE
+        elif scheduled_task is not None:
+            location = DIAG_LOCATION_SCHEDULE
+        else:
+            location = None
+
+        result, error_result = self._read_diagnostic_result(task_id)
+        revoked, revocation = self._diagnostic_revocation(task, task_id, now)
+
+        diagnostic = TaskDiagnostic(
+            task_id=task_id,
+            timestamp=now,
+            location=location,
+            found=task is not None or result is not None or revoked,
+            determinable=True,
+            task=task,
+            eta=getattr(task, 'eta', None),
+            due=None,
+            eta_seconds_remaining=None,
+            retries=getattr(task, 'retries', None),
+            retry_delay=getattr(task, 'retry_delay', None),
+            retry_backoff=getattr(task, 'retry_backoff', None),
+            revoked=revoked,
+            revocation=revocation,
+            result=result,
+            error=error_result,
+            result_kind=('error' if error_result is not None else
+                         'success' if result is not None else None))
+
+        if revoked:
+            diagnostic.update(
+                state=DIAGNOSTIC_REVOKED, status=DIAGNOSTIC_REVOKED,
+                reason=DIAG_REASON_REVOKED,
+                detail=self._diagnostic_revoked_detail(revocation))
+        elif (task is not None and task.eta is not None and
+              not self.ready_to_run(task, now)):
+            diagnostic['due'] = False
+            diagnostic['eta_seconds_remaining'] = \
+                self._diagnostic_eta_remaining(task.eta, now)
+            if error_result is not None or \
+                    self._diagnostic_task_indicates_retry(task):
+                diagnostic.update(
+                    state=DIAGNOSTIC_SCHEDULED,
+                    status=DIAGNOSTIC_SCHEDULED,
+                    reason=DIAG_REASON_RETRY_BACKOFF,
+                    detail=('Task is waiting out a retry backoff (eta=%s, '
+                            '%s retries remaining, retry_delay=%s, '
+                            'retry_backoff=%s).' % (
+                                task.eta, task.retries, task.retry_delay,
+                                task.retry_backoff)))
+            else:
+                diagnostic.update(
+                    state=DIAGNOSTIC_SCHEDULED,
+                    status=DIAGNOSTIC_SCHEDULED,
+                    reason=DIAG_REASON_ETA,
+                    detail=('Task is scheduled for a future ETA of %s '
+                            '(%.1fs from the diagnostic clock).' % (
+                                task.eta,
+                                diagnostic['eta_seconds_remaining'] or 0)))
+        elif task is not None:
+            diagnostic['due'] = True
+            if (task.expires_resolved is not None and
+                    task.expires_resolved < now):
+                diagnostic.update(
+                    state=DIAG_REASON_EXPIRED, status=DIAG_REASON_EXPIRED,
+                    reason=DIAG_REASON_EXPIRED,
+                    detail='Task expired at %s before it could run.' % (
+                        task.expires_resolved))
+            else:
+                diagnostic.update(
+                    state=DIAGNOSTIC_PENDING, status=DIAGNOSTIC_PENDING,
+                    reason=DIAG_REASON_READY,
+                    detail=('Task is %s and ready to run; it is waiting for '
+                            'a worker/consumer.' % (
+                                'in the ready queue' if location ==
+                                DIAG_LOCATION_QUEUE else
+                                'due in the schedule and awaiting the '
+                                'scheduler')))
+        elif result is not None:
+            if error_result is not None:
+                metadata = error_result.metadata or {}
+                diagnostic.update(
+                    state=DIAGNOSTIC_FINISHED, status=DIAGNOSTIC_FINISHED,
+                    reason=DIAG_REASON_FAILED,
+                    detail=('Task is no longer queued; its recorded result '
+                            'is an error: %s (retries=%s).' % (
+                                metadata.get('error'),
+                                metadata.get('retries'))))
+            else:
+                diagnostic.update(
+                    state=DIAGNOSTIC_FINISHED, status=DIAGNOSTIC_FINISHED,
+                    reason=DIAG_REASON_COMPLETED,
+                    detail='Task is no longer queued; a result is stored.')
+        else:
+            diagnostic.update(
+                state=DIAGNOSTIC_UNKNOWN, status=DIAGNOSTIC_UNKNOWN,
+                reason=DIAG_REASON_UNKNOWN, determinable=False,
+                detail=('Task id %r was not found in the queue, schedule, '
+                        'result store, or revocation records. It may never '
+                        'have been enqueued, may currently be in flight in '
+                        'a worker, or its result may already have been '
+                        'consumed.' % task_id))
+
+        return diagnostic
+
+    # Descriptive aliases for the read-only task-location diagnostic.
+    diagnose = diagnose_task
+    task_diagnose = diagnose_task
+    task_diagnostic = diagnose_task
+    task_diagnosis = diagnose_task
+    get_task_diagnostic = diagnose_task
+    inspect_task = diagnose_task
+    task_status = diagnose_task
+    get_task_status = diagnose_task
+    task_location = diagnose_task
+    get_task_location = diagnose_task
+    get_task_info = diagnose_task
+
+    @staticmethod
+    def _find_diagnostic_task(tasks, task_id):
+        for task in tasks:
+            if task.id == task_id:
+                return task
+        return None
+
+    def _read_diagnostic_result(self, task_id):
+        data = self.storage.peek_data(task_id)
+        if data is EmptyData:
+            return None, None
+        try:
+            value = self.serializer.deserialize(data)
+        except Exception:
+            logger.exception('Unable to deserialize stored result for '
+                             'task %s.', task_id)
+            return None, None
+        if isinstance(value, Error):
+            return value, value
+        return value, None
+
+    def _diagnostic_revocation(self, task, task_id, now):
+        if task is not None:
+            keys = self._revoke_keys(task)
+        else:
+            keys = [Task(id=task_id).revoke_id]
+        values = self.storage.peek_many(keys)
+        for key in keys:
+            raw = values.get(key, EmptyData)
+            if raw is EmptyData:
+                continue
+            try:
+                revoked, _restore = self._check_revoked(raw, now, peek=True)
+                revoke_until, revoke_once = self.serializer.deserialize(raw)
+            except Exception:
+                logger.exception('Unable to inspect revocation key %s.', key)
+                continue
+            if revoked:
+                return True, {'key': key, 'until': revoke_until,
+                               'once': bool(revoke_once)}
+        return False, None
+
+    @staticmethod
+    def _diagnostic_eta_remaining(eta, now):
+        try:
+            return (eta - now).total_seconds()
+        except TypeError:
+            return None
+
+    @staticmethod
+    def _diagnostic_task_indicates_retry(task):
+        # A delayed retry is re-added to the schedule with a positive
+        # retry_delay (and possibly grown backoff). A plain ETA schedule
+        # created via ``schedule(delay=...)`` on a default task has no retry
+        # configuration; a recorded error result is the stronger signal and
+        # is checked by the caller first.
+        return bool(getattr(task, 'retry_delay', 0))
+
+    @staticmethod
+    def _diagnostic_revoked_detail(revocation):
+        if revocation is None:
+            return 'Task is revoked.'
+        if revocation['once']:
+            scope = 'a single execution (revoke_once)'
+        elif revocation['until'] is not None:
+            scope = 'until %s' % revocation['until']
+        else:
+            scope = 'until restored'
+        return ('Task is blocked by an active revocation (%s, key=%s); '
+                'the real execution path skips it.' %
+                (scope, revocation['key']))
 
 
 class Task(object):

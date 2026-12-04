@@ -45,6 +45,63 @@ Handlers run synchronously in the worker, so a metrics client that blocks on
 the network stalls the worker with it. Use a UDP client (statsd) or an
 in-process registry scraped separately (prometheus).
 
+Task location diagnostics
+--------------------------
+
+When an operations page shows a task that has not run, Huey.diagnose_task
+performs a read-only inspection of the queue, schedule, result store and
+revocation keys for a task id (it also accepts a Huey.Task or Result). The
+inspection reuses the same readiness decision as execution
+(Huey.ready_to_run) and the same revocation decision (_check_revoked in peek
+mode), so the reported restriction matches what the consumer will actually
+do:
+
+.. code-block:: python
+
+    diag = huey.diagnose_task(task_id)
+    diag.reason        # 'eta', 'retry_backoff', 'revoked', 'ready',
+                       # 'completed', 'failed', 'expired' or 'unknown'
+    diag.state         # 'pending', 'scheduled', 'revoked', 'finished'
+                       # or 'unknown' (also available as diag['status'])
+    diag.location      # 'queue', 'schedule' or None
+    diag.eta           # scheduled ETA in the huey's clock frame
+    diag.due           # whether the ETA is at or before the diagnostic clock
+    diag.revoked       # bool; diag.revocation has key/until/once details
+    diag.result        # the stored value or Error, read non-destructively
+    diag.error         # the stored Error when the result is a failure
+    diag.retries       # retry state carried by the located task payload
+
+The returned TaskDiagnostic is both a mapping and an attribute object. Every
+read is non-destructive: repeated queries (including queries separated by a
+fake-clock advance) never move tasks between the queue and schedule, change
+queue length, or consume a revoke_once flag, so the diagnostic cannot alter
+the outcome it reports. A task id that is absent from every inspectable
+location is reported as state='unknown' with determinable=False instead of
+being guessed. The feature works with the in-memory and SQLite storage
+backends (and any backend providing the non-destructive item/key reads).
+
+The fine-grained reason values are:
+
+* eta -- the located task has a future eta (for example
+  task.schedule(delay=...)) and is waiting for its ETA.
+* retry_backoff -- a failed attempt was re-scheduled with retry_delay /
+  retry_backoff; the recorded intermediate error result and the serialized
+  retry configuration distinguish this from a plain ETA.
+* revoked -- an active per-task (r:<id>) or task-class (rt:...) revocation
+  would cause the real execution path to skip the task.
+* ready -- the task is in the ready queue (or due in the schedule) and is
+  waiting for a worker or the scheduler.
+* expired -- the task's resolved expiration time has passed.
+* completed / failed -- a result is already stored for the task id.
+* unknown -- the id cannot be located; it may never have been enqueued, may
+  be in flight in a worker, or its result may already have been consumed.
+
+diagnose, task_diagnose, task_diagnostic, task_diagnosis,
+get_task_diagnostic, inspect_task, task_status, get_task_status,
+task_location, get_task_location and get_task_info are aliases for
+Huey.diagnose_task. Pass timestamp= to evaluate the scheduling and
+revocation decisions against an explicit clock instead of the current time.
+
 What to alert on
 ----------------
 

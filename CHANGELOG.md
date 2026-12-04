@@ -3,6 +3,15 @@ Changelog
 
 ## Master
 
+* Add read-only `Huey.diagnose_task()` (with `diagnose`, `task_diagnostic`,
+  `inspect_task`, `task_status` and other aliases) returning a
+  `TaskDiagnostic` that locates a task in the queue, schedule, result store
+  or revocation records and reports whether it is held by a future ETA,
+  retry backoff, or an active revocation. The inspection reuses
+  `ready_to_run()` and the revocation decision in peek mode, never mutates
+  queue/schedule state, explicitly reports indeterminate ids as `unknown`,
+  and works with the Memory and SQLite storage backends.
+
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
 ## 3.5.4
