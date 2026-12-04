@@ -17,6 +17,7 @@ __all__ = (
     'MEDIA_JSON',
     'MEDIA_MSGPACK',
     'MEDIA_MULTIPART',
+    'MEDIA_NDJSON',
     'MEDIA_PNG',
     'MEDIA_TEXT',
     'MEDIA_URLENCODED',
@@ -124,6 +125,10 @@ MEDIA_MSGPACK = 'application/msgpack'
 MEDIA_PARQUET = 'application/vnd.apache.parquet'
 
 MEDIA_MULTIPART = 'multipart/form-data'
+
+# NDJSON (newline-delimited JSON) has not been registered with IANA;
+#   'application/x-ndjson' is the de facto standard media type.
+MEDIA_NDJSON = 'application/x-ndjson'
 
 MEDIA_URLENCODED = 'application/x-www-form-urlencoded'
 

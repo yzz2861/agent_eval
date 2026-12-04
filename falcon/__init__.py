@@ -59,6 +59,7 @@ __all__ = (
     'MEDIA_JSON',
     'MEDIA_MSGPACK',
     'MEDIA_MULTIPART',
+    'MEDIA_NDJSON',
     'MEDIA_PARQUET',
     'MEDIA_PNG',
     'MEDIA_TEXT',
@@ -346,6 +347,7 @@ from falcon.constants import MEDIA_JS
 from falcon.constants import MEDIA_JSON
 from falcon.constants import MEDIA_MSGPACK
 from falcon.constants import MEDIA_MULTIPART
+from falcon.constants import MEDIA_NDJSON
 from falcon.constants import MEDIA_PARQUET
 from falcon.constants import MEDIA_PNG
 from falcon.constants import MEDIA_TEXT

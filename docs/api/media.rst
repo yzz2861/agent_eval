@@ -244,6 +244,15 @@ Supported Handler Types
 .. autoclass:: falcon.media.MultipartFormHandler
     :no-members:
 
+.. autoclass:: falcon.media.NDJSONHandler
+    :no-members:
+
+.. autoclass:: falcon.media.NDJSONMedia
+    :no-members:
+
+.. autoclass:: falcon.media.NDJSONLineError
+    :no-members:
+
 .. autoclass:: falcon.media.URLEncodedFormHandler
     :no-members:
 
@@ -296,6 +305,7 @@ common media type strings, including the following:
     falcon.MEDIA_JSON
     falcon.MEDIA_MSGPACK
     falcon.MEDIA_MULTIPART
+    falcon.MEDIA_NDJSON
     falcon.MEDIA_URLENCODED
     falcon.MEDIA_CSV
     falcon.MEDIA_PARQUET
