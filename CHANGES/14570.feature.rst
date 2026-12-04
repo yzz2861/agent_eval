@@ -1,0 +1,6 @@
+Added a route opt-in preparation window for HTTP/1.1 pipelined requests. Safe,
+body-less GET-like requests on routes registered with ``pipelining=True`` may run
+their handlers before an earlier response finishes, while responses are still
+written in request order; body-bearing, upgrade, or non-opted-in requests form a
+boundary, and prepared responses that are discarded when an earlier response
+closes the connection release their unused body iterators -- by :user:`bdraco`.

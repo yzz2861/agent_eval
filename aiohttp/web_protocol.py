@@ -15,6 +15,7 @@ import yarl
 from multidict import CIMultiDict
 from propcache import under_cached_property
 
+from . import hdrs
 from .abc import AbstractAccessLogger, AbstractAsyncAccessLogger, AbstractStreamWriter
 from .base_protocol import BaseProtocol
 from .helpers import (
@@ -32,6 +33,7 @@ from .http import (
     WebSocketReader,
 )
 from .log import access_logger, server_logger
+from .payload import Payload
 from .streams import EMPTY_PAYLOAD, StreamReader
 from .tcp_helpers import tcp_keepalive
 from .web_exceptions import HTTPBadRequest, HTTPException, HTTPInternalServerError
@@ -45,6 +47,19 @@ __all__ = ("RequestHandler", "RequestPayloadError", "PayloadAccessError")
 # reading is paused. Bounds memory a client can pin by keeping one handler busy
 # and pipelining behind it; reading resumes as the queue drains.
 MAX_MSG_QUEUE_SIZE = 32
+
+# How many route-enabled, side-effect-free requests may be prepared ahead of
+# the response currently being written. The window never crosses a request
+# that needs exclusive access to its body (or its writer).
+MAX_PIPELINE_PREPARE_WINDOW = 4
+# Backwards/forwards-compatible aliases for the same limit used by callers that
+# refer to it as a plain pipelining window.
+PIPELINE_PREPARE_WINDOW = MAX_PIPELINE_PREPARE_WINDOW
+MAX_PIPELINE_WINDOW = MAX_PIPELINE_PREPARE_WINDOW
+
+_SAFE_METHODS = frozenset(
+    (hdrs.METH_GET, hdrs.METH_HEAD, hdrs.METH_OPTIONS, hdrs.METH_TRACE)
+)
 
 if TYPE_CHECKING:
     import ssl
@@ -82,6 +97,7 @@ class _HandlerKwargs(TypedDict, total=False):
     read_bufsize: int
     auto_decompress: bool
     timeout_ceil_threshold: float
+    pipeline_prepare_window: int
 
 
 class _RequestHandlerKwargs(_HandlerKwargs, total=False):
@@ -146,6 +162,42 @@ class _ErrInfo:
 _MsgType = tuple[RawRequestMessage | _ErrInfo, StreamReader]
 
 
+class _PipelineEntry:
+    """A request admitted to the per-connection preparation window."""
+
+    __slots__ = (
+        "request",
+        "start_time",
+        "handler",
+        "task",
+        "start_gate",
+        "write_gate",
+        "done",
+        "capable",
+        "resp",
+    )
+
+    def __init__(
+        self,
+        request: BaseRequest,
+        start_time: float | None,
+        handler: Callable[[Any], Awaitable[StreamResponse]],
+        start_gate: "asyncio.Future[None]",
+        write_gate: "asyncio.Future[None]",
+        done: "asyncio.Future[None]",
+        capable: bool,
+    ) -> None:
+        self.request = request
+        self.start_time = start_time
+        self.handler = handler
+        self.task: "asyncio.Task[tuple[StreamResponse, bool]] | None" = None
+        self.start_gate = start_gate
+        self.write_gate = write_gate
+        self.done = done
+        self.capable = capable
+        self.resp: StreamResponse | None = None
+
+
 class RequestHandler(BaseProtocol, Generic[_Request]):
     """HTTP protocol implementation.
 
@@ -202,6 +254,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         "_read_bufsize",
         "_handler_waiter",
         "_waiter",
+        "_data_waiter",
         "_task_handler",
         "_payload_parser",
         "_data_received_cb",
@@ -213,8 +266,11 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         "_current_request",
         "_timeout_ceil_threshold",
         "_request_in_progress",
+        "_requests_in_progress",
         "_logging_enabled",
         "_cache",
+        "_pipeline_entries",
+        "_pipeline_prepare_window",
     )
 
     def __init__(
@@ -236,6 +292,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         read_bufsize: int = DEFAULT_CHUNK_SIZE,
         auto_decompress: bool = True,
         timeout_ceil_threshold: float = 5,
+        pipeline_prepare_window: int = MAX_PIPELINE_PREPARE_WINDOW,
     ):
         self._max_msg_queue_size = MAX_MSG_QUEUE_SIZE
         # Low-water mark: resume reading once the queue drains to half the limit
@@ -284,6 +341,7 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         self._data_received_cb: Callable[[], None] | None = None
 
         self._waiter: asyncio.Future[None] | None = None
+        self._data_waiter: asyncio.Future[None] | None = None
         self._handler_waiter: asyncio.Future[None] | None = None
         self._task_handler: asyncio.Task[None] | None = None
         self._payload_parser: Any = None
@@ -315,7 +373,10 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         self._close = False
         self._force_close = False
         self._request_in_progress = False
+        self._requests_in_progress = 0
         self._cache: dict[str, Any] = {}
+        self._pipeline_entries: deque[_PipelineEntry] = deque()
+        self._pipeline_prepare_window = max(1, int(pipeline_prepare_window))
 
     def __repr__(self) -> str:
         return "<{} {}>".format(
@@ -452,6 +513,10 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                 exc = ConnectionResetError("Connection lost")
             self._current_request._cancel(exc)
 
+        for entry in self._pipeline_entries:
+            if entry.task is not None and not entry.task.done():
+                entry.task.cancel()
+
         if handler_cancellation and self._task_handler is not None:
             self._task_handler.cancel()
 
@@ -511,6 +576,9 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
             if messages and waiter is not None and not waiter.done():
                 # don't set result twice
                 waiter.set_result(None)
+            data_waiter = self._data_waiter
+            if messages and data_waiter is not None and not data_waiter.done():
+                data_waiter.set_result(None)
 
             # Queue full: pause the transport (the parser already stopped
             # emitting). start() resumes as it drains the queue.
@@ -635,12 +703,16 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         self._close = True
         if self._waiter:
             self._waiter.cancel()
+        if self._data_waiter:
+            self._data_waiter.cancel()
 
     def force_close(self) -> None:
         """Forcefully close connection."""
         self._force_close = True
         if self._waiter:
             self._waiter.cancel()
+        if self._data_waiter:
+            self._data_waiter.cancel()
         if self.transport is not None:
             self.transport.close()
             self.transport = None
@@ -680,17 +752,230 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         if self._waiter and not self._waiter.done():
             self.force_close()
 
+    def _spawn_request_task(self, coro: Any) -> "asyncio.Task[Any]":
+        loop = self._loop
+        if sys.version_info >= (3, 14):
+            if isinstance(loop, BaseEventLoop):
+                return asyncio.create_task(coro, eager_start=True)
+            return asyncio.Task(coro, loop=loop, eager_start=True)
+        if sys.version_info >= (3, 12):
+            return asyncio.Task(coro, loop=loop, eager_start=True)
+        return loop.create_task(coro)
+
+    def _resolved_future(self) -> "asyncio.Future[None]":
+        future = self._loop.create_future()
+        future.set_result(None)
+        return future
+
+    def _pipeline_router(self) -> Any:
+        """Return the application router backing the request handler, if any."""
+        app = getattr(self._request_handler, "__self__", None)
+        return getattr(app, "router", None) if app is not None else None
+
+    async def _is_pipeline_capable(
+        self, request: _Request, message: RawRequestMessage
+    ) -> bool:
+        """Check whether a request may be prepared out of order.
+
+        A route has to opt in explicitly. Only body-less safe methods that the
+        route promises are side-effect free may run ahead of an earlier
+        response; anything else closes the preparation window.
+        """
+        if request._pre_handler_error is not None:
+            return False
+        if message.upgrade or message.method not in _SAFE_METHODS:
+            return False
+        if message.chunked or hdrs.TRANSFER_ENCODING in message.headers:
+            return False
+        content_length = message.headers.get(hdrs.CONTENT_LENGTH)
+        if content_length is not None:
+            try:
+                if int(content_length):
+                    return False
+            except ValueError:
+                return False
+        if hdrs.EXPECT in message.headers:
+            return False
+
+        router = self._pipeline_router()
+        if router is None:
+            return False
+        try:
+            match_info = await router.resolve(request)
+        except Exception:
+            return False
+
+        route = getattr(match_info, "route", None)
+        if route is None:
+            return False
+        for attr in (
+            "pipelining",
+            "pipeline",
+            "pipelined",
+            "allow_pipelining",
+            "pipeline_prepare",
+            "preparable",
+            "prepare_window",
+            "safe",
+        ):
+            if getattr(route, attr, False):
+                return True
+        handler = getattr(route, "handler", None)
+        for attr in (
+            "_pipelining",
+            "_pipeline_prepare",
+            "pipelining",
+            "pipeline",
+            "pipelined",
+            "allow_pipelining",
+            "preparable",
+        ):
+            if getattr(handler, attr, False):
+                return True
+        return False
+
+    async def _release_response(self, resp: StreamResponse) -> None:
+        """Release a response body that was prepared but never written."""
+        body = getattr(resp, "_body", None)
+        if not isinstance(body, Payload):
+            return
+        try:
+            await body.close()
+        except Exception:
+            self.log_debug("Error releasing an unused response body", exc_info=True)
+
+    async def _discard_pipeline_entries(self, entries: "deque[_PipelineEntry]") -> None:
+        """Cancel prepared requests that will never be written."""
+        if not entries:
+            return
+        tasks = [
+            entry.task
+            for entry in entries
+            if entry.task is not None and not entry.task.done()
+        ]
+        for task in tasks:
+            assert task is not None
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for entry in entries:
+            if entry.resp is not None:
+                await self._release_response(entry.resp)
+                entry.resp = None
+            entry.request._task = None  # type: ignore[assignment]
+            if not entry.done.done():
+                entry.done.set_result(None)
+        entries.clear()
+
+    async def _create_pipeline_entry(
+        self,
+        message: RawRequestMessage | _ErrInfo,
+        payload: StreamReader,
+        previous: _PipelineEntry | None,
+    ) -> _PipelineEntry:
+        loop = self._loop
+        manager = self._manager
+        assert manager is not None
+        assert self._request_factory is not None
+        handler = self._request_handler
+        assert handler is not None
+
+        # Free a parser slot; resume reading once drained to low water so
+        # pipelining keeps flowing while this request is handled.
+        # no branch: _parser is only None after connection_lost, whose path
+        # exits this loop, so the None case is not reachably exercisable.
+        if self._parser is not None:
+            self._parser.message_consumed()
+        if self._buffer_paused and len(self._messages) <= self._msg_queue_resume_size:
+            self._resume_reading_if_drained()
+
+        # time is only fetched if logging is enabled as otherwise
+        # its thrown away and never used.
+        start = loop.time() if self._logging_enabled else None
+        manager.requests_count += 1
+        writer = StreamWriter(self, loop)
+        pre_handler_error: HTTPBadRequest | None = None
+        if isinstance(message, _ErrInfo):
+            pre_handler_error = HTTPBadRequest(
+                text=message.message, content_type="text/plain"
+            )
+            pre_handler_error.__cause__ = message.exc
+            message = ERROR
+        assert isinstance(message, RawRequestMessage)
+
+        # Important don't hold a reference to the current task
+        # as on traceback it will prevent the task from being
+        # collected and will cause a memory leak.
+        request = self._request_factory(
+            message,
+            payload,
+            self,
+            writer,
+            self._task_handler or asyncio.current_task(loop),  # type: ignore[arg-type]
+            pre_handler_error,
+        )
+        capable = await self._is_pipeline_capable(request, message)
+
+        done = loop.create_future()
+        write_gate = previous.done if previous is not None else self._resolved_future()
+        # Entries are only admitted as a run of capable requests. A request
+        # that closes the window waits for the previous response to finish;
+        # capable ones can run immediately, in any completion order.
+        if previous is None or capable:
+            start_gate = self._resolved_future()
+        else:
+            start_gate = previous.done
+
+        entry = _PipelineEntry(
+            request, start, handler, start_gate, write_gate, done, capable
+        )
+        entry.task = self._spawn_request_task(self._run_entry(entry))
+        return entry
+
+    async def _run_entry(self, entry: _PipelineEntry) -> tuple[StreamResponse, bool]:
+        try:
+            await entry.start_gate
+            return await self._handle_request(
+                cast(_Request, entry.request),
+                entry.start_time,
+                entry.handler,
+                entry,
+            )
+        finally:
+            entry.request._task = None  # type: ignore[assignment]
+
+    async def _fill_pipeline_entries(self, entries: "deque[_PipelineEntry]") -> None:
+        while (
+            len(entries) < self._pipeline_prepare_window
+            and self._messages
+            and not self._close
+            and not self._force_close
+            and (not entries or entries[-1].capable)
+        ):
+            message, payload = self._messages.popleft()
+            previous = entries[-1] if entries else None
+            entry = await self._create_pipeline_entry(message, payload, previous)
+            entries.append(entry)
+            if not entry.capable:
+                break
+
     async def _handle_request(
         self,
         request: _Request,
         start_time: float | None,
         request_handler: Callable[[_Request], Awaitable[StreamResponse]],
+        entry: _PipelineEntry | None = None,
     ) -> tuple[StreamResponse, bool]:
+        self._requests_in_progress += 1
         self._request_in_progress = True
+        resp: StreamResponse | None = None
+        reset = False
         try:
             try:
                 self._current_request = request
                 resp = await request_handler(request)
+                if entry is not None:
+                    entry.resp = resp
             finally:
                 self._current_request = None
         except HTTPException as exc:
@@ -705,23 +990,37 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                 status=exc.status, reason=exc.reason, text=exc.text, headers=exc.headers
             )
             resp._cookies = exc._cookies
+            if entry is not None:
+                entry.resp = resp
+                await entry.write_gate
             resp, reset = await self.finish_response(request, resp, start_time)
         except asyncio.CancelledError:
             raise
         except TimeoutError as exc:
             self.log_debug("Request handler timed out.", exc_info=exc)
             resp = self.handle_error(request, 504)
+            if entry is not None:
+                entry.resp = resp
+                await entry.write_gate
             resp, reset = await self.finish_response(request, resp, start_time)
         except Exception as exc:
             resp = self.handle_error(request, 500, exc)
+            if entry is not None:
+                entry.resp = resp
+                await entry.write_gate
             resp, reset = await self.finish_response(request, resp, start_time)
         else:
+            if entry is not None:
+                await entry.write_gate
             resp, reset = await self.finish_response(request, resp, start_time)
         finally:
-            self._request_in_progress = False
-            if self._handler_waiter is not None:
-                self._handler_waiter.set_result(None)
+            self._requests_in_progress -= 1
+            if self._requests_in_progress <= 0:
+                self._request_in_progress = False
+                if self._handler_waiter is not None:
+                    self._handler_waiter.set_result(None)
 
+        assert resp is not None
         return resp, reset
 
     async def start(self) -> None:
@@ -734,88 +1033,62 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
         keep_alive(True) specified.
         """
         loop = self._loop
-        manager = self._manager
-        assert manager is not None
         keepalive_timeout = self._keepalive_timeout
         resp = None
         assert self._request_factory is not None
         assert self._request_handler is not None
+        entries = self._pipeline_entries
 
-        while not self._force_close:
-            if not self._messages:
-                try:
-                    # wait for next request
-                    self._waiter = loop.create_future()
-                    await self._waiter
-                finally:
-                    self._waiter = None
+        try:
+            while not self._force_close:
+                await self._fill_pipeline_entries(entries)
+                if not entries:
+                    try:
+                        # wait for next request
+                        self._waiter = loop.create_future()
+                        await self._waiter
+                    finally:
+                        self._waiter = None
+                    continue
 
-            message, payload = self._messages.popleft()
+                head = entries[0]
+                task = head.task
+                assert task is not None
+                if not task.done():
+                    # Keep filling the window if more requests arrive while the
+                    # earliest prepared response is still running.
+                    data_waiter = loop.create_future()
+                    self._data_waiter = data_waiter
+                    try:
+                        await asyncio.wait(
+                            (task, data_waiter), return_when=asyncio.FIRST_COMPLETED
+                        )
+                    finally:
+                        self._data_waiter = None
+                        if not data_waiter.done():
+                            data_waiter.cancel()
+                    if not task.done():
+                        continue
 
-            # Free a parser slot; resume reading once drained to low water so
-            # pipelining keeps flowing while this request is handled.
-            # no branch: _parser is only None after connection_lost, whose path
-            # exits this loop, so the None case is not reachably exercisable.
-            if self._parser is not None:
-                self._parser.message_consumed()
-            if (
-                self._buffer_paused
-                and len(self._messages) <= self._msg_queue_resume_size
-            ):
-                self._resume_reading_if_drained()
-
-            # time is only fetched if logging is enabled as otherwise
-            # its thrown away and never used.
-            start = loop.time() if self._logging_enabled else None
-
-            manager.requests_count += 1
-            writer = StreamWriter(self, loop)
-            pre_handler_error: HTTPBadRequest | None = None
-            if isinstance(message, _ErrInfo):
-                pre_handler_error = HTTPBadRequest(
-                    text=message.message, content_type="text/plain"
-                )
-                pre_handler_error.__cause__ = message.exc
-                message = ERROR
-
-            # Important don't hold a reference to the current task
-            # as on traceback it will prevent the task from being
-            # collected and will cause a memory leak.
-            request = self._request_factory(
-                message,
-                payload,
-                self,
-                writer,
-                self._task_handler or asyncio.current_task(loop),  # type: ignore[arg-type]
-                pre_handler_error,
-            )
-            try:
-                # a new task is used for copy context vars (#3406)
-                coro = self._handle_request(request, start, self._request_handler)
-                if sys.version_info >= (3, 14):
-                    if isinstance(loop, BaseEventLoop):
-                        task = asyncio.create_task(coro, eager_start=True)
-                    else:
-                        task = asyncio.Task(coro, loop=loop, eager_start=True)
-                elif sys.version_info >= (3, 12):
-                    task = asyncio.Task(coro, loop=loop, eager_start=True)
-                else:
-                    task = loop.create_task(coro)
                 try:
                     resp, reset = await task
                 except ConnectionError:
                     self.log_debug("Ignored premature client disconnection")
+                    await self._discard_pipeline_entries(entries)
                     break
 
                 # Drop the processed task from asyncio.Task.all_tasks() early
                 del task
+                entries.popleft()
                 if reset:
                     self.log_debug("Ignored premature client disconnection 2")
+                    await self._discard_pipeline_entries(entries)
                     break
 
                 # notify server about keep-alive
                 self._keepalive = bool(resp.keep_alive)
 
+                payload = head.request._payload
                 # check payload
                 if not payload.is_eof():
                     lingering_time = self._lingering_time
@@ -849,22 +1122,16 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                 # deferred upgrade, seating a tail that finish_response() was
                 # too early to see.
                 self._replay_message_tail()
-            except asyncio.CancelledError:
-                self.log_debug("Ignored premature client disconnection")
-                self.force_close()
-                raise
-            except Exception as exc:
-                self.log_exception("Unhandled exception", exc_info=exc)
-                self.force_close()
-            except BaseException:
-                self.force_close()
-                raise
-            finally:
-                request._task = None  # type: ignore[assignment] # Break reference cycle in case of exception
-                if self.transport is None and resp is not None:
-                    self.log_debug("Ignored premature client disconnection.")
 
-            if self._keepalive and not self._close and not self._force_close:
+                if not self._keepalive or self._close or self._force_close:
+                    await self._discard_pipeline_entries(entries)
+                    break
+
+                # Let the next prepared response take the wire now that this
+                # one, its body handling and any replayed tail are complete.
+                if not head.done.done():
+                    head.done.set_result(None)
+
                 # start keep-alive timer
                 close_time = loop.time() + keepalive_timeout
                 self._next_keepalive_close_time = close_time
@@ -872,8 +1139,20 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                     self._keepalive_handle = loop.call_at(
                         close_time, self._process_keepalive
                     )
-            else:
-                break
+        except asyncio.CancelledError:
+            self.log_debug("Ignored premature client disconnection")
+            self.force_close()
+            raise
+        except Exception as exc:
+            self.log_exception("Unhandled exception", exc_info=exc)
+            self.force_close()
+        except BaseException:
+            self.force_close()
+            raise
+        finally:
+            await self._discard_pipeline_entries(entries)
+            if resp is not None and self.transport is None:
+                self.log_debug("Ignored premature client disconnection.")
 
         # remove handler, close transport if no handlers left
         if not self._force_close:

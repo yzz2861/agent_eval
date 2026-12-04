@@ -105,10 +105,17 @@ def get(
     *,
     name: str | None = None,
     allow_head: bool = True,
+    pipelining: bool = False,
     **kwargs: Any,
 ) -> RouteDef:
     return route(
-        hdrs.METH_GET, path, handler, name=name, allow_head=allow_head, **kwargs
+        hdrs.METH_GET,
+        path,
+        handler,
+        name=name,
+        allow_head=allow_head,
+        pipelining=pipelining,
+        **kwargs,
     )
 
 

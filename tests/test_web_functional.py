@@ -1903,6 +1903,124 @@ async def test_http1_pipelined_behind_declined_upgrade_served_once(
     assert len(set(handled)) == len(handled)
 
 
+async def test_route_pipeline_prepare_window_writes_in_order(
+    aiohttp_server: AiohttpServer,
+) -> None:
+    """A route-opted request is prepared while an earlier response is busy."""
+    first_started = asyncio.Event()
+    second_prepared = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def first(request: web.Request) -> web.Response:
+        first_started.set()
+        await release_first.wait()
+        return web.Response(text="first")
+
+    async def second(request: web.Request) -> web.Response:
+        second_prepared.set()
+        return web.Response(text="second")
+
+    app = web.Application()
+    app.router.add_get("/first", first, pipelining=True)
+    app.router.add_get("/second", second, pipelining=True)
+    server = await aiohttp_server(app)
+
+    def raw_get(path: str) -> bytes:
+        return (
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+
+    reader, writer = await asyncio.open_connection(server.host, server.port)
+    try:
+        writer.write(raw_get("/first") + raw_get("/second"))
+        await writer.drain()
+        await asyncio.wait_for(first_started.wait(), 1)
+        # The second handler is prepared even though the first has not finished.
+        await asyncio.wait_for(second_prepared.wait(), 1)
+
+        release_first.set()
+        data = b""
+        with suppress(ConnectionResetError, BrokenPipeError):
+            while b"second" not in data:
+                chunk = await asyncio.wait_for(reader.read(1024), 1)
+                if not chunk:
+                    break
+                data += chunk
+    finally:
+        writer.close()
+        with suppress(ConnectionResetError, BrokenPipeError):
+            await writer.wait_closed()
+
+    # Completion order must not leak onto the wire: first then second.
+    assert data.index(b"first") < data.index(b"second")
+
+
+async def test_route_pipeline_prepare_window_releases_unused_body(
+    aiohttp_server: AiohttpServer,
+) -> None:
+    """An error in the first request discards prepared responses and closes."""
+    first_started = asyncio.Event()
+    second_prepared = asyncio.Event()
+    body_released = asyncio.Event()
+    release_first = asyncio.Event()
+
+    class UnusedBody:
+        def __aiter__(self) -> "UnusedBody":
+            return self
+
+        async def __anext__(self) -> NoReturn:
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            body_released.set()
+
+    async def first(request: web.Request) -> web.Response:
+        first_started.set()
+        await release_first.wait()
+        raise RuntimeError("first failed")
+
+    async def second(request: web.Request) -> web.Response:
+        second_prepared.set()
+        return web.Response(body=UnusedBody())
+
+    app = web.Application()
+    app.router.add_get("/first", first, pipelining=True)
+    app.router.add_get("/second", second, pipelining=True)
+    server = await aiohttp_server(app)
+
+    def raw_get(path: str) -> bytes:
+        return (
+            f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
+            "Connection: keep-alive\r\n\r\n"
+        ).encode("ascii")
+
+    reader, writer = await asyncio.open_connection(server.host, server.port)
+    try:
+        writer.write(raw_get("/first") + raw_get("/second"))
+        await writer.drain()
+        await asyncio.wait_for(first_started.wait(), 1)
+        await asyncio.wait_for(second_prepared.wait(), 1)
+
+        release_first.set()
+        data = b""
+        with suppress(ConnectionResetError, BrokenPipeError):
+            while chunk := await asyncio.wait_for(reader.read(1024), 1):
+                data += chunk
+        await asyncio.wait_for(body_released.wait(), 1)
+    finally:
+        writer.close()
+        with suppress(ConnectionResetError, BrokenPipeError):
+            await writer.wait_closed()
+
+    # The 500 closes the connection at that response; the prepared response
+    # behind it is neither written nor leaked.
+    assert data.startswith(b"HTTP/1.1 500")
+    assert b"Connection: close" in data.split(b"\r\n\r\n", 1)[0]
+    assert b"second" not in data
+    assert body_released.is_set()
+
+
 async def test_upgrade_tail_is_byte_limited(
     aiohttp_server: AiohttpServer,
     monkeypatch: pytest.MonkeyPatch,

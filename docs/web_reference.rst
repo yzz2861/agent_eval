@@ -1893,7 +1893,7 @@ Application and Router
                :class:`DynamicResource`).
 
    .. method:: add_route(method, path, handler, *, \
-                         name=None, expect_handler=None)
+                        name=None, expect_handler=None, pipelining=False)
 
       Append :ref:`handler<aiohttp-web-handler>` to the end of route table.
 
@@ -1919,6 +1919,15 @@ Application and Router
 
       :param collections.abc.Coroutine expect_handler: optional *expect* header handler.
 
+      :param bool pipelining: allow this route's safe, body-less requests to
+         be prepared while an earlier response is still being written. Responses
+         are still sent in request order. A request with a body, an upgrade, or
+         a route without this opt-in is a boundary: nothing behind it is prepared
+         early. See :ref:`aiohttp-web-pipeline-preparation`.
+
+      .. versionadded:: 4.0
+         The *pipelining* parameter.
+
       :returns: new :class:`AbstractRoute` instance.
 
    .. method:: add_routes(routes_table)
@@ -1937,7 +1946,8 @@ Application and Router
          Return value updated from ``None`` to :class:`list` of
          :class:`AbstractRoute` instances.
 
-   .. method:: add_get(path, handler, *, name=None, allow_head=True, **kwargs)
+   .. method:: add_get(path, handler, *, name=None, allow_head=True, \
+                       pipelining=False, **kwargs)
 
       Shortcut for adding a GET handler. Calls the :meth:`add_route` with \
       ``method`` equals to ``'GET'``.
@@ -1949,6 +1959,8 @@ Application and Router
       ``'-head'``. For example ``router.add_get(path, handler,
       name='route')`` call adds two routes: first for GET with name
       ``'route'`` and second for HEAD with name ``'route-head'``.
+
+      *pipelining* is passed to :meth:`add_route`.
 
    .. method:: add_post(path, handler, **kwargs)
 
@@ -1989,7 +2001,7 @@ Application and Router
                           text_charset=None, \
                           show_index=False, \
                           break_symlink_sandbox=False, \
-                          append_version=False)
+                          append_version=False, pipelining=False)
 
       Adds a router and a handler for returning static files.
 
@@ -2258,7 +2270,8 @@ Resource classes hierarchy::
    A base class for new-style resources, inherits :class:`AbstractResource`.
 
 
-   .. method:: add_route(method, handler, *, expect_handler=None)
+   .. method:: add_route(method, handler, *, expect_handler=None, \
+                         pipelining=False)
 
       Add a :term:`web-handler` to resource.
 
@@ -2275,6 +2288,10 @@ Resource classes hierarchy::
       :param collections.abc.Callable handler: route handler.
 
       :param collections.abc.Coroutine expect_handler: optional *expect* header handler.
+
+      :param bool pipelining: allow this route's safe, body-less requests to be
+         prepared ahead of an earlier response. See
+         :meth:`UrlDispatcher.add_route`.
 
       :returns: new :class:`ResourceRoute` instance.
 
@@ -2580,7 +2597,7 @@ The definition is created by functions like :func:`get` or
 
 
 .. function:: get(path, handler, *, name=None, allow_head=True, \
-              expect_handler=None)
+              expect_handler=None, pipelining=False)
    :canonical: aiohttp.web_routedef.get
 
    Return :class:`RouteDef` for processing ``GET`` requests. See

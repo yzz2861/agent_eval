@@ -1012,6 +1012,16 @@ class AsyncIterablePayload(Payload):
         """
         await self.write_with_length(writer, None)
 
+    async def close(self) -> None:
+        """Close the iterator and release its resources."""
+        iterator = self._iter
+        self._iter = None
+        if iterator is not None:
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                await aclose()
+        await super().close()
+
     async def write_with_length(
         self, writer: AbstractStreamWriter, content_length: int | None
     ) -> None:

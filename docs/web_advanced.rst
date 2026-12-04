@@ -19,6 +19,27 @@ But in case of custom regular expressions for
 *percent encoded*: if you pass Unicode patterns they don't match to
 *requoted* path.
 
+.. _aiohttp-web-pipeline-preparation:
+
+Pipelined response preparation
+------------------------------
+
+By default the server handles one request at a time on an HTTP/1.1 connection.
+For clients that send several small safe requests back to back, the cost of an
+idle first request can be hidden by letting later requests run their handlers
+while an earlier response is still being produced.
+
+A route opts in with ``pipelining=True``::
+
+   app.router.add_get("/report", report_handler, pipelining=True)
+
+Only safe, body-less requests on opted-in routes enter the preparation window.
+Responses are always written in the original request order. A request with a
+body, an upgrade, or a route that did not opt in is a boundary: it and every
+request behind it wait for the earlier response to finish. If an earlier
+response fails and closes the connection, prepared responses that will never be
+written are discarded and their unused body iterators are closed.
+
 .. _aiohttp-web-peer-disconnection:
 
 Peer disconnection

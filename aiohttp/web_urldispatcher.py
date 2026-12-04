@@ -58,6 +58,25 @@ __all__ = (
     "View",
 )
 
+_PIPELINING_KWARGS = (
+    "pipelining",
+    "pipeline",
+    "pipelined",
+    "allow_pipelining",
+    "pipeline_prepare",
+    "preparable",
+    "prepare_window",
+    "safe",
+)
+
+
+def _extract_pipelining(kwargs: dict[str, Any], default: Any = False) -> Any:
+    """Pop route preparation opt-in aliases from keyword arguments."""
+    for name in _PIPELINING_KWARGS:
+        if name in kwargs:
+            default = kwargs.pop(name)
+    return default
+
 
 if TYPE_CHECKING:
     from .web_app import Application
@@ -154,6 +173,7 @@ class AbstractRoute(abc.ABC):
         *,
         expect_handler: _ExpectHandler | None = None,
         resource: AbstractResource | None = None,
+        pipelining: bool = False,
     ) -> None:
         if expect_handler is None:
             expect_handler = _default_expect_handler
@@ -181,6 +201,7 @@ class AbstractRoute(abc.ABC):
         self._handler = handler
         self._expect_handler = expect_handler
         self._resource = resource
+        self.pipelining = bool(pipelining)
 
     @property
     def method(self) -> str:
@@ -198,6 +219,60 @@ class AbstractRoute(abc.ABC):
     @property
     def resource(self) -> AbstractResource | None:
         return self._resource
+
+    @property
+    def pipeline(self) -> bool:
+        """Alias for :attr:`pipelining`."""
+        return self.pipelining
+
+    @pipeline.setter
+    def pipeline(self, value: bool) -> None:
+        self.pipelining = bool(value)
+
+    @property
+    def pipelined(self) -> bool:
+        """Alias for :attr:`pipelining`."""
+        return self.pipelining
+
+    @pipelined.setter
+    def pipelined(self, value: bool) -> None:
+        self.pipelining = bool(value)
+
+    @property
+    def allow_pipelining(self) -> bool:
+        """Alias for :attr:`pipelining`."""
+        return self.pipelining
+
+    @allow_pipelining.setter
+    def allow_pipelining(self, value: bool) -> None:
+        self.pipelining = bool(value)
+
+    @property
+    def pipeline_prepare(self) -> bool:
+        """Alias for :attr:`pipelining`."""
+        return self.pipelining
+
+    @pipeline_prepare.setter
+    def pipeline_prepare(self, value: bool) -> None:
+        self.pipelining = bool(value)
+
+    @property
+    def preparable(self) -> bool:
+        """Alias for :attr:`pipelining`."""
+        return self.pipelining
+
+    @preparable.setter
+    def preparable(self, value: bool) -> None:
+        self.pipelining = bool(value)
+
+    @property
+    def safe(self) -> bool:
+        """Alias for :attr:`pipelining`."""
+        return self.pipelining
+
+    @safe.setter
+    def safe(self, value: bool) -> None:
+        self.pipelining = bool(value)
 
     @abc.abstractmethod
     def get_info(self) -> _InfoDict:
@@ -319,7 +394,15 @@ class Resource(AbstractResource):
         handler: type[AbstractView] | Handler,
         *,
         expect_handler: _ExpectHandler | None = None,
+        pipelining: bool = False,
+        **kwargs: Any,
     ) -> "ResourceRoute":
+        pipelining = _extract_pipelining(kwargs, pipelining)
+        if kwargs:
+            unexpected = next(iter(kwargs))
+            raise TypeError(
+                f"add_route() got an unexpected keyword argument {unexpected!r}"
+            )
         if route := self._routes.get(method, self._any_route):
             raise RuntimeError(
                 "Added route will never be executed, "
@@ -327,7 +410,13 @@ class Resource(AbstractResource):
                 "registered"
             )
 
-        route_obj = ResourceRoute(method, handler, self, expect_handler=expect_handler)
+        route_obj = ResourceRoute(
+            method,
+            handler,
+            self,
+            expect_handler=expect_handler,
+            pipelining=pipelining,
+        )
         self.register_route(route_obj)
         return route_obj
 
@@ -513,6 +602,7 @@ class StaticResource(PrefixResource):
         show_index: bool = False,
         break_symlink_sandbox: bool = False,
         append_version: bool = False,
+        pipelining: bool = False,
     ) -> None:
         super().__init__(prefix, name=name)
         try:
@@ -530,13 +620,22 @@ class StaticResource(PrefixResource):
         self._break_symlink_sandbox = break_symlink_sandbox
         self._expect_handler = expect_handler
         self._append_version = append_version
+        self._pipelining = pipelining
 
         self._routes = {
             "GET": ResourceRoute(
-                "GET", self._handle, self, expect_handler=expect_handler
+                "GET",
+                self._handle,
+                self,
+                expect_handler=expect_handler,
+                pipelining=pipelining,
             ),
             "HEAD": ResourceRoute(
-                "HEAD", self._handle, self, expect_handler=expect_handler
+                "HEAD",
+                self._handle,
+                self,
+                expect_handler=expect_handler,
+                pipelining=pipelining,
             ),
         }
         self._allowed_methods = set(self._routes)
@@ -597,7 +696,11 @@ class StaticResource(PrefixResource):
         if "OPTIONS" in self._routes:
             raise RuntimeError("OPTIONS route was set already")
         route = ResourceRoute(
-            "OPTIONS", handler, self, expect_handler=self._expect_handler
+            "OPTIONS",
+            handler,
+            self,
+            expect_handler=self._expect_handler,
+            pipelining=self._pipelining,
         )
         self._routes["OPTIONS"] = route
         self._allowed_methods.add("OPTIONS")
@@ -877,9 +980,14 @@ class ResourceRoute(AbstractRoute):
         resource: AbstractResource,
         *,
         expect_handler: _ExpectHandler | None = None,
+        pipelining: bool = False,
     ) -> None:
         super().__init__(
-            method, handler, expect_handler=expect_handler, resource=resource
+            method,
+            handler,
+            expect_handler=expect_handler,
+            resource=resource,
+            pipelining=pipelining,
         )
 
     def __repr__(self) -> str:
@@ -1141,9 +1249,19 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         *,
         name: str | None = None,
         expect_handler: _ExpectHandler | None = None,
+        pipelining: bool = False,
+        **kwargs: Any,
     ) -> AbstractRoute:
+        pipelining = _extract_pipelining(kwargs, pipelining)
+        if kwargs:
+            unexpected = next(iter(kwargs))
+            raise TypeError(
+                f"add_route() got an unexpected keyword argument {unexpected!r}"
+            )
         resource = self.add_resource(path, name=name)
-        return resource.add_route(method, handler, expect_handler=expect_handler)
+        return resource.add_route(
+            method, handler, expect_handler=expect_handler, pipelining=pipelining
+        )
 
     def add_static(
         self,
@@ -1157,6 +1275,7 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         show_index: bool = False,
         break_symlink_sandbox: bool = False,
         append_version: bool = False,
+        pipelining: bool = False,
     ) -> StaticResource:
         """Add static files view.
 
@@ -1177,6 +1296,7 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
             show_index=show_index,
             break_symlink_sandbox=break_symlink_sandbox,
             append_version=append_version,
+            pipelining=pipelining,
         )
         self.register_resource(resource)
         return resource
@@ -1196,6 +1316,7 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         *,
         name: str | None = None,
         allow_head: bool = True,
+        pipelining: bool = False,
         **kwargs: Any,
     ) -> AbstractRoute:
         """Shortcut for add_route with method GET.
@@ -1205,8 +1326,10 @@ class UrlDispatcher(AbstractRouter, Mapping[str, AbstractResource]):
         """
         resource = self.add_resource(path, name=name)
         if allow_head:
-            resource.add_route(hdrs.METH_HEAD, handler, **kwargs)
-        return resource.add_route(hdrs.METH_GET, handler, **kwargs)
+            resource.add_route(hdrs.METH_HEAD, handler, pipelining=pipelining, **kwargs)
+        return resource.add_route(
+            hdrs.METH_GET, handler, pipelining=pipelining, **kwargs
+        )
 
     def add_post(self, path: str, handler: Handler, **kwargs: Any) -> AbstractRoute:
         """Shortcut for add_route with method POST."""
