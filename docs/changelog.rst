@@ -54,6 +54,7 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* Added the opt-in ``auto_options`` configuration (and matching :attr:`bottle.Bottle.auto_options` attribute). If enabled, ``OPTIONS`` requests are answered automatically with an ``Allow`` header listing the methods the router would accept for the requested path (including derivable ``HEAD``), and the ``Allow`` header of ``405`` responses is extended the same way. Also added :meth:`bottle.Router.allows` to query the set of methods accepted for a path.
 
 
 Release 0.13
@@ -272,4 +273,3 @@ This is an incomplete list of new features and improved functionality.
 * New :func:`get`, :func:`post`, :func:`put` and :func:`delete` decorators.
 * The :class:`SimpleTemplate` engine got full unicode support.
 * Lots of non-critical bugfixes.
-

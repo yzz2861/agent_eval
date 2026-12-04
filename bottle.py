@@ -463,6 +463,27 @@ class Router:
         # No matching route and no alternative method found. We give up
         raise HTTPError(404, "Not found: " + repr(path))
 
+    def allows(self, path):
+        """ Return the set of HTTP methods this router would accept for the
+            given path. This includes ``HEAD`` if a matching ``GET`` route
+            exists, because ``HEAD`` requests are answered by ``GET`` routes.
+            Internal pseudo-methods (``PROXY`` and ``ANY``) are not included.
+        """
+        allowed = set()
+        for method, routes in self.static.items():
+            if method not in ('PROXY', 'ANY') and path in routes:
+                allowed.add(method)
+        for method, comborules in self.dyna_regexes.items():
+            if method in ('PROXY', 'ANY') or method in allowed:
+                continue
+            for combined, _ in comborules:
+                if combined(path):
+                    allowed.add(method)
+                    break
+        if 'GET' in allowed:
+            allowed.add('HEAD')
+        return allowed
+
 
 class Route:
     """ This class wraps a route callback along with route specific metadata and
@@ -604,6 +625,7 @@ class Bottle:
         self.config.update({
             "catchall": True
         })
+        self.config.setdefault('auto_options', False)
 
         if kwargs.get('catchall') is False:
             depr(0, 13, "Bottle(catchall) keyword argument.",
@@ -632,6 +654,15 @@ class Bottle:
 
     #: If true, most exceptions are caught and returned as :exc:`HTTPError`
     catchall = DictProperty('config', 'catchall')
+
+    #: If true, requests with the ``OPTIONS`` method are answered
+    #: automatically with an ``Allow`` header listing the HTTP methods the
+    #: router would accept for the requested path, and the ``Allow`` header
+    #: of ``405 Method Not Allowed`` responses includes derivable methods
+    #: (``HEAD`` for ``GET`` routes) as well as ``OPTIONS`` itself. Routes
+    #: with an explicit ``OPTIONS`` (or ``ANY``) method still take precedence
+    #: and are called as usual. Defaults to ``False``.
+    auto_options = DictProperty('config', 'auto_options')
 
     __hook_names = 'before_request', 'after_request', 'app_reset', 'config'
     __hook_reversed = {'after_request'}
@@ -940,6 +971,25 @@ class Bottle:
     def default_error_handler(self, res):
         return tob(template(ERROR_PAGE_TEMPLATE, e=res, template_settings=dict(name='__ERROR_PAGE_TEMPLATE')))
 
+    def _auto_options(self, environ, error):
+        """ Process an :exc:`HTTPError` raised by the router during request
+            handling. If :attr:`auto_options` is enabled and the error is a
+            ``405 Method Not Allowed`` raised because no route matched the
+            request method, ``OPTIONS`` requests are answered automatically
+            with a ``200 OK`` response, and the ``Allow`` header is rebuilt
+            from the set of methods the router would actually accept for the
+            requested path (including derivable ``HEAD`` and ``OPTIONS``).
+            Anything else is returned unchanged. """
+        if error.status_code != 405 or not self.config.get('auto_options'):
+            return error
+        allow = self.router.allows(environ['PATH_INFO'] or '/')
+        allow.add('OPTIONS')
+        allow_header = ','.join(sorted(allow))
+        if environ['REQUEST_METHOD'] == 'OPTIONS':
+            return HTTPResponse(status=200, Allow=allow_header)
+        error.headers['Allow'] = allow_header
+        return error
+
     def _handle(self, environ):
         path = environ['bottle.raw_path'] = environ['PATH_INFO']
         environ['PATH_INFO'] = _wsgi_recode(path)
@@ -952,11 +1002,15 @@ class Bottle:
         try:
             try:
                 self.trigger_hook('before_request')
-                route, args = self.router.match(environ)
-                environ['route.handle'] = route
-                environ['bottle.route'] = route
-                environ['route.url_args'] = args
-                out = route.call(**args)
+                try:
+                    route, args = self.router.match(environ)
+                except HTTPError as E:
+                    out = self._auto_options(environ, E)
+                else:
+                    environ['route.handle'] = route
+                    environ['bottle.route'] = route
+                    environ['route.url_args'] = args
+                    out = route.call(**args)
             except HTTPResponse as E:
                 out = E
             finally:

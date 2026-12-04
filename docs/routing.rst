@@ -113,3 +113,20 @@ In fact, any :class:`Bottle` instance routing can be configured same way::
     app = Bottle()
     setup_routing(app)
 
+
+HEAD and OPTIONS requests
+--------------------------------------------------------------------------------
+
+.. versionadded:: 0.14
+
+``HEAD`` requests are answered by ``GET`` routes automatically, no extra work is required. ``OPTIONS`` requests, however, are treated like any other request method by default: If no route listens for ``OPTIONS`` on the requested path, a ``405 Method Not Allowed`` error is returned.
+
+Applications that want to expose their supported methods to clients (e.g. REST APIs) can opt in to automatic ``OPTIONS`` handling::
+
+    app = bottle.Bottle()
+    app.config['auto_options'] = True
+
+If enabled, ``OPTIONS`` requests that do not match an explicit ``OPTIONS`` (or ``ANY``) route are answered with a ``200 OK`` response and an ``Allow`` header listing the methods the router would actually accept for the requested path. The header includes ``HEAD`` if a matching ``GET`` route exists, and ``OPTIONS`` itself. The ``Allow`` header of ``405`` error responses is extended the same way, so both always agree with the actual routing table. Routes with filters that do not match the requested path (e.g. ``<id:int>`` vs. a non-numeric segment) do not contribute methods, and paths with no matching route at all still result in a ``404 Not Found``.
+
+Mounted applications are consulted individually: For URLs below a WSGI mount point, the ``Allow`` header is computed by the mounted application that actually handles the request, not by the parent application. Mounted applications that did not opt in keep their default behavior.
+

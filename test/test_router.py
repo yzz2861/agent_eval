@@ -161,6 +161,35 @@ class TestRouter(unittest.TestCase):
             self.add('/<:>/'+str(i), str(i), 'GET')
         self.assertEqual(self.match('/foo/'+str(n-1))[0], str(n-1))
 
+    def test_allows(self):
+        ''' Router.allows() returns the methods accepted for a path. '''
+        self.add('/foo', 'target', 'GET')
+        self.add('/foo', 'target', 'POST')
+        self.add('/bar', 'target', 'DELETE')
+        self.assertEqual(self.r.allows('/foo'), {'GET', 'HEAD', 'POST'})
+        self.assertEqual(self.r.allows('/bar'), {'DELETE'})
+        self.assertEqual(self.r.allows('/missing'), set())
+
+    def test_allows_head_derivable(self):
+        ''' HEAD is allowed if (and only if) a matching GET route exists. '''
+        self.add('/get-only', 'target', 'GET')
+        self.add('/head-only', 'target', 'HEAD')
+        self.assertEqual(self.r.allows('/get-only'), {'GET', 'HEAD'})
+        self.assertEqual(self.r.allows('/head-only'), {'HEAD'})
+
+    def test_allows_failing_filter(self):
+        ''' Routes with non-matching filters do not contribute methods. '''
+        self.add('/object/<id:int>', 'target', 'GET')
+        self.assertEqual(self.r.allows('/object/5'), {'GET', 'HEAD'})
+        self.assertEqual(self.r.allows('/object/noint'), set())
+
+    def test_allows_ignores_proxy_and_any(self):
+        ''' Internal pseudo-methods are not part of the allowed set. '''
+        self.add('/proxy/<:re:.*>', 'target', 'PROXY')
+        self.add('/any', 'target', 'ANY')
+        self.assertEqual(self.r.allows('/proxy/path'), set())
+        self.assertEqual(self.r.allows('/any'), set())
+
 class TestRouterInCGIMode(TestRouter):
     ''' Makes no sense since the default route does not optimize CGI anymore.'''
     CGI = True
