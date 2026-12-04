@@ -39,6 +39,7 @@ import functools
 import json
 from collections.abc import (Mapping, MutableMapping, MutableSequence,
                              Sequence)
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from types import MappingProxyType
 
@@ -116,6 +117,90 @@ class JsonPatchTestFailed(JsonPatchException, AssertionError):
     """ A Test operation failed """
 
 
+@dataclass(frozen=True)
+class PatchApplicationOutcome:
+    """The state reached at one point while applying an ordered patch."""
+
+    success: bool
+    document: object = None
+    error_type: str | None = None
+    error_message: str | None = None
+    operation_index: int | None = None
+    operation: Mapping[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class FirstDifference:
+    """The first step at which two patch application orders differ."""
+
+    step: int
+    first_order: PatchApplicationOutcome
+    second_order: PatchApplicationOutcome
+
+
+@dataclass(frozen=True)
+class CommutativityResult:
+    """Result of checking whether two patches commute on one document."""
+
+    commutative: bool
+    first_difference: FirstDifference | None = None
+    first_order: tuple[PatchApplicationOutcome, ...] = ()
+    second_order: tuple[PatchApplicationOutcome, ...] = ()
+
+    def __bool__(self) -> bool:
+        return self.commutative
+
+
+def _operation_data(operation: object) -> Mapping[str, object] | None:
+    if isinstance(operation, PatchOperation):
+        return operation.operation
+    if isinstance(operation, Mapping):
+        return operation
+    return None
+
+
+def _same_application_outcome(
+        first: PatchApplicationOutcome,
+        second: PatchApplicationOutcome) -> bool:
+    if first.success != second.success:
+        return False
+    if not first.success:
+        return (
+            first.error_type == second.error_type
+            and first.error_message == second.error_message
+            and _json_equal(first.operation, second.operation)
+        )
+    return _json_equal(first.document, second.document)
+
+
+def _apply_patch_steps(doc: object, operations):
+    current = copy.deepcopy(doc)
+    outcomes = []
+
+    for index, operation in enumerate(operations):
+        try:
+            current = operation.apply(current)
+        except (JsonPatchException, JsonPointerException) as ex:
+            outcomes.append(PatchApplicationOutcome(
+                success=False,
+                document=copy.deepcopy(current),
+                error_type=type(ex).__name__,
+                error_message=str(ex),
+                operation_index=index,
+                operation=_operation_data(getattr(ex, 'op', None)),
+            ))
+            return tuple(outcomes)
+
+        outcomes.append(PatchApplicationOutcome(
+            success=True,
+            document=copy.deepcopy(current),
+            operation_index=index,
+            operation=_operation_data(operation),
+        ))
+
+    return tuple(outcomes)
+
+
 def multidict(ordered_pairs):
     """Convert duplicate keys values to lists."""
     # read all values into lists
@@ -180,6 +265,19 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
     else:
         patch = JsonPatch(patch, pointer_cls=pointer_cls)
     return patch.apply(doc, in_place, atomic=atomic)
+
+
+def are_commutative(doc, first_patch, second_patch,
+                    pointer_cls=JsonPointer):
+    """Check whether two patches have the same effect in either order.
+
+    The source document and both patches remain unchanged. Each order is
+    applied to a separate deep copy. The result includes the first step at
+    which the two orders differ, including failed ``test`` operations and
+    other application errors.
+    """
+    return JsonPatch.are_commutative(
+        doc, first_patch, second_patch, pointer_cls=pointer_cls)
 
 
 def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
@@ -1160,6 +1258,83 @@ class JsonPatch:
             raise
 
         return obj
+
+    @classmethod
+    def are_commutative(cls, doc, first_patch, second_patch,
+                        pointer_cls=JsonPointer):
+        """Check whether applying two patches in either order gives the same result.
+
+        Both orders are applied to independent deep copies, so ``doc`` and
+        the input patches are not modified. The final outcomes decide whether
+        the patches commute. When they do not, the recorded operation traces
+        provide the first difference, including application failures.
+        """
+        first = cls._as_commutativity_patch(first_patch, pointer_cls)
+        second = cls._as_commutativity_patch(second_patch, pointer_cls)
+        first_order = _apply_patch_steps(
+            doc, first._ops + second._ops)
+        second_order = _apply_patch_steps(
+            doc, second._ops + first._ops)
+
+        if not first_order and not second_order:
+            return CommutativityResult(
+                commutative=True,
+                first_order=first_order,
+                second_order=second_order,
+            )
+
+        first_terminal = first_order[-1]
+        second_terminal = second_order[-1]
+        if _same_application_outcome(first_terminal, second_terminal):
+            return CommutativityResult(
+                commutative=True,
+                first_order=first_order,
+                second_order=second_order,
+            )
+
+        max_length = max(len(first_order), len(second_order))
+        first_difference = None
+        for step in range(max_length):
+            first_outcome = cls._outcome_at(first_order, step)
+            second_outcome = cls._outcome_at(second_order, step)
+            if first_difference is None and not _same_application_outcome(
+                    first_outcome, second_outcome):
+                first_difference = FirstDifference(
+                    step=step,
+                    first_order=first_outcome,
+                    second_order=second_outcome,
+                )
+
+        return CommutativityResult(
+            commutative=False,
+            first_difference=first_difference,
+            first_order=first_order,
+            second_order=second_order,
+        )
+
+    def is_commutative(self, doc, other_patch):
+        """Return whether this patch and another patch commute on ``doc``."""
+        return self.are_commutative(doc, self, other_patch).commutative
+
+    @staticmethod
+    def _as_commutativity_patch(patch, pointer_cls):
+        if isinstance(patch, JsonPatch):
+            return patch
+        return JsonPatch(patch, pointer_cls=pointer_cls)
+
+    @staticmethod
+    def _outcome_at(outcomes, index):
+        if index < len(outcomes):
+            return outcomes[index]
+        last = outcomes[-1]
+        return PatchApplicationOutcome(
+            success=last.success,
+            document=last.document,
+            error_type=last.error_type,
+            error_message=last.error_message,
+            operation_index=last.operation_index,
+            operation=last.operation,
+        )
 
     def _get_operation(self, operation):
         if not isinstance(operation, Mapping):

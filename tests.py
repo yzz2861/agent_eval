@@ -2250,6 +2250,177 @@ class JsonPatchCreationTest(unittest.TestCase):
             jsonpatch.JsonPatch([{'op': 'add', 'path': 'foo', 'value': 'bar'}])
 
 
+class CommutativityTests(unittest.TestCase):
+
+    def test_independent_operations_commute_without_mutating_inputs(self):
+        doc = {'a': 1, 'b': 2}
+        first = [{'op': 'replace', 'path': '/a', 'value': 3}]
+        second = [{'op': 'replace', 'path': '/b', 'value': 4}]
+        original_doc = copy.deepcopy(doc)
+        original_first = copy.deepcopy(first)
+        original_second = copy.deepcopy(second)
+
+        result = jsonpatch.are_commutative(doc, first, second)
+        first_patch = jsonpatch.JsonPatch(first)
+        second_patch = jsonpatch.JsonPatch(second)
+
+        self.assertTrue(result.commutative)
+        self.assertTrue(result)
+        self.assertTrue(first_patch.is_commutative(doc, second_patch))
+        self.assertIsNone(result.first_difference)
+        self.assertEqual(
+            result.first_order[-1].document,
+            result.second_order[-1].document,
+        )
+        self.assertEqual((doc, first, second),
+                         (original_doc, original_first, original_second))
+
+    def test_custom_pointer_class_is_preserved(self):
+        doc = {'a': 1}
+        first = [{'op': 'replace', 'path': 'a', 'value': 2}]
+        second = [{'op': 'add', 'path': 'b', 'value': 3}]
+
+        result = jsonpatch.are_commutative(
+            doc, first, second, pointer_cls=DotJsonPointer)
+
+        self.assertTrue(result.commutative)
+
+    def test_same_array_positions_interact_and_report_first_difference(self):
+        doc = {'items': ['a', 'b', 'c']}
+        first = [{'op': 'add', 'path': '/items/0', 'value': 'x'}]
+        second = [{'op': 'add', 'path': '/items/1', 'value': 'y'}]
+
+        result = jsonpatch.are_commutative(doc, first, second)
+        first_patch = jsonpatch.JsonPatch(first)
+        second_patch = jsonpatch.JsonPatch(second)
+
+        self.assertFalse(result.commutative)
+        self.assertFalse(first_patch.is_commutative(doc, second_patch))
+        self.assertEqual(result.first_difference.step, 0)
+        self.assertEqual(
+            result.first_difference.first_order.document,
+            {'items': ['x', 'a', 'b', 'c']},
+        )
+        self.assertEqual(
+            result.first_difference.second_order.document,
+            {'items': ['a', 'y', 'b', 'c']},
+        )
+        self.assertEqual(
+            result.first_order[-1].document,
+            {'items': ['x', 'y', 'a', 'b', 'c']},
+        )
+        self.assertEqual(
+            result.second_order[-1].document,
+            {'items': ['x', 'a', 'y', 'b', 'c']},
+        )
+        self.assertEqual(
+            result.first_difference.first_order.operation,
+            first[0],
+        )
+        self.assertEqual(
+            result.first_difference.second_order.operation,
+            second[0],
+        )
+
+    def test_test_success_and_failure_are_not_commutative(self):
+        doc = {}
+        test_patch = [{'op': 'test', 'path': '/y', 'value': 1}]
+        add_patch = [{'op': 'add', 'path': '/y', 'value': 1}]
+
+        result = jsonpatch.are_commutative(doc, test_patch, add_patch)
+
+        self.assertFalse(result.commutative)
+        difference = result.first_difference
+        self.assertEqual(difference.step, 0)
+        self.assertFalse(difference.first_order.success)
+        self.assertTrue(difference.second_order.success)
+        self.assertEqual(
+            difference.first_order.error_type,
+            'JsonPatchTestFailed',
+        )
+        self.assertEqual(
+            difference.first_order.operation,
+            test_patch[0],
+        )
+        self.assertEqual(
+            result.first_order[-1].error_type,
+            'JsonPatchTestFailed',
+        )
+        self.assertEqual(
+            result.first_order[-1].operation,
+            test_patch[0],
+        )
+
+    def test_copy_operations_can_interact_through_array_position(self):
+        doc = {'items': ['a', 'b']}
+        first = [{'op': 'copy', 'from': '/items/0', 'path': '/items/1'}]
+        second = [{'op': 'copy', 'from': '/items/1', 'path': '/items/0'}]
+
+        result = jsonpatch.are_commutative(doc, first, second)
+
+        self.assertFalse(result.commutative)
+        self.assertEqual(
+            result.first_order[-1].document,
+            {'items': ['a', 'a', 'a', 'b']},
+        )
+        self.assertEqual(
+            result.second_order[-1].document,
+            {'items': ['b', 'b', 'a', 'b']},
+        )
+
+    def test_array_moves_interact_through_position_shifts(self):
+        doc = {'items': ['a', 'b', 'c']}
+        first = [{'op': 'move', 'from': '/items/0', 'path': '/items/2'}]
+        second = [{'op': 'move', 'from': '/items/1', 'path': '/items/0'}]
+
+        result = jsonpatch.JsonPatch.are_commutative(doc, first, second)
+
+        self.assertFalse(result.commutative)
+        self.assertEqual(result.first_difference.step, 0)
+        self.assertEqual(
+            result.first_order[-1].document,
+            {'items': ['c', 'b', 'a']},
+        )
+        self.assertEqual(
+            result.second_order[-1].document,
+            {'items': ['a', 'c', 'b']},
+        )
+
+    def test_matching_test_failures_are_commutative(self):
+        doc = {'value': 1}
+        failing_test = [{'op': 'test', 'path': '/value', 'value': 2}]
+        independent_add = [{'op': 'add', 'path': '/other', 'value': 3}]
+
+        result = jsonpatch.are_commutative(doc, failing_test, independent_add)
+
+        self.assertTrue(result.commutative)
+        self.assertIsNone(result.first_difference)
+        self.assertFalse(result.first_order[-1].success)
+        self.assertFalse(result.second_order[-1].success)
+        self.assertEqual(
+            result.first_order[-1].error_type,
+            result.second_order[-1].error_type,
+        )
+
+    def test_transient_differences_with_same_final_document_commute(self):
+        doc = {}
+        first = [{'op': 'add', 'path': '/x', 'value': 1}]
+        second = [{'op': 'add', 'path': '/y', 'value': 2}]
+
+        result = jsonpatch.are_commutative(doc, first, second)
+
+        self.assertTrue(result.commutative)
+        self.assertIsNone(result.first_difference)
+        self.assertEqual(
+            result.first_order[-1].document,
+            {'x': 1, 'y': 2},
+        )
+        self.assertEqual(
+            result.second_order[-1].document,
+            {'x': 1, 'y': 2},
+        )
+
+
 class UtilityMethodTests(unittest.TestCase):
 
     def test_boolean_coercion(self):

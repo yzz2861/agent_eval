@@ -10,6 +10,7 @@
 # would reject.
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, ClassVar
 
@@ -39,6 +40,29 @@ class JsonPatchConflict(JsonPatchException): ...
 class JsonPatchPathNotFound(JsonPatchConflict): ...
 class JsonPatchTestFailed(JsonPatchException, AssertionError): ...
 
+@dataclass(frozen=True)
+class PatchApplicationOutcome:
+    success: bool
+    document: Any = ...
+    error_type: str | None = ...
+    error_message: str | None = ...
+    operation_index: int | None = ...
+    operation: Mapping[str, Any] | None = ...
+
+@dataclass(frozen=True)
+class FirstDifference:
+    step: int
+    first_order: PatchApplicationOutcome
+    second_order: PatchApplicationOutcome
+
+@dataclass(frozen=True)
+class CommutativityResult:
+    commutative: bool
+    first_difference: FirstDifference | None = ...
+    first_order: tuple[PatchApplicationOutcome, ...] = ...
+    second_order: tuple[PatchApplicationOutcome, ...] = ...
+    def __bool__(self) -> bool: ...
+
 def multidict(ordered_pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]: ...
 def apply_patch(
     doc: Any,
@@ -47,6 +71,12 @@ def apply_patch(
     pointer_cls: type[JsonPointer] = ...,
     atomic: bool = False,
 ) -> Any: ...
+def are_commutative(
+    doc: Any,
+    first_patch: JsonPatch | Iterable[_Operation],
+    second_patch: JsonPatch | Iterable[_Operation],
+    pointer_cls: type[JsonPointer] = ...,
+) -> CommutativityResult: ...
 def make_patch(
     src: Any,
     dst: Any,
@@ -122,6 +152,19 @@ class JsonPatch:
     ) -> Self: ...
     def to_string(self, dumps: Callable[[Any], str] | None = None) -> str: ...
     def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
+    def is_commutative(
+        self,
+        doc: Any,
+        other_patch: JsonPatch | Iterable[_Operation],
+    ) -> bool: ...
+    @classmethod
+    def are_commutative(
+        cls,
+        doc: Any,
+        first_patch: JsonPatch | Iterable[_Operation],
+        second_patch: JsonPatch | Iterable[_Operation],
+        pointer_cls: type[JsonPointer] = ...,
+    ) -> CommutativityResult: ...
 
 class JsonPatchWithAppend(JsonPatch): ...
 

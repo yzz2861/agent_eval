@@ -116,6 +116,39 @@ explicitly.
     >>> res = jsonpatch.apply_patch(obj, patch)
 
 
+Checking whether Two Patches Commute
+------------------------------------
+
+Two independently approved patches can be merged automatically only when
+applying them in either order reaches the same result. ``are_commutative()``
+runs both orders on separate copies, so the source document and both input
+patches remain unchanged:
+
+.. code-block:: python
+
+    >>> doc = {'items': ['a', 'b', 'c']}
+    >>> first = [{'op': 'add', 'path': '/items/0', 'value': 'x'}]
+    >>> second = [{'op': 'add', 'path': '/items/1', 'value': 'y'}]
+    >>> result = jsonpatch.are_commutative(doc, first, second)
+    >>> result.commutative
+    False
+    >>> result.first_difference.step
+    0
+    >>> result.first_difference.first_order.document
+    {'items': ['x', 'a', 'b', 'c']}
+    >>> result.first_difference.second_order.document
+    {'items': ['a', 'y', 'b', 'c']}
+    >>> result.first_order[-1].document
+    {'items': ['x', 'y', 'a', 'b', 'c']}
+    >>> result.second_order[-1].document
+    {'items': ['x', 'a', 'y', 'b', 'c']}
+    >>> doc
+    {'items': ['a', 'b', 'c']}
+
+The traces also record failed ``test`` operations and other application
+errors, including the failing operation and error message.
+
+
 When an Operation Fails
 ~~~~~~~~~~~~~~~~~~~~~~~
 
