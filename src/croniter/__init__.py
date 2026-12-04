@@ -18,14 +18,28 @@ from .croniter import (
     croniter_range,
     datetime_to_timestamp,
 )
+from .paired import (
+    AFTER,
+    BEFORE,
+    PairedActionIterator,
+    PairedTrigger,
+    ScheduledAction,
+    iter_paired,
+    shift_real,
+)
 
 __all__ = [
+    "AFTER",
+    "BEFORE",
     "DAY_FIELD",
     "HOUR_FIELD",
     "MINUTE_FIELD",
     "MONTH_FIELD",
     "OVERFLOW32B_MODE",
+    "PairedActionIterator",
+    "PairedTrigger",
     "SECOND_FIELD",
+    "ScheduledAction",
     "UTC_DT",
     "YEAR_FIELD",
     "CroniterBadCronError",
@@ -38,4 +52,6 @@ __all__ = [
     "croniter",
     "croniter_range",
     "datetime_to_timestamp",
+    "iter_paired",
+    "shift_real",
 ]
