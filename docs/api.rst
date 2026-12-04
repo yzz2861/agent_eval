@@ -250,6 +250,8 @@ Helpers
       >>> attrs.asdict(C(1, C(2, 3)))
       {'x': 1, 'y': {'x': 2, 'y': 3}}
 
+.. autofunction:: attrs.snapshot
+
 .. autofunction:: attrs.astuple
 
    For example:

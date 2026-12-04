@@ -30,10 +30,11 @@ from attr import has as has
 from attr import make_class as make_class
 from attr import NOTHING as NOTHING
 from attr import resolve_types as resolve_types
+from attr import SnapshotError as SnapshotError
 from attr import setters as setters
 from attr import validate as validate
 from attr import validators as validators
-from attr import attrib, asdict as asdict, astuple as astuple
+from attr import attrib, asdict as asdict, astuple as astuple, snapshot as snapshot
 from attr import NothingType as NothingType
 
 if sys.version_info >= (3, 11):

@@ -624,7 +624,15 @@ def field(
     )
 
 
-def asdict(inst, *, recurse=True, filter=None, value_serializer=None):
+def asdict(
+    inst,
+    *,
+    recurse=True,
+    filter=None,
+    value_serializer=None,
+    snapshot=False,
+    **kwargs,
+):
     """
     Same as `attr.asdict`, except that collections types are always retained
     and dict is always used as *dict_factory*.
@@ -637,10 +645,12 @@ def asdict(inst, *, recurse=True, filter=None, value_serializer=None):
         filter=filter,
         value_serializer=value_serializer,
         retain_collection_types=True,
+        snapshot=snapshot,
+        **kwargs,
     )
 
 
-def astuple(inst, *, recurse=True, filter=None):
+def astuple(inst, *, recurse=True, filter=None, snapshot=False, **kwargs):
     """
     Same as `attr.astuple`, except that collections types are always retained
     and `tuple` is always used as the *tuple_factory*.
@@ -648,7 +658,12 @@ def astuple(inst, *, recurse=True, filter=None):
     .. versionadded:: 21.3.0
     """
     return _astuple(
-        inst=inst, recurse=recurse, filter=filter, retain_collection_types=True
+        inst=inst,
+        recurse=recurse,
+        filter=filter,
+        retain_collection_types=True,
+        snapshot=snapshot,
+        **kwargs,
     )
 
 

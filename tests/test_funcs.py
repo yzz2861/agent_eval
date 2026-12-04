@@ -551,6 +551,113 @@ class TestAsTuple:
         assert type(result[1][0]) is Int
 
 
+class TestSnapshot:
+    """
+    Tests for the explicit snapshot mode of the export helpers.
+    """
+
+    def test_detaches_source_and_preserves_aliases(self):
+        @attr.s
+        class Rule:
+            name = attr.ib()
+
+        @attr.s
+        class Request:
+            rules = attr.ib()
+            primary = attr.ib()
+            mirror = attr.ib()
+
+        rule = Rule("old")
+        rules = [rule]
+        request = Request(rules, rule, rule)
+
+        snap = asdict(request, snapshot=True)
+
+        assert snap["rules"][0] is snap["primary"]
+        assert snap["primary"] is snap["mirror"]
+
+        # The snapshot captured the list contents, not a view of the list.
+        rules.append(Rule("new"))
+        assert [{"name": "old"}] == snap["rules"]
+        assert {"name": "old"} == snap["primary"]
+
+    def test_custom_copy_rule_and_shared_value(self):
+        class Payload:
+            def __init__(self, amount):
+                self.amount = amount
+
+        @attr.s
+        class Request:
+            left = attr.ib()
+            right = attr.ib()
+
+        payload = Payload(10)
+        calls = []
+
+        def copy_payload(value):
+            calls.append(value)
+            return Payload(value.amount + 1)
+
+        snap = asdict(
+            Request(payload, payload), snapshot=True, copy=copy_payload
+        )
+
+        assert snap["left"] is snap["right"]
+        assert 11 == snap["left"].amount
+        assert [payload] == calls
+        assert payload is not snap["left"]
+
+    def test_reports_all_unsnapshottable_paths(self):
+        class Uncopyable:
+            def __deepcopy__(self, memo):
+                raise TypeError("not copyable")
+
+        @attr.s
+        class Request:
+            values = attr.ib()
+            direct = attr.ib()
+
+        bad = Uncopyable()
+
+        with pytest.raises(attr.exceptions.SnapshotError) as ei:
+            asdict(Request([bad], bad), snapshot=True)
+
+        assert ["values[0]", "direct"] == ei.value.paths
+        assert "values[0]" == ei.value.path
+        assert "not copyable" == str(ei.value.failures["values[0]"])
+
+    def test_strict_mode_reports_custom_values(self):
+        class Payload:
+            pass
+
+        @attr.s
+        class Request:
+            payload = attr.ib()
+
+        with pytest.raises(attr.exceptions.SnapshotError) as ei:
+            asdict(Request(Payload()), snapshot=True, copy=None)
+
+        assert ["payload"] == ei.value.paths
+
+    def test_astuple_snapshot(self):
+        @attr.s
+        class Rule:
+            name = attr.ib()
+
+        @attr.s
+        class Request:
+            rules = attr.ib()
+            mirror = attr.ib()
+
+        rule = Rule("old")
+        rules = [rule]
+        snap = astuple(Request(rules, rule), snapshot=True)
+
+        assert snap[0][0] is snap[1]
+        rules.append(Rule("new"))
+        assert [("old",)] == snap[0]
+
+
 class TestHas:
     """
     Tests for `has`.

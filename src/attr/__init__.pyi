@@ -20,6 +20,7 @@ from . import filters as filters
 from . import setters as setters
 from . import validators as validators
 from ._cmp import cmp_using as cmp_using
+from .exceptions import SnapshotError as SnapshotError
 from ._typing_compat import AttrsInstance_
 from ._version_info import VersionInfo
 from attrs import (
@@ -361,6 +362,9 @@ def asdict(
     retain_collection_types: bool = ...,
     value_serializer: Callable[[type, Attribute[Any], Any], Any] | None = ...,
     tuple_keys: bool | None = ...,
+    snapshot: bool = ...,
+    copy: Callable[..., Any] | Mapping[type, Callable[..., Any]] | None = ...,
+    **kwargs: Any,
 ) -> dict[str, Any]: ...
 
 # TODO: add support for returning NamedTuple from the mypy plugin
@@ -370,7 +374,21 @@ def astuple(
     filter: _FilterType[Any] | None = ...,
     tuple_factory: type[Sequence[Any]] = ...,
     retain_collection_types: bool = ...,
+    snapshot: bool = ...,
+    **kwargs: Any,
 ) -> tuple[Any, ...]: ...
+
+def snapshot(
+    inst: AttrsInstance,
+    *,
+    recurse: bool = ...,
+    filter: _FilterType[Any] | None = ...,
+    dict_factory: type[Mapping[Any, Any]] = ...,
+    retain_collection_types: bool = ...,
+    value_serializer: Callable[[type, Attribute[Any], Any], Any] | None = ...,
+    **kwargs: Any,
+) -> dict[str, Any]: ...
+
 def has(cls: type) -> TypeGuard[type[AttrsInstance]]: ...
 def assoc(inst: _T, **changes: Any) -> _T: ...
 def evolve(inst: _T, **changes: Any) -> _T: ...

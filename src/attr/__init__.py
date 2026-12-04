@@ -12,7 +12,7 @@ from typing import Callable, Literal, Protocol
 from . import exceptions, setters
 from ._cmp import cmp_using
 from ._config import get_run_validators, set_run_validators
-from ._funcs import asdict, assoc, astuple, has, resolve_types
+from ._funcs import asdict, assoc, astuple, has, resolve_types, snapshot
 from ._make import (
     NOTHING,
     Attribute,
@@ -29,6 +29,7 @@ from ._make import (
 )
 from ._next_gen import define, field, frozen, mutable
 from ._version_info import VersionInfo
+from .exceptions import SnapshotError
 
 
 s = attributes = attrs
@@ -49,6 +50,7 @@ __all__ = [
     "Converter",
     "Factory",
     "NothingType",
+    "SnapshotError",
     "asdict",
     "assoc",
     "astuple",
@@ -75,6 +77,7 @@ __all__ = [
     "s",
     "set_run_validators",
     "setters",
+    "snapshot",
     "validate",
     "validators",
 ]

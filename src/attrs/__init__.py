@@ -7,6 +7,7 @@ from attr import (
     Converter,
     Factory,
     NothingType,
+    SnapshotError,
     _make_getattr,
     assoc,
     cmp_using,
@@ -20,6 +21,7 @@ from attr import (
     make_class,
     mutable,
     resolve_types,
+    snapshot,
     validate,
 )
 from attr._make import ClassProps
@@ -36,6 +38,7 @@ __all__ = [
     "Converter",
     "Factory",
     "NothingType",
+    "SnapshotError",
     "__version__",
     "__version_info__",
     "asdict",
@@ -57,6 +60,7 @@ __all__ = [
     "mutable",
     "resolve_types",
     "setters",
+    "snapshot",
     "validate",
     "validators",
 ]

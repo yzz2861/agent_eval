@@ -153,6 +153,7 @@ Helpers
    Same as `attrs.resolve_types`.
 
 .. autofunction:: asdict
+.. autofunction:: snapshot
 .. autofunction:: astuple
 
 .. module:: attr.filters
