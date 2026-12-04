@@ -1925,3 +1925,9 @@ def make_region(*arg: Any, **kw: Any) -> CacheRegion:
 
     """
     return CacheRegion(*arg, **kw)
+
+
+# Convenience re-export so that ``from dogpile.cache.region import
+# CompositeRegion`` keeps working alongside the canonical
+# ``dogpile.cache.composite`` module.
+from .composite import CompositeRegion  # noqa: E402,F401

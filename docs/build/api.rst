@@ -10,6 +10,14 @@ Region
     :members:
     :show-inheritance:
 
+
+Composite Region
+================
+
+.. automodule:: dogpile.cache.composite
+    :members:
+    :show-inheritance:
+
 Backend API
 =============
 
@@ -94,4 +102,3 @@ dogpile Core
 
 .. autoclass:: dogpile.util.NameRegistry
     :members:
-
