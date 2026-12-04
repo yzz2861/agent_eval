@@ -54,6 +54,13 @@ named constructor parameter `getsizeof`, which may specify a callable
 item's value.  An item whose size exceeds :attr:`~Cache.maxsize`
 cannot be stored, and trying to do so raises :exc:`ValueError`.
 
+:meth:`Cache.swap` creates a replacement value with a callable before
+it changes the cache.  The current entry remains available while that
+callable runs.  If it returns successfully, the new value is stored
+using `getsizeof` and the cache's normal eviction policy.  If the
+callable raises, or the replacement is too large, the existing entry
+is left unchanged.
+
 The values of a :class:`Cache` are mutable by default, as are e.g. the
 values of a :class:`dict`.  It is the user's responsibility to take
 care that cached values are not accidentally modified.  This is
@@ -69,7 +76,7 @@ inserted into the cache.
    suitable `lock` object.
 
 .. autoclass:: Cache(maxsize, getsizeof=None)
-   :members: currsize, getsizeof, maxsize
+   :members: currsize, getsizeof, maxsize, swap
 
    This class discards arbitrary items using :meth:`popitem` to make
    space when necessary.  Derived classes may override :meth:`popitem`

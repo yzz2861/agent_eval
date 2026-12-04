@@ -401,6 +401,61 @@ class CacheTestMixin(SimplifiedTestCaseProtocol, Generic[C]):
         self.assertEqual(3, cache[3])
         self.assertEqual(1, cache[4])
 
+    def test_swap_factory_failure_keeps_entry(self):
+        cache = self.cache(maxsize=3, getsizeof=lambda x: x)
+        cache[1] = 1
+        cache[2] = 2
+
+        def fail():
+            self.assertEqual(1, cache[1])
+            self.assertEqual(2, cache[2])
+            self.assertEqual(3, cache.currsize)
+            raise RuntimeError("fare table generation failed")
+
+        with self.assertRaisesRegex(RuntimeError, "fare table generation failed"):
+            cache.swap(1, fail)
+
+        self.assertEqual(1, cache[1])
+        self.assertEqual(2, cache[2])
+        self.assertEqual(2, len(cache))
+        self.assertEqual(3, cache.currsize)
+
+    def test_swap_success_evicts_after_generation(self):
+        cache = self.cache(maxsize=3, getsizeof=lambda x: x)
+        cache[1] = 1
+        cache[2] = 2
+
+        def new_value():
+            self.assertEqual(1, cache[1])
+            self.assertEqual(2, cache[2])
+            self.assertEqual(3, cache.currsize)
+            return 2
+
+        self.assertEqual(2, cache.swap(1, new_value))
+        self.assertEqual(2, cache[1])
+        self.assertNotIn(2, cache)
+        self.assertEqual(1, len(cache))
+        self.assertEqual(2, cache.currsize)
+
+    def test_swap_value_too_large_keeps_entry(self):
+        cache = self.cache(maxsize=3, getsizeof=lambda x: x)
+        cache[1] = 1
+        cache[2] = 2
+
+        with self.assertRaisesRegex(ValueError, "value too large"):
+            cache.swap(1, lambda: 4)
+
+        self.assertEqual(1, cache[1])
+        self.assertEqual(2, cache[2])
+        self.assertEqual(2, len(cache))
+        self.assertEqual(3, cache.currsize)
+
+    def test_swap_factory_must_be_callable(self):
+        cache = self.cache(maxsize=1)
+
+        with self.assertRaisesRegex(TypeError, "value_factory must be callable"):
+            cache.swap(1, None)
+
     def test_getsizeof_negative(self):
         cache = self.cache(maxsize=3, getsizeof=lambda x: -1)
 

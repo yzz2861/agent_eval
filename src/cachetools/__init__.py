@@ -155,6 +155,20 @@ class Cache(collections.abc.MutableMapping):
             self[key] = value = default
         return value
 
+    def swap(self, key, value_factory):
+        """Replace an item after its replacement value has been created.
+
+        The current cache contents remain available while value_factory
+        runs.  If it returns successfully, the resulting value is stored
+        using the cache's normal size and eviction rules.
+
+        """
+        if not callable(value_factory):
+            raise TypeError("value_factory must be callable")
+        value = value_factory()
+        self[key] = value
+        return value
+
     # Although the MutableMapping.clear() default implementation works
     # perfectly well, it calls popitem() in a loop until the cache is
     # empty, resulting in O(n) complexity.  For large caches, this

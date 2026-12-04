@@ -8,6 +8,15 @@ from . import CacheTestMixin
 class CacheTest(unittest.TestCase, CacheTestMixin[cachetools.Cache]):
     Cache = cachetools.Cache
 
+    def test_swap_stubs(self):
+        cache: cachetools.Cache[str, int] = cachetools.Cache(maxsize=1)
+        cache["fare"] = 1
+
+        new_value: int = cache.swap("fare", lambda: 2)
+
+        self.assertEqual(2, new_value)
+        self.assertEqual(2, cache["fare"])
+
     def test_cache_getsizeof(self):
         cache = cachetools.Cache[int, int](maxsize=3, getsizeof=lambda x: x)
 
