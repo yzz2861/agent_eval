@@ -18,6 +18,28 @@ Cursors
 .. autoclass:: aiosqlite.cursor.Cursor
     :special-members: __aiter__, __anext__, __aenter__, __aexit__
 
+Transactional outbox
+--------------------
+
+The optional outbox interface writes messages through the same connection and
+savepoint as business data, then exposes committed batches to independent
+subscribers with durable, idempotent delivery positions.
+
+.. autoclass:: Outbox
+    :members:
+
+.. autoclass:: aiosqlite.outbox.OutboxSavepoint
+    :members:
+
+.. autoclass:: aiosqlite.outbox.OutboxSubscriber
+    :members:
+
+.. autoclass:: aiosqlite.outbox.OutboxBatch
+    :members:
+
+.. autoclass:: aiosqlite.outbox.OutboxMessage
+    :members:
+
 Errors
 ------
 
@@ -48,4 +70,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-
