@@ -11,6 +11,8 @@ dogpile.core installation is present.
 from . import __version__  # noqa
 from .lock import Lock  # noqa
 from .lock import NeedRegenerationException  # noqa
+from .lock import polling_wait_scheduler  # noqa
+from .lock import WaitCancelled  # noqa
 from .util import nameregistry  # noqa
 from .util import readwrite_lock  # noqa
 from .util.nameregistry import NameRegistry  # noqa

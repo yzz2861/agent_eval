@@ -3,8 +3,12 @@ import configparser
 import datetime
 import io
 import itertools
+import threading
 import time
 from unittest import mock
+
+from dogpile import polling_wait_scheduler
+from dogpile import WaitCancelled
 
 from dogpile.cache import CacheRegion
 from dogpile.cache import exception
@@ -671,6 +675,119 @@ class MutexAPITest:
                 pass
 
         assert isinstance(Foo(), CacheMutex)
+
+
+class WaitStrategyTest:
+    def _region(self, init_args={}, config_args={}):
+        reg = CacheRegion(**init_args)
+        reg.configure(
+            "dogpile.cache.memory", expiration_time=0.2, **config_args
+        )
+        return reg
+
+    def test_invalid_wait_strategy(self):
+        reg = self._region()
+        assert_raises_message(
+            ValueError,
+            "wait_strategy must be one of",
+            reg.get_or_create,
+            "some key",
+            lambda: "some value",
+            wait_strategy="bogus",
+        )
+
+    def test_injected_time_fn(self):
+        now = [1000.0]
+        reg = CacheRegion(time_fn=lambda: now[0])
+        reg.configure("dogpile.cache.memory", expiration_time=10)
+
+        eq_(reg.get_or_create("some key", lambda: "v1"), "v1")
+
+        now[0] = 1005.0
+        eq_(reg.get_or_create("some key", lambda: "v2"), "v1")
+
+        now[0] = 1011.0
+        eq_(reg.get_or_create("some key", lambda: "v2"), "v2")
+
+        # the new value was timestamped using the injected clock
+        now[0] = 1012.0
+        eq_(reg.get_or_create("some key", lambda: "v3"), "v2")
+
+    def test_stale_reader_and_cancelling_waiter(self):
+        # one region serves both readers that tolerate a stale value
+        # and readers that must wait for the freshly created one.
+        reg = self._region(
+            init_args={"wait_scheduler": polling_wait_scheduler(0.01)}
+        )
+
+        # the previously published value, which then expires
+        reg.set("some key", {"rate": "old"})
+        time.sleep(0.3)
+
+        creator_started = threading.Event()
+        finish_create = threading.Event()
+        creator_calls = []
+
+        def create_value():
+            creator_calls.append(1)
+            creator_started.set()
+            assert finish_create.wait(5)
+            return {"rate": "new"}
+
+        results = {}
+
+        def run_creator():
+            results["creator"] = reg.get_or_create(
+                "some key", create_value, wait_strategy="wait"
+            )
+
+        creator_thread = threading.Thread(target=run_creator)
+        creator_thread.start()
+        assert creator_started.wait(5)
+
+        # a reader using the default strategy gets the stale value
+        # immediately while creation is in progress
+        eq_(reg.get_or_create("some key", create_value), {"rate": "old"})
+
+        # two readers that require the fresh value both wait
+        cancel_event = threading.Event()
+
+        def run_waiter(name, cancel):
+            try:
+                results[name] = reg.get_or_create(
+                    "some key",
+                    create_value,
+                    wait_strategy="wait",
+                    cancel_event=cancel,
+                )
+            except WaitCancelled:
+                results[name] = "cancelled"
+
+        waiter1 = threading.Thread(
+            target=run_waiter, args=("waiter1", cancel_event)
+        )
+        waiter2 = threading.Thread(
+            target=run_waiter, args=("waiter2", None)
+        )
+        waiter1.start()
+        waiter2.start()
+        time.sleep(0.3)
+
+        # cancelling the first waiter does not disturb the second one
+        cancel_event.set()
+        waiter1.join(5)
+        eq_(results["waiter1"], "cancelled")
+        assert "waiter2" not in results
+
+        finish_create.set()
+        creator_thread.join(5)
+        waiter2.join(5)
+
+        eq_(results["creator"], {"rate": "new"})
+        eq_(results["waiter2"], {"rate": "new"})
+
+        # a single creator was elected for the key
+        eq_(len(creator_calls), 1)
 
 
 class AsyncCreatorTest:

@@ -9,6 +9,8 @@ import pytest
 
 from dogpile import Lock
 from dogpile import NeedRegenerationException
+from dogpile import polling_wait_scheduler
+from dogpile import WaitCancelled
 from dogpile.testing import eq_
 from dogpile.util import ReadWriteMutex
 
@@ -323,3 +325,172 @@ class RaceConditionTest:
                 eq_(entered_value, "the value")
 
         eq_(value_and_created_fn.call_count, 1)
+
+
+class WaitStrategyTest:
+    def _expired_value_fixture(self):
+        store = {"value": "old value", "created": time.time() - 100}
+
+        def value_and_created_fn():
+            return store["value"], store["created"]
+
+        return store, value_and_created_fn
+
+    def _run_creator(self, mutex, store, creator_started, finish_create):
+        def value_and_created_fn():
+            return store["value"], store["created"]
+
+        def creator():
+            creator_started.set()
+            assert finish_create.wait(5)
+            store.update(value="new value", created=time.time())
+            return store["value"], store["created"]
+
+        def run():
+            with Lock(mutex, creator, value_and_created_fn, 10):
+                pass
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        assert creator_started.wait(5)
+        return thread
+
+    def test_invalid_wait_strategy(self):
+        with pytest.raises(ValueError, match="wait_strategy must be one of"):
+            Lock(
+                threading.Lock(),
+                mock.Mock(),
+                mock.Mock(),
+                10,
+                wait_strategy="bogus",
+            )
+
+    def test_default_strategy_returns_stale_value(self):
+        mutex = threading.Lock()
+        store, value_and_created_fn = self._expired_value_fixture()
+        creator_started = threading.Event()
+        finish_create = threading.Event()
+        creator_thread = self._run_creator(
+            mutex, store, creator_started, finish_create
+        )
+
+        never_called = mock.Mock(
+            side_effect=AssertionError("must not create")
+        )
+        with Lock(
+            mutex, never_called, value_and_created_fn, 10
+        ) as value:
+            eq_(value, "old value")
+        never_called.assert_not_called()
+
+        finish_create.set()
+        creator_thread.join(5)
+
+    def test_wait_strategy_returns_created_value(self):
+        mutex = threading.Lock()
+        store, value_and_created_fn = self._expired_value_fixture()
+        creator_started = threading.Event()
+        finish_create = threading.Event()
+        creator_thread = self._run_creator(
+            mutex, store, creator_started, finish_create
+        )
+
+        never_called = mock.Mock(
+            side_effect=AssertionError("must not create")
+        )
+        result = []
+
+        def run_waiter():
+            with Lock(
+                mutex,
+                never_called,
+                value_and_created_fn,
+                10,
+                wait_strategy="wait",
+            ) as value:
+                result.append(value)
+
+        waiter = threading.Thread(target=run_waiter)
+        waiter.start()
+        time.sleep(0.2)
+        eq_(result, [])
+
+        finish_create.set()
+        creator_thread.join(5)
+        waiter.join(5)
+        eq_(result, ["new value"])
+        never_called.assert_not_called()
+
+    def test_wait_cancelled_by_scheduler(self):
+        mutex = threading.Lock()
+        store, value_and_created_fn = self._expired_value_fixture()
+        creator_started = threading.Event()
+        finish_create = threading.Event()
+        creator_thread = self._run_creator(
+            mutex, store, creator_started, finish_create
+        )
+
+        cancel_event = threading.Event()
+        never_called = mock.Mock(
+            side_effect=AssertionError("must not create")
+        )
+        errors = []
+
+        def run_waiter():
+            try:
+                with Lock(
+                    mutex,
+                    never_called,
+                    value_and_created_fn,
+                    10,
+                    wait_strategy="wait",
+                    scheduler=polling_wait_scheduler(0.01),
+                    cancel_event=cancel_event,
+                ):
+                    pass
+            except WaitCancelled:
+                errors.append("cancelled")
+
+        waiter = threading.Thread(target=run_waiter)
+        waiter.start()
+        time.sleep(0.2)
+        cancel_event.set()
+        waiter.join(5)
+        eq_(errors, ["cancelled"])
+        never_called.assert_not_called()
+
+        # the mutex was not left acquired by the cancelled waiter
+        finish_create.set()
+        creator_thread.join(5)
+        assert not mutex.locked()
+
+    def test_injected_time_fn(self):
+        mutex = threading.Lock()
+        now = [105.0]
+        store = {"value": "some value", "created": 100.0}
+
+        def value_and_created_fn():
+            return store["value"], store["created"]
+
+        creator = mock.Mock(side_effect=lambda: ("new value", now[0]))
+
+        with Lock(
+            mutex,
+            creator,
+            value_and_created_fn,
+            10,
+            time_fn=lambda: now[0],
+        ) as value:
+            eq_(value, "some value")
+        creator.assert_not_called()
+
+        now[0] = 200.0
+        with Lock(
+            mutex,
+            creator,
+            value_and_created_fn,
+            10,
+            time_fn=lambda: now[0],
+        ) as value:
+            eq_(value, "new value")
+        creator.assert_called_once_with()

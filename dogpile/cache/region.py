@@ -43,6 +43,7 @@ from .util import function_multi_key_generator
 from .util import repr_obj
 from .. import Lock
 from .. import NeedRegenerationException
+from ..lock import WAIT_RETURN_STALE
 from ..util import coerce_string_conf
 from ..util import memoized_property
 from ..util import NameRegistry
@@ -62,6 +63,16 @@ log = logging.getLogger(__name__)
 AsyncCreator = Callable[
     ["CacheRegion", KeyType, Callable[[], ValuePayload], CacheMutex], None
 ]
+
+WaitScheduler = Callable[[Callable[[bool], bool], Any], bool]
+"""Callable that performs a cancellable wait upon a create mutex.
+
+Receives the mutex' ``acquire`` method and a cancel event, returns
+True if the mutex was acquired, False if the wait was cancelled.
+
+.. versionadded:: 1.6.0
+
+"""
 
 ExpirationTimeCallable = Callable[[], float | None]
 
@@ -394,6 +405,27 @@ class CacheRegion:
      .. versionadded:: 0.4.2 added the async_creation_runner
         feature.
 
+    :param wait_scheduler: optional callable that is invoked to perform
+     any blocking wait upon a key's create mutex, in place of a direct
+     ``mutex.acquire()`` call.  The callable is passed the mutex'
+     ``acquire`` method and the ``cancel_event`` given to
+     :meth:`.CacheRegion.get_or_create`, and should return True if the
+     mutex was acquired, or False if the wait was cancelled, in which
+     case :class:`dogpile.WaitCancelled` is raised.  The
+     :func:`dogpile.polling_wait_scheduler` function produces such a
+     callable.  If not given, waits are plain blocking
+     ``mutex.acquire()`` calls.
+
+     .. versionadded:: 1.6.0
+
+    :param time_fn: optional callable returning the current time as a
+     floating point value, defaults to ``time.time``.  It is used to
+     timestamp created values and to determine value expiration within
+     :meth:`.CacheRegion.get_or_create`, and may be replaced with a
+     test double.
+
+     .. versionadded:: 1.6.0
+
     """
 
     def __init__(
@@ -405,6 +437,8 @@ class CacheRegion:
         serializer: Callable[[ValuePayload], bytes] | None = None,
         deserializer: Callable[[bytes], ValuePayload] | None = None,
         async_creation_runner: AsyncCreator | None = None,
+        wait_scheduler: WaitScheduler | None = None,
+        time_fn: Callable[[], float] | None = None,
     ):
         """Construct a new :class:`.CacheRegion`."""
         self.name = name
@@ -414,6 +448,8 @@ class CacheRegion:
         self.serializer = self._user_defined_serializer = serializer
         self.deserializer = self._user_defined_deserializer = deserializer
         self.async_creation_runner = async_creation_runner
+        self.wait_scheduler = wait_scheduler
+        self.time_fn = time_fn
         self.region_invalidator: RegionInvalidationStrategy = (
             DefaultInvalidationStrategy()
         )
@@ -943,6 +979,8 @@ class CacheRegion:
         expiration_time: float | None = None,
         should_cache_fn: Callable[[ValuePayload], bool] | None = None,
         creator_args: tuple[Any, Mapping[str, Any]] | None = None,
+        wait_strategy: str = WAIT_RETURN_STALE,
+        cancel_event: Any | None = None,
     ) -> ValuePayload:
         """Return a cached value based on the given key.
 
@@ -1014,6 +1052,28 @@ class CacheRegion:
 
          .. versionadded:: 0.4.3
 
+        :param wait_strategy: string indicating how this call should
+         behave when the cached value is expired and another thread or
+         process is already running the creation function.  The default,
+         ``"return_stale"``, returns the existing expired value
+         immediately.  ``"wait"`` instead waits for the in-progress
+         creation to finish and then returns the newly created value.
+         This allows a single :class:`.CacheRegion` to serve both
+         readers that tolerate stale values and readers that require
+         the freshly created one, while a single creator per key is
+         still elected.
+
+         .. versionadded:: 1.6.0
+
+        :param cancel_event: optional event-like object providing an
+         ``is_set()`` method.  It is passed to the
+         :paramref:`.CacheRegion.wait_scheduler` callable, if any, so
+         that a wait performed for the ``"wait"`` strategy (or for a
+         key with no value at all) may be cancelled, in which case
+         :class:`dogpile.WaitCancelled` is raised.
+
+         .. versionadded:: 1.6.0
+
         .. seealso::
 
             :meth:`.CacheRegion.get`
@@ -1041,7 +1101,7 @@ class CacheRegion:
                         "Non-None expiration time required "
                         "for soft invalidation"
                     )
-                ct = time.time() - expiration_time - 0.0001
+                ct = self._current_time() - expiration_time - 0.0001
 
             return value.payload, ct
 
@@ -1100,6 +1160,10 @@ class CacheRegion:
             get_value,
             expiration_time,
             async_creator,
+            wait_strategy=wait_strategy,
+            scheduler=self.wait_scheduler,
+            cancel_event=cancel_event,
+            time_fn=self.time_fn,
         ) as value:
             return value
 
@@ -1171,7 +1235,7 @@ class CacheRegion:
                             "Non-None expiration time required "
                             "for soft invalidation"
                         )
-                    ct = time.time() - expiration_time - 0.0001
+                    ct = self._current_time() - expiration_time - 0.0001
 
                 return value.payload, ct
 
@@ -1365,8 +1429,13 @@ class CacheRegion:
         else:
             self.backend.set_multi(mapping)
 
+    def _current_time(self) -> float:
+        if self.time_fn is not None:
+            return self.time_fn()
+        return time.time()
+
     def _gen_metadata(self) -> MetaDataType:
-        return {"ct": time.time(), "v": value_version}
+        return {"ct": self._current_time(), "v": value_version}
 
     def set(self, key: KeyType, value: ValuePayload) -> None:
         """Place a new value in the cache under the given key."""

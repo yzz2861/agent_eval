@@ -14,6 +14,55 @@ class NeedRegenerationException(Exception):
 
 NOT_REGENERATED = object()
 
+#: Wait strategy indicating that a caller which finds an expired value
+#: should return that stale value immediately when another thread or
+#: process is already running the creation function.
+WAIT_RETURN_STALE = "return_stale"
+
+#: Wait strategy indicating that a caller which finds an expired value
+#: should wait for the in-progress creation function to finish and then
+#: return the newly created value.
+WAIT_FOR_VALUE = "wait"
+
+_WAIT_STRATEGIES = (WAIT_RETURN_STALE, WAIT_FOR_VALUE)
+
+
+class WaitCancelled(Exception):
+    """Raised when a scheduled wait for the dogpile creation lock
+    is cancelled via the given cancel event.
+
+    .. versionadded:: 1.6.0
+
+    """
+
+
+def polling_wait_scheduler(interval=0.1, sleep_fn=time.sleep):
+    """Return a wait scheduler that polls the create mutex until it is
+    acquired or the given cancel event is set.
+
+    The returned callable is suitable for the
+    :paramref:`.Lock.scheduler` parameter as well as the
+    :paramref:`.CacheRegion.wait_scheduler` parameter.
+
+    :param interval: number of seconds to sleep between acquisition
+     attempts.
+    :param sleep_fn: sleep callable, defaults to ``time.sleep``.  May be
+     replaced with a test double to drive the wait loop deterministically.
+
+    .. versionadded:: 1.6.0
+
+    """
+
+    def wait(acquire, cancel_event):
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if acquire(False):
+                return True
+            sleep_fn(interval)
+
+    return wait
+
 
 class Lock:
     """Dogpile lock class.
@@ -49,6 +98,38 @@ class Lock:
      after it finishes some asynchronous value creation.  The intent is for
      this to be used to defer invocation of the creator callable until some
      later time.
+    :param wait_strategy: string indicating how this caller should behave
+     when the value is expired and another thread or process is already
+     running the creation function.  The default, ``"return_stale"``,
+     returns the existing expired value immediately.  ``"wait"``
+     instead waits for the in-progress creation to finish and returns the
+     newly created value.  In both cases, only a single creator is
+     elected per lock at any given time.
+
+     .. versionadded:: 1.6.0
+
+    :param scheduler: optional callable that is invoked to perform any
+     blocking wait upon the create mutex, in place of a direct
+     ``mutex.acquire()`` call.  The callable is passed the mutex'
+     ``acquire`` method and the given ``cancel_event``, and should
+     return True if the mutex was acquired, or False if the wait was
+     cancelled, in which case :class:`.WaitCancelled` is raised.  The
+     :func:`.polling_wait_scheduler` function produces such a callable.
+     If not given, waits are plain blocking ``mutex.acquire()`` calls.
+
+     .. versionadded:: 1.6.0
+
+    :param cancel_event: optional event-like object providing an
+     ``is_set()`` method, passed to the ``scheduler`` callable so
+     that a wait may be cancelled.
+
+     .. versionadded:: 1.6.0
+
+    :param time_fn: optional callable returning the current time as a
+     floating point value, defaults to ``time.time``.  Used to
+     determine value expiration, and may be replaced with a test double.
+
+     .. versionadded:: 1.6.0
 
     """
 
@@ -59,12 +140,30 @@ class Lock:
         value_and_created_fn,
         expiretime,
         async_creator=None,
+        wait_strategy=WAIT_RETURN_STALE,
+        scheduler=None,
+        cancel_event=None,
+        time_fn=None,
     ):
+        if wait_strategy not in _WAIT_STRATEGIES:
+            raise ValueError(
+                "wait_strategy must be one of %s"
+                % ", ".join(repr(ws) for ws in _WAIT_STRATEGIES)
+            )
         self.mutex = mutex
         self.creator = creator
         self.value_and_created_fn = value_and_created_fn
         self.expiretime = expiretime
         self.async_creator = async_creator
+        self.wait_strategy = wait_strategy
+        self.scheduler = scheduler
+        self.cancel_event = cancel_event
+        self.time_fn = time_fn
+
+    def _now(self):
+        if self.time_fn is not None:
+            return self.time_fn()
+        return time.time()
 
     def _is_expired(self, createdtime):
         """Return true if the expiration time is reached, or no
@@ -72,7 +171,7 @@ class Lock:
 
         return not self._has_value(createdtime) or (
             self.expiretime is not None
-            and time.time() - createdtime > self.expiretime
+            and self._now() - createdtime > self.expiretime
         )
 
     def _has_value(self, createdtime):
@@ -123,13 +222,21 @@ class Lock:
 
         if self._has_value(createdtime):
             has_value = True
-            if not self.mutex.acquire(False):
+            if self.wait_strategy == WAIT_FOR_VALUE:
+                log.debug(
+                    "value is expired, waiting for in-progress creation"
+                )
+                self._wait_for_create_lock()
+                # re-check the value now that the create lock is held,
+                # as the concurrent creator may have regenerated it.
+                has_value = False
+            elif not self.mutex.acquire(False):
                 log.debug("creation function in progress elsewhere, returning")
                 return NOT_REGENERATED
         else:
             has_value = False
             log.debug("no value, waiting for create lock")
-            self.mutex.acquire()
+            self._wait_for_create_lock()
 
         try:
             log.debug("value creation lock %r acquired" % self.mutex)
@@ -180,6 +287,15 @@ class Lock:
             if not _async:
                 self.mutex.release()
                 log.debug("Released creation lock")
+
+    def _wait_for_create_lock(self):
+        scheduler = self.scheduler
+        if scheduler is None:
+            self.mutex.acquire()
+        elif not scheduler(self.mutex.acquire, self.cancel_event):
+            raise WaitCancelled(
+                "Wait for the dogpile create lock was cancelled"
+            )
 
     def __enter__(self):
         return self._enter()

@@ -89,9 +89,13 @@ dogpile Core
 .. autoclass:: dogpile.NeedRegenerationException
     :members:
 
+.. autoclass:: dogpile.WaitCancelled
+    :members:
+
+.. autofunction:: dogpile.polling_wait_scheduler
+
 .. autoclass:: dogpile.util.ReadWriteMutex
     :members:
 
 .. autoclass:: dogpile.util.NameRegistry
     :members:
-
