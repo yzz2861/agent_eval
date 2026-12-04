@@ -121,6 +121,178 @@ async def test_close_coro(
     await session.close()
 
 
+async def test_request_mirrors_returns_first_accepted_response(
+    session: ClientSession,
+) -> None:
+    old_response = mock.Mock(headers=CIMultiDict({"X-Table-Version": "1"}))
+    correct_response = mock.Mock(headers=CIMultiDict({"X-Table-Version": "2"}))
+    requests = [
+        asyncio.Event(),
+        asyncio.Event(),
+    ]
+
+    async def fake_request(method: str, url: str) -> mock.Mock:
+        index = int(url.rsplit("/", 1)[1])
+        await requests[index].wait()
+        return [old_response, correct_response][index]
+
+    with mock.patch.object(ClientSession, "_request", side_effect=fake_request):
+        race = asyncio.create_task(
+            session.request_mirrors(
+                "GET",
+                ["http://old.example/0", "http://correct.example/1"],
+                lambda response: response.headers["X-Table-Version"] == "2",
+            )
+        )
+        requests[0].set()
+        async with asyncio.timeout(1):
+            while not old_response.close.called:
+                await asyncio.sleep(0)
+        requests[1].set()
+
+        assert await race is correct_response
+
+    old_response.close.assert_called_once_with()
+    correct_response.close.assert_not_called()
+
+
+async def test_request_mirrors_cancels_pending_requests(
+    session: ClientSession,
+) -> None:
+    responses = [mock.Mock(), mock.Mock()]
+    started = asyncio.Event()
+    active = 0
+
+    async def fake_request(method: str, url: str) -> mock.Mock:
+        nonlocal active
+        active += 1
+        if active == 2:
+            started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            responses[int(url.rsplit("/", 1)[1])].close()
+            raise
+        raise AssertionError("request should be cancelled")
+
+    with mock.patch.object(ClientSession, "_request", side_effect=fake_request):
+        race = asyncio.create_task(
+            session.request_mirrors(
+                "GET",
+                ["http://first.example/0", "http://second.example/1"],
+                lambda response: False,
+            )
+        )
+        await started.wait()
+        race.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await race
+
+    for response in responses:
+        response.close.assert_called_once_with()
+
+
+async def test_request_mirrors_raises_exception_group_for_failures(
+    session: ClientSession,
+) -> None:
+    async def failing_request(method: str, url: str) -> NoReturn:
+        raise RuntimeError(url)
+
+    with mock.patch.object(ClientSession, "_request", side_effect=failing_request):
+        with pytest.raises(ExceptionGroup, match="All mirror requests failed"):
+            await session.request_mirrors(
+                "GET",
+                ["http://first.example/0", "http://second.example/1"],
+                lambda response: True,
+            )
+
+
+async def test_request_mirrors_reraises_single_failure(
+    session: ClientSession,
+) -> None:
+    seen_kwargs: list[dict[str, object]] = []
+
+    async def failing_request(method: str, url: str, **kwargs: object) -> NoReturn:
+        seen_kwargs.append(kwargs)
+        raise RuntimeError(url)
+
+    with mock.patch.object(ClientSession, "_request", side_effect=failing_request):
+        with pytest.raises(RuntimeError, match="only.example"):
+            await session.request_mirrors(
+                "GET",
+                ["http://only.example"],
+                lambda response: True,
+                allow_redirects=False,
+            )
+
+    assert seen_kwargs == [{"allow_redirects": False}]
+
+
+async def test_request_mirrors_groups_base_exception_failures(
+    session: ClientSession,
+) -> None:
+    async def failing_request(method: str, url: str) -> NoReturn:
+        raise SystemExit(url)
+
+    with mock.patch.object(ClientSession, "_request", side_effect=failing_request):
+        with pytest.raises(BaseExceptionGroup, match="All mirror requests failed"):
+            await session.request_mirrors(
+                "GET",
+                ["http://first.example", "http://second.example"],
+                lambda response: True,
+            )
+
+
+async def test_request_mirrors_closes_responses_when_validator_fails(
+    session: ClientSession,
+) -> None:
+    response = mock.Mock()
+    pending_started = asyncio.Event()
+
+    async def fake_request(method: str, url: str) -> mock.Mock:
+        if url.endswith("/pending"):
+            pending_started.set()
+            await asyncio.Event().wait()
+        return response
+
+    def failing_validator(candidate: mock.Mock) -> bool:
+        raise RuntimeError("bad validator")
+
+    with mock.patch.object(ClientSession, "_request", side_effect=fake_request):
+        race = asyncio.create_task(
+            session.request_mirrors(
+                "GET",
+                [
+                    "http://example.com/ready",
+                    "http://example.com/pending",
+                ],
+                failing_validator,
+            )
+        )
+        await pending_started.wait()
+
+        with pytest.raises(RuntimeError, match="bad validator"):
+            await race
+
+    response.close.assert_called_once_with()
+
+
+async def test_request_mirrors_validates_arguments(session: ClientSession) -> None:
+    with pytest.raises(TypeError, match="non-string sequence"):
+        await session.request_mirrors(
+            "GET", "http://example.com", lambda response: True
+        )
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        await session.request_mirrors("GET", [], lambda response: True)
+
+    with pytest.raises(TypeError, match="response_validator"):
+        await session.request_mirrors(
+            "GET", ["http://example.com"], None  # type: ignore[arg-type]
+        )
+
+
 async def test_init_headers_simple_dict(
     create_session: Callable[..., Awaitable[ClientSession]],
 ) -> None:

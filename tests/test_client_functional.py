@@ -123,6 +123,165 @@ async def test_keepalive_two_requests_success(aiohttp_client: AiohttpClient) -> 
     assert 1 == len(client._session.connector._conns)
 
 
+async def test_request_mirrors_accepts_response_and_releases_others(
+    aiohttp_server: AiohttpServer,
+) -> None:
+    old_response_started = asyncio.Event()
+    release_correct_response = asyncio.Event()
+    release_correct_body = asyncio.Event()
+
+    async def old_handler(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(headers={"X-Table-Version": "1"})
+        await response.prepare(request)
+        old_response_started.set()
+        return response
+
+    async def correct_handler(request: web.Request) -> web.StreamResponse:
+        await release_correct_response.wait()
+        response = web.StreamResponse(headers={"X-Table-Version": "2"})
+        await response.prepare(request)
+        await response.write(b"correct")
+        await release_correct_body.wait()
+        await response.write(b"-body")
+        return response
+
+    async def reuse_handler(request: web.Request) -> web.Response:
+        return web.Response(body=b"reused")
+
+    old_app = web.Application()
+    old_app.router.add_get("/rates", old_handler)
+    old_server = await aiohttp_server(old_app)
+
+    correct_app = web.Application()
+    correct_app.router.add_get("/rates", correct_handler)
+    correct_app.router.add_get("/reuse", reuse_handler)
+    correct_server = await aiohttp_server(correct_app)
+
+    connector = aiohttp.TCPConnector(limit=2)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        reuse_queued = asyncio.Event()
+        reuse_done = asyncio.Event()
+        race_task = asyncio.create_task(
+            session.request_mirrors(
+                "GET",
+                [
+                    old_server.make_url("/rates"),
+                    correct_server.make_url("/rates"),
+                ],
+                lambda response: response.headers["X-Table-Version"] == "2",
+            )
+        )
+        await old_response_started.wait()
+
+        async def reuse_request() -> None:
+            reuse_queued.set()
+            async with session.get(correct_server.make_url("/reuse")) as reused:
+                assert reused.status == 200
+                assert await reused.read() == b"reused"
+            reuse_done.set()
+
+        reuse_task = asyncio.create_task(reuse_request())
+        await reuse_queued.wait()
+        async with asyncio.timeout(1):
+            while not connector._waiters:
+                await asyncio.sleep(0)
+        assert not reuse_done.is_set()
+
+        release_correct_response.set()
+        response = await race_task
+
+        try:
+            assert response.headers["X-Table-Version"] == "2"
+            assert await response.content.read(7) == b"correct"
+            release_correct_body.set()
+            assert await response.read() == b"-body"
+        finally:
+            response.release()
+
+        assert not connector._acquired
+        assert len(connector._conns) == 1
+        await reuse_task
+
+        assert reuse_done.is_set()
+
+        assert not connector._acquired
+        assert len(connector._conns) == 1
+
+
+async def test_request_mirrors_cancellation_releases_all_connections(
+    aiohttp_server: AiohttpServer,
+) -> None:
+    active_requests = 0
+    cancelled_requests = 0
+    requests_started = asyncio.Event()
+    request_gate = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.Response:
+        nonlocal active_requests
+        active_requests += 1
+        if active_requests == 2:
+            requests_started.set()
+        try:
+            await request_gate.wait()
+        except asyncio.CancelledError:
+            nonlocal cancelled_requests
+            cancelled_requests += 1
+            raise
+        return web.Response(text="ready")
+
+    async def reuse_handler(request: web.Request) -> web.Response:
+        return web.Response(text="reused")
+
+    app = web.Application()
+    app.router.add_get("/rates", handler)
+    app.router.add_get("/reuse", reuse_handler)
+    first_server = await aiohttp_server(app)
+    second_server = await aiohttp_server(app)
+
+    connector = aiohttp.TCPConnector(limit=2)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        reuse_queued = asyncio.Event()
+        reuse_done = asyncio.Event()
+        race_task = asyncio.create_task(
+            session.request_mirrors(
+                "GET",
+                [
+                    first_server.make_url("/rates"),
+                    second_server.make_url("/rates"),
+                ],
+                lambda response: response.headers["X-Table-Version"] == "2",
+            )
+        )
+        await requests_started.wait()
+        assert len(connector._acquired) == 2
+
+        async def reuse_request() -> None:
+            reuse_queued.set()
+            async with session.get(first_server.make_url("/reuse")) as response:
+                assert response.status == 200
+                assert await response.text() == "reused"
+            reuse_done.set()
+
+        reuse_task = asyncio.create_task(reuse_request())
+        await reuse_queued.wait()
+        async with asyncio.timeout(1):
+            while not connector._waiters:
+                await asyncio.sleep(0)
+        assert not reuse_done.is_set()
+
+        race_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await race_task
+
+        assert not connector._acquired
+        await reuse_task
+        assert reuse_done.is_set()
+        request_gate.set()
+
+        assert not connector._acquired
+        assert cancelled_requests == 2
+
+
 async def test_keepalive_after_head_requests_success(
     aiohttp_client: AiohttpClient,
 ) -> None:

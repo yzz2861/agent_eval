@@ -1,0 +1,3 @@
+Added ``ClientSession.request_mirrors()`` to race mirrored requests, select
+a response with an application-provided header validator, and cancel or close
+the remaining candidates while preserving the accepted response for streaming.

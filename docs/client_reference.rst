@@ -590,6 +590,44 @@ The client session supports the context manager protocol for self closing.
       :return ClientResponse: a :class:`client response <ClientResponse>`
          object.
 
+   .. method:: request_mirrors(method, urls, response_validator, **kwargs)
+      :async:
+      :noindexentry:
+
+      Send the same request concurrently to mirrored URLs and return the first
+      response for which *response_validator* returns ``True``.
+
+      The validator is called after response headers and status are available,
+      so it can inspect headers such as a resource version without reading the
+      response body. Rejected responses are closed immediately, and requests
+      that have not produced a response are cancelled before the accepted
+      :class:`ClientResponse` is returned. The accepted response remains open
+      and its body can be streamed normally.
+
+      If every mirror request fails, the single exception is raised directly;
+      multiple failures are raised as an :class:`ExceptionGroup` or
+      :class:`BaseExceptionGroup` when appropriate. If the awaiting task is
+      cancelled, all mirror requests are cancelled and their connections are
+      released.
+
+      Because every mirror receives the same method and request options,
+      callers should only race requests with bodies that are safe to send more
+      than once.
+
+      :param str method: HTTP method.
+
+      :param urls: Sequence of mirrored request URLs. Each item may be a
+         :class:`str` or :class:`~yarl.URL`.
+
+      :param collections.abc.Callable response_validator: Synchronous callable
+         receiving a :class:`ClientResponse` and returning whether that
+         response is acceptable.
+
+      :param kwargs: Additional request options accepted by
+         :meth:`request<aiohttp.ClientSession.request>`.
+
+      :return ClientResponse: the first accepted :class:`ClientResponse`.
+
    .. method:: get(url, *, allow_redirects=True, **kwargs)
       :async:
 

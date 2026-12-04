@@ -245,6 +245,7 @@ _RetType_co = TypeVar(
     covariant=True,
 )
 _CharsetResolver = Callable[[ClientResponse, bytes], str]
+_MirrorResponseValidator = Callable[[ClientResponse], bool]
 
 
 class _SessionOptions(TypedDict, total=False):
@@ -498,6 +499,14 @@ class ClientSession:
             **kwargs: Unpack[_RequestOptions],
         ) -> "_RequestContextManager": ...
 
+        def request_mirrors(
+            self,
+            method: str,
+            urls: Sequence[StrOrURL],
+            response_validator: _MirrorResponseValidator,
+            **kwargs: Unpack[_RequestOptions],
+        ) -> "_RequestContextManager": ...
+
     else:
 
         def request(
@@ -505,6 +514,18 @@ class ClientSession:
         ) -> "_RequestContextManager":
             """Perform HTTP request."""
             return _RequestContextManager(self._request(method, url, **kwargs))
+
+        def request_mirrors(
+            self,
+            method: str,
+            urls: Sequence[StrOrURL],
+            response_validator: _MirrorResponseValidator,
+            **kwargs: Any,
+        ) -> "_RequestContextManager":
+            """Race mirrored requests and return the first accepted response."""
+            return _RequestContextManager(
+                self._request_mirrors(method, urls, response_validator, **kwargs)
+            )
 
     def _build_url(self, str_or_url: StrOrURL) -> URL:
         url = URL(str_or_url)
@@ -978,6 +999,68 @@ class ClientSession:
                 await trace.send_request_exception(
                     method, url.update_query(params), headers, e  # type: ignore[possibly-undefined, arg-type]
                 )
+            raise
+
+    async def _request_mirrors(
+        self,
+        method: str,
+        urls: Sequence[StrOrURL],
+        response_validator: _MirrorResponseValidator,
+        **kwargs: Any,
+    ) -> ClientResponse:
+        if self.closed:
+            raise RuntimeError("Session is closed")
+        if not isinstance(urls, Sequence) or isinstance(urls, (str, bytes)):
+            raise TypeError("urls must be a non-string sequence of URLs")
+        if not urls:
+            raise ValueError("urls must not be empty")
+        if not callable(response_validator):
+            raise TypeError("response_validator must be callable")
+
+        pending = {
+            asyncio.create_task(
+                self._request(method, url, **kwargs), name=f"aiohttp-mirror-{url}"
+            )
+            for url in urls
+        }
+        failures: list[BaseException] = []
+
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    try:
+                        response = task.result()
+                    except asyncio.CancelledError:
+                        raise
+                    except BaseException as exc:
+                        failures.append(exc)
+                        continue
+
+                    try:
+                        accepted = response_validator(response)
+                    except BaseException:
+                        response.close()
+                        raise
+                    if accepted:
+                        return response
+
+                    response.close()
+
+            if not failures:
+                raise RuntimeError("No mirror response was accepted")
+            if len(failures) == 1:
+                raise failures[0]
+            if all(isinstance(failure, Exception) for failure in failures):
+                raise ExceptionGroup("All mirror requests failed", failures)
+            raise BaseExceptionGroup("All mirror requests failed", failures)
+        except BaseException:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             raise
 
     if TYPE_CHECKING:

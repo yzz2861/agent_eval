@@ -21,7 +21,8 @@ provides:
 - An **HTTP/1.1 server** (`aiohttp.web`) including routing, middleware,
   WebSocket support, static-file serving, and a Gunicorn worker.
 - An **HTTP/1.1 client** (`aiohttp.ClientSession`) including connection
-  pooling, TLS, proxy support, redirects, cookie handling, and WebSockets.
+  pooling, TLS, proxy support, redirects, cookie handling, mirrored-request
+  racing, and WebSockets.
 - Shared **wire-protocol code**: HTTP/1 parser (vendored
   [llhttp](https://github.com/nodejs/llhttp) wrapped in Cython, with a pure
   Python fallback), HTTP writer, WebSocket framing, multipart, and compression.
@@ -31,7 +32,7 @@ Key public APIs (non-exhaustive):
 | Surface | Entry points |
 | --- | --- |
 | Server | `aiohttp.web.Application`, `web.RouteTableDef`, `web.run_app`, `web.AppRunner`, `web.WebSocketResponse`, `web.FileResponse` |
-| Client | `aiohttp.ClientSession`, `aiohttp.TCPConnector`, `aiohttp.ClientResponse`, `aiohttp.UploadTracker`, `aiohttp.WSMessage`, `aiohttp.BasicAuth` |
+| Client | `aiohttp.ClientSession` (including `request_mirrors()`), `aiohttp.TCPConnector`, `aiohttp.ClientResponse`, `aiohttp.UploadTracker`, `aiohttp.WSMessage`, `aiohttp.BasicAuth` |
 | Shared | `aiohttp.MultipartReader`/`MultipartWriter`, `aiohttp.CookieJar`, `aiohttp.TraceConfig`, `aiohttp.resolver.AsyncResolver` |
 
 ---
