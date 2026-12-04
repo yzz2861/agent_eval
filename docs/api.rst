@@ -12,6 +12,21 @@ Connection
 .. autoclass:: Connection
     :special-members: __aenter__, __aexit__, __await__
 
+Data Proposals
+--------------
+
+.. autoclass:: DataProposal
+    :members:
+
+.. autoclass:: RowChange
+    :members:
+
+.. autoclass:: RowConflict
+    :members:
+
+.. autoexception:: ProposalConflictError
+    :members:
+
 Cursors
 -------
 
@@ -48,4 +63,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

@@ -18,8 +18,24 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .proposal import (
+    DataProposal,
+    ProposalConflictError,
+    RowChange,
+    RowConflict,
+    apply_update_proposal,
+    create_update_proposal,
+)
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = [
+    "connect",
+    "Connection",
+    "Cursor",
+    "DataProposal",
+    "ProposalConflictError",
+    "RowChange",
+    "RowConflict",
+]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -438,6 +454,48 @@ class Connection:
             name=name,
             sleep=sleep,
         )
+
+    async def create_update_proposal(
+        self,
+        tables: Union[str, Iterable[str]],
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+    ) -> DataProposal:
+        """
+        Run an update in an independent copy and return the affected rows.
+
+        Writes during the trial are restricted to the named tables. The source
+        database is not modified, and each returned row change includes the full
+        old row values needed to detect a later conflict.
+        """
+        if parameters is None:
+            parameters = ()
+        return await self._execute(
+            create_update_proposal, self._conn, tables, sql, tuple(parameters)
+        )
+
+    async def apply_update_proposal(self, proposal: DataProposal) -> None:
+        """
+        Apply a proposal from another connection inside a single transaction.
+
+        Rows unrelated to the proposal may change freely. If any recorded old
+        value no longer matches, every proposal change is rejected and the
+        conflicting primary keys are reported.
+        """
+        await self._execute(apply_update_proposal, self._conn, proposal)
+
+    async def propose_update(
+        self,
+        tables: Union[str, Iterable[str]],
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+    ) -> DataProposal:
+        """Alias for create_update_proposal."""
+        return await self.create_update_proposal(tables, sql, parameters)
+
+    async def apply_proposal(self, proposal: DataProposal) -> None:
+        """Alias for apply_update_proposal."""
+        await self.apply_update_proposal(proposal)
 
 
 def connect(

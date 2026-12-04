@@ -426,6 +426,170 @@ class SmokeTest(IsolatedAsyncioTestCase):
                 ],
             )
 
+    async def test_update_proposal_trial_and_apply(self):
+        async with aiosqlite.connect(self.db) as source:
+            await source.execute(
+                "create table regions (id integer primary key, code text, name text)"
+            )
+            await source.execute(
+                "insert into regions values (?, ?, ?), (?, ?, ?)",
+                (1, "old-a", "A", 2, "old-b", "B"),
+            )
+            await source.execute(
+                "create table other (id integer primary key, value text)"
+            )
+            await source.commit()
+
+            proposal = await source.create_update_proposal(
+                ("regions",),
+                "update regions set code = ? where id = ?",
+                ("new-a", 1),
+            )
+
+            source_rows = await source.execute_fetchall("select * from regions")
+            self.assertEqual(source_rows, [(1, "old-a", "A"), (2, "old-b", "B")])
+            self.assertEqual(len(proposal.changes), 1)
+            change = proposal.changes[0]
+            self.assertEqual(change.table, "regions")
+            self.assertEqual(change.primary_key, (1,))
+            self.assertEqual(change.old_values["code"], "old-a")
+            self.assertEqual(change.new_values["code"], "new-a")
+            self.assertIn('WHERE "id" IS ? AND "code" IS ?', change.statement)
+            self.assertEqual(change.parameters, ("new-a", 1, "old-a", "A"))
+
+        async with aiosqlite.connect(self.db) as target:
+            await target.execute("insert into other values (?, ?)", (9, "unrelated"))
+            await target.commit()
+            await target.apply_update_proposal(proposal)
+
+            rows = await target.execute_fetchall(
+                "select id, code from regions order by id"
+            )
+            self.assertEqual(rows, [(1, "new-a"), (2, "old-b")])
+            other = await target.execute_fetchall("select value from other")
+            self.assertEqual(other, [("unrelated",)])
+
+    async def test_update_proposal_conflict_rolls_back_all_changes(self):
+        async with aiosqlite.connect(self.db) as source:
+            await source.execute(
+                "create table regions (id integer primary key, code text, name text)"
+            )
+            await source.execute(
+                "insert into regions values (?, ?, ?), (?, ?, ?)",
+                (1, "old-a", "A", 2, "old-b", "B"),
+            )
+            await source.commit()
+
+            proposal = await source.create_update_proposal(
+                ("regions",),
+                "update regions set code = ?",
+                ("planned",),
+            )
+            self.assertEqual(len(proposal.changes), 2)
+
+        async with aiosqlite.connect(self.db) as target:
+            await target.execute(
+                "update regions set code = ? where id = ?", ("changed", 1)
+            )
+            await target.commit()
+
+            with self.assertRaises(aiosqlite.ProposalConflictError) as caught:
+                await target.apply_update_proposal(proposal)
+
+            self.assertEqual(
+                caught.exception.conflicts,
+                (
+                    aiosqlite.RowConflict(
+                        table="regions",
+                        primary_key_columns=("id",),
+                        primary_key=(1,),
+                    ),
+                ),
+            )
+            rows = await target.execute_fetchall(
+                "select id, code from regions order by id"
+            )
+            self.assertEqual(rows, [(1, "changed"), (2, "old-b")])
+
+    async def test_update_proposal_rejects_write_outside_allowed_tables(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table allowed (id integer primary key)")
+            await db.execute("create table denied (id integer primary key)")
+            await db.commit()
+
+            with self.assertRaises(sqlite3.DatabaseError):
+                await db.create_update_proposal(
+                    ("allowed",),
+                    "insert into denied values (1)",
+                )
+
+            self.assertEqual(await db.execute_fetchall("select * from denied"), [])
+
+    async def test_update_proposal_conflict_inside_external_transaction(self):
+        async with aiosqlite.connect(self.db) as source:
+            await source.execute(
+                "create table regions (id integer primary key, code text)"
+            )
+            await source.execute("insert into regions values (1, 'old')")
+            await source.commit()
+            proposal = await source.create_update_proposal(
+                "regions", "update regions set code = 'planned'"
+            )
+
+        async with aiosqlite.connect(self.db) as target:
+            await target.execute("begin immediate")
+            await target.execute(
+                "update regions set code = 'changed' where id = 1"
+            )
+
+            with self.assertRaises(aiosqlite.ProposalConflictError):
+                await target.apply_update_proposal(proposal)
+
+            await target.rollback()
+            rows = await target.execute_fetchall("select code from regions")
+            self.assertEqual(rows, [("old",)])
+
+    async def test_update_proposal_composite_primary_key(self):
+        async with aiosqlite.connect(self.db) as source:
+            await source.execute(
+                "create table region_codes "
+                "(country text, region text, code text, primary key (country, region))"
+            )
+            await source.execute(
+                "insert into region_codes values (?, ?, ?), (?, ?, ?)",
+                ("CN", "BJ", "old", "CN", "SH", "keep"),
+            )
+            await source.commit()
+
+            proposal = await source.propose_update(
+                "region_codes",
+                "update region_codes set code = ? where country = ? and region = ?",
+                ("new", "CN", "BJ"),
+            )
+
+            change = proposal.changes[0]
+            self.assertEqual(change.primary_key_columns, ("country", "region"))
+            self.assertEqual(change.primary_key, ("CN", "BJ"))
+            self.assertEqual(
+                change.old_values,
+                {"country": "CN", "region": "BJ", "code": "old"},
+            )
+
+        async with aiosqlite.connect(self.db) as target:
+            await target.execute(
+                "update region_codes set code = ? "
+                "where country = ? and region = ?",
+                ("changed", "CN", "BJ"),
+            )
+            await target.commit()
+
+            with self.assertRaises(aiosqlite.ProposalConflictError) as caught:
+                await target.apply_proposal(proposal)
+
+            self.assertEqual(
+                caught.exception.conflicts[0].primary_key, ("CN", "BJ")
+            )
+
     async def test_cursor_on_closed_connection(self):
         db = await aiosqlite.connect(self.db)
 
