@@ -2735,12 +2735,71 @@ def _rangeiter(fp, offset, limit, bufsize=1024 * 1024):
         yield part
 
 
+def _accepts_encoding(accept_encoding, coding='gzip'):
+    """ Return whether an Accept-Encoding header allows *coding*.
+
+    Missing headers, identity and explicit coding;q=0 do not select the
+    coding. A wildcard (*) is honored unless it carries a non-positive q.
+    """
+    if not accept_encoding:
+        return False
+    wildcard_quality = None
+    for part in accept_encoding.split(','):
+        name, _, parameters = part.strip().partition(';')
+        name = name.strip().lower()
+        quality = 1.0
+        for parameter in parameters.split(';'):
+            parameter = parameter.strip()
+            if parameter.lower().startswith('q='):
+                try:
+                    quality = float(parameter[2:].strip())
+                except ValueError:
+                    quality = 0.0
+        if name == coding:
+            return quality > 0.0
+        if name == '*':
+            wildcard_quality = quality
+    return wildcard_quality is not None and wildcard_quality > 0.0
+
+
+def _same_release_gzip_variant(source_path, variant_path, clock_skew=1.0):
+    """ Check that a precompressed .gz variant belongs to the source release.
+
+    A release publishes the plain file and then regenerates the gzip variant.
+    When the plain file is replaced first (the old gzip is still on disk), the
+    source mtime is newer than the variant mtime and the variant is stale. The
+    gzip magic bytes additionally ensure the sibling is a real gzip stream.
+    """
+    try:
+        source_mtime = os.stat(source_path).st_mtime
+        variant_stat = os.stat(variant_path)
+        with open(variant_path, 'rb') as stream:
+            magic = stream.read(2)
+    except OSError:
+        return False
+    if magic != b'\x1f\x8b':
+        return False
+    return variant_stat.st_mtime + clock_skew >= source_mtime
+
+
+def _append_vary(headers, value):
+    """ Add *value* to the Vary header without duplicating it. """
+    existing = headers.get('Vary')
+    if not existing:
+        headers['Vary'] = value
+        return
+    values = [item.strip() for item in existing.split(',') if item.strip()]
+    if value.lower() not in [item.lower() for item in values]:
+        headers['Vary'] = existing.rstrip(', ') + ', ' + value
+
+
 def static_file(filename, root,
                 mimetype=True,
                 download=False,
                 charset='UTF-8',
                 etag=None,
-                headers=None):
+                headers=None,
+                gzip=False):
     """ Open a file in a safe way and return an instance of :exc:`HTTPResponse`
         that can be sent back to the client.
 
@@ -2759,6 +2818,16 @@ def static_file(filename, root,
             If set to ``False``, ETag handling is disabled.
             (default: auto-generate ETag from file metadata)
         :param headers: Additional headers dict to add to the response.
+        :param gzip: Opt in to precompressed variant negotiation (default False,
+            legacy behavior). When true and the request advertises gzip in
+            Accept-Encoding, a sibling <filename>.gz is used only when it is a
+            valid gzip stream from the same release as the requested file (its
+            mtime is not older than the source's, so an old gzip left by a
+            source-first replacement is ignored). Content-Encoding is set only
+            for the selected variant; MIME guessing, ETag, Last-Modified,
+            Content-Length, conditional requests and Range all describe the
+            representation actually sent. A Vary: Accept-Encoding header is
+            added while the feature is enabled.
 
         While checking user input is always a good idea, this function provides
         additional protection against malicious ``filename`` parameters from
@@ -2785,6 +2854,21 @@ def static_file(filename, root,
     if not os.access(filename, os.R_OK):
         return HTTPError(403, "You do not have permission to access this file.")
 
+    # Select the representation that will actually be sent. Every header and
+    # the body below must describe this file, not the logical request name.
+    send_filename = filename
+    content_encoding = None
+    if gzip:
+        _append_vary(headers, 'Accept-Encoding')
+        variant_filename = filename + '.gz'
+        if (_accepts_encoding(getenv('HTTP_ACCEPT_ENCODING'))
+                and variant_filename.startswith(root)
+                and os.path.isfile(variant_filename)
+                and os.access(variant_filename, os.R_OK)
+                and _same_release_gzip_variant(filename, variant_filename)):
+            send_filename = variant_filename
+            content_encoding = 'gzip'
+
     if mimetype is True:
         name = download if isinstance(download, str) else filename
         mimetype, encoding = mimetypes.guess_type(name)
@@ -2800,6 +2884,9 @@ def static_file(filename, root,
     if mimetype:
         headers['Content-Type'] = mimetype
 
+    if content_encoding:
+        headers['Content-Encoding'] = content_encoding
+
     if download is True:
         download = os.path.basename(filename)
 
@@ -2807,14 +2894,14 @@ def static_file(filename, root,
         download = download.replace('"', '')
         headers['Content-Disposition'] = 'attachment; filename="%s"' % download
 
-    stats = os.stat(filename)
+    stats = os.stat(send_filename)
     headers['Content-Length'] = clen = stats.st_size
     headers['Last-Modified'] = email.utils.formatdate(stats.st_mtime, usegmt=True)
     headers['Date'] = email.utils.formatdate(time.time(), usegmt=True)
 
     if etag is None:
         etag = '"%s"' % hashlib.sha1(tob('%d:%d:%d:%d:%s' % (
-            stats.st_dev, stats.st_ino, stats.st_mtime, clen, filename
+            stats.st_dev, stats.st_ino, stats.st_mtime, clen, send_filename
         ))).hexdigest()
 
     if etag:
@@ -2830,7 +2917,7 @@ def static_file(filename, root,
         if ims >= stats.st_mtime:
             return HTTPResponse(status=304, **headers)
 
-    body = '' if request.method == 'HEAD' else open(filename, 'rb')
+    body = '' if request.method == 'HEAD' else open(send_filename, 'rb')
 
     headers["Accept-Ranges"] = "bytes"
     range_header = getenv('HTTP_RANGE')

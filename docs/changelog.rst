@@ -54,6 +54,15 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* :func:`static_file` gained an opt-in ``gzip=True`` mode that negotiates a
+  precompressed ``<filename>.gz`` sibling for clients sending
+  ``Accept-Encoding: gzip``. The variant is only selected when it is a valid
+  gzip stream from the same release as the source file (a stale gzip left by a
+  source-first replacement is ignored). Content-Encoding, ETag,
+  Last-Modified, Content-Length, conditional requests and Range handling all
+  describe the representation actually sent. The ``Vary: Accept-Encoding``
+  header is added while the feature is enabled, and the default behavior of
+  :func:`static_file` is unchanged.
 
 
 Release 0.13
