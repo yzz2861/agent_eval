@@ -708,14 +708,18 @@ class Cache:
     @cl.contextmanager
     def _transact(self, retry=False, filename=None):
         sql = self._sql
-        filenames = []
         _disk_remove = self._disk.remove
         tid = threading.get_ident()
         txn_id = self._txn_id
 
         if tid == txn_id:
             begin = False
+            filenames = getattr(self._local, 'txn_filenames', None)
+            if filenames is None:  # pragma: no cover - defensive fallback
+                filenames = []
         else:
+            filenames = []
+            self._local.txn_filenames = filenames
             while True:
                 try:
                     sql('BEGIN IMMEDIATE')
@@ -725,6 +729,7 @@ class Cache:
                 except sqlite3.OperationalError:
                     if retry:
                         continue
+                    del self._local.txn_filenames
                     if filename is not None:
                         _disk_remove(filename)
                     raise Timeout from None
@@ -735,16 +740,18 @@ class Cache:
             if begin:
                 assert self._txn_id == tid
                 self._txn_id = None
+                del self._local.txn_filenames
                 sql('ROLLBACK')
             raise
         else:
             if begin:
                 assert self._txn_id == tid
                 self._txn_id = None
+                del self._local.txn_filenames
                 sql('COMMIT')
-            for name in filenames:
-                if name is not None:
-                    _disk_remove(name)
+                for name in filenames:
+                    if name is not None:
+                        _disk_remove(name)
 
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.

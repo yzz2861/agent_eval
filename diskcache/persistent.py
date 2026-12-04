@@ -16,6 +16,37 @@ from shutil import rmtree
 from .core import ENOVAL, Cache
 
 
+_UNSET = object()
+
+
+def _resolve_group(spec, item):
+    """Resolve a group specification against a deque item."""
+    if spec is None:
+        return item
+    if callable(spec):
+        return spec(item)
+    if isinstance(spec, (tuple, list)):
+        return tuple(_resolve_group(part, item) for part in spec)
+
+    try:
+        return item[spec]
+    except (KeyError, IndexError, TypeError):
+        return getattr(item, spec)
+
+
+def _make_group(key, category, publisher):
+    """Build a grouping function from item fields or callables."""
+    specs = [spec for spec in (key, category, publisher) if spec is not None]
+
+    if not specs:
+        return lambda item: item
+    if len(specs) == 1:
+        spec = specs[0]
+        return lambda item: _resolve_group(spec, item)
+
+    return lambda item: tuple(_resolve_group(spec, item) for spec in specs)
+
+
 def _make_compare(seq_op, doc):
     """Make compare method with Sequence semantics."""
 
@@ -427,6 +458,178 @@ class Deque(Sequence):
         """
         for value in iterable:
             self._appendleft(value)
+
+    def fold(
+        self,
+        *args,
+        key=None,
+        category=None,
+        publisher=None,
+        group_by=None,
+        group_key=None,
+        group=None,
+        by=None,
+        side=None,
+        keep=None,
+        retry=True,
+    ):
+        """Collapse contiguous runs of items with the same group key.
+
+        Folding is explicit and in-place. Items in each contiguous run are
+        reduced to one item. By default, the item most recently inserted into
+        the run is retained. When `side` is given, the item nearest that
+        endpoint is retained instead. Items with the same group that are
+        separated by another group are retained.
+
+        Grouping may be specified by position or keyword. A group may be a
+        callable accepting an item, an attribute/mapping name, an index, or a
+        tuple of such specifications. The `category` and `publisher` keywords
+        group by both fields, in that order.
+
+        The operation is atomic. File references retired by the fold are
+        removed only after the transaction commits. If the transaction
+        rolls back, those files remain readable.
+
+        :param args: grouping specification(s) and optional side
+        :param key: grouping specification or callable
+        :param category: category grouping specification
+        :param publisher: publisher grouping specification
+        :param group_by: alias for `key`
+        :param group_key: alias for `key`
+        :param group: alias for `key`
+        :param by: alias for `key`
+        :param str side: endpoint order, 'front'/'left' or 'back'/'right'
+            (default None or 'both', fold from both endpoints)
+        :param keep: `'endpoint'` (default), `'latest'`, or `'earliest'`
+        :param bool retry: retry if database timeout occurs (default True)
+        :return: number of items removed by the fold
+
+        """
+        if key is None:
+            for alias in (group_by, group_key, group, by):
+                if alias is not None:
+                    key = alias
+                    break
+
+        if keep is None:
+            keep = 'endpoint'
+        if keep not in ('endpoint', 'first', 'last', 'earliest', 'latest'):
+            raise ValueError(
+                'keep must be "endpoint", "first", "last", "earliest",'
+                ' or "latest"'
+            )
+
+        if len(args) > 3:
+            raise TypeError('fold() takes at most 3 positional arguments')
+
+        def is_side(value):
+            return value in ('front', 'left', 'back', 'right', 'both')
+
+        if len(args) == 1:
+            if side is None and is_side(args[0]):
+                side = args[0]
+            elif key is None:
+                key = args[0]
+            else:
+                raise TypeError('fold() got multiple grouping values')
+        elif len(args) == 2:
+            if is_side(args[1]):
+                if side is not None or key is not None:
+                    raise TypeError('fold() got multiple side values')
+                key, side = args
+            elif category is None and publisher is None and key is None:
+                key = (args[0], args[1])
+            else:
+                category, publisher = args
+        elif len(args) == 3:
+            category, publisher, side = args
+
+        if side == 'left':
+            side = 'front'
+        elif side == 'right':
+            side = 'back'
+        elif side == 'both':
+            side = None
+        elif side is not None and side not in ('front', 'back'):
+            raise ValueError(
+                'side must be "front", "left", "back", "right", or'
+                ' "both"'
+            )
+
+        group = _make_group(key, category, publisher)
+        cache = self._cache
+        select = (
+            'SELECT rowid, key, store_time, mode, filename, value FROM Cache'
+            ' ORDER BY key ASC, raw ASC'
+        )
+
+        # Use the cache transaction directly so retired filenames are handed
+        # to the outermost transaction. A nested transaction would remove them
+        # before an enclosing transaction had a chance to commit.
+        # pylint: disable=protected-access
+        with cache._transact(retry=retry) as (sql, cleanup):
+            rows = sql(select).fetchall()
+            runs = []
+            current_group = _UNSET
+            current_entries = []
+            removed = 0
+
+            for rowid, db_key, store_time, mode, filename, value in rows:
+                try:
+                    item = cache._disk.fetch(mode, filename, value, False)
+                except IOError:
+                    if current_entries:
+                        runs.append((current_group, current_entries))
+                        current_group = _UNSET
+                        current_entries = []
+                    continue
+
+                group_value = group(item)
+                row = (rowid, filename, db_key, store_time)
+
+                if (
+                    current_group is not _UNSET
+                    and group_value == current_group
+                ):
+                    current_entries.append(row)
+                else:
+                    if current_entries:
+                        runs.append((current_group, current_entries))
+                    current_group = group_value
+                    current_entries = [row]
+
+            if current_entries:
+                runs.append((current_group, current_entries))
+
+            for _, entries in runs:
+                def insertion_order(pos):
+                    row = entries[pos]
+                    return row[3], abs(row[2] - 500000000000000)
+
+                if keep in ('first', 'earliest'):
+                    index = min(range(len(entries)), key=insertion_order)
+                elif keep in ('last', 'latest'):
+                    index = max(range(len(entries)), key=insertion_order)
+                elif keep == 'endpoint' and side == 'front':
+                    index = 0
+                elif keep == 'endpoint' and side == 'back':
+                    index = -1
+                else:
+                    index = max(range(len(entries)), key=insertion_order)
+
+                keep_index = index if index >= 0 else len(entries) + index
+                for offset, (rowid, filename, _, _) in enumerate(entries):
+                    if offset == keep_index:
+                        continue
+                    sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+                    cleanup(filename)
+                    removed += 1
+
+        return removed
+
+    collapse = fold
+    coalesce = fold
+    compact = fold
 
     def peek(self):
         """Peek at value at back of deque.

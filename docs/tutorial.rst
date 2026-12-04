@@ -576,6 +576,13 @@ limitations prohibit holding all items in memory at the same time. The deque
 uses a fixed amount of memory regardless of the size or number of items stored
 inside it.
 
+Bursts of equivalent requests can be folded with :meth:`Deque.fold
+<diskcache.Deque.fold>`. :meth:`Deque.fold <diskcache.Deque.fold>` collapses
+each contiguous run of items that share a category and publisher, retaining
+the most recently inserted item by default. The fold is atomic, and external
+files belonging to discarded items are removed only after the transaction
+commits.
+
 Index
 -----
 

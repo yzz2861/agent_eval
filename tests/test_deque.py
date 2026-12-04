@@ -1,5 +1,6 @@
 """Test diskcache.persistent.Deque."""
 
+import os
 import pickle
 import shutil
 import tempfile
@@ -203,6 +204,86 @@ def test_extendleft(deque):
     sequence = list('abcde')
     deque.extendleft(sequence)
     assert deque == list(reversed(sequence))
+
+
+def test_fold_grouped_ends_reopen(tmp_path):
+    directory = str(tmp_path / 'deque')
+    deque = dc.Deque(directory=directory)
+
+    for num in range(10):
+        value = {
+            'category': 'thumbnail',
+            'publisher': 'camera-A',
+            'num': num,
+            'thumbnail': b'x' * (40_000 + num),
+        }
+        deque.appendleft(value)
+
+    for num in range(10):
+        value = {
+            'category': 'thumbnail',
+            'publisher': 'camera-B',
+            'num': num,
+            'thumbnail': b'y' * (40_000 + num),
+        }
+        deque.append(value)
+
+    assert deque.fold(category='category', publisher='publisher') == 18
+    assert [(item['publisher'], item['num']) for item in deque] == [
+        ('camera-A', 9),
+        ('camera-B', 9),
+    ]
+
+    deque.cache.close()
+    del deque
+
+    deque = dc.Deque(directory=directory)
+    assert [(item['publisher'], item['num']) for item in deque] == [
+        ('camera-A', 9),
+        ('camera-B', 9),
+    ]
+
+    rows = deque.cache._sql(  # pylint: disable=protected-access
+        'SELECT filename FROM Cache WHERE filename IS NOT NULL'
+    ).fetchall()
+    assert len(rows) == len(deque)
+    assert all(
+        os.path.exists(os.path.join(directory, name)) for (name,) in rows
+    )
+
+
+def test_fold_is_contiguous(deque):
+    deque.extend('AABBAA')
+    assert deque.fold() == 3
+    assert deque == 'ABA'
+
+
+def test_fold_rollback_keeps_files(tmp_path):
+    directory = str(tmp_path / 'deque')
+    deque = dc.Deque(directory=directory)
+
+    for num in range(4):
+        deque.append(
+            {
+                'publisher': 'camera-A',
+                'num': num,
+                'thumbnail': b'x' * (40_000 + num),
+            }
+        )
+
+    with pytest.raises(RuntimeError):
+        with deque.transact():
+            assert deque.fold(key='publisher') == 3
+            raise RuntimeError('rollback')
+
+    assert len(deque) == 4
+    rows = deque.cache._sql(  # pylint: disable=protected-access
+        'SELECT filename FROM Cache WHERE filename IS NOT NULL'
+    ).fetchall()
+    assert len(rows) == 4
+    assert all(
+        os.path.exists(os.path.join(directory, name)) for (name,) in rows
+    )
 
 
 def test_pop(deque):
