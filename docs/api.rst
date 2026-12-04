@@ -196,6 +196,10 @@ Useful Functions and Classes
 
 .. autofunction:: url_for
 
+.. autofunction:: public_url_for
+
+.. autofunction:: internal_url_for
+
 .. autofunction:: abort
 
 .. autofunction:: redirect

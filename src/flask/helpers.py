@@ -251,6 +251,66 @@ def url_for(
     )
 
 
+def public_url_for(
+    endpoint: str,
+    *,
+    _anchor: str | None = None,
+    _method: str | None = None,
+    **values: t.Any,
+) -> str:
+    """Generate an absolute URL for users to reach the given endpoint,
+    based on the :data:`PUBLIC_URL_ROOT` config.
+
+    This requires an active request or application context, and calls
+    :meth:`current_app.public_url_for() <flask.Flask.public_url_for>`.
+    See that method for full documentation.
+
+    :param endpoint: The endpoint name associated with the URL to
+        generate. If this starts with a ``.``, the current blueprint
+        name (if any) will be used.
+    :param _anchor: If given, append this as ``#anchor`` to the URL.
+    :param _method: If given, generate the URL associated with this
+        method for the endpoint.
+    :param values: Values to use for the variable parts of the URL
+        rule. Unknown keys are appended as query string arguments.
+
+    .. versionadded:: 3.2
+    """
+    return current_app.public_url_for(
+        endpoint, _anchor=_anchor, _method=_method, **values
+    )
+
+
+def internal_url_for(
+    endpoint: str,
+    *,
+    _anchor: str | None = None,
+    _method: str | None = None,
+    **values: t.Any,
+) -> str:
+    """Generate an absolute URL for internal services to reach the
+    given endpoint, based on the :data:`INTERNAL_URL_ROOT` config.
+
+    This requires an active request or application context, and calls
+    :meth:`current_app.internal_url_for() <flask.Flask.internal_url_for>`.
+    See that method for full documentation.
+
+    :param endpoint: The endpoint name associated with the URL to
+        generate. If this starts with a ``.``, the current blueprint
+        name (if any) will be used.
+    :param _anchor: If given, append this as ``#anchor`` to the URL.
+    :param _method: If given, generate the URL associated with this
+        method for the endpoint.
+    :param values: Values to use for the variable parts of the URL
+        rule. Unknown keys are appended as query string arguments.
+
+    .. versionadded:: 3.2
+    """
+    return current_app.internal_url_for(
+        endpoint, _anchor=_anchor, _method=_method, **values
+    )
+
+
 def redirect(
     location: str, code: int = 303, Response: type[BaseResponse] | None = None
 ) -> BaseResponse:

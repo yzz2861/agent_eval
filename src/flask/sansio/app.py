@@ -374,6 +374,15 @@ class App(Scaffold):
         #: .. versionadded:: 0.7
         self.blueprints: dict[str, Blueprint] = {}
 
+        #: Maps registered blueprint names to the URL prefix each
+        #: blueprint was mounted under, including any prefix inherited
+        #: from parent blueprints it is nested in. ``None`` means the
+        #: blueprint is mounted at the application's root. See
+        #: :meth:`blueprint_mount_root`.
+        #:
+        #: .. versionadded:: 3.2
+        self._blueprint_mounts: dict[str, str | None] = {}
+
         #: a place where extensions can store application specific state.  For
         #: example this is where an extension could store database engines and
         #: similar things.
@@ -601,6 +610,29 @@ class App(Scaffold):
         .. versionadded:: 0.11
         """
         return self.blueprints.values()
+
+    def blueprint_mount_root(self, name: str) -> str:
+        """Return the URL path prefix the blueprint ``name`` is mounted
+        under. For blueprints nested in other blueprints, this is the
+        combined prefix of the whole chain. Returns ``"/"`` if the
+        blueprint was registered without a prefix.
+
+        This only reflects the prefixes the blueprints were registered
+        with. It does not include :data:`APPLICATION_ROOT` or any proxy
+        prefix the deployment may add in front of the application.
+
+        :param name: The name the blueprint was registered with, which
+            is dotted for nested blueprints, such as ``"api.files"``.
+        :raises KeyError: If no blueprint is registered with ``name``.
+
+        .. versionadded:: 3.2
+        """
+        prefix = self._blueprint_mounts[name]
+
+        if prefix is None:
+            return "/"
+
+        return prefix
 
     @setupmethod
     def add_url_rule(

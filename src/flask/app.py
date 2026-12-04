@@ -213,6 +213,8 @@ class Flask(App):
         "TRUSTED_HOSTS": None,
         "SERVER_NAME": None,
         "APPLICATION_ROOT": "/",
+        "PUBLIC_URL_ROOT": None,
+        "INTERNAL_URL_ROOT": None,
         "SESSION_COOKIE_NAME": "session",
         "SESSION_COOKIE_DOMAIN": None,
         "SESSION_COOKIE_PATH": None,
@@ -1263,6 +1265,128 @@ class Flask(App):
             rv = f"{rv}#{_anchor}"
 
         return rv
+
+    def public_url_for(
+        self,
+        /,
+        endpoint: str,
+        *,
+        _anchor: str | None = None,
+        _method: str | None = None,
+        **values: t.Any,
+    ) -> str:
+        """Generate an absolute URL for users to reach the given
+        endpoint, based on the :data:`PUBLIC_URL_ROOT` config. This is
+        one half of the dual-deployment URL generation pair, see
+        :meth:`internal_url_for` for the other half.
+
+        Use this when the address users load in their browser differs
+        from the address the server sees, for example when the site is
+        served behind a proxy or CDN, possibly under an extra path
+        prefix. Endpoint and value handling is identical to
+        :meth:`url_for`, including endpoints on nested blueprints.
+
+        This works both during a request and outside one, such as in a
+        cron or worker process. The configured root is always used, the
+        active request's host never leaks into the result. If
+        :data:`PUBLIC_URL_ROOT` is not set, this behaves like
+        :meth:`url_for` with ``_external=True``.
+
+        .. code-block:: python
+
+            app.config["PUBLIC_URL_ROOT"] = "https://files.example.com/gateway"
+            app.public_url_for("api.files.download", token=token)
+            # https://files.example.com/gateway/api/files/download/abc
+
+        :param endpoint: The endpoint name associated with the URL to
+            generate. If this starts with a ``.``, the current
+            blueprint name (if any) will be used.
+        :param _anchor: If given, append this as ``#anchor`` to the URL.
+        :param _method: If given, generate the URL associated with this
+            method for the endpoint.
+        :param values: Values to use for the variable parts of the URL
+            rule. Unknown keys are appended as query string arguments.
+
+        .. versionadded:: 3.2
+        """
+        return self._deployment_url_for(
+            "PUBLIC_URL_ROOT", endpoint, _anchor=_anchor, _method=_method, **values
+        )
+
+    def internal_url_for(
+        self,
+        /,
+        endpoint: str,
+        *,
+        _anchor: str | None = None,
+        _method: str | None = None,
+        **values: t.Any,
+    ) -> str:
+        """Generate an absolute URL for other services, or the ops
+        process itself, to reach the given endpoint, based on the
+        :data:`INTERNAL_URL_ROOT` config. This is one half of the
+        dual-deployment URL generation pair, see :meth:`public_url_for`
+        for the other half.
+
+        Use this for addresses that stay within the internal network,
+        such as a verification callback one of your own services makes
+        against this one. Endpoint and value handling is identical to
+        :meth:`url_for`, including endpoints on nested blueprints.
+
+        This works both during a request and outside one, such as in a
+        cron or worker process. The configured root is always used, the
+        active request's host never leaks into the result. If
+        :data:`INTERNAL_URL_ROOT` is not set, this behaves like
+        :meth:`url_for` with ``_external=True``.
+
+        .. code-block:: python
+
+            app.config["INTERNAL_URL_ROOT"] = "http://127.0.0.1:5000"
+            app.internal_url_for("api.files.verify", token=token)
+            # http://127.0.0.1:5000/api/files/verify/abc
+
+        :param endpoint: The endpoint name associated with the URL to
+            generate. If this starts with a ``.``, the current
+            blueprint name (if any) will be used.
+        :param _anchor: If given, append this as ``#anchor`` to the URL.
+        :param _method: If given, generate the URL associated with this
+            method for the endpoint.
+        :param values: Values to use for the variable parts of the URL
+            rule. Unknown keys are appended as query string arguments.
+
+        .. versionadded:: 3.2
+        """
+        return self._deployment_url_for(
+            "INTERNAL_URL_ROOT", endpoint, _anchor=_anchor, _method=_method, **values
+        )
+
+    def _deployment_url_for(
+        self, config_key: str, endpoint: str, /, **kwargs: t.Any
+    ) -> str:
+        """Build an external URL for ``endpoint`` against the base URL
+        stored in the ``config_key`` config value, falling back to the
+        regular :meth:`url_for` behavior if it is not set.
+        """
+        base_url = self.config[config_key]
+
+        if base_url is None:
+            return self.url_for(endpoint, _external=True, **kwargs)
+
+        # Resolve a relative endpoint against the current request now.
+        # The synthetic context pushed below has no matched blueprint.
+        if (
+            endpoint[:1] == "."
+            and (ctx := _cv_app.get(None)) is not None
+            and ctx.has_request
+            and ctx.request.blueprint is not None
+        ):
+            endpoint = f"{ctx.request.blueprint}{endpoint}"
+
+        # Bind the URL map to the configured deployment root rather
+        # than to the active request or SERVER_NAME. A path part in the
+        # root, such as a proxy prefix, becomes the script name.
+        with self.test_request_context(base_url=base_url):
+            return self.url_for(endpoint, _external=True, **kwargs)
 
     def make_response(self, rv: ft.ResponseReturnValue) -> Response:
         """Convert the return value from a view function to an instance of

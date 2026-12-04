@@ -30,6 +30,15 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add ``app.public_url_for`` and ``app.internal_url_for``, along with the
+    matching ``flask.public_url_for`` and ``flask.internal_url_for`` helpers,
+    to generate absolute URLs for dual deployments where the user-facing base
+    URL differs from the service-internal one. They are configured with the
+    new ``PUBLIC_URL_ROOT`` and ``INTERNAL_URL_ROOT`` config, reuse the
+    regular endpoint and value building, and work both during a request and
+    in ops processes outside one.
+-   Add ``app.blueprint_mount_root`` to query the URL prefix a (possibly
+    nested) blueprint is mounted under.
 
 
 Version 3.1.3

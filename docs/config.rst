@@ -311,6 +311,36 @@ The following configuration values are used internally by Flask:
 
     Default: ``'/'``
 
+.. py:data:: PUBLIC_URL_ROOT
+
+    The base URL users use to reach the application, used by
+    :meth:`Flask.public_url_for` to generate user-facing absolute URLs.
+    May include a path prefix if the site is served behind a proxy that
+    forwards one, for example ``https://files.example.com/gateway``.
+
+    This is independent of the active request and of ``SERVER_NAME``, so
+    it works the same during a request and in an ops process such as a
+    cron job or worker.
+
+    Default: ``None``
+
+    .. versionadded:: 3.2
+
+.. py:data:: INTERNAL_URL_ROOT
+
+    The base URL other services, or the application itself, use to reach
+    the application over the internal network, used by
+    :meth:`Flask.internal_url_for` to generate service-internal absolute
+    URLs, for example ``http://127.0.0.1:5000``.
+
+    This is independent of the active request and of ``SERVER_NAME``, so
+    it works the same during a request and in an ops process such as a
+    cron job or worker.
+
+    Default: ``None``
+
+    .. versionadded:: 3.2
+
 .. py:data:: PREFERRED_URL_SCHEME
 
     Use this scheme for generating external URLs when not in a request context.
