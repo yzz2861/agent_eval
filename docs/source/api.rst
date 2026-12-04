@@ -399,6 +399,10 @@ The Connection object
    .. automethod:: send
    .. automethod:: send_with_data_passthrough
    .. automethod:: send_failed
+   .. automethod:: start_upload
+   .. automethod:: send_with_body
+   .. automethod:: start_body
+   .. automethod:: send_body
 
    .. automethod:: start_next_cycle
 
@@ -444,6 +448,46 @@ The Connection object
       :attr:`client_is_waiting_for_100_continue`.
 
    .. autoattribute:: trailing_data
+
+
+.. _gated-uploads:
+
+Gated body uploads
+------------------
+
+For clients that send large request bodies, :meth:`Connection.start_upload`
+provides an optional controller that keeps the body source closed until two
+independent gates have opened: the transport has written the request headers,
+and the peer is ready to receive the body.  The latter gate follows
+``Expect: 100-continue`` by default, or can be opened explicitly for callers
+that choose not to wait for a 100 response.
+
+.. autoclass:: BodyUpload
+
+   .. automethod:: headers_sent
+   .. automethod:: peer_ready
+   .. automethod:: body_source
+   .. automethod:: next_event
+   .. automethod:: send_next
+   .. automethod:: send_failed
+   .. automethod:: abort
+
+   .. autoattribute:: wait_for_100_continue
+   .. autoattribute:: headers_written
+   .. autoattribute:: peer_gate_open
+   .. autoattribute:: factory_called
+   .. autoattribute:: factory_call_count
+   .. autoattribute:: body_opened
+   .. autoattribute:: aborted
+   .. autoattribute:: finished
+
+When a final response such as ``417 Expectation Failed`` arrives before the
+body source has been opened, the controller aborts the upload without calling
+the body factory.  A failed write should be reported with
+:meth:`BodyUpload.send_failed`, which closes the body source and calls
+:meth:`Connection.send_failed` so the connection is not returned to a pool.
+The controller is detached automatically when
+:meth:`Connection.start_next_cycle` begins the next cycle.
 
 
 .. _error-handling:

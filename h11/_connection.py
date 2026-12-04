@@ -37,6 +37,7 @@ from ._state import (
     SERVER,
     SWITCHED_PROTOCOL,
 )
+from ._upload import BodyFactory, BodyUpload
 from ._util import (  # Import the internal things we need
     LocalProtocolError,
     RemoteProtocolError,
@@ -203,6 +204,8 @@ class Connection:
         # transitions, so no need to bother ConnectionState with it:
         self.client_is_waiting_for_100_continue = False
 
+        self._active_upload: Optional["BodyUpload"] = None
+
     @property
     def states(self) -> Dict[Type[Sentinel], Type[Sentinel]]:
         """A dictionary like::
@@ -247,6 +250,8 @@ class Connection:
         old_states = dict(self._cstate.states)
         self._cstate.start_next_cycle()
         self._request_method = None
+        if self._active_upload is not None:
+            self._active_upload._cycle_reset()
         # self.their_http_version gets left alone, since it presumably lasts
         # beyond a single request/response cycle
         assert not self.client_is_waiting_for_100_continue
@@ -481,6 +486,8 @@ class Connection:
             event = self._extract_next_receive_event()
             if event not in [NEED_DATA, PAUSED]:
                 self._process_event(self.their_role, cast(Event, event))
+                if self._active_upload is not None:
+                    self._active_upload._connection_event(cast(Event, event))
             if event is NEED_DATA:
                 if len(self._receive_buffer) > self._max_incomplete_event_size:
                     # 431 is "Request header fields too large" which is pretty
@@ -494,6 +501,8 @@ class Connection:
                     raise RemoteProtocolError("peer unexpectedly closed connection")
             return event
         except BaseException as exc:
+            if self._active_upload is not None:
+                self._active_upload._connection_send_failed()
             self._process_error(self.their_role)
             if isinstance(exc, LocalProtocolError):
                 exc._reraise_as_remote_protocol_error()
@@ -569,8 +578,12 @@ class Connection:
                 assert writer is not None
                 data_list: List[bytes] = []
                 writer(event, data_list.append)
+                if self._active_upload is not None:
+                    self._active_upload._connection_sent_event(event)
                 return data_list
         except:
+            if self._active_upload is not None:
+                self._active_upload._connection_send_failed()
             self._process_error(self.our_role)
             raise
 
@@ -582,7 +595,98 @@ class Connection:
         :data:`ERROR` -- see :ref:`error-handling` for discussion.
 
         """
+        if self._active_upload is not None:
+            self._active_upload._connection_send_failed()
         self._process_error(self.our_role)
+
+    def start_upload(
+        self,
+        request: Request,
+        body_factory: "BodyFactory",
+        *,
+        wait_for_100_continue: Optional[bool] = None,
+        expect_100_continue: Optional[bool] = None,
+    ) -> "BodyUpload":
+        """Start a request with a gated, lazily opened body source.
+
+        This sends *request* and returns a :class:`BodyUpload` controller.  The
+        controller's :attr:`BodyUpload.header_bytes` must be written to the
+        peer, and then :meth:`BodyUpload.headers_sent` must be called.  The
+        body factory is not invoked until that has happened and the peer is
+        ready: for an ``Expect: 100-continue`` request, readiness means a
+        ``100 Continue`` response has been observed.  Passing
+        ``wait_for_100_continue=False`` explicitly sends the body as soon as the
+        headers have been written, without waiting for a 100 response.
+
+        If h11 is waiting for a 100-continue response and a final response
+        arrives first, the upload is aborted and the body factory is never
+        called.  The same is true if the header write fails.  Completed uploads
+        are cleared automatically by :meth:`start_next_cycle`.
+        """
+        if self._active_upload is not None:
+            if not self._active_upload.finished:
+                raise LocalProtocolError("A request body upload is already active")
+            self._active_upload._detach()
+
+        upload = BodyUpload(
+            self,
+            body_factory,
+            request=request,
+            wait_for_100_continue=wait_for_100_continue,
+            expect_100_continue=expect_100_continue,
+        )
+        self._active_upload = upload
+        return upload
+
+    def send_with_body(
+        self,
+        request: Request,
+        body_factory: "BodyFactory",
+        *,
+        wait_for_100_continue: Optional[bool] = None,
+        expect_100_continue: Optional[bool] = None,
+    ) -> "BodyUpload":
+        """Alias for :meth:`start_upload`."""
+
+        return self.start_upload(
+            request,
+            body_factory,
+            wait_for_100_continue=wait_for_100_continue,
+            expect_100_continue=expect_100_continue,
+        )
+
+    def start_body(
+        self,
+        body_factory: "BodyFactory",
+        *,
+        wait_for_100_continue: Optional[bool] = None,
+        expect_100_continue: Optional[bool] = None,
+    ) -> "BodyUpload":
+        """Attach a gated body source after the request headers were sent.
+
+        This is the lower-level form of :meth:`start_upload` for transports
+        that have already called ``send(Request(...))`` and now want to control
+        when the body source is opened.  As with :meth:`start_upload`, the
+        transport must still call :meth:`BodyUpload.headers_sent` after the
+        header bytes have actually been written.
+        """
+        if self._active_upload is not None:
+            if not self._active_upload.finished:
+                raise LocalProtocolError("A request body upload is already active")
+            self._active_upload._detach()
+
+        upload = BodyUpload(
+            self,
+            body_factory,
+            wait_for_100_continue=wait_for_100_continue,
+            expect_100_continue=expect_100_continue,
+        )
+        self._active_upload = upload
+        return upload
+
+    begin_upload = start_upload
+    start_body_upload = start_body
+    send_body = start_body
 
     # When sending a Response, we take responsibility for a few things:
     #
