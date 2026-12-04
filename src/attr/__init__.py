@@ -11,6 +11,12 @@ from typing import Callable, Literal, Protocol
 
 from . import exceptions, setters
 from ._cmp import cmp_using
+from ._compose import (
+    ComposedField,
+    ComposePlan,
+    FieldRedefinition,
+    compose_plan,
+)
 from ._config import get_run_validators, set_run_validators
 from ._funcs import asdict, assoc, astuple, has, resolve_types
 from ._make import (
@@ -46,8 +52,11 @@ __all__ = [
     "NOTHING",
     "Attribute",
     "AttrsInstance",
+    "ComposePlan",
+    "ComposedField",
     "Converter",
     "Factory",
+    "FieldRedefinition",
     "NothingType",
     "asdict",
     "assoc",
@@ -57,6 +66,7 @@ __all__ = [
     "attributes",
     "attrs",
     "cmp_using",
+    "compose_plan",
     "converters",
     "define",
     "evolve",

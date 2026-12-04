@@ -18,11 +18,15 @@ from attr import assoc as assoc
 from attr import Attribute as Attribute
 from attr import AttrsInstance as AttrsInstance
 from attr import cmp_using as cmp_using
+from attr import compose_plan as compose_plan
+from attr import ComposePlan as ComposePlan
+from attr import ComposedField as ComposedField
 from attr import converters as converters
 from attr import Converter as Converter
 from attr import evolve as evolve
 from attr import exceptions as exceptions
 from attr import Factory as Factory
+from attr import FieldRedefinition as FieldRedefinition
 from attr import fields as fields
 from attr import fields_dict as fields_dict
 from attr import filters as filters

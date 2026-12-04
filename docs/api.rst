@@ -73,6 +73,42 @@ Core
       C2(x=42, y=[])
 
 
+.. autofunction:: compose_plan
+
+   This is useful if you want to combine fields from several independently
+   declared attrs classes into one class, with an explicit, inspectable plan
+   before any class is built.
+
+   For example:
+
+   .. doctest::
+
+      >>> @define
+      ... class Names:
+      ...     first: str
+      ...     last: str = "Doe"
+      >>> @define
+      ... class Contact:
+      ...     email: str = ""
+
+      >>> plan = attrs.compose_plan("Person", Names, Contact)
+      >>> plan.parameters
+      ('first', 'last', 'email')
+      >>> plan.source_of("email") is Contact
+      True
+      >>> Person = plan()
+      >>> Person("Jane")
+      Person(first='Jane', last='Doe', email='')
+
+
+.. autoclass:: ComposePlan
+   :members: build, source_of, field_sources, parameters
+
+.. autoclass:: ComposedField
+
+.. autoclass:: FieldRedefinition
+
+
 .. autoclass:: Factory
 
    For example:

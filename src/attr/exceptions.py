@@ -93,3 +93,20 @@ class NotCallableError(TypeError):
 
     def __str__(self):
         return str(self.msg)
+
+
+class ComposeError(ValueError):
+    """
+    Composing multiple attrs classes into one has failed.
+
+    .. versionadded:: 26.2.0
+    """
+
+
+class ComposeConflictError(ComposeError):
+    """
+    Two attrs classes declare conflicting fields, aliases, or layouts while
+    being composed into one class.
+
+    .. versionadded:: 26.2.0
+    """

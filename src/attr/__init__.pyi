@@ -345,6 +345,37 @@ def make_class(
     field_transformer: _FieldTransformer | None = ...,
 ) -> type: ...
 
+# _compose --
+
+class ComposedField:
+    name: str
+    attribute: Attribute[Any]
+    origin: type
+    redefined_from: tuple[type, ...]
+
+class FieldRedefinition:
+    name: str
+    previous: type
+    current: type
+
+class ComposePlan:
+    name: str
+    parts: tuple[type, ...]
+    fields: tuple[ComposedField, ...]
+    redefinitions: tuple[FieldRedefinition, ...]
+    slots: bool
+    @property
+    def field_sources(self) -> dict[str, type]: ...
+    @property
+    def parameters(self) -> tuple[str, ...]: ...
+    def source_of(self, name: str) -> type: ...
+    def build(self, **attributes_arguments: Any) -> type: ...
+    def __call__(self, **attributes_arguments: Any) -> type: ...
+
+def compose_plan(
+    name: str, *parts: type, slots: bool | None = ...
+) -> ComposePlan: ...
+
 # _funcs --
 
 # TODO: add support for returning TypedDict from the mypy plugin
