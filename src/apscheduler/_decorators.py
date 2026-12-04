@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import timedelta
 from typing import Any, TypeVar
 
@@ -8,7 +8,7 @@ import attrs
 from attr.validators import instance_of, optional
 
 from ._converters import as_timedelta
-from ._structures import MetadataType, TaskDefaults
+from ._structures import ExecutionWindow, MetadataType, TaskDefaults
 from ._utils import UnsetValue, unset
 from ._validators import if_not_unset, valid_metadata
 
@@ -31,6 +31,9 @@ class TaskParameters(TaskDefaults):
         validator=if_not_unset(optional(instance_of(timedelta))),
         default=unset,
     )
+    execution_windows: tuple[ExecutionWindow, ...] | UnsetValue = attrs.field(
+        default=unset
+    )
     metadata: MetadataType | UnsetValue = attrs.field(
         validator=if_not_unset(valid_metadata), default=unset
     )
@@ -42,6 +45,7 @@ def task(
     job_executor: str | UnsetValue = unset,
     max_running_jobs: int | None | UnsetValue = unset,
     misfire_grace_time: int | timedelta | None | UnsetValue = unset,
+    execution_windows: Iterable[ExecutionWindow | tuple] | UnsetValue = unset,
     metadata: MetadataType | UnsetValue = unset,
 ) -> Callable[[T], T]:
     """
@@ -54,6 +58,8 @@ def task(
     :param ~datetime.timedelta | None misfire_grace_time: maximum number of seconds the
         run time of jobs created for the task are allowed to be late, compared to the
         scheduled run time
+    :param execution_windows: daily windows during which jobs for this task may be
+        started
     :param metadata: key-value pairs for storing JSON compatible custom information
     """
 
@@ -74,6 +80,7 @@ def task(
                 job_executor=job_executor,
                 max_running_jobs=max_running_jobs,
                 misfire_grace_time=misfire_grace_time,
+                execution_windows=execution_windows,
                 metadata=metadata,
             ),
         )

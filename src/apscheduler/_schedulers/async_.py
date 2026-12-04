@@ -50,6 +50,7 @@ from .._exceptions import (
 )
 from .._marshalling import callable_from_ref, callable_to_ref
 from .._structures import (
+    ExecutionWindow,
     Job,
     JobResult,
     MetadataType,
@@ -69,6 +70,7 @@ from ..executors.thread import ThreadPoolJobExecutor
 
 _microsecond_delta = timedelta(microseconds=1)
 _zero_timedelta = timedelta()
+_job_poll_interval = timedelta(seconds=1)
 
 TaskType: TypeAlias = "Task | str | Callable[..., Any]"
 T = TypeVar("T")
@@ -310,6 +312,7 @@ class AsyncScheduler:
         func: Callable[..., Any] | UnsetValue = unset,
         job_executor: str | UnsetValue = unset,
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
+        execution_windows: Iterable[ExecutionWindow | tuple] | UnsetValue = unset,
         max_running_jobs: int | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
     ) -> Task:
@@ -321,6 +324,7 @@ class AsyncScheduler:
 
         * ``job_executor``: the value of ``default_job_executor`` scheduler attribute
         * ``misfire_grace_time``: ``None``
+        * ``execution_windows``: no restrictions
         * ``max_running_jobs``: 1
 
         When updating a task, any options not explicitly passed will remain the same.
@@ -334,6 +338,8 @@ class AsyncScheduler:
         :param job_executor: name of the job executor to run the task with
         :param misfire_grace_time: maximum number of seconds the scheduled job's actual
             run time is allowed to be late, compared to the scheduled run time
+        :param execution_windows: daily windows during which jobs for this task may be
+            started
         :param max_running_jobs: maximum number of instances of the task that are
             allowed to run concurrently
         :param metadata: key-value pairs for storing JSON compatible custom information
@@ -358,6 +364,7 @@ class AsyncScheduler:
                 job_executor=func_or_task_id.job_executor,
                 max_running_jobs=func_or_task_id.max_running_jobs,
                 misfire_grace_time=func_or_task_id.misfire_grace_time,
+                execution_windows=func_or_task_id.execution_windows,
                 metadata=func_or_task_id.metadata,
             )
         elif isinstance(func_or_task_id, str) and func_or_task_id:
@@ -368,6 +375,7 @@ class AsyncScheduler:
                     job_executor=task.job_executor,
                     max_running_jobs=task.max_running_jobs,
                     misfire_grace_time=task.misfire_grace_time,
+                    execution_windows=task.execution_windows,
                     metadata=task.metadata,
                 )
             except TaskLookupError:
@@ -389,6 +397,8 @@ class AsyncScheduler:
             task_params.max_running_jobs = max_running_jobs
         if misfire_grace_time is not unset:
             task_params.misfire_grace_time = misfire_grace_time
+        if execution_windows is not unset:
+            task_params.execution_windows = execution_windows
 
         # Fill in unset values with the defaults
         if task_params.job_executor is unset:
@@ -397,6 +407,8 @@ class AsyncScheduler:
             task_params.max_running_jobs = self.task_defaults.max_running_jobs
         if task_params.misfire_grace_time is unset:
             task_params.misfire_grace_time = self.task_defaults.misfire_grace_time
+        if task_params.execution_windows is unset:
+            task_params.execution_windows = self.task_defaults.execution_windows
 
         # Merge the metadata from the defaults, task definition and explicitly passed
         # metadata
@@ -421,6 +433,7 @@ class AsyncScheduler:
                 job_executor=task_params.job_executor,
                 max_running_jobs=task_params.max_running_jobs,
                 misfire_grace_time=task_params.misfire_grace_time,
+                execution_windows=task_params.execution_windows,
                 metadata=task_params.metadata,
             )
             modified = True
@@ -437,6 +450,9 @@ class AsyncScheduler:
 
             if task_params.misfire_grace_time != task.misfire_grace_time:
                 changes["misfire_grace_time"] = task_params.misfire_grace_time
+
+            if task_params.execution_windows != task.execution_windows:
+                changes["execution_windows"] = task_params.execution_windows
 
             if task_params.metadata != task.metadata:
                 changes["metadata"] = task_params.metadata
@@ -1106,6 +1122,35 @@ class AsyncScheduler:
                 f"callable."
             ) from exc
 
+    async def _execution_wakeup_time(self, jobs: Sequence[Job]) -> datetime | None:
+        now = datetime.now(UTC)
+        next_starts: list[datetime] = []
+        task_cache: dict[str, Task] = {}
+        for job in jobs:
+            task = task_cache.get(job.task_id)
+            if task is None:
+                try:
+                    task = await self.data_store.get_task(job.task_id)
+                except TaskLookupError:
+                    continue
+
+                task_cache[job.task_id] = task
+
+            if not task.execution_windows:
+                continue
+
+            if any(window.contains(now) for window in task.execution_windows):
+                next_starts.append(now)
+
+            for window in task.execution_windows:
+                next_start = window.next_start(now)
+                next_starts.append(next_start)
+
+            if job.start_deadline is not None:
+                next_starts.append(max(now, job.start_deadline))
+
+        return min(next_starts, default=None)
+
     async def _process_jobs(self, *, task_status: TaskStatus[None]) -> None:
         wakeup_event = anyio.Event()
 
@@ -1153,20 +1198,52 @@ class AsyncScheduler:
                     jobs = await self.data_store.acquire_jobs(
                         self.identity, self.lease_duration, limit
                     )
-                    for job in jobs:
-                        task = await self.data_store.get_task(job.task_id)
-                        func = self._get_task_callable(task)
-                        self._running_jobs.add(job)
-                        task_group.start_soon(
-                            self._run_job,
-                            job,
-                            func,
-                            job.executor,
-                            name=(
-                                f"Scheduler {self.identity!r} job {job.id} "
-                                f"({job.executor!r})"
-                            ),
+                    if jobs:
+                        for job in jobs:
+                            task = await self.data_store.get_task(job.task_id)
+                            func = self._get_task_callable(task)
+                            self._running_jobs.add(job)
+                            task_group.start_soon(
+                                self._run_job,
+                                job,
+                                func,
+                                job.executor,
+                                name=(
+                                    f"Scheduler {self.identity!r} job {job.id} "
+                                    f"({job.executor!r})"
+                                ),
+                            )
+                    else:
+                        now = datetime.now(UTC)
+                        pending_jobs = [
+                            job
+                            for job in await self.data_store.get_jobs()
+                            if job.acquired_until is None
+                            or job.acquired_until < now
+                        ]
+                        wakeup_time = await self._execution_wakeup_time(
+                            pending_jobs
                         )
+                        wait_time: float | None = None
+                        if wakeup_time is None and pending_jobs:
+                            wakeup_time = now + _job_poll_interval
+
+                        if wakeup_time is not None:
+                            wait_time = max(
+                                0,
+                                (wakeup_time - datetime.now(UTC)).total_seconds(),
+                            )
+                            self.logger.debug(
+                                "Sleeping %.3f seconds until the next execution "
+                                "window opens (%s)",
+                                wait_time,
+                                wakeup_time,
+                            )
+
+                        with move_on_after(wait_time):
+                            await wakeup_event.wait()
+                        wakeup_event = anyio.Event()
+                        continue
 
                 await wakeup_event.wait()
                 wakeup_event = anyio.Event()

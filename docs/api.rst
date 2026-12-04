@@ -5,6 +5,7 @@ Data structures
 ---------------
 
 .. autoclass:: apscheduler.Task
+.. autoclass:: apscheduler.ExecutionWindow
 .. autoclass:: apscheduler.TaskDefaults
 .. autoclass:: apscheduler.Schedule
 .. autoclass:: apscheduler.ScheduleResult

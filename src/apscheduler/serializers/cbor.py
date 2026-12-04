@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta, tzinfo
+from datetime import date, time, timedelta, tzinfo
 from enum import Enum
 from typing import Any
 
@@ -36,7 +36,9 @@ class CBORSerializer(Serializer):
         )
 
     def _default_hook(self, encoder: CBOREncoder, value: object) -> None:
-        if isinstance(value, date):
+        if isinstance(value, time):
+            encoder.encode(value.isoformat())
+        elif isinstance(value, date):
             encoder.encode(value.isoformat())
         elif isinstance(value, timedelta):
             encoder.encode(value.total_seconds())

@@ -43,7 +43,14 @@ from .._exceptions import (
     SerializationError,
     TaskLookupError,
 )
-from .._structures import Job, JobResult, Schedule, ScheduleResult, Task
+from .._structures import (
+    ExecutionWindow,
+    Job,
+    JobResult,
+    Schedule,
+    ScheduleResult,
+    Task,
+)
 from .._utils import create_repr
 from ..abc import EventBroker
 from .base import BaseExternalDataStore
@@ -133,6 +140,20 @@ class MongoDBDataStore(BaseExternalDataStore):
     _schedules: AsyncCollection = attrs.field(init=False)
     _jobs: AsyncCollection = attrs.field(init=False)
     _jobs_results: AsyncCollection = attrs.field(init=False)
+
+    def _is_outside_execution_window(
+        self, task_document: Mapping[str, Any] | None, now: datetime
+    ) -> bool:
+        if not task_document:
+            return False
+
+        execution_windows = self.serializer.deserialize(
+            task_document["execution_windows"]
+        )
+        return bool(execution_windows) and not any(
+            cast(ExecutionWindow, window).contains(now)
+            for window in execution_windows
+        )
 
     @property
     def _temporary_failure_exceptions(self) -> tuple[type[Exception], ...]:
@@ -554,9 +575,33 @@ class MongoDBDataStore(BaseExternalDataStore):
                         ]
                     },
                     sort=[("created_at", ASCENDING)],
-                    limit=limit,
+                    # Leave room for jobs that remain queued outside their windows.
+                    limit=None if limit is None else limit * 100,
                     session=session,
                 ).to_list()
+
+                task_ids = {doc["task_id"] for doc in documents}
+                task_documents = {}
+                if task_ids:
+                    async for task_doc in self._tasks.find(
+                        {"_id": {"$in": list(task_ids)}}, session=session
+                    ):
+                        task_documents[task_doc["_id"]] = task_doc
+
+                documents = [
+                    doc
+                    for doc in documents
+                    if doc.get("start_deadline") is None
+                    or doc["start_deadline"] >= now.timestamp()
+                ]
+                documents = [
+                    doc
+                    for doc in documents
+                    if not self._is_outside_execution_window(
+                        task_documents.get(doc["task_id"]), now
+                    )
+                ]
+                documents = documents[:limit]
 
                 # Mark them as acquired by this scheduler
                 acquired_until = now + lease_duration

@@ -18,7 +18,15 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 from .. import current_scheduler
 from .._enums import CoalescePolicy, ConflictPolicy, RunState, SchedulerRole
 from .._events import Event, T_Event
-from .._structures import Job, JobResult, MetadataType, Schedule, Task, TaskDefaults
+from .._structures import (
+    ExecutionWindow,
+    Job,
+    JobResult,
+    MetadataType,
+    Schedule,
+    Task,
+    TaskDefaults,
+)
 from .._utils import UnsetValue, create_repr, unset
 from ..abc import DataStore, EventBroker, JobExecutor, Subscription, Trigger
 from .async_ import AsyncScheduler, TaskType
@@ -238,6 +246,7 @@ class Scheduler:
         func: Callable[..., Any] | UnsetValue = unset,
         job_executor: str | UnsetValue = unset,
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
+        execution_windows: Iterable[ExecutionWindow | tuple] | UnsetValue = unset,
         max_running_jobs: int | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
     ) -> Task:
@@ -249,6 +258,7 @@ class Scheduler:
                 func=func,
                 job_executor=job_executor,
                 misfire_grace_time=misfire_grace_time,
+                execution_windows=execution_windows,
                 max_running_jobs=max_running_jobs,
                 metadata=metadata,
             )

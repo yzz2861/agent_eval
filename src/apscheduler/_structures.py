@@ -1,13 +1,21 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from functools import partial
 from typing import Any, TypeAlias
 from uuid import UUID, uuid4
 
 import attrs
 from attr.setters import frozen
-from attrs.validators import and_, gt, instance_of, matches_re, min_len, optional
+from attrs.validators import (
+    and_,
+    deep_iterable,
+    gt,
+    instance_of,
+    matches_re,
+    min_len,
+    optional,
+)
 
 from ._converters import as_aware_datetime, as_enum, as_timedelta
 from ._enums import CoalescePolicy, JobOutcome
@@ -18,6 +26,92 @@ from .abc import Serializer, Trigger
 MetadataType: TypeAlias = dict[
     str, str | int | bool | None | list["MetadataType"] | dict[str, "MetadataType"]
 ]
+
+
+def as_execution_windows(
+    value: Any,
+) -> tuple[ExecutionWindow, ...] | UnsetValue:
+    if isinstance(value, UnsetValue):
+        return value
+
+    windows = []
+    for item in value:
+        if isinstance(item, ExecutionWindow):
+            windows.append(item)
+        elif isinstance(item, dict):
+            start_time = item["start_time"]
+            end_time = item["end_time"]
+            if isinstance(start_time, str):
+                start_time = time.fromisoformat(start_time)
+            if isinstance(end_time, str):
+                end_time = time.fromisoformat(end_time)
+
+            windows.append(
+                ExecutionWindow(start_time, end_time)
+            )
+        else:
+            start_time, end_time = item
+            if isinstance(start_time, str):
+                start_time = time.fromisoformat(start_time)
+            if isinstance(end_time, str):
+                end_time = time.fromisoformat(end_time)
+
+            windows.append(ExecutionWindow(start_time, end_time))
+
+    return tuple(windows)
+
+
+@attrs.define(frozen=True)
+class ExecutionWindow:
+    """A recurring daily interval during which jobs may be started."""
+
+    start_time: time
+    end_time: time
+
+    def __attrs_post_init__(self) -> None:
+        if self.start_time.tzinfo is not None or self.end_time.tzinfo is not None:
+            raise ValueError("execution window times must be naive")
+
+        if self.start_time == self.end_time:
+            raise ValueError("execution window start and end must differ")
+
+    def contains(self, moment: datetime) -> bool:
+        if moment.tzinfo is None:
+            raise ValueError("execution window checks require an aware datetime")
+
+        current_time = moment.astimezone(UTC).timetz().replace(tzinfo=None)
+        if self.start_time < self.end_time:
+            return self.start_time <= current_time < self.end_time
+
+        return current_time >= self.start_time or current_time < self.end_time
+
+    def next_start(self, moment: datetime) -> datetime:
+        if moment.tzinfo is None:
+            raise ValueError("execution window calculations require an aware datetime")
+
+        utc_moment = moment.astimezone(UTC)
+        candidate = utc_moment.replace(
+            hour=self.start_time.hour,
+            minute=self.start_time.minute,
+            second=self.start_time.second,
+            microsecond=self.start_time.microsecond,
+        )
+        if candidate <= moment or self.contains(moment):
+            candidate += timedelta(days=1)
+
+        return candidate
+
+    def __getstate__(self) -> dict[str, str]:
+        return {
+            "start_time": self.start_time.isoformat(),
+            "end_time": self.end_time.isoformat(),
+        }
+
+    def __setstate__(self, state: dict[str, str]) -> None:
+        object.__setattr__(
+            self, "start_time", time.fromisoformat(state["start_time"])
+        )
+        object.__setattr__(self, "end_time", time.fromisoformat(state["end_time"]))
 
 
 def serialize(inst: Any, field: attrs.Attribute, value: Any) -> Any:
@@ -41,6 +135,8 @@ class Task:
     :var ~datetime.timedelta | None misfire_grace_time: maximum number of seconds the
         run time of jobs created for this task are allowed to be late, compared to the
         scheduled run time
+    :var tuple[ExecutionWindow, ...] execution_windows: daily windows during which
+        jobs for this task may be started
     :var metadata: key-value pairs for storing JSON compatible custom information
     """
 
@@ -59,6 +155,15 @@ class Task:
         default=None,
         converter=as_timedelta,
         validator=optional(instance_of(timedelta)),
+        on_setattr=frozen,
+    )
+    execution_windows: tuple[ExecutionWindow, ...] = attrs.field(
+        default=(),
+        converter=as_execution_windows,
+        validator=deep_iterable(
+            member_validator=instance_of(ExecutionWindow),
+            iterable_validator=instance_of(tuple),
+        ),
         on_setattr=frozen,
     )
     metadata: MetadataType = attrs.field(validator=valid_metadata, factory=dict)
@@ -99,6 +204,8 @@ class TaskDefaults:
     :param ~datetime.timedelta | None misfire_grace_time: maximum number of seconds the
         run time of jobs created for this task are allowed to be late, compared to the
         scheduled run time
+    :param tuple[ExecutionWindow, ...] execution_windows: daily windows during which
+        jobs for this task may be started
     :var metadata: key-value pairs for storing JSON compatible custom information
     """
 
@@ -112,6 +219,10 @@ class TaskDefaults:
         converter=as_timedelta,
         validator=optional(instance_of(timedelta)),
         default=None,
+    )
+    execution_windows: tuple[ExecutionWindow, ...] = attrs.field(
+        converter=as_execution_windows,
+        default=(),
     )
     metadata: MetadataType = attrs.field(validator=valid_metadata, factory=dict)
 

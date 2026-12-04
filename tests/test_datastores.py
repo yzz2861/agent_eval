@@ -3,7 +3,7 @@ from __future__ import annotations
 import platform
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from logging import Logger
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,8 +20,10 @@ from apscheduler import (
     ConflictPolicy,
     DeserializationError,
     Event,
+    ExecutionWindow,
     Job,
     JobOutcome,
+    JobReleased,
     JobResult,
     Schedule,
     ScheduleAdded,
@@ -44,6 +46,14 @@ if TYPE_CHECKING:
     from time_machine import TimeMachineFixture
 
 pytestmark = pytest.mark.anyio
+
+
+class FakeDateTime(datetime):
+    current = datetime(2020, 1, 1, tzinfo=UTC)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current.astimezone(tz or UTC)
 
 
 @pytest.fixture
@@ -434,6 +444,84 @@ async def test_acquire_multiple_workers(datastore: DataStore) -> None:
     # The third worker gets nothing
     jobs3 = await datastore.acquire_jobs("worker3", timedelta(seconds=30), 1)
     assert not jobs3
+
+
+async def test_acquire_jobs_respects_cross_midnight_execution_window(
+    datastore: DataStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeDateTime.current = datetime(2020, 1, 1, 22, tzinfo=UTC)
+    monkeypatch.setattr("apscheduler.datastores.memory", "datetime", FakeDateTime)
+    monkeypatch.setattr("apscheduler.datastores.sqlalchemy", "datetime", FakeDateTime)
+    monkeypatch.setattr("apscheduler.datastores.mongodb", "datetime", FakeDateTime)
+
+    await datastore.add_task(
+        Task(
+            id="task1",
+            func="contextlib:asynccontextmanager",
+            job_executor="async",
+            execution_windows=[ExecutionWindow(time(23), time(1))],
+        )
+    )
+    scheduled_fire_time = datetime(2020, 1, 1, 22, tzinfo=UTC)
+    job = Job(
+        task_id="task1",
+        executor="async",
+        scheduled_fire_time=scheduled_fire_time,
+        start_deadline=datetime(2020, 1, 1, 23, 30, tzinfo=UTC),
+    )
+    await datastore.add_job(job)
+
+    assert not await datastore.acquire_jobs("worker", timedelta(seconds=30), 1)
+    assert await datastore.get_jobs({job.id})
+
+    assert job.scheduled_fire_time == scheduled_fire_time
+
+    acquired = await datastore.acquire_jobs("worker", timedelta(seconds=30), 1)
+    assert len(acquired) == 1
+    assert acquired[0].id == job.id
+
+    FakeDateTime.current = datetime(2020, 1, 2, 1, tzinfo=UTC)
+    await datastore.release_job(
+        "worker",
+        acquired[0],
+        JobResult.from_job(acquired[0], JobOutcome.success),
+    )
+
+    assert not await datastore.get_jobs({job.id})
+
+
+async def test_acquire_jobs_misses_once_after_execution_window(
+    datastore: DataStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeDateTime.current = datetime(2020, 1, 1, 22, tzinfo=UTC)
+    monkeypatch.setattr("apscheduler.datastores.memory", "datetime", FakeDateTime)
+    monkeypatch.setattr("apscheduler.datastores.sqlalchemy", "datetime", FakeDateTime)
+    monkeypatch.setattr("apscheduler.datastores.mongodb", "datetime", FakeDateTime)
+
+    await datastore.add_task(
+        Task(
+            id="task1",
+            func="contextlib:asynccontextmanager",
+            job_executor="async",
+            execution_windows=[ExecutionWindow(time(23), time(1))],
+        )
+    )
+    job = Job(
+        task_id="task1",
+        executor="async",
+        scheduled_fire_time=datetime(2020, 1, 1, 22, tzinfo=UTC),
+        start_deadline=datetime(2020, 1, 1, 23, 30, tzinfo=UTC),
+    )
+
+    async with capture_events(datastore, 1, {JobReleased}) as events:
+        await datastore.add_job(job)
+        FakeDateTime.current = datetime(2020, 1, 2, 2, tzinfo=UTC)
+        assert not await datastore.acquire_jobs("worker", timedelta(seconds=30), 1)
+
+    assert len(events) == 1
+    assert events[0].outcome is JobOutcome.missed_start_deadline
+    assert not await datastore.get_jobs({job.id})
+    assert not await datastore.acquire_jobs("worker", timedelta(seconds=30), 1)
 
 
 async def test_job_release_success(datastore: DataStore) -> None:

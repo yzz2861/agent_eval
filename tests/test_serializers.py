@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from typing import NoReturn
 from uuid import uuid4
 
@@ -9,12 +9,19 @@ import pytest
 from apscheduler import (
     DeserializationError,
     Event,
+    ExecutionWindow,
     JobAdded,
     JobOutcome,
     JobReleased,
     SerializationError,
 )
 from apscheduler.abc import Serializer
+
+
+def test_serialize_execution_window(serializer: Serializer) -> None:
+    window = ExecutionWindow(time(23), time(1))
+    payload = serializer.serialize(window)
+    assert serializer.deserialize(payload) == window
 
 
 @pytest.mark.parametrize(

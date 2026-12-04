@@ -241,7 +241,10 @@ class MemoryDataStore(BaseDataStore):
         jobs: list[Job] = []
         job_results: dict[Job, JobResult] = {}
         for job in self._jobs_by_id.values():
-            task = self._tasks[job.task_id]
+            try:
+                task = self._tasks[job.task_id]
+            except KeyError:
+                continue
 
             # Skip already acquired jobs (unless the acquisition lock has expired)
             if job.acquired_until is not None:
@@ -258,6 +261,11 @@ class MemoryDataStore(BaseDataStore):
                     finished_at=now,
                     expires_at=now + job.result_expiration_time,
                 )
+                continue
+
+            if task.execution_windows and not any(
+                window.contains(now) for window in task.execution_windows
+            ):
                 continue
 
             # Skip the job if no more slots are available

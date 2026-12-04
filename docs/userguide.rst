@@ -283,6 +283,33 @@ acquires jobs, the data store discards any jobs that have passed their start dea
 (scheduled time + ``misfire_grace_time``). Such jobs are released with the outcome of
 :attr:`~JobOutcome.missed_start_deadline`.
 
+Restricting jobs to execution windows
+-------------------------------------
+
+**Option**: ``execution_windows``
+
+Tasks can be restricted to one or more recurring daily execution windows by passing
+``ExecutionWindow`` instances or ``(start_time, end_time)`` pairs to
+``configure_task()``. Window times use UTC and may cross midnight. Schedules still
+create jobs at their original fire times; jobs created outside the allowed windows stay
+queued until a window opens. If the job's start deadline passes before a window opens,
+the existing misfire handling releases it once as
+:attr:`~JobOutcome.missed_start_deadline`.
+
+::
+
+    from datetime import time
+
+    from apscheduler import ExecutionWindow
+
+    scheduler.configure_task(
+        "reconciliation",
+        execution_windows=[
+            ExecutionWindow(time(23), time(23, 30)),
+            ExecutionWindow(time(2), time(2, 30)),
+        ],
+    )
+
 Adding custom metadata
 ----------------------
 

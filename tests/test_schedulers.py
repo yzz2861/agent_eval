@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+from datetime import time as time_of_day
 from functools import partial
 from inspect import signature
 from queue import Queue
@@ -34,6 +35,7 @@ from apscheduler import (
     AsyncScheduler,
     CoalescePolicy,
     Event,
+    ExecutionWindow,
     Job,
     JobAcquired,
     JobAdded,
@@ -70,6 +72,14 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 pytestmark = pytest.mark.anyio
+
+
+class FakeDateTime(datetime):
+    current = datetime(2020, 1, 1, tzinfo=UTC)
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.current.astimezone(tz or UTC)
 
 
 async def dummy_async_job(delay: float = 0, fail: bool = False) -> str:
@@ -219,6 +229,25 @@ class TestAsyncScheduler:
                 event = await receive.receive()
                 assert isinstance(event, TaskUpdated)
                 assert event.task_id == "mytask"
+
+    async def test_configure_task_execution_windows(
+        self, raw_datastore: DataStore
+    ) -> None:
+        async with AsyncScheduler(data_store=raw_datastore) as scheduler:
+            await scheduler.configure_task(
+                "mytask",
+                func=dummy_async_job,
+                execution_windows=[
+                    (time_of_day(23), time_of_day(1)),
+                    ExecutionWindow(time_of_day(2), time_of_day(4)),
+                ],
+            )
+
+            task = await scheduler.get_task("mytask")
+            assert task.execution_windows == (
+                ExecutionWindow(time_of_day(23), time_of_day(1)),
+                ExecutionWindow(time_of_day(2), time_of_day(4)),
+            )
 
     async def test_configure_task_from_task_object(self) -> None:
         # Passing a Task object must preserve its callable reference; otherwise
@@ -566,6 +595,45 @@ class TestAsyncScheduler:
             # There should be no more events on the list
             with pytest.raises(WouldBlock):
                 scheduler_receive.receive_nowait()
+
+    async def test_worker_waits_for_cross_midnight_execution_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        FakeDateTime.current = datetime(2020, 1, 1, 22, tzinfo=UTC)
+        monkeypatch.setattr("apscheduler._schedulers.async_", "datetime", FakeDateTime)
+
+        async with AsyncScheduler() as scheduler:
+            task = Task(
+                id="task1",
+                func="contextlib:asynccontextmanager",
+                job_executor="async",
+                execution_windows=[
+                    ExecutionWindow(time_of_day(23), time_of_day(1))
+                ],
+            )
+            job = Job(
+                task_id="task1",
+                executor="async",
+                scheduled_fire_time=FakeDateTime.current,
+                start_deadline=datetime(2020, 1, 1, 23, 30, tzinfo=UTC),
+            )
+            await scheduler.data_store.add_task(task)
+            await scheduler.data_store.add_job(job)
+
+            wakeup_time = await scheduler._execution_wakeup_time([job])
+            assert wakeup_time == datetime(2020, 1, 1, 23, tzinfo=UTC)
+
+            FakeDateTime.current = datetime(2020, 1, 1, 23, tzinfo=UTC)
+            wakeup_time = await scheduler._execution_wakeup_time([job])
+            assert wakeup_time == FakeDateTime.current
+
+            FakeDateTime.current = datetime(2020, 1, 2, 1, 30, tzinfo=UTC)
+            wakeup_time = await scheduler._execution_wakeup_time([job])
+            assert wakeup_time == FakeDateTime.current
+
+            FakeDateTime.current = datetime(2020, 1, 2, 2, tzinfo=UTC)
+            wakeup_time = await scheduler._execution_wakeup_time([job])
+            assert wakeup_time == job.start_deadline
 
     @pytest.mark.parametrize(
         "coalesce, expected_jobs, first_fire_time_delta",

@@ -339,6 +339,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("job_executor", Unicode(500), nullable=False),
             Column("max_running_jobs", Integer),
             Column("misfire_grace_time", interval_type),
+            Column("execution_windows", LargeBinary, nullable=False),
             Column("metadata", json_type, nullable=False),
             Column("running_jobs", Integer, nullable=False, server_default=literal(0)),
         )
@@ -490,6 +491,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             job_executor=task.job_executor,
             max_running_jobs=task.max_running_jobs,
             misfire_grace_time=task.misfire_grace_time,
+            execution_windows=self.serializer.serialize(task.execution_windows),
             metadata=task.metadata,
         )
         try:
@@ -505,6 +507,9 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                     job_executor=task.job_executor,
                     max_running_jobs=task.max_running_jobs,
                     misfire_grace_time=task.misfire_grace_time,
+                    execution_windows=self.serializer.serialize(
+                        task.execution_windows
+                    ),
                     metadata=task.metadata,
                 )
                 .where(self._t_tasks.c.id == task.id)
@@ -882,6 +887,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                             self._t_jobs,
                             self._t_tasks.c.max_running_jobs,
                             self._t_tasks.c.running_jobs,
+                            self._t_tasks.c.execution_windows,
                         )
                         .join(
                             self._t_tasks, self._t_tasks.c.id == self._t_jobs.c.task_id
@@ -901,7 +907,8 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 self._t_jobs.c.acquired_until,
                             ],
                         )
-                        .limit(limit)
+                        # Leave room for jobs that remain queued outside their windows.
+                        .limit(None if limit is None else limit * 100)
                     )
 
                     result = await self._execute(conn, query)
@@ -920,6 +927,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         job_dict = row._asdict()
                         task_max_running_jobs = job_dict.pop("max_running_jobs")
                         task_running_jobs = job_dict.pop("running_jobs")
+                        raw_execution_windows = job_dict.pop("execution_windows")
                         if task_max_running_jobs is not None:
                             task_job_slots_left.setdefault(
                                 row.task_id, task_max_running_jobs - task_running_jobs
@@ -958,6 +966,14 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                             )
                             continue
 
+                        execution_windows = self.serializer.deserialize(
+                            raw_execution_windows
+                        )
+                        if execution_windows and not any(
+                            window.contains(now) for window in execution_windows
+                        ):
+                            continue
+
                         # Skip the job if no more slots are available
                         if not task_job_slots_left[job.task_id]:
                             self._logger.debug(
@@ -977,6 +993,8 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         events.append(
                             JobAcquired.from_job(job, scheduler_id=scheduler_id)
                         )
+                        if limit is not None and len(acquired_jobs) >= limit:
+                            break
 
                     if acquired_jobs:
                         # Mark the acquired jobs as acquired by this worker

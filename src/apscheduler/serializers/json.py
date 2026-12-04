@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta, tzinfo
+from datetime import date, time, timedelta, tzinfo
 from enum import Enum
 from json import dumps, loads
 from typing import Any
@@ -41,7 +41,9 @@ class JSONSerializer(Serializer):
         self.load_options["object_hook"] = self._object_hook
 
     def _default_hook(self, obj):
-        if isinstance(obj, date):
+        if isinstance(obj, time):
+            return obj.isoformat()
+        elif isinstance(obj, date):
             return obj.isoformat()
         elif isinstance(obj, timedelta):
             return obj.total_seconds()
