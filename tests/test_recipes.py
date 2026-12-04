@@ -1,3 +1,5 @@
+import importlib.util
+import pathlib
 import sys
 import types
 import unittest.mock
@@ -327,3 +329,252 @@ class TestMsgspec:
         resp7 = client.simulate_get('/notes')
         assert resp7.status_code == 200
         assert resp7.json == {}
+
+
+class TestMultiCollectionPagination:
+    """Test namespaced cursors for three independent review collections."""
+
+    ROUTE = '/claims/CLM-2026-001/review'
+
+    @pytest.fixture()
+    def recipe(self):
+        recipe_path = (
+            pathlib.Path(__file__).resolve().parent.parent
+            / 'examples'
+            / 'recipes'
+            / 'multi_collection_pagination.py'
+        )
+        module_name = 'examples.recipes.multi_collection_pagination'
+        spec = importlib.util.spec_from_file_location(module_name, recipe_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    @pytest.fixture()
+    def app(self, recipe, asgi):
+        return recipe.asgi_application if asgi else recipe.application
+
+    @staticmethod
+    def params(**overrides):
+        query_params = {
+            'settlements[limit]': '2',
+            'issues[limit]': '2',
+            'references[limit]': '2',
+        }
+        query_params.update(overrides)
+        return query_params
+
+    @staticmethod
+    def item_ids(collection):
+        return [item['id'] for item in collection['items']]
+
+    def test_issue_page_keeps_other_collection_positions(self, app):
+        first_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(),
+        )
+        assert first_response.status_code == 200
+        first_body = first_response.json
+        first_collections = first_body['collections']
+
+        assert first_body['protocol'] == 'namespaced-multi-collection-cursor/v1'
+        assert set(first_collections) == {
+            'settlements',
+            'issues',
+            'references',
+        }
+
+        expected_sorts = {
+            'settlements': '-updated_at',
+            'issues': 'id',
+            'references': 'code',
+        }
+        for collection_name, expected_sort in expected_sorts.items():
+            pagination = first_collections[collection_name]['pagination']
+            assert pagination['collection'] == collection_name
+            assert pagination['sort'] == expected_sort
+            assert pagination['filter'] is None
+            assert pagination['limit'] == 2
+            assert pagination['returned'] == 2
+            assert pagination['has_more'] is True
+            assert pagination['anchor']
+            assert pagination['next_anchor']
+
+        settlement_ids = self.item_ids(first_collections['settlements'])
+        reference_ids = self.item_ids(first_collections['references'])
+        issue_pagination = first_collections['issues']['pagination']
+        settlement_anchor = first_collections['settlements']['pagination']['anchor']
+        reference_anchor = first_collections['references']['pagination']['anchor']
+
+        second_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(
+                **{
+                    'issues[cursor]': issue_pagination['next_anchor'],
+                    'settlements[cursor]': settlement_anchor,
+                    'references[cursor]': reference_anchor,
+                }
+            ),
+        )
+        assert second_response.status_code == 200
+        second_collections = second_response.json['collections']
+
+        assert self.item_ids(second_collections['settlements']) == settlement_ids
+        assert self.item_ids(second_collections['references']) == reference_ids
+        assert self.item_ids(second_collections['issues']) == [
+            'ISS-03',
+            'ISS-04',
+        ]
+        second_issue_pagination = second_collections['issues']['pagination']
+        assert second_issue_pagination['sort'] == 'id'
+        assert second_issue_pagination['filter'] is None
+        assert second_issue_pagination['anchor'] != issue_pagination['anchor']
+        assert second_issue_pagination['next_anchor']
+
+    def test_reference_anchor_is_rejected_for_issues(self, app):
+        first_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(),
+        )
+        reference_next_anchor = first_response.json['collections']['references'][
+            'pagination'
+        ]['next_anchor']
+
+        rejected_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(**{'issues[cursor]': reference_next_anchor}),
+        )
+        assert rejected_response.status_code == 207
+        rejected_body = rejected_response.json
+        issue_result = rejected_body['collections']['issues']
+
+        assert issue_result['status'] == 'error'
+        assert issue_result['items'] == []
+        assert issue_result['error']['code'] == 'anchor_collection_mismatch'
+        assert issue_result['error']['param'] == 'issues[cursor]'
+        assert issue_result['error']['details'] == {
+            'expected': 'issues',
+            'received': 'references',
+        }
+        assert rejected_body['errors'] == [issue_result['error']]
+        assert rejected_body['collections']['settlements']['status'] == 'ok'
+        assert rejected_body['collections']['references']['status'] == 'ok'
+
+        accepted_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(**{'references[cursor]': reference_next_anchor}),
+        )
+        assert accepted_response.status_code == 200
+        assert self.item_ids(accepted_response.json['collections']['references']) == [
+            'REF-03',
+            'REF-04',
+        ]
+
+    @pytest.mark.parametrize(
+        ('overrides', 'error_code', 'param_name'),
+        [
+            ({'issues[limit]': '0'}, 'invalid_limit', 'issues[limit]'),
+            ({'issues[limit]': 'soon'}, 'invalid_limit', 'issues[limit]'),
+            ({'issues[sort]': 'unknown'}, 'invalid_sort', 'issues[sort]'),
+            (
+                {'issues[filter]': 'severity=urgent'},
+                'invalid_filter',
+                'issues[filter]',
+            ),
+            (
+                {'issues[cursor]': 'not-a-page-anchor'},
+                'invalid_anchor',
+                'issues[cursor]',
+            ),
+        ],
+        ids=['limit-range', 'limit-type', 'sort', 'filter', 'anchor'],
+    )
+    def test_parameter_error_is_local_to_one_collection(
+        self,
+        app,
+        overrides,
+        error_code,
+        param_name,
+    ):
+        response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(**overrides),
+        )
+        assert response.status_code == 207
+        body = response.json
+        issue_result = body['collections']['issues']
+
+        assert issue_result['status'] == 'error'
+        assert issue_result['error']['code'] == error_code
+        assert issue_result['error']['param'] == param_name
+        assert body['collections']['settlements']['status'] == 'ok'
+        assert body['collections']['references']['status'] == 'ok'
+        assert len(body['errors']) == 1
+
+    def test_anchor_is_bound_to_sort_and_filter_summary(self, app):
+        filtered_params = self.params(
+            **{
+                'issues[limit]': '2',
+                'issues[sort]': '-id',
+                'issues[filter]': 'severity=high',
+            }
+        )
+        first_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=filtered_params,
+        )
+        assert first_response.status_code == 200
+        first_page = first_response.json['collections']['issues']['pagination']
+        assert first_page['sort'] == '-id'
+        assert first_page['filter'] == 'severity=high'
+        assert self.item_ids(first_response.json['collections']['issues']) == [
+            'ISS-07',
+            'ISS-04',
+        ]
+
+        next_anchor = first_page['next_anchor']
+        next_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(
+                **{
+                    'issues[limit]': '2',
+                    'issues[sort]': '-id',
+                    'issues[filter]': 'severity=high',
+                    'issues[cursor]': next_anchor,
+                }
+            ),
+        )
+        assert next_response.status_code == 200
+        assert self.item_ids(next_response.json['collections']['issues']) == ['ISS-01']
+
+        changed_filter_response = falcon.testing.simulate_get(
+            app,
+            self.ROUTE,
+            params=self.params(
+                **{
+                    'issues[limit]': '2',
+                    'issues[sort]': '-id',
+                    'issues[filter]': 'severity=low',
+                    'issues[cursor]': next_anchor,
+                }
+            ),
+        )
+        assert changed_filter_response.status_code == 207
+        error = changed_filter_response.json['collections']['issues']['error']
+        assert error['code'] == 'anchor_context_mismatch'
+        assert error['param'] == 'issues[cursor]'
+
+    def test_unknown_claim_returns_standard_not_found(self, app):
+        response = falcon.testing.simulate_get(app, '/claims/UNKNOWN/review')
+        assert response.status_code == 404
+        assert response.json['title'] == 'Claim review not found'

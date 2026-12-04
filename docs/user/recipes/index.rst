@@ -6,6 +6,7 @@ Recipes
 
    header-name-case
    msgspec-integration
+   multi-collection-pagination
    multipart-mixed
    output-csv
    plain-text-handler
