@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import collections
+import hashlib
 import contextlib
 import copy
 import io
@@ -3381,6 +3382,233 @@ class AtomicApplyTests(unittest.TestCase):
                 op = cls({'op': 'replace', 'path': '/a', 'value': 1})
                 self.assertFalse(jsonpatch._supports_journal(op))
 
+
+class SummarizeTests(unittest.TestCase):
+
+    def test_entries_in_order_with_before_and_after(self):
+        doc = {'a': 1, 'l': [1, 2]}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'replace', 'path': '/a', 'value': 2},
+            {'op': 'add', 'path': '/l/-', 'value': 3},
+            {'op': 'remove', 'path': '/l/2'},
+        ])
+        summary = patch.summarize(doc)
+        self.assertTrue(summary['ok'])
+        self.assertEqual(summary['total'], 3)
+        self.assertEqual(summary['applied'], 3)
+        self.assertEqual(summary['failed'], 0)
+        self.assertEqual(summary['pending'], 0)
+        self.assertEqual(summary['omitted'], 0)
+
+        replace, add, remove = summary['entries']
+        self.assertEqual([e['index'] for e in summary['entries']], [0, 1, 2])
+        self.assertEqual([e['status'] for e in summary['entries']],
+                         ['applied'] * 3)
+        self.assertEqual(replace['op'], 'replace')
+        self.assertEqual(replace['path'], '/a')
+        self.assertEqual(replace['before'],
+                         {'present': True, 'type': 'int', 'value': 1})
+        self.assertEqual(replace['after'],
+                         {'present': True, 'type': 'int', 'value': 2})
+        # '-' refers past the last element, which does not exist yet
+        self.assertEqual(add['before'], {'present': False})
+        self.assertEqual(add['after'],
+                         {'present': True, 'type': 'int', 'value': 3})
+        self.assertEqual(remove['before'],
+                         {'present': True, 'type': 'int', 'value': 3})
+        self.assertEqual(remove['after'], {'present': False})
+
+    def test_document_is_not_modified(self):
+        doc = {'a': {'b': [1, 2, 3]}, 'c': 'keep', 'd': {'e': 1}}
+        inner = doc['a']
+        saved = copy.deepcopy(doc)
+        patch = jsonpatch.JsonPatch([
+            {'op': 'add', 'path': '/a/b/-', 'value': 4},
+            {'op': 'remove', 'path': '/c'},
+            {'op': 'replace', 'path': '/a/b/0', 'value': 9},
+            {'op': 'move', 'from': '/d/e', 'path': '/a/f'},
+        ])
+        patch.summarize(doc)
+        # also compares the order of object members
+        self.assertEqual(json.dumps(doc), json.dumps(saved))
+        self.assertIs(doc['a'], inner)
+
+    def test_move_and_copy(self):
+        doc = {'src': {'x': 1}, 'dst': {}}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'move', 'from': '/src/x', 'path': '/dst/y'},
+            {'op': 'copy', 'from': '/dst/y', 'path': '/dst/z'},
+        ])
+        summary = patch.summarize(doc)
+        self.assertTrue(summary['ok'])
+        move, copy_ = summary['entries']
+        self.assertEqual(move['from'], '/src/x')
+        self.assertEqual(move['before'],
+                         {'present': True, 'type': 'int', 'value': 1})
+        self.assertEqual(move['after'],
+                         {'present': True, 'type': 'int', 'value': 1})
+        self.assertEqual(copy_['from'], '/dst/y')
+        self.assertEqual(copy_['before']['value'], 1)
+        self.assertEqual(copy_['after']['value'], 1)
+        self.assertEqual(doc, {'src': {'x': 1}, 'dst': {}})
+
+    def test_failure_marks_remaining_operations_pending(self):
+        doc = {'a': 1}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'replace', 'path': '/a', 'value': 2},
+            {'op': 'test', 'path': '/a', 'value': 3},
+            {'op': 'remove', 'path': '/a'},
+            {'op': 'add', 'path': '/b', 'value': 4},
+        ])
+        summary = patch.summarize(doc)
+        self.assertFalse(summary['ok'])
+        self.assertEqual(summary['applied'], 1)
+        self.assertEqual(summary['failed'], 1)
+        self.assertEqual(summary['pending'], 2)
+        statuses = [e['status'] for e in summary['entries']]
+        self.assertEqual(statuses, ['applied', 'failed', 'pending', 'pending'])
+        failed = summary['entries'][1]
+        self.assertEqual(failed['error']['type'], 'JsonPatchTestFailed')
+        self.assertIn('not equal', failed['error']['message'])
+        for entry in summary['entries'][2:]:
+            self.assertNotIn('before', entry)
+            self.assertNotIn('after', entry)
+        self.assertEqual(doc, {'a': 1})
+
+    def test_max_ops_bounds_entries_and_counts_omitted(self):
+        doc = {}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'add', 'path': '/a', 'value': 1},
+            {'op': 'add', 'path': '/b', 'value': 2},
+            {'op': 'add', 'path': '/c', 'value': 3},
+            {'op': 'add', 'path': '/d', 'value': 4},
+        ])
+        summary = patch.summarize(doc, max_ops=2)
+        self.assertEqual(len(summary['entries']), 2)
+        self.assertEqual(summary['omitted'], 2)
+        # the counts still cover all operations
+        self.assertEqual(summary['total'], 4)
+        self.assertEqual(summary['applied'], 4)
+        self.assertEqual([e['path'] for e in summary['entries']],
+                         ['/a', '/b'])
+
+        summary = patch.summarize(doc, max_ops=4)
+        self.assertEqual(len(summary['entries']), 4)
+        self.assertEqual(summary['omitted'], 0)
+        summary = patch.summarize(doc)
+        self.assertEqual(len(summary['entries']), 4)
+
+    def test_invalid_bounds(self):
+        patch = jsonpatch.JsonPatch([{'op': 'add', 'path': '/a', 'value': 1}])
+        with self.assertRaises(ValueError):
+            patch.summarize({}, max_ops=-1)
+        with self.assertRaises(ValueError):
+            patch.summarize({}, max_value_length=-1)
+
+    def test_long_string_is_not_included_in_full(self):
+        blob = 'abcdef' * 1000
+        doc = {'blob': blob}
+        patch = [{'op': 'replace', 'path': '/blob', 'value': 'short'}]
+        summary = jsonpatch.summarize_patch(doc, patch, max_value_length=10)
+        before, after = (summary['entries'][0][key]
+                         for key in ('before', 'after'))
+        self.assertNotIn('value', before)
+        self.assertEqual(before['type'], 'str')
+        self.assertEqual(before['length'], len(blob))
+        self.assertEqual(before['preview'], blob[:10])
+        self.assertEqual(before['sha1'],
+                         hashlib.sha1(blob.encode('utf-8')).hexdigest())
+        self.assertEqual(after,
+                         {'present': True, 'type': 'str', 'length': 5,
+                          'value': 'short'})
+        self.assertEqual(doc, {'blob': blob})
+
+    def test_escaped_path_is_kept_as_given(self):
+        doc = {'a/b': {'~key': 1}}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'replace', 'path': '/a~1b/~0key', 'value': 2},
+        ])
+        summary = patch.summarize(doc)
+        entry = summary['entries'][0]
+        self.assertEqual(entry['path'], '/a~1b/~0key')
+        self.assertEqual(entry['before'],
+                         {'present': True, 'type': 'int', 'value': 1})
+        self.assertEqual(entry['after'],
+                         {'present': True, 'type': 'int', 'value': 2})
+
+    def test_container_identity(self):
+        doc = {'obj': {'b': 2, 'a': 1}, 'arr': [1, 2, 3]}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'remove', 'path': '/obj'},
+            {'op': 'remove', 'path': '/arr'},
+        ])
+        summary = patch.summarize(doc)
+        obj, arr = (e['before'] for e in summary['entries'])
+        self.assertEqual(obj['type'], 'object')
+        self.assertEqual(obj['length'], 2)
+        self.assertNotIn('value', obj)
+        # the digest does not depend on the order of members
+        self.assertEqual(obj['sha1'], jsonpatch._value_identity(
+                         {'a': 1, 'b': 2}, 80)['sha1'])
+        self.assertEqual(arr['type'], 'array')
+        self.assertEqual(arr['length'], 3)
+
+    def test_root_replacement(self):
+        patch = jsonpatch.JsonPatch([
+            {'op': 'replace', 'path': '', 'value': {'new': []}},
+        ])
+        doc = {'old': 1}
+        summary = patch.summarize(doc)
+        entry = summary['entries'][0]
+        self.assertEqual(entry['before']['type'], 'object')
+        self.assertEqual(entry['before']['length'], 1)
+        self.assertEqual(entry['after']['type'], 'object')
+        self.assertEqual(doc, {'old': 1})
+
+    def test_summarize_patch_function(self):
+        summary = jsonpatch.summarize_patch(
+            {'foo': 'bar'},
+            '[{"op": "replace", "path": "/foo", "value": "baz"}]')
+        self.assertTrue(summary['ok'])
+        self.assertEqual(summary['entries'][0]['after']['value'], 'baz')
+
+    def test_summary_is_json_serializable(self):
+        doc = {'a': 1, 'blob': 'x' * 100}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'move', 'from': '/blob', 'path': '/copy'},
+            {'op': 'remove', 'path': '/missing'},
+            {'op': 'remove', 'path': '/a'},
+        ])
+        summary = patch.summarize(doc, max_ops=2, max_value_length=10)
+        self.assertEqual(json.loads(json.dumps(summary)), summary)
+
+    def test_custom_operations_are_summarized_on_a_copy(self):
+        class SetOperation(jsonpatch.PatchOperation):
+            def apply(self, obj):
+                obj['custom'] = True
+                return obj
+
+        class JsonPatch(jsonpatch.JsonPatch):
+            operations = MappingProxyType(dict(
+                jsonpatch.JsonPatch.operations, set=SetOperation))
+
+        doc = {'a': 1}
+        patch = JsonPatch([{'op': 'set', 'path': '/a'}])
+        summary = patch.summarize(doc)
+        self.assertEqual(summary['applied'], 1)
+        self.assertEqual(doc, {'a': 1})
+
+    def test_append_operation_is_summarized_on_a_copy(self):
+        doc = {'message': 'Hello'}
+        patch = jsonpatch.JsonPatchWithAppend([
+            {'op': 'append', 'path': '/message', 'value': ' World'},
+        ])
+        summary = patch.summarize(doc)
+        self.assertTrue(summary['ok'])
+        self.assertEqual(summary['entries'][0]['after'],
+                         {'present': True, 'type': 'str', 'length': 11,
+                          'value': 'Hello World'})
+        self.assertEqual(doc, {'message': 'Hello'})
 
 class ScriptRunner:
     """ Runs the command line programs of this checkout """

@@ -36,13 +36,14 @@ import bisect
 import collections
 import copy
 import functools
+import hashlib
 import json
 from collections.abc import (Mapping, MutableMapping, MutableSequence,
                              Sequence)
 from difflib import SequenceMatcher
 from types import MappingProxyType
 
-from jsonpointer import JsonPointer, JsonPointerException
+from jsonpointer import (EndOfList, JsonPointer, JsonPointerException)
 
 
 _ST_ADD = 0
@@ -180,6 +181,52 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
     else:
         patch = JsonPatch(patch, pointer_cls=pointer_cls)
     return patch.apply(doc, in_place, atomic=atomic)
+
+
+def summarize_patch(doc, patch, pointer_cls=JsonPointer,
+                    max_ops=None, max_value_length=80):
+    """Summarizes the effect of patch operations on a JSON document.
+
+    A proxy to :meth:`JsonPatch.summarize`; see there for the format of
+    the returned summary. The document is left unchanged and is not copied
+    as a whole, so previewing a patch on a large document stays cheap.
+
+    :param doc: JSON document, including arrays and scalar values.
+    :type doc: object
+
+    :param patch: Iterable of operation dicts or a raw JSON-encoded string.
+    :type patch: iterable or str
+
+    :param pointer_cls: JSON pointer class to use.
+    :type pointer_cls: Type[JsonPointer]
+
+    :param max_ops: Maximum number of entries in the summary; the ``omitted``
+                    member tells how many were left out. ``None`` keeps all.
+    :type max_ops: int or None
+
+    :param max_value_length: Maximum length of a string that is included in
+                             the summary as it is; longer strings are
+                             represented by a prefix and a digest.
+    :type max_value_length: int
+
+    :return: Bounded summary of the operations, in the order they occur.
+    :rtype: dict
+
+    >>> doc = {'foo': 'bar'}
+    >>> summary = summarize_patch(doc, [{'op': 'replace', 'path': '/foo',
+    ...                                  'value': 'baz'}])
+    >>> summary['ok'], summary['applied'], doc
+    (True, 1, {'foo': 'bar'})
+    >>> summary['entries'][0]['after']
+    {'present': True, 'type': 'str', 'length': 3, 'value': 'baz'}
+    """
+
+    if isinstance(patch, (str, bytes)):
+        patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+    else:
+        patch = JsonPatch(patch, pointer_cls=pointer_cls)
+    return patch.summarize(doc, max_ops=max_ops,
+                           max_value_length=max_value_length)
 
 
 def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
@@ -455,6 +502,103 @@ def _plain_operation(operation, pointer_cls):
     if paths:
         return dict(operation, **paths)
     return operation if isinstance(operation, dict) else dict(operation)
+
+
+def _json_type(value):
+    """The JSON-ish type name of a value, used in value identities."""
+    if value is None:
+        return 'null'
+    if isinstance(value, bool):
+        return 'bool'
+    if isinstance(value, int):
+        return 'int'
+    if isinstance(value, float):
+        return 'float'
+    if isinstance(value, str):
+        return 'str'
+    if isinstance(value, Mapping):
+        return 'object'
+    if isinstance(value, Sequence):
+        return 'array'
+    return type(value).__name__
+
+
+def _digest(value):
+    """A stable digest of a value, so large values can be compared without
+    reading them. Containers use their canonical JSON serialization, so
+    equal documents digest equally regardless of member order."""
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, sort_keys=True, separators=(',', ':'))
+        except (TypeError, ValueError):
+            text = repr(value)
+    return hashlib.sha1(text.encode('utf-8')).hexdigest()
+
+
+def _value_identity(value, max_value_length):
+    """A bounded, JSON-serializable identity of a value.
+
+    Small scalars are included as they are. Strings longer than
+    max_value_length are represented by their length, a prefix of that
+    length and a digest, and containers and other objects by their type,
+    size and digest, so the identity stays small no matter how large the
+    value is.
+    """
+    if isinstance(value, str):
+        if len(value) <= max_value_length:
+            return {'type': 'str', 'length': len(value), 'value': value}
+        return {'type': 'str', 'length': len(value),
+                'preview': value[:max_value_length],
+                'sha1': _digest(value)}
+    if value is None or isinstance(value, (bool, int, float)):
+        return {'type': _json_type(value), 'value': value}
+    identity = {'type': _json_type(value), 'sha1': _digest(value)}
+    try:
+        identity['length'] = len(value)
+    except TypeError:
+        pass
+    return identity
+
+
+def _identity_at(pointer, obj, max_value_length):
+    """The bounded identity of the value the pointer refers to in the
+    document, or a missing identity if the location does not exist."""
+    try:
+        subobj, part = pointer.to_last(obj)
+        value = subobj if part is None else pointer.walk(subobj, part)
+    except (JsonPointerException, KeyError, IndexError, TypeError):
+        return {'present': False}
+    if isinstance(value, EndOfList):
+        # the '-' of an 'add' refers past the last element
+        return {'present': False}
+    identity = {'present': True}
+    identity.update(_value_identity(value, max_value_length))
+    return identity
+
+
+def _after_identity(operation, obj, max_value_length):
+    """The bounded identity of the value at the path of an operation
+    after it was applied. For an 'add' past the end of an array ('-'),
+    which still refers past the end afterwards, the identity of the
+    appended element is returned."""
+    pointer = operation.pointer
+    if isinstance(operation, AddOperation) and pointer.parts and \
+            pointer.parts[-1] == '-':
+        try:
+            parent = operation.pointer_cls(
+                path_join(pointer.parts[:-1], operation.pointer_cls))
+            container = parent.resolve(obj)
+            if (isinstance(container, Sequence) and
+                    not isinstance(container, (str, bytes)) and container):
+                identity = {'present': True}
+                identity.update(
+                    _value_identity(container[-1], max_value_length))
+                return identity
+        except (JsonPointerException, KeyError, IndexError, TypeError):
+            pass
+    return _identity_at(pointer, obj, max_value_length)
 
 
 class PatchOperation:
@@ -1160,6 +1304,158 @@ class JsonPatch:
             raise
 
         return obj
+
+    def summarize(self, obj, max_ops=None, max_value_length=80):
+        """Previews the effect of the patch without changing the document.
+
+        The operations are applied one by one and each is recorded as an
+        entry, so the summary lists them in the order they occur. The
+        document itself is not copied as a whole; the changes of the
+        built-in operations are recorded and rolled back again, like
+        :meth:`apply` does with `atomic=True`. Only patches with custom
+        operations, whose changes can't be undone, are summarized on a
+        copy of the document.
+
+        :param obj: JSON document, including arrays and scalar values. It
+                    is left unchanged.
+        :type obj: object
+
+        :param max_ops: Maximum number of entries in the summary. If the
+                        patch has more operations, the first max_ops
+                        entries are kept and the 'omitted' member of the
+                        summary tells how many were left out. None keeps
+                        all entries.
+        :type max_ops: int or None
+
+        :param max_value_length: Maximum length of a string that is
+                                 included in the summary as it is. Longer
+                                 strings are represented by their length,
+                                 a prefix of that length and a digest, so
+                                 they can still be compared without
+                                 reading the whole value.
+        :type max_value_length: int
+
+        :return: A JSON-serializable dict with the members:
+
+                 - 'ok': whether all operations applied cleanly
+                 - 'total', 'applied', 'failed', 'pending': operation
+                   counts, over all operations, not only those whose
+                   entries were kept
+                 - 'omitted': how many entries were left out to keep the
+                   summary within max_ops
+                 - 'entries': one entry per operation, in the order the
+                   operations occur. Each entry has 'index', 'op' and
+                   'path' (plus 'from' for move and copy) as given in
+                   the patch, escapes included, and a 'status' of
+                   'applied', 'failed' or 'pending'. An applied entry
+                   has the bounded identities 'before' and 'after' of
+                   the value the operation reads (the 'from' value for
+                   move and copy) and of the value at 'path' afterwards;
+                   each identity has 'present', and for present values
+                   a 'type' and either the 'value' itself or its
+                   'length' and 'sha1' (long strings also a 'preview').
+                   A failed entry has an 'error' member with the
+                   exception 'type' and 'message'; the entries after it
+                   are 'pending', as those operations never happened.
+        :rtype: dict
+
+        >>> doc = {'a/b': 1, 'blob': 'x' * 100, 'keep': True}
+        >>> patch = JsonPatch([
+        ...     {'op': 'replace', 'path': '/a~1b', 'value': 2},
+        ...     {'op': 'move', 'from': '/blob', 'path': '/copy'},
+        ...     {'op': 'remove', 'path': '/missing'},
+        ...     {'op': 'remove', 'path': '/keep'},
+        ... ])
+        >>> summary = patch.summarize(doc, max_value_length=10)
+        >>> summary['ok'], summary['applied'], summary['pending']
+        (False, 2, 1)
+        >>> summary['entries'][0]['before']
+        {'present': True, 'type': 'int', 'value': 1}
+        >>> summary['entries'][1]['from']
+        '/blob'
+        >>> after = summary['entries'][1]['after']
+        >>> after['length'], after['preview']
+        (100, 'xxxxxxxxxx')
+        >>> summary['entries'][2]['status']
+        'failed'
+        >>> summary['entries'][3]['status']
+        'pending'
+        >>> doc == {'a/b': 1, 'blob': 'x' * 100, 'keep': True}
+        True
+        """
+
+        if max_ops is not None and max_ops < 0:
+            raise ValueError('max_ops must be non-negative or None')
+        if max_value_length < 0:
+            raise ValueError('max_value_length must be non-negative')
+
+        ops = self._ops
+        journaled = all(map(_supports_journal, ops))
+        if journaled:
+            work = obj
+            journal = _Journal()
+        else:
+            # The changes of custom operations can't be undone, so the
+            # summary is taken from a copy of the document instead
+            work = copy.deepcopy(obj)
+            journal = _NO_JOURNAL
+
+        entries = []
+        applied = failed = pending = 0
+        try:
+            for index, operation in enumerate(ops):
+                plain = _plain_operation(operation.operation,
+                                         self.pointer_cls)
+                entry = {'index': index, 'op': plain.get('op'),
+                         'path': plain['path']}
+                if 'from' in plain:
+                    entry['from'] = plain['from']
+                if failed:
+                    # the operations after a failure never happen
+                    entry['status'] = 'pending'
+                    pending += 1
+                    entries.append(entry)
+                    continue
+                try:
+                    if isinstance(operation, (MoveOperation, CopyOperation)):
+                        before_ptr = operation._from_pointer()
+                    else:
+                        before_ptr = operation.pointer
+                    entry['before'] = _identity_at(before_ptr, work,
+                                                   max_value_length)
+                    if journaled:
+                        work = operation._apply(work, journal)
+                    else:
+                        work = operation.apply(work)
+                except Exception as ex:
+                    failed += 1
+                    entry['status'] = 'failed'
+                    entry['error'] = {'type': type(ex).__name__,
+                                      'message': str(ex)}
+                else:
+                    applied += 1
+                    entry['status'] = 'applied'
+                    entry['after'] = _after_identity(operation, work,
+                                                     max_value_length)
+                entries.append(entry)
+        finally:
+            if journaled:
+                journal.rollback()
+
+        omitted = 0
+        if max_ops is not None and len(entries) > max_ops:
+            omitted = len(entries) - max_ops
+            entries = entries[:max_ops]
+
+        return {
+            'ok': not failed,
+            'total': len(ops),
+            'applied': applied,
+            'failed': failed,
+            'pending': pending,
+            'omitted': omitted,
+            'entries': entries,
+        }
 
     def _get_operation(self, operation):
         if not isinstance(operation, Mapping):
