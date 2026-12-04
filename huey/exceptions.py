@@ -1,5 +1,7 @@
 class HueyException(Exception): pass
 class ConfigurationError(HueyException): pass
+class ExpansionPlanError(HueyException): pass
+class ExpansionPlanNotFound(ExpansionPlanError): pass
 class TaskLockedException(HueyException): pass
 class ResultTimeout(HueyException): pass
 class TaskTimeout(HueyException): pass

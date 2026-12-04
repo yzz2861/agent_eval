@@ -5,6 +5,13 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* Add optional persistent ``ExpansionPlan`` for periodic tasks that fan out
+  over a mutable item collection (e.g. daily jobs per park/campus).  The plan
+  freezes the trigger's configuration identity and item set, persists each
+  derived task's ownership, and provides explicit duplicate detection and
+  crash-safe resume/redispatch of the frozen set via
+  ``Huey.expansion_plan()`` / ``Huey.resume_expansion()``.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

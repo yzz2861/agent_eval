@@ -2544,3 +2544,26 @@ Huey comes with several built-in storage implementations:
 .. autoclass:: huey.storage.BaseStorage
    :members:
 
+
+Periodic expansion plans
+------------------------
+
+The optional :class:`huey.expansion.ExpansionPlan` provides durable,
+idempotent fan-out for periodic tasks that derive one job per element of a
+mutable collection (for example one daily job per park/campus).  See the
+:ref:`periodic expansion guide <guide>` for the scenario and recovery
+workflow.
+
+.. autoclass:: huey.expansion.ExpansionPlan
+   :members:
+
+.. autoclass:: huey.expansion.ExpansionDispatchResult
+   :members:
+
+.. autofunction:: huey.expansion.trigger_key_for
+
+.. autofunction:: huey.expansion.resume_expansion
+
+.. autofunction:: huey.expansion.redispatch_expansion
+
+.. autoexception:: huey.exceptions.ExpansionPlanNotFound

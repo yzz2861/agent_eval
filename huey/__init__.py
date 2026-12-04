@@ -16,7 +16,15 @@ from huey.api import SqliteHuey
 from huey.api import chord
 from huey.api import crontab
 from huey.api import group
+from huey.expansion import ExpansionDispatchResult
+from huey.expansion import ExpansionPlan
+from huey.expansion import PeriodicExpansionPlan
+from huey.expansion import redispatch_expansion
+from huey.expansion import resume_expansion
+from huey.expansion import trigger_key_for
 from huey.exceptions import CancelExecution
+from huey.exceptions import ExpansionPlanError
+from huey.exceptions import ExpansionPlanNotFound
 from huey.exceptions import RetryTask
 from huey.utils import Error
 from huey.utils import SKIPPED

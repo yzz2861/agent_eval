@@ -174,6 +174,83 @@ For more information see the following API documentation:
 * :py:meth:`~Huey.periodic_task`
 * :py:func:`crontab`
 
+Idempotent expansion plans
+--------------------------
+
+A periodic task often fans out into one derived job per element of a mutable
+collection -- for example a daily task that generates one work order for every
+park or campus in a configuration list.  The list can change while the fan-out
+is running, and the scheduler can re-trigger the same schedule slot after a
+restart.  Recomputing the expansion from the live list then changes the number
+of derived tasks and can duplicate or omit entries.
+
+The optional :py:class:`~huey.expansion.ExpansionPlan` makes one trigger's
+expansion durable and idempotent.  For each trigger (the plan name, usually the
+periodic task name, plus a schedule slot such as the firing day) it persists,
+in Huey's storage:
+
+* the **configuration identity** used by that trigger (a ``config_id`` you
+  supply and a deterministic fingerprint of the frozen input);
+* the **frozen item set** captured when the trigger first runs; and
+* the **ownership** of every derived task (item key -> task id and
+  confirmation timestamp).
+
+.. code-block:: python
+
+    from huey import crontab, trigger_key_for
+
+    @huey.task(name='generate_park_work_order')
+    def generate_park_work_order(park):
+        ...
+
+    @huey.periodic_task(crontab.daily())
+    def daily_park_work_orders():
+        config = load_park_config()          # mutable live configuration
+        trigger = trigger_key_for(huey._get_timestamp(), period='day')
+        plan = huey.expansion_plan(
+            name='daily_park_work_orders',
+            trigger=trigger,
+            items=config['parks'],           # frozen on first creation
+            config_id=config['version'],     # configuration identity
+            task=generate_park_work_order,
+        )
+        return plan.dispatch()
+
+After a crash (for example right after the first park was confirmed) or a
+restart, re-run the same trigger's 补发 (re-dispatch) entry point.  Recovery
+loads the frozen plan; items already confirmed are returned as explicit
+duplicates and are never enqueued again, while the missing frozen items are
+dispatched -- even if the live park list has since been edited:
+
+.. code-block:: python
+
+    # Operator recovery / restart hook.  The derived-task wrapper is passed
+    # again because task code lives in the application, not in the plan.
+    result = huey.resume_expansion(
+        'daily_park_work_orders', trigger='2026-12-05',
+        task=generate_park_work_order)
+    result.dispatched_keys   # ['park-beta', 'park-gamma']
+    result.duplicate_keys    # ['park-alpha'] (confirmed before the fault)
+
+Key semantics:
+
+* Reopening an existing ``name``/``trigger`` never re-freezes from the current
+  collection.  If the supplied ``config_id`` differs from the frozen one, the
+  plan records a ``config_changed`` audit event and keeps the frozen identity.
+* Ownership is persisted after each derived task is enqueued, before the next
+  item is processed, so the confirmation point is precise.
+* Derived tasks use stable ids derived from ``(plan name, trigger, item key)``
+  by default (pass ``deterministic_ids=False`` for random ids).
+* ``dispatch(stop_after=n)`` and the ``on_confirmed`` callback are useful for
+  staged rollout and for reproducing/interrupting the fault window.
+* The plan is stored through the configured storage key/value API, so it works
+  with Memory, Sqlite, File and Redis backends.
+
+See :py:class:`huey.expansion.ExpansionPlan` and
+:py:meth:`~Huey.expansion_plan` / :py:meth:`~Huey.resume_expansion` for the
+full API, and ``examples/periodic_expansion_plan.py`` for a runnable
+park-list fault-and-recovery demonstration.
+
 Retrying tasks that fail
 ------------------------
 

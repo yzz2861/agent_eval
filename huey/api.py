@@ -18,6 +18,7 @@ from huey.constants import EmptyData
 from huey.consumer import Consumer
 from huey.exceptions import CancelExecution
 from huey.exceptions import ConfigurationError
+from huey.exceptions import ExpansionPlanNotFound
 from huey.exceptions import RateLimitExceeded
 from huey.exceptions import RETRYING_EXCEPTIONS
 from huey.exceptions import ResultTimeout
@@ -25,6 +26,7 @@ from huey.exceptions import RetryTask
 from huey.exceptions import TaskException
 from huey.exceptions import TaskLockedException
 from huey.exceptions import TaskTimeout
+from huey.expansion import ExpansionPlan
 from huey.registry import Registry
 from huey.serializer import Serializer
 from huey.storage import BlackHoleStorage
@@ -721,6 +723,69 @@ class Huey(object):
             timestamp = self._get_timestamp()
         return [task for task in self._registry.periodic_tasks
                 if task.validate_datetime(timestamp)]
+
+    def expansion_plan(self, name, trigger=None, items=None, config_id=None,
+                       item_key=None, task=None, build_task=None,
+                       deterministic_ids=True, period='day'):
+        """
+        Create or reopen an :class:`~huey.expansion.ExpansionPlan` for one
+        periodic trigger.
+
+        On first use the ``items`` collection is frozen together with the
+        ``config_id`` configuration identity.  Reopening the same ``name`` and
+        ``trigger`` (e.g. after a restart or for a 补发) loads the frozen
+        snapshot; the current live collection is never re-frozen.  Call
+        :meth:`~huey.expansion.ExpansionPlan.dispatch` (or
+        :meth:`resume_expansion`) to enqueue missing derived tasks with
+        explicit duplicate detection.
+
+        See :class:`huey.expansion.ExpansionPlan` for the full parameter
+        description and the fault/recovery semantics.
+        """
+        return ExpansionPlan(
+            self, name, trigger=trigger, items=items, config_id=config_id,
+            item_key=item_key, task=task, build_task=build_task,
+            deterministic_ids=deterministic_ids, period=period)
+
+    # Descriptive alias for callers that think of this as creating a plan.
+    create_expansion_plan = expansion_plan
+
+    def load_expansion_plan(self, name, trigger=None, period='day',
+                            task=None, build_task=None,
+                            item_key=None, deterministic_ids=True):
+        """Load a persisted expansion plan, or ``None`` if it does not exist."""
+        return ExpansionPlan.load(
+            self, name, trigger=trigger, period=period, task=task,
+            build_task=build_task, item_key=item_key,
+            deterministic_ids=deterministic_ids)
+
+    def resume_expansion(self, name, trigger=None, period='day',
+                         task=None, build_task=None, item_key=None,
+                         deterministic_ids=True, **dispatch_kwargs):
+        """
+        Resume the persisted expansion plan for ``name``/``trigger`` and
+        dispatch only the frozen items that are not yet confirmed.  Raises
+        :class:`~huey.exceptions.ExpansionPlanNotFound` when no plan exists.
+        The derived-task wrapper/builder must be passed on recovery because
+        task implementations live in application code, not in the plan.
+        """
+        plan = self.load_expansion_plan(
+            name, trigger=trigger, period=period, task=task,
+            build_task=build_task, item_key=item_key,
+            deterministic_ids=deterministic_ids)
+        if plan is None:
+            raise ExpansionPlanNotFound(
+                'No expansion plan %r for trigger %r' % (name, trigger))
+        return plan.resume(**dispatch_kwargs)
+
+    def redispatch_expansion(self, name, trigger=None, period='day',
+                             task=None, build_task=None, item_key=None,
+                             deterministic_ids=True, **dispatch_kwargs):
+        """Alias for :meth:`resume_expansion` with 补发 wording."""
+        return self.resume_expansion(
+            name, trigger=trigger, period=period, task=task,
+            build_task=build_task, item_key=item_key,
+            deterministic_ids=deterministic_ids, **dispatch_kwargs)
 
     def ready_to_run(self, task, timestamp=None):
         if timestamp is None:
