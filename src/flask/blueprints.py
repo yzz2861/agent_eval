@@ -26,6 +26,7 @@ class Blueprint(SansioBlueprint):
         url_prefix: str | None = None,
         subdomain: str | None = None,
         url_defaults: dict[str, t.Any] | None = None,
+        config: dict[str, t.Any] | None = None,
         root_path: str | None = None,
         cli_group: str | None = _sentinel,  # type: ignore
     ) -> None:
@@ -38,6 +39,7 @@ class Blueprint(SansioBlueprint):
             url_prefix,
             subdomain,
             url_defaults,
+            config,
             root_path,
             cli_group,
         )

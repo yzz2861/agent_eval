@@ -6,6 +6,10 @@ from collections import defaultdict
 from functools import update_wrapper
 
 from .. import typing as ft
+from ..config import Config
+from ..config import deep_copy_config
+from ..config import deep_update_config
+from ..config import freeze_config
 from .scaffold import _endpoint_from_view_func
 from .scaffold import _sentinel
 from .scaffold import Scaffold
@@ -156,6 +160,9 @@ class Blueprint(Scaffold):
         default.
     :param url_defaults: A dict of default values that blueprint routes
         will receive by default.
+    :param config: A dict of configuration values that override the
+        application config for requests and CLI commands handled by this
+        blueprint. Nested dict values are merged recursively.
     :param root_path: By default, the blueprint will automatically set
         this based on ``import_name``. In certain situations this
         automatic detection can fail, so the path can be specified
@@ -181,6 +188,7 @@ class Blueprint(Scaffold):
         url_prefix: str | None = None,
         subdomain: str | None = None,
         url_defaults: dict[str, t.Any] | None = None,
+        config: dict[str, t.Any] | None = None,
         root_path: str | None = None,
         cli_group: str | None = _sentinel,  # type: ignore[assignment]
     ):
@@ -202,6 +210,7 @@ class Blueprint(Scaffold):
         self.url_prefix = url_prefix
         self.subdomain = subdomain
         self.deferred_functions: list[DeferredSetupFunction] = []
+        self._config = Config(self.root_path, config)
 
         if url_defaults is None:
             url_defaults = {}
@@ -209,6 +218,15 @@ class Blueprint(Scaffold):
         self.url_values_defaults = url_defaults
         self.cli_group = cli_group
         self._blueprints: list[tuple[Blueprint, dict[str, t.Any]]] = []
+
+    @property
+    def config(self) -> Config:
+        return self._config
+
+    @config.setter
+    def config(self, value: Config) -> None:
+        self._check_setup_finished("config")
+        self._config = Config(self.root_path, value)
 
     def _check_setup_finished(self, f_name: str) -> None:
         if self._got_registered_once:
@@ -257,6 +275,10 @@ class Blueprint(Scaffold):
         """Register a :class:`~flask.Blueprint` on this blueprint. Keyword
         arguments passed to this method will override the defaults set
         on the blueprint.
+
+        The ``config`` option deep-merges over the parent blueprint's
+        configuration, while the child blueprint's own configuration takes
+        precedence over inherited parent values.
 
         .. versionchanged:: 2.0.1
             The ``name`` option can be used to change the (pre-dotted)
@@ -316,9 +338,20 @@ class Blueprint(Scaffold):
         first_bp_registration = not any(bp is self for bp in app.blueprints.values())
         first_name_registration = name not in app.blueprints
 
+        base_config = options.get("base_config", {})
+        config = deep_copy_config(base_config)
+        deep_update_config(config, self.config)
+        deep_update_config(config, options.get("config", {}))
+
         app.blueprints[name] = self
+        app.blueprint_configs[name] = freeze_config(config)
         self._got_registered_once = True
-        state = self.make_setup_state(app, options, first_bp_registration)
+        state_options = {
+            key: value
+            for key, value in options.items()
+            if key != "base_config"
+        }
+        state = self.make_setup_state(app, state_options, first_bp_registration)
 
         if self.has_static_folder:
             state.add_url_rule(
@@ -337,14 +370,24 @@ class Blueprint(Scaffold):
         cli_resolved_group = options.get("cli_group", self.cli_group)
 
         if self.cli.commands:
+            from ..cli import _attach_blueprint_to_command
+
             if cli_resolved_group is None:
-                app.cli.commands.update(self.cli.commands)
+                attach_blueprint = getattr(self.cli, "attach_blueprint", None)
+
+                if attach_blueprint is not None:
+                    attach_blueprint(name)
+
+                for command_name, command in self.cli.commands.items():
+                    app.cli.commands[command_name] = _attach_blueprint_to_command(
+                        command, name
+                    )
             elif cli_resolved_group is _sentinel:
-                self.cli.name = name
-                app.cli.add_command(self.cli)
+                cli_group = self.cli.for_blueprint(name, name)
+                app.cli.add_command(cli_group)
             else:
-                self.cli.name = cli_resolved_group
-                app.cli.add_command(self.cli)
+                cli_group = self.cli.for_blueprint(name, cli_resolved_group)
+                app.cli.add_command(cli_group)
 
         for blueprint, bp_options in self._blueprints:
             bp_options = bp_options.copy()
@@ -374,6 +417,7 @@ class Blueprint(Scaffold):
                 bp_options["url_prefix"] = state.url_prefix
 
             bp_options["name_prefix"] = name
+            bp_options["base_config"] = config
             blueprint.register(app, bp_options)
 
     def _merge_blueprint_funcs(self, app: App, name: str) -> None:

@@ -689,6 +689,74 @@ def test_cli_blueprints(app):
     assert "late_result" in result.output
 
 
+def test_cli_blueprint_config(app) -> None:
+    grouped = Blueprint("grouped", __name__, config={"RATE": "grouped"})
+    merged = Blueprint(
+        "merged", __name__, cli_group=None, config={"RATE": "merged"}
+    )
+
+    @grouped.cli.command("rate")
+    def grouped_rate():
+        click.echo(current_app.config["RATE"])
+
+    @merged.cli.command("merged-rate")
+    def merged_rate():
+        click.echo(current_app.config["RATE"])
+
+    app.register_blueprint(grouped)
+    app.register_blueprint(merged)
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(args=["grouped", "rate"])
+    assert result.exit_code == 0
+    assert result.output == "grouped\n"
+
+    result = runner.invoke(args=["merged-rate"])
+    assert result.exit_code == 0
+    assert result.output == "merged\n"
+
+    app.publish_blueprint_config("grouped", {"RATE": "changed"})
+    result = runner.invoke(args=["grouped", "rate"])
+    assert result.exit_code == 0
+    assert result.output == "changed\n"
+
+
+def test_cli_nested_blueprint_config(app) -> None:
+    parent = Blueprint("parent", __name__, config={"RATE": "parent"})
+    child = Blueprint("child", __name__, config={"RATE": "child"})
+
+    @child.cli.command("rate")
+    def rate():
+        click.echo(current_app.config["RATE"])
+
+    parent.register_blueprint(child)
+    app.register_blueprint(parent)
+
+    result = app.test_cli_runner().invoke(args=["parent.child", "rate"])
+    assert result.exit_code == 0
+    assert result.output == "child\n"
+
+
+def test_cli_blueprint_registration_instances_have_independent_config(app) -> None:
+    bp = Blueprint("bp", __name__)
+
+    @bp.cli.command("rate")
+    def rate():
+        click.echo(current_app.config["RATE"])
+
+    app.register_blueprint(bp, name="one", config={"RATE": 1})
+    app.register_blueprint(bp, name="two", config={"RATE": 2})
+
+    runner = app.test_cli_runner()
+    result = runner.invoke(args=["one", "rate"])
+    assert result.exit_code == 0
+    assert result.output == "1\n"
+
+    result = runner.invoke(args=["two", "rate"])
+    assert result.exit_code == 0
+    assert result.output == "2\n"
+
+
 def test_cli_empty(app):
     """If a Blueprint's CLI group is empty, do not register it."""
     bp = Blueprint("blue", __name__, cli_group="blue")

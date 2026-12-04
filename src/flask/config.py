@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import collections.abc as cabc
+import copy
 import errno
 import json
 import os
 import types
+from types import MappingProxyType
 import typing as t
 
 from werkzeug.utils import import_string
@@ -15,6 +18,55 @@ if t.TYPE_CHECKING:
 
 
 T = t.TypeVar("T")
+
+
+def deep_copy_config(config: t.Mapping[str, t.Any]) -> dict[str, t.Any]:
+    return copy.deepcopy(_unfreeze_config(config))
+
+
+def deep_update_config(
+    target: dict[str, t.Any], updates: t.Mapping[str, t.Any]
+) -> dict[str, t.Any]:
+    for key, value in updates.items():
+        if isinstance(value, cabc.Mapping) and isinstance(
+            target.get(key), cabc.Mapping
+        ):
+            deep_update_config(target[key], value)
+        else:
+            target[key] = copy.deepcopy(value)
+
+    return target
+
+
+def freeze_config(value: t.Any) -> t.Any:
+    if isinstance(value, cabc.Mapping):
+        return MappingProxyType(
+            {key: freeze_config(item) for key, item in value.items()}
+        )
+
+    if isinstance(value, list):
+        return tuple(freeze_config(item) for item in value)
+
+    if isinstance(value, tuple):
+        return tuple(freeze_config(item) for item in value)
+
+    if isinstance(value, set):
+        return frozenset(freeze_config(item) for item in value)
+
+    return value
+
+
+def _unfreeze_config(value: t.Any) -> t.Any:
+    if isinstance(value, cabc.Mapping):
+        return {key: _unfreeze_config(item) for key, item in value.items()}
+
+    if isinstance(value, (tuple, list)):
+        return [_unfreeze_config(item) for item in value]
+
+    if isinstance(value, (frozenset, set)):
+        return {_unfreeze_config(item) for item in value}
+
+    return value
 
 
 class ConfigAttribute(t.Generic[T]):

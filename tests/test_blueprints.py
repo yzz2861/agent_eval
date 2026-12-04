@@ -1113,3 +1113,177 @@ def test_blueprint_renaming(app, client) -> None:
     assert client.get("/b/a/").data == b"alt.sub.index2"
     assert client.get("/a/error").data == b"Error"
     assert client.get("/b/error").data == b"Error"
+
+
+def test_blueprint_config_nested_override(app, client) -> None:
+    app.config["RATES"] = {"base": 1, "old": 1}
+    app.config["SHARED"] = "app"
+
+    parent = flask.Blueprint(
+        "parent",
+        __name__,
+        config={"RATES": {"parent": 2}, "SHARED": "parent"},
+    )
+    child = flask.Blueprint(
+        "child",
+        __name__,
+        config={"RATES": {"child": 3}, "SHARED": "child"},
+    )
+
+    @child.route("/")
+    def index():
+        return flask.jsonify(
+            flask.current_app.config["RATES"]
+            | {
+                "SHARED": flask.current_app.config["SHARED"],
+                "EXTRA": flask.current_app.config["EXTRA"],
+            }
+        )
+
+    parent.register_blueprint(
+        child,
+        config={
+            "RATES": {"child": 4, "registration": 4},
+            "EXTRA": "registration",
+        },
+    )
+    app.register_blueprint(parent)
+
+    assert client.get("/").get_json() == {
+        "base": 1,
+        "old": 1,
+        "parent": 2,
+        "child": 4,
+        "registration": 4,
+        "SHARED": "child",
+        "EXTRA": "registration",
+    }
+
+
+def test_blueprint_config_is_fixed_for_request_and_stream(app, client) -> None:
+    app.config["RATE"] = 0
+    bp = flask.Blueprint("bp", __name__, config={"RATE": 1})
+
+    @bp.route("/stream")
+    def stream():
+        def generate():
+            yield "first: " + str(flask.current_app.config["RATE"]) + "\n"
+            yield "last: " + str(flask.current_app.config["RATE"])
+
+        return flask.Response(flask.stream_with_context(generate()))
+
+    @bp.route("/rate")
+    def rate():
+        return str(flask.current_app.config["RATE"])
+
+    app.register_blueprint(bp)
+
+    response = client.get("/stream", buffered=False)
+    iterator = response.response
+    assert next(iterator) == b"first: 1\n"
+
+    with pytest.raises(AssertionError):
+        bp.config = {"RATE": 4}
+
+    with pytest.raises(TypeError):
+        app.blueprint_configs["bp"]["RATE"] = 5
+
+    app.publish_blueprint_config("bp", {"RATE": 5})
+
+    assert b"".join(iterator) == b"last: 1"
+    response.close()
+    assert client.get("/rate").text == "5"
+
+
+def test_blueprint_registration_config_is_snapshotted(app, client) -> None:
+    registration_config = {"RATES": {"value": 1}}
+    bp = flask.Blueprint("bp", __name__)
+
+    @bp.route("/")
+    def index():
+        return str(flask.current_app.config["RATES"]["value"])
+
+    app.register_blueprint(bp, config=registration_config)
+    registration_config["RATES"]["value"] = 2
+
+    assert client.get("/").text == "1"
+
+
+def test_blueprint_setup_state_hides_internal_config(app) -> None:
+    bp = flask.Blueprint("bp", __name__)
+    options = {}
+
+    @bp.record
+    def record(state):
+        options.update(state.options)
+
+    child = flask.Blueprint("child", __name__)
+    bp.register_blueprint(child)
+    app.register_blueprint(bp)
+
+    assert "base_config" not in options
+
+
+def test_blueprint_registration_instances_have_independent_config(
+    app, client
+) -> None:
+    bp = flask.Blueprint("bp", __name__, config={"RATE": 1})
+
+    @bp.route("/")
+    def index():
+        return str(flask.current_app.config["RATE"])
+
+    app.register_blueprint(bp, url_prefix="/one", config={"RATE": 2})
+    app.register_blueprint(bp, url_prefix="/two", name="two", config={"RATE": 3})
+
+    assert client.get("/one/").text == "2"
+    assert client.get("/two/").text == "3"
+    with pytest.raises(AssertionError):
+        bp.config = {"RATE": 4}
+
+
+def test_blueprint_config_publish_is_deeply_immutable(app, client) -> None:
+    bp = flask.Blueprint(
+        "bp",
+        __name__,
+        config={"RATES": {"value": 1}, "ITEMS": [1], "NAMES": {"one"}},
+    )
+
+    @bp.route("/")
+    def index():
+        return str(flask.current_app.config["RATES"]["value"])
+
+    app.register_blueprint(bp)
+
+    with pytest.raises(TypeError):
+        app.blueprint_configs["bp"]["RATES"]["value"] = 2
+
+    assert app.blueprint_configs["bp"]["ITEMS"] == (1,)
+    assert app.blueprint_configs["bp"]["NAMES"] == frozenset({"one"})
+
+    app.publish_blueprint_config(
+        "bp", {"RATES": {"value": 2}, "ITEMS": [2], "NAMES": {"two"}}
+    )
+    assert client.get("/").text == "2"
+
+    with pytest.raises(KeyError):
+        app.publish_blueprint_config("missing", {})
+
+
+def test_blueprint_request_config_does_not_update_application_config(
+    app, client
+) -> None:
+    app.config["RATES"] = {"value": None}
+    bp = flask.Blueprint("bp", __name__, config={"RATES": {"value": 1}})
+
+    @bp.route("/")
+    def index():
+        flask.current_app.config["RATES"]["value"] = 2
+        flask.current_app.config["OTHER"] = 3
+        return "ok"
+
+    app.register_blueprint(bp)
+
+    assert client.get("/").text == "ok"
+    assert app.config["RATES"]["value"] is None
+    assert "OTHER" not in app.config

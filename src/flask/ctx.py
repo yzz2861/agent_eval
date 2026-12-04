@@ -9,6 +9,9 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.routing import MapAdapter
 
 from . import typing as ft
+from .config import Config
+from .config import deep_copy_config
+from .config import deep_update_config
 from .globals import _cv_app
 from .helpers import _CollectErrors
 from .signals import appcontext_popped
@@ -319,6 +322,8 @@ class AppContext:
 
         self._request: Request | None = request
         self._session: SessionMixin | None = session
+        self._blueprint_name: str | None = None
+        self._config: Config | None = None
         self._flashes: list[tuple[str, str]] | None = None
         self._after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
 
@@ -352,6 +357,67 @@ class AppContext:
         """True if this context was created with request data."""
         return self._request is not None
 
+    def _blueprint_names(self) -> list[str]:
+        if self._request is not None:
+            return self._request.blueprints
+
+        if self._blueprint_name is None:
+            return []
+
+        return [self._blueprint_name]
+
+    def _make_config(self) -> Config:
+        config = self._push_app_config()
+
+        blueprint_names = self._blueprint_names()
+
+        for name in reversed(blueprint_names):
+            override = deep_copy_config(
+                self.app.blueprint_configs.get(name, {})
+            )
+
+            if override:
+                deep_update_config(config, override)
+
+        return config
+
+    def _ensure_config(self) -> Config:
+        if self._config is None:
+            self._config = self._make_config()
+
+        return self._config
+
+    @property
+    def config(self) -> Config:
+        return self._ensure_config()
+
+    def use_blueprint_config(self, blueprint_name: str) -> None:
+        self._blueprint_name = blueprint_name
+
+        if self._config is not None:
+            self._config = self._make_config()
+
+    def replace_base_config(self, config: t.Mapping[str, t.Any]) -> None:
+        self._config = Config(
+            self.app.instance_path,
+            defaults=deep_copy_config(config),
+        )
+
+        for name in reversed(self._blueprint_names()):
+            override = deep_copy_config(
+                self.app.blueprint_configs.get(name, {})
+            )
+
+            if override:
+                deep_update_config(self._config, override)
+
+    def _push_app_config(self) -> Config:
+        self._config = Config(
+            self.app.instance_path,
+            defaults=deep_copy_config(self.app._config),
+        )
+        return self._config
+
     def copy(self) -> te.Self:
         """Create a new context with the same data objects as this context. See
         :func:`.copy_current_request_context`.
@@ -361,11 +427,13 @@ class AppContext:
 
         .. versionadded:: 0.10
         """
-        return self.__class__(
+        ctx = self.__class__(
             self.app,
             request=self._request,
             session=self._session,
         )
+        ctx._blueprint_name = self._blueprint_name
+        return ctx
 
     @property
     def request(self) -> Request:
@@ -434,6 +502,13 @@ class AppContext:
         appcontext_pushed.send(self.app, _async_wrapper=self.app.ensure_sync)
 
         if self._request is not None:
+            temporary_config = self._config is None
+
+            if temporary_config:
+                # Session loading may use app config before routing identifies
+                # the blueprint chain. Replace it after matching below.
+                self._push_app_config()
+
             # Open the session at the moment that the request context is available.
             # This allows a custom open_session method to use the request context.
             self._get_session()
@@ -442,6 +517,10 @@ class AppContext:
             # session is available in custom URL converters.
             if self.url_adapter is not None:
                 self.match_request()
+
+            if temporary_config:
+                self._config = None
+        self._ensure_config()
 
     def pop(self, exc: BaseException | None = None) -> None:
         """Pop this context so that it is no longer the active context. Then

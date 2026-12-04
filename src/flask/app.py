@@ -56,6 +56,7 @@ if t.TYPE_CHECKING:  # pragma: no cover
     from _typeshed.wsgi import StartResponse
     from _typeshed.wsgi import WSGIEnvironment
 
+    from .config import Config
     from .testing import FlaskClient
     from .testing import FlaskCliRunner
     from .typing import HeadersValue
@@ -1538,6 +1539,23 @@ class Flask(App):
             appcontext_tearing_down.send(self, _async_wrapper=self.ensure_sync, exc=exc)
 
         collect_errors.raise_any("Errors during app teardown")
+
+    @property
+    def config(self) -> Config:  # type: ignore[override]
+        ctx = _cv_app.get(None)
+
+        if ctx is not None and ctx.app is self:
+            return ctx.config
+
+        return self._config
+
+    @config.setter
+    def config(self, value: Config) -> None:
+        ctx = _cv_app.get(None)
+        self._config = value
+
+        if ctx is not None and ctx.app is self:
+            ctx.replace_base_config(value)
 
     def app_context(self) -> AppContext:
         """Create an :class:`.AppContext`. When the context is pushed,

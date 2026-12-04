@@ -157,6 +157,44 @@ Blueprint-specific before request functions, etc. registered with the
 parent will trigger for the child. If a child does not have an error
 handler that can handle a given exception, the parent's will be tried.
 
+Blueprint Configuration
+-----------------------
+
+A blueprint can carry configuration that overrides the application
+configuration while handling that blueprint's requests and CLI commands.
+Pass the values when creating the blueprint, or assign them to
+``config`` before registration::
+
+    billing = Blueprint(
+        "billing",
+        __name__,
+        config={"RATE": 0.2, "LIMITS": {"daily": 100}},
+    )
+    billing.config["CURRENCY"] = "CNY"
+    app.register_blueprint(billing)
+
+Configuration can also be supplied for a specific registration::
+
+    app.register_blueprint(billing, config={"RATE": 0.25})
+
+Blueprint configuration is snapshotted when the blueprint is registered.
+Changing the source mapping or ``blueprint.config`` afterwards does not affect
+already-registered instances. Published snapshots are deeply immutable; lists
+and sets become tuples and frozensets. Publish a new version with
+``app.publish_blueprint_config``; running requests and CLI commands keep their
+snapshot, while new entry points use the new version.
+
+For nested blueprints, the application configuration is the base. Parent
+blueprint values are applied next, then the child's values, and finally values
+passed to the child's registration. Nested dictionaries are merged recursively;
+other values replace the previous value. Values passed to a registration take
+precedence over the blueprint's own values.
+
+Inside a request or CLI command, use ``current_app.config`` as usual. A
+streaming response keeps the same request context after the first chunk is
+sent, so values read in later chunks remain from the version that was current
+when the request started.
+
 
 Blueprint Resources
 -------------------

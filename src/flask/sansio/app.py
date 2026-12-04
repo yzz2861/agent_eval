@@ -21,6 +21,7 @@ from werkzeug.utils import redirect as _wz_redirect
 from .. import typing as ft
 from ..config import Config
 from ..config import ConfigAttribute
+from ..config import freeze_config
 from ..ctx import _AppCtxGlobals
 from ..helpers import _split_blueprint_path
 from ..helpers import get_debug_flag
@@ -314,7 +315,7 @@ class App(Scaffold):
         #: The configuration dictionary as :class:`Config`.  This behaves
         #: exactly like a regular dictionary but supports additional methods
         #: to load a config from files.
-        self.config = self.make_config(instance_relative_config)
+        self._config = self.make_config(instance_relative_config)
 
         #: An instance of :attr:`aborter_class` created by
         #: :meth:`make_aborter`. This is called by :func:`flask.abort`
@@ -373,6 +374,10 @@ class App(Scaffold):
         #:
         #: .. versionadded:: 0.7
         self.blueprints: dict[str, Blueprint] = {}
+
+        #: Blueprint configuration snapshots keyed by registered blueprint
+        #: name. Nested names include their parent names separated by dots.
+        self.blueprint_configs: dict[str, t.Mapping[str, t.Any]] = {}
 
         #: a place where extensions can store application specific state.  For
         #: example this is where an extension could store database engines and
@@ -581,6 +586,9 @@ class App(Scaffold):
         :param subdomain: Blueprint routes will match on this subdomain.
         :param url_defaults: Blueprint routes will use these default values for
             view arguments.
+        :param config: Blueprint instance configuration values. These are
+            snapshotted at registration and deep-merged over the application
+            configuration for requests and CLI commands in that blueprint.
         :param options: Additional keyword arguments are passed to
             :class:`~flask.blueprints.BlueprintSetupState`. They can be
             accessed in :meth:`~flask.Blueprint.record` callbacks.
@@ -601,6 +609,18 @@ class App(Scaffold):
         .. versionadded:: 0.11
         """
         return self.blueprints.values()
+
+    def publish_blueprint_config(
+        self, blueprint_name: str, config: t.Mapping[str, t.Any]
+    ) -> None:
+        """Publish a new immutable configuration version for a registered
+        blueprint. Requests and CLI commands already running keep their own
+        snapshot; new entry points use this version.
+        """
+        if blueprint_name not in self.blueprints:
+            raise KeyError(blueprint_name)
+
+        self.blueprint_configs[blueprint_name] = freeze_config(config)
 
     @setupmethod
     def add_url_rule(

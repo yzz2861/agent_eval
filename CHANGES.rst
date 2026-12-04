@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Blueprints can provide instance-level configuration through
+    ``Blueprint(..., config=...)`` or ``Blueprint.config``. Configuration is
+    snapshotted at registration, nested blueprint dictionaries are deep-merged,
+    and request and CLI entry points receive their own immutable config version.
+    ``Flask.publish_blueprint_config`` publishes a new version.
 
 
 Version 3.1.3

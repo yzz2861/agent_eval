@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import collections.abc as cabc
+import copy
 import importlib.metadata
 import inspect
 import os
@@ -402,6 +403,66 @@ def with_appcontext(f: F) -> F:
     return update_wrapper(decorator, f)  # type: ignore[return-value]
 
 
+def _attach_blueprint_to_command(
+    command: click.Command, blueprint_name: str
+) -> click.Command:
+    if isinstance(command, AppGroup):
+        command.attach_blueprint(blueprint_name)
+        return command
+
+    callback = getattr(
+        command.callback, "__flask_blueprint_callback__", command.callback
+    )
+
+    def blueprint_config_callback(*args: t.Any, **kwargs: t.Any) -> t.Any:
+        from .globals import _cv_app
+
+        app_ctx = _cv_app.get(None)
+        click_ctx = click.get_current_context()
+        active_name = blueprint_name
+        parent = click_ctx.parent
+
+        while parent is not None and isinstance(parent.command, AppGroup):
+            parent_name = parent.command._flask_blueprint_name
+
+            if parent_name is not None:
+                active_name = parent_name
+
+            parent = parent.parent
+
+        if app_ctx is None:
+            script_info = click_ctx.find_object(ScriptInfo)
+
+            if script_info is None:
+                return callback(*args, **kwargs)
+
+            app = script_info.load_app()
+            app_ctx = app.app_context()
+            click_ctx.with_resource(app_ctx)
+
+        if (
+            app_ctx is not None
+            and active_name in app_ctx.app.blueprint_configs
+        ):
+            app_ctx.use_blueprint_config(active_name)
+
+        return callback(*args, **kwargs)
+
+    blueprint_config_callback.__flask_blueprint_callback__ = (  # type: ignore
+        callback
+    )
+    command.callback = update_wrapper(blueprint_config_callback, callback)
+    return command
+
+
+def _copy_click_group(group: AppGroup) -> AppGroup:
+    clone = copy.copy(group)
+    clone.commands = dict(group.commands)
+    clone.params = list(group.params)
+    clone.context_settings = dict(group.context_settings)
+    return clone
+
+
 class AppGroup(click.Group):
     """This works similar to a regular click :class:`~click.Group` but it
     changes the behavior of the :meth:`command` decorator so that it
@@ -409,6 +470,22 @@ class AppGroup(click.Group):
 
     Not to be confused with :class:`FlaskGroup`.
     """
+
+    _flask_blueprint_name: str | None = None
+
+    def attach_blueprint(self, blueprint_name: str) -> None:
+        self._flask_blueprint_name = blueprint_name
+
+        for command in self.commands.values():
+            _attach_blueprint_to_command(command, blueprint_name)
+
+    def for_blueprint(
+        self, blueprint_name: str, cli_group_name: str | None = None
+    ) -> AppGroup:
+        group = _copy_click_group(self)
+        group.name = cli_group_name or blueprint_name
+        group.attach_blueprint(blueprint_name)
+        return group
 
     def command(  # type: ignore[override]
         self, *args: t.Any, **kwargs: t.Any
@@ -422,7 +499,12 @@ class AppGroup(click.Group):
         def decorator(f: t.Callable[..., t.Any]) -> click.Command:
             if wrap_for_ctx:
                 f = with_appcontext(f)
-            return super(AppGroup, self).command(*args, **kwargs)(f)  # type: ignore[no-any-return]
+            command = super(AppGroup, self).command(*args, **kwargs)(f)
+
+            if self._flask_blueprint_name is not None:
+                _attach_blueprint_to_command(command, self._flask_blueprint_name)
+
+            return command  # type: ignore[no-any-return]
 
         return decorator
 
