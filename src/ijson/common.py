@@ -2,6 +2,7 @@
 Backend independent higher level interfaces, common exceptions.
 '''
 import decimal
+import functools
 import inspect
 import io
 import warnings
@@ -199,6 +200,50 @@ def kvitems_basecoro(target, prefix, map_type=None):
             target.send((key, builder.value))
 
 
+@utils.coroutine
+def skip_subtrees_basecoro(target, prefixes):
+    '''
+    A coroutine filtering out all events belonging to the subtrees rooted at
+    the given ``prefixes``. Skipped content has already been fully lexed and
+    validated by the underlying parser, so malformed JSON inside a skipped
+    subtree still raises the usual errors; only the events, and therefore
+    any objects built from them, are suppressed. The ``map_key`` event
+    introducing a skipped value is suppressed as well, so downstream
+    consumers never see the skipped key at all. Prefixes of events outside
+    the skipped subtrees are left untouched, and the only state kept while
+    skipping is a single buffered ``map_key`` event and the skipped depth.
+    '''
+    prefixes = frozenset(prefixes)
+    send = target.send
+    skipped_depth = 0
+    pending_key = None
+    while True:
+        current, event, value = (yield)
+        if skipped_depth:
+            if event in ('start_map', 'start_array'):
+                skipped_depth += 1
+            elif event in ('end_map', 'end_array'):
+                skipped_depth -= 1
+            continue
+        if event == 'map_key':
+            # Hold the key back until we know whether its value is skipped
+            if pending_key is not None:
+                send(pending_key)
+            pending_key = (current, event, value)
+            continue
+        if current in prefixes:
+            # Drop the whole value at this prefix, including the key
+            # that introduced it (if any)
+            pending_key = None
+            if event in ('start_map', 'start_array'):
+                skipped_depth = 1
+            continue
+        if pending_key is not None:
+            send(pending_key)
+            pending_key = None
+        send((current, event, value))
+
+
 def integer_or_decimal(str_value):
     '''
     Converts string with a numeric value into an int or a Decimal.
@@ -231,7 +276,26 @@ def file_source(f, buf_size=64*1024):
             break
 
 
+_basic_parse_skip_subtrees_error = (
+    'skip_subtrees is not supported by basic_parse, which carries no prefix'
+    ' information; use parse, items or kvitems instead'
+)
+
+
+def _skip_subtrees_pipeline(config):
+    '''
+    Pops the ``skip_subtrees`` option from `config` and returns the pipeline
+    entries implementing it, if any.
+    '''
+    skip_subtrees = config.pop('skip_subtrees', None)
+    if skip_subtrees:
+        return ((skip_subtrees_basecoro, (skip_subtrees,), {}),)
+    return ()
+
+
 def _basic_parse_pipeline(backend, config):
+    if config.pop('skip_subtrees', None):
+        raise ValueError(_basic_parse_skip_subtrees_error)
     return (
         (backend['basic_parse_basecoro'], [], config),
     )
@@ -239,6 +303,7 @@ def _basic_parse_pipeline(backend, config):
 
 def _parse_pipeline(backend, config):
     return (
+        *_skip_subtrees_pipeline(config),
         (backend['parse_basecoro'], [], {}),
         (backend['basic_parse_basecoro'], [], config)
     )
@@ -247,6 +312,7 @@ def _parse_pipeline(backend, config):
 def _items_pipeline(backend, prefix, map_type, config):
     return (
         (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
+        *_skip_subtrees_pipeline(config),
         (backend['parse_basecoro'], [], {}),
         (backend['basic_parse_basecoro'], [], config)
     )
@@ -255,6 +321,7 @@ def _items_pipeline(backend, prefix, map_type, config):
 def _kvitems_pipeline(backend, prefix, map_type, config):
     return (
         (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type}),
+        *_skip_subtrees_pipeline(config),
         (backend['parse_basecoro'], [], {}),
         (backend['basic_parse_basecoro'], [], config)
     )
@@ -394,7 +461,8 @@ def _make_parse(backend):
             )
         elif is_iterable(source):
             return utils.coros2gen(source,
-                (backend['parse_basecoro'], (), {})
+                (backend['parse_basecoro'], (), {}),
+                *_skip_subtrees_pipeline(config)
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return parse
@@ -413,7 +481,8 @@ def _make_items(backend):
             )
         elif is_iterable(source):
             return utils.coros2gen(source,
-                (backend['items_basecoro'], (prefix,), {'map_type': map_type})
+                (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
+                *_skip_subtrees_pipeline(config)
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return items
@@ -432,7 +501,8 @@ def _make_kvitems(backend):
             )
         elif is_iterable(source):
             return utils.coros2gen(source,
-                (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type})
+                (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type}),
+                *_skip_subtrees_pipeline(config)
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return kvitems
@@ -481,6 +551,7 @@ class BackendCapabilities:
         'invalid_leading_zeros_detection': 'Detection of leading zeros in numbers, marking them as invalid',
         'incomplete_json_tokens_detection': 'Documents with incomplete JSON tokens',
         'int64': '64 bit integers supported when running with ``use_float=True``',
+        'skip_subtrees': 'Skipping of subtrees via the ``skip_subtrees`` option',
     }
 
     def __init__(self):
@@ -489,6 +560,60 @@ class BackendCapabilities:
         self.invalid_leading_zeros_detection = True
         self.incomplete_json_tokens_detection = True
         self.int64 = True
+        self.skip_subtrees = False
+
+
+def _skip_subtrees_fallback(native_routine, generic_routine):
+    '''
+    Wraps a backend-native routine that doesn't support the ``skip_subtrees``
+    option so that calls using it are served by the generic python pipeline
+    (built on top of the backend's own coroutines) instead. Calls not using
+    the option are served by the native routine as usual.
+    '''
+    @functools.wraps(native_routine)
+    def wrapper(*args, **kwargs):
+        if kwargs.get('skip_subtrees'):
+            return generic_routine(*args, **kwargs)
+        kwargs.pop('skip_subtrees', None)
+        return native_routine(*args, **kwargs)
+    return wrapper
+
+
+def _basic_parse_skip_subtrees_check(native_routine):
+    '''
+    Wraps a backend-native basic_parse routine so that the ``skip_subtrees``
+    option, which basic_parse cannot support due to its lack of prefix
+    information, is rejected with a clear error instead of being passed
+    down to the backend.
+    '''
+    @functools.wraps(native_routine)
+    def wrapper(*args, **kwargs):
+        if kwargs.pop('skip_subtrees', None):
+            raise ValueError(_basic_parse_skip_subtrees_error)
+        return native_routine(*args, **kwargs)
+    return wrapper
+
+
+def _install_skip_subtrees_fallbacks(backend, native_routines):
+    '''
+    Gives backends without native ``skip_subtrees`` support a fallback path:
+    routines provided by the backend itself are wrapped so that calls using
+    the option are routed through the generic python pipeline, which
+    implements skipping on top of the backend's own coroutines.
+    '''
+    for name in ('parse', 'items', 'kvitems'):
+        gen_name = name + '_gen'
+        if gen_name in native_routines:
+            generic_gen = globals()['_make_' + gen_name](backend)
+            backend[gen_name] = _skip_subtrees_fallback(backend[gen_name], generic_gen)
+        async_name = name + '_async'
+        if async_name in native_routines:
+            generic_async = getattr(utils35, '_make_' + async_name)(backend)
+            backend[async_name] = _skip_subtrees_fallback(backend[async_name], generic_async)
+    for suffix in ('_gen', '_async'):
+        routine_name = 'basic_parse' + suffix
+        if routine_name in native_routines:
+            backend[routine_name] = _basic_parse_skip_subtrees_check(backend[routine_name])
 
 
 def enrich_backend(backend, **capabilities_overrides):
@@ -503,6 +628,7 @@ def enrich_backend(backend, **capabilities_overrides):
     backend['capabilities'] = capabilities
     backend['backend'] = backend['__name__'].split('.')[-1]
     backend['backend_name'] = backend['backend']
+    native_routines = set(backend)
     for name in ('basic_parse', 'parse', 'items', 'kvitems'):
         basecoro_name = name + '_basecoro'
         if basecoro_name not in backend:
@@ -521,3 +647,5 @@ def enrich_backend(backend, **capabilities_overrides):
             backend[async_name] = factory(backend)
         factory = globals()['_make_' + name]
         backend[name] = factory(backend)
+    if not capabilities.skip_subtrees:
+        _install_skip_subtrees_fallbacks(backend, native_routines)

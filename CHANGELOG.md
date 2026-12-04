@@ -2,6 +2,14 @@
 
 ## Development
 
+* Added a new `skip_subtrees` option to `parse`, `items` and `kvitems`
+  (and all their variants) that skips the subtrees rooted at the given
+  prefixes: their events are not generated and no objects are built from
+  them, while the skipped content is still fully lexed and validated,
+  so malformed JSON inside a skipped subtree still raises the usual errors.
+  The `python` backend supports the option natively; the `yajl`-based
+  backends fall back to the generic python pipeline when it is used.
+
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).

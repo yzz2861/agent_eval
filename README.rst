@@ -407,6 +407,24 @@ to give users more fine-grained control over certain operations:
   controls whether C-style comments (e.g., ``/* a comment */``),
   which are not supported by the JSON standard,
   are allowed in the content or not.
+- The ``skip_subtrees`` option (defaults to ``None``)
+  accepts a collection of prefixes
+  whose subtrees should be skipped
+  by the ``parse``, ``items`` and ``kvitems`` functions
+  (and all their variants).
+  Events belonging to the skipped subtrees are not generated
+  and no objects are built from them,
+  which avoids the cost of materializing large sections
+  of the document that the application doesn't need
+  (e.g., huge pricing details when only a few paths are of interest).
+  Skipped content is still fully lexed and validated,
+  so malformed JSON inside a skipped subtree
+  still raises the usual errors,
+  and events after a skipped subtree
+  keep their original prefixes.
+  The ``basic_parse`` function doesn't support this option
+  since its events carry no prefix information.
+  See capabilities_ for details on backend support.
 - For functions taking a file-like object,
   an additional ``buf_size`` option (defaults to ``65536`` or 64KB)
   specifies the amount of bytes the library
@@ -524,6 +542,8 @@ It contains the following members:
   raising an ``IncompleteJSONError``.
 * ``int64``: when using ``use_float=True``,
     values greater than or equal to ``2^32`` are correctly returned.
+* ``skip_subtrees``: the ``skip_subtrees`` option is natively supported
+  in all of the backend's interfaces.
 
 These capabilities are supported by all backends,
 with the following exceptions:
@@ -534,6 +554,13 @@ with the following exceptions:
   in platforms with a 32-bit C ``long`` type.
 
 * The ``python`` backend doesn't support ``c_comments``.
+
+* Only the ``python`` backend supports ``skip_subtrees`` natively.
+  The ``yajl``-based backends still accept the option,
+  but calls using it are served by a generic python pipeline
+  built on top of the backend's own coroutines
+  instead of their optimized routines,
+  which might perform worse.
 
 
 Performance tips
