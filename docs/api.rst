@@ -119,6 +119,7 @@ That means that it doesn't matter from which namespace they've been raised and/o
 .. autoexception:: FrozenAttributeError
 .. autoexception:: AttrsAttributeNotFoundError
 .. autoexception:: NotAnAttrsClassError
+.. autoexception:: IncompatibleFactoryError
 .. autoexception:: DefaultAlreadySetError
 .. autoexception:: NotCallableError
 .. autoexception:: UnannotatedAttributeError
@@ -236,6 +237,39 @@ Helpers
         typing.List[A]
         >>> attrs.fields(A).b.type
         <class 'B'>
+
+.. autofunction:: attrs.check_factory
+
+   For example, a plugin that promises to accept the configuration declared
+   by an *attrs* class can be validated at load time, without constructing
+   anything:
+
+   .. doctest::
+
+       >>> import attrs
+       >>> @define
+       ... class PluginConfig:
+       ...     api_key: str
+       ...     retries: int = 3
+       >>> def plugin_factory(api_key, retries=1):
+       ...     ...
+       >>> attrs.check_factory(PluginConfig, plugin_factory)
+       >>> def broken_factory(retries=1):
+       ...     ...
+       >>> attrs.check_factory(PluginConfig, broken_factory)
+       Traceback (most recent call last):
+         ...
+       attrs.exceptions.IncompatibleFactoryError: <function broken_factory at ...> cannot accept the configuration declared by PluginConfig (missing required fields: api_key)
+
+.. autofunction:: attrs.adapt_factory
+
+   The returned callable delivers configuration mappings -- keyed by field
+   name -- to the factory, resolving defaults lazily:
+
+   .. doctest::
+
+       >>> deliver = attrs.adapt_factory(PluginConfig, plugin_factory)
+       >>> deliver({'api_key': 'secret'})  # calls plugin_factory(api_key='secret', retries=3)
 
 .. autofunction:: attrs.asdict
 

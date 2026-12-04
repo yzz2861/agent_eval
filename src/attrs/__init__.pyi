@@ -14,9 +14,11 @@ from typing import (
 # attr explicitly public too.
 from attr import __version__ as __version__
 from attr import __version_info__ as __version_info__
+from attr import adapt_factory as adapt_factory
 from attr import assoc as assoc
 from attr import Attribute as Attribute
 from attr import AttrsInstance as AttrsInstance
+from attr import check_factory as check_factory
 from attr import cmp_using as cmp_using
 from attr import converters as converters
 from attr import Converter as Converter

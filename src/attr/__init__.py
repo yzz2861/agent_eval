@@ -12,6 +12,7 @@ from typing import Callable, Literal, Protocol
 from . import exceptions, setters
 from ._cmp import cmp_using
 from ._config import get_run_validators, set_run_validators
+from ._factory_compat import adapt_factory, check_factory
 from ._funcs import asdict, assoc, astuple, has, resolve_types
 from ._make import (
     NOTHING,
@@ -49,6 +50,7 @@ __all__ = [
     "Converter",
     "Factory",
     "NothingType",
+    "adapt_factory",
     "asdict",
     "assoc",
     "astuple",
@@ -56,6 +58,7 @@ __all__ = [
     "attrib",
     "attributes",
     "attrs",
+    "check_factory",
     "cmp_using",
     "converters",
     "define",

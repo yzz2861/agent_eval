@@ -93,3 +93,36 @@ class NotCallableError(TypeError):
 
     def __str__(self):
         return str(self.msg)
+
+
+class IncompatibleFactoryError(TypeError):
+    """
+    A third-party factory callable cannot accept the configuration that an
+    *attrs* class declares.
+
+    Raised by `attrs.check_factory` and `attrs.adapt_factory` at load time,
+    without constructing any instance of the class.
+
+    .. versionadded:: 26.2.0
+    """
+
+    def __init__(self, cls, factory, missing, unsatisfied):
+        self.cls = cls
+        self.factory = factory
+        self.missing = tuple(missing)
+        self.unsatisfied = tuple(unsatisfied)
+
+        parts = []
+        if self.missing:
+            parts.append("missing required fields: " + ", ".join(self.missing))
+        if self.unsatisfied:
+            parts.append(
+                "unsatisfied factory parameters: "
+                + ", ".join(self.unsatisfied)
+            )
+        msg = (
+            f"{factory!r} cannot accept the configuration declared by "
+            f"{cls.__qualname__} (" + "; ".join(parts) + ")"
+        )
+        super().__init__(msg)
+        self.msg = msg
