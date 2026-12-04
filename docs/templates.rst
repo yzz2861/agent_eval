@@ -616,6 +616,84 @@ Note how ``extends`` is passed the variable with the template object
 that was passed to ``render``, instead of a string.
 
 
+Multi-Source Segment Composition
+--------------------------------
+
+Contract and document templates often share one skeleton while partner
+packages and temporary campaigns override only selected blocks.  Use
+jinja2.composition.SegmentComposition when the source order is a business
+decision rather than a single extends chain.  The priority sequence is
+ordered from highest business precedence to lowest.  The last source is the
+base skeleton and provides the root template.
+
+Each source is compiled with the same jinja2.Environment.  For every block,
+the composition builds a stack of the block functions contributed by the
+priority order.  A call to super() therefore renders the next lower-priority
+source for that block.  Because the normal compiled Jinja block runtime is
+reused, scoped blocks, nested blocks, super.super(), filters, and the
+environment autoescaping rules keep working as in ordinary inheritance.
+
+.. code-block:: python
+
+    from jinja2 import DictLoader, Environment
+    from jinja2 import SegmentComposition, SegmentSource
+
+    env = Environment(
+        loader=DictLoader(
+            {
+                "contract/base.html": (
+                    "合同正文|{% block clause %}"
+                    "基础块[{{ base_copy }}]{% endblock %}|"
+                    "{% block signature %}签署区{% endblock %}"
+                ),
+                "partners/acme.html": (
+                    "{% block clause %}合作方文案[{{ partner_copy }}]引用 -> "
+                    "{{ super() }}{% endblock %}"
+                ),
+                "campaigns/summer.html": (
+                    "{% block clause %}活动文案[{{ campaign_copy }}]引用 -> "
+                    "{{ super() }}{% endblock %}"
+                ),
+            }
+        )
+    )
+
+    composition = SegmentComposition(
+        env,
+        [
+            SegmentSource("base", "contract/base.html"),
+            SegmentSource("partner", "partners/acme.html"),
+            SegmentSource("campaign", "campaigns/summer.html"),
+        ],
+        priority=["campaign", "partner", "base"],
+    )
+
+    assert composition.block_sources("clause") == (
+        "campaign",
+        "partner",
+        "base",
+    )
+
+    print(
+        composition.render(
+            campaign_copy="夏日优惠",
+            partner_copy="ACME合作条款",
+            base_copy="标准合同条款",
+        )
+    )
+
+The rendered clause follows the explicit reference order:
+
+.. code-block:: text
+
+    合同正文|活动文案[夏日优惠]引用 -> 合作方文案[ACME合作条款]引用 -> 基础块[标准合同条款]|签署区
+
+Sources can also declare explicit depends_on references.  The graph is
+validated while the composition is constructed, before rendering.  A cycle
+raises jinja2.composition.CompositionCycleError and names the sources in the
+cycle, for example campaign -> partner -> campaign.
+
+
 HTML Escaping
 -------------
 

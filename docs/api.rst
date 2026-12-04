@@ -220,6 +220,24 @@ useful if you want to dig deeper into Jinja or :ref:`develop extensions
     :members: disable_buffering, enable_buffering, dump
 
 
+Multi-source Block Composition
+------------------------------
+
+.. versionadded:: 3.2
+
+.. autoclass:: jinja2.composition.SegmentComposition
+    :members: render, render_async, block_sources, priority, sources, root,
+              templates, block_layers
+
+.. autoclass:: jinja2.composition.SegmentSource
+    :members: resolve
+
+.. autoclass:: jinja2.composition.CompositionCycleError
+    :members: cycle
+
+.. autofunction:: jinja2.composition.compose_segments
+
+
 Autoescaping
 ------------
 

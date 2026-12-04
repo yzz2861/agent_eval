@@ -10,6 +10,13 @@ import typing as t
 from .bccache import BytecodeCache as BytecodeCache
 from .bccache import FileSystemBytecodeCache as FileSystemBytecodeCache
 from .bccache import MemcachedBytecodeCache as MemcachedBytecodeCache
+from .composition import compose_segments as compose_segments
+from .composition import CompositionConfigurationError as CompositionConfigurationError
+from .composition import CompositionCycleError as CompositionCycleError
+from .composition import CompositionError as CompositionError
+from .composition import SegmentComposer as SegmentComposer
+from .composition import SegmentComposition as SegmentComposition
+from .composition import SegmentSource as SegmentSource
 from .environment import Environment as Environment
 from .environment import Template as Template
 from .exceptions import TemplateAssertionError as TemplateAssertionError

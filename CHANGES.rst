@@ -14,6 +14,10 @@ Unreleased
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
 
+-   Add jinja2.composition.SegmentComposition for explicit multi-source block
+    composition.  Sources are ordered by business priority, retain Jinja
+    scoped, super, nested-block, and escaping semantics, and report cyclic
+    source references with the involved source names before rendering.
 
 Version 3.1.6
 -------------
