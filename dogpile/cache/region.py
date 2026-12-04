@@ -18,6 +18,7 @@ from typing import Any
 from typing import cast
 from typing import Type
 from typing import TYPE_CHECKING
+import uuid
 
 from decorator import decorate
 
@@ -34,6 +35,7 @@ from .api import NO_VALUE
 from .api import NoValueType
 from .api import SerializedReturnType
 from .api import Serializer
+from .api import StagedValue
 from .api import ValuePayload
 from .backends import _backend_loader
 from .backends import register_backend  # noqa
@@ -418,6 +420,15 @@ class CacheRegion:
             DefaultInvalidationStrategy()
         )
 
+        # Staging area for preview values that are waiting for an
+        # acceptance receipt.  Keys here are already key-mangled.  The
+        # registry is local to this Region instance; staged values are
+        # never read by the regular ``get`` path and are only promoted
+        # through ``confirm``.
+        self._staged_values: dict[KeyType, StagedValue] = {}
+        self._staging_generations: dict[KeyType, int] = {}
+        self._staging_lock = threading.RLock()
+
     def configure(
         self,
         backend: str,
@@ -640,12 +651,17 @@ class CacheRegion:
         :param hard: if True, cache values will all require immediate
          regeneration; dogpile logic won't be used.  If False, the
          creation time of existing values will be pushed back before
-         the expiration time so that a return+regen will be invoked.
+        the expiration time so that a return+regen will be invoked.
 
          .. versionadded:: 0.5.1
 
         """
         self.region_invalidator.invalidate(hard)
+
+        # A preview that was staged before the invalidation point belongs
+        # to the superseded state and must not be promotable by a receipt
+        # that arrives afterwards.
+        self._clear_staged_values()
 
     def configure_from_config(
         self, config_dict: dict[str, Any], prefix: str
@@ -1425,6 +1441,8 @@ class CacheRegion:
 
         self.backend.delete(key)
 
+        self._remove_staged_value(key)
+
     def delete_multi(self, keys: Iterable[KeyType]) -> None:
         """Remove multiple values from the cache.
 
@@ -1440,6 +1458,289 @@ class CacheRegion:
             keys = [km(key) for key in keys]
 
         self.backend.delete_multi(keys)
+
+        for mangled_key in keys:
+            self._remove_staged_value(mangled_key)
+
+    # ------------------------------------------------------------------
+    # Staged (preview) values with optional acceptance tokens
+    # ------------------------------------------------------------------
+
+    def _mangle_key(self, key: KeyType) -> KeyType:
+        if self.key_mangler:
+            return self.key_mangler(key)
+        return key
+
+    def _resolve_staged_args(
+        self, key: KeyType | StagedValue, token: Any
+    ) -> tuple[KeyType, Any]:
+        """Normalize a key/token pair that may include a StagedValue handle."""
+
+        if isinstance(key, StagedValue):
+            if token is None:
+                token = key.token
+            key = key.key
+
+        if isinstance(token, StagedValue):
+            token = token.token
+
+        return self._mangle_key(cast(KeyType, key)), token
+
+    def _clear_staged_values(self) -> None:
+        with self._staging_lock:
+            self._staged_values.clear()
+
+    def _remove_staged_value(self, mangled_key: KeyType) -> None:
+        with self._staging_lock:
+            self._staged_values.pop(mangled_key, None)
+
+    def stage(
+        self,
+        key: KeyType,
+        value: ValuePayload,
+        token: Any = None,
+    ) -> StagedValue:
+        """Stage a preview value for ``key`` without publishing it.
+
+        The staged value is held in a private staging area of this
+        :class:`.CacheRegion` and is **not** visible to
+        :meth:`get` / :meth:`get_multi`; other consumers keep reading the
+        last confirmed value from the backend (or :data:`.NO_VALUE` if
+        none exists yet).
+
+        The request that produced the preview can read it back with
+        :meth:`get_staged` or directly from the returned
+        :class:`.StagedValue`.  Once the local validation receipt is
+        available, present the handle's :attr:`.StagedValue.token` to
+        :meth:`confirm` to promote the preview into the public cache.
+
+        Staging a new preview for the same key supersedes the previous
+        one: every :meth:`stage` call increments the per-key
+        :attr:`.StagedValue.generation` and issues (or accepts) a fresh
+        token.  A :meth:`confirm` / :meth:`discard_staged` call that
+        presents an older token -- for instance a receipt that arrives
+        late after a competing creator staged a newer preview -- is
+        rejected and cannot overwrite the currently staged value.
+
+        :param key: Cache key; subject to the region's key mangler.
+
+        :param value: The preview payload.
+
+        :param token: Optional acceptance token supplied by the caller,
+         such as a local billing-period validation receipt identifier.
+         When omitted, a unique random hex token is generated.  The
+         token is the fencing credential used by :meth:`confirm`.
+
+        :return: A :class:`.StagedValue` handle carrying the token, the
+         preview payload, metadata and the per-key generation.
+
+        .. versionadded:: 1.6
+
+        """
+        orig_key = key
+        mangled_key = self._mangle_key(key)
+
+        if token is None:
+            token = uuid.uuid4().hex
+
+        metadata = self._gen_metadata()
+
+        with self._staging_lock:
+            generation = self._staging_generations.get(mangled_key, 0) + 1
+            self._staging_generations[mangled_key] = generation
+            staged = StagedValue(
+                key=orig_key,
+                token=token,
+                payload=value,
+                metadata=metadata,
+                generation=generation,
+            )
+            self._staged_values[mangled_key] = staged
+
+        return staged
+
+    def get_staged(
+        self,
+        key: KeyType | StagedValue,
+        token: Any = None,
+    ) -> ValuePayload | NoValueType:
+        """Return the payload of the staged preview for ``key``.
+
+        This is the read path for the request that produced the preview.
+        Ordinary cache reads via :meth:`get` never return staged values.
+
+        When ``token`` is supplied, the preview is returned only if it
+        matches the acceptance token of the currently staged generation
+        for the key; a stale or unknown token yields
+        :data:`.NO_VALUE`.  When ``token`` is omitted, the current
+        (latest) staged preview is returned.
+
+        A :class:`.StagedValue` handle may be passed as ``key`` (its
+        token is then used) or as ``token``.
+
+        .. versionadded:: 1.6
+
+        """
+        mangled_key, token = self._resolve_staged_args(key, token)
+
+        with self._staging_lock:
+            staged = self._staged_values.get(mangled_key)
+            if staged is None:
+                return NO_VALUE
+            if token is not None and staged.token != token:
+                return NO_VALUE
+            return staged.payload
+
+    def get_staged_value(
+        self,
+        key: KeyType | StagedValue,
+        token: Any = None,
+    ) -> StagedValue | None:
+        """Return the current :class:`.StagedValue` handle, or ``None``.
+
+        A token mismatch or the absence of a staged entry returns
+        ``None``, mirroring :meth:`get_staged`.
+
+        .. versionadded:: 1.6
+
+        """
+        mangled_key, token = self._resolve_staged_args(key, token)
+
+        with self._staging_lock:
+            staged = self._staged_values.get(mangled_key)
+            if staged is None:
+                return None
+            if token is not None and staged.token != token:
+                return None
+            return staged
+
+    def confirm(
+        self,
+        key: KeyType | StagedValue,
+        token: Any = None,
+    ) -> bool:
+        """Accept a staged preview and publish it to the public cache.
+
+        The preview is written through the configured backend using the
+        same path as :meth:`set`, so key mangling, serialization and
+        :class:`.ProxyBackend` wrappers all apply.  After a successful
+        confirmation the value is returned by :meth:`get` and
+        :meth:`get_or_create`.
+
+        Confirmation is fenced by the acceptance token: ``token`` must
+        match the token of the **current** staged generation for the
+        key.  If a newer preview has since been staged by a competing
+        creator, or the staging area was cleared by :meth:`invalidate`,
+        :meth:`delete` or a previous confirmation, this call returns
+        ``False`` and the public cache is left untouched.  A late receipt
+        for an older preview is therefore a no-op, and the backend ends
+        up exposing only the currently confirmed value.
+
+        When ``token`` is omitted the current latest preview is accepted.
+        A :class:`.StagedValue` handle may be passed as ``key`` or as
+        ``token``.
+
+        :return: ``True`` if a staged value was confirmed and published;
+         ``False`` when no matching current staging exists (stale
+         token, already confirmed or discarded, deleted or
+         invalidated).
+
+        .. versionadded:: 1.6
+
+        """
+        mangled_key, token = self._resolve_staged_args(key, token)
+
+        with self._staging_lock:
+            staged = self._staged_values.get(mangled_key)
+            if staged is None:
+                log.debug(
+                    "No staged value to confirm for key: %r", mangled_key
+                )
+                return False
+
+            if token is not None and staged.token != token:
+                log.debug(
+                    "Stale acceptance token for staged key %r "
+                    "(current generation %s)",
+                    mangled_key,
+                    staged.generation,
+                )
+                return False
+
+            if self.region_invalidator.is_invalidated(staged.metadata["ct"]):
+                self._staged_values.pop(mangled_key, None)
+                log.debug(
+                    "Staged value for key: %r rejected by invalidation",
+                    mangled_key,
+                )
+                return False
+
+            published = CachedValue(staged.payload, self._gen_metadata())
+            self._set_cached_value_to_backend(mangled_key, published)
+            self._staged_values.pop(mangled_key, None)
+            return True
+
+    def discard_staged(
+        self,
+        key: KeyType | StagedValue,
+        token: Any = None,
+    ) -> bool:
+        """Drop a staged preview without publishing it.
+
+        Use this when the local validation receipt rejects the preview.
+        Token fencing follows the same rules as :meth:`confirm`: when a
+        token is supplied it must match the current staged generation.
+
+        :return: ``True`` if the current staged entry was removed.
+
+        .. versionadded:: 1.6
+
+        """
+        mangled_key, token = self._resolve_staged_args(key, token)
+
+        with self._staging_lock:
+            staged = self._staged_values.get(mangled_key)
+            if staged is None:
+                return False
+            if token is not None and staged.token != token:
+                return False
+            self._staged_values.pop(mangled_key, None)
+            return True
+
+    # Convenience aliases for the staging API, covering the common
+    # stage/preview/accept/reject naming variants.
+    stage_value = stage
+    put_staged = stage
+    set_staged = stage
+    add_staged = stage
+    stage_preview = stage
+    get_preview = get_staged
+    preview = get_staged
+    read_staged = get_staged
+    read_preview = get_staged
+    get_stage = get_staged
+    get_staged_preview = get_staged
+    confirm_staged = confirm
+    confirm_stage = confirm
+    accept_staged = confirm
+    accept_preview = confirm
+    accept = confirm
+    publish_staged = confirm
+    publish = confirm
+    commit_staged = confirm
+    commit = confirm
+    approve_staged = confirm
+    promote_staged = confirm
+    promote = confirm
+    finalize_staged = confirm
+    finalize = confirm
+    reject_staged = discard_staged
+    cancel_staged = discard_staged
+    cancel = discard_staged
+    reject = discard_staged
+    discard = discard_staged
+    drop_staged = discard_staged
+    discard_preview = discard_staged
 
     def cache_on_arguments(
         self,

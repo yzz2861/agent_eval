@@ -165,6 +165,73 @@ class CachedValue(NamedTuple):
         return time.time() - self.cached_time
 
 
+AcceptanceToken = Any
+"""An opaque credential identifying one staged preview generation.
+
+Tokens are compared by value when a staged preview is confirmed or
+discarded.  When :meth:`.CacheRegion.stage` is called without an explicit
+``token``, a unique random hex token is generated and carried by the
+returned :class:`.StagedValue`.  Callers may instead supply their own
+token, for example a local billing-period validation receipt identifier.
+
+.. versionadded:: 1.6
+
+"""
+
+
+class StagedValue(NamedTuple):
+    """Represent a preview value held in the staging area.
+
+    A ``StagedValue`` is returned by :meth:`.CacheRegion.stage`.  A staged
+    preview is not visible to ordinary :meth:`.CacheRegion.get` consumers;
+    it is promoted into the public cache only when
+    :meth:`.CacheRegion.confirm` is called with the value's
+    :attr:`token`.
+
+    The :attr:`generation` is a monotonically increasing fence for the key.
+    Staging a newer preview supersedes any earlier staged preview, so a
+    confirmation that presents an older :attr:`token` -- such as a
+    validation receipt that arrives late -- is rejected and cannot publish
+    the superseded value.
+
+    .. versionadded:: 1.6
+
+    """
+
+    key: KeyType
+    """The original cache key the preview was staged under.
+
+    The key as passed to :meth:`.CacheRegion.stage`, before the region's
+    key mangler is applied.
+    """
+
+    token: AcceptanceToken
+    """The acceptance token that must be presented to confirm the preview."""
+
+    payload: ValuePayload
+    """The preview value."""
+
+    metadata: MetaDataType
+    """Metadata dictionary for the staged preview, including the staging
+    time as ``ct`` and the dogpile value version as ``v``.
+    """
+
+    generation: int
+    """Monotonic staging generation for the key, starting at ``1``."""
+
+    @property
+    def value(self) -> ValuePayload:
+        """Alias for :attr:`payload`."""
+
+        return self.payload
+
+    @property
+    def staged_time(self) -> float:
+        """The epoch (floating point time) at which the preview was staged."""
+
+        return cast(float, self.metadata["ct"])
+
+
 CacheReturnType = CachedValue | NoValueType
 """The non-serialized form of what may be returned from a backend
 get method.
