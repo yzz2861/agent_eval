@@ -54,6 +54,10 @@ from falcon._typing import SinkPrefix
 from falcon._typing import StartResponse
 from falcon._typing import SyncMiddleware
 from falcon._typing import WSGIEnvironment
+from falcon.error_strategy import ErrorSource
+from falcon.error_strategy import ErrorStrategy
+from falcon.error_strategy import is_media_exception
+from falcon.error_strategy import RESOURCE_ERROR_STRATEGY_ATTR
 from falcon.errors import CompatibilityError
 from falcon.errors import HTTPBadRequest
 from falcon.errors import HTTPInternalServerError
@@ -466,7 +470,9 @@ class App(Generic[_ReqT, _RespT]):
                 responder: ResponderCallable
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
         except Exception as ex:
-            if not self._handle_exception(req, resp, ex, params):
+            if not self._handle_exception(
+                req, resp, ex, params, source=ErrorSource.ROUTING, resource=resource
+            ):
                 raise
         else:
             try:
@@ -476,6 +482,7 @@ class App(Generic[_ReqT, _RespT]):
                 # resource middleware methods. Resource will also be
                 # None when a middleware method already set
                 # resp.complete to True.
+                source = ErrorSource.RESOURCE_MIDDLEWARE
                 if resource:
                     # Call process_resource middleware methods.
                     for process_resource in mw_rsrc_stack:
@@ -484,11 +491,16 @@ class App(Generic[_ReqT, _RespT]):
                             break
 
                 if not resp.complete:
+                    source = ErrorSource.RESPONDER
                     responder(req, resp, **params)
 
                 req_succeeded = True
             except Exception as ex:
-                if not self._handle_exception(req, resp, ex, params):
+                if is_media_exception(req, ex):
+                    source = ErrorSource.MEDIA
+                if not self._handle_exception(
+                    req, resp, ex, params, source=source, resource=resource
+                ):
                     raise
 
         # Call process_response middleware methods.
@@ -496,7 +508,14 @@ class App(Generic[_ReqT, _RespT]):
             try:
                 process_response(req, resp, resource, req_succeeded)
             except Exception as ex:
-                if not self._handle_exception(req, resp, ex, params):
+                if not self._handle_exception(
+                    req,
+                    resp,
+                    ex,
+                    params,
+                    source=ErrorSource.RESPONSE_MIDDLEWARE,
+                    resource=resource,
+                ):
                     raise
 
                 req_succeeded = False
@@ -507,7 +526,14 @@ class App(Generic[_ReqT, _RespT]):
         try:
             body, length = self._get_body(resp, env.get('wsgi.file_wrapper'))
         except Exception as ex:
-            if not self._handle_exception(req, resp, ex, params):
+            if not self._handle_exception(
+                req,
+                resp,
+                ex,
+                params,
+                source=ErrorSource.RESPONSE,
+                resource=resource,
+            ):
                 raise
 
             # PERF(vytas): Initialize body & length only here, because
@@ -1352,8 +1378,53 @@ class App(Generic[_ReqT, _RespT]):
                 return handler
         return None
 
+    def _get_resource_error_strategy(
+        self, resource: object | None
+    ) -> ErrorStrategy | None:
+        if resource is None:
+            return None
+        strategy = getattr(resource, RESOURCE_ERROR_STRATEGY_ATTR, None)
+        if isinstance(strategy, ErrorStrategy):
+            return strategy
+        return None
+
+    def _convert_resource_error(
+        self,
+        req: _ReqT,
+        ex: Exception,
+        source: ErrorSource,
+        resource: object | None,
+    ) -> HTTPError | None:
+        """Return the resource-level conversion for an exception, if any."""
+        strategy = self._get_resource_error_strategy(resource)
+        if strategy is None:
+            return None
+        return strategy.convert(req, ex, source, resource)
+
+    def _report_handled(
+        self,
+        req: _ReqT,
+        original: Exception,
+        params: dict[str, Any],
+        derived: HTTPError | HTTPStatus | None = None,
+    ) -> None:
+        """Report a handled exception and the error derived from it."""
+        if self._report_error is None:
+            return
+
+        self._report_error(req, original, params, True)
+        if derived is not None and derived is not original:
+            self._report_error(req, derived, params, True)
+
     def _handle_exception(
-        self, req: _ReqT, resp: _RespT, ex: Exception, params: dict[str, Any]
+        self,
+        req: _ReqT,
+        resp: _RespT,
+        ex: Exception,
+        params: dict[str, Any],
+        *,
+        source: ErrorSource = ErrorSource.RESPONDER,
+        resource: object | None = None,
     ) -> bool:
         """Handle an exception raised from mw or a responder.
 
@@ -1366,6 +1437,11 @@ class App(Generic[_ReqT, _RespT]):
             params: Responder params to pass to the handler
                 registered for the given exception type
 
+        Keyword Args:
+            source: Phase of request processing that raised the exception.
+            resource: Resource instance selected by routing, if any, used to
+                look up a resource-level error conversion strategy.
+
         Returns:
             bool: ``True`` if a handler was found and called for the
             exception, ``False`` otherwise.
@@ -1373,6 +1449,17 @@ class App(Generic[_ReqT, _RespT]):
         derived_ex: HTTPError | HTTPStatus | None = None
 
         try:
+            converted = self._convert_resource_error(req, ex, source, resource)
+            if converted is not None:
+                # NOTE: Reset body, data and media before composing the
+                #   resource-level error response.
+                resp.text = resp.data = resp.media = None
+                self._compose_error_response(req, resp, converted)
+
+                self._report_handled(req, ex, params, converted)
+
+                return True
+
             err_handler = self._find_error_handler(ex)
 
             if err_handler is None:

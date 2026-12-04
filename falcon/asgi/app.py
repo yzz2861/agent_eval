@@ -57,6 +57,8 @@ from falcon.asgi_spec import AsgiSendMsg
 from falcon.asgi_spec import EventType
 from falcon.asgi_spec import WSCloseCode
 from falcon.constants import MEDIA_JSON
+from falcon.error_strategy import ErrorSource
+from falcon.error_strategy import is_media_exception
 from falcon.errors import CompatibilityError
 from falcon.errors import HTTPBadRequest
 from falcon.errors import WebSocketDisconnected
@@ -563,7 +565,14 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
 
         except Exception as ex:
-            if not await self._handle_exception(req, resp, ex, params):
+            if not await self._handle_exception(
+                req,
+                resp,
+                ex,
+                params,
+                source=ErrorSource.ROUTING,
+                resource=resource,
+            ):
                 raise
 
         else:
@@ -574,6 +583,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 # resource middleware methods. Resource will also be
                 # None when a middleware method already set
                 # resp.complete to True.
+                source = ErrorSource.RESOURCE_MIDDLEWARE
                 if resource:
                     # Call process_resource middleware methods.
                     for process_resource in mw_rsrc_stack:
@@ -583,12 +593,22 @@ class App(falcon.app.App[_ReqT, _RespT]):
                             break
 
                 if not resp.complete:
+                    source = ErrorSource.RESPONDER
                     await responder(req, resp, **params)
 
                 req_succeeded = True
 
             except Exception as ex:
-                if not await self._handle_exception(req, resp, ex, params):
+                if is_media_exception(req, ex):
+                    source = ErrorSource.MEDIA
+                if not await self._handle_exception(
+                    req,
+                    resp,
+                    ex,
+                    params,
+                    source=source,
+                    resource=resource,
+                ):
                     raise
 
         # Call process_response middleware methods.
@@ -597,7 +617,14 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 await process_response(req, resp, resource, req_succeeded)
 
             except Exception as ex:
-                if not await self._handle_exception(req, resp, ex, params):
+                if not await self._handle_exception(
+                    req,
+                    resp,
+                    ex,
+                    params,
+                    source=ErrorSource.RESPONSE_MIDDLEWARE,
+                    resource=resource,
+                ):
                     raise
 
                 req_succeeded = False
@@ -648,7 +675,14 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 data = await resp.render_body()
 
         except Exception as ex:
-            if not await self._handle_exception(req, resp, ex, params):
+            if not await self._handle_exception(
+                req,
+                resp,
+                ex,
+                params,
+                source=ErrorSource.RESPONSE,
+                resource=resource,
+            ):
                 raise
 
             req_succeeded = False
@@ -1392,6 +1426,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
         resp: _RespT | None,
         ex: Exception,
         params: dict[str, Any],
+        *,
+        source: ErrorSource = ErrorSource.RESPONDER,
+        resource: Resource | None = None,
         ws: WebSocket | None = None,
     ) -> bool:
         """Handle an exception raised from mw or a responder.
@@ -1407,6 +1444,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 registered for the given exception type
 
         Keyword Args:
+            source: Phase of request processing that raised the exception.
+            resource: Resource instance selected by routing, if any, used to
+                look up a resource-level error conversion strategy.
             ws: WebSocket instance in the case that the error was raised while
                 handling a WebSocket connection.
 
@@ -1417,6 +1457,18 @@ class App(falcon.app.App[_ReqT, _RespT]):
         derived_ex: HTTPError | HTTPStatus | None = None
 
         try:
+            if resp is not None:
+                converted = self._convert_resource_error(req, ex, source, resource)
+                if converted is not None:
+                    # NOTE(caselit): Reset body, data and media before
+                    #   composing the resource-level error response.
+                    resp.text = resp.data = resp.media = None
+                    await self._http_error_handler(req, resp, converted, params)
+
+                    self._report_handled(req, ex, params, converted)
+
+                    return True
+
             err_handler = self._find_error_handler(ex)
 
             if err_handler is None:

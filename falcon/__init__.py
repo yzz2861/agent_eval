@@ -33,6 +33,8 @@ __all__ = (
     'before',
     'BoundedStream',
     'CORSMiddleware',
+    'ErrorConversionRecord',
+    'ErrorSource',
     'HTTPError',
     'HTTPStatus',
     'HTTPFound',
@@ -43,6 +45,7 @@ __all__ = (
     'Forwarded',
     'Request',
     'RequestOptions',
+    'ResourceErrorStrategy',
     'Response',
     'ResponseOptions',
     # Public constants
@@ -356,6 +359,9 @@ from falcon.constants import PYTHON_VERSION  # NOQA: F401
 from falcon.constants import SINGLETON_HEADERS
 from falcon.constants import WEBDAV_METHODS
 from falcon.constants import WebSocketPayloadType
+from falcon.error_strategy import ErrorConversionRecord
+from falcon.error_strategy import ErrorSource
+from falcon.error_strategy import ResourceErrorStrategy
 from falcon.errors import CompatibilityError
 from falcon.errors import DelimiterError
 from falcon.errors import HeaderNotSupported

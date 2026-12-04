@@ -94,6 +94,81 @@ feature.
     By default, any uncaught exceptions will return an HTTP 500 response and
     log details of the exception to ``wsgi.errors``.
 
+Resource-Level Error Conversion
+-------------------------------
+
+Global error handlers (see :meth:`~.falcon.App.add_error_handler`) classify an
+exception the same way regardless of which resource raised it. When different
+resources need their own error categories, a
+:class:`~.ResourceErrorStrategy` can be attached directly to a resource via
+its ``error_strategy`` attribute. The strategy is consulted *before* the
+global error handlers, including the response middleware chain, so that a
+resource-specific code is not replaced by a generic backend classification.
+
+Each rule maps an exception type, optionally restricted to an
+:class:`~.ErrorSource`, to an :class:`~.HTTPError` instance or a callable that
+produces one. When the same exception type can originate from more than one
+phase, source-specific rules take precedence over generic ones. Exceptions that
+no rule covers fall back unchanged to the global error handlers::
+
+    import falcon
+
+
+    class OrderError(Exception):
+        pass
+
+
+    strategy = falcon.ResourceErrorStrategy(
+        {
+            # Generic classification for the resource.
+            OrderError: falcon.HTTPUnprocessableEntity(code=4200),
+            # The same exception from media parsing gets a different category.
+            (OrderError, falcon.ErrorSource.MEDIA):
+                falcon.HTTPBadRequest(code=4201),
+        }
+    )
+
+
+    class OrderResource:
+        error_strategy = strategy
+
+        def on_get(self, req, resp):
+            raise OrderError('classified as 422')
+
+        def on_post(self, req, resp):
+            # An OrderError raised by a media handler is classified as 400.
+            req.media
+
+The available sources are the members of :class:`~.ErrorSource`:
+``ROUTING``, ``RESOURCE_MIDDLEWARE``, ``MEDIA``, ``RESPONDER``,
+``RESPONSE_MIDDLEWARE``, and ``RESPONSE``.
+
+To observe where each exception was classified, a ``reporter`` callable may be
+passed to the strategy. It receives an :class:`~.ErrorConversionRecord` for
+every evaluated exception, including fallbacks. The record carries the
+:class:`~.ErrorSource`, the original exception, the matched rule key (or
+``None`` on fallback), the converted :class:`~.HTTPError`, the matched
+resource, and a correlation identifier read from the request (the
+``X-Request-ID`` header by default)::
+
+    def report(record):
+        backend_logger.info(
+            'error classified',
+            extra={
+                'request_id': record.request_id,
+                'source': record.source.value,
+                'matched': record.matched,
+                'fell_back': record.fell_back,
+            },
+        )
+
+
+    strategy = falcon.ResourceErrorStrategy(rules, reporter=report)
+
+A converted error continues to use Falcon's normal :class:`~.HTTPError`
+rendering, so the HTTP status, headers, media type, and error body keep their
+standard HTTP semantics.
+
 Base Class
 ----------
 
@@ -217,4 +292,16 @@ Predefined Errors
     :members:
 
 .. autoclass:: falcon.MediaValidationError
+    :members:
+
+Resource-Level Strategies
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. autoclass:: falcon.ResourceErrorStrategy
+    :members:
+
+.. autoclass:: falcon.ErrorSource
+    :members:
+
+.. autoclass:: falcon.ErrorConversionRecord
     :members:
