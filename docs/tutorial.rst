@@ -390,6 +390,48 @@ deleted manually.
 
 To permanently delete the cache, recursively remove the cache's directory.
 
+Scans and Quarantine
+--------------------
+
+:meth:`Cache.scan <diskcache.Cache.scan>` iterates rows in insertion order and
+returns :class:`ScanRecord <diskcache.ScanRecord>` objects. Unlike ordinary
+iteration, it can optionally tolerate values that can no longer be decoded,
+which is useful when a cache contains records written by an older serialization
+format. Tolerance is disabled by default so existing strict behavior is
+unchanged.
+
+.. code-block:: python
+
+    scan = cache.scan(ignore_errors=True)
+    for record in scan:
+        if record.ok:
+            process(record.key, record.value)
+
+    # Records are separated by what went wrong.
+    print(scan.missing)
+    print(scan.decode_errors)
+    print(scan.replacements)
+
+Problem records retain their ``rowid`` and an opaque ``version`` token. Calling
+:meth:`Cache.quarantine <diskcache.Cache.quarantine>` removes a bad record only
+when the row is unchanged. Passing ``quarantine=True`` to ``scan`` performs the
+same conditional removal when iteration resumes past a problem record. Because
+the record is yielded before quarantine is attempted, another cache instance
+may replace the value while the scan is paused. The replacement is then left in
+place, ``scan.quarantine_rejected`` records the rejected attempt, and scanning
+continues with the remaining rows in the shard.
+
+    scan = cache.scan(ignore_errors=True, quarantine=True)
+    for record in scan:
+        if record.quarantine_rejected:
+            report_replacement(record.key)
+
+:meth:`FanoutCache.scan <diskcache.FanoutCache.scan>` applies the same scan to
+every shard. With ``ignore_errors=True`` a bad record in one shard does not
+prevent later shards from being scanned; each result's ``shard`` attribute
+identifies its source.
+
+
 .. _tutorial-fanoutcache:
 
 FanoutCache

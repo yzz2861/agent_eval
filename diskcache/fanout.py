@@ -477,6 +477,37 @@ class FanoutCache:
         """
         return self._remove('clear', retry=retry)
 
+    def scan(
+        self,
+        reverse=False,
+        ignore_errors=False,
+        quarantine=False,
+        retry=True,
+    ):
+        """Iterate records across all shards.
+
+        This is the shard-aware counterpart of :meth:`Cache.scan`. With
+        ``ignore_errors`` enabled, an undecodable record in one shard does not
+        prevent the remaining shards from being scanned. Each yielded record
+        has a ``shard`` attribute containing the shard index.
+
+        :param bool reverse: reverse row order in each shard (default False)
+        :param bool ignore_errors: report decoding errors instead of raising
+            (default False)
+        :param bool quarantine: conditionally remove bad records as scanning
+            resumes past them (default False)
+        :param bool retry: retry if database timeout occurs (default True)
+        :return: iterator of :class:`diskcache.ScanRecord`
+
+        """
+        return _FanoutScan(
+            self,
+            reverse=reverse,
+            ignore_errors=ignore_errors,
+            quarantine=quarantine,
+            retry=retry,
+        )
+
     def _remove(self, name, args=(), retry=False):
         total = 0
         for shard in self._shards:
@@ -685,3 +716,88 @@ class FanoutCache:
 
 
 FanoutCache.memoize = Cache.memoize  # type: ignore
+
+
+class _FanoutScan:
+    """Iterator and combined report for :meth:`FanoutCache.scan`."""
+
+    # pylint: disable=protected-access
+
+    def __init__(self, fanout, reverse, ignore_errors, quarantine, retry):
+        self._fanout = fanout
+        self._reverse = reverse
+        self._ignore_errors = ignore_errors
+        self._quarantine = quarantine
+        self._retry = retry
+        self._scans = []
+        self._iterator = self._iterate()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._iterator)
+
+    def _iterate(self):
+        for index, shard in enumerate(self._fanout._shards):
+            scan = shard.scan(
+                reverse=self._reverse,
+                ignore_errors=self._ignore_errors,
+                quarantine=self._quarantine,
+                retry=self._retry,
+            )
+            self._scans.append(scan)
+
+            for record in scan:
+                record.shard = index
+                yield record
+
+    def _combine(self, name):
+        return [
+            record for scan in self._scans for record in getattr(scan, name)
+        ]
+
+    @property
+    def records(self):
+        """All records produced so far."""
+        return self._combine('records')
+
+    @property
+    def missing(self):
+        """Records whose key or backing file was missing."""
+        return self._combine('missing')
+
+    @property
+    def decode_errors(self):
+        """Records whose key or value could not be decoded."""
+        return self._combine('decode_errors')
+
+    @property
+    def replacements(self):
+        """Records replaced by another writer during the scan."""
+        return self._combine('replacements')
+
+    @property
+    def quarantined(self):
+        """Records successfully removed by conditional quarantine."""
+        return self._combine('quarantined')
+
+    @property
+    def quarantine_rejected(self):
+        """Quarantine attempts rejected because the record changed."""
+        return self._combine('quarantine_rejected')
+
+    @property
+    def misses(self):
+        """Alias for :attr:`missing`."""
+        return self.missing
+
+    @property
+    def errors(self):
+        """Alias for :attr:`decode_errors`."""
+        return self.decode_errors
+
+    @property
+    def replaced(self):
+        """Alias for :attr:`replacements`."""
+        return self.replacements

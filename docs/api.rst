@@ -13,6 +13,25 @@ Read the :ref:`Cache tutorial <tutorial-cache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+.. autoclass:: diskcache.ScanRecord
+   :members:
+
+.. data:: diskcache.SCAN_OK
+
+   Status for a record whose key and value were decoded successfully.
+
+.. data:: diskcache.SCAN_MISSING
+
+   Status for a record whose key or backing file disappeared during the scan.
+
+.. data:: diskcache.SCAN_DECODE_ERROR
+
+   Status for a record whose key or value could not be decoded.
+
+.. data:: diskcache.SCAN_REPLACED
+
+   Status for a record replaced by another writer while the scan read it.
+
 FanoutCache
 -----------
 

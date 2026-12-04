@@ -2,9 +2,11 @@
 """
 
 import codecs
+import collections
 import contextlib as cl
 import errno
 import functools as ft
+import hashlib
 import io
 import json
 import os
@@ -382,6 +384,384 @@ class UnknownFileWarning(UserWarning):
 
 class EmptyDirWarning(UserWarning):
     """Warning used by Cache.check for empty directories."""
+
+
+SCAN_OK = 'ok'
+SCAN_MISSING = 'missing'
+SCAN_DECODE_ERROR = 'decode_error'
+SCAN_REPLACED = 'replaced'
+
+_ScanRow = collections.namedtuple(
+    '_ScanRow',
+    (
+        'rowid',
+        'key',
+        'raw',
+        'store_time',
+        'expire_time',
+        'tag',
+        'size',
+        'mode',
+        'filename',
+        'value',
+    ),
+)
+
+
+def _field_version(value):
+    """Return a stable, hashable description of a database field."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        data = bytes(value)
+        return 'blob', len(data), hashlib.sha256(data).hexdigest()
+    return 'raw', type(value).__name__, repr(value)
+
+
+def _row_version(row):
+    """Return an opaque version token for a Cache row.
+
+    The token changes whenever the stored value is replaced. In particular it
+    does not include access time or access count, which may be updated by an
+    ordinary read.
+    """
+    return (
+        row.rowid,
+        row.store_time,
+        row.expire_time,
+        _field_version(row.tag),
+        row.size,
+        row.mode,
+        row.filename,
+        _field_version(row.value),
+    )
+
+
+class ScanRecord:  # pylint: disable=too-many-instance-attributes
+    """One result yielded by :meth:`Cache.scan`.
+
+    A record with status :data:`SCAN_OK` contains a decoded ``key`` and
+    ``value``. Problem records retain the original exception in ``error`` and
+    expose ``rowid`` and an opaque ``version`` token suitable for
+    :meth:`Cache.quarantine`.
+
+    The ``missing``, ``decode_error`` and ``replaced`` properties are
+    booleans. Problem records are also collected into the corresponding lists
+    on the object returned by :meth:`Cache.scan`.
+    """
+
+    # pylint: disable=protected-access
+
+    __slots__ = (
+        'key',
+        'value',
+        'status',
+        'error',
+        'rowid',
+        'version',
+        'filename',
+        'expire_time',
+        'tag',
+        'shard',
+        'quarantined',
+        'quarantine_rejected',
+        'replaced',
+        'stage',
+        '_cache',
+    )
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        key,
+        value,
+        status,
+        error=None,
+        rowid=None,
+        version=None,
+        filename=None,
+        expire_time=None,
+        tag=None,
+        stage=None,
+        cache=None,
+    ):
+        self.key = key
+        self.value = value
+        self.status = status
+        self.error = error
+        self.rowid = rowid
+        self.version = version
+        self.filename = filename
+        self.expire_time = expire_time
+        self.tag = tag
+        self.shard = None
+        self.quarantined = None
+        self.quarantine_rejected = False
+        self.replaced = status == SCAN_REPLACED
+        self.stage = stage
+        self._cache = cache
+
+    @property
+    def ok(self):
+        """True when both key and value decoded successfully."""
+        return self.status == SCAN_OK
+
+    @property
+    def missing(self):
+        """True when the key or its backing file disappeared."""
+        return self.status == SCAN_MISSING
+
+    @property
+    def decode_error(self):
+        """True when the key or value could not be decoded."""
+        return self.status == SCAN_DECODE_ERROR
+
+    @property
+    def is_replaced(self):
+        """True when the row changed while the scan was reading it."""
+        return self.replaced
+
+    def quarantine(self, retry=False):
+        """Conditionally remove this record from the cache.
+
+        The removal succeeds only if the row still has the version captured
+        when this record was produced. A concurrent replacement therefore
+        leaves the healthy new value untouched.
+
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: True if this record was removed
+        """
+        if self._cache is None or self.rowid is None:
+            return False
+        if self.quarantined:
+            return True
+
+        result = self._cache._quarantine_status(
+            self.rowid, self.version, retry=retry
+        )
+
+        if result == 'quarantined':
+            self.quarantined = True
+            return True
+
+        self.quarantined = False
+        self.quarantine_rejected = True
+
+        if result == 'replaced':
+            self.replaced = True
+
+        return False
+
+    def __iter__(self):
+        return iter((self.key, self.value))
+
+    def __repr__(self):
+        return '<ScanRecord key={!r} status={!r}>'.format(
+            self.key, self.status
+        )
+
+
+class _Scan:  # pylint: disable=too-many-instance-attributes
+    """Iterator and accumulated report returned by :meth:`Cache.scan`."""
+
+    # pylint: disable=protected-access
+
+    def __init__(self, cache, reverse, ignore_errors, quarantine, retry):
+        self._cache = cache
+        self._reverse = reverse
+        self._ignore_errors = ignore_errors
+        self._quarantine = quarantine
+        self._retry = retry
+        self._iterator = self._iterate()
+        self.records = []
+        self.missing = []
+        self.decode_errors = []
+        self.replacements = []
+        self.quarantined = []
+        self.quarantine_rejected = []
+
+    @property
+    def misses(self):
+        """Alias for :attr:`missing`."""
+        return self.missing
+
+    @property
+    def errors(self):
+        """Alias for :attr:`decode_errors`."""
+        return self.decode_errors
+
+    @property
+    def replaced(self):
+        """Alias for :attr:`replacements`."""
+        return self.replacements
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._iterator)
+
+    def _classify(self, record):
+        if record.status == SCAN_MISSING:
+            self.missing.append(record)
+        elif record.status == SCAN_DECODE_ERROR:
+            self.decode_errors.append(record)
+        elif record.status == SCAN_REPLACED:
+            self.replacements.append(record)
+
+        if record.replaced and record not in self.replacements:
+            self.replacements.append(record)
+
+    def _select(self, cursor, bound, limit=100):
+        sql = self._cache._sql
+        fields = (
+            'rowid, key, raw, store_time, expire_time, tag, size, mode,'
+            ' filename, value'
+        )
+
+        if self._reverse:
+            select = (
+                'SELECT %s FROM Cache'
+                ' WHERE ? <= rowid AND rowid < ?'
+                ' ORDER BY rowid DESC LIMIT ?'
+            ) % fields
+            args = (0, cursor, limit)
+        else:
+            select = (
+                'SELECT %s FROM Cache'
+                ' WHERE ? < rowid AND rowid <= ?'
+                ' ORDER BY rowid ASC LIMIT ?'
+            ) % fields
+            args = (cursor, bound, limit)
+
+        return [_ScanRow(*row) for row in sql(select, args).fetchall()]
+
+    def _current(self, rowid):
+        fields = (
+            'rowid, key, raw, store_time, expire_time, tag, size, mode,'
+            ' filename, value'
+        )
+        select = 'SELECT %s FROM Cache WHERE rowid = ?' % fields
+        rows = self._cache._sql(select, (rowid,)).fetchall()
+        if not rows:
+            return None
+        return _ScanRow(*rows[0])
+
+    def _record(self, row, replaced=False, error=None, stage=None):
+        key = None
+        value = None
+        status = SCAN_OK
+
+        try:
+            key = self._cache._disk.get(row.key, row.raw)
+        except Exception as exc:  # pylint: disable=broad-except
+            if not self._ignore_errors:
+                raise
+            key = row.key
+            value = None
+            status = SCAN_DECODE_ERROR
+            error = exc
+            stage = 'key'
+        else:
+            try:
+                value = self._cache._disk.fetch(
+                    row.mode, row.filename, row.value, False
+                )
+            except IOError as exc:
+                value = None
+                status = SCAN_MISSING
+                error = exc
+                stage = 'value'
+            except Exception as exc:  # pylint: disable=broad-except
+                if not self._ignore_errors:
+                    raise
+                value = None
+                status = SCAN_DECODE_ERROR
+                error = exc
+                stage = 'value'
+
+        if replaced:
+            status = SCAN_REPLACED
+
+        return ScanRecord(
+            key=key,
+            value=value,
+            status=status,
+            error=error,
+            rowid=row.rowid,
+            version=_row_version(row),
+            filename=row.filename,
+            expire_time=row.expire_time,
+            tag=row.tag,
+            stage=stage,
+            cache=self._cache,
+        )
+
+    def _snapshot(self, row, exc, stage):
+        """Re-read a failed row to distinguish corruption from a race."""
+        current = self._current(row.rowid)
+
+        if current is None:
+            record = self._record(row, error=exc, stage=stage)
+            record.status = SCAN_MISSING
+            record.value = None
+            return record
+
+        if _row_version(current) != _row_version(row):
+            record = self._record(
+                current, replaced=True, error=exc, stage=stage
+            )
+            return record
+
+        return self._record(row, error=exc, stage=stage)
+
+    def _iterate(self):
+        ((max_rowid,),) = self._cache._sql(
+            'SELECT MAX(rowid) FROM Cache'
+        ).fetchall()
+
+        if max_rowid is None:
+            return
+
+        cursor = max_rowid + 1 if self._reverse else 0
+        bound = max_rowid if not self._reverse else max_rowid + 1
+
+        while True:
+            rows = self._select(cursor, bound)
+
+            if not rows:
+                break
+
+            cursor = rows[-1].rowid
+
+            for row in rows:
+                record = self._record(row)
+
+                if record.status in (SCAN_MISSING, SCAN_DECODE_ERROR):
+                    record = self._snapshot(row, record.error, record.stage)
+
+                self.records.append(record)
+                self._classify(record)
+
+                yield record
+
+                if self._quarantine and record.status in (
+                    SCAN_MISSING,
+                    SCAN_DECODE_ERROR,
+                ):
+                    result = self._cache._quarantine_status(
+                        record.rowid, record.version, retry=self._retry
+                    )
+
+                    if result == 'quarantined':
+                        record.quarantined = True
+                        self.quarantined.append(record)
+                    else:
+                        record.quarantined = False
+                        record.quarantine_rejected = True
+                        self.quarantine_rejected.append(record)
+
+                        if result == 'replaced' and not record.replaced:
+                            record.replaced = True
+                            if record not in self.replacements:
+                                self.replacements.append(record)
 
 
 def args_to_key(base, args, kwargs, typed, ignore):
@@ -1384,6 +1764,95 @@ class Cache:
         except KeyError:
             return False
 
+    def quarantine(self, key=ENOVAL, version=None, rowid=None, retry=False):
+        """Remove a record only if it has not changed since it was scanned.
+
+        A :class:`ScanRecord` may be passed as ``key``. Its ``rowid`` and
+        ``version`` are then used automatically. Alternatively pass ``rowid``
+        explicitly, which also supports records whose key cannot be decoded.
+
+        The version check and deletion happen in one write transaction, so a
+        concurrent replacement either happens before the check and is
+        preserved, or after the quarantine and is treated as a new value.
+
+        Raises :exc:`Timeout` error when database timeout occurs and `retry` is
+        `False` (default).
+
+        :param key: key to quarantine or a :class:`ScanRecord`
+        :param version: version returned by :meth:`scan` (default None)
+        :param int rowid: Cache row identifier
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: True if the unchanged record was removed
+        :raises Timeout: if database timeout occurs
+
+        """
+        record = key if isinstance(key, ScanRecord) else None
+
+        if record is not None:
+            if version is None:
+                version = key.version
+            if rowid is None:
+                rowid = key.rowid
+            key = ENOVAL
+
+        with self._transact(retry) as (sql, cleanup):
+            if rowid is None:
+                if key is ENOVAL:
+                    raise ValueError('key or rowid is required')
+
+                db_key, raw = self._disk.put(key)
+                select = (
+                    'SELECT rowid, key, raw, store_time, expire_time, tag,'
+                    ' size, mode, filename, value FROM Cache'
+                    ' WHERE key = ? AND raw = ?'
+                )
+                rows = sql(select, (db_key, raw)).fetchall()
+            else:
+                select = (
+                    'SELECT rowid, key, raw, store_time, expire_time, tag,'
+                    ' size, mode, filename, value FROM Cache'
+                    ' WHERE rowid = ?'
+                )
+                rows = sql(select, (rowid,)).fetchall()
+
+            if not rows:
+                return False
+
+            row = _ScanRow(*rows[0])
+
+            if version is not None and _row_version(row) != version:
+                return False
+
+            sql('DELETE FROM Cache WHERE rowid = ?', (row.rowid,))
+            cleanup(row.filename)
+
+            if record is not None:
+                record.quarantined = True
+
+            return True
+
+    def _quarantine_status(self, rowid, version, retry=False):
+        """Internal tri-state variant of :meth:`quarantine`."""
+        with self._transact(retry) as (sql, cleanup):
+            select = (
+                'SELECT rowid, key, raw, store_time, expire_time, tag,'
+                ' size, mode, filename, value FROM Cache'
+                ' WHERE rowid = ?'
+            )
+            rows = sql(select, (rowid,)).fetchall()
+
+            if not rows:
+                return 'missing'
+
+            row = _ScanRow(*rows[0])
+
+            if version is not None and _row_version(row) != version:
+                return 'replaced'
+
+            sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+            cleanup(row.filename)
+            return 'quarantined'
+
     def push(
         self,
         value,
@@ -2204,6 +2673,51 @@ class Cache:
             raise Timeout(count) from None
 
         return count
+
+    def scan(
+        self,
+        reverse=False,
+        ignore_errors=False,
+        quarantine=False,
+        retry=False,
+    ):
+        """Iterate cache records, optionally tolerating undecodable values.
+
+        The iterator yields :class:`ScanRecord` objects and also accumulates
+        separate ``missing``, ``decode_errors`` and ``replacements`` lists.
+        A record can be unpacked as ``key, value`` like a pair.
+
+        Fault tolerance is opt-in. By default, decoding errors propagate
+        exactly as they do when reading an item with :meth:`get`. When
+        ``ignore_errors`` is true, undecodable keys and values are reported
+        and iteration continues. ``IOError`` from a vanished backing file is
+        always reported as missing rather than treated as corruption.
+
+        When ``quarantine`` is true, a bad record is yielded and the iterator
+        pauses there. After the caller requests the next record, the bad row
+        is deleted only if its version is unchanged. If another instance
+        replaced it while the iterator was paused, the deletion is rejected,
+        the replacement is left intact, and scanning continues with the rest
+        of the shard.
+
+        >>> cache = Cache()
+        >>> cache['a'] = 1
+        >>> cache['b'] = 2
+        >>> records = list(cache.scan())
+        >>> [record.key for record in records]
+        ['a', 'b']
+        >>> _ = cache.clear()
+
+        :param bool reverse: reverse row order (default False)
+        :param bool ignore_errors: report decoding errors instead of raising
+            (default False)
+        :param bool quarantine: conditionally remove bad records as scanning
+            resumes past them (default False)
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: iterator of :class:`ScanRecord`
+
+        """
+        return _Scan(self, reverse, ignore_errors, quarantine, retry)
 
     def iterkeys(self, reverse=False):
         """Iterate Cache keys in database sort order.
