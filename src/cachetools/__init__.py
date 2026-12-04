@@ -1,6 +1,7 @@
 """Extensible memoizing collections and decorators."""
 
 __all__ = (
+    "BorrowedItem",
     "Cache",
     "CacheInfo",
     "FIFOCache",
@@ -25,6 +26,53 @@ import time
 from . import keys
 
 
+class BorrowedItem:
+    """A borrowed cache item that must be explicitly released."""
+
+    __slots__ = ("_BorrowedItem__entry", "key", "released", "value")
+
+    def __init__(self, entry, key, value):
+        self.__entry = entry
+        self.key = key
+        self.value = value
+        self.released = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def release(self, on_release=None):
+        """Release this borrowed item."""
+        if self.released:
+            raise RuntimeError("borrowed item has already been released")
+        self.released = True
+        self.__entry.release(on_release)
+
+
+class _BorrowedEntry:
+    __slots__ = ("count", "on_release", "value")
+
+    def __init__(self, value):
+        self.value = value
+        self.count = 2
+        self.on_release = None
+
+    def set_on_release(self, on_release):
+        if on_release is not None and self.on_release is None:
+            self.on_release = on_release
+
+    def release(self, on_release):
+        self.set_on_release(on_release)
+        self.count -= 1
+        if self.count == 0:
+            if self.on_release is not None:
+                self.on_release(self.value)
+            return True
+        return False
+
+
 class Cache(collections.abc.MutableMapping):
     """Mutable mapping to serve as a simple cache or cache base class."""
 
@@ -40,8 +88,37 @@ class Cache(collections.abc.MutableMapping):
         if self.getsizeof is not Cache.getsizeof:
             self.__size = {}
         self.__data = {}
+        self.__borrowed = {}
         self.__currsize = 0
         self.__maxsize = maxsize
+
+    def borrow(self, key, on_release=None):
+        """Borrow a cached item and keep it alive until it is released."""
+        value = self[key]
+        entry = self.__borrowed.get(key)
+        if entry is None:
+            entry = self.__borrowed[key] = _BorrowedEntry(value)
+        else:
+            entry.count += 1
+        entry.set_on_release(on_release)
+        return BorrowedItem(entry, key, value)
+
+    def release(self, item):
+        """Release a borrowed item."""
+        if not isinstance(item, BorrowedItem):
+            raise TypeError("item must be a BorrowedItem")
+        item.release()
+
+    def _retire_borrowed(self, key):
+        entry = self.__borrowed.pop(key, None)
+        if entry is None:
+            return False
+        entry.count -= 1
+        if entry.count == 0:
+            if entry.on_release is not None:
+                entry.on_release(entry.value)
+            return True
+        return False
 
     def __repr__(self):
         return "%s(%s, maxsize=%r, currsize=%r)" % (
@@ -59,12 +136,15 @@ class Cache(collections.abc.MutableMapping):
 
     def __setitem__(self, key, value):
         data = self.__data
+        borrowed = self.__borrowed
+        replace = bool(borrowed) and key in borrowed
         size = self.__size
         maxsize = self.__maxsize
         if size is None:
             if maxsize < 1:
                 raise ValueError("value too large")
             elif key in data:
+                replace = True
                 data[key] = value
             else:
                 while self.__currsize + 1 > maxsize:
@@ -81,7 +161,9 @@ class Cache(collections.abc.MutableMapping):
                 diffsize = itemsize
                 while self.__currsize + diffsize > maxsize:
                     self.popitem()
+                replace = replace or (bool(borrowed) and key in borrowed)
             else:
+                replace = True
                 diffsize = itemsize - size[key]
                 while self.__currsize + diffsize > maxsize:
                     self.popitem()
@@ -90,6 +172,8 @@ class Cache(collections.abc.MutableMapping):
             data[key] = value
             size[key] = itemsize
             self.__currsize += diffsize
+        if replace:
+            self._retire_borrowed(key)
 
     def __delitem__(self, key):
         size = self.__size
@@ -100,6 +184,7 @@ class Cache(collections.abc.MutableMapping):
             itemsize = size.pop(key)
             del self.__data[key]
             self.__currsize -= itemsize
+        self._retire_borrowed(key)
 
     def __contains__(self, key):
         return key in self.__data
@@ -122,9 +207,15 @@ class Cache(collections.abc.MutableMapping):
         copy = cls.__new__(cls)
         copy.__dict__.update(self.__dict__)
         copy.__data = self.__data.copy()
+        copy.__borrowed = {}
         if self.__size is not None:
             copy.__size = self.__size.copy()
         return copy
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_Cache__borrowed"] = {}
+        return state
 
     # Note that we cannot simply inherit get(), pop() and setdefault()
     # from MutableMapping, since these rely on __getitem__ raising a
@@ -165,6 +256,9 @@ class Cache(collections.abc.MutableMapping):
         size = self.__size
         if size is not None:
             size.clear()
+        borrowed = self.__borrowed
+        for key in list(borrowed):
+            self._retire_borrowed(key)
         self.__data.clear()
         self.__currsize = 0
 

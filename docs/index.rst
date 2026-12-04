@@ -69,7 +69,7 @@ inserted into the cache.
    suitable `lock` object.
 
 .. autoclass:: Cache(maxsize, getsizeof=None)
-   :members: currsize, getsizeof, maxsize
+   :members: borrow, currsize, getsizeof, maxsize, release
 
    This class discards arbitrary items using :meth:`popitem` to make
    space when necessary.  Derived classes may override :meth:`popitem`
@@ -87,6 +87,46 @@ inserted into the cache.
       unpickle a cache, e.g. one stored in a file or database, with a
       different :mod:`cachetools` version than the one it was pickled
       with.  The obsolete pickle protocols 0 and 1 are not supported.
+
+Borrowing cache items
+---------------------
+
+Cached values may represent resources that have to be closed when
+they are no longer needed.  Calling :meth:`Cache.borrow` returns a
+:class:`BorrowedItem` and adds a reference to the cached value.  The
+cache keeps its own reference until the item expires, is deleted,
+replaced or evicted.  Each borrowed item must be released exactly
+once, either with :meth:`BorrowedItem.release` or
+:meth:`Cache.release`.
+
+If an item leaves the cache while it is still borrowed, the value
+remains alive until every borrowed reference has been released.  When
+the last reference is released, `on_release` is called with that
+value.  Replacing a key starts a new generation, so releasing an old
+borrowed item never affects the new value.
+
+.. doctest::
+
+   >>> class Resource:
+   ...     def __init__(self, number, closed):
+   ...         self.number = number
+   ...         self.closed = closed
+   ...     def close(self):
+   ...         self.closed.append(self.number)
+
+   >>> cache = LRUCache(maxsize=1)
+   >>> closed = []
+   >>> cache['parser'] = Resource(1, closed)
+   >>> old = cache.borrow('parser', Resource.close)
+   >>> cache['parser'] = Resource(2, closed)
+   >>> old.release()
+   >>> closed
+   [1]
+   >>> current = cache.borrow('parser', Resource.close)
+   >>> cache['other'] = Resource(3, closed)
+   >>> current.release()
+   >>> closed
+   [1, 2]
 
 .. autoclass:: FIFOCache(maxsize, getsizeof=None)
    :members: popitem

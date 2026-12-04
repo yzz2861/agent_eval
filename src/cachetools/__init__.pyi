@@ -16,6 +16,7 @@ from typing import (
 )
 
 __all__: Final = (
+    "BorrowedItem",
     "Cache",
     "CacheInfo",
     "FIFOCache",
@@ -38,6 +39,13 @@ _KT = TypeVar("_KT")
 _VT = TypeVar("_VT")
 _TT = TypeVar("_TT", default=float)
 
+class BorrowedItem(Generic[_VT]):
+    key: Any
+    value: _VT
+    def __enter__(self) -> BorrowedItem[_VT]: ...
+    def __exit__(self, *exc: object) -> None: ...
+    def release(self, on_release: Callable[[_VT], object] | None = None) -> None: ...
+
 class Cache(MutableMapping[_KT, _VT]):
     def __init__(
         self, maxsize: float, getsizeof: Callable[[_VT], float] | None = None
@@ -46,6 +54,12 @@ class Cache(MutableMapping[_KT, _VT]):
     def __setitem__(self, key: _KT, value: _VT) -> None: ...
     def __delitem__(self, key: _KT) -> None: ...
     def __missing__(self, key: _KT) -> _VT: ...
+    def borrow(
+        self,
+        key: _KT,
+        on_release: Callable[[_VT], object] | None = None,
+    ) -> BorrowedItem[_VT]: ...
+    def release(self, item: BorrowedItem[_VT]) -> None: ...
     def __iter__(self) -> Iterator[_KT]: ...
     def __len__(self) -> int: ...
     @overload
