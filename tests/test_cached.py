@@ -76,6 +76,26 @@ class DecoratorTestMixin(SimplifiedTestCaseProtocol):
         self.assertEqual(wrapper(1.0), 2)
         self.assertEqual(len(cache), 3)
 
+    def test_decorator_alias(self):
+        cache = self.cache(2)
+        if not hasattr(cache, "alias"):
+            return  # plain mapping has no alias support
+        calls = []
+
+        @cachetools.cached(cache)
+        def func(value):
+            calls.append(value)
+            return "result"
+
+        self.assertEqual("result", func("id"))
+        self.assertEqual(1, len(calls))
+
+        key = cachetools.keys.hashkey("id")
+        cache.alias(key, cachetools.keys.hashkey("name"))
+        self.assertEqual("result", func("name"))
+        self.assertEqual(1, len(calls))
+        self.assertEqual(1, len(cache))
+
     def test_decorator_lock(self):
         cache = self.cache(2)
         lock = CountedLock()

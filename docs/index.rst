@@ -238,6 +238,68 @@ inserted into the cache.
       :returns: An iterable of expired `(key, value)` pairs.
 
 
+Shared cache aliases
+====================
+
+Different keys may refer to the same cached value, e.g. a station
+number and a station name that resolve to the same fare table.  Such
+keys can be bound explicitly, so that they share one cache entry and
+consume only one item's worth of capacity:
+
+.. doctest::
+
+   >>> from cachetools import LRUCache
+   >>> cache = LRUCache(maxsize=100, getsizeof=len)
+   >>> cache['id'] = 'Shanghai'
+   >>> cache.alias('id', 'name', 'code')
+   >>> cache['name']
+   'Shanghai'
+   >>> cache['code']
+   'Shanghai'
+   >>> cache.currsize
+   8
+   >>> len(cache)
+   1
+
+Updating the entry through any of its keys changes the value seen by
+all keys.  Evicting or expiring the entry removes all aliases too:
+
+.. doctest::
+
+   >>> cache['name'] = 'Beijing'
+   >>> cache['id']
+   'Beijing'
+   >>> cache['code']
+   'Beijing'
+
+Unbinding a key leaves the other keys bound to the entry.  If the
+canonical key is unbound, one of the aliases becomes the new
+canonical key:
+
+.. doctest::
+
+   >>> cache.unbind('id')
+   >>> cache['name']
+   'Beijing'
+   >>> cache['code']
+   'Beijing'
+   >>> cache.unbind('code')
+   >>> cache.unbind('name')
+   >>> len(cache)
+   0
+
+Aliases are alternate lookup names, not separate items.  Iteration
+and :func:`len` report only the canonical key of each entry, while
+:attr:`~Cache.currsize` counts the shared value once.  Ordinary keys
+that are not aliased keep their usual mapping and capacity behavior.
+
+.. automethod:: Cache.alias
+.. automethod:: Cache.add_alias
+.. automethod:: Cache.bind
+.. automethod:: Cache.unbind
+.. automethod:: Cache.remove_alias
+
+
 Extending cache classes
 =======================
 

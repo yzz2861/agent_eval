@@ -40,6 +40,8 @@ class Cache(collections.abc.MutableMapping):
         if self.getsizeof is not Cache.getsizeof:
             self.__size = {}
         self.__data = {}
+        self.__aliases = {}
+        self.__alias_groups = {}
         self.__currsize = 0
         self.__maxsize = maxsize
 
@@ -55,12 +57,25 @@ class Cache(collections.abc.MutableMapping):
         try:
             return self.__data[key]
         except KeyError:
-            return self.__missing__(key)
+            target = self.__aliases.get(key, self.__marker)
+            if target is self.__marker:
+                return self.__missing__(key)
+            try:
+                return self.__data[target]
+            except KeyError:
+                return self.__missing__(key)
 
     def __setitem__(self, key, value):
         data = self.__data
         size = self.__size
         maxsize = self.__maxsize
+        aliases = self.__aliases
+        group = None
+        if aliases:
+            target = aliases.get(key, self.__marker)
+            if target is not self.__marker:
+                key = target
+                group = self.__alias_groups.get(key)
         if size is None:
             if maxsize < 1:
                 raise ValueError("value too large")
@@ -90,8 +105,11 @@ class Cache(collections.abc.MutableMapping):
             data[key] = value
             size[key] = itemsize
             self.__currsize += diffsize
+        self.__restore_group(key, group)
 
     def __delitem__(self, key):
+        if self._unbind_alias(key):
+            return
         size = self.__size
         if size is None:
             del self.__data[key]
@@ -100,9 +118,14 @@ class Cache(collections.abc.MutableMapping):
             itemsize = size.pop(key)
             del self.__data[key]
             self.__currsize -= itemsize
+        self.__drop_aliases(key)
 
     def __contains__(self, key):
-        return key in self.__data
+        data = self.__data
+        if key in data:
+            return True
+        target = self.__aliases.get(key, self.__marker)
+        return target is not self.__marker and target in data
 
     def __missing__(self, key):
         raise KeyError(key)
@@ -122,9 +145,19 @@ class Cache(collections.abc.MutableMapping):
         copy = cls.__new__(cls)
         copy.__dict__.update(self.__dict__)
         copy.__data = self.__data.copy()
+        copy.__aliases = self.__aliases.copy()
+        copy.__alias_groups = {
+            key: group.copy() for key, group in self.__alias_groups.items()
+        }
         if self.__size is not None:
             copy.__size = self.__size.copy()
         return copy
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "_Cache__aliases" not in self.__dict__:
+            self.__aliases = {}
+            self.__alias_groups = {}
 
     # Note that we cannot simply inherit get(), pop() and setdefault()
     # from MutableMapping, since these rely on __getitem__ raising a
@@ -166,7 +199,145 @@ class Cache(collections.abc.MutableMapping):
         if size is not None:
             size.clear()
         self.__data.clear()
+        self.__aliases.clear()
+        self.__alias_groups.clear()
         self.__currsize = 0
+
+    def alias(self, key, *aliases):
+        """Bind one or more alternative keys to the entry stored under `key`.
+
+        The aliases refer to the same cache entry, so they share its value and
+        size.  Updating or evicting the entry is reflected by all aliases.
+
+        """
+        if not aliases:
+            raise TypeError("alias() requires at least one alias")
+        data = self.__data
+        marker = self.__marker
+        target = self.__aliases.get(key, marker)
+        if target is marker:
+            target = key
+        if target not in data:
+            # Accept both alias(key, alias) and alias(alias, key) spellings
+            # when exactly one of the given keys is already cached.
+            for i, candidate in enumerate(aliases):
+                candidate = self.__aliases.get(candidate, candidate)
+                if candidate in data:
+                    aliases = (key,) + aliases[:i] + aliases[i + 1 :]
+                    key = candidate
+                    target = candidate
+                    break
+        group = self.__alias_groups.get(target)
+        for alias in aliases:
+            if alias == target:
+                continue
+            old_target = self.__aliases.get(alias, marker)
+            if old_target is not marker:
+                if old_target == target:
+                    continue
+                old_group = self.__alias_groups.get(old_target)
+                if old_group is not None:
+                    old_group.pop(alias, None)
+                    if not old_group:
+                        self.__alias_groups.pop(old_target, None)
+            elif alias in data:
+                del self[alias]
+            if group is None:
+                group = self.__alias_groups[target] = {}
+            self.__aliases[alias] = target
+            group[alias] = None
+        return target
+
+    def add_alias(self, alias, key):
+        """Bind `alias` to the cache entry stored under `key`."""
+        return self.alias(key, alias)
+
+    def bind(self, key, *aliases):
+        """Bind one or more alternative keys to the entry stored under `key`."""
+        return self.alias(key, *aliases)
+
+    def unbind(self, *keys):
+        """Unbind one or more keys from their shared cache entry.
+
+        The cached value remains available through any keys still bound to the
+        entry.  Unbinding the last key removes the entry.
+
+        """
+        aliases = self.__aliases
+        for key in keys:
+            target = aliases.get(key, self.__marker)
+            if target is not self.__marker:
+                self._unbind_alias(key)
+                continue
+            data = self.__data
+            if key not in data:
+                raise KeyError(key)
+            group = self.__alias_groups.get(key)
+            if group:
+                self.__rekey(key, next(iter(group)))
+            else:
+                del self[key]
+
+    def remove_alias(self, *keys):
+        """Unbind one or more aliases from their shared cache entry."""
+        self.unbind(*keys)
+
+    def _alias_target(self, key):
+        aliases = self.__aliases
+        return aliases.get(key, key) if aliases else key
+
+    def _alias_group(self, key):
+        return self.__alias_groups.get(key)
+
+    def _restore_alias_group(self, key, group):
+        self.__restore_group(key, group)
+
+    def _unbind_alias(self, key):
+        target = self.__aliases.pop(key, self.__marker)
+        if target is self.__marker:
+            return False
+        group = self.__alias_groups.get(target)
+        if group is not None:
+            group.pop(key, None)
+            if not group:
+                self.__alias_groups.pop(target, None)
+        return True
+
+    def __drop_aliases(self, key):
+        group = self.__alias_groups.pop(key, None)
+        if group:
+            aliases = self.__aliases
+            for alias in group:
+                aliases.pop(alias, None)
+
+    def __restore_group(self, key, group):
+        if group is not None and self.__alias_groups.get(key) is not group:
+            self.__alias_groups[key] = group
+            aliases = self.__aliases
+            for alias in group:
+                aliases[alias] = key
+
+    def __rekey(self, old, new):
+        data = self.__data
+        items = list(data.items())
+        data.clear()
+        data.update((new if key == old else key, value) for key, value in items)
+        size = self.__size
+        if size is not None:
+            sizes = list(size.items())
+            size.clear()
+            size.update((new if key == old else key, value) for key, value in sizes)
+        group = self.__alias_groups.pop(old)
+        group.pop(new, None)
+        self.__aliases.pop(new, None)
+        for alias in group:
+            self.__aliases[alias] = new
+        if group:
+            self.__alias_groups[new] = group
+        self._alias_rekey(old, new)
+
+    def _alias_rekey(self, old, new):
+        """Update subclass bookkeeping after renaming an entry key."""
 
     @property
     def maxsize(self):
@@ -192,6 +363,7 @@ class FIFOCache(Cache):
         self.__order = collections.OrderedDict()
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        key = self._alias_target(key)
         cache_setitem(self, key, value)
         if key in self.__order:
             self.__order.move_to_end(key)
@@ -199,6 +371,8 @@ class FIFOCache(Cache):
             self.__order[key] = None
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
+        if self._unbind_alias(key):
+            return
         cache_delitem(self, key)
         del self.__order[key]
 
@@ -206,6 +380,11 @@ class FIFOCache(Cache):
         copy = super().__copy__()
         copy.__order = self.__order.copy()
         return copy
+
+    def _alias_rekey(self, old, new):
+        self.__order = collections.OrderedDict(
+            (new if key == old else key, None) for key in self.__order
+        )
 
     def popitem(self):
         """Remove and return the `(key, value)` pair first inserted."""
@@ -254,12 +433,14 @@ class LFUCache(Cache):
         self.__links = {}
 
     def __getitem__(self, key, cache_getitem=Cache.__getitem__):
+        key = self._alias_target(key)
         value = cache_getitem(self, key)
         if key in self.__links:  # __missing__ may not store the item
             self.__touch(key)
         return value
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        key = self._alias_target(key)
         cache_setitem(self, key, value)
         if key in self.__links:
             self.__touch(key)
@@ -275,6 +456,8 @@ class LFUCache(Cache):
         self.__links[key] = link
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
+        if self._unbind_alias(key):
+            return
         cache_delitem(self, key)
         link = self.__links.pop(key)
         del link.keys[key]
@@ -295,8 +478,15 @@ class LFUCache(Cache):
             curr = curr.next
         return copy
 
+    def _alias_rekey(self, old, new):
+        link = self.__links.pop(old)
+        self.__links[new] = link
+        link.keys = collections.OrderedDict(
+            (new if key == old else key, None) for key in link.keys
+        )
+
     def __setstate__(self, state):
-        self.__dict__.update(state)
+        Cache.__setstate__(self, state)
         root = self.__root
         root.prev = root.next = root
         links = set(self.__links.values())
@@ -347,6 +537,7 @@ class LRUCache(Cache):
         self.__order = collections.OrderedDict()
 
     def __getitem__(self, key, cache_getitem=Cache.__getitem__):
+        key = self._alias_target(key)
         value = cache_getitem(self, key)
         try:
             self.__order.move_to_end(key)
@@ -355,6 +546,7 @@ class LRUCache(Cache):
         return value
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        key = self._alias_target(key)
         cache_setitem(self, key, value)
         order = self.__order
         if key in order:
@@ -363,6 +555,8 @@ class LRUCache(Cache):
             order[key] = None
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
+        if self._unbind_alias(key):
+            return
         cache_delitem(self, key)
         del self.__order[key]
 
@@ -370,6 +564,11 @@ class LRUCache(Cache):
         copy = super().__copy__()
         copy.__order = self.__order.copy()
         return copy
+
+    def _alias_rekey(self, old, new):
+        self.__order = collections.OrderedDict(
+            (new if key == old else key, None) for key in self.__order
+        )
 
     def popitem(self):
         """Remove and return the `(key, value)` pair least recently used."""
@@ -408,12 +607,15 @@ class RRCache(Cache):
         return self.__choice
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        key = self._alias_target(key)
         cache_setitem(self, key, value)
         if key not in self.__index:
             self.__index[key] = len(self.__keys)
             self.__keys.append(key)
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
+        if self._unbind_alias(key):
+            return
         cache_delitem(self, key)
         index = self.__index.pop(key)
         if index != len(self.__keys) - 1:
@@ -421,6 +623,11 @@ class RRCache(Cache):
             self.__keys[index] = last
             self.__index[last] = index
         self.__keys.pop()
+
+    def _alias_rekey(self, old, new):
+        index = self.__index.pop(old)
+        self.__keys[index] = new
+        self.__index[new] = index
 
     def popitem(self):
         """Remove and return a random `(key, value)` pair."""
@@ -562,6 +769,7 @@ class TTLCache(_TimedCache):
         self.__ttl = ttl
 
     def __contains__(self, key):
+        key = self._alias_target(key)
         try:
             link = self.__links[key]  # no reordering
         except KeyError:
@@ -570,6 +778,7 @@ class TTLCache(_TimedCache):
             return self.timer() < link.expires
 
     def __getitem__(self, key, cache_getitem=Cache.__getitem__):
+        key = self._alias_target(key)
         links = self.__links
         try:
             link = links[key]
@@ -582,6 +791,8 @@ class TTLCache(_TimedCache):
             return self.__missing__(key)
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        key = self._alias_target(key)
+        group = self._alias_group(key)
         with self.timer as time:
             expires = time + self.__ttl
             self.expire(time)
@@ -595,8 +806,11 @@ class TTLCache(_TimedCache):
             link.unlink()
         link.expires = expires
         link.insert(self.__root)
+        self._restore_alias_group(key, group)
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
+        if self._unbind_alias(key):
+            return
         cache_delitem(self, key)
         link = self.__links.pop(key)
         link.unlink()
@@ -629,8 +843,16 @@ class TTLCache(_TimedCache):
         )
         return copy
 
+    def _alias_rekey(self, old, new):
+        link = self.__links[old]
+        link.key = new
+        self.__links = collections.OrderedDict(
+            (new if key == old else key, link if key == old else value)
+            for key, value in self.__links.items()
+        )
+
     def __setstate__(self, state):
-        self.__dict__.update(state)
+        Cache.__setstate__(self, state)
         root = self.__root
         root.prev = root.next = root
         for link in sorted(self.__links.values(), key=lambda obj: obj.expires):
@@ -713,6 +935,7 @@ class TLRUCache(_TimedCache):
         self.__ttu = ttu
 
     def __contains__(self, key):
+        key = self._alias_target(key)
         try:
             item = self.__items[key]  # no reordering
         except KeyError:
@@ -721,6 +944,7 @@ class TLRUCache(_TimedCache):
             return self.timer() < item.expires
 
     def __getitem__(self, key, cache_getitem=Cache.__getitem__):
+        key = self._alias_target(key)
         items = self.__items
         try:
             item = items[key]
@@ -733,6 +957,8 @@ class TLRUCache(_TimedCache):
             return self.__missing__(key)
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        key = self._alias_target(key)
+        group = self._alias_group(key)
         with self.timer as time:
             self.expire(time)
             expires = self.__ttu(key, value, time)
@@ -750,8 +976,11 @@ class TLRUCache(_TimedCache):
             items.move_to_end(key)
         items[key] = item = TLRUCache._Item(key, expires)
         heapq.heappush(self.__order, item)
+        self._restore_alias_group(key, group)
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
+        if self._unbind_alias(key):
+            return
         with self.timer as time:
             # no self.expire() for performance reasons, e.g. when evicting [#67]
             cache_delitem(self, key)
@@ -782,6 +1011,14 @@ class TLRUCache(_TimedCache):
             (key, items[item]) for key, item in self.__items.items()
         )
         return copy
+
+    def _alias_rekey(self, old, new):
+        item = self.__items[old]
+        item.key = new
+        self.__items = collections.OrderedDict(
+            (new if key == old else key, item if key == old else value)
+            for key, value in self.__items.items()
+        )
 
     @property
     def ttu(self):

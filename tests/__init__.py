@@ -481,6 +481,116 @@ class CacheTestMixin(SimplifiedTestCaseProtocol, Generic[C]):
         self.assertEqual([1, 2, 3], keys)
         self.assertEqual([10, 20, 30], list(cache.values()))
 
+    def test_alias_shares_size(self):
+        cache = self.cache(maxsize=20, getsizeof=lambda value: value)
+
+        cache["id"] = 10
+        cache.alias("id", "name", "code")
+
+        self.assertEqual(1, len(cache))
+        self.assertEqual(10, cache.currsize)
+        self.assertEqual(10, cache["id"])
+        self.assertEqual(10, cache["name"])
+        self.assertEqual(10, cache["code"])
+
+        cache["id"] = 20
+        self.assertEqual(20, cache["name"])
+        self.assertEqual(20, cache["code"])
+        self.assertEqual(20, cache.currsize)
+
+        cache["name"] = 15
+        self.assertEqual(15, cache["id"])
+        self.assertEqual(15, cache["code"])
+        self.assertEqual(15, cache.currsize)
+
+    def test_alias_unbind(self):
+        cache = self.cache(maxsize=3)
+
+        cache["id"] = "value"
+        cache.alias("id", "name", "code")
+
+        cache.unbind("code")
+        self.assertEqual("value", cache["id"])
+        self.assertEqual("value", cache["name"])
+        self.assertNotIn("code", cache)
+        self.assertEqual(1, len(cache))
+
+        cache.unbind("id")
+        self.assertEqual("value", cache["name"])
+        self.assertNotIn("id", cache)
+        self.assertEqual(1, len(cache))
+
+        cache.unbind("name")
+        self.assertEqual(0, len(cache))
+        self.assertEqual(0, cache.currsize)
+
+    def test_alias_eviction(self):
+        cache = self.cache(maxsize=1)
+
+        cache["id"] = object()
+        cache.alias("id", "name", "code")
+        self.assertEqual(1, cache.currsize)
+
+        cache["other"] = object()
+        self.assertEqual(1, len(cache))
+        self.assertEqual(1, cache.currsize)
+        self.assertNotIn("id", cache)
+        self.assertNotIn("name", cache)
+        self.assertNotIn("code", cache)
+
+    def test_alias_delete(self):
+        cache = self.cache(maxsize=2)
+
+        cache["id"] = "value"
+        cache.alias("id", "name", "code")
+
+        del cache["code"]
+        self.assertEqual("value", cache["id"])
+        self.assertEqual("value", cache["name"])
+        self.assertNotIn("code", cache)
+
+        del cache["id"]
+        self.assertNotIn("id", cache)
+        self.assertNotIn("name", cache)
+        self.assertEqual(0, len(cache))
+
+    def test_alias_clear(self):
+        cache = self.cache(maxsize=2)
+
+        cache["id"] = "value"
+        cache.alias("id", "name", "code")
+        cache.clear()
+
+        self.assertEqual(0, len(cache))
+        self.assertNotIn("id", cache)
+        self.assertNotIn("name", cache)
+        self.assertNotIn("code", cache)
+
+    def test_alias_copy(self):
+        import copy
+        import pickle
+
+        source = self.cache(maxsize=2)
+        source["id"] = "value"
+        source.alias("id", "name", "code")
+
+        for cache in (
+            copy.copy(source),
+            copy.deepcopy(source),
+            pickle.loads(pickle.dumps(source)),
+        ):
+            self.assertEqual("value", cache["id"])
+            self.assertEqual("value", cache["name"])
+            self.assertEqual("value", cache["code"])
+            self.assertEqual(1, len(cache))
+
+            cache.unbind("id")
+            self.assertEqual("value", cache["name"])
+            self.assertEqual(1, len(cache))
+
+        self.assertIn("id", source)
+        self.assertEqual("value", source["name"])
+
     def test_pickle(self):
         import pickle
 
@@ -737,6 +847,27 @@ class TimedCacheTestMixin(CacheTestMixin[T]):
 
         self.assertEqual(0, len(cache))
         self.assertEqual(set(), set(cache))
+
+    def test_timed_alias(self):
+        cache = self.cache(maxsize=2, ttl=2)
+
+        cache["id"] = 1
+        cache.alias("id", "name", "code")
+        self.assertEqual(1, cache["name"])
+        self.assertEqual(1, cache["code"])
+
+        cache.timer.tick()
+        self.assertEqual(1, cache["name"])
+
+        cache.timer.tick()
+        self.assertNotIn("name", cache)
+        self.assertNotIn("code", cache)
+
+        cache.expire()
+        self.assertEqual(0, len(cache))
+        self.assertNotIn("id", cache)
+        self.assertNotIn("name", cache)
+        self.assertNotIn("code", cache)
 
     def test_timed_timer(self):
         cache = self.cache(maxsize=2, ttl=2)
