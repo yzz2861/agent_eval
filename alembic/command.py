@@ -448,6 +448,8 @@ def upgrade(
     revision: str,
     sql: bool = False,
     tag: str | None = None,
+    batch_output: bool = False,
+    **kw: object,
 ) -> None:
     """Upgrade to a later version.
 
@@ -461,6 +463,10 @@ def upgrade(
     :param tag: an arbitrary "tag" that can be intercepted by custom
      ``env.py`` scripts via the :meth:`.EnvironmentContext.get_tag_argument`
      method.
+
+    :param batch_output: if True, write structured JSON-lines batches instead
+     of plain SQL.  Each batch contains complete statements and a revision
+     point; this is only meaningful in ``--sql`` mode.
 
     """
 
@@ -483,6 +489,8 @@ def upgrade(
         starting_rev=starting_rev,
         destination_rev=revision,
         tag=tag,
+        batch_output=batch_output,
+        **kw,
     ):
         script.run_env()
 
@@ -492,6 +500,8 @@ def downgrade(
     revision: str,
     sql: bool = False,
     tag: str | None = None,
+    batch_output: bool = False,
+    **kw: object,
 ) -> None:
     """Revert to a previous version.
 
@@ -505,6 +515,10 @@ def downgrade(
     :param tag: an arbitrary "tag" that can be intercepted by custom
      ``env.py`` scripts via the :meth:`.EnvironmentContext.get_tag_argument`
      method.
+
+    :param batch_output: if True, write structured JSON-lines batches instead
+     of plain SQL.  Each batch contains complete statements and a revision
+     point; this is only meaningful in ``--sql`` mode.
 
     """
 
@@ -530,6 +544,8 @@ def downgrade(
         starting_rev=starting_rev,
         destination_rev=revision,
         tag=tag,
+        batch_output=batch_output,
+        **kw,
     ):
         script.run_env()
 
@@ -732,6 +748,8 @@ def stamp(
     sql: bool = False,
     tag: str | None = None,
     purge: bool = False,
+    batch_output: bool = False,
+    **kw: object,
 ) -> None:
     """'stamp' the revision table with the given revision; don't
     run any migrations.
@@ -753,6 +771,9 @@ def stamp(
      method.
 
     :param purge: delete all entries in the version table before stamping.
+
+    :param batch_output: if True with ``sql=True``, write structured
+     JSON-lines batches instead of plain SQL.
 
     """
 
@@ -789,6 +810,8 @@ def stamp(
         destination_rev=util.to_tuple(destination_revs),
         tag=tag,
         purge=purge,
+        batch_output=batch_output,
+        **kw,
     ):
         script.run_env()
 
@@ -826,12 +849,20 @@ def edit(config: Config, rev: str) -> None:
             util.open_in_editor(sc.path)
 
 
-def ensure_version(config: Config, sql: bool = False) -> None:
+def ensure_version(
+    config: Config,
+    sql: bool = False,
+    batch_output: bool = False,
+    **kw: object,
+) -> None:
     """Create the alembic version table if it doesn't exist already .
 
     :param config: a :class:`.Config` instance.
 
     :param sql: use ``--sql`` mode.
+
+    :param batch_output: if True with ``sql=True``, write structured
+     JSON-lines batches instead of plain SQL.
 
      .. versionadded:: 1.7.6
 
@@ -848,5 +879,7 @@ def ensure_version(config: Config, sql: bool = False) -> None:
         script,
         fn=do_ensure_version,
         as_sql=sql,
+        batch_output=batch_output,
+        **kw,
     ):
         script.run_env()

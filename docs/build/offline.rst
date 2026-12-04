@@ -78,6 +78,45 @@ into memory via a ``SELECT`` statement will not work in ``--sql`` mode.   It's a
 important that the Alembic directives, all of which are designed specifically to work
 in both "live execution" as well as "offline SQL generation" mode, are used.
 
+Structured Batch Output
+------------------------
+
+The default ``--sql`` output is a plain SQL script separated by semicolons.  Consumers
+that execute that script statement by statement must parse SQL themselves, which is
+not reliable when a statement contains a semicolon inside a string literal or a
+database trigger body.  Pass ``batch_output=True`` programmatically, or use
+``--batch-output`` (also available as ``--sql-batches``) with ``upgrade``,
+``downgrade``, ``stamp`` or ``ensure_version``, to emit one JSON object per migration
+batch instead::
+
+    context.configure(
+        url=config.get_main_option("sqlalchemy.url"),
+        literal_binds=True,
+        batch_output=True,
+    )
+
+Each line is an independent JSON batch containing:
+
+* ``transaction_mode`` - ``"all"``, ``"per-migration"`` or ``"none"``, along
+  with ``transactional_ddl`` and ``transaction_per_migration`` flags.
+* ``statements`` - the complete statement text in execution order.  Statements
+  are never split on semicolons, so trigger bodies remain intact.
+* ``version_after`` (and convenience fields ``version`` / ``revision``) - the
+  revision point to record after the batch's statements have succeeded.  The
+  corresponding plain SQL is also available as ``version_statements``.
+
+For a ready-made consumer, use :class:`.BatchExecutor`::
+
+    from alembic.runtime.offline import BatchExecutor
+
+    with engine.connect() as connection:
+        BatchExecutor(connection).execute(open("migration.sql").read())
+        connection.commit()
+
+The executor sends every entry in ``statements`` to the driver as one statement
+and applies the version point last.  Passing ``batch_output=False`` (the default)
+continues to produce the same plain SQL output as previous Alembic versions.
+
 Customizing the Environment
 ---------------------------
 
@@ -134,4 +173,3 @@ this within the ``run_migrations_offline()`` function::
         run_migrations_offline()
     else:
         run_migrations_online()
-

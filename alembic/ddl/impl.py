@@ -27,6 +27,7 @@ from . import base
 from ._autogen import _constraint_sig as _constraint_sig
 from ._autogen import ComparisonResult as ComparisonResult
 from .. import util
+from ..runtime import offline
 from ..util import sqla_compat
 
 if TYPE_CHECKING:
@@ -126,6 +127,18 @@ class DefaultImpl(metaclass=ImplMeta):
         self.output_buffer = output_buffer
         self.memo: dict = {}
         self.context_opts = context_opts
+        self.output_batches = bool(
+            context_opts.get("_structured_offline", False)
+        )
+        self._output_batch: offline.OfflineBatch | None = None
+        self._pending_batch_statements: list[str] = []
+        self._collecting_version_statements = False
+        self._version_table_name = context_opts.get(
+            "version_table", "alembic_version"
+        )
+        self._version_table_schema = context_opts.get(
+            "version_table_schema"
+        )
         if transactional_ddl is not None:
             self.transactional_ddl = transactional_ddl
 
@@ -140,9 +153,92 @@ class DefaultImpl(metaclass=ImplMeta):
         return _impls[dialect.name]
 
     def static_output(self, text: str) -> None:
+        if self.output_batches:
+            # Structured output is JSON-lines only; comments and BEGIN/COMMIT
+            # directives are represented by batch metadata instead.
+            return
         assert self.output_buffer is not None
         self.output_buffer.write(text + "\n\n")
         self.output_buffer.flush()
+
+    def start_output_batch(
+        self,
+        batch_number: int,
+        *,
+        transaction_mode: str,
+        transactional_ddl: bool,
+        transaction_per_migration: bool,
+        step: str | None,
+        from_revision: str | list[str] | None,
+        to_revision: str | list[str] | None,
+        is_upgrade: bool | None,
+        version_before: Sequence[str],
+        version_table: str,
+        version_table_schema: str | None,
+    ) -> None:
+        """Begin collecting complete statements for one offline batch."""
+
+        self._output_batch = offline.OfflineBatch(
+            batch=batch_number,
+            statements=self._pending_batch_statements,
+            transaction_mode=transaction_mode,
+            transactional_ddl=transactional_ddl,
+            transaction_per_migration=transaction_per_migration,
+            step=step,
+            from_revision=from_revision,
+            to_revision=to_revision,
+            is_upgrade=is_upgrade,
+            version_before=list(version_before),
+            version_table=version_table,
+            version_table_schema=version_table_schema,
+        )
+        self._pending_batch_statements = []
+
+    def set_version_statement_collection(self, collecting: bool) -> None:
+        self._collecting_version_statements = collecting
+
+    def finish_output_batch(self, version_after: Sequence[str]) -> None:
+        """Finish the current batch and emit its JSON record."""
+
+        assert self._output_batch is not None
+        batch = self._output_batch
+        batch.version_after = list(version_after)
+        self._output_batch = None
+        self._collecting_version_statements = False
+        assert self.output_buffer is not None
+        offline.write_batch(self.output_buffer, batch)
+
+    def flush_output_batch(self, version_after: Sequence[str]) -> None:
+        """Emit any SQL collected outside a migration step as a batch."""
+
+        if not self.output_batches:
+            return
+        if self._output_batch is not None:
+            self.finish_output_batch(version_after)
+        elif self._pending_batch_statements:
+            batch = offline.OfflineBatch(
+                batch=1,
+                statements=self._pending_batch_statements,
+                migration_statements=self._pending_batch_statements,
+                version_after=list(version_after),
+                transaction_mode="none",
+                transactional_ddl=self.transactional_ddl,
+                version_table=self._version_table_name,
+                version_table_schema=self._version_table_schema,
+            )
+            self._pending_batch_statements = []
+            assert self.output_buffer is not None
+            offline.write_batch(self.output_buffer, batch)
+
+    def _record_output_statement(self, statement: str) -> None:
+        if self._output_batch is not None:
+            self._output_batch.statements.append(statement)
+            if self._collecting_version_statements:
+                self._output_batch.version_statements.append(statement)
+            else:
+                self._output_batch.migration_statements.append(statement)
+        else:
+            self._pending_batch_statements.append(statement)
 
     def version_table_impl(
         self,
@@ -230,10 +326,14 @@ class DefaultImpl(metaclass=ImplMeta):
             if TYPE_CHECKING:
                 assert isinstance(construct, ClauseElement)
             compiled = construct.compile(dialect=self.dialect, **compile_kw)
-            self.static_output(
+            statement = (
                 str(compiled).replace("\t", "    ").strip()
                 + self.command_terminator
             )
+            if self.output_batches:
+                self._record_output_statement(statement)
+            else:
+                self.static_output(statement)
             return None
         else:
             conn = self.connection

@@ -1,0 +1,16 @@
+.. change::
+    :tags: feature, environment
+
+    Added optional structured batch output for offline (``--sql``) migrations.
+    When ``batch_output=True`` is passed to
+    :meth:`.EnvironmentContext.configure`, or ``--batch-output`` is used on
+    ``upgrade``, ``downgrade``, ``stamp``, or ``ensure_version``, Alembic emits
+    one JSON object per migration batch.  Each batch declares its transaction
+    mode, contains the complete SQL statement text without splitting on
+    semicolons, and records the revision point to apply after all statements
+    have succeeded.  The existing plain SQL output remains the default.
+
+    The new :class:`.BatchExecutor` in :mod:`alembic.runtime.offline` consumes
+    this output and executes each statement through the driver intact, so
+    triggers and other statements containing embedded semicolons behave the
+    same as online migrations.

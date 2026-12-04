@@ -709,6 +709,18 @@ class CommandLine:
                 "offline mode.",
             ),
         ),
+        "batch_output": (
+            "--batch-output",
+            "--sql-batches",
+            "--structured-batches",
+            "--sql-batch-output",
+            dict(
+                action="store_true",
+                help="With --sql, emit structured JSON-lines batches "
+                "containing transaction mode, complete statements, and "
+                "revision points.",
+            ),
+        ),
         "tag": (
             "--tag",
             dict(

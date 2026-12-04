@@ -84,9 +84,13 @@ class OracleImpl(DefaultImpl):
         return rendered_inspector_default != rendered_metadata_default
 
     def emit_begin(self) -> None:
+        if self.output_batches:
+            return
         self._exec("SET TRANSACTION READ WRITE")
 
     def emit_commit(self) -> None:
+        if self.output_batches:
+            return
         self._exec("COMMIT")
 
 

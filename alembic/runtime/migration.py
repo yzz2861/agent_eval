@@ -25,8 +25,13 @@ from typing_extensions import ContextManager
 
 from .. import ddl
 from .. import util
+from . import offline
 from ..util import sqla_compat
 from ..util.compat import EncodedIO
+
+BatchExecutor = offline.BatchExecutor
+execute_batches = offline.execute_batches
+load_batches = offline.load_batches
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Dialect
@@ -159,6 +164,15 @@ class MigrationContext:
             opts.get("fn")
         )
         self.as_sql = as_sql
+
+        self.structured_output = offline.structured_output_requested(opts)
+        if self.structured_output and not as_sql:
+            raise util.CommandError(
+                "Structured batch output is only available in offline "
+                "(--sql) mode"
+            )
+        if self.structured_output:
+            opts["_structured_offline"] = True
 
         self.purge = opts.get("purge", False)
 
@@ -561,6 +575,24 @@ class MigrationContext:
         for step in script_directory._stamp_revs(revision, heads):
             head_maintainer.update_to_step(step)
 
+    def _structured_transaction_mode(self) -> str:
+        if not self.impl.transactional_ddl:
+            return "none"
+        elif self._transaction_per_migration:
+            return "per-migration"
+        else:
+            return "all"
+
+    @staticmethod
+    def _revision_point(revisions: Collection[str]) -> str | list[str] | None:
+        revisions = list(revisions)
+        if len(revisions) == 1:
+            return revisions[0]
+        elif revisions:
+            return revisions
+        else:
+            return None
+
     def run_migrations(self, **kw: Any) -> None:
         r"""Run the migration scripts established for this
         :class:`.MigrationContext`, if any.
@@ -601,7 +633,27 @@ class MigrationContext:
         head_maintainer = HeadMaintainer(self, heads)
 
         assert self._migrations_fn is not None
+        batch_number = 0
         for step in self._migrations_fn(heads, self):
+            batch_number += 1
+            if self.structured_output:
+                self.impl.start_output_batch(
+                    batch_number,
+                    transaction_mode=self._structured_transaction_mode(),
+                    transactional_ddl=self.impl.transactional_ddl,
+                    transaction_per_migration=self._transaction_per_migration,
+                    step=step.short_log,
+                    from_revision=self._revision_point(
+                        step.from_revisions_no_deps
+                    ),
+                    to_revision=self._revision_point(
+                        step.to_revisions_no_deps
+                    ),
+                    is_upgrade=step.is_upgrade,
+                    version_before=head_maintainer.heads,
+                    version_table=self.version_table,
+                    version_table_schema=self.version_table_schema,
+                )
             with self.begin_transaction(_per_migration=True):
                 if self.as_sql and not head_maintainer.heads:
                     # for offline mode, include a CREATE TABLE from
@@ -620,7 +672,9 @@ class MigrationContext:
                 # complex model that involves any number of inserts
                 # and row-targeted updates and deletes, it's simpler for now
                 # just to run the operations on every version
+                self.impl.set_version_statement_collection(True)
                 head_maintainer.update_to_step(step)
+                self.impl.set_version_statement_collection(False)
                 for callback in self.on_version_apply_callbacks:
                     callback(
                         ctx=self,
@@ -628,6 +682,12 @@ class MigrationContext:
                         heads=set(head_maintainer.heads),
                         run_args=kw,
                     )
+
+            if self.structured_output:
+                self.impl.finish_output_batch(head_maintainer.heads)
+
+        if self.structured_output:
+            self.impl.flush_output_batch(head_maintainer.heads)
 
         # NOTE: offline ("--sql") mode intentionally does not emit a DROP
         # of the version table when ending at base.  Online mode never drops

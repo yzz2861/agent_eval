@@ -194,6 +194,7 @@ def configure(
         OnVersionApplyFn | Sequence[OnVersionApplyFn] | None
     ) = None,
     autogenerate_plugins: Sequence[str] | None = None,
+    batch_output: bool | None = None,
     **kw: Any,
 ) -> None:
     """Configure a :class:`.MigrationContext` within this
@@ -255,6 +256,12 @@ def configure(
      the :class:`.Config`
      object.  The value here overrides that of the :class:`.Config`
      object.
+    :param batch_output: when using ``--sql`` to generate SQL scripts,
+     emit one JSON object per migration batch instead of plain SQL.  Each
+     batch declares its transaction mode, contains the complete statement
+     text (including trigger bodies with embedded semicolons), and
+     records the revision point to apply after the batch succeeds.  The
+     default of ``False`` keeps the existing plain SQL output.
     :param output_encoding: when using ``--sql`` to generate SQL
      scripts, apply this encoding to the string output.
     :param literal_binds: when using ``--sql`` to generate SQL
