@@ -7,10 +7,10 @@ from typing import Any, TypeVar
 import attrs
 from attr.validators import instance_of, optional
 
-from ._converters import as_timedelta
-from ._structures import MetadataType, TaskDefaults
+from ._converters import as_tags, as_timedelta
+from ._structures import MetadataType, TagsType, TaskDefaults
 from ._utils import UnsetValue, unset
-from ._validators import if_not_unset, valid_metadata
+from ._validators import if_not_unset, valid_metadata, valid_tags
 
 T = TypeVar("T", bound="Callable[..., Any]")
 
@@ -34,6 +34,13 @@ class TaskParameters(TaskDefaults):
     metadata: MetadataType | UnsetValue = attrs.field(
         validator=if_not_unset(valid_metadata), default=unset
     )
+    tags: TagsType | UnsetValue = attrs.field(
+        converter=lambda value: (
+            value if isinstance(value, UnsetValue) else as_tags(value)
+        ),
+        validator=if_not_unset(valid_tags),
+        default=unset,
+    )
 
 
 def task(
@@ -43,6 +50,7 @@ def task(
     max_running_jobs: int | None | UnsetValue = unset,
     misfire_grace_time: int | timedelta | None | UnsetValue = unset,
     metadata: MetadataType | UnsetValue = unset,
+    tags: TagsType | UnsetValue = unset,
 ) -> Callable[[T], T]:
     """
     Decorate a function to have implied defaults as an APScheduler task.
@@ -55,6 +63,7 @@ def task(
         run time of jobs created for the task are allowed to be late, compared to the
         scheduled run time
     :param metadata: key-value pairs for storing JSON compatible custom information
+    :param tags: arbitrary labels to inherit by jobs created for this task
     """
 
     def wrapper(func: T) -> T:
@@ -75,6 +84,7 @@ def task(
                 max_running_jobs=max_running_jobs,
                 misfire_grace_time=misfire_grace_time,
                 metadata=metadata,
+                tags=tags,
             ),
         )
         return func

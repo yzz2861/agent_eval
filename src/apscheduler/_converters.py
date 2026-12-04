@@ -65,6 +65,17 @@ def as_timedelta(value: timedelta | int) -> timedelta:
     return value
 
 
+def as_tags(
+    value: str | list[str] | set[str] | frozenset[str] | None,
+) -> frozenset[str]:
+    if value is None:
+        return frozenset()
+    elif isinstance(value, str):
+        return frozenset({value})
+
+    return frozenset(value)
+
+
 def as_enum(enum_class: Any) -> Callable[[Any], Any]:
     def converter(value: Any) -> Any:
         if isinstance(value, str):

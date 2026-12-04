@@ -61,6 +61,9 @@ from .._events import (
     JobAdded,
     JobDeserializationFailed,
     JobReleased,
+    JobUnblocked,
+    PauseRuleAdded,
+    PauseRuleRemoved,
     ScheduleAdded,
     ScheduleDeserializationFailed,
     ScheduleRemoved,
@@ -72,10 +75,20 @@ from .._events import (
 from .._exceptions import (
     ConflictingIdError,
     DeserializationError,
+    PauseRuleLookupError,
     SerializationError,
     TaskLookupError,
 )
-from .._structures import Job, JobResult, Schedule, ScheduleResult, Task
+from .._structures import (
+    Job,
+    JobResult,
+    PauseRule,
+    Schedule,
+    ScheduleResult,
+    TagsType,
+    Task,
+    create_pause_rule,
+)
 from .._utils import create_repr, current_async_library
 from ..abc import EventBroker
 from .base import BaseExternalDataStore
@@ -180,6 +193,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
     _t_schedules: Table = attrs.field(init=False)
     _t_jobs: Table = attrs.field(init=False)
     _t_job_results: Table = attrs.field(init=False)
+    _t_pause_rules: Table = attrs.field(init=False)
 
     def __attrs_post_init__(self) -> None:
         if isinstance(self.engine_or_url, (str, URL)):
@@ -205,9 +219,13 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         self._t_schedules = self._metadata.tables[prefix + "schedules"]
         self._t_jobs = self._metadata.tables[prefix + "jobs"]
         self._t_job_results = self._metadata.tables[prefix + "job_results"]
+        self._t_pause_rules = self._metadata.tables[prefix + "pause_rules"]
 
     def __repr__(self) -> str:
         return create_repr(self, url=repr(self._engine.url), schema=self.schema)
+
+    def _job_blockers(self, job: Job, rules: Iterable[PauseRule]) -> frozenset[str]:
+        return frozenset(rule.id for rule in rules if rule.matches(job.tags))
 
     def _retry(self) -> tenacity.AsyncRetrying:
         def after_attempt(retry_state: tenacity.RetryCallState) -> None:
@@ -340,6 +358,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("max_running_jobs", Integer),
             Column("misfire_grace_time", interval_type),
             Column("metadata", json_type, nullable=False),
+            Column("tags", json_type, nullable=False),
             Column("running_jobs", Integer, nullable=False, server_default=literal(0)),
         )
         Table(
@@ -357,6 +376,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("job_executor", Unicode(500), nullable=False),
             Column("job_result_expiration_time", interval_type),
             Column("metadata", json_type, nullable=False),
+            Column("tags", json_type, nullable=False),
             *last_fire_time_tzoffset_columns,
             *next_fire_time_tzoffset_columns,
             Column("acquired_by", Unicode(500), index=True),
@@ -376,6 +396,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("start_deadline", timestamp_type),
             Column("result_expiration_time", interval_type),
             Column("metadata", json_type, nullable=False),
+            Column("tags", json_type, nullable=False),
             Column("created_at", timestamp_type, nullable=False, index=True),
             Column("acquired_by", Unicode(500), index=True),
             Column("acquired_until", timestamp_type),
@@ -390,6 +411,12 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("expires_at", timestamp_type, nullable=False, index=True),
             Column("exception", LargeBinary),
             Column("return_value", LargeBinary),
+        )
+        Table(
+            "pause_rules",
+            metadata,
+            Column("id", Unicode(500), primary_key=True),
+            Column("tags", json_type, nullable=False),
         )
         return metadata
 
@@ -491,6 +518,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             max_running_jobs=task.max_running_jobs,
             misfire_grace_time=task.misfire_grace_time,
             metadata=task.metadata,
+            tags=list(task.tags),
         )
         try:
             async for attempt in self._retry():
@@ -506,6 +534,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                     max_running_jobs=task.max_running_jobs,
                     misfire_grace_time=task.misfire_grace_time,
                     metadata=task.metadata,
+                    tags=list(task.tags),
                 )
                 .where(self._t_tasks.c.id == task.id)
             )
@@ -855,6 +884,93 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         )
         await self._event_broker.publish(event)
 
+    async def add_pause_rule(
+        self,
+        rule: PauseRule | TagsType | str | Iterable[str] | None = None,
+        tags: TagsType | str | Iterable[str] | None = None,
+        *,
+        id: str | None = None,
+        tag: str | None = None,
+        rule_id: str | None = None,
+    ) -> None:
+        rule = create_pause_rule(rule, tags, id=id, tag=tag, rule_id=rule_id)
+        insert = self._t_pause_rules.insert().values(id=rule.id, tags=list(rule.tags))
+        try:
+            async for attempt in self._retry():
+                with attempt:
+                    async with self._begin_transaction() as conn:
+                        await self._execute(conn, insert)
+        except IntegrityError:
+            update = (
+                self._t_pause_rules.update()
+                .values(tags=list(rule.tags))
+                .where(self._t_pause_rules.c.id == rule.id)
+            )
+            async for attempt in self._retry():
+                with attempt:
+                    async with self._begin_transaction() as conn:
+                        await self._execute(conn, update)
+
+        await self._event_broker.publish(
+            PauseRuleAdded(rule_id=rule.id, tags=rule.tags)
+        )
+
+    async def get_pause_rules(self) -> list[PauseRule]:
+        query = self._t_pause_rules.select().order_by(self._t_pause_rules.c.id)
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    result = await self._execute(conn, query)
+
+        return [PauseRule(id=row.id, tags=frozenset(row.tags)) for row in result]
+
+    async def remove_pause_rule(self, rule_id: str | PauseRule) -> None:
+        if isinstance(rule_id, PauseRule):
+            rule_id = rule_id.id
+
+        rule = await self.get_pause_rule(rule_id)
+        delete = self._t_pause_rules.delete().where(self._t_pause_rules.c.id == rule_id)
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    result = await self._execute(conn, delete)
+                    if result.rowcount == 0:
+                        raise PauseRuleLookupError(rule_id)
+
+        for job in await self.get_jobs():
+            now = datetime.now(UTC)
+            if job.acquired_until is not None and job.acquired_until >= now:
+                continue
+            if job.start_deadline is not None and job.start_deadline < now:
+                continue
+            if not rule.matches(job.tags) or job.blocked_by:
+                continue
+
+            await self._event_broker.publish(
+                JobUnblocked(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                    rule_id=rule_id,
+                )
+            )
+            await self._event_broker.publish(
+                JobAdded(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                    blocked_by=frozenset(),
+                )
+            )
+
+        await self._event_broker.publish(
+            PauseRuleRemoved(rule_id=rule_id, tags=rule.tags)
+        )
+
+    add_execution_pause_rule = add_pause_rule
+    delete_pause_rule = remove_pause_rule
+    get_execution_pause_rules = get_pause_rules
+
     async def get_jobs(self, ids: Iterable[UUID] | None = None) -> list[Job]:
         query = self._t_jobs.select().order_by(self._t_jobs.c.id)
         if ids:
@@ -866,11 +982,30 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                 async with self._begin_transaction() as conn:
                     result = await self._execute(conn, query)
 
-        return await self._deserialize_jobs(result)
+        jobs = await self._deserialize_jobs(result)
+        rules = await self.get_pause_rules()
+        now = datetime.now(UTC)
+        for job in jobs:
+            if job.acquired_until is not None and job.acquired_until >= now:
+                job.blocked_by = frozenset()
+            else:
+                job.blocked_by = self._job_blockers(job, rules)
+
+        return jobs
+
+    async def get_blocked_jobs(self) -> list[Job]:
+        """Return pending jobs that are currently blocked by pause rules."""
+        return [job for job in await self.get_jobs() if job.blocked_by]
+
+    async def get_job_blockers(self, job_id: UUID) -> frozenset[str]:
+        """Return the IDs of the pause rules currently blocking the given job."""
+        jobs = await self.get_jobs({job_id})
+        return jobs[0].blocked_by if jobs else frozenset()
 
     async def acquire_jobs(
         self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
     ) -> list[Job]:
+        pause_rules = await self.get_pause_rules()
         events: list[JobAcquired | JobReleased] = []
         async for attempt in self._retry():
             with attempt:
@@ -955,6 +1090,17 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                     scheduled_fire_time=row.scheduled_fire_time,
                                     result_expires_at=now + row.result_expiration_time,
                                 )
+                            )
+                            continue
+
+                        blockers = self._job_blockers(job, pause_rules)
+                        job.blocked_by = blockers
+                        if blockers:
+                            self._logger.debug(
+                                "Skipping job %s because it is blocked by pause "
+                                "rule(s): %s",
+                                job.id,
+                                ", ".join(sorted(blockers)),
                             )
                             continue
 

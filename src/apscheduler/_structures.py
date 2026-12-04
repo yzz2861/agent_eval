@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, TypeAlias
@@ -9,15 +10,68 @@ import attrs
 from attr.setters import frozen
 from attrs.validators import and_, gt, instance_of, matches_re, min_len, optional
 
-from ._converters import as_aware_datetime, as_enum, as_timedelta
+from ._converters import as_aware_datetime, as_enum, as_tags, as_timedelta
 from ._enums import CoalescePolicy, JobOutcome
 from ._utils import UnsetValue, unset
-from ._validators import if_not_unset, valid_metadata
+from ._validators import if_not_unset, valid_metadata, valid_tags
 from .abc import Serializer, Trigger
 
 MetadataType: TypeAlias = dict[
     str, str | int | bool | None | list["MetadataType"] | dict[str, "MetadataType"]
 ]
+TagsType: TypeAlias = frozenset[str]
+
+
+@attrs.define(kw_only=True, frozen=True, order=False)
+class PauseRule:
+    """
+    Pauses execution of any pending job that carries at least one of the given tags.
+
+    :var str id: unique identifier of the rule
+    :var ~frozenset[str] tags: tags that select the jobs to pause; an empty set
+        matches every pending job
+    """
+
+    id: str = attrs.field(validator=[instance_of(str), min_len(1)])
+    tags: TagsType = attrs.field(
+        converter=as_tags, factory=frozenset, validator=valid_tags
+    )
+
+    def matches(self, job_tags: TagsType) -> bool:
+        """Return ``True`` if this rule applies to a job with the given tags."""
+        return not self.tags or bool(self.tags & job_tags)
+
+
+def create_pause_rule(
+    rule: PauseRule | TagsType | str | Iterable[str] | None = None,
+    tags: TagsType | str | Iterable[str] | None = None,
+    *,
+    id: str | None = None,
+    tag: str | None = None,
+    rule_id: str | None = None,
+) -> PauseRule:
+    """Normalize the flexible pause rule inputs accepted by public APIs."""
+    extra_tags: TagsType = frozenset()
+    if tags is not None:
+        extra_tags |= as_tags(tags)
+    if tag is not None:
+        extra_tags |= as_tags(tag)
+
+    new_rule_id = rule_id or id
+    if isinstance(rule, PauseRule):
+        return attrs.evolve(
+            rule, id=new_rule_id or rule.id, tags=rule.tags | extra_tags
+        )
+
+    if isinstance(rule, str):
+        if tags is not None or new_rule_id is not None:
+            new_rule_id = new_rule_id or rule
+        else:
+            extra_tags |= as_tags(rule)
+    elif rule is not None:
+        extra_tags |= as_tags(rule)
+
+    return PauseRule(id=new_rule_id or str(uuid4()), tags=extra_tags)
 
 
 def serialize(inst: Any, field: attrs.Attribute, value: Any) -> Any:
@@ -42,6 +96,7 @@ class Task:
         run time of jobs created for this task are allowed to be late, compared to the
         scheduled run time
     :var metadata: key-value pairs for storing JSON compatible custom information
+    :var tags: arbitrary labels assigned to the task and inherited by its jobs
     """
 
     id: str = attrs.field(validator=[instance_of(str), min_len(1)], on_setattr=frozen)
@@ -62,6 +117,9 @@ class Task:
         on_setattr=frozen,
     )
     metadata: MetadataType = attrs.field(validator=valid_metadata, factory=dict)
+    tags: TagsType = attrs.field(
+        converter=as_tags, factory=frozenset, validator=valid_tags
+    )
     running_jobs: int = attrs.field(default=0)
 
     def marshal(self, serializer: Serializer) -> dict[str, Any]:
@@ -100,6 +158,7 @@ class TaskDefaults:
         run time of jobs created for this task are allowed to be late, compared to the
         scheduled run time
     :var metadata: key-value pairs for storing JSON compatible custom information
+    :var tags: default tags for tasks created without explicit tags
     """
 
     job_executor: str | UnsetValue = attrs.field(
@@ -114,6 +173,9 @@ class TaskDefaults:
         default=None,
     )
     metadata: MetadataType = attrs.field(validator=valid_metadata, factory=dict)
+    tags: TagsType = attrs.field(
+        converter=as_tags, factory=frozenset, validator=valid_tags
+    )
 
 
 @attrs.define(kw_only=True, order=False)
@@ -137,6 +199,7 @@ class Schedule:
     :var ~datetime.timedelta job_result_expiration_time: minimum time to keep the job
         results in storage from the jobs created by this schedule
     :var metadata: key-value pairs for storing JSON compatible custom information
+    :var tags: arbitrary labels assigned to the schedule and jobs derived from it
     :var ~datetime.datetime next_fire_time: the next time the task will be run
     :var ~datetime.datetime | None last_fire_time: the last time the task was scheduled
         to run
@@ -183,6 +246,9 @@ class Schedule:
         on_setattr=frozen,
     )
     metadata: MetadataType = attrs.field(validator=valid_metadata, factory=dict)
+    tags: TagsType = attrs.field(
+        converter=as_tags, factory=frozenset, validator=valid_tags
+    )
     next_fire_time: datetime | None = attrs.field(
         converter=as_aware_datetime,
         default=None,
@@ -278,6 +344,8 @@ class Job:
     :var ~datetime.timedelta result_expiration_time: minimum amount of time to keep the
         result available for fetching in the data store
     :var metadata: key-value pairs for storing JSON compatible custom information
+    :var tags: arbitrary labels used, for example, by pause rules
+    :var blocked_by: IDs of the pause rules currently blocking this pending job
     :var ~datetime.datetime created_at: the time at which the job was created
     :var str | None acquired_by: the unique identifier of the scheduler that has
         acquired the job for execution
@@ -308,6 +376,12 @@ class Job:
         converter=as_timedelta, default=timedelta(), repr=False, on_setattr=frozen
     )
     metadata: MetadataType = attrs.field(validator=valid_metadata, factory=dict)
+    tags: TagsType = attrs.field(
+        converter=as_tags, factory=frozenset, validator=valid_tags
+    )
+    blocked_by: frozenset[str] = attrs.field(
+        converter=frozenset, factory=frozenset, repr=False
+    )
     created_at: datetime = attrs.field(
         converter=as_aware_datetime,
         factory=partial(datetime.now, UTC),
@@ -326,8 +400,34 @@ class Job:
 
         return self.scheduled_fire_time - self.jitter
 
+    @property
+    def blocking_rules(self) -> frozenset[str]:
+        """Alias for :attr:`blocked_by`."""
+        return self.blocked_by
+
+    @property
+    def pause_rules(self) -> frozenset[str]:
+        """Alias for :attr:`blocked_by`."""
+        return self.blocked_by
+
+    @property
+    def blocked_by_rules(self) -> frozenset[str]:
+        """Alias for :attr:`blocked_by`."""
+        return self.blocked_by
+
+    @property
+    def paused_by(self) -> frozenset[str]:
+        """Alias for :attr:`blocked_by`."""
+        return self.blocked_by
+
+    @property
+    def pause_rule_ids(self) -> frozenset[str]:
+        """Alias for :attr:`blocked_by`."""
+        return self.blocked_by
+
     def marshal(self, serializer: Serializer) -> dict[str, Any]:
         marshalled = attrs.asdict(self, recurse=False, value_serializer=serialize)
+        marshalled.pop("blocked_by", None)
         marshalled["args"] = serializer.serialize(self.args)
         marshalled["kwargs"] = serializer.serialize(self.kwargs)
         if not self.acquired_by:

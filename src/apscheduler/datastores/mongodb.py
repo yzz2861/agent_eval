@@ -30,6 +30,9 @@ from .._events import (
     JobAcquired,
     JobAdded,
     JobReleased,
+    JobUnblocked,
+    PauseRuleAdded,
+    PauseRuleRemoved,
     ScheduleAdded,
     ScheduleRemoved,
     ScheduleUpdated,
@@ -40,10 +43,20 @@ from .._events import (
 from .._exceptions import (
     ConflictingIdError,
     DeserializationError,
+    PauseRuleLookupError,
     SerializationError,
     TaskLookupError,
 )
-from .._structures import Job, JobResult, Schedule, ScheduleResult, Task
+from .._structures import (
+    Job,
+    JobResult,
+    PauseRule,
+    Schedule,
+    ScheduleResult,
+    TagsType,
+    Task,
+    create_pause_rule,
+)
 from .._utils import create_repr
 from ..abc import EventBroker
 from .base import BaseExternalDataStore
@@ -133,10 +146,14 @@ class MongoDBDataStore(BaseExternalDataStore):
     _schedules: AsyncCollection = attrs.field(init=False)
     _jobs: AsyncCollection = attrs.field(init=False)
     _jobs_results: AsyncCollection = attrs.field(init=False)
+    _pause_rules: AsyncCollection = attrs.field(init=False)
 
     @property
     def _temporary_failure_exceptions(self) -> tuple[type[Exception], ...]:
         return (ConnectionFailure,)
+
+    def _job_blockers(self, job: Job, rules: Iterable[PauseRule]) -> frozenset[str]:
+        return frozenset(rule.id for rule in rules if rule.matches(job.tags))
 
     def __attrs_post_init__(self) -> None:
         if isinstance(self.client_or_uri, str):
@@ -162,6 +179,7 @@ class MongoDBDataStore(BaseExternalDataStore):
         self._schedules = database["schedules"]
         self._jobs = database["jobs"]
         self._jobs_results = database["job_results"]
+        self._pause_rules = database["pause_rules"]
 
     def __repr__(self) -> str:
         server_descriptions = self._client.topology_description.server_descriptions()
@@ -174,6 +192,7 @@ class MongoDBDataStore(BaseExternalDataStore):
                 await self._schedules.delete_many({}, session=session)
                 await self._jobs.delete_many({}, session=session)
                 await self._jobs_results.delete_many({}, session=session)
+                await self._pause_rules.delete_many({}, session=session)
 
             await self._schedules.create_index("task_id", session=session)
             await self._schedules.create_index("next_fire_time", session=session)
@@ -512,6 +531,82 @@ class MongoDBDataStore(BaseExternalDataStore):
         )
         await self._event_broker.publish(event)
 
+    async def add_pause_rule(
+        self,
+        rule: PauseRule | TagsType | str | Iterable[str] | None = None,
+        tags: TagsType | str | Iterable[str] | None = None,
+        *,
+        id: str | None = None,
+        tag: str | None = None,
+        rule_id: str | None = None,
+    ) -> None:
+        rule = create_pause_rule(rule, tags, id=id, tag=tag, rule_id=rule_id)
+        async for attempt in self._retry():
+            with attempt:
+                await self._pause_rules.replace_one(
+                    {"_id": rule.id}, {"tags": list(rule.tags)}, upsert=True
+                )
+
+        await self._event_broker.publish(
+            PauseRuleAdded(rule_id=rule.id, tags=rule.tags)
+        )
+
+    async def get_pause_rules(self) -> list[PauseRule]:
+        async for attempt in self._retry():
+            with attempt:
+                rules = [
+                    PauseRule(id=doc["_id"], tags=frozenset(doc.get("tags", ())))
+                    async for doc in self._pause_rules.find({})
+                ]
+
+        return rules
+
+    async def remove_pause_rule(self, rule_id: str | PauseRule) -> None:
+        if isinstance(rule_id, PauseRule):
+            rule_id = rule_id.id
+
+        async for attempt in self._retry():
+            with attempt:
+                document = await self._pause_rules.find_one_and_delete({"_id": rule_id})
+
+        if not document:
+            raise PauseRuleLookupError(rule_id)
+
+        rule = PauseRule(id=rule_id, tags=frozenset(document.get("tags", ())))
+        for job in await self.get_jobs():
+            now = datetime.now(UTC)
+            if job.acquired_until is not None and job.acquired_until >= now:
+                continue
+            if job.start_deadline is not None and job.start_deadline < now:
+                continue
+            if not rule.matches(job.tags) or job.blocked_by:
+                continue
+
+            await self._event_broker.publish(
+                JobUnblocked(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                    rule_id=rule_id,
+                )
+            )
+            await self._event_broker.publish(
+                JobAdded(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                    blocked_by=frozenset(),
+                )
+            )
+
+        await self._event_broker.publish(
+            PauseRuleRemoved(rule_id=rule_id, tags=rule.tags)
+        )
+
+    add_execution_pause_rule = add_pause_rule
+    delete_pause_rule = remove_pause_rule
+    get_execution_pause_rules = get_pause_rules
+
     async def get_jobs(self, ids: Iterable[UUID] | None = None) -> list[Job]:
         filters = {"_id": {"$in": list(ids)}} if ids is not None else {}
         async for attempt in self._retry():
@@ -531,11 +626,29 @@ class MongoDBDataStore(BaseExternalDataStore):
 
                         jobs.append(job)
 
+        rules = await self.get_pause_rules()
+        now = datetime.now(UTC)
+        for job in jobs:
+            if job.acquired_until is not None and job.acquired_until >= now:
+                job.blocked_by = frozenset()
+            else:
+                job.blocked_by = self._job_blockers(job, rules)
+
         return jobs
+
+    async def get_blocked_jobs(self) -> list[Job]:
+        """Return pending jobs that are currently blocked by pause rules."""
+        return [job for job in await self.get_jobs() if job.blocked_by]
+
+    async def get_job_blockers(self, job_id: UUID) -> frozenset[str]:
+        """Return the IDs of the pause rules currently blocking the given job."""
+        jobs = await self.get_jobs({job_id})
+        return jobs[0].blocked_by if jobs else frozenset()
 
     async def acquire_jobs(
         self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
     ) -> list[Job]:
+        pause_rules = await self.get_pause_rules()
         events: list[JobAcquired | JobReleased] = []
         async for attempt in self._retry():
             async with AsyncExitStack() as exit_stack:
@@ -644,6 +757,18 @@ class MongoDBDataStore(BaseExternalDataStore):
                                 decrement_running_job_count=False,
                             )
                         )
+                        continue
+
+                    blockers = self._job_blockers(job, pause_rules)
+                    job.blocked_by = blockers
+                    if blockers:
+                        self._logger.debug(
+                            "Skipping job %s because it is blocked by pause "
+                            "rule(s): %s",
+                            job.id,
+                            ", ".join(sorted(blockers)),
+                        )
+                        skipped_job_ids.append(job.id)
                         continue
 
                     # Try to increment the task's running jobs count

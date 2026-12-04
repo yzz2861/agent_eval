@@ -10,6 +10,7 @@ Data structures
 .. autoclass:: apscheduler.ScheduleResult
 .. autoclass:: apscheduler.Job
 .. autoclass:: apscheduler.JobResult
+.. autoclass:: apscheduler.PauseRule
 
 Decorators
 ----------
@@ -84,6 +85,9 @@ Events
 .. autoclass:: apscheduler.ScheduleRemoved
 .. autoclass:: apscheduler.JobAdded
 .. autoclass:: apscheduler.JobRemoved
+.. autoclass:: apscheduler.JobUnblocked
+.. autoclass:: apscheduler.PauseRuleAdded
+.. autoclass:: apscheduler.PauseRuleRemoved
 .. autoclass:: apscheduler.ScheduleDeserializationFailed
 .. autoclass:: apscheduler.JobDeserializationFailed
 .. autoclass:: apscheduler.SchedulerEvent
@@ -135,6 +139,7 @@ Exceptions
 
 .. autoexception:: apscheduler.TaskLookupError
 .. autoexception:: apscheduler.ScheduleLookupError
+.. autoexception:: apscheduler.PauseRuleLookupError
 .. autoexception:: apscheduler.JobLookupError
 .. autoexception:: apscheduler.CallableLookupError
 .. autoexception:: apscheduler.JobResultNotReady

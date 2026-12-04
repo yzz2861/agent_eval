@@ -17,6 +17,13 @@ class ScheduleLookupError(LookupError):
         super().__init__(f"No schedule by the id of {schedule_id!r} was found")
 
 
+class PauseRuleLookupError(LookupError):
+    """Raised by a data store when it cannot find the requested pause rule."""
+
+    def __init__(self, rule_id: str):
+        super().__init__(f"No pause rule by the id of {rule_id!r} was found")
+
+
 class JobLookupError(LookupError):
     """Raised when the job store cannot find a job for update or removal."""
 

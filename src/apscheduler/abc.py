@@ -11,7 +11,7 @@ from uuid import UUID
 if TYPE_CHECKING:
     from ._enums import ConflictPolicy
     from ._events import Event, T_Event
-    from ._structures import Job, JobResult, Schedule, ScheduleResult, Task
+    from ._structures import Job, JobResult, PauseRule, Schedule, ScheduleResult, Task
 
 
 class Trigger(Iterator[datetime], metaclass=ABCMeta):
@@ -290,6 +290,43 @@ class DataStore(metaclass=ABCMeta):
         Return the earliest upcoming run time of all the schedules in the store, or
         ``None`` if there are no active schedules.
         """
+
+    @abstractmethod
+    async def add_pause_rule(self, rule: PauseRule) -> None:
+        """
+        Add an execution pause rule to the store.
+
+        Pending jobs whose tags match the rule must not be offered by
+        :meth:`acquire_jobs` until the rule is removed. Jobs that have already been
+        acquired are unaffected.
+
+        :param rule: the pause rule to add
+        """
+
+    @abstractmethod
+    async def remove_pause_rule(self, rule_id: str) -> None:
+        """
+        Remove an execution pause rule from the store.
+
+        Jobs that matched the removed rule but are no longer matched by any remaining
+        rule must be announced to schedulers so they can be acquired.
+
+        :param rule_id: ID of the pause rule to remove
+        """
+
+    @abstractmethod
+    async def get_pause_rules(self) -> list[PauseRule]:
+        """Get all execution pause rules from the store."""
+
+    async def get_pause_rule(self, rule_id: str) -> PauseRule:
+        """Get a single execution pause rule by its ID."""
+        from ._exceptions import PauseRuleLookupError
+
+        for rule in await self.get_pause_rules():
+            if rule.id == rule_id:
+                return rule
+
+        raise PauseRuleLookupError(rule_id)
 
     @abstractmethod
     async def add_job(self, job: Job) -> None:

@@ -55,3 +55,14 @@ def valid_metadata(instance: Any, attribute: Attribute, value: Any) -> None:
 
     for key, val in value.items():
         check_value(key, val)
+
+
+def valid_tags(instance: Any, attribute: Attribute, value: Any) -> None:
+    if not isinstance(value, frozenset):
+        raise ValueError(f"{attribute.name} must be a frozenset, got: {value!r}")
+
+    for tag in value:
+        if not isinstance(tag, str) or not tag:
+            raise ValueError(
+                f"{attribute.name} must contain non-empty strings, got: {tag!r}"
+            )

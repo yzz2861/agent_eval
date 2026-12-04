@@ -28,12 +28,13 @@ from attr.validators import instance_of, optional
 
 from .. import JobAdded, SerializationError, TaskLookupError
 from .._context import current_async_scheduler, current_job
-from .._converters import as_enum, as_timedelta
+from .._converters import as_enum, as_tags, as_timedelta
 from .._decorators import TaskParameters, get_task_params
 from .._enums import CoalescePolicy, ConflictPolicy, JobOutcome, RunState, SchedulerRole
 from .._events import (
     Event,
     JobReleased,
+    JobUnblocked,
     ScheduleAdded,
     SchedulerStarted,
     SchedulerStopped,
@@ -53,10 +54,13 @@ from .._structures import (
     Job,
     JobResult,
     MetadataType,
+    PauseRule,
     Schedule,
     ScheduleResult,
+    TagsType,
     Task,
     TaskDefaults,
+    create_pause_rule,
 )
 from .._utils import UnsetValue, create_repr, merge_metadata, unset
 from .._validators import non_negative_number
@@ -312,6 +316,7 @@ class AsyncScheduler:
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
         max_running_jobs: int | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        tags: TagsType | str | Iterable[str] | UnsetValue = unset,
     ) -> Task:
         """
         Add or update a :ref:`task <task>` definition.
@@ -337,6 +342,7 @@ class AsyncScheduler:
         :param max_running_jobs: maximum number of instances of the task that are
             allowed to run concurrently
         :param metadata: key-value pairs for storing JSON compatible custom information
+        :param tags: arbitrary labels to assign to the task
         :raises TypeError: if ``func_or_task_id`` is neither a task, task ID or a
             callable
         :return: the created or updated task definition
@@ -359,6 +365,7 @@ class AsyncScheduler:
                 max_running_jobs=func_or_task_id.max_running_jobs,
                 misfire_grace_time=func_or_task_id.misfire_grace_time,
                 metadata=func_or_task_id.metadata,
+                tags=func_or_task_id.tags,
             )
         elif isinstance(func_or_task_id, str) and func_or_task_id:
             try:
@@ -369,6 +376,7 @@ class AsyncScheduler:
                     max_running_jobs=task.max_running_jobs,
                     misfire_grace_time=task.misfire_grace_time,
                     metadata=task.metadata,
+                    tags=task.tags,
                 )
             except TaskLookupError:
                 task_params = (
@@ -389,6 +397,10 @@ class AsyncScheduler:
             task_params.max_running_jobs = max_running_jobs
         if misfire_grace_time is not unset:
             task_params.misfire_grace_time = misfire_grace_time
+        if tags is not unset:
+            explicit_tags = as_tags(tags)
+        else:
+            explicit_tags = None
 
         # Fill in unset values with the defaults
         if task_params.job_executor is unset:
@@ -397,6 +409,13 @@ class AsyncScheduler:
             task_params.max_running_jobs = self.task_defaults.max_running_jobs
         if task_params.misfire_grace_time is unset:
             task_params.misfire_grace_time = self.task_defaults.misfire_grace_time
+        if task_params.tags is unset:
+            task_params.tags = self.task_defaults.tags
+        else:
+            task_params.tags = as_tags(task_params.tags)
+
+        if explicit_tags is not None:
+            task_params.tags |= explicit_tags
 
         # Merge the metadata from the defaults, task definition and explicitly passed
         # metadata
@@ -422,6 +441,7 @@ class AsyncScheduler:
                 max_running_jobs=task_params.max_running_jobs,
                 misfire_grace_time=task_params.misfire_grace_time,
                 metadata=task_params.metadata,
+                tags=task_params.tags,
             )
             modified = True
         else:
@@ -440,6 +460,9 @@ class AsyncScheduler:
 
             if task_params.metadata != task.metadata:
                 changes["metadata"] = task_params.metadata
+
+            if task_params.tags != task.tags:
+                changes["tags"] = task_params.tags
 
             if changes:
                 task = attrs.evolve(task, **changes)
@@ -473,6 +496,7 @@ class AsyncScheduler:
         job_executor: str | UnsetValue = unset,
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        tags: TagsType | str | Iterable[str] | UnsetValue = unset,
         max_jitter: float | timedelta | None = None,
         job_result_expiration_time: float | timedelta = 0,
         conflict_policy: ConflictPolicy = ConflictPolicy.do_nothing,
@@ -495,6 +519,7 @@ class AsyncScheduler:
         :param misfire_grace_time: maximum number of seconds the scheduled job's actual
             run time is allowed to be late, compared to the scheduled run time
         :param metadata: key-value pairs for storing JSON compatible custom information
+        :param tags: arbitrary labels to assign to the schedule's jobs
         :param max_jitter: maximum time (in seconds, or as a timedelta) to randomly add
             to the scheduled time for each job created from this schedule
         :param job_result_expiration_time: minimum time (in seconds, or as a timedelta)
@@ -544,6 +569,7 @@ class AsyncScheduler:
             metadata=task.metadata.copy()
             if metadata is unset
             else merge_metadata(task.metadata, metadata),
+            tags=task.tags if tags is unset else task.tags | as_tags(tags),
             max_jitter=max_jitter,
             job_executor=task.job_executor if job_executor is unset else job_executor,
             job_result_expiration_time=job_result_expiration_time,
@@ -653,6 +679,7 @@ class AsyncScheduler:
         kwargs: Mapping[str, Any] | None = None,
         job_executor: str | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        tags: TagsType | str | Iterable[str] | UnsetValue = unset,
         result_expiration_time: timedelta | float = 0,
     ) -> UUID:
         """
@@ -667,6 +694,7 @@ class AsyncScheduler:
         :param job_executor: name of the job executor to run the task with
             (overrides the executor in the task definition, if any)
         :param metadata: key-value pairs for storing JSON compatible custom information
+        :param tags: arbitrary labels to assign to the job
         :param result_expiration_time: the minimum time (as seconds, or timedelta) to
             keep the result of the job available for fetching (the result won't be
             saved at all if that time is 0)
@@ -705,6 +733,7 @@ class AsyncScheduler:
             executor=task.job_executor if job_executor is unset else job_executor,
             result_expiration_time=result_expiration_time,
             metadata=merge_metadata(task.metadata, metadata),
+            tags=task.tags if tags is unset else task.tags | as_tags(tags),
         )
         await self.data_store.add_job(job)
         return job.id
@@ -713,6 +742,71 @@ class AsyncScheduler:
         """Retrieve all jobs from the data store."""
         self._check_initialized()
         return await self.data_store.get_jobs()
+
+    async def get_blocked_jobs(self) -> Sequence[Job]:
+        """Retrieve pending jobs and the pause rules currently blocking them."""
+        self._check_initialized()
+        return [job for job in await self.data_store.get_jobs() if job.blocked_by]
+
+    async def get_job_blockers(self, job_id: UUID) -> frozenset[str]:
+        """Return the IDs of the pause rules currently blocking the given job."""
+        self._check_initialized()
+        for job in await self.data_store.get_jobs([job_id]):
+            return job.blocked_by
+
+        raise JobLookupError(job_id)
+
+    get_jobs_with_blockers = get_blocked_jobs
+    get_job_pause_rules = get_job_blockers
+
+    async def add_pause_rule(
+        self,
+        rule: PauseRule | TagsType | str | Iterable[str] | None = None,
+        tags: TagsType | str | Iterable[str] | None = None,
+        *,
+        id: str | None = None,
+        tag: str | None = None,
+        rule_id: str | None = None,
+    ) -> str:
+        """
+        Add a rule that pauses execution of pending jobs matching its tags.
+
+        A job is matched when it carries any of the rule's tags. A rule with no tags
+        matches every pending job. Jobs that have already been acquired are not
+        affected.
+
+        The rule can be passed as a :class:`~apscheduler.PauseRule`, as an iterable of
+        tags, or as a single tag. When ``rule`` is a string and ``tags``, ``id`` or
+        ``rule_id`` is also supplied, the string is treated as the rule ID.
+
+        :return: the ID of the added rule
+        """
+        self._check_initialized()
+        new_rule = create_pause_rule(rule, tags, id=id, tag=tag, rule_id=rule_id)
+
+        await self.data_store.add_pause_rule(new_rule)
+        self.logger.info("Added pause rule %r (tags=%s)", new_rule.id, new_rule.tags)
+        return new_rule.id
+
+    async def remove_pause_rule(self, rule_id: str | PauseRule) -> None:
+        """Remove an execution pause rule and wake newly unblocked jobs."""
+        self._check_initialized()
+        await self.data_store.remove_pause_rule(
+            rule_id.id if isinstance(rule_id, PauseRule) else rule_id
+        )
+
+    async def get_pause_rules(self) -> list[PauseRule]:
+        """Retrieve all execution pause rules."""
+        self._check_initialized()
+        return await self.data_store.get_pause_rules()
+
+    async def get_pause_rule(self, rule_id: str) -> PauseRule:
+        """Retrieve a single execution pause rule by its ID."""
+        self._check_initialized()
+        return await self.data_store.get_pause_rule(rule_id)
+
+    add_execution_pause_rule = add_pause_rule
+    delete_pause_rule = remove_pause_rule
 
     async def get_job_result(
         self, job_id: UUID, *, wait: bool = True
@@ -1044,6 +1138,7 @@ class AsyncScheduler:
                                 executor=schedule.job_executor,
                                 result_expiration_time=schedule.job_result_expiration_time,
                                 metadata=schedule.metadata.copy(),
+                                tags=schedule.tags,
                             )
                             await self.data_store.add_job(job)
 
@@ -1139,7 +1234,7 @@ class AsyncScheduler:
             # Fetch new jobs every time
             exit_stack.enter_context(
                 self.event_broker.subscribe(
-                    check_queue_capacity, {JobAdded, JobReleased}
+                    check_queue_capacity, {JobAdded, JobReleased, JobUnblocked}
                 )
             )
 

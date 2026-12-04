@@ -15,6 +15,9 @@ from .._events import (
     JobAcquired,
     JobAdded,
     JobReleased,
+    JobUnblocked,
+    PauseRuleAdded,
+    PauseRuleRemoved,
     ScheduleAdded,
     ScheduleRemoved,
     ScheduleUpdated,
@@ -22,8 +25,17 @@ from .._events import (
     TaskRemoved,
     TaskUpdated,
 )
-from .._exceptions import ConflictingIdError, TaskLookupError
-from .._structures import Job, JobResult, Schedule, ScheduleResult, Task
+from .._exceptions import ConflictingIdError, PauseRuleLookupError, TaskLookupError
+from .._structures import (
+    Job,
+    JobResult,
+    PauseRule,
+    Schedule,
+    ScheduleResult,
+    TagsType,
+    Task,
+    create_pause_rule,
+)
 from .._utils import create_repr
 from .base import BaseDataStore
 
@@ -48,6 +60,7 @@ class MemoryDataStore(BaseDataStore):
     _jobs_by_task_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _jobs_by_schedule_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _job_results: dict[UUID, JobResult] = attrs.Factory(dict)
+    _pause_rules: dict[str, PauseRule] = attrs.Factory(dict)
 
     def __repr__(self) -> str:
         return create_repr(self)
@@ -56,6 +69,14 @@ class MemoryDataStore(BaseDataStore):
         left_index = bisect_left(self._schedules, schedule)
         right_index = bisect_right(self._schedules, schedule)
         return self._schedules.index(schedule, left_index, right_index + 1)
+
+    def _get_job_blockers(
+        self, job: Job, rules: Iterable[PauseRule] | None = None
+    ) -> frozenset[str]:
+        if rules is None:
+            rules = self._pause_rules.values()
+
+        return frozenset(rule.id for rule in rules if rule.matches(job.tags))
 
     async def get_schedules(self, ids: set[str] | None = None) -> list[Schedule]:
         if ids is None:
@@ -209,7 +230,77 @@ class MemoryDataStore(BaseDataStore):
 
         return None
 
+    async def add_pause_rule(
+        self,
+        rule: PauseRule | TagsType | str | Iterable[str] | None = None,
+        tags: TagsType | str | Iterable[str] | None = None,
+        *,
+        id: str | None = None,
+        tag: str | None = None,
+        rule_id: str | None = None,
+    ) -> None:
+        rule = create_pause_rule(rule, tags, id=id, tag=tag, rule_id=rule_id)
+        self._pause_rules[rule.id] = rule
+        await self._event_broker.publish(
+            PauseRuleAdded(rule_id=rule.id, tags=rule.tags)
+        )
+
+    async def get_pause_rules(self) -> list[PauseRule]:
+        return list(self._pause_rules.values())
+
+    async def remove_pause_rule(self, rule_id: str | PauseRule) -> None:
+        if isinstance(rule_id, PauseRule):
+            rule_id = rule_id.id
+
+        try:
+            rule = self._pause_rules.pop(rule_id)
+        except KeyError:
+            raise PauseRuleLookupError(rule_id) from None
+
+        await self._event_broker.publish(
+            PauseRuleRemoved(rule_id=rule.id, tags=rule.tags)
+        )
+
+        now = datetime.now(UTC)
+        for job in self._jobs_by_id.values():
+            # Jobs that are currently leased to a scheduler keep running as before.
+            if job.acquired_until is not None and job.acquired_until >= now:
+                continue
+
+            if job.start_deadline is not None and job.start_deadline < now:
+                continue
+
+            if not rule.matches(job.tags):
+                continue
+
+            blockers = self._get_job_blockers(job)
+            job.blocked_by = blockers
+            if blockers:
+                continue
+
+            # Wake schedulers for jobs that are no longer blocked by any rule.
+            event = JobUnblocked(
+                job_id=job.id,
+                task_id=job.task_id,
+                schedule_id=job.schedule_id,
+                rule_id=rule.id,
+            )
+            await self._event_broker.publish(event)
+            await self._event_broker.publish(
+                JobAdded(
+                    job_id=job.id,
+                    task_id=job.task_id,
+                    schedule_id=job.schedule_id,
+                    blocked_by=frozenset(),
+                )
+            )
+
+    add_execution_pause_rule = add_pause_rule
+    delete_pause_rule = remove_pause_rule
+    get_execution_pause_rules = get_pause_rules
+
     async def add_job(self, job: Job) -> None:
+        job.blocked_by = self._get_job_blockers(job)
         self._jobs_by_id[job.id] = job
         self._jobs_by_task_id[job.task_id].add(job)
         if job.schedule_id is not None:
@@ -219,6 +310,7 @@ class MemoryDataStore(BaseDataStore):
             job_id=job.id,
             task_id=job.task_id,
             schedule_id=job.schedule_id,
+            blocked_by=job.blocked_by,
         )
         await self._event_broker.publish(event)
 
@@ -227,11 +319,30 @@ class MemoryDataStore(BaseDataStore):
             ids = frozenset(ids)
 
         if ids is None:
-            return list(self._jobs_by_id.values())
+            jobs = list(self._jobs_by_id.values())
+        else:
+            jobs = [job for job in self._jobs_by_id.values() if job.id in ids]
 
-        return [
-            job for job in self._jobs_by_id.values() if ids is None or job.id in ids
-        ]
+        now = datetime.now(UTC)
+        for job in jobs:
+            if job.acquired_until is not None and job.acquired_until >= now:
+                job.blocked_by = frozenset()
+            else:
+                job.blocked_by = self._get_job_blockers(job)
+
+        return jobs
+
+    async def get_blocked_jobs(self) -> list[Job]:
+        """Return pending jobs that are currently blocked by one or more pause rules."""
+        return [job for job in await self.get_jobs() if job.blocked_by]
+
+    async def get_job_blockers(self, job_id: UUID) -> frozenset[str]:
+        """Return the IDs of the pause rules currently blocking the given job."""
+        jobs = await self.get_jobs({job_id})
+        return jobs[0].blocked_by if jobs else frozenset()
+
+    get_jobs_with_blockers = get_blocked_jobs
+    get_job_pause_rules = get_job_blockers
 
     async def acquire_jobs(
         self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
@@ -257,6 +368,17 @@ class MemoryDataStore(BaseDataStore):
                     outcome=JobOutcome.missed_start_deadline,
                     finished_at=now,
                     expires_at=now + job.result_expiration_time,
+                )
+                continue
+
+            # Skip pending jobs that are blocked by one or more pause rules
+            blockers = self._get_job_blockers(job)
+            job.blocked_by = blockers
+            if blockers:
+                self._logger.debug(
+                    "Skipping job %s because it is blocked by pause rule(s): %s",
+                    job.id,
+                    ", ".join(sorted(blockers)),
                 )
                 continue
 

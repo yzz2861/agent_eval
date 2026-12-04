@@ -18,6 +18,9 @@ from ._events import JobAdded as JobAdded
 from ._events import JobDeserializationFailed as JobDeserializationFailed
 from ._events import JobReleased as JobReleased
 from ._events import JobRemoved as JobRemoved
+from ._events import JobUnblocked as JobUnblocked
+from ._events import PauseRuleAdded as PauseRuleAdded
+from ._events import PauseRuleRemoved as PauseRuleRemoved
 from ._events import ScheduleAdded as ScheduleAdded
 from ._events import ScheduleDeserializationFailed as ScheduleDeserializationFailed
 from ._events import ScheduleRemoved as ScheduleRemoved
@@ -36,6 +39,7 @@ from ._exceptions import JobDeadlineMissed as JobDeadlineMissed
 from ._exceptions import JobLookupError as JobLookupError
 from ._exceptions import JobResultNotReady as JobResultNotReady
 from ._exceptions import MaxIterationsReached as MaxIterationsReached
+from ._exceptions import PauseRuleLookupError as PauseRuleLookupError
 from ._exceptions import ScheduleLookupError as ScheduleLookupError
 from ._exceptions import SerializationError as SerializationError
 from ._exceptions import TaskLookupError as TaskLookupError
@@ -45,11 +49,16 @@ from ._schedulers.async_ import AsyncScheduler as AsyncScheduler
 from ._schedulers.sync import Scheduler as Scheduler
 from ._structures import Job as Job
 from ._structures import JobResult as JobResult
+from ._structures import PauseRule as PauseRule
 from ._structures import Schedule as Schedule
 from ._structures import ScheduleResult as ScheduleResult
+from ._structures import TagsType as TagsType
 from ._structures import Task as Task
 from ._structures import TaskDefaults as TaskDefaults
 from ._utils import UnsetValue as UnsetValue
+
+ExecutionPauseRule = PauseRule
+PauseRuleNotFound = PauseRuleLookupError
 
 # Re-export imports, so they look like they live directly in this package
 value: Any

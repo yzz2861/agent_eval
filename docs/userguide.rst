@@ -473,6 +473,25 @@ the current datetime. If this parameter is provided, the schedules trigger will 
 repeatedly advanced to determine a next fire time that is at or after the specified time
 to resume from.
 
+Pausing job execution by tag
+----------------------------
+
+To stop all work carrying a particular label without pausing each schedule
+individually, add an :class:`~apscheduler.PauseRule` with
+:meth:`~Scheduler.add_pause_rule`. Tags can be assigned when configuring a task,
+when adding a schedule, or when adding a job directly with
+:meth:`~Scheduler.add_job`::
+
+    await scheduler.configure_task("settle-ledger", tags={"legacy-accounting"})
+    await scheduler.add_pause_rule(id="legacy-write-freeze", tags={"legacy-accounting"})
+
+Pending jobs matching any of a rule's tags are not acquired while the rule exists.
+Jobs that have already been acquired keep running normally. The IDs of the rules
+blocking a pending job are available in ``Job.blocked_by``. Removing a rule wakes only
+the jobs that are no longer blocked by any remaining rule::
+
+    await scheduler.remove_pause_rule("legacy-write-freeze")
+
 Controlling how jobs are queued from schedules
 ----------------------------------------------
 

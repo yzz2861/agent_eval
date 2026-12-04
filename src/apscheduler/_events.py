@@ -30,7 +30,12 @@ class Event:
     )
 
     def marshal(self) -> dict[str, Any]:
-        return attrs.asdict(self)
+        marshalled = attrs.asdict(self)
+        for key, value in marshalled.items():
+            if isinstance(value, frozenset):
+                marshalled[key] = list(value)
+
+        return marshalled
 
     @classmethod
     def unmarshal(cls, marshalled: dict[str, Any]) -> Event:
@@ -139,6 +144,40 @@ class JobAdded(DataStoreEvent):
     job_id: UUID = attrs.field(converter=as_uuid)
     task_id: str
     schedule_id: str | None
+    blocked_by: frozenset[str] = attrs.field(converter=frozenset, factory=frozenset)
+
+
+@attrs.define(kw_only=True, frozen=True)
+class JobUnblocked(DataStoreEvent):
+    """
+    Signals that a pause rule was removed and a pending job is now runnable.
+
+    :ivar job_id: ID of the job that became runnable
+    :ivar task_id: ID of the task the job would run
+    :ivar schedule_id: ID of the schedule the job was created from
+    :ivar rule_id: ID of the pause rule that was removed
+    """
+
+    job_id: UUID = attrs.field(converter=as_uuid)
+    task_id: str
+    schedule_id: str | None
+    rule_id: str
+
+
+@attrs.define(kw_only=True, frozen=True)
+class PauseRuleAdded(DataStoreEvent):
+    """Signals that a new execution pause rule was added to the store."""
+
+    rule_id: str
+    tags: frozenset[str] = attrs.field(converter=frozenset)
+
+
+@attrs.define(kw_only=True, frozen=True)
+class PauseRuleRemoved(DataStoreEvent):
+    """Signals that an execution pause rule was removed from the store."""
+
+    rule_id: str
+    tags: frozenset[str] = attrs.field(converter=frozenset)
 
 
 @attrs.define(kw_only=True, frozen=True)

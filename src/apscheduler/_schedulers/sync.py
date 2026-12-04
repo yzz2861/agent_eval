@@ -18,7 +18,16 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 from .. import current_scheduler
 from .._enums import CoalescePolicy, ConflictPolicy, RunState, SchedulerRole
 from .._events import Event, T_Event
-from .._structures import Job, JobResult, MetadataType, Schedule, Task, TaskDefaults
+from .._structures import (
+    Job,
+    JobResult,
+    MetadataType,
+    PauseRule,
+    Schedule,
+    TagsType,
+    Task,
+    TaskDefaults,
+)
 from .._utils import UnsetValue, create_repr, unset
 from ..abc import DataStore, EventBroker, JobExecutor, Subscription, Trigger
 from .async_ import AsyncScheduler, TaskType
@@ -240,6 +249,7 @@ class Scheduler:
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
         max_running_jobs: int | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        tags: TagsType | str | Iterable[str] | UnsetValue = unset,
     ) -> Task:
         portal = self._ensure_services_ready()
         return portal.call(
@@ -251,6 +261,7 @@ class Scheduler:
                 misfire_grace_time=misfire_grace_time,
                 max_running_jobs=max_running_jobs,
                 metadata=metadata,
+                tags=tags,
             )
         )
 
@@ -271,6 +282,7 @@ class Scheduler:
         job_executor: str | UnsetValue = unset,
         misfire_grace_time: float | timedelta | None | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        tags: TagsType | str | Iterable[str] | UnsetValue = unset,
         max_jitter: float | timedelta | None = None,
         job_result_expiration_time: float | timedelta = 0,
         conflict_policy: ConflictPolicy = ConflictPolicy.do_nothing,
@@ -288,6 +300,7 @@ class Scheduler:
                 job_executor=job_executor,
                 coalesce=coalesce,
                 misfire_grace_time=misfire_grace_time,
+                tags=tags,
                 max_jitter=max_jitter,
                 job_result_expiration_time=job_result_expiration_time,
                 metadata=metadata,
@@ -334,6 +347,7 @@ class Scheduler:
         kwargs: Mapping[str, Any] | None = None,
         job_executor: str | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
+        tags: TagsType | str | Iterable[str] | UnsetValue = unset,
         result_expiration_time: timedelta | float = 0,
     ) -> UUID:
         portal = self._ensure_services_ready()
@@ -345,6 +359,7 @@ class Scheduler:
                 kwargs=kwargs,
                 job_executor=job_executor,
                 metadata=metadata,
+                tags=tags,
                 result_expiration_time=result_expiration_time,
             )
         )
@@ -352,6 +367,53 @@ class Scheduler:
     def get_jobs(self) -> Sequence[Job]:
         portal = self._ensure_services_ready()
         return portal.call(self._async_scheduler.get_jobs)
+
+    def get_blocked_jobs(self) -> Sequence[Job]:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.get_blocked_jobs)
+
+    def get_job_blockers(self, job_id: UUID) -> frozenset[str]:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.get_job_blockers, job_id)
+
+    get_jobs_with_blockers = get_blocked_jobs
+    get_job_pause_rules = get_job_blockers
+
+    def add_pause_rule(
+        self,
+        rule: PauseRule | TagsType | str | Iterable[str] | None = None,
+        tags: TagsType | str | Iterable[str] | None = None,
+        *,
+        id: str | None = None,
+        tag: str | None = None,
+        rule_id: str | None = None,
+    ) -> str:
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(
+                self._async_scheduler.add_pause_rule,
+                rule,
+                tags,
+                id=id,
+                tag=tag,
+                rule_id=rule_id,
+            )
+        )
+
+    def remove_pause_rule(self, rule_id: str | PauseRule) -> None:
+        portal = self._ensure_services_ready()
+        portal.call(self._async_scheduler.remove_pause_rule, rule_id)
+
+    def get_pause_rules(self) -> list[PauseRule]:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.get_pause_rules)
+
+    def get_pause_rule(self, rule_id: str) -> PauseRule:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.get_pause_rule, rule_id)
+
+    add_execution_pause_rule = add_pause_rule
+    delete_pause_rule = remove_pause_rule
 
     def get_job_result(self, job_id: UUID, *, wait: bool = True) -> JobResult | None:
         portal = self._ensure_services_ready()

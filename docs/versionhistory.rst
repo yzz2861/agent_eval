@@ -6,6 +6,11 @@ APScheduler, see the :doc:`migration section <migration>`.
 
 **UNRELEASED**
 
+- Added tag-based execution pause rules that prevent pending jobs (including jobs
+  added directly with ``add_job()``) from being acquired while allowing already
+  acquired jobs to finish normally. Pending jobs expose the IDs of the rules blocking
+  them via ``Job.blocked_by``, and removing a rule only wakes jobs that are no longer
+  blocked by any remaining rule.
 - **BREAKING** Switched the MongoDB data store to use the asynchronous API in
   ``pymongo`` and bumped the minimum ``pymongo`` version to v4.13.0
 - Bumped up the CBOR serializer's ``cbor2`` dependency to v6.0+
