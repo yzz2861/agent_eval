@@ -18,6 +18,22 @@ from .croniter import (
     croniter_range,
     datetime_to_timestamp,
 )
+from .multisite import (
+    LocatedOccurrence,
+    MultiSiteCronMerger,
+    MultiSiteConfluence,
+    MultiSiteMerger,
+    OccurrenceNotFoundError,
+    SiteConfig,
+    SiteOccurrence,
+    UnknownSiteError,
+    UtcBatch,
+    build_occurrence_id,
+    collision_map,
+    group_into_batches,
+    merge_sites,
+    parse_occurrence_id,
+)
 
 __all__ = [
     "DAY_FIELD",
@@ -38,4 +54,18 @@ __all__ = [
     "croniter",
     "croniter_range",
     "datetime_to_timestamp",
+    "MultiSiteMerger",
+    "MultiSiteCronMerger",
+    "MultiSiteConfluence",
+    "SiteConfig",
+    "SiteOccurrence",
+    "UtcBatch",
+    "LocatedOccurrence",
+    "OccurrenceNotFoundError",
+    "UnknownSiteError",
+    "build_occurrence_id",
+    "parse_occurrence_id",
+    "group_into_batches",
+    "merge_sites",
+    "collision_map",
 ]

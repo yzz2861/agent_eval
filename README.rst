@@ -550,6 +550,69 @@ To 2.0.0
 
 - Install or upgrade pytz if you have it installed `<=2021.1`.
 
+Multi-site cron batches (cross-region billing)
+==============================================
+
+``croniter.multisite`` merges several sites that keep their own cron
+expression, timezone and ``croniter`` options into one stream of ordered UTC
+batches. Each batch is keyed by one exact UTC instant and lists every site
+firing at that instant together with that site's stable local occurrence
+identifier. The identifier embeds the UTC offset, so the two wall-clock
+records created by a DST fall-back (for example ``01:30-04:00`` and
+``01:30-05:00`` in ``America/New_York``) stay distinguishable and land in
+different UTC batches; a record from another city at the same UTC instant
+still joins that exact batch.
+
+Each site declaration is a mapping (``site_id``/``cron``/``timezone`` plus
+any ``croniter`` keyword such as ``day_or`` or ``second_at_beginning``), a
+``(site_id, cron, timezone)`` sequence, a bare cron string, or a
+``SiteConfig`` with a custom iterator factory. Single-site iteration stays
+fully self-configured: every site builds its own ``croniter`` instance.
+
+A short example with the 2024-11-03 New York fall-back::
+
+    from datetime import datetime, timezone
+    from croniter.multisite import MultiSiteMerger
+
+    merger = MultiSiteMerger([
+        {"site_id": "newyork", "cron": "30 1 * * *", "timezone": "America/New_York"},
+        ("shanghai", "30 13 * * *", "Asia/Shanghai"),
+        ("tokyo", "30 15 * * *", "Asia/Tokyo"),
+    ])
+    start = datetime(2024, 11, 2, tzinfo=timezone.utc)
+    end = datetime(2024, 11, 5, tzinfo=timezone.utc)
+    for batch in merger.batches_between(start, end):
+        print(batch.utc_dt.isoformat(), batch.site_ids)
+        for occurrence in batch.occurrences:
+            print("   ", occurrence.occurrence_id)
+
+    # 2024-11-03T05:30:00+00:00 ['newyork', 'shanghai']
+    #    newyork|2024-11-03T01:30:00-04:00
+    #    shanghai|2024-11-03T13:30:00+08:00
+    # 2024-11-03T06:30:00+00:00 ['newyork', 'tokyo']
+    #    newyork|2024-11-03T01:30:00-05:00
+    #    tokyo|2024-11-03T15:30:00+09:00
+
+The query surface mirrors ``croniter``'s cursor style:
+
+- ``batches_between(start, end)`` (aliases ``query``/``merge``) returns the
+  ordered batches of a window; ``collisions_between`` keeps only multi-site
+  batches and ``report`` gives JSON-serializable dictionaries.
+- ``next_batches(after, count=...)`` / ``next_batch(after)`` and
+  ``prev_batches(before, count=...)`` / ``prev_batch(before)`` are the forward
+  and reverse queries, with optional ``until``/``since`` bounds.
+- ``batch_at(when)`` returns the batch at one exact UTC instant.
+- ``locate(occurrence_id)`` resolves a local identifier (or a
+  ``(site_id, datetime)`` pair) to the ``SiteOccurrence`` and its full
+  ``UtcBatch``; ``locate_batch`` returns just the batch.
+- ``backfill(start, end, site=...)`` registers a late site and recomputes its
+  historical occurrences with that site's original cron/timezone rules before
+  merging them into the UTC batches.
+- ``merge_sites(sites, start, end)`` and ``collision_map(sites, start, end)``
+  are functional shortcuts; the same API is available from
+  ``croniter.merge`` and ``croniter.multi_site`` and re-exported from the
+  top-level ``croniter`` package.
+
 Develop this package
 ====================
 .. warning::
