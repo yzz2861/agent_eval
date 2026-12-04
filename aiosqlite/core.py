@@ -18,6 +18,7 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .functions import FunctionHandle, FunctionInvocationError, FunctionRegistry
 
 __all__ = ["connect", "Connection", "Cursor"]
 
@@ -81,6 +82,7 @@ class Connection:
         connector: Callable[[], sqlite3.Connection],
         iter_chunk_size: int,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        functions: Optional[Iterable[Any]] = None,
     ) -> None:
         self._running = True
         self._connection: Optional[sqlite3.Connection] = None
@@ -88,6 +90,8 @@ class Connection:
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+        self._functions = FunctionRegistry(self)
+        self._declared_functions = list(functions) if functions is not None else []
 
         if loop is not None:
             warn(
@@ -153,11 +157,46 @@ class Connection:
             raise ValueError("Connection closed")
 
         function = partial(fn, *args, **kwargs)
+        function = self._guard_worker_job(function)
         future = asyncio.get_event_loop().create_future()
 
         self._tx.put_nowait((future, function))
 
         return await future
+
+    def _guard_worker_job(self, job: Callable[[], Any]) -> Callable[[], Any]:
+        """Coordinate function swaps and annotate callback failures.
+
+        Every queued job runs on the single worker thread.  Pending
+        function replacements are retried at each job boundary so that a
+        swap deferred while an open cursor statement is active is applied
+        as soon as that statement reaches a safe boundary, before the
+        next queued query is prepared.  Callback failures recorded by the
+        function wrappers are converted into name-bearing errors here.
+        """
+
+        registry = self._functions
+
+        def guarded() -> Any:
+            registry.clear_failure()
+            registry.flush_pending()
+            try:
+                result = job()
+            except sqlite3.Error:
+                failure = registry.take_failure()
+                if failure is not None:
+                    raise FunctionInvocationError(
+                        failure.name,
+                        failure.kind,
+                        failure.method,
+                        failure.error,
+                    ) from failure.error
+                raise
+            else:
+                registry.flush_pending()
+                return result
+
+        return guarded
 
     async def _connect(self) -> "Connection":
         """Connect to the actual sqlite database."""
@@ -166,12 +205,19 @@ class Connection:
                 future = asyncio.get_event_loop().create_future()
                 self._tx.put_nowait((future, self._connector))
                 self._connection = await future
+                if self._declared_functions:
+                    await self._functions.declare(self._declared_functions)
             except BaseException:
                 self.stop()
                 self._connection = None
                 raise
 
         return self
+
+    @property
+    def functions(self) -> FunctionRegistry:
+        """Versioned registry of declared aggregate/window functions."""
+        return self._functions
 
     def __await__(self) -> Generator[Any, None, "Connection"]:
         self._thread.start()
@@ -277,9 +323,184 @@ class Connection:
             self._conn.create_function,
             name,
             num_params,
-            func,
+            self._functions.wrap_plain_callback(name, func),
             deterministic=deterministic,
         )
+
+    async def create_aggregate(
+        self,
+        name: str,
+        num_params: int,
+        aggregate_class: Optional[type],
+        *,
+        deterministic: bool = False,
+    ) -> None:
+        """
+        Create a user-defined aggregate function usable in SQL.
+
+        ``aggregate_class`` must implement the sqlite3 aggregate protocol
+        (``step`` and ``finalize``).  The registration is queued onto the
+        connection's worker thread, where the underlying sqlite3 connection
+        lives; the caller never touches the thread-bound ``sqlite3``
+        object directly.
+
+        Re-registering an existing name while an already-open cursor is
+        still reading batches is coordinated automatically: the open
+        cursor keeps evaluating the previous version until its statement
+        finishes, and the new definition is installed before subsequent
+        cursors are prepared.  Pass ``None`` to remove the function.
+
+        Unlike the stdlib ``sqlite3`` method, exceptions raised by the
+        aggregate class are reported with ``name`` in the error message.
+        """
+        if aggregate_class is None:
+            await self._functions.unregister(name, "aggregate")
+            return
+        await self._functions.register_aggregate(
+            name,
+            num_params,
+            aggregate_class,
+            deterministic=deterministic,
+        )
+
+    async def create_window_function(
+        self,
+        name: str,
+        num_params: int,
+        window_class: Optional[type],
+        *,
+        deterministic: bool = False,
+    ) -> None:
+        """
+        Create a user-defined window function usable in SQL.
+
+        ``window_class`` must implement the sqlite3 window protocol
+        (``step``, ``value``, ``inverse`` and ``finalize``).  As with
+        :meth:`create_aggregate`, registration and all callback object
+        construction/destruction happen on the connection's worker
+        thread, and replacement between batched reads pins the old
+        version for the open cursor while new cursors use the new one.
+        Pass ``None`` to remove the window function.
+        """
+        if window_class is None:
+            await self._functions.unregister(name, "window")
+            return
+        await self._functions.register_window_function(
+            name,
+            num_params,
+            window_class,
+            deterministic=deterministic,
+        )
+
+    async def register_aggregate(
+        self,
+        name: str,
+        num_params: int,
+        aggregate_class: type,
+        *,
+        deterministic: bool = False,
+    ) -> FunctionHandle:
+        """
+        Declare an aggregate function and return a versioned
+        :class:`~aiosqlite.FunctionHandle` supporting ``replace`` and
+        ``unregister`` for explicit lifecycle coordination.
+        """
+        return await self._functions.register_aggregate(
+            name,
+            num_params,
+            aggregate_class,
+            deterministic=deterministic,
+        )
+
+    async def register_window_function(
+        self,
+        name: str,
+        num_params: int,
+        window_class: type,
+        *,
+        deterministic: bool = False,
+    ) -> FunctionHandle:
+        """
+        Declare a window function and return a versioned
+        :class:`~aiosqlite.FunctionHandle` supporting ``replace`` and
+        ``unregister`` for explicit lifecycle coordination.
+        """
+        return await self._functions.register_window_function(
+            name,
+            num_params,
+            window_class,
+            deterministic=deterministic,
+        )
+
+    def aggregate(
+        self,
+        name: str,
+        num_params: Optional[int] = None,
+        implementation: Optional[Any] = None,
+        *,
+        deterministic: bool = False,
+    ) -> Any:
+        """Declare an aggregate function via await or decorator.
+
+        Await style: await db.aggregate("total", 1, TotalAggregate).
+        Decorator style: @db.aggregate("total", 1) on a class with step
+        and finalize methods.  Decorator declarations are queued on the
+        worker thread ahead of subsequent queries.
+        """
+        if implementation is not None:
+            if num_params is None:
+                raise TypeError("num_params is required when registering")
+            return self.register_aggregate(
+                name,
+                num_params,
+                implementation,
+                deterministic=deterministic,
+            )
+
+        def decorate(aggregate_class: type) -> type:
+            if num_params is None:
+                raise TypeError("num_params is required for the decorator")
+            self._functions.enqueue_registration(
+                "aggregate", name, num_params, aggregate_class, deterministic
+            )
+            return aggregate_class
+
+        return decorate
+
+    def window_function(
+        self,
+        name: str,
+        num_params: Optional[int] = None,
+        implementation: Optional[Any] = None,
+        *,
+        deterministic: bool = False,
+    ) -> Any:
+        """Declare a window function via await or decorator.
+
+        Await style: await db.window_function("running", 1, RunningWindow).
+        Decorator style: @db.window_function("running", 1) on a class
+        implementing step, value, inverse and finalize.  Replacement
+        coordination matches create_window_function.
+        """
+        if implementation is not None:
+            if num_params is None:
+                raise TypeError("num_params is required when registering")
+            return self.register_window_function(
+                name,
+                num_params,
+                implementation,
+                deterministic=deterministic,
+            )
+
+        def decorate(window_class: type) -> type:
+            if num_params is None:
+                raise TypeError("num_params is required for the decorator")
+            self._functions.enqueue_registration(
+                "window", name, num_params, window_class, deterministic
+            )
+            return window_class
+
+        return decorate
 
     @property
     def in_transaction(self) -> bool:
@@ -445,9 +666,16 @@ def connect(
     *,
     iter_chunk_size=64,
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    functions: Optional[Iterable[Any]] = None,
     **kwargs: Any,
 ) -> Connection:
-    """Create and return a connection proxy to the sqlite database."""
+    """Create and return a connection proxy to the sqlite database.
+
+    The optional functions argument accepts an iterable of
+    aiosqlite.FunctionSpec declarations, or
+    (kind, name, num_params, implementation) tuples, which are registered
+    on the worker thread as soon as the connection is open.
+    """
 
     if loop is not None:
         warn(
@@ -465,4 +693,4 @@ def connect(
 
         return sqlite3.connect(loc, **kwargs)
 
-    return Connection(connector, iter_chunk_size)
+    return Connection(connector, iter_chunk_size, functions=functions)
