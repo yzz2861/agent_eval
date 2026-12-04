@@ -452,6 +452,60 @@ List the first Saturday of every month in 2019::
     >>>     print(dt)
 
 
+Change manifest when switching a published cron rule
+====================================================
+
+Operations teams sometimes print labels for the next settlement batches from an
+already published cron rule.  When that rule is changed, croniter can produce a
+finite change manifest from the concrete trigger identities that were printed.
+
+Use croniter_change_manifest(new_expression, published, effective_at, ...).
+The published argument is an iterable of datetime trigger identities,
+PublishedTrigger records (each carrying an optional label), mappings/objects
+with an at-like instant, or the previous cron expression whose occurrences
+stand for the printed labels.  The returned ChangeManifest lists three
+separate buckets:
+
+- retained: the published identities the new rule still matches.  The original
+  input objects are returned, so every retained entry traces back to the exact
+  printed label;
+- added: the moments the new rule introduces inside the window that no
+  published identity carries;
+- removed: the published identities whose instant the new rule no longer
+  matches.
+
+The comparison is always bounded by one finite, inclusive window: pass
+window_start/window_end or window=(start, end), pass horizon to anchor a
+forward window at effective_at, or omit bounds to use the span of the
+published instants.  Inclusive endpoint matching matters when the rollout
+effective instant is itself a trigger: seeding croniter with that instant and
+calling get_next advances past the start minute and would skip the exact
+firing, whereas the manifest keeps the printed label as retained.
+
+The following example has the effective instant equal to the first printed
+trigger (Monday 2026-12-07 09:00); the old rule printed every day at 09:00 and
+the new rule only fires on weekdays::
+
+    >>> from datetime import datetime
+    >>> from croniter import croniter_change_manifest
+    >>> printed = [datetime(2026, 12, day, 9, 0) for day in range(7, 14)]
+    >>> manifest = croniter_change_manifest(
+    ...     "0 9 * * 1-5", printed, datetime(2026, 12, 7, 9, 0)
+    ... )
+    >>> manifest.retained[0] is printed[0]
+    True
+    >>> manifest.removed_times
+    [datetime.datetime(2026, 12, 12, 9, 0), datetime.datetime(2026, 12, 13, 9, 0)]
+    >>> manifest.added
+    []
+
+PublishedTrigger(at=datetime(...), label="SETTLE-07") records preserve the
+original label payload on the retained and removed entries.  manifest.render()
+returns a human-readable list for the operations meeting and
+manifest.to_dict() returns a JSON-serializable view.  The short alias
+change_manifest points at the same function.
+
+
 Hashed expressions
 ==================
 

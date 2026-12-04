@@ -10,6 +10,8 @@ import re
 import struct
 import sys
 import traceback as _traceback
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass, field
 from time import time
 from typing import Any, Literal, Optional, Union
 
@@ -1559,6 +1561,432 @@ def croniter_range(
     except CroniterBadDateError:
         # Stop iteration when this exception is raised; no match found within the given year range
         return
+
+
+@dataclass(frozen=True)
+class PublishedTrigger:
+    """A concrete trigger identity that was already printed on a label.
+
+    at is the scheduled firing instant, using the same naive/aware convention
+    as the croniter call.  label carries the original printed label payload
+    (for example a settlement batch number); it is preserved on manifest
+    entries so a retained moment can be traced back to the printed label.
+    """
+
+    at: datetime.datetime
+    label: Any = None
+
+
+_TRIGGER_TIME_FIELDS = (
+    "at",
+    "time",
+    "datetime",
+    "when",
+    "trigger_at",
+    "scheduled_at",
+    "fired_at",
+)
+_TRIGGER_LABEL_FIELDS = ("label", "identity", "id", "batch_id", "batch", "name")
+
+
+def _coerce_datetime(value: Any) -> Optional[datetime.datetime]:
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        # Match croniter_range numeric convention: POSIX seconds rendered as
+        # a naive UTC wall clock.
+        return datetime.datetime.fromtimestamp(value, tz=UTC_DT).replace(tzinfo=None)
+    return None
+
+
+def _trigger_datetime(value: Any) -> datetime.datetime:
+    """Extract the concrete trigger instant carried by a published identity."""
+    coerced = _coerce_datetime(value)
+    if coerced is not None:
+        return coerced
+    if isinstance(value, PublishedTrigger):
+        parsed = _coerce_datetime(value.at)
+        if parsed is not None:
+            return parsed
+        raise CroniterBadDateError(
+            f"PublishedTrigger.at must be a datetime (or ISO string/timestamp), got {value.at!r}"
+        )
+    if isinstance(value, MappingABC):
+        for field_name in _TRIGGER_TIME_FIELDS:
+            parsed = _coerce_datetime(value.get(field_name))
+            if parsed is not None:
+                return parsed
+    for field_name in _TRIGGER_TIME_FIELDS:
+        parsed = _coerce_datetime(getattr(value, field_name, None))
+        if parsed is not None:
+            return parsed
+    raise CroniterBadDateError(
+        f"Cannot extract a trigger datetime from published identity {value!r}"
+    )
+
+
+def _trigger_label(value: Any) -> Any:
+    """Return the original printed-label payload attached to an identity."""
+    if isinstance(value, PublishedTrigger):
+        return value.label
+    if isinstance(value, MappingABC):
+        for field_name in _TRIGGER_LABEL_FIELDS:
+            candidate = value.get(field_name)
+            if candidate is not None:
+                return candidate
+    for field_name in _TRIGGER_LABEL_FIELDS:
+        candidate = getattr(value, field_name, None)
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def _trigger_key(at: datetime.datetime) -> float:
+    # Microsecond rounding keeps float drift or sub-second noise from splitting
+    # two identities that name the same cron firing.
+    return round(datetime_to_timestamp(at), 6)
+
+
+def _format_instant(at: Optional[datetime.datetime]) -> str:
+    return at.isoformat(sep=" ") if at is not None else "-"
+
+
+def _format_identity(item: Any) -> str:
+    text = _format_instant(_trigger_datetime(item))
+    label = _trigger_label(item)
+    if label is not None:
+        text = f"{text}  [{label}]"
+    return text
+
+
+@dataclass
+class ChangeManifest:
+    """Finite-window comparison of printed labels against a new cron rule.
+
+    retained and removed contain the original published identities passed to
+    croniter_change_manifest (plain datetime objects, PublishedTrigger records,
+    mappings or caller objects), so each retained entry stays traceable to the
+    exact printed label.  added contains the new-rule instants that no
+    published identity carries.
+    """
+
+    expression: str
+    effective_at: Optional[datetime.datetime]
+    window_start: datetime.datetime
+    window_end: datetime.datetime
+    added: list[datetime.datetime]
+    retained: list[Any]
+    removed: list[Any]
+    new_times: list[datetime.datetime] = field(default_factory=list)
+    published: list[Any] = field(default_factory=list)
+
+    @property
+    def kept(self) -> list[Any]:
+        """Alias for retained."""
+        return self.retained
+
+    @property
+    def retained_times(self) -> list[datetime.datetime]:
+        return [_trigger_datetime(item) for item in self.retained]
+
+    @property
+    def removed_times(self) -> list[datetime.datetime]:
+        return [_trigger_datetime(item) for item in self.removed]
+
+    @property
+    def kept_times(self) -> list[datetime.datetime]:
+        """Alias for retained_times."""
+        return self.retained_times
+
+    @property
+    def added_count(self) -> int:
+        return len(self.added)
+
+    @property
+    def retained_count(self) -> int:
+        return len(self.retained)
+
+    @property
+    def removed_count(self) -> int:
+        return len(self.removed)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-safe serializable view of the manifest."""
+        return {
+            "expression": self.expression,
+            "effective_at": _format_instant(self.effective_at),
+            "window_start": _format_instant(self.window_start),
+            "window_end": _format_instant(self.window_end),
+            "new_times": [_format_instant(item) for item in self.new_times],
+            "added": [_format_instant(item) for item in self.added],
+            "retained": [
+                {"at": _format_instant(_trigger_datetime(item)), "label": _trigger_label(item)}
+                for item in self.retained
+            ],
+            "removed": [
+                {"at": _format_instant(_trigger_datetime(item)), "label": _trigger_label(item)}
+                for item in self.removed
+            ],
+        }
+
+    as_dict = to_dict
+
+    def render(self) -> str:
+        """Render the manifest as the readable change list for an ops meeting."""
+        lines = [
+            "Cron change manifest",
+            f"  new rule     : {self.expression!r}",
+            f"  effective at : {_format_instant(self.effective_at)}",
+            f"  window       : {_format_instant(self.window_start)} .. "
+            f"{_format_instant(self.window_end)}",
+            f"  published    : {len(self.published)} identities in window",
+            "",
+            f"Retained labels ({self.retained_count}) - still matched by the new rule:",
+        ]
+        lines.extend(f"  = {_format_identity(item)}" for item in self.retained)
+        lines.extend(
+            [
+                "",
+                f"Added moments ({self.added_count}) - introduced by the new rule:",
+            ]
+        )
+        lines.extend(f"  + {_format_instant(item)}" for item in self.added)
+        lines.extend(
+            [
+                "",
+                f"Published but removed ({self.removed_count}) - no longer matched:",
+            ]
+        )
+        lines.extend(f"  - {_format_identity(item)}" for item in self.removed)
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.render()
+
+
+def _resolve_manifest_window(
+    *,
+    effective_at: Optional[datetime.datetime],
+    window_start: Optional[datetime.datetime],
+    window_end: Optional[datetime.datetime],
+    window: Optional[tuple[datetime.datetime, datetime.datetime]],
+    horizon: Optional[datetime.timedelta],
+    records: list[tuple[datetime.datetime, Any]],
+) -> tuple[datetime.datetime, datetime.datetime]:
+    start = window_start
+    stop = window_end
+    if window is not None:
+        if not isinstance(window, tuple) or len(window) != 2:
+            raise CroniterError("window must be a (window_start, window_end) pair of datetimes")
+        start, stop = window
+    if horizon is not None:
+        if not isinstance(horizon, datetime.timedelta):
+            raise TypeError("horizon must be a datetime.timedelta")
+        if start is None:
+            if effective_at is None:
+                raise CroniterError("horizon requires effective_at or window_start")
+            start = effective_at
+        if stop is None:
+            stop = start + horizon
+    start_dt = _coerce_datetime(start)
+    stop_dt = _coerce_datetime(stop)
+    instants = [at for at, _raw in records]
+    if start_dt is None:
+        if instants:
+            start_dt = min(instants)
+        elif effective_at is not None:
+            start_dt = effective_at
+    if stop_dt is None and instants:
+        stop_dt = max(instants)
+    if start_dt is None or stop_dt is None:
+        raise CroniterBadDateError(
+            "A finite comparison window is required: pass window_start/window_end, "
+            "window=(start, stop) or horizon=..., or supply the published identities"
+        )
+    if _trigger_key(start_dt) > _trigger_key(stop_dt):
+        raise CroniterError("window_start must be on or before window_end")
+    return start_dt, stop_dt
+
+
+def croniter_change_manifest(
+    new_expression: str,
+    published: Any,
+    effective_at: Optional[datetime.datetime] = None,
+    *,
+    window_start: Optional[datetime.datetime] = None,
+    window_end: Optional[datetime.datetime] = None,
+    window: Optional[tuple[datetime.datetime, datetime.datetime]] = None,
+    horizon: Optional[datetime.timedelta] = None,
+    day_or: bool = True,
+    second_at_beginning: bool = False,
+) -> ChangeManifest:
+    """Build the finite-window change list when a printed schedule switches cron.
+
+    Operations print labels for the coming settlement batches in advance.  When
+    the cron rule is changed, this function compares the concrete trigger
+    identities that were already published against the moments the new rule
+    fires inside one finite window, and returns a ChangeManifest with three
+    separately listed buckets:
+
+    - retained: published identities the new rule still matches.  The original
+      input objects are returned, so a retained entry traces back to the exact
+      printed label.  This stays true when effective_at is itself a trigger
+      instant: window endpoints are matched inclusively, whereas seeding a
+      croniter with that instant and calling get_next advances past the start
+      minute and would skip the exact firing.
+    - added: moments the new rule introduces in the window that no published
+      identity carries.
+    - removed: published identities whose instant the new rule no longer
+      matches.
+
+    published accepts an iterable of datetime values (the concrete trigger
+    identities), PublishedTrigger records, mappings or objects carrying an
+    at-like instant (and an optional label), or a cron expression string
+    describing the previously published rule (its occurrences are generated as
+    the printed identities).  The comparison window is always finite: pass
+    window_start/window_end or window=(start, end), or horizon to anchor a
+    forward window at effective_at; with concrete published identities and no
+    explicit window the span of the published instants is used.
+
+    Example where the effective instant is exactly a printed trigger:
+
+        >>> from datetime import datetime
+        >>> from croniter import croniter_change_manifest
+        >>> printed = [datetime(2026, 12, day, 9, 0) for day in range(7, 14)]
+        >>> manifest = croniter_change_manifest(
+        ...     "0 9 * * 1-5", printed, datetime(2026, 12, 7, 9, 0)
+        ... )
+        >>> manifest.retained[0] is printed[0]
+        True
+        >>> manifest.removed_times
+        [datetime.datetime(2026, 12, 12, 9, 0), datetime.datetime(2026, 12, 13, 9, 0)]
+        >>> manifest.added
+        []
+
+    :param new_expression: The new cron rule that will take effect.
+    :param published: The already published concrete trigger identities, or the
+        previous cron expression whose occurrences were printed.
+    :param effective_at: The rollout instant the new rule is bound to; used as
+        the inclusive boundary anchor and as the horizon origin.
+    :param window_start/window_end/window: Explicit finite comparison bounds,
+        inclusive.
+    :param horizon: Optional length; fills the missing bound from window_start
+        or effective_at.
+    :param day_or: Forwarded to croniter day-of-month/day-of-week OR semantics.
+    :param second_at_beginning: Forwarded to the six-field seconds expression.
+    """
+    if not isinstance(new_expression, str) or not new_expression.strip():
+        raise CroniterBadCronError("new_expression must be a non-empty cron expression")
+
+    raw_items: list[Any]
+    old_expression: Optional[str] = None
+    if isinstance(published, str):
+        if croniter.is_valid(published, second_at_beginning=second_at_beginning):
+            old_expression = published
+            raw_items = []
+        else:
+            single = _coerce_datetime(published)
+            if single is None:
+                raise CroniterBadCronError(
+                    "published must be an iterable of trigger datetimes or "
+                    "PublishedTrigger identities, a cron expression of the "
+                    "previously published rule, or an ISO-8601 datetime"
+                )
+            raw_items = [single]
+    elif isinstance(published, MappingABC):
+        raw_items = [published]
+    elif isinstance(published, datetime.datetime):
+        raw_items = [published]
+    elif isinstance(published, (int, float)) and not isinstance(published, bool):
+        raw_items = [_coerce_datetime(published)]
+    else:
+        try:
+            raw_items = list(published)
+        except TypeError as exc:
+            raise CroniterError(
+                "published must be an iterable of concrete trigger identities"
+            ) from exc
+
+    records: list[tuple[datetime.datetime, Any]] = []
+    for raw_item in raw_items:
+        records.append((_trigger_datetime(raw_item), raw_item))
+
+    window_start, window_end = _resolve_manifest_window(
+        effective_at=effective_at,
+        window_start=window_start,
+        window_end=window_end,
+        window=window,
+        horizon=horizon,
+        records=records,
+    )
+
+    if old_expression is not None:
+        old_times = list(
+            croniter_range(
+                window_start,
+                window_end,
+                old_expression,
+                ret_type=datetime.datetime,
+                day_or=day_or,
+                second_at_beginning=second_at_beginning,
+            )
+        )
+        records = [(instant, instant) for instant in old_times]
+        raw_items = list(old_times)
+
+    start_key = _trigger_key(window_start)
+    end_key = _trigger_key(window_end)
+    in_window = [
+        (instant, raw_item)
+        for instant, raw_item in records
+        if start_key <= _trigger_key(instant) <= end_key
+    ]
+    published_in_window = [raw_item for _instant, raw_item in in_window]
+
+    new_times = list(
+        croniter_range(
+            window_start,
+            window_end,
+            new_expression,
+            ret_type=datetime.datetime,
+            day_or=day_or,
+            second_at_beginning=second_at_beginning,
+        )
+    )
+
+    published_keys = {_trigger_key(instant) for instant, _raw in in_window}
+    new_keys = {_trigger_key(instant) for instant in new_times}
+
+    retained: list[Any] = []
+    removed: list[Any] = []
+    for instant, raw_item in in_window:
+        if _trigger_key(instant) in new_keys:
+            retained.append(raw_item)
+        else:
+            removed.append(raw_item)
+
+    added = [instant for instant in new_times if _trigger_key(instant) not in published_keys]
+
+    return ChangeManifest(
+        expression=new_expression,
+        effective_at=effective_at,
+        window_start=window_start,
+        window_end=window_end,
+        added=added,
+        retained=retained,
+        removed=removed,
+        new_times=list(new_times),
+        published=published_in_window,
+    )
+
+
+# Descriptive alias for callers that name the deliverable a change list.
+change_manifest = croniter_change_manifest
 
 
 class HashExpander:

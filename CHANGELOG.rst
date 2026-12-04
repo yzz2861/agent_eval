@@ -4,6 +4,15 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+- Add croniter_change_manifest() (with the change_manifest alias and the
+  ChangeManifest and PublishedTrigger types): a finite-window change list for
+  switching a cron schedule whose concrete trigger labels were already
+  published.  The report separately lists the moments added by the new rule
+  and the published moments removed by it, while retained entries return the
+  original published identities so a label at an effective instant that is
+  exactly a trigger stays traceable to the printed label.  Covered by
+  src/croniter/tests/test_croniter_changes.py.
+
 
 7.0.0 (2026-11-08)
 ------------------
