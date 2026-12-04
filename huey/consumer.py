@@ -21,6 +21,8 @@ from huey.constants import WORKER_GREENLET
 from huey.constants import WORKER_PROCESS
 from huey.constants import WORKER_THREAD
 from huey.constants import WORKER_TYPES
+from huey.drain import ClaimHandedOff
+from huey.drain import DrainHandshake
 from huey.exceptions import ConfigurationError
 from huey.exceptions import TaskTimeout
 from huey.utils import noop_context
@@ -99,6 +101,9 @@ class Worker(BaseProcess):
         self.backoff = backoff
         self.max_tasks = max_tasks
         self.task_count = 0
+        # Set by Consumer._create_worker; gives the loop access to the
+        # optional drain handshake (gates + lifecycle tracking).
+        self.consumer = None
         super(Worker, self).__init__(huey, stop_flag)
 
     def initialize(self):
@@ -119,6 +124,10 @@ class Worker(BaseProcess):
 
     def loop(self, now=None):
         task = None
+        drain = self.consumer.drain if self.consumer is not None else None
+        if drain is not None and not drain.before_poll():
+            # The drain handshake paused polling and the consumer is stopping.
+            return
         try:
             task = self.huey.dequeue()
         except Exception:
@@ -129,10 +138,19 @@ class Worker(BaseProcess):
                 self.delay = self.default_delay
                 self.task_count += 1
                 try:
+                    if drain is not None:
+                        task = drain.before_execute(task)
                     self.huey.execute(task, now)
+                except ClaimHandedOff as exc:
+                    self._logger.info(
+                        'Task %s was returned to the shared queue by the '
+                        'drain handshake; skipping execution.', exc.task_id)
                 except Exception:
                     self._logger.exception('Unhandled error during execution '
                                            'of task %s.', task.id)
+                finally:
+                    if drain is not None:
+                        drain.after_execute(task)
                 if self.max_tasks and self.task_count >= self.max_tasks:
                     self._logger.info('Worker reached max tasks (%d), '
                                       'exiting.', self.max_tasks)
@@ -394,7 +412,7 @@ class Consumer(object):
                  worker_type=WORKER_THREAD, check_worker_health=True,
                  health_check_interval=10, flush_locks=False,
                  extra_locks=None, max_tasks=None, shutdown_timeout=None,
-                 graceful_signal='INT'):
+                 graceful_signal='INT', drain_handshake=None):
 
         self._logger = logging.getLogger('huey.consumer')
         if huey.immediate:
@@ -411,6 +429,11 @@ class Consumer(object):
         self.max_tasks = max_tasks  # Max tasks to execute before recycling.
         self.shutdown_timeout = shutdown_timeout
         self.graceful_signal = graceful_signal
+
+        # Optional drain handshake (opt-in).  ``True`` enables tracking and
+        # the pausable claim/poll gates; a DrainHandshake instance may be
+        # supplied to share configuration with the caller.
+        self.drain = self._init_drain_handshake(drain_handshake)
 
         if max_tasks and not check_worker_health:
             raise ConfigurationError('max_tasks requires check_worker_health '
@@ -484,13 +507,43 @@ class Consumer(object):
                                                   self._interrupt_sig)
 
     def _create_worker(self):
-        return self.worker_class(
+        worker = self.worker_class(
             huey=self.huey,
             stop_flag=self.stop_flag,
             default_delay=self.default_delay,
             max_delay=self.max_delay,
             backoff=self.backoff,
             max_tasks=self.max_tasks)
+        worker.consumer = self
+        return worker
+
+    def _init_drain_handshake(self, drain_handshake):
+        if drain_handshake is None or drain_handshake is False:
+            return None
+        if isinstance(drain_handshake, DrainHandshake):
+            drain_handshake.consumer = self
+            return drain_handshake
+        if drain_handshake is True:
+            return DrainHandshake(self.huey, consumer=self)
+        raise ConfigurationError(
+            'drain_handshake must be True, a DrainHandshake instance, or '
+            'None; got %r' % (drain_handshake,))
+
+    def drain_report(self, now=None):
+        """Snapshot the drain positions (requires ``drain_handshake=True``)."""
+        if self.drain is None:
+            raise ConfigurationError(
+                'Drain handshake is not enabled; instantiate the consumer '
+                'with drain_handshake=True or pass a DrainHandshake.')
+        return self.drain.snapshot(now=now)
+
+    def drain_handover(self, **kwargs):
+        """Run the drain handshake handover (requires ``drain_handshake=True``)."""
+        if self.drain is None:
+            raise ConfigurationError(
+                'Drain handshake is not enabled; instantiate the consumer '
+                'with drain_handshake=True or pass a DrainHandshake.')
+        return self.drain.handshake(**kwargs)
 
     def _create_scheduler(self):
         return self.scheduler_class(
@@ -696,3 +749,34 @@ class Consumer(object):
         if self._graceful and not self._restart:
             # A second graceful signal interrupts the shutdown.
             signal.signal(signum, signal.default_int_handler)
+
+
+class PausableConsumer(Consumer):
+    """Consumer with the optional drain handshake enabled by default.
+
+    Adds thin controls over the handshake gates so an operator (or a test)
+    can freeze polling and/or park a specific claimed task at the
+    claimed-but-not-running boundary while inspecting a shared queue or
+    performing a drain handover.  All other behavior is identical to
+    Consumer.
+    """
+
+    def __init__(self, huey, **options):
+        options.setdefault('drain_handshake', True)
+        super(PausableConsumer, self).__init__(huey, **options)
+
+    def pause(self):
+        """Stop workers from claiming new tasks (drain poll gate closed)."""
+        self.drain.pause_polling()
+
+    def resume(self):
+        """Re-open the claim boundary after pause()."""
+        self.drain.resume_polling()
+
+    def hold_claim(self, task_id):
+        """Park the claim of task_id before it starts executing."""
+        return self.drain.hold_claim(task_id)
+
+    def release_claim(self, task_id, transferred=False):
+        """Release a held claim, optionally marking it handed off."""
+        return self.drain.release_claim(task_id, transferred=transferred)

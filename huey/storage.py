@@ -69,6 +69,20 @@ class BaseStorage(object):
         """
         raise NotImplementedError
 
+    def return_task(self, data, task_id=None, priority=None):
+        """Return a claimed (dequeued but not yet run) task to the queue.
+
+        The default implementation is a plain enqueue.  SQL-backed storages
+        override this with an idempotent, task-id-keyed insert so that a drain
+        handshake can be repeated without producing duplicate queue entries
+        for the same returned task.
+
+        :return: ``True`` if a queue row was inserted, ``False`` if an
+                 identical task was already queued (deduped).
+        """
+        self.enqueue(data, priority)
+        return True
+
     def dequeue(self):
         """
         Atomically remove data from the queue. If no data is available, no data
@@ -862,9 +876,15 @@ class SqliteStorage(BaseSqlStorage):
                    'on schedule (queue, timestamp)')
     table_task = ('create table if not exists task ('
                   'id integer not null primary key, queue text not null, '
-                  'data blob not null, priority real not null default 0.0)')
+                  'task_id text, data blob not null, '
+                  'priority real not null default 0.0)')
     index_task = ('create index if not exists task_queue_priority_id on task '
                   '(queue, priority desc, id)')
+    # Unique task identity used by the idempotent drain return path.  Ordinary
+    # enqueues leave task_id NULL (SQLite treats NULLs as distinct), so the
+    # constraint only deduplicates explicitly returned tasks.
+    index_task_task_id = ('create unique index if not exists '
+                          'task_queue_task_id on task (queue, task_id)')
     drop_index_task = 'drop index if exists task_priority_id'  # Old index.
     table_counter = ('create table if not exists counter ('
                      'queue text not null, key text not null, '
@@ -872,6 +892,21 @@ class SqliteStorage(BaseSqlStorage):
                      'primary key(queue, key))')
     ddl = [table_kv, table_sched, index_sched, table_task, index_task,
            table_counter, drop_index_task]
+
+    def initialize_schema(self):
+        with self.db(commit=True, close=True) as curs:
+            for sql in self.ddl:
+                curs.execute(sql)
+            self._migrate_task_identity(curs)
+            curs.execute(self.index_task_task_id)
+
+    def _migrate_task_identity(self, curs):
+        # Databases created by older Huey versions lack the task_id column
+        # used to deduplicate drain returns.  Add it lazily.
+        curs.execute('pragma table_info(task)')
+        columns = {row[1] for row in curs.fetchall()}
+        if 'task_id' not in columns:
+            curs.execute('alter table task add column task_id text')
 
     def __init__(self, name='huey', filename='huey.db', cache_mb=8,
                  fsync=None, journal_mode='wal', timeout=5, strict_fifo=False,
@@ -948,6 +983,24 @@ class SqliteStorage(BaseSqlStorage):
                 curs.execute('delete from task where id = ?', (tid,))
                 if curs.rowcount == 1:
                     return data
+
+    def return_task(self, data, task_id=None, priority=None):
+        # Idempotent drain handover: key the returned row by the task's
+        # identity so a repeated handshake (or a retry of the return) never
+        # leaves two copies of the same task in the shared queue.
+        if task_id is None:
+            self.enqueue(data, priority)
+            return True
+        try:
+            with self.db(commit=True) as curs:
+                curs.execute(
+                    'insert or ignore into task '
+                    '(queue, task_id, data, priority) '
+                    'values (?, ?, ?, ?)',
+                    (self.name, task_id, self.to_blob(data), priority or 0))
+                return curs.rowcount == 1
+        except self.integrity_error:
+            return False
 
     def queue_size(self):
         return self.sql('select count(id) from task where queue=?',

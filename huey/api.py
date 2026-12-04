@@ -168,6 +168,17 @@ class Huey(object):
     def create_consumer(self, **options):
         return Consumer(self, **options)
 
+    def drain_handshake(self, consumer=None):
+        """Create a :class:`~huey.drain.DrainHandshake` for this Huey queue.
+
+        The handshake classifies claimed-not-running, running and scheduled
+        (retry) tasks and returns safely-transferable claims to the shared
+        queue exactly once.  Pass the running ``Consumer`` as ``consumer`` to
+        tie the poll gate to the consumer's stop flag.
+        """
+        from huey.drain import DrainHandshake
+        return DrainHandshake(self, consumer=consumer)
+
     def task(self, retries=0, retry_delay=0, retry_backoff=0, priority=None,
              context=False, name=None, expires=None, timeout=None, **kwargs):
         TaskWrapper = self.task_wrapper_class
@@ -374,6 +385,20 @@ class Huey(object):
         data = self.storage.dequeue()
         if data is not None:
             return self.deserialize_task(data)
+
+    def return_task(self, task):
+        """Return a claimed (dequeued but not yet executed) task to the queue.
+
+        Used by the optional drain handshake.  The storage layer deduplicates
+        the return by ``task.id`` (where supported), so returning the same
+        task repeatedly leaves exactly one queue entry.  Returns ``True`` when
+        a queue row was inserted and ``False`` when the task was already
+        queued.
+        """
+        data = self.serialize_task(task)
+        return self.storage.return_task(
+            data, task_id=getattr(task, 'id', None),
+            priority=getattr(task, 'priority', None))
 
     def put(self, key, data):
         return self.storage.put_data(key, self.serializer.serialize(data))

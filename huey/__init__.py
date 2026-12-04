@@ -16,6 +16,11 @@ from huey.api import SqliteHuey
 from huey.api import chord
 from huey.api import crontab
 from huey.api import group
+from huey.drain import ClaimHandedOff
+from huey.drain import DrainHandshake
+from huey.drain import DrainReport
+from huey.drain import DrainState
+from huey.consumer import PausableConsumer
 from huey.exceptions import CancelExecution
 from huey.exceptions import RetryTask
 from huey.utils import Error

@@ -284,6 +284,49 @@ the new code and new consumer, and they will operate independently of the
 previously-running consumer. When all tasks are done, you can gracefully
 shutdown the old consumer.
 
+.. _consumer-drain-handshake:
+
+Drain handshake (shared queue handover)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When several consumers share the same SQLite queue file (or any shared
+storage) and one of them is taken offline, Huey provides an **optional** drain
+handshake that reports exactly what the retiring consumer is responsible for
+and safely returns the work that can be transferred. Enable it per consumer
+with ``drain_handshake=True``::
+
+    consumer = huey.create_consumer(workers=2, drain_handshake=True)
+    consumer.start()
+    report = consumer.drain_handover()  # classify and return transferable work
+    consumer.stop(graceful=True)
+
+The report distinguishes three positions:
+
+* ``claimed`` -- the message has been dequeued from the shared queue but the
+  worker has not started executing it. These tasks are returned to the shared
+  queue. The return is idempotent and deduplicated by task id (the SQLite
+  ``task`` table has a unique ``(queue, task_id)`` index), so repeating the
+  handshake never leaves a returned task in the queue more than once. The
+  parked worker is signalled to abandon the claim instead of executing it.
+* ``running`` -- tasks currently executing in a worker. They are not returned
+  (returning an in-flight task could cause duplicate execution); wait for them
+  to finish via a graceful stop or ``DrainHandshake.wait_for_running``.
+* ``scheduled`` -- scheduled tasks and delayed retries stored in the shared
+  schedule table. They are already visible to the taking-over consumer, whose
+  scheduler promotes them when their ETA is due.
+
+The handshake pauses the retiring consumer's dequeue boundary while the
+handover runs, so it cannot re-claim the tasks it just returned. A pausable
+consumer can hold a specific task at the claimed boundary for inspection via
+``DrainHandshake.hold_claim(task_id)`` and ``release_claim(task_id,
+transferred=True)``.
+
+A complete end-to-end scenario (one task in each position, a second consumer
+taking exactly the two runnable handover tasks, and a duplicate-return check)
+is exercised by ``huey/tests/test_drain.py``. The same machinery is available
+without a ``Consumer`` via ``huey.DrainHandshake(huey)`` or
+``huey_instance.drain_handshake(consumer)``.
+
 .. _consumer-restart:
 
 Consumer restart
