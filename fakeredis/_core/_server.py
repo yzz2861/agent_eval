@@ -12,6 +12,7 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from fakeredis._core._catalog import DatabaseCatalog
 from fakeredis._core._database import Database
 from fakeredis._typing import ServerType, VersionType
 from fakeredis.model import AccessControlList, Hash
@@ -123,6 +124,7 @@ class FakeServer:
         version: VersionType = (8,),
         server_type: ServerType = "redis",
         config: dict[bytes, bytes] | None = None,
+        catalog: DatabaseCatalog | None = None,
     ) -> None:
         """Initialize a new FakeServer instance.
         :param version: The version of the server (e.g. 6, 7.4, "7.4.1", can also be a tuple)
@@ -132,9 +134,13 @@ class FakeServer:
         Configuration options:
         - `requirepass`: The password required to authenticate to the server.
         - `aclfile`: The path to the ACL file.
+        - `catalog`: An optional versioned database-mapping catalog; its active mapping
+          is installed as `self.dbs` and may be switched at runtime.
         """
         self.lock = threading.Lock()
         self.dbs: dict[int, Database] = defaultdict(lambda: Database(self.lock))
+        # Optional versioned database mapping; None keeps the classic lazy `dbs` behavior.
+        self.catalog: DatabaseCatalog | None = None
         # Maps channel/pattern to a weak set of sockets
         self.script_cache: dict[bytes, bytes] = {}  # Maps SHA1 to the script source
         self.subscribers: dict[bytes, weakref.WeakSet[Any]] = defaultdict(weakref.WeakSet)
@@ -164,7 +170,25 @@ class FakeServer:
         # (scan state, cursor). See `_scan`.
         self.scan_cursors: OrderedDict[tuple[Any, int], tuple[list[Any], int]] = OrderedDict()
 
+        if catalog is not None:
+            self.attach_catalog(catalog)
+
     SCAN_CURSORS_LIMIT: ClassVar[int] = 1024
+
+    def attach_catalog(self, catalog: DatabaseCatalog) -> DatabaseCatalog:
+        """Attach a versioned database-mapping catalog and install its active mapping.
+
+        The catalog is the switching/observation point for this server; SELECT and command
+        dispatch keep using ``self.dbs``, which the catalog swaps on every version switch.
+        """
+        self.catalog = catalog
+        catalog.attach(self)
+        return catalog
+
+    @property
+    def catalog_version(self) -> Any:
+        """Label of the active catalog version, or None when no catalog is attached."""
+        return self.catalog.active_version if self.catalog is not None else None
 
     def info_server_fields(self) -> dict[str, Any]:
         """

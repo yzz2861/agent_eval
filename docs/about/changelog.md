@@ -12,6 +12,12 @@ toc_depth: 2
 ### 🚀 Features
 
 - feat: `INFO` command (server, clients, persistence, replication, cluster and keyspace sections) #654
+- feat(testing): add `DatabaseCatalog` — an optional, selectable and versioned database-mapping fixture for
+  integration tests with several cache configurations. A catalog swaps the index-to-`Database` mapping atomically
+  (a failure while creating the new version's empty databases keeps the old mapping), emits observation events for
+  switches, ordinary `SELECT` and the catalog version pinned by an open `MULTI` transaction, and replays that
+  transaction's `EXEC` against the database version adopted at `MULTI`; new connections after a switch resolve
+  the new mapping.
 
 ### 🐛 Bug Fixes
 

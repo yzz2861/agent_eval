@@ -54,6 +54,10 @@ class ConnectionCommandsMixin(CommandsMixinBase):
     def select(self, index: int) -> SimpleString:
         self._db = self._server.dbs[index]
         self._db_num = index
+        catalog = getattr(self._server, "catalog", None)
+        self._catalog_version = catalog.active_version if catalog is not None else None
+        if catalog is not None:
+            catalog.note_select(self, index)
         return OK
 
     @command(name="CLIENT SETINFO", fixed=(bytes, bytes), repeat=())

@@ -8,7 +8,19 @@ from ._clients import (
     FakeStrictRedis,
     TcpFakeServer,
 )
-from ._core import FakeServer
+from ._core import (
+    CATALOG_SELECT,
+    CATALOG_SWITCH_FAILED,
+    CATALOG_SWITCHED,
+    CATALOG_TRANSACTION_BOUND,
+    Catalog,
+    CatalogEvent,
+    CatalogEventRecorder,
+    CatalogObserver,
+    CatalogVersion,
+    DatabaseCatalog,
+    FakeServer,
+)
 from .aioredis import FakeConnection as FakeAsyncConnection
 
 __version__ = _typing.lib_version
@@ -20,6 +32,15 @@ __url__ = "https://github.com/cunla/fakeredis-py"
 __bugtrack_url__ = "https://github.com/cunla/fakeredis-py/issues"
 
 __all__ = [
+    "CATALOG_SELECT",
+    "CATALOG_SWITCH_FAILED",
+    "CATALOG_SWITCHED",
+    "CATALOG_TRANSACTION_BOUND",
+    "Catalog",
+    "CatalogEvent",
+    "CatalogEventRecorder",
+    "CatalogObserver",
+    "CatalogVersion",
     "FakeAsyncConnection",
     "FakeAsyncRedis",
     "FakeAsyncRedisConnection",
@@ -28,6 +49,7 @@ __all__ = [
     "FakeRedisConnection",
     "FakeServer",
     "FakeStrictRedis",
+    "DatabaseCatalog",
     "TcpFakeServer",
 ]
 

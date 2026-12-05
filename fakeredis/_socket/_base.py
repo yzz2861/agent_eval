@@ -12,7 +12,7 @@ import redis
 
 from fakeredis import _msgs as msgs
 from fakeredis._commands import SUPPORTED_COMMANDS, Signature
-from fakeredis._core import CommandItem, FakeServer
+from fakeredis._core import CommandItem, Database, FakeServer
 from fakeredis._helpers import QUEUED, NoResponse, SimpleError, SimpleString
 from fakeredis._socket._dragonfly import (
     DRAGONFLY_NO_SCRIPT_COMMANDS,
@@ -66,6 +66,14 @@ class BaseFakeSocket(NotificationsMixin):
         self._fileno = _get_next_file_no()
         self._db_num = db
         self._db = server.dbs[self._db_num]
+        # Catalog mapping version this socket's current Database was resolved from.
+        # None for a server without a DatabaseCatalog (classic single mapping).
+        self._catalog_version: Any = server.catalog.active_version if server.catalog is not None else None
+        # Database/version pinned by the open MULTI transaction; EXEC runs queued
+        # commands against the pinned Database so a mid-transaction catalog switch
+        # cannot move the transaction to the new mapping.
+        self._transaction_db: Database | None = None
+        self._transaction_catalog_version: Any = None
         self._client_class = client_class
         self.responses: queue.Queue[bytes] | None = queue.Queue()
         # Set whenever a response is queued or the socket closes, so FakeSelector can wait for one instead of polling.
@@ -104,6 +112,16 @@ class BaseFakeSocket(NotificationsMixin):
     @property
     def current_user(self) -> bytes:
         return self._client_info.user
+
+    @property
+    def catalog_version(self) -> Any:
+        """Catalog version the socket's current database binding belongs to."""
+        return self._catalog_version
+
+    @property
+    def transaction_catalog_version(self) -> Any:
+        """Catalog version adopted by the currently open MULTI transaction, if any."""
+        return self._transaction_catalog_version
 
     @property
     def version(self) -> VersionType:

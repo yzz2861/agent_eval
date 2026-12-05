@@ -24,6 +24,9 @@ class TransactionsCommandsMixin(CommandsMixinBase):
         # Set when executing the commands from EXEC
         self._in_transaction = False
         self._watch_notified = False
+        # Database/catalog version pinned by the open MULTI transaction.
+        self._transaction_db: Any = None
+        self._transaction_catalog_version: Any = None
 
     def _clear_watches(self) -> None:
         self._watch_notified = False
@@ -58,6 +61,21 @@ class TransactionsCommandsMixin(CommandsMixinBase):
         self._transaction = None
         self._transaction_paused = False
         self._transaction_failed = False
+        self._transaction_db = None
+        self._transaction_catalog_version = None
+
+    def _pin_transaction_catalog(self) -> None:
+        """Bind the open transaction to the database/catalog version active at MULTI."
+
+        EXEC replays queued commands against the pinned Database, so a catalog switch
+        made while the transaction stays open cannot redirect it to the new mapping.
+        The adopted catalog version is reported to the catalog observation point.
+        """
+        self._transaction_db = self._db
+        self._transaction_catalog_version = getattr(self, "_catalog_version", None)
+        catalog = getattr(self._server, "catalog", None)
+        if catalog is not None:
+            catalog.note_transaction_bound(self, self._transaction_catalog_version)
 
     # Transaction commands
     @command((), flags=[msgs.FLAG_NO_SCRIPT, msgs.FLAG_TRANSACTION])
@@ -107,21 +125,36 @@ class TransactionsCommandsMixin(CommandsMixinBase):
                 i += arity + 1
             raise self._exec_abort(err_msg)
         transaction = self._transaction or []
+        # Capture the MULTI-time pin before _forget_transaction clears it.
+        pinned_db = self._transaction_db
         self._forget_transaction()
         watch_notified = self._watch_notified
         self._clear_watches()
         if watch_notified:
             return None
-        result = []
-        for func, sig, args in transaction:
-            try:
-                self._in_transaction = True
-                ans = self._run_command(func, sig, args, False)
-            except SimpleError as exc:
-                ans = exc
-            finally:
-                self._in_transaction = False
-            result.append(ans)
+
+        return self._replay_transaction(transaction, pinned_db)
+
+    def _replay_transaction(self, transaction: list[Any], pinned_db: Any) -> list[Any]:
+        """Replay queued commands against the database pinned when MULTI started."""
+        result: list[Any] = []
+        previous_db = self._db
+        previous_catalog_version = getattr(self, "_catalog_version", None)
+        if pinned_db is not None:
+            self._db = pinned_db
+        try:
+            for func, sig, args in transaction:
+                try:
+                    self._in_transaction = True
+                    ans = self._run_command(func, sig, args, False)
+                except SimpleError as exc:
+                    ans = exc
+                finally:
+                    self._in_transaction = False
+                result.append(ans)
+        finally:
+            self._db = previous_db
+            self._catalog_version = previous_catalog_version
         return result
 
     @command((), flags=[msgs.FLAG_NO_SCRIPT, msgs.FLAG_TRANSACTION])
@@ -134,6 +167,7 @@ class TransactionsCommandsMixin(CommandsMixinBase):
         else:
             self._transaction = []
         self._transaction_failed = False
+        self._pin_transaction_catalog()
         return OK
 
     @command((), flags=msgs.FLAG_NO_SCRIPT)
