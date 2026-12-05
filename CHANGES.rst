@@ -3,6 +3,25 @@ Version 3.2.0
 
 Unreleased
 
+-   The session interface gains explicit prepare/confirm/abort callbacks for
+    two-phase session commits.
+    :meth:`~flask.sessions.SessionInterface.prepare_session` runs at the
+    existing `save_session` timing after response postprocessing and its
+    default implementation calls `save_session`, so existing
+    `SessionInterface` subclasses keep working at the same timing. New
+    server-side backends can stage the write in `prepare_session`; Flask
+    calls :meth:`~flask.sessions.SessionInterface.confirm_session` once the
+    first body chunk is produced successfully (or an empty stream is
+    exhausted), and
+    :meth:`~flask.sessions.SessionInterface.abort_session` to reclaim the
+    prepared state when the response fails. The new
+    :class:`~flask.sessions.SessionCallbackPhase` distinguishes failures
+    before response finalization (`finalize`) from failures while streaming
+    (`stream`) and early iterator close (`close`), and reports whether
+    confirmation had already run. This lets a session-backed preview plugin
+    acknowledge a read/write only after the preview stream starts and roll
+    the pending state back when the first chunk rendering fails.
+
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

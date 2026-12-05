@@ -42,7 +42,9 @@ from .helpers import get_load_dotenv
 from .helpers import send_from_directory
 from .sansio.app import App
 from .sessions import SecureCookieSessionInterface
+from .sessions import SessionCallbackPhase
 from .sessions import SessionInterface
+from .sessions import SessionRequestLifecycle
 from .signals import appcontext_tearing_down
 from .signals import got_request_exception
 from .signals import request_finished
@@ -1463,8 +1465,10 @@ class Flask(App):
                 for func in reversed(self.after_request_funcs[name]):
                     response = self.ensure_sync(func)(response)
 
-        if not self.session_interface.is_null_session(ctx._get_session()):
-            self.session_interface.save_session(self, ctx._get_session(), response)
+        session = ctx._get_session()
+
+        if not self.session_interface.is_null_session(session):
+            self.session_interface.prepare_session(self, session, response)
 
         return response
 
@@ -1652,9 +1656,11 @@ class Flask(App):
         """
         ctx = self.request_context(environ)
         error: BaseException | None = None
+        lifecycle = SessionRequestLifecycle(self)
         try:
             try:
                 ctx.push()
+                lifecycle.session = ctx._session
                 response = self.full_dispatch_request(ctx)
             except Exception as e:
                 error = e
@@ -1662,7 +1668,19 @@ class Flask(App):
             except:
                 error = sys.exc_info()[1]
                 raise
-            return response(environ, start_response)
+
+            lifecycle.bind(ctx._session, response)
+
+            try:
+                app_iter = response(environ, start_response)
+            except BaseException as e:
+                lifecycle.abort(e, phase=SessionCallbackPhase.FINALIZE)
+                raise
+
+            return lifecycle.wrap_iterable(app_iter)
+        except BaseException as e:
+            lifecycle.abort(e, phase=SessionCallbackPhase.FINALIZE)
+            raise
         finally:
             if "werkzeug.debug.preserve_context" in environ:
                 environ["werkzeug.debug.preserve_context"](ctx)

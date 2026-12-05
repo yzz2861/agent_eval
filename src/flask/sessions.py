@@ -6,6 +6,7 @@ import typing as t
 from collections.abc import MutableMapping
 from datetime import datetime
 from datetime import UTC
+from enum import StrEnum
 
 from itsdangerous import BadSignature
 from itsdangerous import URLSafeTimedSerializer
@@ -19,6 +20,35 @@ if t.TYPE_CHECKING:  # pragma: no cover
     from .app import Flask
     from .wrappers import Request
     from .wrappers import Response
+
+
+class SessionCallbackPhase(StrEnum):
+    """Where in the request/response lifecycle a session callback runs.
+
+    Backends that defer their write until the response is streaming use this
+    to tell whether a failure happened before the response was finalized or
+    after the body had started.
+
+    .. versionadded:: 3.2
+    """
+
+    FINALIZE = "finalize"
+    """The response was not delivered. The failure occurred while dispatching
+    the request, finalizing the response (including prepare_session), or
+    calling the WSGI start_response callback. State staged by
+    prepare_session is still pending and must be reclaimed.
+    """
+
+    STREAM = "stream"
+    """The response had started and its body iterator was advanced when the
+    failure occurred, for example while rendering the first chunk of a
+    streaming response.
+    """
+
+    CLOSE = "close"
+    """The WSGI response iterator was closed before it was exhausted, for
+    example because the client disconnected.
+    """
 
 
 class SessionMixin(MutableMapping[str, t.Any]):
@@ -269,6 +299,90 @@ class SessionInterface:
         """
         raise NotImplementedError()
 
+    def prepare_session(
+        self, app: Flask, session: SessionMixin, response: Response
+    ) -> None:
+        """Prepare the session for the response that is about to be sent.
+
+        This runs at the same point in the lifecycle as save_session did
+        historically: after all after_request functions have run and before
+        the response is returned to the WSGI server. It may set the session
+        cookie or other headers on response.
+
+        The default implementation delegates to save_session, so existing
+        session interfaces that only implement open_session and
+        save_session keep writing the session at the existing timing without
+        changes.
+
+        A server-side backend that wants to acknowledge a read or write only
+        after a streaming response has started can override this to stage the
+        change instead of committing it, for example by storing a pending
+        record or reserving a lease. Flask then calls confirm_session once
+        the first body chunk is produced successfully, or once an empty
+        stream finishes, and calls abort_session if the response fails
+        before that point.
+
+        When this method is overridden, Flask no longer calls save_session
+        for the request. Call self.save_session(app, session, response) from
+        the override, or call super().prepare_session(...), to retain the
+        legacy single-phase write.
+
+        .. versionadded:: 3.2
+        """
+        self.save_session(app, session, response)
+
+    def confirm_session(
+        self, app: Flask, session: SessionMixin, response: Response
+    ) -> None:
+        """Confirm a session that was staged with prepare_session.
+
+        Called exactly once per request, after the response body has started
+        successfully: after the first chunk was produced without an error,
+        or after an empty response iterator was exhausted. This is where a
+        deferred server-side write can be committed or a prepared lease
+        acknowledged.
+
+        The request context has usually been popped by the time this runs
+        because the WSGI server iterates the body after wsgi_app returns.
+        Use the app, session and response arguments rather than the session
+        or current_app proxies.
+
+        The default implementation does nothing, preserving the behavior of
+        interfaces that use the legacy save_session timing.
+
+        .. versionadded:: 3.2
+        """
+
+    def abort_session(
+        self,
+        app: Flask,
+        session: SessionMixin,
+        response: Response | None,
+        exc: BaseException | None,
+        *,
+        phase: SessionCallbackPhase,
+        confirmed: bool,
+    ) -> None:
+        """Reclaim a session staged with prepare_session after the response
+        could not be confirmed.
+
+        phase indicates where the failure happened and is one of the
+        SessionCallbackPhase values. exc is the exception that caused the
+        failure, or None for an early close.
+
+        confirmed is True when confirm_session already ran, meaning the
+        first chunk had been produced; the backend may then need to
+        compensate an already committed change. When it is False, the state
+        staged by prepare_session is still pending and should be discarded
+        or released.
+
+        The default implementation does nothing, so legacy interfaces are
+        unaffected. Exceptions raised by this callback are logged by Flask
+        and do not replace the original response error.
+
+        .. versionadded:: 3.2
+        """
+
 
 session_json_serializer = TaggedJSONSerializer()
 
@@ -279,6 +393,123 @@ def _lazy_sha1(string: bytes = b"") -> t.Any:
     developer can configure something else.
     """
     return hashlib.sha1(string)
+
+
+class SessionRequestLifecycle:
+    """Drive the prepare/confirm/abort callbacks for one WSGI request.
+
+    Internal plumbing used by Flask.wsgi_app. The finalized response is bound
+    after dispatch, and the WSGI iterator is wrapped so confirmation runs
+    after the first successful chunk, or after successful exhaustion of an
+    empty stream. Iteration failures and early closes report
+    abort_session with the matching phase; failures before the iterator is
+    returned are reported with SessionCallbackPhase.FINALIZE.
+    """
+
+    def __init__(self, app: Flask) -> None:
+        self.app = app
+        self.interface = app.session_interface
+        self.session: SessionMixin | None = None
+        self.response: Response | None = None
+        self.confirmed = False
+        self._aborted = False
+
+    def bind(self, session: SessionMixin, response: Response) -> None:
+        """Bind the session and finalized response for terminal callbacks."""
+        self.session = session
+        self.response = response
+
+    def confirm(self) -> None:
+        """Run SessionInterface.confirm_session once."""
+        if (
+            self.confirmed
+            or self.session is None
+            or self.response is None
+            or self.interface.is_null_session(self.session)
+        ):
+            return
+
+        self.interface.confirm_session(self.app, self.session, self.response)
+        self.confirmed = True
+
+    def abort(
+        self,
+        exc: BaseException | None,
+        *,
+        phase: SessionCallbackPhase,
+    ) -> None:
+        """Run SessionInterface.abort_session at most once."""
+        if self._aborted:
+            return
+
+        self._aborted = True
+
+        if self.session is None or self.interface.is_null_session(self.session):
+            return
+
+        try:
+            self.interface.abort_session(
+                self.app,
+                self.session,
+                self.response,
+                exc,
+                phase=phase,
+                confirmed=self.confirmed,
+            )
+        except Exception:
+            self.app.logger.exception(
+                "The session interface abort callback raised an error"
+            )
+
+    def wrap_iterable(self, app_iter: c.Iterable[bytes]) -> c.Iterable[bytes]:
+        """Wrap a WSGI body iterator with the session lifecycle callbacks."""
+        if self.session is None or self.interface.is_null_session(self.session):
+            # The session could not be opened (for example a failing
+            # open_session during error handling); there is no prepared
+            # state to settle, so preserve the original iterator.
+            return app_iter
+        return self._iterate(app_iter)
+
+    def _confirm_or_abort(self) -> None:
+        try:
+            self.confirm()
+        except BaseException as exc:
+            self.abort(exc, phase=SessionCallbackPhase.STREAM)
+            raise
+
+    def _iterate(self, app_iter: c.Iterable[bytes]) -> t.Iterator[bytes]:
+        try:
+            iterator = iter(app_iter)
+        except BaseException as exc:  # pragma: no cover - defensive
+            self.abort(exc, phase=SessionCallbackPhase.STREAM)
+            raise
+
+        try:
+            while True:
+                try:
+                    chunk = next(iterator)
+                except StopIteration:
+                    if not self.confirmed:
+                        # An empty stream started and finished successfully.
+                        self._confirm_or_abort()
+                    return
+                except BaseException as exc:
+                    self.abort(exc, phase=SessionCallbackPhase.STREAM)
+                    raise
+
+                if not self.confirmed:
+                    # The first chunk rendered successfully: the stream is
+                    # up, so the prepared session may be acknowledged.
+                    self._confirm_or_abort()
+
+                yield chunk
+        except GeneratorExit:
+            self.abort(None, phase=SessionCallbackPhase.CLOSE)
+            raise
+        finally:
+            close = getattr(iterator, "close", None)
+            if callable(close):
+                close()
 
 
 class SecureCookieSessionInterface(SessionInterface):

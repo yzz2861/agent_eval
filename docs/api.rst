@@ -102,6 +102,9 @@ implementation that Flask is using.
 .. autoclass:: SessionInterface
    :members:
 
+.. autoclass:: SessionCallbackPhase
+   :members:
+
 .. autoclass:: SecureCookieSessionInterface
    :members:
 

@@ -1,0 +1,287 @@
+{
+  "wsgi_section": {
+    "rows": [
+      {
+        "key": "normal_redirect",
+        "label": "普通重定向",
+        "path": "/go-redirect",
+        "status": "302 FOUND",
+        "set_cookie": [
+          "preview_session=056b1c19f14a486fb0bc6d4a78bf9f22; Expires=Sun, 06 Dec 2026 00:34:38 GMT; Max-Age=3600; HttpOnly; Path=/; SameSite=Lax"
+        ],
+        "location": "/landing",
+        "state_header": "prepared",
+        "body_len": 203,
+        "body_preview": "<!doctype html>\n<html lang=en>\n<title>Redirecting...</title>\n<h1>Redirecting...</h1>\n<p>You should be redirected automatically to the target URL: <a href=\"/land",
+        "iteration_error": null,
+        "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+        "backend_record": {
+          "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+          "state": "committed",
+          "doc_id": "doc-redirect-001",
+          "scenario": "redirect",
+          "version": 1,
+          "read_count": 0,
+          "prepared_at": 1796513678.593905,
+          "committed_at": 1796513678.5940459
+        },
+        "primary_events": [
+          {
+            "seq": 1,
+            "kind": "prepare",
+            "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+            "at": 1796513678.593905,
+            "doc_id": "doc-redirect-001",
+            "scenario": "redirect",
+            "version": 1
+          },
+          {
+            "seq": 2,
+            "kind": "confirm",
+            "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+            "at": 1796513678.5940459,
+            "doc_id": "doc-redirect-001"
+          }
+        ]
+      },
+      {
+        "key": "empty_stream",
+        "label": "空流",
+        "path": "/empty-stream",
+        "status": "200 OK",
+        "set_cookie": [
+          "preview_session=6c3363bc31474aaabec51f71d6b17491; Expires=Sun, 06 Dec 2026 00:34:38 GMT; Max-Age=3600; HttpOnly; Path=/; SameSite=Lax"
+        ],
+        "location": null,
+        "state_header": "prepared",
+        "body_len": 0,
+        "body_preview": "",
+        "iteration_error": null,
+        "sid": "6c3363bc31474aaabec51f71d6b17491",
+        "backend_record": {
+          "sid": "6c3363bc31474aaabec51f71d6b17491",
+          "state": "committed",
+          "doc_id": "doc-empty-002",
+          "scenario": "empty",
+          "version": 1,
+          "read_count": 0,
+          "prepared_at": 1796513678.594232,
+          "committed_at": 1796513678.594253
+        },
+        "primary_events": [
+          {
+            "seq": 5,
+            "kind": "prepare",
+            "sid": "6c3363bc31474aaabec51f71d6b17491",
+            "at": 1796513678.594232,
+            "doc_id": "doc-empty-002",
+            "scenario": "empty",
+            "version": 1
+          },
+          {
+            "seq": 6,
+            "kind": "confirm",
+            "sid": "6c3363bc31474aaabec51f71d6b17491",
+            "at": 1796513678.594253,
+            "doc_id": "doc-empty-002"
+          }
+        ]
+      },
+      {
+        "key": "first_chunk_failure",
+        "label": "首块失败",
+        "path": "/first-chunk-fail",
+        "status": "200 OK",
+        "set_cookie": [
+          "preview_session=0176c6444dd9476f8f8ae8e80271035c; Expires=Sun, 06 Dec 2026 00:34:38 GMT; Max-Age=3600; HttpOnly; Path=/; SameSite=Lax"
+        ],
+        "location": null,
+        "state_header": "prepared",
+        "body_len": 0,
+        "body_preview": "",
+        "iteration_error": "PreviewRenderError: preview document first chunk render failed",
+        "sid": "0176c6444dd9476f8f8ae8e80271035c",
+        "backend_record": {
+          "sid": "0176c6444dd9476f8f8ae8e80271035c",
+          "state": "rolled_back",
+          "doc_id": "doc-fail-003",
+          "scenario": "first-chunk-fail",
+          "version": 1,
+          "read_count": 0,
+          "prepared_at": 1796513678.5942981,
+          "last_phase": "stream",
+          "confirmed": false,
+          "error": "PreviewRenderError('preview document first chunk render failed')"
+        },
+        "primary_events": [
+          {
+            "seq": 7,
+            "kind": "prepare",
+            "sid": "0176c6444dd9476f8f8ae8e80271035c",
+            "at": 1796513678.5942981,
+            "doc_id": "doc-fail-003",
+            "scenario": "first-chunk-fail",
+            "version": 1
+          },
+          {
+            "seq": 8,
+            "kind": "abort",
+            "sid": "0176c6444dd9476f8f8ae8e80271035c",
+            "at": 1796513678.594321,
+            "phase": "stream",
+            "confirmed": false,
+            "error": "PreviewRenderError('preview document first chunk render failed')"
+          }
+        ]
+      }
+    ],
+    "landing": {
+      "request": "GET /landing with Cookie preview_session=056b1c19f14a486fb0bc6d4a78bf9f22",
+      "status": "200 OK",
+      "body": "{\"backend_state\":\"committed\",\"doc_id\":\"doc-redirect-001\",\"landing\":true,\"read_count\":1,\"sid\":\"056b1c19f14a486fb0bc6d4a78bf9f22\"}\n",
+      "error": null
+    },
+    "store": {
+      "records": {
+        "056b1c19f14a486fb0bc6d4a78bf9f22": {
+          "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+          "state": "committed",
+          "doc_id": "doc-redirect-001",
+          "scenario": "redirect",
+          "version": 2,
+          "read_count": 0,
+          "prepared_at": 1796513678.594145,
+          "committed_at": 1796513678.594174
+        },
+        "6c3363bc31474aaabec51f71d6b17491": {
+          "sid": "6c3363bc31474aaabec51f71d6b17491",
+          "state": "committed",
+          "doc_id": "doc-empty-002",
+          "scenario": "empty",
+          "version": 1,
+          "read_count": 0,
+          "prepared_at": 1796513678.594232,
+          "committed_at": 1796513678.594253
+        },
+        "0176c6444dd9476f8f8ae8e80271035c": {
+          "sid": "0176c6444dd9476f8f8ae8e80271035c",
+          "state": "rolled_back",
+          "doc_id": "doc-fail-003",
+          "scenario": "first-chunk-fail",
+          "version": 1,
+          "read_count": 0,
+          "prepared_at": 1796513678.5942981,
+          "last_phase": "stream",
+          "confirmed": false,
+          "error": "PreviewRenderError('preview document first chunk render failed')"
+        }
+      },
+      "events": [
+        {
+          "seq": 1,
+          "kind": "prepare",
+          "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+          "at": 1796513678.593905,
+          "doc_id": "doc-redirect-001",
+          "scenario": "redirect",
+          "version": 1
+        },
+        {
+          "seq": 2,
+          "kind": "confirm",
+          "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+          "at": 1796513678.5940459,
+          "doc_id": "doc-redirect-001"
+        },
+        {
+          "seq": 3,
+          "kind": "prepare",
+          "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+          "at": 1796513678.594146,
+          "doc_id": "doc-redirect-001",
+          "scenario": "redirect",
+          "version": 2
+        },
+        {
+          "seq": 4,
+          "kind": "confirm",
+          "sid": "056b1c19f14a486fb0bc6d4a78bf9f22",
+          "at": 1796513678.5941749,
+          "doc_id": "doc-redirect-001"
+        },
+        {
+          "seq": 5,
+          "kind": "prepare",
+          "sid": "6c3363bc31474aaabec51f71d6b17491",
+          "at": 1796513678.594232,
+          "doc_id": "doc-empty-002",
+          "scenario": "empty",
+          "version": 1
+        },
+        {
+          "seq": 6,
+          "kind": "confirm",
+          "sid": "6c3363bc31474aaabec51f71d6b17491",
+          "at": 1796513678.594253,
+          "doc_id": "doc-empty-002"
+        },
+        {
+          "seq": 7,
+          "kind": "prepare",
+          "sid": "0176c6444dd9476f8f8ae8e80271035c",
+          "at": 1796513678.5942981,
+          "doc_id": "doc-fail-003",
+          "scenario": "first-chunk-fail",
+          "version": 1
+        },
+        {
+          "seq": 8,
+          "kind": "abort",
+          "sid": "0176c6444dd9476f8f8ae8e80271035c",
+          "at": 1796513678.594321,
+          "phase": "stream",
+          "confirmed": false,
+          "error": "PreviewRenderError('preview document first chunk render failed')"
+        }
+      ]
+    },
+    "checks": [
+      [
+        "普通重定向：3xx 且浏览器收到 Set-Cookie 会话指令",
+        true
+      ],
+      [
+        "普通重定向：流成功起流后后端状态为 committed",
+        true
+      ],
+      [
+        "空流：200、空响应体且带 Set-Cookie",
+        true
+      ],
+      [
+        "空流：空流正常结束后后端状态为 committed",
+        true
+      ],
+      [
+        "首块失败：迭代期抛出渲染错误",
+        true
+      ],
+      [
+        "首块失败：响应定稿时的 Set-Cookie 已交给 start_response",
+        true
+      ],
+      [
+        "首块失败：准备态被准确回收为 rolled_back",
+        true
+      ],
+      [
+        "首块失败：abort 阶段标记为 stream 且 confirmed=False",
+        true
+      ]
+    ]
+  },
+  "http_section": {
+    "rows": [],
+    "transport_error": "SystemExit: 1"
+  }
+}
