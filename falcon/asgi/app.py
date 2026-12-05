@@ -793,23 +793,31 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
             # TODO(kgriffs): Do we need to do anything special to handle when
             #   a connection is closed?
-            async for event in sse_emitter:
-                if not event:
-                    event = SSEvent()
+            sse_error: Exception | None = None
+            try:
+                async for event in sse_emitter:
+                    if not event:
+                        event = SSEvent()
 
-                # NOTE(kgriffs): According to the ASGI spec, once the client
-                #   disconnects, send() acts as a no-op. We have to check
-                #   the connection state using watch_disconnect() above.
-                await send(
-                    {
-                        'type': EventType.HTTP_RESPONSE_BODY,
-                        'body': event.serialize(sse_handler),
-                        'more_body': True,
-                    }
-                )
+                    # NOTE(kgriffs): According to the ASGI spec, once the client
+                    #   disconnects, send() acts as a no-op. We have to check
+                    #   the connection state using watch_disconnect() above.
+                    await send(
+                        {
+                            'type': EventType.HTTP_RESPONSE_BODY,
+                            'body': event.serialize(sse_handler),
+                            'more_body': True,
+                        }
+                    )
 
-                if watcher.done():  # pragma: no py39,py310 cover
-                    break
+                    if watcher.done():  # pragma: no py39,py310 cover
+                        break
+            except Exception as ex:
+                # NOTE: The response has already started, so the error can no
+                #   longer be rendered into it; the error is routed to the
+                #   app's error handlers below, after the disconnect watcher
+                #   has been cleaned up.
+                sse_error = ex
 
             # TODO(vytas): Remove these py314 pragmas here and in reader.py if
             #   https://github.com/nedbat/coveragepy/issues/1999 gets resolved
@@ -819,6 +827,10 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 await watcher
             except asyncio.CancelledError:
                 pass
+
+            if sse_error is not None:
+                if not await self._handle_exception(req, resp, sse_error, params):
+                    raise sse_error
 
             await send({'type': EventType.HTTP_RESPONSE_BODY})
             return
@@ -838,72 +850,19 @@ class App(falcon.app.App[_ReqT, _RespT]):
         )
 
         if stream:
-            # Detect whether this is one of the following:
-            #
-            #   (a) async file-like object (e.g., aiofiles)
-            #   (b) async generator
-            #   (c) async iterator
-            #
-
-            if hasattr(stream, 'read'):
-                try:
-                    while True:
-                        data = await stream.read(self._STREAM_BLOCK_SIZE)
-                        if data == b'':
-                            break
-                        else:
-                            await send(
-                                {
-                                    'type': EventType.HTTP_RESPONSE_BODY,
-                                    # NOTE(kgriffs): Handle the case in which
-                                    #   data is None
-                                    'body': data or b'',
-                                    'more_body': True,
-                                }
-                            )
-                finally:
-                    if hasattr(stream, 'close'):
-                        await stream.close()
-            else:
-                # NOTE(kgriffs): Works for both async generators and iterators
-                try:
-                    async for data in stream:
-                        # NOTE(kgriffs): We can not rely on StopIteration
-                        #   because of Pep 479 that is implemented starting
-                        #   with Python 3.7. AFAICT this is only an issue
-                        #   when using an async iterator instead of an async
-                        #   generator.
-                        if data is None:
-                            break
-
-                        await send(
-                            {
-                                'type': EventType.HTTP_RESPONSE_BODY,
-                                'body': data,
-                                'more_body': True,
-                            }
-                        )
-                except TypeError as ex:
-                    if isasyncgenfunction(stream):
-                        raise TypeError(
-                            'The object assigned to Response.stream appears to '
-                            'be an async generator function. A generator '
-                            'object is expected instead. This can be obtained '
-                            'simply by calling the generator function, e.g.: '
-                            'resp.stream = some_asyncgen_function()'
-                        )
-
-                    raise TypeError(
-                        'Response.stream must be a generator or implement an '
-                        '__aiter__ method. Error raised while iterating over '
-                        'Response.stream: ' + str(ex)
-                    )
-                finally:
-                    # NOTE(vytas): This could be DRYed with the above identical
-                    #   twoliner in a one large block, but OTOH we would be
-                    #   unable to reuse the current try.. except.
-                    if hasattr(stream, 'close'):  # pragma: no py314 cover
-                        await stream.close()
+            try:
+                await self._send_stream(stream, send)
+            except Exception as ex:
+                # NOTE: The status line and headers have already been sent,
+                #   so the error handler can no longer render an error
+                #   response; it is only given the opportunity to take over
+                #   the error (e.g., to log it or record metrics), and the
+                #   body is then truncated rather than attempting to emit a
+                #   second status line. If no handler takes over the error,
+                #   it is reraised so that the server can deal with it as
+                #   before.
+                if not await self._handle_exception(req, resp, ex, params):
+                    raise
 
         await send(_EVT_RESP_EOF)
 
@@ -911,6 +870,74 @@ class App(falcon.app.App[_ReqT, _RespT]):
         #   off a function call since this is a hot/critical code path.
         if resp._registered_callbacks:
             self._schedule_callbacks(resp)
+
+    async def _send_stream(self, stream: Any, send: AsgiSend) -> None:
+        # Detect whether this is one of the following:
+        #
+        #   (a) async file-like object (e.g., aiofiles)
+        #   (b) async generator
+        #   (c) async iterator
+        #
+
+        if hasattr(stream, 'read'):
+            try:
+                while True:
+                    data = await stream.read(self._STREAM_BLOCK_SIZE)
+                    if data == b'':
+                        break
+                    else:
+                        await send(
+                            {
+                                'type': EventType.HTTP_RESPONSE_BODY,
+                                # NOTE(kgriffs): Handle the case in which
+                                #   data is None
+                                'body': data or b'',
+                                'more_body': True,
+                            }
+                        )
+            finally:
+                if hasattr(stream, 'close'):
+                    await stream.close()
+        else:
+            # NOTE(kgriffs): Works for both async generators and iterators
+            try:
+                async for data in stream:
+                    # NOTE(kgriffs): We can not rely on StopIteration
+                    #   because of Pep 479 that is implemented starting
+                    #   with Python 3.7. AFAICT this is only an issue
+                    #   when using an async iterator instead of an async
+                    #   generator.
+                    if data is None:
+                        break
+
+                    await send(
+                        {
+                            'type': EventType.HTTP_RESPONSE_BODY,
+                            'body': data,
+                            'more_body': True,
+                        }
+                    )
+            except TypeError as ex:
+                if isasyncgenfunction(stream):
+                    raise TypeError(
+                        'The object assigned to Response.stream appears to '
+                        'be an async generator function. A generator '
+                        'object is expected instead. This can be obtained '
+                        'simply by calling the generator function, e.g.: '
+                        'resp.stream = some_asyncgen_function()'
+                    )
+
+                raise TypeError(
+                    'Response.stream must be a generator or implement an '
+                    '__aiter__ method. Error raised while iterating over '
+                    'Response.stream: ' + str(ex)
+                )
+            finally:
+                # NOTE(vytas): This could be DRYed with the above identical
+                #   twoliner in a one large block, but OTOH we would be
+                #   unable to reuse the current try.. except.
+                if hasattr(stream, 'close'):  # pragma: no py314 cover
+                    await stream.close()
 
     def add_middleware(
         self,
@@ -982,6 +1009,14 @@ class App(falcon.app.App[_ReqT, _RespT]):
         :class:`~.HTTPStatus` to communicate information about the issue to
         the client.  Alternatively, a handler may modify `resp`
         directly.
+
+        Error handlers are also invoked for exceptions raised while
+        streaming the response body (e.g., when iterating over
+        :attr:`~falcon.Response.stream` or :attr:`~falcon.Response.sse`).
+        In that case, however, the status line and headers have already been
+        sent, so the handler can no longer modify the response; it is only
+        given the opportunity to take over the error (e.g., to log it or
+        record metrics) before the body is truncated.
 
         An error handler "matches" a raised exception if the exception is an
         instance of the corresponding exception type. If more than one error

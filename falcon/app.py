@@ -504,8 +504,10 @@ class App(Generic[_ReqT, _RespT]):
         body: Iterable[bytes]
         length: int | None
 
+        wsgi_file_wrapper = env.get('wsgi.file_wrapper')
+
         try:
-            body, length = self._get_body(resp, env.get('wsgi.file_wrapper'))
+            body, length = self._get_body(resp, wsgi_file_wrapper)
         except Exception as ex:
             if not self._handle_exception(req, resp, ex, params):
                 raise
@@ -515,6 +517,17 @@ class App(Generic[_ReqT, _RespT]):
             body = []
             length = 0
             req_succeeded = False
+
+        stream = resp.stream
+        if stream is not None and (
+            wsgi_file_wrapper is None or not hasattr(stream, 'read')
+        ):
+            # NOTE: Route errors raised while streaming the response body to
+            #   the app's error handlers. When the server provides
+            #   wsgi.file_wrapper for a file-like stream, iteration is
+            #   managed by the server itself (e.g., in order to take
+            #   advantage of sendfile), so it is excluded here.
+            body = self._wrap_stream_error_handling(body, req, resp, params)
 
         try:
             resp_status: str = code_to_http_status(resp.status)
@@ -934,6 +947,14 @@ class App(Generic[_ReqT, _RespT]):
         the client.  Alternatively, a handler may modify `resp`
         directly.
 
+        Error handlers are also invoked for exceptions raised while
+        streaming the response body (e.g., when iterating over
+        :attr:`~falcon.Response.stream`). In that case, however, the status
+        line and headers have already been sent, so the handler can no
+        longer modify the response; it is only given the opportunity to
+        take over the error (e.g., to log it or record metrics) before the
+        body is truncated.
+
         An error handler "matches" a raised exception if the exception is an
         instance of the corresponding exception type. If more than one error
         handler matches the raised exception, the framework will choose the
@@ -1065,7 +1086,8 @@ class App(Generic[_ReqT, _RespT]):
 
         * An exception is raised while routing, processing the request, or
           rendering the response body (for instance, while serializing
-          :attr:`~falcon.Response.media`).
+          :attr:`~falcon.Response.media` or iterating over
+          :attr:`~falcon.Response.stream`).
           If an error handler opts to reraise the same exception object, in
           order to handle it outside of the Falcon app, the exception is
           reported as unhandled once.
@@ -1086,11 +1108,13 @@ class App(Generic[_ReqT, _RespT]):
             Since reports are emitted per exception rather than per request,
             a single request may yield more than one report.
 
-        At the time of writing, exceptions raised while streaming the response
-        body (e.g., when iterating over :attr:`~falcon.Response.stream`) are
-        not reported. It will be possible to capture these errors in the native
-        OpenTelemetry integration, which is anticipated to land in
-        `Falcon 4.5 <https://github.com/falconry/falcon/milestone/48>`__.
+        Exceptions raised while streaming the response body (e.g., when
+        iterating over :attr:`~falcon.Response.stream`) are routed to the
+        app's error handlers, and reported as usual. Since the status line
+        and headers have already been sent at that point, the handler can no
+        longer render an error response; it is only given the opportunity to
+        take over the error (e.g., to log it or record metrics) before the
+        body is truncated.
 
         Only a single reporter can be set; calling this method again replaces
         the previous one. For example::
@@ -1436,6 +1460,44 @@ class App(Generic[_ReqT, _RespT]):
         #   But it will be reachable in the future if/when we add default 500
         #   response for edge cases. We also want to keep it to avoid surprises.
         return False  # pragma: nocover
+
+    def _wrap_stream_error_handling(
+        self,
+        body: Iterable[bytes],
+        req: _ReqT,
+        resp: _RespT,
+        params: dict[str, Any],
+    ) -> Iterable[bytes]:
+        """Wrap a streaming body to route iteration errors to error handlers.
+
+        Args:
+            body: The iterable produced by :meth:`_get_body` for a streaming
+                response.
+            req: Current request object to pass to the error handler.
+            resp: Current response object to pass to the error handler.
+            params: Responder params to pass to the error handler.
+
+        Returns:
+            iterable: A generator yielding the chunks from `body`. Any
+            exception raised while iterating `body` is passed to the app's
+            error handlers (see :meth:`~.add_error_handler`).
+        """
+        try:
+            yield from body
+        except Exception as ex:
+            # NOTE: The status line and headers have already been sent, so
+            #   the error handler can no longer render an error response;
+            #   it is only given the opportunity to take over the error
+            #   (e.g., to log it or record metrics), and the body is then
+            #   truncated rather than attempting to emit a second status
+            #   line. If no handler takes over the error, it is reraised so
+            #   that the server can deal with it as before.
+            if not self._handle_exception(req, resp, ex, params):
+                raise
+        finally:
+            close = getattr(body, 'close', None)
+            if close is not None:
+                close()
 
     # PERF(kgriffs): Moved from api_helpers since it is slightly faster
     # to call using self, and this function is called for most

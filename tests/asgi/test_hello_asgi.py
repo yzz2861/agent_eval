@@ -279,15 +279,37 @@ class TestHelloWorld:
         resource = HelloResource('stream, stream_len, stream_genfunc')
         client.app.add_route('/filelike', resource)
 
-        with pytest.raises(TypeError):
-            client.simulate_get('/filelike')
+        errors = []
+
+        def capture_error(req, resp, ex, params):
+            errors.append(ex)
+
+        client.app.add_error_handler(TypeError, capture_error)
+
+        result = client.simulate_get('/filelike')
+
+        assert result.status_code == 200
+        assert not result.content
+        assert len(errors) == 1
+        assert 'appears to be an async generator function' in str(errors[0])
 
     def test_nongenfunc_error(self, client):
         resource = HelloResource('stream, stream_len, stream_nongenfunc')
         client.app.add_route('/filelike', resource)
 
-        with pytest.raises(TypeError):
-            client.simulate_get('/filelike')
+        errors = []
+
+        def capture_error(req, resp, ex, params):
+            errors.append(ex)
+
+        client.app.add_error_handler(TypeError, capture_error)
+
+        result = client.simulate_get('/filelike')
+
+        assert result.status_code == 200
+        assert not result.content
+        assert len(errors) == 1
+        assert 'must be a generator or implement an' in str(errors[0])
 
     @pytest.mark.parametrize(
         'stream_factory,assert_closed',
@@ -341,29 +363,27 @@ class TestHelloWorld:
         assert len(result.content) == expected_len
 
     @pytest.mark.parametrize(
-        'value,divisor,text,error',
+        'value,divisor,text',
         [
-            (10, 3, '3\n3\n3\n1\n', None),
-            (10, 7, '7\n3\n', None),
-            (10, 17, '10\n', None),
-            (20, 0, '', ZeroDivisionError),
+            (10, 3, '3\n3\n3\n1\n'),
+            (10, 7, '7\n3\n'),
+            (10, 17, '10\n'),
+            # NOTE: A stream that raises while iterating is truncated, since
+            #   the error is routed to the app's error handlers, and the
+            #   default handler takes over (the response has already started,
+            #   so a second status line can not be sent).
+            (20, 0, ''),
         ],
     )
-    def test_closing_stream(self, client, value, divisor, text, error):
+    def test_closing_stream(self, client, value, divisor, text):
         resource = ClosingStreamResource()
         client.app.add_route('/stream', resource)
 
-        if error:
-            with pytest.raises(error):
-                client.simulate_get(
-                    '/stream', params={'value': value, 'divisor': divisor}
-                )
-        else:
-            result = client.simulate_get(
-                '/stream', params={'value': value, 'divisor': divisor}
-            )
-            assert result.status_code == 200
-            assert result.text == text
+        result = client.simulate_get(
+            '/stream', params={'value': value, 'divisor': divisor}
+        )
+        assert result.status_code == 200
+        assert result.text == text
 
         assert resource.stream.closed
 
