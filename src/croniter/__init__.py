@@ -1,4 +1,4 @@
-from . import croniter as cron_m
+from . import change_preview, croniter as cron_m
 from .croniter import (
     DAY_FIELD,
     HOUR_FIELD,
@@ -17,6 +17,27 @@ from .croniter import (
     croniter,
     croniter_range,
     datetime_to_timestamp,
+)
+
+from .change_preview import (
+    ADDED,
+    MOVED,
+    REMOVED,
+    UNCHANGED,
+    ChangePreviewReport,
+    ChangePreviewRequest,
+    ChangePreviewService,
+    DstConflict,
+    PairRecord,
+    PeriodPreview,
+    PeriodSpec,
+    Trigger,
+    canonical_acceptance_checks,
+    canonical_scenarios,
+    month_period,
+    preview_change,
+    render_report_text,
+    run_canonical_demo,
 )
 
 __all__ = [
@@ -38,4 +59,23 @@ __all__ = [
     "croniter",
     "croniter_range",
     "datetime_to_timestamp",
+    "change_preview",
+    "UNCHANGED",
+    "MOVED",
+    "ADDED",
+    "REMOVED",
+    "ChangePreviewService",
+    "ChangePreviewRequest",
+    "ChangePreviewReport",
+    "PeriodSpec",
+    "PeriodPreview",
+    "PairRecord",
+    "Trigger",
+    "DstConflict",
+    "month_period",
+    "render_report_text",
+    "preview_change",
+    "canonical_scenarios",
+    "canonical_acceptance_checks",
+    "run_canonical_demo",
 ]

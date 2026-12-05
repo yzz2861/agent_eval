@@ -550,6 +550,62 @@ To 2.0.0
 
 - Install or upgrade pytz if you have it installed `<=2021.1`.
 
+
+Schedule change preview
+=======================
+
+The ``croniter.change_preview`` module provides a service-oriented preview
+for schedule changes, for example a monthly clearing job moved from the last
+working day of the month to the previous day. The caller declares the local
+periods used as pairing groups (such as the calendar month ``2026-02`` in
+``Asia/Shanghai``); croniter enumerates the old and new fire times inside
+each period, and every trigger gets a 1-based in-group ordinal (组内序号).
+Old and new triggers are paired by ``(period key, ordinal)`` and labelled
+with readable Chinese markers:
+
+- ``[移动]`` (``moved``): the paired instant changed;
+- ``[追加]`` (``added``): an ordinal exists only on the new side;
+- ``[撤掉]`` (``removed``): an ordinal exists only on the old side;
+- ``[保留]`` (``unchanged``): the paired instants are identical.
+
+DST fall-back repeated hours (``[DST重复小时]``) and spring-forward gaps
+(``[DST跳空]``) are flagged on the local wall clock, and periods whose
+old/new trigger counts differ receive a ``[次数不匹配]`` marker. The report
+also lists ``affected_old_entries`` so a historical announcement can point
+at the exact old time that was moved or withdrawn.
+
+Run the three built-in acceptance trials (a February move, a New York
+fall-back repeated hour and deletion of the second in-period entry)::
+
+    python -m croniter.change_preview demo
+
+Preview an arbitrary change from the command line::
+
+    python -m croniter.change_preview preview \
+        --old '0 10 1,15 * *' --new '0 10 1 * *' \
+        --tz Asia/Shanghai --month 2026-02
+
+Or use the service API directly::
+
+    from croniter.change_preview import (
+        ChangePreviewService,
+        ChangePreviewRequest,
+        month_period,
+    )
+
+    report = ChangePreviewService(timezone="Asia/Shanghai").preview(
+        ChangePreviewRequest(
+            title="二月清算变更",
+            old_cron="0 18 * * l5",  # last Friday; the last working day of Feb 2026
+            new_cron="0 18 26 2 *",  # the previous day, 2026-02-26
+            timezone="Asia/Shanghai",
+            periods=[month_period(2026, 2, "Asia/Shanghai")],
+        )
+    )
+    print(report.render_text())   # Chinese plain-text announcement report
+    print(report.to_json())       # structured JSON for service consumers
+    # report.affected_old_entries() locates 2026-02-27 18:00 +08:00
+
 Develop this package
 ====================
 .. warning::
