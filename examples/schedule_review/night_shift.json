@@ -1,0 +1,46 @@
+{
+  "description": "夜班资料汇交同机 cron 排程审阅示例：含跨零点任务与美洲夏令时回拨重复本地时刻。",
+  "timezone": "Asia/Shanghai",
+  "window": {
+    "start": "2026-11-01T12:00:00+08:00",
+    "end": "2026-11-02T04:00:00+08:00"
+  },
+  "capacity": 2,
+  "tasks": [
+    {
+      "id": "sh_morning_batch",
+      "name": "上海早班资料预处理（窗口开始前已触发）",
+      "cron": "0 11 * * *",
+      "max_runtime": "90m",
+      "timezone": "Asia/Shanghai"
+    },
+    {
+      "id": "ny_dst_repeat",
+      "name": "美东回拨日 01:30 重复本地时刻任务",
+      "cron": "30 1 * * *",
+      "max_runtime": "2h",
+      "timezone": "America/New_York"
+    },
+    {
+      "id": "ny_early_batch",
+      "name": "美东 01:00 批次（回拨日同样重复两次）",
+      "cron": "0 1 * * *",
+      "max_runtime": "90m",
+      "timezone": "America/New_York"
+    },
+    {
+      "id": "sh_evening_prep",
+      "name": "上海晚间资料准备",
+      "cron": "0 20 * * *",
+      "max_runtime": "2h",
+      "timezone": "Asia/Shanghai"
+    },
+    {
+      "id": "sh_night_handover",
+      "name": "夜班资料汇交主任务（跨零点，窗口结束时仍在运行）",
+      "cron": "0 23 * * *",
+      "max_runtime": "6h",
+      "timezone": "Asia/Shanghai"
+    }
+  ]
+}

@@ -43,6 +43,9 @@ dependencies = [
     "python_dateutil"
 ]
 
+[project.scripts]
+croniter-schedule-review = "croniter.schedule_review:main"
+
 [project.urls]
 Homepage = "https://github.com/pallets-eco/croniter"
 

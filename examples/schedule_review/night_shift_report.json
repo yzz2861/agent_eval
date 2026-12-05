@@ -1,0 +1,355 @@
+{
+  "schema": "croniter.schedule_review/v1",
+  "generated_at_utc": "2026-12-05T18:59:14Z",
+  "window_start_utc": "2026-11-01T04:00:00Z",
+  "window_end_utc": "2026-11-01T20:00:00Z",
+  "window_start_local": "2026-11-01T12:00:00+08:00",
+  "window_end_local": "2026-11-02T04:00:00+08:00",
+  "default_timezone": "Asia/Shanghai",
+  "cutoff_utc": "2026-11-01T20:00:00Z",
+  "cutoff_local": "2026-11-02T04:00:00+08:00",
+  "capacity": 2,
+  "task_count": 5,
+  "instance_count": 7,
+  "peak_concurrency": 3,
+  "peak_at_utc": "2026-11-01T06:00:00Z",
+  "peak_at_local": "2026-11-01T14:00:00+08:00",
+  "overloaded": true,
+  "first_overload": {
+    "at_utc": "2026-11-01T06:00:00Z",
+    "at_local": "2026-11-01T14:00:00+08:00",
+    "capacity": 2,
+    "concurrency": 3,
+    "involved_instance_ids": [
+      "ny_early_batch@20261101T050000Z",
+      "ny_dst_repeat@20261101T053000Z",
+      "ny_early_batch@20261101T060000Z"
+    ],
+    "newly_started_instance_ids": [
+      "ny_early_batch@20261101T060000Z"
+    ],
+    "already_running_instance_ids": [
+      "ny_early_batch@20261101T050000Z",
+      "ny_dst_repeat@20261101T053000Z"
+    ],
+    "involved_instances": [
+      {
+        "instance_id": "ny_early_batch@20261101T050000Z",
+        "task_id": "ny_early_batch",
+        "task_name": "美东 01:00 批次（回拨日同样重复两次）",
+        "cron": "0 1 * * *",
+        "timezone": "America/New_York",
+        "scheduled_local": "2026-11-01T01:00:00-04:00",
+        "local_wall": "2026-11-01 01:00:00",
+        "fold": 0,
+        "utc_offset_seconds": -14400,
+        "started_at_utc": "2026-11-01T05:00:00Z",
+        "started_at_local": "2026-11-01T01:00:00-04:00",
+        "max_runtime_seconds": 5400.0,
+        "ended_at_utc": "2026-11-01T06:30:00Z",
+        "ended_at_local": "2026-11-01T01:30:00-05:00",
+        "crosses_midnight": false,
+        "dst_repeated": true,
+        "cutoff_status": "finished",
+        "reason": null,
+        "reason_codes": []
+      },
+      {
+        "instance_id": "ny_dst_repeat@20261101T053000Z",
+        "task_id": "ny_dst_repeat",
+        "task_name": "美东回拨日 01:30 重复本地时刻任务",
+        "cron": "30 1 * * *",
+        "timezone": "America/New_York",
+        "scheduled_local": "2026-11-01T01:30:00-04:00",
+        "local_wall": "2026-11-01 01:30:00",
+        "fold": 0,
+        "utc_offset_seconds": -14400,
+        "started_at_utc": "2026-11-01T05:30:00Z",
+        "started_at_local": "2026-11-01T01:30:00-04:00",
+        "max_runtime_seconds": 7200.0,
+        "ended_at_utc": "2026-11-01T07:30:00Z",
+        "ended_at_local": "2026-11-01T02:30:00-05:00",
+        "crosses_midnight": false,
+        "dst_repeated": true,
+        "cutoff_status": "finished",
+        "reason": null,
+        "reason_codes": []
+      },
+      {
+        "instance_id": "ny_early_batch@20261101T060000Z",
+        "task_id": "ny_early_batch",
+        "task_name": "美东 01:00 批次（回拨日同样重复两次）",
+        "cron": "0 1 * * *",
+        "timezone": "America/New_York",
+        "scheduled_local": "2026-11-01T01:00:00-05:00",
+        "local_wall": "2026-11-01 01:00:00",
+        "fold": 1,
+        "utc_offset_seconds": -18000,
+        "started_at_utc": "2026-11-01T06:00:00Z",
+        "started_at_local": "2026-11-01T01:00:00-05:00",
+        "max_runtime_seconds": 5400.0,
+        "ended_at_utc": "2026-11-01T07:30:00Z",
+        "ended_at_local": "2026-11-01T02:30:00-05:00",
+        "crosses_midnight": false,
+        "dst_repeated": true,
+        "cutoff_status": "finished",
+        "reason": null,
+        "reason_codes": []
+      }
+    ]
+  },
+  "load_timeline": [
+    {
+      "at_utc": "2026-11-01T04:00:00Z",
+      "at_local": "2026-11-01T12:00:00+08:00",
+      "concurrency": 1,
+      "net_change": 0
+    },
+    {
+      "at_utc": "2026-11-01T04:30:00Z",
+      "at_local": "2026-11-01T12:30:00+08:00",
+      "concurrency": 0,
+      "net_change": -1
+    },
+    {
+      "at_utc": "2026-11-01T05:00:00Z",
+      "at_local": "2026-11-01T13:00:00+08:00",
+      "concurrency": 1,
+      "net_change": 1
+    },
+    {
+      "at_utc": "2026-11-01T05:30:00Z",
+      "at_local": "2026-11-01T13:30:00+08:00",
+      "concurrency": 2,
+      "net_change": 1
+    },
+    {
+      "at_utc": "2026-11-01T06:00:00Z",
+      "at_local": "2026-11-01T14:00:00+08:00",
+      "concurrency": 3,
+      "net_change": 1
+    },
+    {
+      "at_utc": "2026-11-01T06:30:00Z",
+      "at_local": "2026-11-01T14:30:00+08:00",
+      "concurrency": 3,
+      "net_change": 0
+    },
+    {
+      "at_utc": "2026-11-01T07:30:00Z",
+      "at_local": "2026-11-01T15:30:00+08:00",
+      "concurrency": 1,
+      "net_change": -2
+    },
+    {
+      "at_utc": "2026-11-01T08:30:00Z",
+      "at_local": "2026-11-01T16:30:00+08:00",
+      "concurrency": 0,
+      "net_change": -1
+    },
+    {
+      "at_utc": "2026-11-01T12:00:00Z",
+      "at_local": "2026-11-01T20:00:00+08:00",
+      "concurrency": 1,
+      "net_change": 1
+    },
+    {
+      "at_utc": "2026-11-01T14:00:00Z",
+      "at_local": "2026-11-01T22:00:00+08:00",
+      "concurrency": 0,
+      "net_change": -1
+    },
+    {
+      "at_utc": "2026-11-01T15:00:00Z",
+      "at_local": "2026-11-01T23:00:00+08:00",
+      "concurrency": 1,
+      "net_change": 1
+    }
+  ],
+  "instances": [
+    {
+      "instance_id": "sh_morning_batch@20261101T030000Z",
+      "task_id": "sh_morning_batch",
+      "task_name": "上海早班资料预处理（窗口开始前已触发）",
+      "cron": "0 11 * * *",
+      "timezone": "Asia/Shanghai",
+      "scheduled_local": "2026-11-01T11:00:00+08:00",
+      "local_wall": "2026-11-01 11:00:00",
+      "fold": 0,
+      "utc_offset_seconds": 28800,
+      "started_at_utc": "2026-11-01T03:00:00Z",
+      "started_at_local": "2026-11-01T11:00:00+08:00",
+      "max_runtime_seconds": 5400.0,
+      "ended_at_utc": "2026-11-01T04:30:00Z",
+      "ended_at_local": "2026-11-01T12:30:00+08:00",
+      "crosses_midnight": false,
+      "dst_repeated": false,
+      "cutoff_status": "finished",
+      "reason": null,
+      "reason_codes": []
+    },
+    {
+      "instance_id": "ny_early_batch@20261101T050000Z",
+      "task_id": "ny_early_batch",
+      "task_name": "美东 01:00 批次（回拨日同样重复两次）",
+      "cron": "0 1 * * *",
+      "timezone": "America/New_York",
+      "scheduled_local": "2026-11-01T01:00:00-04:00",
+      "local_wall": "2026-11-01 01:00:00",
+      "fold": 0,
+      "utc_offset_seconds": -14400,
+      "started_at_utc": "2026-11-01T05:00:00Z",
+      "started_at_local": "2026-11-01T01:00:00-04:00",
+      "max_runtime_seconds": 5400.0,
+      "ended_at_utc": "2026-11-01T06:30:00Z",
+      "ended_at_local": "2026-11-01T01:30:00-05:00",
+      "crosses_midnight": false,
+      "dst_repeated": true,
+      "cutoff_status": "finished",
+      "reason": null,
+      "reason_codes": []
+    },
+    {
+      "instance_id": "ny_dst_repeat@20261101T053000Z",
+      "task_id": "ny_dst_repeat",
+      "task_name": "美东回拨日 01:30 重复本地时刻任务",
+      "cron": "30 1 * * *",
+      "timezone": "America/New_York",
+      "scheduled_local": "2026-11-01T01:30:00-04:00",
+      "local_wall": "2026-11-01 01:30:00",
+      "fold": 0,
+      "utc_offset_seconds": -14400,
+      "started_at_utc": "2026-11-01T05:30:00Z",
+      "started_at_local": "2026-11-01T01:30:00-04:00",
+      "max_runtime_seconds": 7200.0,
+      "ended_at_utc": "2026-11-01T07:30:00Z",
+      "ended_at_local": "2026-11-01T02:30:00-05:00",
+      "crosses_midnight": false,
+      "dst_repeated": true,
+      "cutoff_status": "finished",
+      "reason": null,
+      "reason_codes": []
+    },
+    {
+      "instance_id": "ny_early_batch@20261101T060000Z",
+      "task_id": "ny_early_batch",
+      "task_name": "美东 01:00 批次（回拨日同样重复两次）",
+      "cron": "0 1 * * *",
+      "timezone": "America/New_York",
+      "scheduled_local": "2026-11-01T01:00:00-05:00",
+      "local_wall": "2026-11-01 01:00:00",
+      "fold": 1,
+      "utc_offset_seconds": -18000,
+      "started_at_utc": "2026-11-01T06:00:00Z",
+      "started_at_local": "2026-11-01T01:00:00-05:00",
+      "max_runtime_seconds": 5400.0,
+      "ended_at_utc": "2026-11-01T07:30:00Z",
+      "ended_at_local": "2026-11-01T02:30:00-05:00",
+      "crosses_midnight": false,
+      "dst_repeated": true,
+      "cutoff_status": "finished",
+      "reason": null,
+      "reason_codes": []
+    },
+    {
+      "instance_id": "ny_dst_repeat@20261101T063000Z",
+      "task_id": "ny_dst_repeat",
+      "task_name": "美东回拨日 01:30 重复本地时刻任务",
+      "cron": "30 1 * * *",
+      "timezone": "America/New_York",
+      "scheduled_local": "2026-11-01T01:30:00-05:00",
+      "local_wall": "2026-11-01 01:30:00",
+      "fold": 1,
+      "utc_offset_seconds": -18000,
+      "started_at_utc": "2026-11-01T06:30:00Z",
+      "started_at_local": "2026-11-01T01:30:00-05:00",
+      "max_runtime_seconds": 7200.0,
+      "ended_at_utc": "2026-11-01T08:30:00Z",
+      "ended_at_local": "2026-11-01T03:30:00-05:00",
+      "crosses_midnight": false,
+      "dst_repeated": true,
+      "cutoff_status": "finished",
+      "reason": null,
+      "reason_codes": []
+    },
+    {
+      "instance_id": "sh_evening_prep@20261101T120000Z",
+      "task_id": "sh_evening_prep",
+      "task_name": "上海晚间资料准备",
+      "cron": "0 20 * * *",
+      "timezone": "Asia/Shanghai",
+      "scheduled_local": "2026-11-01T20:00:00+08:00",
+      "local_wall": "2026-11-01 20:00:00",
+      "fold": 0,
+      "utc_offset_seconds": 28800,
+      "started_at_utc": "2026-11-01T12:00:00Z",
+      "started_at_local": "2026-11-01T20:00:00+08:00",
+      "max_runtime_seconds": 7200.0,
+      "ended_at_utc": "2026-11-01T14:00:00Z",
+      "ended_at_local": "2026-11-01T22:00:00+08:00",
+      "crosses_midnight": false,
+      "dst_repeated": false,
+      "cutoff_status": "finished",
+      "reason": null,
+      "reason_codes": []
+    },
+    {
+      "instance_id": "sh_night_handover@20261101T150000Z",
+      "task_id": "sh_night_handover",
+      "task_name": "夜班资料汇交主任务（跨零点，窗口结束时仍在运行）",
+      "cron": "0 23 * * *",
+      "timezone": "Asia/Shanghai",
+      "scheduled_local": "2026-11-01T23:00:00+08:00",
+      "local_wall": "2026-11-01 23:00:00",
+      "fold": 0,
+      "utc_offset_seconds": 28800,
+      "started_at_utc": "2026-11-01T15:00:00Z",
+      "started_at_local": "2026-11-01T23:00:00+08:00",
+      "max_runtime_seconds": 21600.0,
+      "ended_at_utc": "2026-11-01T21:00:00Z",
+      "ended_at_local": "2026-11-02T05:00:00+08:00",
+      "crosses_midnight": true,
+      "dst_repeated": false,
+      "cutoff_status": "running",
+      "reason": "任务 sh_night_handover 的原始触发 2026-11-01T23:00:00+08:00（cron 表达式 0 23 * * *，时区 Asia/Shanghai）按约定最大运行 6小时 占用机器，实际结束瞬间为 2026-11-02T05:00:00+08:00（2026-11-01T21:00:00Z），晚于审阅截止 2026-11-02T04:00:00+08:00，超出 1小时；该实例按任务时区的本地日历跨越零点，运行时长未被午夜截断。",
+      "reason_codes": [
+        "extends_beyond_cutoff",
+        "crosses_midnight"
+      ]
+    }
+  ],
+  "still_running": [
+    {
+      "instance": {
+        "instance_id": "sh_night_handover@20261101T150000Z",
+        "task_id": "sh_night_handover",
+        "task_name": "夜班资料汇交主任务（跨零点，窗口结束时仍在运行）",
+        "cron": "0 23 * * *",
+        "timezone": "Asia/Shanghai",
+        "scheduled_local": "2026-11-01T23:00:00+08:00",
+        "local_wall": "2026-11-01 23:00:00",
+        "fold": 0,
+        "utc_offset_seconds": 28800,
+        "started_at_utc": "2026-11-01T15:00:00Z",
+        "started_at_local": "2026-11-01T23:00:00+08:00",
+        "max_runtime_seconds": 21600.0,
+        "ended_at_utc": "2026-11-01T21:00:00Z",
+        "ended_at_local": "2026-11-02T05:00:00+08:00",
+        "crosses_midnight": true,
+        "dst_repeated": false,
+        "cutoff_status": "running",
+        "reason": "任务 sh_night_handover 的原始触发 2026-11-01T23:00:00+08:00（cron 表达式 0 23 * * *，时区 Asia/Shanghai）按约定最大运行 6小时 占用机器，实际结束瞬间为 2026-11-02T05:00:00+08:00（2026-11-01T21:00:00Z），晚于审阅截止 2026-11-02T04:00:00+08:00，超出 1小时；该实例按任务时区的本地日历跨越零点，运行时长未被午夜截断。",
+        "reason_codes": [
+          "extends_beyond_cutoff",
+          "crosses_midnight"
+        ]
+      },
+      "reason_code": "extends_beyond_cutoff",
+      "reason": "任务 sh_night_handover 的原始触发 2026-11-01T23:00:00+08:00（cron 表达式 0 23 * * *，时区 Asia/Shanghai）按约定最大运行 6小时 占用机器，实际结束瞬间为 2026-11-02T05:00:00+08:00（2026-11-01T21:00:00Z），晚于审阅截止 2026-11-02T04:00:00+08:00，超出 1小时；该实例按任务时区的本地日历跨越零点，运行时长未被午夜截断。",
+      "seconds_beyond_cutoff": 3600.0
+    }
+  ],
+  "warnings": [
+    "检测到 2 个夏令时回拨重复本地时刻，已按 croniter 的两个真实触发分别计算绝对结束瞬间"
+  ]
+}

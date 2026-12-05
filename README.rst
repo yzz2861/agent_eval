@@ -540,6 +540,55 @@ What they evaluate to depends on whether you supply hash_id: no hash_id correspo
     @annually    0 0 1 1 *    H H H H * H
     ============ ============ ================
 
+Offline schedule review (capacity audit)
+========================================
+
+When several cron jobs share one machine, the croniter.schedule_review
+entry point provides a bounded offline review: it combines croniter's real
+trigger instants with each task's agreed maximum runtime, sweeps the resulting
+occupancy, and reports the first overload, the raw cron instances involved,
+and the reasons instances are still running at the review cutoff.
+
+Occupancy is computed on absolute UTC instants with half-open intervals
+[trigger_utc, trigger_utc + max_runtime). Therefore tasks crossing
+midnight keep their full agreed duration, and the two local occurrences of a
+DST fall-back (the repeated local wall clock) remain distinct raw instances;
+every load drop happens at that instance's own real end instant.
+
+The CLI reads a JSON config (see examples/schedule_review/README.rst for the
+full schema and examples/schedule_review/night_shift.json for a night-shift
+example covering cross-midnight tasks and DST repeated local times)::
+
+    PYTHONPATH=src python -m croniter.schedule_review config.json
+    python schedule_review.py config.json
+    croniter-schedule-review config.json
+
+Use --format text for the Chinese human-readable report, --output to write
+the JSON report to a file, --indent to tune JSON formatting, and
+--fail-on-overload to exit with code 3 when the first overload is found
+(exit 2 is used for configuration/input errors). Config may also be piped
+through stdin or passed as -.
+
+Programmatic usage::
+
+    from croniter.schedule_review import review_config, review_schedule
+
+    report = review_config(config_mapping)
+    report.overloaded            # True when concurrency ever exceeds capacity
+    report.first_overload        # time, concurrency and involved raw instances
+    report.load_timeline         # every start/end change point
+    report.instances             # raw triggers with local wall time, fold, offset
+    report.still_running         # cutoff-active instances plus Chinese reasons
+    report.to_json()             # machine-readable report
+    report.to_text()             # human-readable Chinese report
+
+The config accepts per-task cron expressions in any croniter-supported
+form, max_runtime as seconds or strings such as 90m, 1h30m or PT1H30M, and
+per-task IANA timezone (for example America/New_York or Asia/Shanghai). The
+review window is bounded by window.start/window.end; instances that started
+before the window but are still running at its start are included via a
+per-task lookback.
+
 Upgrading
 ==========
 
