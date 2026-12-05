@@ -3,6 +3,13 @@ Version 1.10.0
 
 Unreleased
 
+-   Add ``Namespace.retire`` for explicitly decommissioning a namespace or a
+    single signal. Retirement produces a readable, JSON-serializable identity
+    inventory of receiver and sender identities and their scopes without
+    retaining live listener or sender objects. Retired signals remain
+    read-only for identity queries and raise ``RetiredSignalError`` for
+    mutating or dispatch operations.
+
 
 Version 1.9.0
 -------------

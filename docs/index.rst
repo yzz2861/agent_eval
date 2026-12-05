@@ -172,6 +172,50 @@ To mute a signal, as may be required when testing, the
        ...
 
 
+Retiring namespaces
+-------------------
+
+A long-running process may create and tear down several signal namespaces.
+:meth:`Namespace.retire` is the explicit decommissioning entry point. It
+removes the namespace's signals and returns a readable identity inventory
+recording the receiver and sender identities and their scopes at the time of
+retirement.
+
+The inventory keeps only stable identity values, such as the ids used by
+``blinker`` and string or integer sender values. It never holds the live
+receiver callables or sender objects, so those objects can still be garbage
+collected normally.
+
+.. code-block:: python
+
+   namespace = blinker.Namespace()
+   orders = namespace.signal("orders")
+   orders.connect(handle_order, sender=store)
+
+   inventory = namespace.retire()
+   print(inventory.to_text())
+
+   # The data is also available as JSON-serializable data.
+   data = inventory.to_dict()
+
+After retirement, the old signal objects remain available only for read-only
+identity queries such as :meth:`Signal.has_receivers_for`. Connecting,
+disconnecting, sending, muting, or iterating live receivers raises
+:class:`RetiredSignalError`. Creating the same signal name again produces a
+new, independent signal; the old signal and its inventory continue to describe
+the previous generation.
+
+.. code-block:: python
+
+   new_orders = namespace.signal("orders")
+   assert new_orders is not orders
+
+To decommission a single named signal instead of the whole namespace, pass its
+name: ``namespace.retire("orders")``.
+An anonymous :class:`Signal` can be retired directly with
+``signal.retire()``, which returns the same :class:`SignalInventory` shape.
+
+
 Anonymous Signals
 -----------------
 
@@ -394,7 +438,24 @@ Named Signals
 
 .. autoclass:: Namespace
    :show-inheritance:
-   :members: signal
+   :members: signal, retire
+
+Retirement inventories
+++++++++++++++++++++++
+
+.. autoclass:: RetiredSignalError
+
+.. autoclass:: ReceiverIdentity
+   :members:
+
+.. autoclass:: SenderIdentity
+   :members:
+
+.. autoclass:: SignalInventory
+   :members:
+
+.. autoclass:: NamespaceInventory
+   :members:
 
 
 Changes
