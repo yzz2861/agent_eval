@@ -28,6 +28,9 @@ classifiers = [
 dependencies = []
 dynamic = ["version", "readme"]
 
+[project.scripts]
+attrs-rename-audit = "attrs.rename_audit:main"
+
 [project.urls]
 Documentation = "https://www.attrs.org/"
 Changelog = "https://www.attrs.org/en/stable/changelog.html"
