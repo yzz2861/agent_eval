@@ -153,6 +153,47 @@ using the ``basic_parse`` function:
                     if event == 'map_key' and value == 'name')
 
 
+
+Streaming record comparison
+---------------------------
+
+The :mod:`ijson.merge` module performs an offline, streaming comparison of two
+top-level JSON arrays containing ordered records (e.g. measurements exported by
+two systems). Records are matched by a configurable device field
+(``device_id`` by default), and only a bounded number of out-of-order records
+is buffered on each side, so files of very different sizes can still be
+compared without loading them into memory.
+
+.. code-block:: python
+
+    import ijson.merge
+
+    with open('old.json', 'rb') as old, open('new.json', 'rb') as new:
+        report = ijson.merge.DiffReport.build(
+            ijson.merge.merge_diff(old, new, window=100)
+        )
+
+    for line in report.render_lines():
+        print(line)
+
+Each yielded event describes one finding:
+
+* :class:`~ijson.merge.FieldDifference` for fields with different values,
+* :class:`~ijson.merge.MissingField` for fields absent on one side,
+  separately from :class:`~ijson.merge.ExplicitNull` for an explicit JSON
+  ``null`` value,
+* :class:`~ijson.merge.MissingRecord` as an explicit proof that a device has
+  no counterpart after inspecting the whole reorder window,
+* :class:`~ijson.merge.InvalidShape` for elements that are not objects, lack
+  the device field, or use a ``null`` device id,
+* :class:`~ijson.merge.Reordered` when a match is found inside the bounded
+  window, including its distance from the stream head,
+* :class:`~ijson.merge.TruncatedInput` when an input file is cut short. The
+  comparison stops at the last fully aligned device instead of failing.
+
+The ``window`` parameter explicitly bounds the reorder tolerance: a record
+that cannot be matched within that many positions is reported as missing.
+
 Command line
 ------------
 
