@@ -11,6 +11,7 @@ from werkzeug.routing import MapAdapter
 from . import typing as ft
 from .globals import _cv_app
 from .helpers import _CollectErrors
+from .resource_registry import ResourceRegistry
 from .signals import appcontext_popped
 from .signals import appcontext_pushed
 
@@ -322,6 +323,12 @@ class AppContext:
         self._flashes: list[tuple[str, str]] | None = None
         self._after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
 
+        self.resources: ResourceRegistry = ResourceRegistry()
+        """Dependency-aware registry of short-lived resources borrowed for
+        this context. Resources are closed in dependency order when the
+        context is popped.
+        """
+
         try:
             self.url_adapter = app.create_url_adapter(self._request)
         except HTTPException as e:
@@ -490,7 +497,14 @@ class AppContext:
                 self.app.do_teardown_request(self, exc)
 
             with collect_errors:
+                self.resources.close_all()
+
+            with collect_errors:
                 self._request.close()
+
+        else:
+            with collect_errors:
+                self.resources.close_all()
 
         with collect_errors:
             self.app.do_teardown_appcontext(self, exc)

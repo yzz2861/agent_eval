@@ -9,6 +9,7 @@ from .ctx import has_request_context as has_request_context
 from .globals import current_app as current_app
 from .globals import g as g
 from .globals import request as request
+from .globals import resources as resources
 from .globals import session as session
 from .helpers import abort as abort
 from .helpers import flash as flash
@@ -21,6 +22,12 @@ from .helpers import send_from_directory as send_from_directory
 from .helpers import stream_with_context as stream_with_context
 from .helpers import url_for as url_for
 from .json import jsonify as jsonify
+from .resource_registry import register_resource as register_resource
+from .resource_registry import ResourceCycleError as ResourceCycleError
+from .resource_registry import ResourceDependencyError as ResourceDependencyError
+from .resource_registry import ResourceRegistrationError as ResourceRegistrationError
+from .resource_registry import ResourceRegistry as ResourceRegistry
+from .resource_registry import ResourceRegistryError as ResourceRegistryError
 from .signals import appcontext_popped as appcontext_popped
 from .signals import appcontext_pushed as appcontext_pushed
 from .signals import appcontext_tearing_down as appcontext_tearing_down

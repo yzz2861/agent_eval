@@ -287,6 +287,26 @@ Stream Helpers
 
 .. autofunction:: stream_with_context
 
+Request Resources
+-----------------
+
+.. data:: flask.resources
+
+    A proxy to the ResourceRegistry owned by the active AppContext. Call
+    ResourceRegistry.register from a view or a helper called by a view to
+    track short-lived resources and their dependencies. The registry closes
+    them in dependency order when the request context is popped.
+
+.. autofunction:: flask.register_resource
+
+.. autoclass:: flask.ResourceRegistry
+   :members: register, shutdown_order, close_all, keys, history, get
+
+.. autoexception:: flask.ResourceRegistryError
+.. autoexception:: flask.ResourceRegistrationError
+.. autoexception:: flask.ResourceDependencyError
+.. autoexception:: flask.ResourceCycleError
+
 Useful Internals
 ----------------
 

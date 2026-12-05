@@ -165,6 +165,50 @@ A :class:`Blueprint` can add handlers for these events that are specific to the
 blueprint. The handlers for a blueprint will run if the blueprint
 owns the route that matches the request.
 
+Resource Dependencies and Ordered Cleanup
+--------------------------------------------
+
+Some views borrow short-lived resources that must be released in a specific
+order. For example, a query spanning two blueprint layers may open an index
+connection and then borrow a file handle from it; the file must be returned
+before the index connection is closed. Registering a separate teardown_request
+callback from each plugin makes the order depend on setup-time registration
+and blueprint scope instead of the order in which resources were acquired at
+runtime.
+
+Flask provides a per-request ResourceRegistry, available as the flask.resources
+proxy or through flask.register_resource. Each resource is registered while
+the request is handled, optionally declaring the other resources it depends
+on::
+
+    from flask import resources
+
+    @catalog.get("/search")
+    def search():
+        index = open_index_connection()
+        resources.register(index, name="index")
+
+        document = open_document(index)
+        resources.register(document, name="file", depends_on=["index"])
+        return query(document)
+
+When the context is popped, the registry closes the resources in a stable
+topological order: a resource is closed before the resources it depends on, so
+the file is closed before the index. Resources without an ordering constraint
+keep the order in which they were dynamically registered. Dependency cycles
+raise ResourceCycleError, and a dependency on a resource that was never
+registered raises ResourceDependencyError. Every close call is attempted
+even if one raises; the errors are grouped and raised after all resources
+have been released.
+
+The registry is owned by the active AppContext, so each request (and each
+thread handling a request) gets an independent registry; resources from two
+concurrent requests never share state or wait on each other's cleanup. The
+traditional Flask.teardown_request and Flask.teardown_appcontext hooks are
+unchanged and keep their existing scope and reverse-registration order. The
+registry runs as part of request teardown, after the teardown_request
+callbacks.
+
 There are even more decorators and customization points than this, but that aren't part
 of every request lifecycle. They're more specific to certain things you might use during
 a request, such as templates, building URLs, or handling JSON data. See the rest of this

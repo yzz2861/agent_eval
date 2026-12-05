@@ -3,6 +3,12 @@ Version 3.2.0
 
 Unreleased
 
+-   Add ResourceRegistry and the flask.resources proxy for explicit
+    per-request resource dependency registration. Resources are closed in a
+    stable dependency-safe order at request exit; dependency cycles and
+    missing dependencies are detected, and errors from all close calls are
+    aggregated. Existing teardown_request hooks keep their current behavior.
+
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

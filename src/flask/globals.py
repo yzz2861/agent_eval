@@ -9,6 +9,7 @@ if t.TYPE_CHECKING:  # pragma: no cover
     from .app import Flask
     from .ctx import _AppCtxGlobals
     from .ctx import AppContext
+    from .resource_registry import ResourceRegistry
     from .sessions import SessionMixin
     from .wrappers import Request
 
@@ -24,6 +25,8 @@ if t.TYPE_CHECKING:  # pragma: no cover
     class AppContextProxy(ProxyMixin[AppContext], AppContext): ...
 
     class _AppCtxGlobalsProxy(ProxyMixin[_AppCtxGlobals], _AppCtxGlobals): ...
+
+    class ResourceRegistryProxy(ProxyMixin[ResourceRegistry], ResourceRegistry): ...
 
     class RequestProxy(ProxyMixin[Request], Request): ...
 
@@ -46,6 +49,9 @@ current_app: FlaskProxy = LocalProxy(  # type: ignore[assignment]
 )
 g: _AppCtxGlobalsProxy = LocalProxy(  # type: ignore[assignment]
     _cv_app, "g", unbound_message=_no_app_msg
+)
+resources: ResourceRegistryProxy = LocalProxy(  # type: ignore[assignment]
+    _cv_app, "resources", unbound_message=_no_app_msg
 )
 
 _no_req_msg = """\
