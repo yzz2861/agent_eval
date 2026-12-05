@@ -25,6 +25,7 @@ from typing_extensions import ContextManager
 
 from .. import ddl
 from .. import util
+from ..preflight import PreflightRunner
 from ..util import sqla_compat
 from ..util.compat import EncodedIO
 
@@ -159,6 +160,14 @@ class MigrationContext:
             opts.get("fn")
         )
         self.as_sql = as_sql
+
+        # Preflight (dry-run validation) mode. When enabled, the declared
+        # preflight checks of each pending revision run before any migration
+        # function is invoked; migration DDL and version-table updates are
+        # never emitted.
+        self.preflight: bool = opts.get("preflight", False)
+        self._preflight_runner: PreflightRunner | None = None
+        self._preflight_report = None
 
         self.purge = opts.get("purge", False)
 
@@ -593,7 +602,14 @@ class MigrationContext:
         else:
             heads = self.get_current_heads()
 
-            dont_mutate = self.opts.get("dont_mutate", False)
+            if self.preflight:
+                # In preflight mode we only validate. Never create the
+                # version table and never mutate database state, even on a
+                # live target, so that read-only targets stay usable.
+                dont_mutate = True
+                self._preflight_runner = PreflightRunner(self)
+            else:
+                dont_mutate = self.opts.get("dont_mutate", False)
 
             if not self.as_sql and not heads and not dont_mutate:
                 self._ensure_version_table()
@@ -602,6 +618,9 @@ class MigrationContext:
 
         assert self._migrations_fn is not None
         for step in self._migrations_fn(heads, self):
+            if self.preflight:
+                self._run_preflight_step(step)
+                continue
             with self.begin_transaction(_per_migration=True):
                 if self.as_sql and not head_maintainer.heads:
                     # for offline mode, include a CREATE TABLE from
@@ -634,6 +653,35 @@ class MigrationContext:
         # the version table (e.g. ``downgrade base`` only deletes its row),
         # so dropping it in offline mode only was an inconsistency present
         # since the version table was first introduced.  See #1822.
+
+    def _run_preflight_step(self, step: MigrationStep) -> None:
+        """Run the preflight checks attached to one migration step.
+
+        Only :class:`.RevisionStep` instances (revision scripts) can declare
+        checks; stamp steps have nothing to validate.
+
+        """
+        assert self._preflight_runner is not None
+        if not isinstance(step, RevisionStep):
+            return
+        script = step.revision
+        if self.as_sql:
+            self.impl.static_output(
+                "-- Preflight %s %s" % (script.revision, step.name)
+            )
+        self._preflight_runner.run_for_script(script)
+        self._preflight_report = self._preflight_runner.report
+
+    @property
+    def preflight_report(self):
+        """The :class:`.PreflightReport` produced by a preflight run.
+
+        Returns ``None`` when preflight mode was not enabled.
+
+        """
+        if self._preflight_runner is not None:
+            return self._preflight_runner.report
+        return self._preflight_report
 
     def _in_connection_transaction(self) -> bool:
         try:

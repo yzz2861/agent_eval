@@ -194,6 +194,7 @@ def configure(
         OnVersionApplyFn | Sequence[OnVersionApplyFn] | None
     ) = None,
     autogenerate_plugins: Sequence[str] | None = None,
+    preflight: bool = False,
     **kw: Any,
 ) -> None:
     """Configure a :class:`.MigrationContext` within this
@@ -834,6 +835,15 @@ def is_transactional_ddl() -> bool:
     has first been made available via :meth:`.configure`.
 
     """
+
+def is_preflight_mode() -> bool:
+    """Return True if the current run is a preflight validation run."""
+
+def get_preflight_report() -> Any:
+    """Return the PreflightReport for a preflight run, or None."""
+
+def target_is_writable() -> bool:
+    """Return True if the current target can execute write statements."""
 
 def run_migrations(**kw: Any) -> None:
     """Run migrations as determined by the current command line

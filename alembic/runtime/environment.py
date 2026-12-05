@@ -259,6 +259,20 @@ class EnvironmentContext(util.ModuleClsProxy):
     def requires_connection(self) -> bool:
         return not self.is_offline_mode()
 
+    def is_preflight_mode(self) -> bool:
+        """Return True if the current run is a preflight validation run.
+
+        Preflight mode is enabled by passing ``preflight=True`` to
+        :meth:`.configure` (or to the :class:`.EnvironmentContext`). In this
+        mode, revision scripts execute only their declared preflight checks;
+        migration functions and version-table changes are not invoked.
+
+        This function does not require that the :class:`.MigrationContext`
+        has been configured.
+
+        """
+        return bool(self.context_opts.get("preflight", False))
+
     def get_head_revision(self) -> _RevNumber:
         """Return the hex identifier of the 'head' script revision.
 
@@ -457,6 +471,7 @@ class EnvironmentContext(util.ModuleClsProxy):
             OnVersionApplyFn | Sequence[OnVersionApplyFn] | None
         ) = None,
         autogenerate_plugins: Sequence[str] | None = None,
+        preflight: bool = False,
         **kw: Any,
     ) -> None:
         """Configure a :class:`.MigrationContext` within this
@@ -539,6 +554,13 @@ class EnvironmentContext(util.ModuleClsProxy):
 
         :param starting_rev: Override the "starting revision" argument
          when using ``--sql`` mode.
+        :param preflight: when True, run only the preflight checks declared
+         by the pending revision scripts. Migration functions, DDL and
+         version-table updates are not executed, so the same revision
+         script can be validated against a read-only target before the
+         real migration. Checks marked as requiring write access are
+         skipped when the target cannot provide it (read-only connection
+         or offline ``--sql`` mode).
         :param tag: a string tag for usage by custom ``env.py`` scripts.
          Set via the ``--tag`` option, can be overridden here.
         :param template_args: dictionary of template arguments which
@@ -953,6 +975,7 @@ class EnvironmentContext(util.ModuleClsProxy):
         if compare_server_default is not None:
             opts["compare_server_default"] = compare_server_default
         opts["script"] = self.script
+        opts["preflight"] = preflight
 
         opts.update(kw)
 
@@ -1093,3 +1116,29 @@ class EnvironmentContext(util.ModuleClsProxy):
 
     def get_impl(self) -> DefaultImpl:
         return self.get_context().impl
+
+    def get_preflight_report(self):
+        """Return the :class:`.PreflightReport` for a preflight run.
+
+        Returns ``None`` when preflight mode was not enabled or the context
+        has not yet been configured.
+
+        """
+        if self._migration_context is None:
+            return None
+        return self.get_context().preflight_report
+
+    def target_is_writable(self) -> bool:
+        """Return True if the current target can execute write statements.
+
+        Offline ``--sql`` runs have no live target and are considered not
+        writable; a read-only live connection is likewise reported as not
+        writable. Intended for use within ``env.py`` and preflight checks.
+
+        """
+        context = self.get_context()
+        if context.as_sql:
+            return False
+        from ..preflight import _connection_is_read_only
+
+        return not _connection_is_read_only(context)
