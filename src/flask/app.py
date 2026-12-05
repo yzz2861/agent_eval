@@ -29,6 +29,11 @@ from werkzeug.wrappers import Response as BaseResponse
 
 from . import cli
 from . import typing as ft
+from .contracts import build_review
+from .contracts import classify_response_kind
+from .contracts import KIND_ERROR
+from .contracts import resolve_contract
+from .contracts import resolve_contract_for_name
 from .ctx import AppContext
 from .globals import _cv_app
 from .globals import app_ctx
@@ -56,6 +61,9 @@ if t.TYPE_CHECKING:  # pragma: no cover
     from _typeshed.wsgi import StartResponse
     from _typeshed.wsgi import WSGIEnvironment
 
+    from .contracts import ContractReview
+    from .contracts import ResponseVersionContract
+    from .sansio.blueprints import Blueprint
     from .testing import FlaskClient
     from .testing import FlaskCliRunner
     from .typing import HeadersValue
@@ -875,7 +883,11 @@ class Flask(App):
         handler = self._find_error_handler(e, ctx.request.blueprints)
         if handler is None:
             return e
-        return self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        rv = self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        # The handler's return value is an error page, not an ordinary
+        # view result, for the response version contract category switch.
+        ctx._response_contract_kind = KIND_ERROR
+        return rv
 
     def handle_user_exception(
         self, ctx: AppContext, e: Exception
@@ -911,7 +923,9 @@ class Flask(App):
         if handler is None:
             raise
 
-        return self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        rv = self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        ctx._response_contract_kind = KIND_ERROR
+        return rv
 
     def handle_exception(self, ctx: AppContext, e: Exception) -> Response:
         """Handle an exception that did not have an error handler
@@ -1077,6 +1091,9 @@ class Flask(App):
         """
         response = self.make_response(rv)
         try:
+            response = self._apply_response_contract(
+                ctx, rv, response, from_error_handler
+            )
             response = self.process_response(ctx, response)
             request_finished.send(
                 self, _async_wrapper=self.ensure_sync, response=response
@@ -1088,6 +1105,36 @@ class Flask(App):
                 "Request finalizing failed with an error while handling an error"
             )
         return response
+
+    def _apply_response_contract(
+        self,
+        ctx: AppContext,
+        rv: ft.ResponseReturnValue | HTTPException,
+        response: Response,
+        from_error_handler: bool,
+    ) -> Response:
+        """Apply the response version contract resolved for the request.
+
+        The raw return value is classified as an ordinary result, an
+        explicit Response, or an error page; the effective contract
+        declaration decides whether that category is transformed and which
+        version receipt is stamped. The contract is resolved from the
+        matched blueprint chain, keyed by mount name, so dual mounts of one
+        blueprint instance never share a receipt.
+        """
+        marked_kind = ctx._response_contract_kind
+        ctx._response_contract_kind = None
+        kind = classify_response_kind(
+            rv,
+            from_error_handler=from_error_handler,
+            marked_kind=marked_kind,
+        )
+        if not ctx.has_request:
+            return response
+        contract, _mount = resolve_contract(self, ctx.request.blueprints)
+        if contract is None:
+            return response
+        return contract.apply(response, kind)
 
     def make_default_options_response(self, ctx: AppContext) -> Response:
         """This method is called to create the default ``OPTIONS`` response.
@@ -1263,6 +1310,84 @@ class Flask(App):
             rv = f"{rv}#{_anchor}"
 
         return rv
+
+    def get_response_contract(
+        self, name: str | None = None
+    ) -> ResponseVersionContract | None:
+        """Return the response version contract for a blueprint mount.
+
+        With no name, resolve the contract for the current request's
+        blueprint chain (requires an active request context). A dotted
+        name such as "outer.inner" walks the nested parent mounts.
+
+        .. versionadded:: 3.2
+        """
+        if name is None:
+            ctx = _cv_app.get(None)
+            if ctx is not None and ctx.has_request:
+                contract, _mount = resolve_contract(self, ctx.request.blueprints)
+                return contract
+            return None
+        contract, _mount = resolve_contract_for_name(self, name)
+        return contract
+
+    def review_response_contract(
+        self,
+        endpoint: str | None = None,
+        *,
+        name: str | None = None,
+    ) -> ContractReview | None:
+        """Review the effective declaration for a mount or endpoint.
+
+        Pass a registered mount name (possibly dotted), an endpoint whose
+        blueprint prefix identifies the mount, or neither to review the
+        current request's mount while generating URLs. Returns None when
+        no contract is registered for the resolved mount.
+
+        .. versionadded:: 3.2
+        """
+        if name is None and endpoint is not None:
+            name = endpoint.rpartition(".")[0] if "." in endpoint else None
+
+        if name is None:
+            ctx = _cv_app.get(None)
+            if ctx is not None and ctx.has_request:
+                contract, mount = resolve_contract(self, ctx.request.blueprints)
+                if contract is None:
+                    return None
+                return build_review(contract, mount)
+            return None
+
+        contract, mount = resolve_contract_for_name(self, name)
+        if contract is None:
+            return None
+        return build_review(contract, mount)
+
+    def review_blueprint_contracts(
+        self, blueprint: Blueprint
+    ) -> dict[str, ContractReview]:
+        """Review every contract-bearing mount of one blueprint instance.
+
+        The same blueprint object may be registered under several mount
+        names with different contracts. The returned mapping is keyed by
+        the resolved mount name, so the effective declarations of each
+        mount of the shared instance can be audited independently.
+
+        .. versionadded:: 3.2
+        """
+        reviews: dict[str, ContractReview] = {}
+        for mount_name, registered in self.blueprints.items():
+            if registered is blueprint:
+                contract = self.response_contracts.get(mount_name)
+                if contract is not None:
+                    reviews[mount_name] = build_review(contract, mount_name)
+        return reviews
+
+    # Alias for review_response_contract.
+    inspect_response_contract = review_response_contract
+
+    # Alias for get_response_contract.
+    get_response_version_contract = get_response_contract
 
     def make_response(self, rv: ft.ResponseReturnValue) -> Response:
         """Convert the return value from a view function to an instance of

@@ -321,6 +321,11 @@ class AppContext:
         self._session: SessionMixin | None = session
         self._flashes: list[tuple[str, str]] | None = None
         self._after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
+        #: Response category marker ("result", "response" or "error") set
+        #: by the error-handling paths so finalize_request can decide which
+        #: response version contract category applies. Consumed and reset by
+        #: the contract application step.
+        self._response_contract_kind: str | None = None
 
         try:
             self.url_adapter = app.create_url_adapter(self._request)

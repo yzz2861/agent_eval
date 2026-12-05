@@ -3,6 +3,20 @@ Version 3.2.0
 
 Unreleased
 
+-   Blueprint registration can carry a response version contract via the
+    response_contract option (also accepted as response_version_contract,
+    version_contract, or contract). A flask.contracts.ResponseVersionContract
+    holds ordered flask.contracts.ResponseVersionDeclaration objects; the most
+    recent declaration decides, per response category (ordinary return
+    values, explicit responses, and error pages), whether a transform is
+    applied and which version receipt header is stamped. Contracts are stored
+    per resolved mount name, so registering the same blueprint instance
+    multiple times with different contracts keeps each mount's receipts
+    isolated, including for nested blueprints. Use
+    Flask.review_response_contract, Blueprint.review_response_contracts, or
+    flask.review_response_contract to inspect the effective declarations
+    while generating URLs.
+
 -   Drop support for Python 3.9 and 3.10. :pr:`5730` :pr:`6168`
 -   Remove previously deprecated code: ``__version__``. :pr:`5648`
 -   ``RequestContext`` has merged with ``AppContext``. ``RequestContext`` is now

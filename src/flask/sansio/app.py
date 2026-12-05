@@ -21,6 +21,7 @@ from werkzeug.utils import redirect as _wz_redirect
 from .. import typing as ft
 from ..config import Config
 from ..config import ConfigAttribute
+from ..contracts import ResponseVersionContract
 from ..ctx import _AppCtxGlobals
 from ..helpers import _split_blueprint_path
 from ..helpers import get_debug_flag
@@ -373,6 +374,16 @@ class App(Scaffold):
         #:
         #: .. versionadded:: 0.7
         self.blueprints: dict[str, Blueprint] = {}
+
+        #: Maps each registered blueprint mount name to the response
+        #: version contract carried by that registration. The same
+        #: blueprint instance can be mounted more than once with
+        #: different contracts; entries are keyed by the resolved mount
+        #: name (including dotted nested names), never by the blueprint
+        #: object, so per-mount receipts do not leak between mounts.
+        #:
+        #: .. versionadded:: 3.2
+        self.response_contracts: dict[str, ResponseVersionContract] = {}
 
         #: a place where extensions can store application specific state.  For
         #: example this is where an extension could store database engines and

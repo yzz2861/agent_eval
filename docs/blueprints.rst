@@ -313,3 +313,82 @@ at the application level using the ``request`` proxy object::
             return ex
 
 See :doc:`/errorhandling`.
+
+Response Version Contracts
+--------------------------
+
+When an upstream API changes its response structure, different mounts of
+the same blueprint may be migrated on different days. A blueprint
+registration can carry a response version contract that declares which
+response categories the most recent declaration transforms: ordinary view
+return values, explicitly returned responses, and error pages.
+
+Create a contract with ordered declarations and pass it to
+Flask.register_blueprint through the response_contract option (the names
+response_version_contract, version_contract, and contract are accepted as
+aliases)::
+
+    import json
+
+    from flask import Blueprint, Flask, url_for
+    from flask.contracts import ResponseVersionContract
+
+    materials = Blueprint("materials", __name__)
+
+    @materials.get("/items")
+    def list_items():
+        return {"data": [{"id": 1}]}
+
+    def migrate_to_v2(response):
+        payload = json.loads(response.get_data(as_text=True))
+        response.set_data(json.dumps({"items": payload["data"]}))
+        return response
+
+    contract_v1 = ResponseVersionContract().declare(
+        "v1", transform=migrate_to_v2, kinds=["result"]
+    )
+    contract_v2 = ResponseVersionContract().declare(
+        "v2",
+        transform=migrate_to_v2,
+        kinds=["result", "response", "error"],
+    )
+
+    app = Flask(__name__)
+    app.register_blueprint(
+        materials,
+        name="materials_v1",
+        url_prefix="/api/v1",
+        response_contract=contract_v1,
+    )
+    app.register_blueprint(
+        materials,
+        name="materials_v2",
+        url_prefix="/api/v2",
+        response_contract=contract_v2,
+    )
+
+Each request resolves the contract from the matched blueprint chain using
+the resolved mount name. The latest declaration's kinds decide which
+categories are transformed. When a declaration applies, its transform runs
+on the finalized response and a version receipt is written to the
+X-Response-Version and X-Version-Receipt headers (and exposed as
+response.version_receipt). Contracts are stored per mount name on the
+application instead of on the shared blueprint object, so the two mounts
+above never exchange receipts, including for nested blueprints and their
+error handlers.
+
+The effective declarations can be reviewed while generating URLs::
+
+    with app.test_request_context("/api/v2/items"):
+        url = url_for(".list_items")
+        review = app.review_response_contract()
+        assert review.version == "v2"
+        assert review.decision("error") is True
+
+    review = app.review_response_contract(name="materials_v1")
+    assert review.version == "v1"
+
+    for mount, mount_review in materials.review_response_contracts(app).items():
+        print(mount, mount_review.version, mount_review.kind_decisions())
+
+The contract classes and review objects are documented in the API reference.

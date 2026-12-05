@@ -6,12 +6,15 @@ from collections import defaultdict
 from functools import update_wrapper
 
 from .. import typing as ft
+from ..contracts import coerce_contract
+from ..contracts import extract_contract
 from .scaffold import _endpoint_from_view_func
 from .scaffold import _sentinel
 from .scaffold import Scaffold
 from .scaffold import setupmethod
 
 if t.TYPE_CHECKING:  # pragma: no cover
+    from ..contracts import ResponseVersionContract
     from .app import App
 
 DeferredSetupFunction = t.Callable[["BlueprintSetupState"], None]
@@ -83,6 +86,12 @@ class BlueprintSetupState:
         #: URL that was defined with the blueprint.
         self.url_defaults = dict(self.blueprint.url_values_defaults)
         self.url_defaults.update(self.options.get("url_defaults", ()))
+
+        #: The response version contract explicitly carried by this
+        #: registration's options, if any. The blueprint instance default
+        #: is not folded in here; the resolved contract for the mount is
+        #: stored in app.response_contracts[self.name].
+        self.response_contract = extract_contract(options)
 
     def add_url_rule(
         self,
@@ -183,6 +192,7 @@ class Blueprint(Scaffold):
         url_defaults: dict[str, t.Any] | None = None,
         root_path: str | None = None,
         cli_group: str | None = _sentinel,  # type: ignore[assignment]
+        response_contract: ResponseVersionContract | None = None,
     ):
         super().__init__(
             import_name=import_name,
@@ -208,6 +218,10 @@ class Blueprint(Scaffold):
 
         self.url_values_defaults = url_defaults
         self.cli_group = cli_group
+        #: Optional default response version contract for every mount of
+        #: this blueprint instance. A contract passed to
+        #: Flask.register_blueprint overrides it per mount.
+        self.response_contract = response_contract
         self._blueprints: list[tuple[Blueprint, dict[str, t.Any]]] = []
 
     def _check_setup_finished(self, f_name: str) -> None:
@@ -319,6 +333,16 @@ class Blueprint(Scaffold):
         app.blueprints[name] = self
         self._got_registered_once = True
         state = self.make_setup_state(app, options, first_bp_registration)
+
+        # Carry the response version contract on the resolved mount name.
+        # The registration option wins over a blueprint-instance default;
+        # keying by the dotted mount name keeps dual mounts of the same
+        # blueprint object (and nested mounts) isolated.
+        contract = extract_contract(options)
+        if contract is None and self.response_contract is not None:
+            contract = coerce_contract(self.response_contract)
+        if contract is not None:
+            app.response_contracts[name] = contract
 
         if self.has_static_folder:
             state.add_url_rule(

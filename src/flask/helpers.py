@@ -22,6 +22,7 @@ from .globals import session
 from .signals import message_flashed
 
 if t.TYPE_CHECKING:  # pragma: no cover
+    from .contracts import ContractReview
     from .wrappers import Response
 
 
@@ -249,6 +250,26 @@ def url_for(
         _external=_external,
         **values,
     )
+
+
+def review_response_contract(
+    endpoint: str | None = None, *, name: str | None = None
+) -> ContractReview | None:
+    """Review the effective response version declaration for a mount.
+
+    This proxies Flask.review_response_contract and is meant to be used
+    alongside url_for inside an application or request context to audit
+    which declaration is effective for the endpoint or mount being
+    generated.
+    """
+    return current_app.review_response_contract(endpoint, name=name)
+
+
+def inspect_response_contract(
+    endpoint: str | None = None, *, name: str | None = None
+) -> ContractReview | None:
+    """Alias for review_response_contract."""
+    return current_app.review_response_contract(endpoint, name=name)
 
 
 def redirect(

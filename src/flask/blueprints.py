@@ -12,6 +12,9 @@ from .sansio.blueprints import BlueprintSetupState as BlueprintSetupState  # noq
 from .sansio.scaffold import _sentinel
 
 if t.TYPE_CHECKING:  # pragma: no cover
+    from .app import Flask
+    from .contracts import ContractReview
+    from .contracts import ResponseVersionContract
     from .wrappers import Response
 
 
@@ -28,6 +31,8 @@ class Blueprint(SansioBlueprint):
         url_defaults: dict[str, t.Any] | None = None,
         root_path: str | None = None,
         cli_group: str | None = _sentinel,  # type: ignore
+        response_contract: ResponseVersionContract | None = None,
+        response_version_contract: ResponseVersionContract | None = None,
     ) -> None:
         super().__init__(
             name,
@@ -40,6 +45,11 @@ class Blueprint(SansioBlueprint):
             url_defaults,
             root_path,
             cli_group,
+            response_contract=(
+                response_contract
+                if response_contract is not None
+                else response_version_contract
+            ),
         )
 
         #: The Click command group for registering CLI commands for this
@@ -51,6 +61,22 @@ class Blueprint(SansioBlueprint):
         # Set the name of the Click group in case someone wants to add
         # the app's commands to another CLI tool.
         self.cli.name = self.name
+
+    def review_response_contracts(
+        self, app: Flask | None = None
+    ) -> dict[str, ContractReview]:
+        """Review the effective version declarations for every mount.
+
+        The same blueprint instance can be registered more than once with
+        different mount names and response contracts. This returns one
+        ContractReview (from flask.contracts) per mount of this instance
+        that carries a contract, keyed by the resolved mount name. It can
+        be called within an application/request context (then the current
+        app is used) or with an explicit app.
+        """
+        if app is None:
+            app = current_app._get_current_object()
+        return app.review_blueprint_contracts(self)
 
     def get_send_file_max_age(self, filename: str | None) -> int | None:
         """Used by :func:`send_file` to determine the ``max_age`` cache
