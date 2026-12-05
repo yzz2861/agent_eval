@@ -9,7 +9,13 @@ import sqlite3
 import tempfile
 import time
 
-from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
+from .core import (
+    DEFAULT_SETTINGS,
+    ENOVAL,
+    Cache,
+    Disk,
+    Timeout,
+)
 from .persistent import Deque, Index
 
 
@@ -312,6 +318,59 @@ class FanoutCache:
         if handle is ENOVAL:
             raise KeyError(key)
         return handle
+
+    def checkout(self, key, retry=False):
+        """Check out a file-backed value from the shard containing `key`."""
+        index = self._hash(key) % self._count
+        return self._shards[index].checkout(key, retry=retry)
+
+    def checkouts(self):
+        """Yield persistent checkout handles from all shards."""
+        for shard in self._shards:
+            for checkout in shard.checkouts():
+                yield checkout
+
+    def checkout_files(self):
+        """Yield paths to all files awaiting check-in from all shards."""
+        for shard in self._shards:
+            for path in shard.checkout_files():
+                yield path
+
+    def get_checkout(self, checkout_id):
+        """Reopen a checkout handle by identifier from any shard."""
+        for shard in self._shards:
+            try:
+                return shard.get_checkout(checkout_id)
+            except KeyError:
+                continue
+        raise KeyError(checkout_id)
+
+    def checkin(self, checkout, retry=False, force=False):
+        """Check in an externally edited checkout to its original shard."""
+        checkout_id = getattr(checkout, 'id', checkout)
+
+        for shard in self._shards:
+            try:
+                return shard.checkin(
+                    checkout_id, retry=retry, force=force
+                )
+            except KeyError:
+                continue
+        raise KeyError(checkout_id)
+
+    def release_checkout(self, checkout, retry=False):
+        """Remove an abandoned checkout from its original shard."""
+        checkout_id = getattr(checkout, 'id', checkout)
+
+        for shard in self._shards:
+            try:
+                return shard.release_checkout(checkout_id, retry=retry)
+            except KeyError:
+                continue
+        raise KeyError(checkout_id)
+
+    check_out = checkout
+    check_in = checkin
 
     def __contains__(self, key):
         """Return `True` if `key` matching item is found in cache.

@@ -11,6 +11,7 @@ import os
 import os.path as op
 import pickle
 import pickletools
+import shutil
 import sqlite3
 import struct
 import tempfile
@@ -36,6 +37,7 @@ class Constant(tuple):
 
 
 DBNAME = 'cache.db'
+CHECKOUTDIR = 'checkouts'
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
 
@@ -376,6 +378,29 @@ class Timeout(Exception):
     """Database timeout expired."""
 
 
+class CheckoutConflict(Exception):
+    """Cached item changed while it was checked out."""
+
+
+class Checkout:
+    """Handle to a file checked out from the cache."""
+
+    __slots__ = ('id', 'key', 'path', 'filename')
+
+    def __init__(self, checkout_id, key, path, filename):
+        self.id = checkout_id
+        self.key = key
+        self.path = path
+        self.filename = filename
+
+    def __repr__(self):
+        return 'Checkout(id=%r, key=%r, path=%r)' % (
+            self.id,
+            self.key,
+            self.path,
+        )
+
+
 class UnknownFileWarning(UserWarning):
     """Warning used by Cache.check for unknown files."""
 
@@ -521,12 +546,61 @@ class Cache:
             ' size INTEGER DEFAULT 0,'
             ' mode INTEGER DEFAULT 0,'
             ' filename TEXT,'
-            ' value BLOB)'
+            ' value BLOB,'
+            ' version INTEGER NOT NULL DEFAULT 1)'
         )
+
+        cache_columns = {
+            column[1]
+            for column in sql('PRAGMA table_info(Cache)').fetchall()
+        }
+
+        if 'version' not in cache_columns:
+            sql(
+                'ALTER TABLE Cache ADD COLUMN version INTEGER NOT NULL'
+                ' DEFAULT 2'
+            )
+
+        sql(
+            'CREATE TABLE IF NOT EXISTS Checkout ('
+            ' id TEXT PRIMARY KEY,'
+            ' key BLOB NOT NULL,'
+            ' raw INTEGER NOT NULL,'
+            ' rowid INTEGER,'
+            ' version INTEGER NOT NULL,'
+            ' store_time REAL,'
+            ' filename TEXT,'
+            ' path TEXT NOT NULL,'
+            ' created REAL NOT NULL,'
+            ' accessed REAL NOT NULL)'
+        )
+
+        sql(
+            'CREATE INDEX IF NOT EXISTS Checkout_key_raw'
+            ' ON Checkout(key, raw)'
+        )
+
+        checkout_columns = {
+            column[1]
+            for column in sql('PRAGMA table_info(Checkout)').fetchall()
+        }
+
+        if 'version' not in checkout_columns:
+            sql(
+                'ALTER TABLE Checkout ADD COLUMN version INTEGER NOT NULL'
+                ' DEFAULT 1'
+            )
 
         sql(
             'CREATE UNIQUE INDEX IF NOT EXISTS Cache_key_raw ON'
             ' Cache(key, raw)'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Cache_version_update'
+            ' AFTER UPDATE ON Cache FOR EACH ROW BEGIN'
+            ' UPDATE Cache SET version = OLD.version + 1'
+            ' WHERE rowid = NEW.rowid; END'
         )
 
         sql(
@@ -802,7 +876,9 @@ class Cache:
 
             if rows:
                 ((rowid, old_filename),) = rows
-                cleanup(old_filename)
+                protected_filenames = self._checkout_filenames(sql)
+                if old_filename not in protected_filenames:
+                    cleanup(old_filename)
                 self._row_update(rowid, now, columns)
             else:
                 self._row_insert(db_key, raw, now, columns)
@@ -880,6 +956,8 @@ class Cache:
         if cull_limit == 0:
             return
 
+        protected_filenames = self._checkout_filenames(sql)
+
         # Evict expired keys.
 
         select_expired_template = (
@@ -888,19 +966,25 @@ class Cache:
             ' ORDER BY expire_time LIMIT ?'
         )
 
-        select_expired = select_expired_template % 'filename'
-        rows = sql(select_expired, (now, cull_limit)).fetchall()
+        select_expired = select_expired_template % 'rowid, filename'
+        rows = self._filter_checkout_files(
+            sql(select_expired, (now, cull_limit)).fetchall(),
+            protected_filenames,
+        )
 
         if rows:
-            delete_expired = 'DELETE FROM Cache WHERE rowid IN (%s)' % (
-                select_expired_template % 'rowid'
+            selected = rows[:cull_limit]
+            rowids = [rowid for rowid, _ in selected]
+            placeholders = ','.join('?' for _ in rowids)
+            delete_expired = (
+                'DELETE FROM Cache WHERE rowid IN (%s)' % placeholders
             )
-            sql(delete_expired, (now, cull_limit))
+            sql(delete_expired, rowids)
 
-            for (filename,) in rows:
+            for _, filename in selected:
                 cleanup(filename)
 
-            cull_limit -= len(rows)
+            cull_limit -= len(selected)
 
             if cull_limit == 0:
                 return
@@ -912,17 +996,39 @@ class Cache:
         if select_policy is None or self.volume() < self.size_limit:
             return
 
-        select_filename = select_policy.format(fields='filename', now=now)
-        rows = sql(select_filename, (cull_limit,)).fetchall()
+        select_filename = select_policy.format(
+            fields='rowid, filename', now=now
+        )
+        rows = self._filter_checkout_files(
+            sql(select_filename, (cull_limit,)).fetchall(),
+            protected_filenames,
+        )
 
-        if rows:
+        selected = rows[:cull_limit]
+
+        if selected:
+            rowids = [rowid for rowid, _ in selected]
             delete = 'DELETE FROM Cache WHERE rowid IN (%s)' % (
-                select_policy.format(fields='rowid', now=now)
+                ','.join('?' for _ in rowids)
             )
-            sql(delete, (cull_limit,))
+            sql(delete, rowids)
 
-            for (filename,) in rows:
+            for _, filename in selected:
                 cleanup(filename)
+
+    def _checkout_filenames(self, sql):
+        rows = sql('SELECT DISTINCT filename FROM Checkout').fetchall()
+        return {filename for (filename,) in rows if filename is not None}
+
+    def _filter_checkout_files(self, rows, protected_filenames):
+        result = []
+
+        for row in rows:
+            if row[-1] in protected_filenames:
+                continue
+            result.append(row)
+
+        return result
 
     def touch(self, key, expire=None, retry=False):
         """Touch `key` in cache and update `expire` time.
@@ -1006,7 +1112,9 @@ class Cache:
                     cleanup(filename)
                     return False
 
-                cleanup(old_filename)
+                protected_filenames = self._checkout_filenames(sql)
+                if old_filename not in protected_filenames:
+                    cleanup(old_filename)
                 self._row_update(rowid, now, columns)
             else:
                 self._row_insert(db_key, raw, now, columns)
@@ -1252,6 +1360,272 @@ class Cache:
             raise KeyError(key)
         return handle
 
+    @property
+    def checkout_dir(self):
+        """Directory containing files checked out for external editing."""
+        return op.join(self._directory, CHECKOUTDIR)
+
+    def checkout(self, key, retry=False):
+        """Check out a file-backed value for external editing.
+
+        The cached value is not copied into SQLite. A hard link to the cache
+        artifact is created in the cache's ``checkouts`` directory. If hard
+        links are unsupported, the artifact is copied. The returned handle and
+        its SQLite registration survive process restarts.
+
+        :param key: key matching a file-backed item
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: Checkout handle
+        :raises KeyError: if key is not found or is not file-backed
+        :raises Timeout: if database timeout occurs
+
+        """
+        db_key, raw = self._disk.put(key)
+        now = time.time()
+        checkout_id = codecs.encode(os.urandom(16), 'hex').decode('utf-8')
+        checkout_rel = op.join(CHECKOUTDIR, checkout_id + '.val')
+        select = (
+            'SELECT rowid, version, store_time, mode, filename, value'
+            ' FROM Cache WHERE key = ? AND raw = ?'
+            ' AND (expire_time IS NULL OR expire_time > ?)'
+        )
+
+        with self._transact(
+            retry, filename=checkout_rel
+        ) as (sql, cleanup):
+            rows = sql(select, (db_key, raw, time.time())).fetchall()
+
+            if not rows:
+                raise KeyError(key)
+
+            rowid, version, store_time, _, filename, _ = rows[0]
+
+            if filename is None:
+                raise KeyError(key)
+
+            checkout_path = op.join(self._directory, checkout_rel)
+            source_path = op.join(self._directory, filename)
+
+            os.makedirs(self.checkout_dir, exist_ok=True)
+
+            try:
+                os.link(source_path, checkout_path)
+            except OSError:
+                shutil.copyfile(source_path, checkout_path)
+
+            try:
+                sql(
+                    'INSERT INTO Checkout('
+                    ' id, key, raw, rowid, version, store_time, filename,'
+                    ' path, created, accessed)'
+                    ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (
+                        checkout_id,
+                        db_key,
+                        raw,
+                        rowid,
+                        version,
+                        store_time,
+                        filename,
+                        checkout_rel,
+                        now,
+                        now,
+                    ),
+                )
+            except BaseException:
+                cleanup(checkout_rel)
+                raise
+
+            return Checkout(checkout_id, key, checkout_path, filename)
+
+    def checkouts(self):
+        """Yield persistent handles for all checked-out files."""
+        rows = self._sql(
+            'SELECT id, key, raw, path FROM Checkout ORDER BY created'
+        ).fetchall()
+
+        for checkout_id, db_key, raw, path in rows:
+            yield Checkout(
+                checkout_id,
+                self._disk.get(db_key, raw),
+                op.join(self._directory, path),
+                None,
+            )
+
+    def checkout_files(self):
+        """Yield paths to all files awaiting check-in."""
+        rows = self._sql(
+            'SELECT path FROM Checkout ORDER BY created'
+        ).fetchall()
+
+        for (path,) in rows:
+            yield op.join(self._directory, path)
+
+    def get_checkout(self, checkout_id):
+        """Return a reopened checkout handle by identifier.
+
+        :param str checkout_id: checkout identifier
+        :return: Checkout handle
+        :raises KeyError: if no checkout exists with `checkout_id`
+
+        """
+        rows = self._sql(
+            'SELECT key, raw, path FROM Checkout WHERE id = ?',
+            (checkout_id,),
+        ).fetchall()
+
+        if not rows:
+            raise KeyError(checkout_id)
+
+        db_key, raw, path = rows[0]
+        return Checkout(
+            checkout_id,
+            self._disk.get(db_key, raw),
+            op.join(self._directory, path),
+            None,
+        )
+
+    def checkin(self, checkout, retry=False, force=False):
+        """Check in an externally edited file and write it back to its key.
+
+        Raise :exc:`CheckoutConflict` if the original cache row was replaced
+        or deleted while the file was checked out. Set `force` to True to
+        overwrite the current item despite that conflict.
+
+        :param checkout: Checkout handle or checkout identifier
+        :param bool retry: retry if database timeout occurs (default False)
+        :param bool force: overwrite current item after a conflict
+        :return: True if item was set
+        :raises KeyError: if checkout does not exist or its file is missing
+        :raises CheckoutConflict: if the original item changed
+        :raises Timeout: if database timeout occurs
+
+        """
+        checkout_id = getattr(checkout, 'id', checkout)
+        now = time.time()
+
+        with self._transact(retry) as (sql, cleanup):
+            rows = sql(
+                'SELECT key, raw, rowid, version, store_time, path'
+                ' FROM Checkout'
+                ' WHERE id = ?',
+                (checkout_id,),
+            ).fetchall()
+
+            if not rows:
+                raise KeyError(checkout_id)
+
+            (
+                db_key,
+                raw,
+                old_rowid,
+                old_version,
+                old_store_time,
+                path,
+            ) = rows[0]
+            checkout_path = op.join(self._directory, path)
+
+            if not op.isfile(checkout_path):
+                raise KeyError(checkout_id)
+
+            current = sql(
+                'SELECT rowid, version, store_time FROM Cache'
+                ' WHERE key = ? AND raw = ?',
+                (db_key, raw),
+            ).fetchall()
+
+            if current:
+                (
+                    (current_rowid, current_version, current_store_time),
+                ) = current
+                changed = (
+                    current_rowid != old_rowid
+                    or current_store_time != old_store_time
+                    or current_version != old_version
+                )
+            else:
+                changed = True
+
+            if changed and not force:
+                raise CheckoutConflict(checkout_id)
+
+            key = self._disk.get(db_key, raw)
+            current_filename = None
+
+            if current:
+                current_filename = sql(
+                    'SELECT filename FROM Cache WHERE rowid = ?',
+                    (current_rowid,),
+                ).fetchone()[0]
+
+            with open(checkout_path, 'rb') as reader:
+                size, mode, filename, value = self._disk.store(
+                    reader, True, key=key
+                )
+
+            columns = (None, None, size, mode, filename, value)
+
+            try:
+                if current:
+                    cleanup(current_filename)
+                    self._row_update(current_rowid, now, columns)
+                else:
+                    self._row_insert(db_key, raw, now, columns)
+
+                sql(
+                    'DELETE FROM Checkout WHERE id = ?',
+                    (checkout_id,),
+                )
+                cleanup(path)
+            except BaseException:
+                if filename is not None:
+                    self._disk.remove(filename)
+                raise
+            return True
+
+    def release_checkout(self, checkout, retry=False):
+        """Remove a checkout registration and its editable file.
+
+        Use this method to reclaim an abandoned checkout. The corresponding
+        cache item is left unchanged.
+
+        :param checkout: Checkout handle or checkout identifier
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: True if checkout was removed
+        :raises KeyError: if checkout does not exist
+        :raises Timeout: if database timeout occurs
+
+        """
+        checkout_id = getattr(checkout, 'id', checkout)
+
+        with self._transact(retry) as (sql, cleanup):
+            rows = sql(
+                'SELECT path, filename, key, raw FROM Checkout'
+                ' WHERE id = ?',
+                (checkout_id,),
+            ).fetchall()
+
+            if not rows:
+                raise KeyError(checkout_id)
+
+            path, filename, db_key, raw = rows[0]
+            current_filename = sql(
+                'SELECT filename FROM Cache WHERE key = ? AND raw = ?',
+                (db_key, raw),
+            ).fetchall()
+            current_filenames = {
+                row[0] for row in current_filename if row[0] is not None
+            }
+            sql('DELETE FROM Checkout WHERE id = ?', (checkout_id,))
+            cleanup(path)
+
+            if filename is not None and filename not in current_filenames:
+                cleanup(filename)
+            return True
+
+    check_out = checkout
+    check_in = checkin
+
     def __contains__(self, key):
         """Return `True` if `key` matching item is found in cache.
 
@@ -1312,6 +1686,7 @@ class Cache:
                 return default
 
             ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
+            protected_filenames = self._checkout_filenames(sql)
 
             sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
@@ -1321,7 +1696,7 @@ class Cache:
             # Key was deleted before we could retrieve result.
             return default
         finally:
-            if filename is not None:
+            if filename is not None and filename not in protected_filenames:
                 self._disk.remove(filename)
 
         if expire_time and tag:
@@ -1359,8 +1734,10 @@ class Cache:
                 raise KeyError(key)
 
             ((rowid, filename),) = rows
+            protected_filenames = self._checkout_filenames(sql)
             sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
-            cleanup(filename)
+            if filename not in protected_filenames:
+                cleanup(filename)
 
             return True
 
@@ -1960,6 +2337,30 @@ class Cache:
                     if fix:
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
+                checkout_rows = sql(
+                    'SELECT id, path FROM Checkout'
+                ).fetchall()
+                checkout_filenames = sql(
+                    'SELECT DISTINCT filename FROM Checkout'
+                    ' WHERE filename IS NOT NULL'
+                ).fetchall()
+
+                for (filename,) in checkout_filenames:
+                    filenames.add(op.join(self._directory, filename))
+
+                for checkout_id, path in checkout_rows:
+                    full_path = op.join(self._directory, path)
+                    filenames.add(full_path)
+
+                    if not op.exists(full_path):
+                        warnings.warn('checkout file not found: %s' % full_path)
+
+                        if fix:
+                            sql(
+                                'DELETE FROM Checkout WHERE id = ?',
+                                (checkout_id,),
+                            )
+
                 # Check file system against Cache.filename.
 
                 for dirpath, _, files in os.walk(self._directory):
@@ -1968,6 +2369,8 @@ class Cache:
 
                     for full_path in error:
                         if DBNAME in full_path:
+                            continue
+                        if CHECKOUTDIR in full_path.split(op.sep):
                             continue
 
                         message = 'unknown file: %s' % full_path
@@ -2129,7 +2532,9 @@ class Cache:
         if select_policy is None:
             return 0
 
-        select_filename = select_policy.format(fields='filename', now=now)
+        select_filename = select_policy.format(
+            fields='rowid, filename', now=now
+        )
 
         try:
             while self.volume() > self.size_limit:
@@ -2138,15 +2543,25 @@ class Cache:
 
                     if not rows:
                         break
+                    protected_filenames = self._checkout_filenames(sql)
+                    rows = [
+                        row
+                        for row in rows
+                        if row[-1] not in protected_filenames
+                    ]
+
+                    if not rows:
+                        return count
 
                     count += len(rows)
+                    rowids = [rowid for rowid, _ in rows]
                     delete = (
                         'DELETE FROM Cache WHERE rowid IN (%s)'
-                        % select_policy.format(fields='rowid', now=now)
+                        % ','.join('?' for _ in rowids)
                     )
-                    sql(delete, (10,))
+                    sql(delete, rowids)
 
-                    for (filename,) in rows:
+                    for _, filename in rows:
                         cleanup(filename)
         except Timeout:
             raise Timeout(count) from None
@@ -2184,21 +2599,28 @@ class Cache:
     ):
         count = 0
         delete = 'DELETE FROM Cache WHERE rowid IN (%s)'
+        cursor_index = 0 if arg_index == row_index else arg_index
+        last_seen = args[cursor_index]
 
         try:
             while True:
                 with self._transact(retry) as (sql, cleanup):
-                    rows = sql(select, args).fetchall()
+                    query_args = list(args)
+                    query_args[cursor_index] = last_seen
+                    rows = sql(select, query_args).fetchall()
 
                     if not rows:
                         break
+
+                    protected_filenames = self._checkout_filenames(sql)
 
                     count += len(rows)
                     sql(delete % ','.join(str(row[0]) for row in rows))
 
                     for row in rows:
-                        args[arg_index] = row[row_index]
-                        cleanup(row[-1])
+                        last_seen = row[cursor_index]
+                        if row[-1] not in protected_filenames:
+                            cleanup(row[-1])
 
         except Timeout:
             raise Timeout(count) from None

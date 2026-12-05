@@ -360,6 +360,21 @@ def test_read_keyerror(cache):
             pass
 
 
+def test_checkout_roundtrip(cache):
+    cache.set('image', b'abcd' * 2**20)
+    handle = cache.checkout('image')
+
+    with open(handle.path, 'r+b') as editor:
+        editor.write(b'edited')
+
+    cache.close()
+    reopened = dc.FanoutCache(cache.directory)
+
+    assert reopened.get_checkout(handle.id).path == handle.path
+    assert reopened.checkin(handle)
+    assert reopened['image'].startswith(b'edited')
+
+
 def test_getitem_keyerror(cache):
     with pytest.raises(KeyError):
         cache[0]

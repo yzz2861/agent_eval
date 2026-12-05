@@ -390,6 +390,39 @@ deleted manually.
 
 To permanently delete the cache, recursively remove the cache's directory.
 
+Checkouts
+.........
+
+File-backed values can be checked out for editing in place without storing
+another copy of the large value in SQLite. The cache creates a hard link to
+the artifact and stores checkout metadata in a separate SQLite table. Normal
+cache reads continue to use the original artifact, and cleanup protects files
+that are still checked out.
+
+::
+
+    checkout = cache.checkout('image')
+    with open(checkout.path, 'r+b') as editor:
+        editor.write(b'updated image')
+    cache.checkin(checkout)
+
+Checkout metadata and editable files survive process restarts. Reopen a
+checkout by identifier, enumerate all pending files, or ask a maintainer
+process to reclaim an abandoned checkout.
+
+::
+
+    handle = cache.get_checkout(checkout.id)
+    paths = list(cache.checkout_files())
+    cache.release_checkout(handle)
+
+If another process replaces or deletes the original key before check-in, then
+:meth:`checkin <diskcache.Cache.checkin>` raises
+:exc:`CheckoutConflict <diskcache.CheckoutConflict>`. The editable file is
+left in place. Pass ``force=True`` to overwrite the current cache item or use
+:meth:`release_checkout <diskcache.Cache.release_checkout>` to discard the
+checkout.
+
 .. _tutorial-fanoutcache:
 
 FanoutCache

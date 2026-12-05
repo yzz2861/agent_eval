@@ -594,6 +594,189 @@ def test_check(cache):
     assert len(cache.check()) == 0  # Should display no warnings.
 
 
+def test_checkout_checkin_roundtrip(cache):
+    value = b'a' * 2**20
+    cache['image'] = value
+
+    with cache.read('image') as reader:
+        original_path = reader.name
+
+    handle = cache.checkout('image')
+
+    assert op.isfile(handle.path)
+    assert op.dirname(handle.path) == op.join(
+        cache.directory, 'checkouts'
+    )
+    assert os.stat(handle.path).st_ino == os.stat(original_path).st_ino
+    checkout_columns = {
+        column[1]
+        for column in cache._sql('PRAGMA table_info(Checkout)').fetchall()
+    }
+    assert 'value' not in checkout_columns
+    assert cache['image'] == value
+    with cache.read('image') as reader:
+        assert reader.read() == value
+
+    with open(handle.path, 'r+b') as editor:
+        editor.write(b'b' * 10)
+
+    cache.close()
+    reopened = dc.Cache(cache.directory)
+    recovered = reopened.get_checkout(handle.id)
+
+    assert recovered.path == handle.path
+    assert recovered.key == 'image'
+    assert reopened.checkin(handle.id)
+    assert reopened['image'].startswith(b'b' * 10)
+    assert not op.exists(handle.path)
+    assert len(reopened.check(fix=True)) == 0
+
+
+def test_checkout_conflict_and_force(cache):
+    cache['image'] = b'a' * 2**20
+    handle = cache.checkout('image')
+
+    with open(handle.path, 'r+b') as editor:
+        editor.write(b'edited')
+
+    cache['image'] = b'c' * 2**20
+
+    with pytest.raises(dc.CheckoutConflict):
+        cache.checkin(handle)
+
+    assert op.exists(handle.path)
+    assert cache['image'] == b'c' * 2**20
+    assert cache.checkin(handle, force=True)
+    assert cache['image'].startswith(b'edited')
+
+
+def test_checkout_conflicts_after_touch(cache):
+    cache['image'] = b'a' * 2**20
+    handle = cache.checkout('image')
+
+    assert cache.touch('image', expire=60)
+
+    with pytest.raises(dc.CheckoutConflict):
+        cache.checkin(handle)
+
+
+def test_checkout_cleanup_protection_and_recovery(cache):
+    cache.reset('eviction_policy', 'least-recently-stored')
+    cache.reset('size_limit', 2**20)
+    cache.reset('cull_limit', 0)
+    cache['image'] = b'a' * 2**20
+    handle = cache.checkout('image')
+    cache.reset('cull_limit', 10)
+    original_row = cache._sql(
+        'SELECT rowid, filename FROM Cache WHERE filename IS NOT NULL'
+    ).fetchone()
+
+    cache['other'] = b'b' * 2**20
+    cache.cull()
+    cache.expire()
+    cache.check(fix=True)
+
+    assert op.exists(handle.path)
+    assert cache._sql(
+        'SELECT COUNT(*) FROM Checkout WHERE id = ?', (handle.id,)
+    ).fetchone()[0] == 1
+    assert cache._sql(
+        'SELECT filename FROM Cache WHERE rowid = ?', (original_row[0],)
+    ).fetchone()[0] == original_row[1]
+
+    handles = list(cache.checkouts())
+    assert [item.id for item in handles] == [handle.id]
+    assert cache.release_checkout(handle)
+    assert not op.exists(handle.path)
+
+
+def test_checkout_requires_file_backed_value(cache):
+    cache['small'] = b'small'
+
+    with pytest.raises(KeyError):
+        cache.checkout('small')
+
+
+def test_checkout_survives_explicit_cache_removal(cache):
+    cache.set('expired', b'e' * 2**20, expire=0.01)
+    cache['delete'] = b'd' * 2**20
+    cache['clear'] = b'c' * 2**20
+    expired = cache.checkout('expired')
+    delete = cache.checkout('delete')
+    clear = cache.checkout('clear')
+
+    time.sleep(0.02)
+    assert cache.expire() == 1
+    assert cache.delete('delete') is True
+    assert cache.clear() == 1
+
+    for handle in (expired, delete, clear):
+        assert op.exists(handle.path)
+        assert cache.get_checkout(handle.id).path == handle.path
+
+    for handle in (expired, delete, clear):
+        assert cache.release_checkout(handle)
+        assert not op.exists(handle.path)
+
+    assert cache.check(fix=True) == []
+
+
+def test_checkout_maintenance_recovery(cache):
+    cache['image'] = b'a' * 2**20
+    handle = cache.checkout('image')
+    cache.close()
+
+    reopened = dc.Cache(cache.directory)
+    recovered = list(reopened.checkouts())
+
+    assert len(recovered) == 1
+    assert recovered[0].id == handle.id
+    assert recovered[0].key == 'image'
+    assert recovered[0].path == handle.path
+    assert list(reopened.checkout_files()) == [handle.path]
+    assert reopened.release_checkout(handle.id)
+    assert list(reopened.checkouts()) == []
+
+
+def test_checkout_version_migration():
+    directory = tempfile.mkdtemp()
+
+    try:
+        with dc.Cache(directory, disk_min_file_size=1024) as cache:
+            cache['image'] = b'a' * 2048
+            cache._sql('ALTER TABLE Cache RENAME TO Cache_old')
+            cache._sql(
+                'CREATE TABLE Cache ('
+                ' rowid INTEGER PRIMARY KEY,'
+                ' key BLOB,'
+                ' raw INTEGER,'
+                ' store_time REAL,'
+                ' expire_time REAL,'
+                ' access_time REAL,'
+                ' access_count INTEGER DEFAULT 0,'
+                ' tag BLOB,'
+                ' size INTEGER DEFAULT 0,'
+                ' mode INTEGER DEFAULT 0,'
+                ' filename TEXT,'
+                ' value BLOB)'
+            )
+            cache._sql(
+                'INSERT INTO Cache SELECT rowid, key, raw, store_time,'
+                ' expire_time, access_time, access_count, tag, size, mode,'
+                ' filename, value FROM Cache_old'
+            )
+            cache._sql('DROP TABLE Cache_old')
+
+        with dc.Cache(directory) as cache:
+            handle = cache.checkout('image')
+            cache['image'] = b'b' * 2048
+
+            with pytest.raises(dc.CheckoutConflict):
+                cache.checkin(handle)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 def test_integrity_check(cache):
     for value in range(1000):
         cache[value] = value

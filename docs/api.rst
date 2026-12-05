@@ -126,6 +126,14 @@ Read the :ref:`Disk tutorial <tutorial-disk>` for details.
    :special-members:
    :exclude-members: __weakref__
 
+Checkouts
+---------
+
+.. autoclass:: diskcache.Checkout
+   :members:
+
+.. autoexception:: diskcache.CheckoutConflict
+
 Timeout
 -------
 
