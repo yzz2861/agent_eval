@@ -153,6 +153,45 @@ using the ``basic_parse`` function:
                     if event == 'map_key' and value == 'name')
 
 
+Scoped aggregation
+------------------
+
+When a single huge JSON document holds many independent sections,
+consumers often want to publish per-section statistics
+as soon as each section has been read,
+while still knowing exactly which statistics are invalid
+if the document turns out to be truncated
+before its upper levels are closed.
+The optional ``ijson.scoped`` module provides this
+on top of the ``parse`` events:
+
+.. code-block:: python
+
+    import ijson
+    from ijson.scoped import ScopedAggregator
+
+    aggregator = ScopedAggregator(scope_prefix='profiles.item')
+    try:
+        for prefix, event, value in ijson.parse(source):
+            committed = aggregator.feed(prefix, event, value)
+            if committed is not None:
+                publish(committed.value)   # final stats for one profile
+    except ijson.IncompleteJSONError:
+        aggregator.revoke()                # invalidate still-open scopes
+
+While a scope is open, ``aggregator.tentative`` exposes
+its live, partial accumulator.
+When its container closes, the scope is *committed*
+and its value is final.
+If parsing fails, ``aggregator.revoke()`` explicitly marks
+every still-open scope as *revoked*;
+scopes committed earlier stay confirmed.
+The default reducer computes ``count``/``sum``/``min``/``max``
+over numeric values;
+custom reducers and scope selectors are supported --
+see the ``ijson.scoped`` module docstrings for details.
+
+
 Command line
 ------------
 
