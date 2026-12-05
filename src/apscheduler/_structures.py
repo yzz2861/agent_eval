@@ -10,7 +10,7 @@ from attr.setters import frozen
 from attrs.validators import and_, gt, instance_of, matches_re, min_len, optional
 
 from ._converters import as_aware_datetime, as_enum, as_timedelta
-from ._enums import CoalescePolicy, JobOutcome
+from ._enums import CalendarEntryType, CoalescePolicy, JobOutcome
 from ._utils import UnsetValue, unset
 from ._validators import if_not_unset, valid_metadata
 from .abc import Serializer, Trigger
@@ -256,6 +256,46 @@ class ScheduleResult:
     trigger: Trigger
     last_fire_time: datetime
     next_fire_time: datetime | None
+
+
+@attrs.define(kw_only=True, frozen=True)
+class CalendarEntry:
+    """
+    Represents an item found in a schedule calendar query within a given time window.
+
+    Two kinds of entries are distinguished:
+
+    * :attr:`~apscheduler.CalendarEntryType.job` entries describe jobs that have
+      already been dispatched from a schedule
+    * :attr:`~apscheduler.CalendarEntryType.schedule_candidate` entries describe fire
+      times that a schedule would still dispatch a job for
+
+    Entries of both kinds expose the same identity key (``schedule_id`` and
+    ``fire_time``), so callers can recognize the situation where the same scheduled
+    occurrence has just transitioned from being a pending candidate to a dispatched
+    job (for example, while its schedule is acquired and being processed). When a
+    matching job already exists for a candidate, only the job entry is returned and the
+    candidate is suppressed.
+
+    :var type: whether the entry represents a dispatched job or an undispatched
+        schedule candidate
+    :var schedule_id: identifier of the schedule the entry originates from
+    :var task_id: identifier of the task associated with the schedule
+    :var fire_time: the UTC instant at which the occurrence is scheduled to fire (for
+        jobs, the original scheduled fire time without any jitter applied)
+    :var job_id: identifier of the dispatched job, or ``None`` for schedule candidates
+    :var job: the dispatched job, or ``None`` for schedule candidates
+    :var schedule: the originating schedule, or ``None`` for job entries whose
+        schedule has already been removed from the store
+    """
+
+    type: CalendarEntryType
+    schedule_id: str
+    task_id: str
+    fire_time: datetime = attrs.field(converter=as_aware_datetime)
+    job_id: UUID | None = attrs.field(default=None)
+    job: Job | None = attrs.field(default=None)
+    schedule: Schedule | None = attrs.field(default=None)
 
 
 @attrs.define(kw_only=True, order=False)

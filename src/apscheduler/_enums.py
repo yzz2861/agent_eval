@@ -135,3 +135,22 @@ class CoalescePolicy(Enum):
     earliest = auto()
     latest = auto()
     all = auto()
+
+
+class CalendarEntryType(Enum):
+    """
+    Identifies the kind of a calendar entry returned by a data store.
+
+    .. attribute:: job
+
+        a job that has already been dispatched (added to the job queue) from a
+        schedule and whose scheduled fire time falls within the queried time window
+
+    .. attribute:: schedule_candidate
+
+        a fire time that a schedule is still expected to produce a job for, but for
+        which no job has been dispatched yet
+    """
+
+    job = auto()
+    schedule_candidate = auto()

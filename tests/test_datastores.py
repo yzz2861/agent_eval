@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 from urllib.parse import unquote
+from zoneinfo import ZoneInfo
 
 import anyio
 import pytest
@@ -16,6 +17,7 @@ from anyio import CancelScope
 from pytest_mock.plugin import MockerFixture
 
 from apscheduler import (
+    CalendarEntryType,
     CoalescePolicy,
     ConflictPolicy,
     DeserializationError,
@@ -38,7 +40,9 @@ from apscheduler.datastores.base import BaseExternalDataStore
 from apscheduler.datastores.memory import MemoryDataStore
 from apscheduler.datastores.mongodb import MongoDBDataStore
 from apscheduler.datastores.sqlalchemy import SQLAlchemyDataStore
+from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 if TYPE_CHECKING:
     from time_machine import TimeMachineFixture
@@ -923,6 +927,191 @@ async def test_reap_abandoned_jobs(
 
     task = await datastore.get_task("task1")
     assert task.running_jobs == 0
+
+
+async def test_get_calendar_entries_schedule_candidates(datastore: DataStore) -> None:
+    trigger = IntervalTrigger(hours=1, start_time=datetime(2020, 9, 13, 10, tzinfo=UTC))
+    schedule = Schedule(id="s1", task_id="task1", job_executor="async", trigger=trigger)
+    schedule.next_fire_time = trigger.next()
+    await datastore.add_schedule(schedule, ConflictPolicy.exception)
+
+    entries = await datastore.get_calendar_entries(
+        datetime(2020, 9, 13, 9, 30, tzinfo=UTC),
+        datetime(2020, 9, 13, 13, 30, tzinfo=UTC),
+    )
+    assert [entry.fire_time for entry in entries] == [
+        datetime(2020, 9, 13, hour, tzinfo=UTC) for hour in (10, 11, 12, 13)
+    ]
+    assert all(
+        entry.type is CalendarEntryType.schedule_candidate
+        and entry.schedule_id == "s1"
+        and entry.task_id == "task1"
+        and entry.job is None
+        and entry.job_id is None
+        for entry in entries
+    )
+
+
+async def test_get_calendar_entries_does_not_consume_trigger(
+    datastore: DataStore,
+) -> None:
+    trigger = IntervalTrigger(hours=1, start_time=datetime(2020, 9, 13, 10, tzinfo=UTC))
+    schedule = Schedule(id="s1", task_id="task1", job_executor="async", trigger=trigger)
+    schedule.next_fire_time = trigger.next()
+    await datastore.add_schedule(schedule, ConflictPolicy.exception)
+
+    trigger_state = trigger.__getstate__()
+    await datastore.get_calendar_entries(
+        datetime(2020, 9, 13, tzinfo=UTC), datetime(2020, 9, 20, tzinfo=UTC)
+    )
+
+    # Re-fetch the schedule and check that the trigger state was not advanced
+    stored = (await datastore.get_schedules({"s1"}))[0]
+    assert stored.trigger.__getstate__() == trigger_state
+    assert stored.next_fire_time == datetime(2020, 9, 13, 10, tzinfo=UTC)
+
+    # The trigger still produces the same first fire time for the scheduler
+    assert stored.trigger.next() == datetime(2020, 9, 13, 11, tzinfo=UTC)
+
+
+async def test_get_calendar_entries_dispatch_race(datastore: DataStore) -> None:
+    trigger = IntervalTrigger(hours=1, start_time=datetime(2020, 9, 13, 10, tzinfo=UTC))
+    schedule = Schedule(id="s1", task_id="task1", job_executor="async", trigger=trigger)
+    schedule.next_fire_time = trigger.next()
+    await datastore.add_schedule(schedule, ConflictPolicy.exception)
+
+    # Dispatch a job for the 11:00 occurrence (with jitter applied)
+    scheduled_time = datetime(2020, 9, 13, 11, tzinfo=UTC)
+    job = Job(
+        task_id="task1",
+        schedule_id="s1",
+        executor="async",
+        scheduled_fire_time=scheduled_time + timedelta(seconds=3),
+        jitter=timedelta(seconds=3),
+    )
+    await datastore.add_job(job)
+
+    entries = await datastore.get_calendar_entries(
+        datetime(2020, 9, 13, 9, 30, tzinfo=UTC),
+        datetime(2020, 9, 13, 13, 30, tzinfo=UTC),
+    )
+    assert [entry.fire_time for entry in entries] == [
+        datetime(2020, 9, 13, hour, tzinfo=UTC) for hour in (10, 11, 12, 13)
+    ]
+
+    job_entry = entries[1]
+    assert job_entry.type is CalendarEntryType.job
+    assert job_entry.job_id == job.id
+    assert job_entry.job is not None
+    assert job_entry.schedule is not None
+    assert job_entry.schedule.id == "s1"
+
+    # The candidate for the same occurrence was suppressed by the dispatched job
+    candidate_times = [
+        entry.fire_time
+        for entry in entries
+        if entry.type is CalendarEntryType.schedule_candidate
+    ]
+    assert scheduled_time not in candidate_times
+
+
+async def test_get_calendar_entries_includes_acquired_schedule(
+    datastore: DataStore,
+) -> None:
+    trigger = IntervalTrigger(hours=1, start_time=datetime(2020, 9, 13, 10, tzinfo=UTC))
+    schedule = Schedule(id="s1", task_id="task1", job_executor="async", trigger=trigger)
+    schedule.next_fire_time = trigger.next()
+    await datastore.add_schedule(schedule, ConflictPolicy.exception)
+
+    # Acquire the schedule but do not release it yet
+    acquired = await datastore.acquire_schedules(
+        "scheduler-id", timedelta(seconds=30), 10
+    )
+    assert [schedule_.id for schedule_ in acquired] == ["s1"]
+
+    entries = await datastore.get_calendar_entries(
+        datetime(2020, 9, 13, 9, 30, tzinfo=UTC),
+        datetime(2020, 9, 13, 13, 30, tzinfo=UTC),
+    )
+    assert len(entries) == 4
+    assert all(entry.schedule_id == "s1" for entry in entries)
+
+
+async def test_get_calendar_entries_skips_paused_and_exhausted(
+    datastore: DataStore,
+) -> None:
+    trigger = IntervalTrigger(hours=1, start_time=datetime(2020, 9, 13, 10, tzinfo=UTC))
+    paused_schedule = Schedule(
+        id="paused",
+        task_id="task1",
+        job_executor="async",
+        trigger=trigger,
+        paused=True,
+    )
+    paused_schedule.next_fire_time = trigger.next()
+    await datastore.add_schedule(paused_schedule, ConflictPolicy.exception)
+
+    exhausted_trigger = DateTrigger(datetime(2020, 9, 13, 12, tzinfo=UTC))
+    exhausted_schedule = Schedule(
+        id="exhausted",
+        task_id="task1",
+        job_executor="async",
+        trigger=exhausted_trigger,
+    )
+    exhausted_schedule.next_fire_time = None
+    await datastore.add_schedule(exhausted_schedule, ConflictPolicy.exception)
+
+    entries = await datastore.get_calendar_entries(
+        datetime(2020, 9, 13, tzinfo=UTC), datetime(2020, 9, 14, tzinfo=UTC)
+    )
+    assert entries == []
+
+
+async def test_get_calendar_entries_dst_fallback(datastore: DataStore) -> None:
+    new_york = ZoneInfo("America/New_York")
+    trigger = CronTrigger(
+        minute=30,
+        hour=1,
+        start_time=datetime(2025, 11, 1, tzinfo=new_york),
+        timezone=new_york,
+    )
+    schedule = Schedule(id="s1", task_id="task1", job_executor="async", trigger=trigger)
+    schedule.next_fire_time = trigger.next()
+    await datastore.add_schedule(schedule, ConflictPolicy.exception)
+
+    entries = await datastore.get_calendar_entries(
+        datetime(2025, 11, 2, 1, 30, tzinfo=new_york),
+        datetime(2025, 11, 2, 2, 30, tzinfo=new_york),
+    )
+    assert len(entries) == 2
+
+    local_times = [entry.fire_time.astimezone(new_york) for entry in entries]
+    assert [local.replace(tzinfo=None) for local in local_times] == [
+        datetime(2025, 11, 2, 1, 30),
+        datetime(2025, 11, 2, 1, 30),
+    ]
+    assert [local.fold for local in local_times] == [0, 1]
+
+    # The two entries are distinct UTC instants and thus two separate entries
+    assert entries[0].fire_time.timestamp() != entries[1].fire_time.timestamp()
+
+
+async def test_get_calendar_entries_invalid_bounds(datastore: DataStore) -> None:
+    with pytest.raises(ValueError, match="timezone aware"):
+        await datastore.get_calendar_entries(
+            datetime(2020, 9, 13), datetime(2020, 9, 14, tzinfo=UTC)
+        )
+
+    with pytest.raises(ValueError, match="timezone aware"):
+        await datastore.get_calendar_entries(
+            datetime(2020, 9, 13, tzinfo=UTC), datetime(2020, 9, 14)
+        )
+
+    with pytest.raises(ValueError, match="end must be later"):
+        await datastore.get_calendar_entries(
+            datetime(2020, 9, 14, tzinfo=UTC),
+            datetime(2020, 9, 13, tzinfo=UTC),
+        )
 
 
 class TestRepr:

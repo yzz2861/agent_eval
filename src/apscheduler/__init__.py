@@ -6,6 +6,7 @@ from ._context import current_async_scheduler as current_async_scheduler
 from ._context import current_job as current_job
 from ._context import current_scheduler as current_scheduler
 from ._decorators import task as task
+from ._enums import CalendarEntryType as CalendarEntryType
 from ._enums import CoalescePolicy as CoalescePolicy
 from ._enums import ConflictPolicy as ConflictPolicy
 from ._enums import JobOutcome as JobOutcome
@@ -43,6 +44,7 @@ from ._retry import RetryMixin as RetryMixin
 from ._retry import RetrySettings as RetrySettings
 from ._schedulers.async_ import AsyncScheduler as AsyncScheduler
 from ._schedulers.sync import Scheduler as Scheduler
+from ._structures import CalendarEntry as CalendarEntry
 from ._structures import Job as Job
 from ._structures import JobResult as JobResult
 from ._structures import Schedule as Schedule

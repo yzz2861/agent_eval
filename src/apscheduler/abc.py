@@ -11,7 +11,14 @@ from uuid import UUID
 if TYPE_CHECKING:
     from ._enums import ConflictPolicy
     from ._events import Event, T_Event
-    from ._structures import Job, JobResult, Schedule, ScheduleResult, Task
+    from ._structures import (
+        CalendarEntry,
+        Job,
+        JobResult,
+        Schedule,
+        ScheduleResult,
+        Task,
+    )
 
 
 class Trigger(Iterator[datetime], metaclass=ABCMeta):
@@ -289,6 +296,43 @@ class DataStore(metaclass=ABCMeta):
         """
         Return the earliest upcoming run time of all the schedules in the store, or
         ``None`` if there are no active schedules.
+        """
+
+    @abstractmethod
+    async def get_calendar_entries(
+        self, start: datetime, end: datetime
+    ) -> list[CalendarEntry]:
+        """
+        Get the scheduled occurrences within the given time window.
+
+        The window is defined in local wall-clock time. Both bounds must be timezone
+        aware datetimes. The query is half-open: an occurrence exactly at ``start`` is
+        included while one exactly at ``end`` is not. Localizing the bounds this way
+        means that, during an autumn daylight saving time fallback, both UTC instants
+        mapping to the repeated local time fall inside a matching window and are
+        returned as separate entries.
+
+        Two kinds of entries are returned:
+
+        * Jobs already dispatched from a schedule (including jobs still queued,
+          acquired or running) whose original scheduled fire time is within the window
+        * Schedule candidates: fire times the schedules would still dispatch jobs for,
+          calculated by replaying copies of the triggers
+
+        The query is strictly read-only. Replaying a trigger to look up future fire
+        times does not consume the stored trigger, so subsequent scheduler processing
+        is unaffected. Schedules that are currently acquired (between acquisition and
+        release) are included as well, so an occurrence being processed can still be
+        found. When a dispatched job already exists for a schedule candidate with the
+        same schedule ID and scheduled fire time, the candidate is suppressed and only
+        the job entry is returned, which allows callers to identify the race between a
+        pending candidate and its freshly dispatched counterpart.
+
+        :param start: the inclusive start of the local time window
+        :param end: the exclusive end of the local time window
+        :return: the matching entries, sorted by fire time and then by schedule ID
+        :raises ValueError: if either bound is a naive (timezone unaware) datetime or
+            if ``end`` does not come after ``start``
         """
 
     @abstractmethod
