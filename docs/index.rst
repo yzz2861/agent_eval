@@ -238,6 +238,46 @@ inserted into the cache.
       :returns: An iterable of expired `(key, value)` pairs.
 
 
+Batch revocation
+================
+
+:class:`LRUCache` and :class:`TTLCache` can group publications into
+batches.  A batch records the last publication owner of each key.  A
+later publication outside the batch therefore keeps the new value when
+the original batch is revoked.  Revocation also reports keys that have
+already expired or been evicted.
+
+.. autoclass:: CacheBatch
+   :members: active, revoked, revoke
+
+.. autoclass:: CacheBatchResult
+   :members: report
+
+.. testcode::
+
+   cache = LRUCache(maxsize=2)
+   with cache.begin_batch() as batch:
+       cache["a"] = "stale"
+       cache["b"] = "stale"
+
+   cache["b"] = "fresh"
+   result = batch.revoke()
+   result.refreshed
+   cache["b"]
+
+.. testoutput::
+
+   ['b']
+   'fresh'
+
+For :class:`TTLCache`, expiration is processed before revocation.
+Keys removed by the cache to make room for another item are reported
+as evicted, while keys removed explicitly are reported as deleted.
+The cache removes all bookkeeping for a batch when
+:meth:`CacheBatch.revoke` returns, so a batch cannot reconstruct old
+values afterwards.
+
+
 Extending cache classes
 =======================
 

@@ -2,6 +2,8 @@
 
 __all__ = (
     "Cache",
+    "CacheBatch",
+    "CacheBatchResult",
     "CacheInfo",
     "FIFOCache",
     "LFUCache",
@@ -23,6 +25,150 @@ import random
 import time
 
 from . import keys
+
+
+class CacheBatch:
+    """A group of cache publications that can be revoked together."""
+
+    __slots__ = ("_cache", "_active", "_revoked", "_last_result", "__weakref__")
+
+    def __init__(self, cache):
+        if getattr(cache, "_active_batch", None) is not None:
+            raise RuntimeError("cache already has an active batch")
+        self._cache = cache
+        self._active = True
+        self._revoked = False
+        self._last_result = None
+        cache._active_batch = self
+        cache._batches.add(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self._active:
+            self._cache._active_batch = None
+            self._active = False
+
+    @property
+    def active(self):
+        """Whether the batch is the cache's current publication batch."""
+        return self._active
+
+    @property
+    def revoked(self):
+        """Whether :meth:`revoke` has been called."""
+        return self._revoked
+
+    def revoke(self):
+        """Revoke the batch's current publications and report their state."""
+        if self._revoked:
+            return self._last_result
+        cache = self._cache
+        expire = getattr(cache, "expire", None)
+        if expire is not None:
+            expire()
+        cache._revoking_batch = self
+        try:
+            for key in list(cache._batch_keys.get(self, ())):
+                if cache._publications.get(key) is self:
+                    del cache[key]
+        finally:
+            cache._revoking_batch = None
+        result = self._result
+        self._last_result = result
+        cache._remove_batch(self)
+        self._active = False
+        self._revoked = True
+        return result
+
+    @property
+    def _result(self):
+        records = self._cache._batch_records
+        keys = self._cache._batch_keys.get(self, ())
+        result = CacheBatchResult()
+        for key in keys:
+            status = records.get((self, key), "deleted")
+            getattr(result, status).append(key)
+        return result
+
+
+class CacheBatchResult:
+    """Keys reported when revoking a :class:`CacheBatch`."""
+
+    __slots__ = ("revoked", "refreshed", "expired", "evicted", "deleted")
+
+    def __init__(self):
+        self.revoked = []
+        self.refreshed = []
+        self.expired = []
+        self.evicted = []
+        self.deleted = []
+
+    def report(self):
+        """Return a mapping from each key to its revocation status."""
+        result = {}
+        for status in type(self).__slots__:
+            result.update((key, status) for key in getattr(self, status))
+        return result
+
+
+class _BatchCache:
+    _unbatched = object()
+
+    def _init_batch_tracking(self):
+        self._active_batch = None
+        self._revoking_batch = None
+        self._batches = set()
+        self._publications = {}
+        self._batch_records = {}
+        self._batch_keys = {}
+
+    def begin_batch(self):
+        """Return a new publication batch for this cache."""
+        return CacheBatch(self)
+
+    def _record_publication(self, key, previous_batch):
+        batch = self._active_batch
+        if previous_batch is not None:
+            self._record_batch_status(previous_batch, key, "refreshed")
+        self._publications[key] = self._unbatched if batch is None else batch
+        if batch is None:
+            return
+        records = self._batch_records
+        records.pop((batch, key), None)
+        keys = self._batch_keys.get(batch)
+        if keys is None:
+            self._batch_keys[batch] = {key}
+        else:
+            keys.add(key)
+
+    def _record_removal(self, key, status):
+        publications = self._publications
+        batch = publications.pop(key, None)
+        if batch is not None:
+            self._record_batch_status(batch, key, status)
+
+    def _record_batch_status(self, batch, key, status):
+        self._batch_records[(batch, key)] = status
+
+    def _remove_batch(self, batch):
+        self._batches.discard(batch)
+        if self._active_batch is batch:
+            self._active_batch = None
+        keys = self._batch_keys.pop(batch, ())
+        records = self._batch_records
+        for key in keys:
+            records.pop((batch, key), None)
+        publications = self._publications
+        for key, owner in list(publications.items()):
+            if owner is batch:
+                del publications[key]
+
+    def _record_clear(self):
+        publications = self._publications
+        for key in list(publications):
+            self._record_removal(key, "evicted")
 
 
 class Cache(collections.abc.MutableMapping):
@@ -339,12 +485,14 @@ class LFUCache(Cache):
         self.__links[key] = curr
 
 
-class LRUCache(Cache):
+class LRUCache(_BatchCache, Cache):
     """Least Recently Used (LRU) cache implementation."""
 
     def __init__(self, maxsize, getsizeof=None):
         Cache.__init__(self, maxsize, getsizeof)
         self.__order = collections.OrderedDict()
+        self._init_batch_tracking()
+        self._evicting = False
 
     def __getitem__(self, key, cache_getitem=Cache.__getitem__):
         value = cache_getitem(self, key)
@@ -355,7 +503,9 @@ class LRUCache(Cache):
         return value
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
+        previous_batch = self._publications.get(key)
         cache_setitem(self, key, value)
+        self._record_publication(key, previous_batch)
         order = self.__order
         if key in order:
             order.move_to_end(key)
@@ -365,10 +515,17 @@ class LRUCache(Cache):
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
         cache_delitem(self, key)
         del self.__order[key]
+        if self._revoking_batch is not None:
+            status = "revoked"
+        else:
+            status = "evicted" if self._evicting else "deleted"
+        self._record_removal(key, status)
 
     def __copy__(self):
         copy = super().__copy__()
         copy.__order = self.__order.copy()
+        copy._init_batch_tracking()
+        copy._evicting = False
         return copy
 
     def popitem(self):
@@ -379,10 +536,15 @@ class LRUCache(Cache):
             raise KeyError("%s is empty" % type(self).__name__) from None
         else:
             value = Cache.__getitem__(self, key)
-            del self[key]
+            self._evicting = True
+            try:
+                del self[key]
+            finally:
+                self._evicting = False
             return (key, value)
 
     def clear(self):
+        self._record_clear()
         Cache.clear(self)
         self.__order.clear()
 
@@ -530,7 +692,7 @@ class _TimedCache(Cache):
         raise NotImplementedError
 
 
-class TTLCache(_TimedCache):
+class TTLCache(_BatchCache, _TimedCache):
     """LRU Cache implementation with per-item time-to-live (TTL) value."""
 
     class _Link:
@@ -560,6 +722,8 @@ class TTLCache(_TimedCache):
         root.prev = root.next = root
         self.__links = collections.OrderedDict()
         self.__ttl = ttl
+        self._init_batch_tracking()
+        self._evicting = False
 
     def __contains__(self, key):
         try:
@@ -583,9 +747,11 @@ class TTLCache(_TimedCache):
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
         with self.timer as time:
+            previous_batch = self._publications.get(key)
             expires = time + self.__ttl
             self.expire(time)
             cache_setitem(self, key, value)
+        self._record_publication(key, previous_batch)
         links = self.__links
         link = links.get(key)
         if link is None:
@@ -600,6 +766,13 @@ class TTLCache(_TimedCache):
         cache_delitem(self, key)
         link = self.__links.pop(key)
         link.unlink()
+        if self._revoking_batch is not None:
+            status = "revoked"
+        elif not (self.timer() < link.expires):
+            status = "expired"
+        else:
+            status = "evicted" if self._evicting else "deleted"
+        self._record_removal(key, status)
         if not (self.timer() < link.expires):
             raise KeyError(key)
 
@@ -627,10 +800,13 @@ class TTLCache(_TimedCache):
         copy.__links = collections.OrderedDict(
             (key, links[key]) for key in self.__links
         )
+        copy._init_batch_tracking()
+        copy._evicting = False
         return copy
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self._init_batch_tracking()
         root = self.__root
         root.prev = root.next = root
         for link in sorted(self.__links.values(), key=lambda obj: obj.expires):
@@ -661,6 +837,9 @@ class TTLCache(_TimedCache):
             expired.append((curr.key, cache_getitem(self, curr.key)))
             cache_delitem(self, curr.key)
             del links[curr.key]
+            expired_batch = self._publications.pop(curr.key, None)
+            if expired_batch is not None:
+                self._record_batch_status(expired_batch, curr.key, "expired")
             next = curr.next
             curr.unlink()
             curr = next
@@ -679,10 +858,15 @@ class TTLCache(_TimedCache):
                 raise KeyError("%s is empty" % type(self).__name__) from None
             else:
                 value = Cache.__getitem__(self, key)
-                del self[key]
+                self._evicting = True
+                try:
+                    del self[key]
+                finally:
+                    self._evicting = False
                 return (key, value)
 
     def clear(self):
+        self._record_clear()
         _TimedCache.clear(self)
         root = self.__root
         root.prev = root.next = root

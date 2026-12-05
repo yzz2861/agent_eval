@@ -17,6 +17,8 @@ from typing import (
 
 __all__: Final = (
     "Cache",
+    "CacheBatch",
+    "CacheBatchResult",
     "CacheInfo",
     "FIFOCache",
     "LFUCache",
@@ -37,6 +39,23 @@ _T = TypeVar("_T")
 _KT = TypeVar("_KT")
 _VT = TypeVar("_VT")
 _TT = TypeVar("_TT", default=float)
+
+class CacheBatch(Generic[_KT]):
+    @property
+    def active(self) -> bool: ...
+    @property
+    def revoked(self) -> bool: ...
+    def revoke(self) -> CacheBatchResult[_KT]: ...
+    def __enter__(self) -> CacheBatch[_KT]: ...
+    def __exit__(self, *exc: object) -> None: ...
+
+class CacheBatchResult(Generic[_KT]):
+    revoked: list[_KT]
+    refreshed: list[_KT]
+    expired: list[_KT]
+    evicted: list[_KT]
+    deleted: list[_KT]
+    def report(self) -> dict[_KT, str]: ...
 
 class Cache(MutableMapping[_KT, _VT]):
     def __init__(
@@ -67,7 +86,9 @@ class Cache(MutableMapping[_KT, _VT]):
 
 class FIFOCache(Cache[_KT, _VT]): ...
 class LFUCache(Cache[_KT, _VT]): ...
-class LRUCache(Cache[_KT, _VT]): ...
+
+class LRUCache(Cache[_KT, _VT]):
+    def begin_batch(self) -> CacheBatch[_KT]: ...
 
 class RRCache(Cache[_KT, _VT]):
     def __init__(
@@ -117,6 +138,7 @@ class TTLCache(_TimedCache[_KT, _VT, _TT]):
     @property
     def ttl(self) -> Any: ...
     def expire(self, time: _TT | None = None) -> list[tuple[_KT, _VT]]: ...
+    def begin_batch(self) -> CacheBatch[_KT]: ...
 
 class TLRUCache(_TimedCache[_KT, _VT, _TT]):
     @overload  # without timer, _TT takes its default
