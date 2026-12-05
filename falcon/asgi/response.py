@@ -349,6 +349,7 @@ class Response(response.Response):
 
         """
 
+        self.finalize_headers()
         headers = self._headers
         # PERF(vytas): uglier inline version of Response._set_media_type
         if media_type is not None and 'content-type' not in headers:

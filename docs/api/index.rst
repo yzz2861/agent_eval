@@ -6,6 +6,7 @@ Framework Reference
 
    app
    request_and_response
+   response_contract
    websocket
    cookies
    status

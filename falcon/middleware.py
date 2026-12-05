@@ -125,6 +125,8 @@ class CORSMiddleware(UniversalMiddlewareWithProcessResponse[_AReqT, _ARespT]):
         if self.allow_origins != '*' and origin not in self.allow_origins:
             return
 
+        resp._active_producer = self.__class__.__name__
+
         if resp.get_header('Access-Control-Allow-Origin') is None:
             set_origin = '*' if self.allow_origins == '*' else origin
             if self.allow_credentials == '*' or origin in self.allow_credentials:

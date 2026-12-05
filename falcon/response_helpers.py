@@ -53,26 +53,21 @@ def _header_property(
 
         def fset(self: Response, value: Any | None) -> None:
             if value is None:
-                try:
-                    del self._headers[normalized_name]
-                except KeyError:
-                    pass
+                self.delete_header(normalized_name)
             else:
-                self._headers[normalized_name] = str(value)
+                self.set_header(normalized_name, str(value))
 
     else:
 
         def fset(self: Response, value: Any | None) -> None:
             if value is None:
-                try:
-                    del self._headers[normalized_name]
-                except KeyError:
-                    pass
+                self.delete_header(normalized_name)
             else:
-                self._headers[normalized_name] = transform(value)
+                self.set_header(normalized_name, transform(value))
 
     def fdel(self: Response) -> None:
         del self._headers[normalized_name]
+        self._delete_header_source(normalized_name)
 
     return property(fget, fset, fdel, doc)
 

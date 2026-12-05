@@ -376,6 +376,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        response_contract: Any = ...,
     ) -> None: ...
 
     @overload
@@ -391,6 +392,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        response_contract: Any = ...,
     ) -> None: ...
 
     @overload
@@ -406,6 +408,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        response_contract: Any = ...,
     ) -> None: ...
 
     @overload
@@ -421,6 +424,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        response_contract: Any = ...,
     ) -> None: ...
 
     def __init__(
@@ -435,6 +439,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
         independent_middleware: bool = True,
         cors_enable: bool = False,
         sink_before_static_route: bool = True,
+        response_contract: Any = None,
     ) -> None:
         super().__init__(
             media_type,
@@ -445,6 +450,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
             independent_middleware,
             cors_enable,
             sink_before_static_route,
+            response_contract,
         )
 
         self.ws_options = WebSocketOptions()
@@ -518,6 +524,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
             scope, receive, first_event=first_event, options=self.req_options
         )
         resp = self._response_type(options=self.resp_options)
+        resp._active_producer = 'app'
 
         resource: Resource | None = None
         params: dict[str, Any] = {}
@@ -538,12 +545,14 @@ class App(falcon.app.App[_ReqT, _RespT]):
             # request middleware independently. Otherwise, only queue
             # response middleware after request middleware succeeds.
             if self._independent_middleware:
+                resp._active_producer = 'middleware'
                 for process_request in mw_req_stack:
                     await process_request(req, resp)  # type: ignore[operator]
 
                     if resp.complete:
                         break
             else:
+                resp._active_producer = 'middleware'
                 for process_request, process_response in mw_req_stack:  # type: ignore[misc, assignment]
                     if process_request and not resp.complete:
                         await process_request(req, resp)  # type: ignore[operator]
@@ -561,6 +570,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 # HTTP exception signaling the problem, e.g. a 404.
                 responder: AsgiResponderCallable
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
+                self._load_resource_contract(resp, resource, req.uri_template)
 
         except Exception as ex:
             if not await self._handle_exception(req, resp, ex, params):
@@ -576,6 +586,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 # resp.complete to True.
                 if resource:
                     # Call process_resource middleware methods.
+                    resp._active_producer = 'middleware'
                     for process_resource in mw_rsrc_stack:
                         await process_resource(req, resp, resource, params)
 
@@ -583,6 +594,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
                             break
 
                 if not resp.complete:
+                    resp._active_producer = (
+                        'options' if req.method == 'OPTIONS' else 'responder'
+                    )
                     await responder(req, resp, **params)
 
                 req_succeeded = True
@@ -592,6 +606,8 @@ class App(falcon.app.App[_ReqT, _RespT]):
                     raise
 
         # Call process_response middleware methods.
+        resp.finalize_headers()
+        resp._active_producer = 'middleware'
         for process_response in mw_resp_stack or dependent_mw_resp_stack:
             try:
                 await process_response(req, resp, resource, req_succeeded)
@@ -601,6 +617,8 @@ class App(falcon.app.App[_ReqT, _RespT]):
                     raise
 
                 req_succeeded = False
+
+        resp._active_producer = 'app'
 
         data: bytes | None = b''
 
@@ -1437,6 +1455,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
             if resp is not None:
                 # NOTE(caselit): Reset body, data and media before calling the handler.
                 resp.text = resp.data = resp.media = None
+                resp._active_producer = 'error'
 
             try:
                 kwargs = {}

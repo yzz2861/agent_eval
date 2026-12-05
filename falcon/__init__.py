@@ -45,6 +45,14 @@ __all__ = (
     'RequestOptions',
     'Response',
     'ResponseOptions',
+    'ResponseContract',
+    'HeaderContract',
+    'HeaderMerge',
+    'HeaderMergePolicy',
+    'HeaderPolicy',
+    'HeaderRule',
+    'ResponseHeaderContract',
+    'ResponseHeadersContract',
     # Public constants
     'HTTP_METHODS',
     'WEBDAV_METHODS',
@@ -424,6 +432,14 @@ from falcon.request import Request
 from falcon.request import RequestOptions
 from falcon.response import Response
 from falcon.response import ResponseOptions
+from falcon.response_contract import HeaderContract
+from falcon.response_contract import HeaderMerge
+from falcon.response_contract import HeaderMergePolicy
+from falcon.response_contract import HeaderPolicy
+from falcon.response_contract import HeaderRule
+from falcon.response_contract import ResponseContract
+from falcon.response_contract import ResponseHeaderContract
+from falcon.response_contract import ResponseHeadersContract
 
 # Hoist HTTP status codes.
 from falcon.status_codes import HTTP_100

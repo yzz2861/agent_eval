@@ -64,6 +64,7 @@ from falcon.request import Request
 from falcon.request import RequestOptions
 from falcon.response import Response
 from falcon.response import ResponseOptions
+from falcon.response_contract import ResponseContract
 import falcon.status_codes as status
 from falcon.typing import ReadableIO
 from falcon.util import deprecation
@@ -245,8 +246,10 @@ class App(Generic[_ReqT, _RespT]):
         '_independent_middleware',
         '_middleware',
         '_report_error',
+        '_resource_contracts',
         '_request_type',
         '_response_type',
+        '_route_contracts',
         '_router_search',
         '_router',
         '_serialize_error',
@@ -264,6 +267,8 @@ class App(Generic[_ReqT, _RespT]):
     _independent_middleware: bool
     _middleware: helpers.PreparedMiddlewareResult
     _report_error: ErrorReporter[_ReqT] | None
+    _resource_contracts: dict[int, ResponseContract | None]
+    _route_contracts: dict[str, ResponseContract]
     _request_type: type[_ReqT]
     _response_type: type[_RespT]
     _router_search: FindMethod
@@ -311,6 +316,7 @@ class App(Generic[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        response_contract: Any = ...,
     ) -> None: ...
 
     @overload
@@ -326,6 +332,7 @@ class App(Generic[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        response_contract: Any = ...,
     ) -> None: ...
 
     @overload
@@ -341,6 +348,7 @@ class App(Generic[_ReqT, _RespT]):
         independent_middleware: bool = ...,
         cors_enable: bool = ...,
         sink_before_static_route: bool = ...,
+        response_contract: Any = ...,
     ) -> None: ...
 
     @overload
@@ -370,12 +378,15 @@ class App(Generic[_ReqT, _RespT]):
         independent_middleware: bool = True,
         cors_enable: bool = False,
         sink_before_static_route: bool = True,
+        response_contract: Any = None,
     ) -> None:
         self._cors_enable = cors_enable
         self._sink_before_static_route = sink_before_static_route
         self._sinks = []
         self._static_routes = []
         self._sink_and_static_routes = ()
+        self._resource_contracts: dict[int, ResponseContract | None] = {}
+        self._route_contracts: dict[str, ResponseContract] = {}
 
         self._unprepared_middleware = []
         self._independent_middleware = independent_middleware
@@ -398,11 +409,113 @@ class App(Generic[_ReqT, _RespT]):
 
         self.req_options.default_media_type = media_type
         self.resp_options.default_media_type = media_type
+        if response_contract is not None:
+            self.resp_options.response_contract = ResponseContract.load(
+                response_contract
+            )
 
         # NOTE(kgriffs): Add default error handlers
         self.add_error_handler(Exception, self._python_error_handler)
         self.add_error_handler(HTTPError, self._http_error_handler)
         self.add_error_handler(HTTPStatus, self._http_status_handler)
+
+    @property
+    def response_contract(self) -> ResponseContract | None:
+        """Application-wide response header contract, if configured."""
+
+        return self.resp_options.response_contract
+
+    @response_contract.setter
+    def response_contract(self, value: Any) -> None:
+        self.load_response_contract(value)
+
+    def load_response_contract(self, contract: Any) -> ResponseContract:
+        """Load an application-wide response header contract.
+
+        Individual resources can declare their own contract, and a contract
+        passed via :meth:`add_route` takes precedence for that route.
+
+        Args:
+            contract: A :class:`~falcon.ResponseContract`, a mapping, or
+                another declarative value accepted by
+                :meth:`ResponseContract.load`.
+
+        Returns:
+            ResponseContract: The loaded contract.
+        """
+
+        loaded = ResponseContract.load(contract)
+        self.resp_options.response_contract = loaded
+        return loaded
+
+    def set_response_contract(self, contract: Any) -> ResponseContract:
+        """Alias of :meth:`load_response_contract`."""
+
+        return self.load_response_contract(contract)
+
+    @property
+    def header_contract(self) -> ResponseContract | None:
+        """Alias of :attr:`response_contract`."""
+
+        return self.resp_options.response_contract
+
+    @header_contract.setter
+    def header_contract(self, value: Any) -> None:
+        self.load_response_contract(value)
+
+    def add_response_contract(self, target: Any, contract: Any) -> ResponseContract:
+        """Attach a response contract to a resource or a URI template.
+
+        Args:
+            target: A resource object or a URI template string.
+            contract: A :class:`~falcon.ResponseContract`, a mapping, or
+                another declarative contract value.
+
+        Returns:
+            ResponseContract: The loaded contract.
+        """
+
+        loaded = ResponseContract.load(contract)
+        if isinstance(target, str):
+            self._route_contracts[target] = loaded
+        else:
+            self._resource_contracts[id(target)] = loaded
+        return loaded
+
+    def add_header_contract(self, target: Any, contract: Any) -> ResponseContract:
+        """Alias of :meth:`add_response_contract`."""
+
+        return self.add_response_contract(target, contract)
+
+    def _load_resource_contract(
+        self, resp: _RespT, resource: object | None, uri_template: str | None
+    ) -> ResponseContract | None:
+        contract: ResponseContract | None = None
+        if uri_template is not None:
+            contract = self._route_contracts.get(uri_template)
+
+        if contract is None and resource is not None:
+            contract = self._resource_contracts.get(id(resource))
+            if contract is None and id(resource) not in self._resource_contracts:
+                raw_contract = getattr(resource, 'response_contract', None)
+                if raw_contract is None:
+                    raw_contract = getattr(resource, 'headers_contract', None)
+                if raw_contract is None:
+                    raw_contract = getattr(resource, 'response_headers', None)
+                if raw_contract is None:
+                    raw_contract = getattr(resource, 'response_headers_contract', None)
+                if raw_contract is None:
+                    raw_contract = getattr(resource, 'contract', None)
+                if raw_contract is not None:
+                    if callable(raw_contract):
+                        raw_contract = raw_contract()
+                    contract = ResponseContract.load(raw_contract)
+                self._resource_contracts[id(resource)] = contract
+
+        if contract is not None:
+            resp.load_contract(contract)
+
+        return contract
 
     def __call__(  # noqa: C901
         self, env: WSGIEnvironment, start_response: StartResponse
@@ -425,6 +538,7 @@ class App(Generic[_ReqT, _RespT]):
         #   once we have OpenTelemetry integration in place.
         req = self._request_type(env, options=self.req_options)
         resp = self._response_type(options=self.resp_options)
+        resp._active_producer = 'app'
         resource: object | None = None
         params: dict[str, Any] = {}
 
@@ -444,11 +558,13 @@ class App(Generic[_ReqT, _RespT]):
             # request middleware independently. Otherwise, only queue
             # response middleware after request middleware succeeds.
             if self._independent_middleware:
+                resp._active_producer = 'middleware'
                 for process_request in mw_req_stack:
                     process_request(req, resp)  # type: ignore[operator]
                     if resp.complete:
                         break
             else:
+                resp._active_producer = 'middleware'
                 for process_request, process_response in mw_req_stack:  # type: ignore[assignment,misc]
                     if process_request and not resp.complete:
                         process_request(req, resp)  # type: ignore[operator]
@@ -465,6 +581,7 @@ class App(Generic[_ReqT, _RespT]):
                 # HTTP exception signalling the problem, e.g. a 404.
                 responder: ResponderCallable
                 responder, params, resource, req.uri_template = self._get_responder(req)  # type: ignore[assignment]
+                self._load_resource_contract(resp, resource, req.uri_template)
         except Exception as ex:
             if not self._handle_exception(req, resp, ex, params):
                 raise
@@ -478,12 +595,16 @@ class App(Generic[_ReqT, _RespT]):
                 # resp.complete to True.
                 if resource:
                     # Call process_resource middleware methods.
+                    resp._active_producer = 'middleware'
                     for process_resource in mw_rsrc_stack:
                         process_resource(req, resp, resource, params)
                         if resp.complete:
                             break
 
                 if not resp.complete:
+                    resp._active_producer = (
+                        'options' if req.method == 'OPTIONS' else 'responder'
+                    )
                     responder(req, resp, **params)
 
                 req_succeeded = True
@@ -492,6 +613,8 @@ class App(Generic[_ReqT, _RespT]):
                     raise
 
         # Call process_response middleware methods.
+        resp.finalize_headers()
+        resp._active_producer = 'middleware'
         for process_response in mw_resp_stack or dependent_mw_resp_stack:
             try:
                 process_response(req, resp, resource, req_succeeded)
@@ -500,6 +623,8 @@ class App(Generic[_ReqT, _RespT]):
                     raise
 
                 req_succeeded = False
+
+        resp._active_producer = 'app'
 
         body: Iterable[bytes]
         length: int | None
@@ -727,8 +852,6 @@ class App(Generic[_ReqT, _RespT]):
             ignore any keyword arguments that they don't support.
         """
 
-        # NOTE(richardolsson): Doing the validation here means it doesn't have
-        # to be duplicated in every future router implementation.
         if not isinstance(uri_template, str):
             raise TypeError('uri_template is not a string')
 
@@ -737,6 +860,20 @@ class App(Generic[_ReqT, _RespT]):
 
         if '//' in uri_template:
             raise ValueError("uri_template may not contain '//'")
+
+        response_contract = kwargs.pop('response_contract', None)
+        if response_contract is None:
+            response_contract = kwargs.pop('headers_contract', None)
+        if response_contract is None:
+            response_contract = kwargs.pop('response_headers_contract', None)
+        if response_contract is None:
+            response_contract = kwargs.pop('response_headers', None)
+        if response_contract is None:
+            response_contract = kwargs.pop('contract', None)
+        if response_contract is not None:
+            loaded_contract = ResponseContract.load(response_contract)
+            self._route_contracts[uri_template] = loaded_contract
+            self._resource_contracts.setdefault(id(resource), loaded_contract)
 
         self._router.add_route(uri_template, resource, **kwargs)
 
@@ -1392,6 +1529,7 @@ class App(Generic[_ReqT, _RespT]):
 
             # NOTE(caselit): Reset body, data and media before calling the handler.
             resp.text = resp.data = resp.media = None
+            resp._active_producer = 'error'
 
             try:
                 err_handler(req, resp, ex, params)

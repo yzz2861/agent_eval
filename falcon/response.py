@@ -38,6 +38,8 @@ from falcon.constants import _DEFAULT_STATIC_MEDIA_TYPES
 from falcon.constants import DEFAULT_MEDIA_TYPE
 from falcon.errors import HeaderNotSupported
 from falcon.media import Handlers
+from falcon.response_contract import HeaderPolicy
+from falcon.response_contract import ResponseContract
 from falcon.response_helpers import _format_content_disposition
 from falcon.response_helpers import _format_etag_header
 from falcon.response_helpers import _format_header_value_list
@@ -85,6 +87,10 @@ class Response:
         '_headers',
         '_media',
         '_media_rendered',
+        '_response_contract',
+        '_header_sources',
+        '_active_producer',
+        '_contract_finalized',
         '__dict__',
     )
 
@@ -94,6 +100,10 @@ class Response:
     _headers: Headers
     _media: Any | None
     _media_rendered: UnsetOr[bytes]
+    _response_contract: ResponseContract | None
+    _header_sources: dict[str, list[Any]] | None
+    _active_producer: Any
+    _contract_finalized: bool
 
     # Child classes may override this
     context_type: ClassVar[type] = structures.Context
@@ -175,6 +185,15 @@ class Response:
         self._extra_headers = None
 
         self.options = options if options is not None else ResponseOptions()
+
+        self._response_contract = None
+        self._header_sources = None
+        self._active_producer = None
+        self._contract_finalized = False
+
+        contract = getattr(self.options, 'response_contract', None)
+        if contract is not None:
+            self.load_contract(contract)
 
         # NOTE(tbug): will be set to a SimpleCookie object
         # when cookie is set via set_cookie
@@ -706,7 +725,295 @@ class Response:
 
         return self._headers.get(name, default)
 
-    def set_header(self, name: str, value: str) -> None:
+    @property
+    def contract(self) -> ResponseContract | None:
+        """The response header contract currently loaded on this response."""
+
+        return self._response_contract
+
+    @contract.setter
+    def contract(self, value: Any) -> None:
+        self.load_contract(value)
+
+    @property
+    def headers_contract(self) -> ResponseContract | None:
+        """Alias of :attr:`contract`."""
+
+        return self._response_contract
+
+    @headers_contract.setter
+    def headers_contract(self, value: Any) -> None:
+        self.load_contract(value)
+
+    @property
+    def contract_version(self) -> Any:
+        """The business version declared by the loaded contract, if any."""
+
+        contract = self._response_contract
+        return contract.version if contract is not None else None
+
+    @property
+    def producer(self) -> Any:
+        """The producer label recorded for headers set from now on.
+
+        The framework updates this label as control passes through request
+        middleware, resources, responders, error handlers, and post-processing
+        middleware. It can also be set explicitly in user code.
+        """
+
+        return self._active_producer
+
+    @producer.setter
+    def producer(self, value: Any) -> None:
+        self._active_producer = value
+
+    @property
+    def header_sources(self) -> dict[str, tuple[Any, ...]]:
+        """Mapping of response header names to their recorded producers."""
+
+        sources = self._header_sources
+        if not sources:
+            return {}
+        return {name: tuple(values) for name, values in sources.items()}
+
+    @property
+    def header_producers(self) -> dict[str, tuple[Any, ...]]:
+        """Alias of :attr:`header_sources`."""
+
+        return self.header_sources
+
+    @property
+    def header_origins(self) -> dict[str, tuple[Any, ...]]:
+        """Alias of :attr:`header_sources`."""
+
+        return self.header_sources
+
+    def load_contract(
+        self, contract: Any, producer: Any = None
+    ) -> ResponseContract | None:
+        """Load and apply a response header contract.
+
+        The contract's baseline headers are applied immediately. Subsequent
+        calls to :meth:`set_header`, :meth:`append_header`, and
+        :meth:`set_headers` consult the contract to decide whether to override,
+        append, or preserve the current value.
+
+        Args:
+            contract: A :class:`~falcon.ResponseContract`, a mapping, or
+                another declarative contract value accepted by
+                :meth:`ResponseContract.load`.
+
+        Keyword Args:
+            producer: Optional producer label used for the baseline values.
+
+        Returns:
+            ResponseContract: The loaded contract.
+        """
+
+        if contract is None:
+            self._response_contract = None
+            self._contract_finalized = False
+            return None
+
+        loaded = ResponseContract.load(contract)
+        self._response_contract = loaded
+        self._contract_finalized = False
+        loaded._apply_to(self, producer)
+        return loaded
+
+    def apply_contract(
+        self, contract: Any, producer: Any = None
+    ) -> ResponseContract | None:
+        """Alias of :meth:`load_contract`."""
+
+        return self.load_contract(contract, producer)
+
+    def load_response_contract(
+        self, contract: Any, producer: Any = None
+    ) -> ResponseContract | None:
+        """Alias of :meth:`load_contract`."""
+
+        return self.load_contract(contract, producer)
+
+    def apply_response_contract(
+        self, contract: Any, producer: Any = None
+    ) -> ResponseContract | None:
+        """Alias of :meth:`load_contract`."""
+
+        return self.load_contract(contract, producer)
+
+    def set_contract(
+        self, contract: Any, producer: Any = None
+    ) -> ResponseContract | None:
+        """Alias of :meth:`load_contract`."""
+
+        return self.load_contract(contract, producer)
+
+    def finalize_headers(self) -> dict[str, str]:
+        """Finalize contract headers before post-processing middleware runs.
+
+        This method is idempotent. It restores any contract baseline header that
+        was removed while preserving overridable values chosen by responders or
+        earlier middleware.
+
+        Returns:
+            dict: The current response headers.
+        """
+
+        contract = self._response_contract
+        if contract is not None:
+            for name, rule in contract.headers.items():
+                if name in self._headers:
+                    continue
+                if name == 'set-cookie' and any(
+                    header_name == name for header_name, _ in self._extra_headers or ()
+                ):
+                    continue
+                rule_producer = rule.producer or contract.producer
+                for value in rule.values:
+                    self._apply_contract_header(name, value, rule_producer)
+
+            if contract.version is not None and contract.version_header:
+                version_header = contract.version_header.lower()
+                if version_header not in self._headers:
+                    self._apply_contract_header(
+                        version_header,
+                        str(contract.version),
+                        contract.producer,
+                    )
+
+            self._contract_finalized = True
+
+        return self._headers
+
+    def finalize(self) -> dict[str, str]:
+        """Alias of :meth:`finalize_headers`."""
+
+        return self.finalize_headers()
+
+    def get_header_producer(self, name: str, default: Any = None) -> Any:
+        """Return the last producer recorded for a response header."""
+
+        sources = self._header_sources
+        if not sources:
+            return default
+        values = sources.get(name.lower())
+        return values[-1] if values else default
+
+    def get_header_source(self, name: str, default: Any = None) -> Any:
+        """Alias of :meth:`get_header_producer`."""
+
+        return self.get_header_producer(name, default)
+
+    def get_header_origin(self, name: str, default: Any = None) -> Any:
+        """Alias of :meth:`get_header_producer`."""
+
+        return self.get_header_producer(name, default)
+
+    def header_source(self, name: str, default: Any = None) -> Any:
+        """Alias of :meth:`get_header_producer`."""
+
+        return self.get_header_producer(name, default)
+
+    def header_producer(self, name: str, default: Any = None) -> Any:
+        """Alias of :meth:`get_header_producer`."""
+
+        return self.get_header_producer(name, default)
+
+    def header_origin(self, name: str, default: Any = None) -> Any:
+        """Alias of :meth:`get_header_producer`."""
+
+        return self.get_header_producer(name, default)
+
+    def get_header_producers(self, name: str) -> tuple[Any, ...]:
+        """Return all producers recorded for a response header, in order."""
+
+        sources = self._header_sources
+        if not sources:
+            return ()
+        return tuple(sources.get(name.lower(), ()))
+
+    def get_header_sources(self, name: str) -> tuple[Any, ...]:
+        """Alias of :meth:`get_header_producers`."""
+
+        return self.get_header_producers(name)
+
+    def get_header_origins(self, name: str) -> tuple[Any, ...]:
+        """Alias of :meth:`get_header_producers`."""
+
+        return self.get_header_producers(name)
+
+    def _resolve_producer(self, producer: Any, source: Any, origin: Any) -> Any:
+        if producer is not None:
+            return producer
+        if source is not None:
+            return source
+        if origin is not None:
+            return origin
+        return self._active_producer
+
+    def _record_header_source(
+        self, name: str, producer: Any, *, append: bool = False
+    ) -> None:
+        if producer is None:
+            return
+
+        sources = self._header_sources
+        if sources is None:
+            sources = self._header_sources = {}
+
+        values = sources.get(name)
+        if values is None or not append:
+            sources[name] = [producer]
+        else:
+            values.append(producer)
+
+    def _contract_policy(self, name: str) -> HeaderPolicy | None:
+        contract = self._response_contract
+        if contract is None:
+            return None
+        return contract.get_policy(name)
+
+    def _apply_contract_header(self, name: str, value: Any, producer: Any) -> None:
+        name = name.lower()
+        value = str(value)
+
+        if name == 'set-cookie':
+            self._append_header_value(name, value, producer)
+            return
+
+        self._headers[name] = value
+        self._record_header_source(name, producer, append=False)
+
+    def _append_header_value(self, name: str, value: str, producer: Any) -> None:
+        if name == 'set-cookie':
+            if not self._extra_headers:
+                self._extra_headers = [(name, value)]
+            else:
+                self._extra_headers.append((name, value))
+        else:
+            if name in self._headers:
+                value = self._headers[name] + ', ' + value
+
+            self._headers[name] = value
+
+        self._record_header_source(name, producer, append=True)
+
+    def _delete_header_source(self, name: str) -> None:
+        sources = self._header_sources
+        if sources is not None:
+            sources.pop(name, None)
+
+    def set_header(
+        self,
+        name: str,
+        value: str,
+        *,
+        producer: Any = None,
+        source: Any = None,
+        origin: Any = None,
+        overwrite: bool | None = None,
+    ) -> None:
         """Set a header for this response to a given value.
 
         Warning:
@@ -740,7 +1047,21 @@ class Response:
         if name == 'set-cookie':
             raise HeaderNotSupported('This method cannot be used to set cookies')
 
+        producer = self._resolve_producer(producer, source, origin)
+
+        policy = self._contract_policy(name)
+        if overwrite is not None:
+            policy = HeaderPolicy.OVERRIDE if overwrite else HeaderPolicy.PRESERVE
+
+        if policy is HeaderPolicy.PRESERVE and name in self._headers:
+            return
+
+        if policy is HeaderPolicy.APPEND:
+            self._append_header_value(name, value, producer)
+            return
+
         self._headers[name] = value
+        self._record_header_source(name, producer, append=False)
 
     def delete_header(self, name: str) -> None:
         """Delete a header that was previously set for this response.
@@ -775,8 +1096,17 @@ class Response:
             raise HeaderNotSupported('This method cannot be used to remove cookies')
 
         self._headers.pop(name, None)
+        self._delete_header_source(name)
 
-    def append_header(self, name: str, value: str) -> None:
+    def append_header(
+        self,
+        name: str,
+        value: str,
+        *,
+        producer: Any = None,
+        source: Any = None,
+        origin: Any = None,
+    ) -> None:
         """Set or append a header for this response.
 
         If the header already exists, the new value will normally be appended
@@ -805,19 +1135,26 @@ class Response:
         # NOTE(kgriffs): normalize name by lowercasing it
         name = name.lower()
 
-        if name == 'set-cookie':
-            if not self._extra_headers:
-                self._extra_headers = [(name, value)]
-            else:
-                self._extra_headers.append((name, value))
-        else:
-            if name in self._headers:
-                value = self._headers[name] + ', ' + value
+        producer = self._resolve_producer(producer, source, origin)
 
+        policy = self._contract_policy(name)
+        if policy is HeaderPolicy.PRESERVE and name in self._headers:
+            return
+
+        if policy is HeaderPolicy.OVERRIDE:
             self._headers[name] = value
+            self._record_header_source(name, producer, append=False)
+            return
+
+        self._append_header_value(name, value, producer)
 
     def set_headers(
-        self, headers: Mapping[str, str] | Iterable[tuple[str, str]]
+        self,
+        headers: Mapping[str, str] | Iterable[tuple[str, str]],
+        *,
+        producer: Any = None,
+        source: Any = None,
+        origin: Any = None,
     ) -> None:
         """Set several headers at once.
 
@@ -855,6 +1192,13 @@ class Response:
         if callable(header_items):
             headers = header_items()
 
+        producer = self._resolve_producer(producer, source, origin)
+
+        if self._response_contract is not None:
+            for name, value in headers:
+                self.set_header(name, value, producer=producer)
+            return
+
         # NOTE(kgriffs): We can't use dict.update because we have to
         # normalize the header names.
         _headers = self._headers
@@ -871,6 +1215,7 @@ class Response:
                 raise HeaderNotSupported('This method cannot be used to set cookies')
 
             _headers[name] = value
+            self._record_header_source(name, producer, append=False)
 
     def append_link(
         self,
@@ -1377,6 +1722,7 @@ class Response:
 
         """
 
+        self.finalize_headers()
         headers = self._headers
         # PERF(vytas): uglier inline version of Response._set_media_type
         if media_type is not None and 'content-type' not in headers:
@@ -1456,6 +1802,12 @@ class ResponseOptions:
 
     .. versionadded:: 4.0
     """
+    response_contract: Any
+    """Optional application-wide response header contract.
+
+    A resource-level contract, or a contract passed via ``add_route()``, takes
+    precedence over this application default.
+    """
 
     __slots__ = (
         'secure_cookies_by_default',
@@ -1463,6 +1815,7 @@ class ResponseOptions:
         'media_handlers',
         'static_media_types',
         'xml_error_serialization',
+        'response_contract',
     )
 
     def __init__(self) -> None:
@@ -1470,6 +1823,7 @@ class ResponseOptions:
         self.default_media_type = DEFAULT_MEDIA_TYPE
         self.media_handlers = Handlers()
         self.xml_error_serialization = True
+        self.response_contract = None
 
         if not mimetypes.inited:
             mimetypes.init()
