@@ -56,6 +56,55 @@ ValuePayload = Any
 """An object to be placed in the cache against a key."""
 
 
+class ExpirationPolicy(NamedTuple):
+    """Declarative description of how long a cached value may be retained.
+
+    ``ExpirationPolicy`` objects may be passed wherever an ``expiration_time``
+    is accepted by :class:`.CacheRegion`.  They are useful when the policy
+    should be declared explicitly (for example, pinned to a method) rather
+    than inherited from the region's current default.
+
+    :param expiration_time: number of seconds to retain the value, or
+     ``None`` / ``-1`` for no expiration.
+
+    :param fixed: when True, indicates this policy was explicitly declared for
+     the operation rather than inherited from the region default.
+
+    :param name: optional name useful for diagnostics.
+
+    .. versionadded:: 1.5.2
+
+    """
+
+    expiration_time: float | None = None
+    fixed: bool = False
+    name: str | None = None
+
+    def __call__(self) -> float | None:
+        return self.expiration_time
+
+    def as_metadata(self) -> MetaDataType:
+        return {
+            "exp": self.expiration_time,
+            "expiration_time": self.expiration_time,
+            "expiration_policy_fixed": self.fixed,
+            "expiration_policy_name": self.name,
+        }
+
+
+RetentionPolicy = ExpirationPolicy
+"""Alias for :class:`.ExpirationPolicy`."""
+
+CacheExpirationPolicy = ExpirationPolicy
+"""Alias for :class:`.ExpirationPolicy`."""
+
+StalePolicy = ExpirationPolicy
+"""Alias for :class:`.ExpirationPolicy`."""
+
+CachePolicy = ExpirationPolicy
+"""Alias for :class:`.ExpirationPolicy`."""
+
+
 KeyManglerType = Callable[[KeyType], KeyType]
 Serializer = Callable[[ValuePayload], bytes]
 Deserializer = Callable[[bytes], ValuePayload]
@@ -163,6 +212,266 @@ class CachedValue(NamedTuple):
 
         """
         return time.time() - self.cached_time
+
+    @property
+    def expiration_time(self) -> float | None:
+        """The retention constraint that was declared when this value was
+        published, or ``None`` if the value is not bounded by an expiration
+        time.
+
+        This value is stored alongside the cached value and therefore remains
+        available after the region's default expiration time has been
+        reconfigured.
+
+        .. versionadded:: 1.5.2
+
+        """
+        value = self.metadata.get(
+            "exp",
+            self.metadata.get(
+                "expiration_time",
+                self.metadata.get(
+                    "expiration", self.metadata.get("stale_time")
+                ),
+            ),
+        )
+        if value == -1:
+            return None
+        return cast(float | None, value)
+
+    @property
+    def stored_expiration_time(self) -> float | None:
+        """Alias for :attr:`.CachedValue.expiration_time`."""
+        return self.expiration_time
+
+    @property
+    def expired(self) -> bool:
+        """Return True if this value has outlived its stored retention
+        constraint.
+
+        When queried through :meth:`.CacheRegion.get_value_status` or through
+        :meth:`.CacheRegion.get_value_metadata` with ``include_status=True``,
+        this property reflects the effective policy, including any stricter
+        current configuration.
+
+        .. versionadded:: 1.5.2
+
+        """
+        if "expired" in self.metadata:
+            return bool(self.metadata["expired"])
+        expiration_time = self.expiration_time
+        return expiration_time is not None and self.age > expiration_time
+
+    @property
+    def is_expired(self) -> bool:
+        """Alias for :attr:`.CachedValue.expired`."""
+        return self.expired
+
+    @property
+    def invalidated(self) -> bool:
+        """Return True if this value was rejected due to a manual region
+        invalidation rather than because its own expiration time was reached.
+
+        .. versionadded:: 1.5.2
+
+        """
+        return bool(
+            self.metadata.get(
+                "invalidated",
+                self.metadata.get("manually_invalidated", False),
+            )
+        )
+
+    @property
+    def manually_invalidated(self) -> bool:
+        """Alias for :attr:`.CachedValue.invalidated`."""
+        return self.invalidated
+
+    @property
+    def hard_invalidated(self) -> bool:
+        """Return True if this value was manually hard-invalidated."""
+        reason = self.metadata.get("stale_reason", self.metadata.get("reason"))
+        return bool(self.metadata.get("hard_invalidated")) or reason == (
+            "hard_invalidated"
+        )
+
+    @property
+    def soft_invalidated(self) -> bool:
+        """Return True if this value was manually soft-invalidated."""
+        reason = self.metadata.get("stale_reason", self.metadata.get("reason"))
+        return bool(self.metadata.get("soft_invalidated")) or reason == (
+            "soft_invalidated"
+        )
+
+    @property
+    def stale_reason(self) -> str | None:
+        """Return ``"expired"``, ``"invalidated"``,
+        ``"hard_invalidated"``, or ``"soft_invalidated"`` when known.
+
+        .. versionadded:: 1.5.2
+
+        """
+        reason = self.metadata.get("stale_reason", self.metadata.get("reason"))
+        if reason is not None:
+            return cast(str | None, reason)
+        if self.invalidated:
+            return "invalidated"
+        if self.expired:
+            return "expired"
+        return None
+
+    @property
+    def invalidation_reason(self) -> str | None:
+        """Alias for :attr:`.CachedValue.stale_reason`."""
+        return self.stale_reason
+
+    @property
+    def invalidation_type(self) -> str | None:
+        """Return ``"hard"``, ``"soft"``, or ``None``.
+
+        .. versionadded:: 1.5.2
+
+        """
+        value = self.metadata.get("invalidation_type")
+        if value is not None:
+            return cast(str | None, value)
+        if self.hard_invalidated:
+            return "hard"
+        elif self.soft_invalidated:
+            return "soft"
+        return None
+
+    @property
+    def expired_by_invalidation(self) -> bool:
+        """Alias for :attr:`.CachedValue.invalidated`."""
+        return self.invalidated
+
+    @property
+    def expired_by_time(self) -> bool:
+        """Indicate the value was rejected due to its own expiration time."""
+        return self.expired and not self.invalidated
+
+    @property
+    def stale(self) -> bool:
+        """Return True if the value is expired or manually invalidated."""
+        return self.expired or self.invalidated
+
+
+class CacheValueState(str, enum.Enum):
+    """Describe why a cached value may or may not be usable."""
+
+    VALID = "valid"
+    EXPIRED = "expired"
+    EXPIRATION = "expired"
+    INVALIDATED = "invalidated"
+    MANUALLY_INVALIDATED = "invalidated"
+    HARD_INVALIDATED = "hard_invalidated"
+    SOFT_INVALIDATED = "soft_invalidated"
+    MISSING = "missing"
+
+
+CacheInvalidationReason = CacheValueState
+"""Alias for :class:`.CacheValueState`."""
+
+
+class CacheValueStatus(NamedTuple):
+    """Detailed result of inspecting a cached value.
+
+    Unlike :meth:`.CacheRegion.get_value_metadata`, this structure is returned
+    even when the value is stale, and includes separate indications of whether
+    the value expired naturally versus whether it was manually invalidated.
+
+    .. versionadded:: 1.5.2
+
+    """
+
+    value: CachedValue | None
+    state: CacheValueState
+    reason: str | None = None
+    expired: bool = False
+    invalidated: bool = False
+    hard_invalidated: bool = False
+    soft_invalidated: bool = False
+    expiration_time: float | None = None
+    invalidated_at: float | None = None
+
+    @property
+    def payload(self) -> ValuePayload | NoValueType:
+        if self.value is None:
+            return NO_VALUE
+        return self.value.payload
+
+    @property
+    def metadata(self) -> MetaDataType | None:
+        if self.value is None:
+            return None
+        return self.value.metadata
+
+    @property
+    def cached_value(self) -> CachedValue | None:
+        return self.value
+
+    @property
+    def stale_reason(self) -> str | None:
+        return self.reason
+
+    @property
+    def invalidation_reason(self) -> str | None:
+        return self.reason
+
+    @property
+    def invalidation_type(self) -> str | None:
+        if self.hard_invalidated:
+            return "hard"
+        elif self.soft_invalidated:
+            return "soft"
+        return None
+
+    @property
+    def manual_invalidated(self) -> bool:
+        return self.invalidated
+
+    @property
+    def status(self) -> CacheValueState:
+        return self.state
+
+    @property
+    def cached_time(self) -> float | None:
+        if self.value is None:
+            return None
+        return self.value.cached_time
+
+    @property
+    def age(self) -> float | None:
+        if self.value is None:
+            return None
+        return self.value.age
+
+    @property
+    def expired_by_invalidation(self) -> bool:
+        return self.invalidated
+
+    @property
+    def expired_by_time(self) -> bool:
+        return self.expired and not self.invalidated
+
+    @property
+    def is_stale(self) -> bool:
+        return self.stale
+
+    @property
+    def stale(self) -> bool:
+        return self.state is not CacheValueState.VALID and (
+            self.state is not CacheValueState.MISSING
+        )
+
+    @property
+    def is_expired(self) -> bool:
+        return self.expired
+
+    @property
+    def is_invalidated(self) -> bool:
+        return self.invalidated
 
 
 CacheReturnType = CachedValue | NoValueType

@@ -25,9 +25,12 @@ from . import exception
 from .api import BackendArguments
 from .api import BackendFormatted
 from .api import CachedValue
+from .api import CacheValueState
+from .api import CacheValueStatus
 from .api import CacheMutex
 from .api import CacheReturnType
 from .api import CantDeserializeException
+from .api import ExpirationPolicy
 from .api import KeyType
 from .api import MetaDataType
 from .api import NO_VALUE
@@ -58,12 +61,16 @@ values from a previous, backwards-incompatible version.
 
 log = logging.getLogger(__name__)
 
+_UNSET = object()
+
 
 AsyncCreator = Callable[
     ["CacheRegion", KeyType, Callable[[], ValuePayload], CacheMutex], None
 ]
 
 ExpirationTimeCallable = Callable[[], float | None]
+
+ExpirationTimeType = float | datetime.timedelta | ExpirationPolicy | None
 
 ToStr = Callable[[Any], str]
 
@@ -417,17 +424,45 @@ class CacheRegion:
         self.region_invalidator: RegionInvalidationStrategy = (
             DefaultInvalidationStrategy()
         )
+        self._expiration_time: float | None = None
+        self._config_generation = 0
+        self._pending_publish_policies: dict[
+            KeyType, tuple[float | None, int]
+        ] = {}
+        self._pending_publish_lock = threading.Lock()
+        self._manual_invalidations: dict[KeyType, float] = {}
+        self._manual_invalidation_lock = threading.Lock()
+
+    @property
+    def expiration_time(self) -> float | None:
+        """Default number of seconds a cached value may be retained.
+
+        Assigning to this attribute is an online reconfiguration of the
+        region default and does not replace the backend or discard values.
+        """
+        return self._expiration_time
+
+    @expiration_time.setter
+    def expiration_time(self, value: ExpirationTimeType) -> None:
+        value = self._coerce_expiration_time(value)
+        previous = self._expiration_time
+        if previous != value:
+            self._config_generation += 1
+        self._expiration_time = value
 
     def configure(
         self,
-        backend: str,
-        expiration_time: float | datetime.timedelta | None = None,
+        backend: str | None = None,
+        expiration_time: ExpirationTimeType = None,
         arguments: BackendArguments | None = None,
         _config_argument_dict: Mapping[str, Any] | None = None,
         _config_prefix: str | None = None,
         wrap: Sequence[ProxyBackend | Type[ProxyBackend]] = (),
         replace_existing_backend: bool = False,
         region_invalidator: RegionInvalidationStrategy | None = None,
+        reconfigure: bool = False,
+        *,
+        stale_time: ExpirationTimeType = None,
     ) -> Self:
         """Configure a :class:`.CacheRegion`.
 
@@ -479,15 +514,96 @@ class CacheRegion:
 
          .. versionadded:: 0.6.2
 
+        :param reconfigure: Optional.  If True and this region is already
+         configured, update the region-level policy (for example
+         ``expiration_time`` and ``region_invalidator``) without replacing the
+         existing backend or discarding cached values.  A call to
+         :meth:`.CacheRegion.configure` which supplies an explicit
+         ``expiration_time`` or ``region_invalidator`` also performs this
+         online reconfiguration automatically.  The backend name must match
+         the already configured backend unless ``replace_existing_backend`` is
+         also True.
+
+         .. versionadded:: 1.5.2
+
         """
 
-        if "backend" in self.__dict__ and not replace_existing_backend:
-            raise exception.RegionAlreadyConfigured(
-                "This region is already "
-                "configured with backend: %s.  "
-                "Specify replace_existing_backend=True to replace."
-                % self.backend
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+
+        already_configured = "backend" in self.__dict__
+
+        if backend is None:
+            if not already_configured:
+                raise exception.ValidationError(
+                    "A backend name is required when configuring a region"
+                )
+            return self.reconfigure(
+                expiration_time=(
+                    _UNSET if expiration_time is None else expiration_time
+                ),
+                region_invalidator=(
+                    _UNSET
+                    if region_invalidator is None
+                    else region_invalidator
+                ),
             )
+
+        if already_configured and not replace_existing_backend:
+            policy_update = (
+                reconfigure
+                or expiration_time is not None
+                or region_invalidator is not None
+            )
+            if not policy_update:
+                raise exception.RegionAlreadyConfigured(
+                    "This region is already "
+                    "configured with backend: %s.  "
+                    "Specify replace_existing_backend=True to replace."
+                    % self.backend
+                )
+
+            configured_backend = getattr(
+                self, "_configured_backend_name", None
+            )
+            if (
+                configured_backend is not None
+                and backend != configured_backend
+            ):
+                raise exception.RegionAlreadyConfigured(
+                    "This region is already "
+                    "configured with backend: %s.  "
+                    "Specify replace_existing_backend=True to replace."
+                    % self.backend
+                )
+
+            if expiration_time is not None:
+                self.expiration_time = self._coerce_expiration_time(
+                    expiration_time
+                )
+            if region_invalidator:
+                self.region_invalidator = region_invalidator
+            return self
+
+        reconfiguring = already_configured and replace_existing_backend
+        if (
+            reconfiguring
+            and backend == getattr(self, "_configured_backend_name", None)
+            and not arguments
+            and not _config_argument_dict
+            and not wrap
+        ):
+            if expiration_time is not None:
+                self.expiration_time = self._coerce_expiration_time(
+                    expiration_time
+                )
+            if region_invalidator:
+                self.region_invalidator = region_invalidator
+            return self
 
         try:
             backend_cls = _backend_loader.load(backend)
@@ -504,15 +620,8 @@ class CacheRegion:
             self.backend = backend_cls(arguments or {})
 
         self.expiration_time: float | None
-
-        if not expiration_time or isinstance(expiration_time, Number):
-            self.expiration_time = cast(None | float, expiration_time)
-        elif isinstance(expiration_time, datetime.timedelta):
-            self.expiration_time = int(expiration_time.total_seconds())
-        else:
-            raise exception.ValidationError(
-                "expiration_time is not a number or timedelta."
-            )
+        self.expiration_time = self._coerce_expiration_time(expiration_time)
+        self._configured_backend_name = backend
 
         if not self._user_defined_key_mangler:
             self.key_mangler = self.backend.key_mangler
@@ -533,6 +642,169 @@ class CacheRegion:
             self.region_invalidator = region_invalidator
 
         return self
+
+    def _coerce_expiration_time(
+        self, expiration_time: ExpirationTimeType
+    ) -> float | None:
+        if isinstance(expiration_time, ExpirationPolicy):
+            expiration_time = expiration_time.expiration_time
+
+        if not expiration_time or isinstance(expiration_time, Number):
+            return cast(None | float, expiration_time)
+        elif isinstance(expiration_time, datetime.timedelta):
+            return int(expiration_time.total_seconds())
+        else:
+            raise exception.ValidationError(
+                "expiration_time is not a number or timedelta."
+            )
+
+    def reconfigure(
+        self,
+        expiration_time: ExpirationTimeType | object = _UNSET,
+        region_invalidator: RegionInvalidationStrategy | object = _UNSET,
+        policy: ExpirationPolicy | object = _UNSET,
+        expiration_policy: ExpirationPolicy | object = _UNSET,
+        **kwargs: Any,
+    ) -> Self:
+        """Reconfigure the region-level defaults in place.
+
+        This method updates the current policy of an already configured
+        :class:`.CacheRegion` without replacing its backend.  Values which are
+        already present in the cache remain available; their persisted policy
+        is combined with the new region default when deciding whether a new
+        request requires regeneration.
+
+        :param expiration_time: new default expiration time, as a number of
+         seconds or a :class:`datetime.timedelta`.  Use ``None`` or ``-1`` to
+         remove the default expiration time.
+
+        :param region_invalidator: optional replacement invalidation strategy.
+
+        :param policy: optional :class:`.ExpirationPolicy` to install as the
+         new default.
+
+        :param expiration_policy: alias for ``policy``.
+
+        .. versionadded:: 1.5.2
+
+        """
+        if not self.is_configured:
+            raise exception.RegionNotConfigured(
+                "No backend is configured on this region."
+            )
+
+        if policy is not _UNSET and expiration_policy is not _UNSET:
+            raise TypeError(
+                "Specify either policy or expiration_policy, not both"
+            )
+
+        if policy is not _UNSET:
+            expiration_time = cast(ExpirationPolicy, policy)
+        elif expiration_policy is not _UNSET:
+            expiration_time = cast(ExpirationPolicy, expiration_policy)
+
+        for alias in (
+            "stale_time",
+            "default_expiration_time",
+            "default_stale_time",
+        ):
+            if alias in kwargs:
+                if expiration_time is not _UNSET:
+                    raise TypeError(
+                        "expiration_time and %s may not both be specified"
+                        % alias
+                    )
+                expiration_time = kwargs.pop(alias)
+
+        fixed = kwargs.pop("fixed", _UNSET)
+        if fixed is not _UNSET:
+            if expiration_time is _UNSET:
+                expiration_time = self.expiration_time
+            expiration_time = ExpirationPolicy(
+                self._coerce_expiration_time(
+                    cast(ExpirationTimeType, expiration_time)
+                ),
+                fixed=bool(fixed),
+            )
+
+        if kwargs:
+            raise TypeError(
+                "Unknown reconfiguration option(s): %s"
+                % ", ".join(sorted(kwargs))
+            )
+
+        if expiration_time is not _UNSET:
+            self.expiration_time = self._coerce_expiration_time(
+                cast(ExpirationTimeType, expiration_time)
+            )
+
+        if region_invalidator is not _UNSET and region_invalidator is not None:
+            self.region_invalidator = cast(
+                RegionInvalidationStrategy, region_invalidator
+            )
+
+        return self
+
+    def set_expiration_time(
+        self, expiration_time: ExpirationTimeType | None
+    ) -> Self:
+        """Set the default expiration time in place.
+
+        .. versionadded:: 1.5.2
+
+        """
+        return self.reconfigure(expiration_time=expiration_time)
+
+    def set_stale_time(self, stale_time: ExpirationTimeType | None) -> Self:
+        """Alias for :meth:`.CacheRegion.set_expiration_time`."""
+        return self.set_expiration_time(stale_time)
+
+    update_configuration = reconfigure
+    set_default_expiration_time = set_expiration_time
+    set_default_stale_time = set_stale_time
+    update_expiration_time = set_expiration_time
+    reconfigure_expiration_time = set_expiration_time
+
+    @property
+    def expiration_policy(self) -> ExpirationPolicy:
+        """Return the current region default as an
+        :class:`.ExpirationPolicy`.
+
+        .. versionadded:: 1.5.2
+
+        """
+        return ExpirationPolicy(self.expiration_time)
+
+    @expiration_policy.setter
+    def expiration_policy(self, policy: ExpirationPolicy | None) -> None:
+        self.reconfigure(policy=policy or ExpirationPolicy())
+
+    @property
+    def default_expiration_time(self) -> float | None:
+        """Alias for :attr:`.CacheRegion.expiration_time`."""
+        return self.expiration_time
+
+    @default_expiration_time.setter
+    def default_expiration_time(self, value: ExpirationTimeType) -> None:
+        self.expiration_time = self._coerce_expiration_time(value)
+
+    @property
+    def stale_time(self) -> float | None:
+        """Alias for :attr:`.CacheRegion.expiration_time`."""
+        return self.expiration_time
+
+    @stale_time.setter
+    def stale_time(self, value: ExpirationTimeType) -> None:
+        self.expiration_time = self._coerce_expiration_time(value)
+
+    @property
+    def default_stale_time(self) -> float | None:
+        """Alias for :attr:`.CacheRegion.expiration_time`."""
+        return self.expiration_time
+
+    @default_stale_time.setter
+    def default_stale_time(self, value: ExpirationTimeType) -> None:
+        self.expiration_time = self._coerce_expiration_time(value)
 
     def wrap(self, proxy: ProxyBackend | Type[ProxyBackend]) -> None:
         """Takes a ProxyBackend instance or class and wraps the
@@ -708,6 +980,9 @@ class CacheRegion:
         key: KeyType,
         expiration_time: float | None = None,
         ignore_expiration: bool = False,
+        *,
+        stale_time: ExpirationTimeType = None,
+        policy: ExpirationPolicy | None = None,
     ) -> ValuePayload | NoValueType:
         """Return a value from the cache, based on the given key.
 
@@ -753,11 +1028,11 @@ class CacheRegion:
          itself.
 
          .. note:: The :paramref:`.CacheRegion.get.expiration_time`
-            argument is **not persisted in the cache** and is relevant
-            only to **this specific cache retrieval operation**, relative to
-            the creation time stored with the existing cached value.
-            Subsequent calls to :meth:`.CacheRegion.get` are **not** affected
-            by this value.
+            argument is used for this specific cache retrieval operation.
+            The policy that produced a cached value is recorded in its
+            metadata and is combined with the region default after an online
+            reconfiguration.  A plain subsequent read under the same policy
+            generation is not affected by this argument.
 
          .. versionadded:: 0.3.0
 
@@ -780,6 +1055,19 @@ class CacheRegion:
 
 
         """
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+        if policy is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and policy may not both be specified"
+                )
+            expiration_time = policy
+
         value = self._get_cache_value(key, expiration_time, ignore_expiration)
         return value.payload
 
@@ -788,6 +1076,13 @@ class CacheRegion:
         key: KeyType,
         expiration_time: float | None = None,
         ignore_expiration: bool = False,
+        include_stale: bool = False,
+        include_status: bool = False,
+        include_expired: bool = False,
+        include_invalidation: bool = False,
+        *,
+        stale_time: ExpirationTimeType = None,
+        policy: ExpirationPolicy | None = None,
     ) -> CachedValue | None:
         """Return the :class:`.CachedValue` object directly from the cache.
 
@@ -799,16 +1094,62 @@ class CacheRegion:
 
 
         .. versionadded:: 1.3. Added :meth:`.CacheRegion.get_value_metadata`
+
+        :param include_stale: if True, return the cached value even when it is
+         stale.  The returned metadata is annotated with the reason the value
+         is stale.  ``ignore_expiration=True`` is accepted as an alias for this
+         behavior.
+
+        :param include_status: if True, annotate the returned metadata with
+         ``expired``, ``invalidated``, ``stale_reason`` and related keys.  This
+         is useful for distinguishing manual invalidation from natural
+         expiration.
+
+         .. versionadded:: 1.5.2
         """
-        cache_value = self._get_cache_value(
-            key, expiration_time, ignore_expiration
-        )
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+        if policy is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and policy may not both be specified"
+                )
+            expiration_time = policy
+
+        cache_value = self._get_raw_cache_value(key)
         if cache_value is NO_VALUE:
             return None
-        else:
-            if TYPE_CHECKING:
-                assert isinstance(cache_value, CachedValue)
+
+        if TYPE_CHECKING:
+            assert isinstance(cache_value, CachedValue)
+
+        (
+            requested_expiration_time,
+            expiration_time_is_explicit,
+        ) = self._resolve_request_expiration_time(expiration_time)
+        status = self._evaluate_cached_value(
+            cache_value,
+            requested_expiration_time,
+            expiration_time_is_explicit,
+        )
+        include_status = (
+            include_status or include_expired or include_invalidation
+        )
+        if not (ignore_expiration or include_stale or include_status):
+            if status.stale:
+                return None
             return cache_value
+
+        return self._annotate_cached_value(cache_value, status)
+
+    def _get_raw_cache_value(self, key: KeyType) -> CacheReturnType:
+        if self.key_mangler:
+            key = self.key_mangler(key)
+        return self._get_from_backend(key)
 
     def _get_cache_value(
         self,
@@ -824,35 +1165,288 @@ class CacheRegion:
         )
         return value
 
+    def _resolve_request_expiration_time(
+        self, expiration_time: ExpirationTimeType = None
+    ) -> tuple[float | None, bool]:
+        explicit = expiration_time is not None
+        if expiration_time is None:
+            expiration_time = self.expiration_time
+
+        expiration_time = self._coerce_expiration_time(expiration_time)
+        if expiration_time == -1:
+            return None, explicit
+        return expiration_time, explicit
+
+    def _request_expiration_time(
+        self, expiration_time: ExpirationTimeType = None
+    ) -> float | None:
+        return self._resolve_request_expiration_time(expiration_time)[0]
+
+    @staticmethod
+    def _stored_expiration_time(value: CachedValue) -> float | None:
+        expiration_time = value.metadata.get(
+            "exp",
+            value.metadata.get(
+                "expiration_time",
+                value.metadata.get(
+                    "expiration", value.metadata.get("stale_time")
+                ),
+            ),
+        )
+        if expiration_time == -1:
+            return None
+        return cast(float | None, expiration_time)
+
+    def _effective_expiration_time(
+        self,
+        value: CachedValue,
+        requested_expiration_time: float | None,
+        expiration_time_is_explicit: bool = False,
+    ) -> float | None:
+        if expiration_time_is_explicit:
+            return requested_expiration_time
+
+        stored_expiration_time = self._stored_expiration_time(value)
+        stored_generation = value.metadata.get(
+            "cfg", value.metadata.get("config_generation")
+        )
+
+        if stored_generation == self._config_generation:
+            return requested_expiration_time
+
+        if stored_expiration_time is None:
+            return requested_expiration_time
+        elif requested_expiration_time is None:
+            return stored_expiration_time
+        else:
+            return min(stored_expiration_time, requested_expiration_time)
+
+    def _evaluate_cached_value(
+        self,
+        value: CachedValue,
+        requested_expiration_time: float | None,
+        expiration_time_is_explicit: bool = False,
+        now: float | None = None,
+        check_invalidation: bool = True,
+    ) -> CacheValueStatus:
+        if now is None:
+            now = time.time()
+
+        cached_time = value.metadata["ct"]
+        expiration_time = self._effective_expiration_time(
+            value,
+            requested_expiration_time,
+            expiration_time_is_explicit,
+        )
+        expired = (
+            expiration_time is not None and now - cached_time > expiration_time
+        )
+
+        invalidated = False
+        hard_invalidated = False
+        soft_invalidated = False
+        if check_invalidation:
+            invalidated = bool(
+                self.region_invalidator.is_invalidated(cached_time)
+            )
+            if invalidated:
+                hard_invalidated = bool(
+                    self.region_invalidator.is_hard_invalidated(cached_time)
+                )
+                if not hard_invalidated:
+                    soft_invalidated = bool(
+                        self.region_invalidator.is_soft_invalidated(
+                            cached_time
+                        )
+                    )
+
+        if hard_invalidated:
+            state = CacheValueState.HARD_INVALIDATED
+            reason: str | None = "hard_invalidated"
+        elif soft_invalidated:
+            state = CacheValueState.SOFT_INVALIDATED
+            reason = "soft_invalidated"
+        elif invalidated:
+            state = CacheValueState.INVALIDATED
+            reason = "invalidated"
+        elif expired:
+            state = CacheValueState.EXPIRED
+            reason = "expired"
+        else:
+            state = CacheValueState.VALID
+            reason = None
+
+        return CacheValueStatus(
+            value=value,
+            state=state,
+            reason=reason,
+            expired=expired,
+            invalidated=invalidated,
+            hard_invalidated=hard_invalidated,
+            soft_invalidated=soft_invalidated,
+            expiration_time=expiration_time,
+        )
+
+    def _annotate_cached_value(
+        self, value: CachedValue, status: CacheValueStatus
+    ) -> CachedValue:
+        metadata = dict(value.metadata)
+        metadata.update(
+            {
+                "expired": status.expired,
+                "invalidated": status.invalidated,
+                "manually_invalidated": status.invalidated,
+                "hard_invalidated": status.hard_invalidated,
+                "soft_invalidated": status.soft_invalidated,
+                "stale": status.stale,
+                "stale_reason": status.reason,
+                "reason": status.reason,
+                "invalidated_by": (
+                    "hard"
+                    if status.hard_invalidated
+                    else "soft"
+                    if status.soft_invalidated
+                    else "manual"
+                    if status.invalidated
+                    else None
+                ),
+                "invalidation_type": (
+                    "hard"
+                    if status.hard_invalidated
+                    else "soft"
+                    if status.soft_invalidated
+                    else None
+                ),
+                "expiration": status.expiration_time,
+                "stale_time": status.expiration_time,
+                "effective_expiration_time": status.expiration_time,
+            }
+        )
+        return CachedValue(value.payload, metadata)
+
+    def _record_manual_invalidation(self, key: KeyType) -> None:
+        with self._manual_invalidation_lock:
+            self._manual_invalidations[key] = time.time()
+
+    def _clear_manual_invalidation(self, key: KeyType) -> None:
+        with self._manual_invalidation_lock:
+            self._manual_invalidations.pop(key, None)
+
+    def _manual_invalidation_time(self, key: KeyType) -> float | None:
+        with self._manual_invalidation_lock:
+            return self._manual_invalidations.get(key)
+
+    def get_value_status(
+        self,
+        key: KeyType,
+        expiration_time: ExpirationTimeType = None,
+        ignore_expiration: bool = False,
+        check_invalidation: bool = True,
+        *,
+        stale_time: ExpirationTimeType = None,
+        policy: ExpirationPolicy | None = None,
+    ) -> CacheValueStatus:
+        """Return a :class:`.CacheValueStatus` describing the cached value.
+
+        Unlike :meth:`.CacheRegion.get_value_metadata`, this method returns a
+        status object even when the value is stale or missing.  The status
+        separately reports natural expiration (``expired``) and manual
+        invalidation (``invalidated``), including whether the invalidation
+        was hard or soft.
+
+        .. versionadded:: 1.5.2
+
+        """
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+        if policy is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and policy may not both be specified"
+                )
+            expiration_time = policy
+
+        if self.key_mangler:
+            mangled_key = self.key_mangler(key)
+        else:
+            mangled_key = key
+
+        raw_value = self._get_from_backend(mangled_key)
+        if raw_value is NO_VALUE:
+            invalidated_at = self._manual_invalidation_time(mangled_key)
+            if invalidated_at is not None:
+                return CacheValueStatus(
+                    value=None,
+                    state=CacheValueState.INVALIDATED,
+                    reason="invalidated",
+                    invalidated=True,
+                    invalidated_at=invalidated_at,
+                )
+            return CacheValueStatus(
+                value=None,
+                state=CacheValueState.MISSING,
+                reason="missing",
+            )
+
+        if TYPE_CHECKING:
+            assert isinstance(raw_value, CachedValue)
+
+        (
+            requested_expiration_time,
+            expiration_time_is_explicit,
+        ) = self._resolve_request_expiration_time(expiration_time)
+        return self._evaluate_cached_value(
+            raw_value,
+            requested_expiration_time,
+            expiration_time_is_explicit,
+            check_invalidation=check_invalidation and not ignore_expiration,
+        )
+
+    get_value_metadata_with_status = get_value_status
+    get_value_state = get_value_status
+    get_value_details = get_value_status
+    get_cached_value_status = get_value_status
+    inspect_value = get_value_status
+
     def _unexpired_value_fn(
         self, expiration_time: float | None, ignore_expiration: bool
     ) -> Callable[[CacheReturnType], CacheReturnType]:
         if ignore_expiration:
             return lambda value: value
         else:
-            if expiration_time is None:
-                expiration_time = self.expiration_time
-
-            current_time = time.time()
+            (
+                requested_expiration_time,
+                expiration_time_is_explicit,
+            ) = self._resolve_request_expiration_time(expiration_time)
 
             def value_fn(value):
                 if value is NO_VALUE:
                     return value
-                elif (
-                    expiration_time is not None
-                    and current_time - value.metadata["ct"] > expiration_time
-                ):
-                    return NO_VALUE
-                elif self.region_invalidator.is_invalidated(
-                    value.metadata["ct"]
-                ):
+
+                status = self._evaluate_cached_value(
+                    value,
+                    requested_expiration_time,
+                    expiration_time_is_explicit,
+                )
+                if status.stale:
                     return NO_VALUE
                 else:
                     return value
 
             return value_fn
 
-    def get_multi(self, keys, expiration_time=None, ignore_expiration=False):
+    def get_multi(
+        self,
+        keys,
+        expiration_time=None,
+        ignore_expiration=False,
+        *,
+        stale_time: ExpirationTimeType = None,
+    ):
         """Return multiple values from the cache, based on the given keys.
 
         Returns values as a list matching the keys given.
@@ -886,6 +1480,13 @@ class CacheRegion:
         """
         if not keys:
             return []
+
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
 
         if self.key_mangler is not None:
             keys = [self.key_mangler(key) for key in keys]
@@ -943,6 +1544,9 @@ class CacheRegion:
         expiration_time: float | None = None,
         should_cache_fn: Callable[[ValuePayload], bool] | None = None,
         creator_args: tuple[Any, Mapping[str, Any]] | None = None,
+        *,
+        stale_time: ExpirationTimeType = None,
+        policy: ExpirationPolicy | None = None,
     ) -> ValuePayload:
         """Return a cached value based on the given key.
 
@@ -989,11 +1593,12 @@ class CacheRegion:
          if not None.   To set no expiration, use the value -1.
 
          .. note:: The :paramref:`.CacheRegion.get_or_create.expiration_time`
-            argument is **not persisted in the cache** and is relevant
-            only to **this specific cache retrieval operation**, relative to
-            the creation time stored with the existing cached value.
-            Subsequent calls to :meth:`.CacheRegion.get_or_create` are **not**
-            affected by this value.
+            argument overrides the region default for this operation.  The
+            policy in force when a value is published is recorded in its
+            metadata so that later online reconfigurations can explain the
+            retention constraint the old creator adopted.  New requests use
+            the reconfiguration rules described on
+            :meth:`.CacheRegion.reconfigure`.
 
         :param should_cache_fn: optional callable function which will receive
          the value returned by the "creator", and will then return True or
@@ -1025,9 +1630,28 @@ class CacheRegion:
             version
 
         """
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+        if policy is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and policy may not both be specified"
+                )
+            expiration_time = policy
+
         orig_key = key
         if self.key_mangler:
             key = self.key_mangler(key)
+
+        (
+            request_expiration_time,
+            expiration_time_is_explicit,
+        ) = self._resolve_request_expiration_time(expiration_time)
+        request_config_generation = self._config_generation
 
         def get_value():
             value = self._get_from_backend(key)
@@ -1036,14 +1660,20 @@ class CacheRegion:
 
             ct = cast(CachedValue, value).metadata["ct"]
             if self.region_invalidator.is_soft_invalidated(ct):
-                if expiration_time is None:
+                if request_expiration_time is None:
                     raise exception.DogpileCacheException(
                         "Non-None expiration time required "
                         "for soft invalidation"
                     )
-                ct = time.time() - expiration_time - 0.0001
+                ct = time.time() - request_expiration_time - 0.0001
 
-            return value.payload, ct
+            effective_expiration_time = self._effective_expiration_time(
+                cast(CachedValue, value),
+                request_expiration_time,
+                expiration_time_is_explicit,
+            )
+
+            return value.payload, ct, effective_expiration_time
 
         def gen_value():
             with self._log_time(orig_key):
@@ -1053,27 +1683,24 @@ class CacheRegion:
                     )
                 else:
                     created_value = creator()
-            value = self._value(created_value)
+            value = self._value(
+                created_value,
+                expiration_time=request_expiration_time,
+                config_generation=request_config_generation,
+            )
 
             if (
-                expiration_time is None
+                request_expiration_time is None
                 and self.region_invalidator.was_soft_invalidated()
             ):
                 raise exception.DogpileCacheException(
-                    "Non-None expiration time required "
-                    "for soft invalidation"
+                    "Non-None expiration time required for soft invalidation"
                 )
 
             if not should_cache_fn or should_cache_fn(created_value):
                 self._set_cached_value_to_backend(key, value)
 
             return value.payload, value.metadata["ct"]
-
-        if expiration_time is None:
-            expiration_time = self.expiration_time
-
-        if expiration_time == -1:
-            expiration_time = None
 
         async_creator: Callable[[CacheMutex], AsyncCreator] | None
         if self.async_creation_runner:
@@ -1089,7 +1716,19 @@ class CacheRegion:
 
                 else:
                     go = creator  # type: ignore
-                return acr(self, orig_key, go, mutex)
+
+                with self._pending_publish_lock:
+                    self._pending_publish_policies[orig_key] = (
+                        request_expiration_time,
+                        request_config_generation,
+                    )
+
+                try:
+                    return acr(self, orig_key, go, mutex)
+                except Exception:
+                    with self._pending_publish_lock:
+                        self._pending_publish_policies.pop(orig_key, None)
+                    raise
 
         else:
             async_creator = None
@@ -1098,7 +1737,7 @@ class CacheRegion:
             self._mutex(key),
             gen_value,
             get_value,
-            expiration_time,
+            request_expiration_time,
             async_creator,
         ) as value:
             return value
@@ -1109,6 +1748,9 @@ class CacheRegion:
         creator: Callable[[], ValuePayload],
         expiration_time: float | None = None,
         should_cache_fn: Callable[[ValuePayload], bool] | None = None,
+        *,
+        stale_time: ExpirationTimeType = None,
+        policy: ExpirationPolicy | None = None,
     ) -> Sequence[ValuePayload]:
         """Return a sequence of cached values based on a sequence of keys.
 
@@ -1155,6 +1797,19 @@ class CacheRegion:
 
         """
 
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+        if policy is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and policy may not both be specified"
+                )
+            expiration_time = policy
+
         def get_value(key):
             value = values.get(key, NO_VALUE)
 
@@ -1162,18 +1817,23 @@ class CacheRegion:
                 # dogpile.core understands a 0 here as
                 # "the value is not available", e.g.
                 # _has_value() will return False.
-                return value.payload, 0
+                return value.payload, 0, request_expiration_time
             else:
                 ct = cast(CachedValue, value).metadata["ct"]
                 if self.region_invalidator.is_soft_invalidated(ct):
-                    if expiration_time is None:
+                    if request_expiration_time is None:
                         raise exception.DogpileCacheException(
                             "Non-None expiration time required "
                             "for soft invalidation"
                         )
-                    ct = time.time() - expiration_time - 0.0001
+                    ct = time.time() - request_expiration_time - 0.0001
 
-                return value.payload, ct
+                effective_expiration_time = self._effective_expiration_time(
+                    cast(CachedValue, value),
+                    request_expiration_time,
+                    expiration_time_is_explicit,
+                )
+                return value.payload, ct, effective_expiration_time
 
         def gen_value() -> ValuePayload:
             raise NotImplementedError()
@@ -1181,11 +1841,11 @@ class CacheRegion:
         def async_creator(mutexes, key, mutex):
             mutexes[key] = mutex
 
-        if expiration_time is None:
-            expiration_time = self.expiration_time
-
-        if expiration_time == -1:
-            expiration_time = None
+        (
+            request_expiration_time,
+            expiration_time_is_explicit,
+        ) = self._resolve_request_expiration_time(expiration_time)
+        request_config_generation = self._config_generation
 
         sorted_unique_keys = sorted(set(keys))
 
@@ -1207,7 +1867,7 @@ class CacheRegion:
                 self._mutex(mangled_key),
                 gen_value,
                 lambda: get_value(mangled_key),
-                expiration_time,
+                request_expiration_time,
                 async_creator=lambda mutex: async_creator(
                     mutexes, orig_key, mutex
                 ),
@@ -1223,12 +1883,16 @@ class CacheRegion:
                     new_values = creator(*keys_to_get)
 
                 values_w_created = {
-                    orig_to_mangled[k]: self._value(v)
+                    orig_to_mangled[k]: self._value(
+                        v,
+                        expiration_time=request_expiration_time,
+                        config_generation=request_config_generation,
+                    )
                     for k, v in zip(keys_to_get, new_values)
                 }
 
                 if (
-                    expiration_time is None
+                    request_expiration_time is None
                     and self.region_invalidator.was_soft_invalidated()
                 ):
                     raise exception.DogpileCacheException(
@@ -1255,12 +1919,18 @@ class CacheRegion:
                 mutex.release()
 
     def _value(
-        self, value: Any, metadata: MetaDataType | None = None
+        self,
+        value: Any,
+        metadata: MetaDataType | None = None,
+        expiration_time: float | None | object = _UNSET,
+        config_generation: int | object = _UNSET,
     ) -> CachedValue:
         """Return a :class:`.CachedValue` given a value."""
 
         if metadata is None:
-            metadata = self._gen_metadata()
+            metadata = self._gen_metadata(
+                expiration_time, config_generation=config_generation
+            )
         return CachedValue(value, metadata)
 
     def _parse_serialized_from_backend(
@@ -1348,6 +2018,7 @@ class CacheRegion:
             )
         else:
             self.backend.set(key, value)
+        self._clear_manual_invalidation(key)
 
     def _set_multi_cached_value_to_backend(
         self, mapping: Mapping[KeyType, CachedValue]
@@ -1365,53 +2036,97 @@ class CacheRegion:
         else:
             self.backend.set_multi(mapping)
 
-    def _gen_metadata(self) -> MetaDataType:
-        return {"ct": time.time(), "v": value_version}
+        for key in mapping:
+            self._clear_manual_invalidation(key)
 
-    def set(self, key: KeyType, value: ValuePayload) -> None:
+    def _gen_metadata(
+        self,
+        expiration_time: float | None | object = _UNSET,
+        config_generation: int | object = _UNSET,
+    ) -> MetaDataType:
+        if expiration_time is _UNSET:
+            expiration_time = self.expiration_time
+
+        if config_generation is _UNSET:
+            config_generation = self._config_generation
+
+        expiration_time = self._coerce_expiration_time(
+            cast(ExpirationTimeType, expiration_time)
+        )
+        if expiration_time == -1:
+            expiration_time = None
+
+        return {
+            "ct": time.time(),
+            "v": value_version,
+            "exp": expiration_time,
+            "expiration": expiration_time,
+            "expiration_time": expiration_time,
+            "stale_time": expiration_time,
+            "cfg": config_generation,
+            "config_generation": config_generation,
+        }
+
+    def set(
+        self,
+        key: KeyType,
+        value: ValuePayload,
+        expiration_time: float | None | object = _UNSET,
+        config_generation: int | object = _UNSET,
+    ) -> None:
         """Place a new value in the cache under the given key."""
+
+        with self._pending_publish_lock:
+            pending_policy = self._pending_publish_policies.pop(key, None)
+        if pending_policy is not None and expiration_time is _UNSET:
+            expiration_time, config_generation = pending_policy
 
         if self.key_mangler:
             key = self.key_mangler(key)
 
+        metadata = self._gen_metadata(
+            expiration_time, config_generation=config_generation
+        )
         if self.serializer:
-            self.backend.set_serialized(key, self._serialized_payload(value))
+            self.backend.set_serialized(
+                key, self._serialized_payload(value, metadata=metadata)
+            )
         else:
-            self.backend.set(key, self._value(value))
+            self.backend.set(key, self._value(value, metadata=metadata))
 
-    def set_multi(self, mapping: Mapping[KeyType, ValuePayload]) -> None:
+        self._clear_manual_invalidation(key)
+
+    def set_multi(
+        self,
+        mapping: Mapping[KeyType, ValuePayload],
+        expiration_time: float | None | object = _UNSET,
+    ) -> None:
         """Place new values in the cache under the given keys."""
         if not mapping:
             return
 
-        metadata = self._gen_metadata()
+        metadata = self._gen_metadata(expiration_time)
+        if self.key_mangler:
+            mangled_keys = {k: self.key_mangler(k) for k in mapping}
+        else:
+            mangled_keys = {k: k for k in mapping}
+        keys_to_clear = list(mangled_keys.values())
 
         if self.serializer:
-            if self.key_mangler:
-                mapping = {
-                    self.key_mangler(k): self._serialized_payload(
-                        v, metadata=metadata
-                    )
-                    for k, v in mapping.items()
-                }
-            else:
-                mapping = {
-                    k: self._serialized_payload(v, metadata=metadata)
-                    for k, v in mapping.items()
-                }
+            mapping = {
+                mangled_keys[k]: self._serialized_payload(v, metadata=metadata)
+                for k, v in mapping.items()
+            }
             self.backend.set_serialized_multi(mapping)
         else:
-            if self.key_mangler:
-                mapping = {
-                    self.key_mangler(k): self._value(v, metadata=metadata)
-                    for k, v in mapping.items()
-                }
-            else:
-                mapping = {
-                    k: self._value(v, metadata=metadata)
-                    for k, v in mapping.items()
-                }
+            mapping = {
+                mangled_keys[k]: self._value(v, metadata=metadata)
+                for k, v in mapping.items()
+            }
             self.backend.set_multi(mapping)
+
+        for key in keys_to_clear:
+            self._clear_manual_invalidation(key)
 
     def delete(self, key: KeyType) -> None:
         """Remove a value from the cache.
@@ -1424,6 +2139,7 @@ class CacheRegion:
             key = self.key_mangler(key)
 
         self.backend.delete(key)
+        self._record_manual_invalidation(key)
 
     def delete_multi(self, keys: Iterable[KeyType]) -> None:
         """Remove multiple values from the cache.
@@ -1440,14 +2156,22 @@ class CacheRegion:
             keys = [km(key) for key in keys]
 
         self.backend.delete_multi(keys)
+        for key in keys:
+            self._record_manual_invalidation(key)
 
     def cache_on_arguments(
         self,
         namespace: str | None = None,
-        expiration_time: float | ExpirationTimeCallable | None = None,
+        expiration_time: (
+            float | ExpirationPolicy | ExpirationTimeCallable | None
+        ) = None,
         should_cache_fn: Callable[[ValuePayload], bool] | None = None,
         to_str: Callable[[Any], str] = str,
         function_key_generator: FunctionKeyGenerator | None = None,
+        *,
+        stale_time: ExpirationTimeType = None,
+        policy: ExpirationPolicy | None = None,
+        expiration_policy: ExpirationPolicy | None = None,
     ) -> Callable[[Callable[..., ValuePayload]], Callable[..., ValuePayload]]:
         """A function decorator that will cache the return
         value of the function using a key derived from the
@@ -1618,7 +2342,24 @@ class CacheRegion:
             :meth:`.CacheRegion.get_or_create`
 
         """
-        expiration_time_is_callable = callable(expiration_time)
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+        if policy is not None and expiration_policy is not None:
+            raise TypeError(
+                "Specify either policy or expiration_policy, not both"
+            )
+        if policy is not None:
+            expiration_time = policy
+        elif expiration_policy is not None:
+            expiration_time = expiration_policy
+
+        expiration_time_is_callable = callable(expiration_time) and not (
+            isinstance(expiration_time, ExpirationPolicy)
+        )
 
         if function_key_generator is None:
             _function_key_generator = self.function_key_generator
@@ -1628,11 +2369,13 @@ class CacheRegion:
         def get_or_create_for_user_func(key_generator, user_func, *arg, **kw):
             key = key_generator(*arg, **kw)
 
-            timeout: float | None = (
-                cast(ExpirationTimeCallable, expiration_time)()
-                if expiration_time_is_callable
-                else cast(float | None, expiration_time)
-            )
+            if expiration_time_is_callable:
+                timeout = cast(ExpirationTimeCallable, expiration_time)()
+            elif isinstance(expiration_time, ExpirationPolicy):
+                timeout = expiration_time.expiration_time
+            else:
+                timeout = cast(float | None, expiration_time)
+
             return self.get_or_create(
                 key, user_func, timeout, should_cache_fn, (arg, kw)
             )
@@ -1667,9 +2410,19 @@ class CacheRegion:
                 key = key_generator(*arg, **kw)
                 return self.get(key)
 
+            def get_value_metadata(*arg, **kw):
+                key = key_generator(*arg, **kw)
+                return self.get_value_metadata(key)
+
+            def get_value_status(*arg, **kw):
+                key = key_generator(*arg, **kw)
+                return self.get_value_status(key)
+
             user_func.set = set_
             user_func.invalidate = invalidate
             user_func.get = get
+            user_func.get_value_metadata = get_value_metadata
+            user_func.get_value_status = get_value_status
             user_func.refresh = refresh
             user_func.original = user_func
 
@@ -1684,11 +2437,17 @@ class CacheRegion:
     def cache_multi_on_arguments(
         self,
         namespace: str | None = None,
-        expiration_time: float | ExpirationTimeCallable | None = None,
+        expiration_time: (
+            float | ExpirationPolicy | ExpirationTimeCallable | None
+        ) = None,
         should_cache_fn: Callable[[ValuePayload], bool] | None = None,
         asdict: bool = False,
         to_str: ToStr = str,
         function_multi_key_generator: FunctionMultiKeyGenerator | None = None,
+        *,
+        stale_time: ExpirationTimeType = None,
+        policy: ExpirationPolicy | None = None,
+        expiration_policy: ExpirationPolicy | None = None,
     ) -> Callable[
         [Callable[..., Sequence[ValuePayload]]],
         Callable[..., Sequence[ValuePayload] | Mapping[KeyType, ValuePayload]],
@@ -1809,7 +2568,24 @@ class CacheRegion:
             :meth:`.CacheRegion.get_or_create_multi`
 
         """
-        expiration_time_is_callable = callable(expiration_time)
+        if stale_time is not None:
+            if expiration_time is not None:
+                raise TypeError(
+                    "expiration_time and stale_time may not both be specified"
+                )
+            expiration_time = stale_time
+        if policy is not None and expiration_policy is not None:
+            raise TypeError(
+                "Specify either policy or expiration_policy, not both"
+            )
+        if policy is not None:
+            expiration_time = policy
+        elif expiration_policy is not None:
+            expiration_time = expiration_policy
+
+        expiration_time_is_callable = callable(expiration_time) and not (
+            isinstance(expiration_time, ExpirationPolicy)
+        )
 
         if function_multi_key_generator is None:
             _function_multi_key_generator = self.function_multi_key_generator
@@ -1830,11 +2606,12 @@ class CacheRegion:
             def creator(*keys_to_create):
                 return user_func(*[key_lookup[k] for k in keys_to_create])
 
-            timeout: float | None = (
-                cast(ExpirationTimeCallable, expiration_time)()
-                if expiration_time_is_callable
-                else cast(float | None, expiration_time)
-            )
+            if expiration_time_is_callable:
+                timeout = cast(ExpirationTimeCallable, expiration_time)()
+            elif isinstance(expiration_time, ExpirationPolicy):
+                timeout = expiration_time.expiration_time
+            else:
+                timeout = cast(float | None, expiration_time)
 
             result: Sequence[ValuePayload] | Mapping[KeyType, ValuePayload]
 

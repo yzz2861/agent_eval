@@ -14,6 +14,8 @@ class NeedRegenerationException(Exception):
 
 NOT_REGENERATED = object()
 
+_NOT_GIVEN = object()
+
 
 class Lock:
     """Dogpile lock class.
@@ -66,14 +68,23 @@ class Lock:
         self.expiretime = expiretime
         self.async_creator = async_creator
 
-    def _is_expired(self, createdtime):
+    def _is_expired(self, createdtime, expiretime=_NOT_GIVEN):
         """Return true if the expiration time is reached, or no
         value is available."""
 
+        if expiretime is _NOT_GIVEN:
+            expiretime = self.expiretime
+
         return not self._has_value(createdtime) or (
-            self.expiretime is not None
-            and time.time() - createdtime > self.expiretime
+            expiretime is not None and time.time() - createdtime > expiretime
         )
+
+    def _unpack_value(self, result):
+        if len(result) == 3:
+            return result
+
+        value, createdtime = result
+        return value, createdtime, self.expiretime
 
     def _has_value(self, createdtime):
         """Return true if the creation function has proceeded
@@ -85,13 +96,14 @@ class Lock:
 
         try:
             value = value_fn()
-            value, createdtime = value
+            value, createdtime, expiretime = self._unpack_value(value)
         except NeedRegenerationException:
             log.debug("NeedRegenerationException")
             value = NOT_REGENERATED
             createdtime = -1
+            expiretime = self.expiretime
 
-        generated = self._enter_create(value, createdtime)
+        generated = self._enter_create(value, createdtime, expiretime)
 
         if generated is not NOT_REGENERATED:
             generated, createdtime = generated
@@ -104,7 +116,7 @@ class Lock:
             # we don't have a value at all, which is unusual since we just
             # checked for it, so check again (TODO: is this a real codepath?)
             try:
-                value, createdtime = value_fn()
+                value, createdtime, _ = self._unpack_value(value_fn())
                 return value
             except NeedRegenerationException:
                 raise Exception(
@@ -115,8 +127,8 @@ class Lock:
         else:
             return value
 
-    def _enter_create(self, value, createdtime):
-        if not self._is_expired(createdtime):
+    def _enter_create(self, value, createdtime, expiretime=_NOT_GIVEN):
+        if not self._is_expired(createdtime, expiretime):
             return NOT_REGENERATED
 
         _async = False
@@ -142,7 +154,9 @@ class Lock:
                 # value already which allows us to use async regeneration. (the
                 # latter is used by the multi-key routine).
                 try:
-                    value, createdtime = self.value_and_created_fn()
+                    value, createdtime, expiretime = self._unpack_value(
+                        self.value_and_created_fn()
+                    )
                 except NeedRegenerationException:
                     # nope, nobody created the value, we're it.
                     # we must create it right now
@@ -151,7 +165,7 @@ class Lock:
                     has_value = True
                     # caller is telling us there is a value and that we can
                     # use async creation if it is expired.
-                    if not self._is_expired(createdtime):
+                    if not self._is_expired(createdtime, expiretime):
                         # it's not expired, return it
                         log.debug("Concurrent thread created the value")
                         return value, createdtime
