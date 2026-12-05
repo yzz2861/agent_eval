@@ -312,6 +312,65 @@ following example caches a sidebar for 300 seconds:
 .. _cachelib: https://github.com/pallets/cachelib
 
 
+Explainable Fragment Cache
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The optional :mod:`jinja2.fragment_cache` extension provides an explicit
+``fragment_cache`` tag for expensive, stable report sections.  Unlike the
+minimal cache example above, a hit is not based only on a hand-written key.
+The logical block key is combined with fingerprints for:
+
+- the compiled artifact of the declared fragment;
+- values passed with ``depends``;
+- names listed in ``context`` and context variables statically read by the
+  fragment;
+- source artifacts of constant and dynamic ``include`` targets;
+- template artifacts in a ``super()`` inheritance chain;
+- filter/test implementations used by the fragment.
+
+Enable the extension and attach a
+:class:`~jinja2.fragment_cache.FragmentCache` to the environment::
+
+    from jinja2 import Environment
+    from jinja2.fragment_cache import FragmentCache, FragmentCacheExtension
+
+    cache = FragmentCache(pure_filters={"format_layer"})
+    env = Environment(extensions=[FragmentCacheExtension])
+    env.fragment_cache = cache
+
+Declare a cached fragment in a template::
+
+    {% fragment_cache "fixed_strata"
+        depends=catalog_version
+        context=["tenant"]
+        pure_filters=["format_layer"] %}
+      ... expensive fixed strata output ...
+    {% endfragment_cache %}
+
+The extension records a
+:class:`~jinja2.fragment_cache.CacheDecision` for every invocation.
+Inspect ``cache.events()`` or use
+:func:`~jinja2.fragment_cache.format_decision` to explain whether each block
+hit, recomputed because a fingerprint changed, or bypassed the cache.
+
+Custom filters and tests that are not built into Jinja and are not declared
+pure with ``pure_filters`` or ``FragmentCache(pure_filters=...)`` are treated
+as potentially side-effecting.  Such fragments bypass the cache by default so
+the filter or test is still called on every render.  The async rendering path
+is supported with ``Environment(enable_async=True)`` and
+``Template.render_async``.
+
+A runnable async scenario with two data changes and one template revision is
+included at ``examples/fragment_cache_report.py``; its assertions verify the
+expected hit/recompute matrix and side-effect call counts.
+
+.. autoclass:: jinja2.fragment_cache.FragmentCache
+   :members:
+
+.. autoclass:: jinja2.fragment_cache.FragmentCacheExtension
+   :members:
+
+
 Inline ``gettext``
 ~~~~~~~~~~~~~~~~~~
 

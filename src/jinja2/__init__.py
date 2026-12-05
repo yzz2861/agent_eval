@@ -19,6 +19,9 @@ from .exceptions import TemplateRuntimeError as TemplateRuntimeError
 from .exceptions import TemplatesNotFound as TemplatesNotFound
 from .exceptions import TemplateSyntaxError as TemplateSyntaxError
 from .exceptions import UndefinedError as UndefinedError
+from .fragment_cache import CacheDecision as CacheDecision
+from .fragment_cache import FragmentCache as FragmentCache
+from .fragment_cache import FragmentCacheExtension as FragmentCacheExtension
 from .loaders import BaseLoader as BaseLoader
 from .loaders import ChoiceLoader as ChoiceLoader
 from .loaders import DictLoader as DictLoader
