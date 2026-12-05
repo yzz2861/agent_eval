@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import collections.abc as c
+import random
 import sys
 import typing as t
 import weakref
 from collections import defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cached_property
 from inspect import iscoroutinefunction
+from typing import NamedTuple
 
 from ._utilities import make_id
 from ._utilities import make_ref
@@ -19,6 +22,63 @@ ANY = Symbol("ANY")
 """Symbol for "any sender"."""
 
 ANY_ID = 0
+
+SHARED = Symbol("SHARED")
+"""Use one sampling decision for all receivers that select this mode."""
+
+INDEPENDENT = Symbol("INDEPENDENT")
+"""Give each receiver its own sampling decision."""
+
+
+class _SampleContextState(NamedTuple):
+    context: SamplingContext
+    report_key: t.Hashable
+
+
+_current_sampling_context: ContextVar[_SampleContextState | None] = ContextVar(
+    "blinker.sampling_context", default=None
+)
+
+
+class SamplingContext:
+    """Make consistent sampling choices for a report across signals."""
+
+    def __init__(self, rate: float = 1.0, *, seed: t.Any = None) -> None:
+        if not 0.0 <= rate <= 1.0:
+            raise ValueError("rate must be between 0 and 1")
+
+        self.rate = rate
+        self.sample_decisions: dict[t.Hashable, bool] = {}
+        self.side_errors: list[Exception] = []
+        self._rng = random.Random(seed)
+
+    @contextmanager
+    def sample(self, report_key: t.Hashable) -> c.Generator[None, None, None]:
+        """Associate signals sent while the block is active with a report."""
+        token = _current_sampling_context.set(_SampleContextState(self, report_key))
+
+        try:
+            yield None
+        finally:
+            _current_sampling_context.reset(token)
+
+    def should_sample(self, sample_key: t.Hashable) -> bool:
+        """Return and remember the sampling decision for ``sample_key``."""
+        try:
+            return self.sample_decisions[sample_key]
+        except KeyError:
+            decision = self._rng.random() < self.rate
+            self.sample_decisions[sample_key] = decision
+            return decision
+
+    def record_side_error(self, error: Exception) -> None:
+        """Record an exception raised by a side-channel receiver."""
+        self.side_errors.append(error)
+
+
+class _ReceiverOptions(NamedTuple):
+    sample_key: Symbol | None = None
+    side_consumer: bool = False
 
 
 class Signal:
@@ -87,8 +147,17 @@ class Signal:
         self._by_receiver: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._by_sender: dict[t.Any, set[t.Any]] = defaultdict(self.set_class)
         self._weak_senders: dict[t.Any, weakref.ref[t.Any]] = {}
+        self._receiver_options: dict[t.Any, _ReceiverOptions] = {}
 
-    def connect(self, receiver: F, sender: t.Any = ANY, weak: bool = True) -> F:
+    def connect(
+        self,
+        receiver: F,
+        sender: t.Any = ANY,
+        weak: bool = True,
+        *,
+        sample_key: Symbol | None = None,
+        side_consumer: bool = False,
+    ) -> F:
         """Connect ``receiver`` to be called when the signal is sent by
         ``sender``.
 
@@ -103,7 +172,14 @@ class Signal:
             be automatically disconnected when it is garbage collected. When
             connecting a receiver defined within a function, set to ``False``,
             otherwise it will be disconnected when the function scope ends.
+        :param sample_key: Whether to use a shared or independent sampling key
+            within an active :class:`SamplingContext`.
+        :param side_consumer: Catch and record exceptions so they do not stop
+            later receivers or propagate from :meth:`send`.
         """
+        if sample_key is not None and sample_key not in (SHARED, INDEPENDENT):
+            raise ValueError("sample_key must be SHARED, INDEPENDENT, or None")
+
         receiver_id = make_id(receiver)
         sender_id = ANY_ID if sender is ANY else make_id(sender)
 
@@ -114,6 +190,9 @@ class Signal:
         else:
             self.receivers[receiver_id] = receiver
 
+        self._receiver_options[receiver_id] = _ReceiverOptions(
+            sample_key=sample_key, side_consumer=side_consumer
+        )
         self._by_sender[sender_id].add(receiver_id)
         self._by_receiver[receiver_id].add(sender_id)
 
@@ -138,7 +217,14 @@ class Signal:
 
         return receiver
 
-    def connect_via(self, sender: t.Any, weak: bool = False) -> c.Callable[[F], F]:
+    def connect_via(
+        self,
+        sender: t.Any,
+        weak: bool = False,
+        *,
+        sample_key: Symbol | None = None,
+        side_consumer: bool = False,
+    ) -> c.Callable[[F], F]:
         """Connect the decorated function to be called when the signal is sent
         by ``sender``.
 
@@ -159,14 +245,25 @@ class Signal:
         """
 
         def decorator(fn: F) -> F:
-            self.connect(fn, sender, weak)
+            self.connect(
+                fn,
+                sender,
+                weak,
+                sample_key=sample_key,
+                side_consumer=side_consumer,
+            )
             return fn
 
         return decorator
 
     @contextmanager
     def connected_to(
-        self, receiver: c.Callable[..., t.Any], sender: t.Any = ANY
+        self,
+        receiver: c.Callable[..., t.Any],
+        sender: t.Any = ANY,
+        *,
+        sample_key: Symbol | None = None,
+        side_consumer: bool = False,
     ) -> c.Generator[None, None, None]:
         """A context manager that temporarily connects ``receiver`` to the
         signal while a ``with`` block executes. When the block exits, the
@@ -178,10 +275,20 @@ class Signal:
         :param sender: Any object or :data:`ANY`. ``receiver`` will only be
             called when :meth:`send` is called with this sender. If ``ANY``, the
             receiver will be called for any sender.
+        :param sample_key: Whether to use a shared or independent sampling key
+            within an active :class:`SamplingContext`.
+        :param side_consumer: Catch and record exceptions so they do not stop
+            later receivers or propagate from :meth:`send`.
 
         .. versionadded:: 1.1
         """
-        self.connect(receiver, sender=sender, weak=False)
+        self.connect(
+            receiver,
+            sender=sender,
+            weak=False,
+            sample_key=sample_key,
+            side_consumer=side_consumer,
+        )
 
         try:
             yield None
@@ -200,6 +307,28 @@ class Signal:
             yield None
         finally:
             self.is_muted = False
+
+    def _should_deliver(self, receiver_id: c.Hashable) -> bool:
+        options = self._receiver_options.get(receiver_id)
+        state = _current_sampling_context.get()
+
+        if options is None or options.sample_key is None or state is None:
+            return True
+
+        if options.sample_key is INDEPENDENT:
+            sample_key = ("independent", state.report_key, receiver_id)
+        else:
+            sample_key = ("shared", state.report_key)
+
+        return state.context.should_sample(sample_key)
+
+    def _handle_side_error(self, error: Exception) -> None:
+        state = _current_sampling_context.get()
+
+        if state is None:
+            return
+
+        state.context.record_side_error(error)
 
     def send(
         self,
@@ -220,9 +349,10 @@ class Signal:
         The order receivers are called is undefined, but can be influenced by
         setting :attr:`set_class`.
 
-        If a receiver raises an exception, that exception will propagate up.
-        This makes debugging straightforward, with an assumption that correctly
-        implemented receivers will not raise.
+        If a receiver raises an exception, that exception will propagate up,
+        unless the receiver is a side consumer. This makes debugging
+        straightforward, with an assumption that correctly implemented business
+        receivers will not raise.
 
         :param sender: Call receivers connected to this sender, in addition to
             those connected to :data:`ANY`.
@@ -239,14 +369,26 @@ class Signal:
 
         results = []
 
-        for receiver in self.receivers_for(sender):
-            if iscoroutinefunction(receiver):
-                if _async_wrapper is None:
-                    raise RuntimeError("Cannot send to a coroutine function.")
+        for receiver_id, receiver in self._receivers_for(sender):
+            if not self._should_deliver(receiver_id):
+                continue
 
-                result = _async_wrapper(receiver)(sender, **kwargs)
-            else:
-                result = receiver(sender, **kwargs)
+            options = self._receiver_options.get(receiver_id, _ReceiverOptions())
+
+            try:
+                if iscoroutinefunction(receiver):
+                    if _async_wrapper is None:
+                        raise RuntimeError("Cannot send to a coroutine function.")
+
+                    result = _async_wrapper(receiver)(sender, **kwargs)
+                else:
+                    result = receiver(sender, **kwargs)
+            except Exception as error:
+                if not options.side_consumer:
+                    raise
+
+                self._handle_side_error(error)
+                continue
 
             results.append((receiver, result))
 
@@ -271,9 +413,10 @@ class Signal:
         The order receivers are called is undefined, but can be influenced by
         setting :attr:`set_class`.
 
-        If a receiver raises an exception, that exception will propagate up.
-        This makes debugging straightforward, with an assumption that correctly
-        implemented receivers will not raise.
+        If a receiver raises an exception, that exception will propagate up,
+        unless the receiver is a side consumer. This makes debugging
+        straightforward, with an assumption that correctly implemented business
+        receivers will not raise.
 
         :param sender: Call receivers connected to this sender, in addition to
             those connected to :data:`ANY`.
@@ -289,14 +432,26 @@ class Signal:
 
         results = []
 
-        for receiver in self.receivers_for(sender):
-            if not iscoroutinefunction(receiver):
-                if _sync_wrapper is None:
-                    raise RuntimeError("Cannot send to a non-coroutine function.")
+        for receiver_id, receiver in self._receivers_for(sender):
+            if not self._should_deliver(receiver_id):
+                continue
 
-                result = await _sync_wrapper(receiver)(sender, **kwargs)
-            else:
-                result = await receiver(sender, **kwargs)
+            options = self._receiver_options.get(receiver_id, _ReceiverOptions())
+
+            try:
+                if not iscoroutinefunction(receiver):
+                    if _sync_wrapper is None:
+                        raise RuntimeError("Cannot send to a non-coroutine function.")
+
+                    result = await _sync_wrapper(receiver)(sender, **kwargs)
+                else:
+                    result = await receiver(sender, **kwargs)
+            except Exception as error:
+                if not options.side_consumer:
+                    raise
+
+                self._handle_side_error(error)
+                continue
 
             results.append((receiver, result))
 
@@ -333,7 +488,12 @@ class Signal:
         :param sender: Yield receivers connected to this sender, in addition
             to those connected to :data:`ANY`.
         """
-        # TODO: test receivers_for(ANY)
+        for _, receiver in self._receivers_for(sender):
+            yield receiver
+
+    def _receivers_for(
+        self, sender: t.Any
+    ) -> c.Generator[tuple[c.Hashable, c.Callable[..., t.Any]], None, None]:
         if not self.receivers:
             return
 
@@ -357,9 +517,9 @@ class Signal:
                     self._disconnect(receiver_id, ANY_ID)
                     continue
 
-                yield strong
+                yield receiver_id, strong
             else:
-                yield receiver
+                yield receiver_id, receiver
 
     def disconnect(self, receiver: c.Callable[..., t.Any], sender: t.Any = ANY) -> None:
         """Disconnect ``receiver`` from being called when the signal is sent by
@@ -392,6 +552,7 @@ class Signal:
                     bucket.discard(receiver_id)
 
             self.receivers.pop(receiver_id, None)
+            self._receiver_options.pop(receiver_id, None)
         else:
             self._by_sender[sender_id].discard(receiver_id)
             self._by_receiver[receiver_id].discard(sender_id)
@@ -457,6 +618,7 @@ class Signal:
         """Disconnect all receivers and senders. Useful for tests."""
         self._weak_senders.clear()
         self.receivers.clear()
+        self._receiver_options.clear()
         self._by_sender.clear()
         self._by_receiver.clear()
 

@@ -3,6 +3,8 @@ Version 1.10.0
 
 Unreleased
 
+-   Add ``SamplingContext`` and receiver-level ``sample_key`` and
+    ``side_consumer`` options for consistent sampling across related signals.
 
 Version 1.9.0
 -------------

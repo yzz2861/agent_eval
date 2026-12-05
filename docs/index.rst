@@ -172,6 +172,37 @@ To mute a signal, as may be required when testing, the
        ...
 
 
+Sampling signals
+----------------
+
+A :class:`SamplingContext` makes one sampling decision per report key and
+reuses it across every signal emitted while that context is active. Receivers
+can opt into the decision shared by all receivers, or ask for an independent
+decision. Side-channel receivers can also have their exceptions recorded
+instead of interrupting business receivers.
+
+.. code-block:: python
+
+  >>> from blinker import INDEPENDENT, SamplingContext, SHARED, signal
+  >>> ingested = signal("ingested")
+  >>> enriched = signal("enriched")
+  >>> debug = signal("debug")
+  >>> ingested.connect(ingest_receiver, sample_key=SHARED, weak=False)
+  >>> enriched.connect(enrich_receiver, sample_key=SHARED, weak=False)
+  >>> debug.connect(debug_receiver, sample_key=INDEPENDENT,
+  ...               side_consumer=True, weak=False)
+  >>> context = SamplingContext(rate=0.1)
+  >>> with context.sample("report-id"):
+  ...     ingested.send("report-id")
+  ...     enriched.send("report-id")
+  ...     debug.send("report-id")
+
+The two business receivers use the same ``("shared", "report-id")`` decision,
+while the debug receiver uses a key that includes its receiver identity. If a
+receiver sends another signal, that nested send remains in the same sampling
+context until the ``with`` block exits.
+
+
 Anonymous Signals
 -----------------
 
