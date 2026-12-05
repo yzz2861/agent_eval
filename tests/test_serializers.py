@@ -12,6 +12,8 @@ from apscheduler import (
     JobAdded,
     JobOutcome,
     JobReleased,
+    ScheduleCandidate,
+    ScheduleCandidatesUpdated,
     SerializationError,
 )
 from apscheduler.abc import Serializer
@@ -39,6 +41,21 @@ from apscheduler.abc import Serializer
                 started_at=datetime.now(UTC),
             ),
             id="job_released",
+        ),
+        pytest.param(
+            ScheduleCandidatesUpdated(
+                schedule_id="schedule",
+                task_id="task",
+                slot_quota=2,
+                slots_remaining=1,
+                candidates=(
+                    ScheduleCandidate(
+                        fire_time=datetime.now(UTC),
+                        job_id=uuid4(),
+                    ),
+                ),
+            ),
+            id="schedule_candidates_updated",
         ),
     ],
 )

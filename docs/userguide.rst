@@ -505,6 +505,21 @@ As explained in the previous section, the starting
 deadline is *misfire grace time*
 affects the newly queued job.
 
+Limiting how many scheduled instances are queued at once
+--------------------------------------------------------
+
+When ``coalesce`` is set to :data:`~CoalescePolicy.all`, multiple due occurrences may
+be available at the same time. Pass ``batch_limit`` to
+:meth:`~Scheduler.add_schedule` to cap how many of those not yet dispatched occurrences
+can be turned into jobs in one processing round. The schedule persists each candidate's
+fire time and job ID, the quota available in the latest round, the unused quota, and
+any fire times skipped because their misfire grace time had already expired.
+
+If fewer jobs are queued than the available quota because execution slots were full,
+the undispatched candidates remain on the schedule. They are retried in a later
+processing round without creating duplicate jobs, including after the scheduler
+processing the schedule is restarted or another scheduler acquires its lease.
+
 Running tasks without scheduling
 ================================
 

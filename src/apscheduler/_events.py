@@ -11,7 +11,7 @@ from attrs.converters import optional
 
 from ._converters import as_aware_datetime, as_enum, as_uuid
 from ._enums import JobOutcome
-from ._structures import Job, JobResult
+from ._structures import Job, JobResult, ScheduleCandidate
 from ._utils import qualified_name
 
 T_Event = TypeVar("T_Event", bound="Event")
@@ -108,6 +108,27 @@ class ScheduleUpdated(DataStoreEvent):
     schedule_id: str
     task_id: str
     next_fire_time: datetime | None = attrs.field(converter=optional(as_aware_datetime))
+
+
+@attrs.define(kw_only=True, frozen=True)
+class ScheduleCandidatesUpdated(DataStoreEvent):
+    """Signals that the tracked candidate occurrences of a schedule changed."""
+
+    schedule_id: str
+    task_id: str
+    slot_quota: int | None
+    slots_remaining: int | None
+    candidates: tuple[ScheduleCandidate, ...]
+
+    @classmethod
+    def unmarshal(cls, marshalled: dict[str, Any]) -> ScheduleCandidatesUpdated:
+        marshalled["candidates"] = tuple(
+            ScheduleCandidate.unmarshal(candidate)
+            if isinstance(candidate, dict)
+            else candidate
+            for candidate in marshalled.get("candidates", ())
+        )
+        return super().unmarshal(marshalled)
 
 
 @attrs.define(kw_only=True, frozen=True)

@@ -273,6 +273,7 @@ class Scheduler:
         metadata: MetadataType | UnsetValue = unset,
         max_jitter: float | timedelta | None = None,
         job_result_expiration_time: float | timedelta = 0,
+        batch_limit: int | None = None,
         conflict_policy: ConflictPolicy = ConflictPolicy.do_nothing,
     ) -> str:
         portal = self._ensure_services_ready()
@@ -290,6 +291,7 @@ class Scheduler:
                 misfire_grace_time=misfire_grace_time,
                 max_jitter=max_jitter,
                 job_result_expiration_time=job_result_expiration_time,
+                batch_limit=batch_limit,
                 metadata=metadata,
                 conflict_policy=conflict_policy,
             )

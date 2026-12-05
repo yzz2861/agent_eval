@@ -3,8 +3,10 @@ from __future__ import annotations
 import os
 import platform
 import random
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from contextlib import AsyncExitStack
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from inspect import isbuiltin, isclass, ismethod, ismodule
@@ -54,6 +56,7 @@ from .._structures import (
     JobResult,
     MetadataType,
     Schedule,
+    ScheduleCandidate,
     ScheduleResult,
     Task,
     TaskDefaults,
@@ -475,6 +478,7 @@ class AsyncScheduler:
         metadata: MetadataType | UnsetValue = unset,
         max_jitter: float | timedelta | None = None,
         job_result_expiration_time: float | timedelta = 0,
+        batch_limit: int | None = None,
         conflict_policy: ConflictPolicy = ConflictPolicy.do_nothing,
     ) -> str:
         """
@@ -499,6 +503,8 @@ class AsyncScheduler:
             to the scheduled time for each job created from this schedule
         :param job_result_expiration_time: minimum time (in seconds, or as a timedelta)
             to keep the job results in storage from the jobs created by this schedule
+        :param batch_limit: maximum number of un-dispatched scheduled occurrences that
+            can be turned into jobs in one processing round
         :param conflict_policy: determines what to do if a schedule with the same ID
             already exists in the data store
         :return: the ID of the newly added schedule
@@ -547,6 +553,7 @@ class AsyncScheduler:
             max_jitter=max_jitter,
             job_executor=task.job_executor if job_executor is unset else job_executor,
             job_result_expiration_time=job_result_expiration_time,
+            batch_limit=batch_limit,
         )
         schedule.next_fire_time = trigger.next()
         await self.data_store.add_schedule(schedule, conflict_policy)
@@ -966,11 +973,29 @@ class AsyncScheduler:
 
                     now = datetime.now(UTC)
                     results: list[ScheduleResult] = []
+                    pending_jobs = await self.data_store.get_jobs()
+                    task_slot_usage: dict[str, int] = defaultdict(int)
+                    for job in pending_jobs:
+                        task_slot_usage[job.task_id] += 1
+                    task_slot_quotas: dict[str, int | None] = {}
                     for schedule in schedules:
                         # Calculate a next fire time for the schedule, if possible
-                        fire_times = [schedule.next_fire_time]
+                        due_fire_times = {
+                            candidate.fire_time
+                            for candidate in schedule.candidates
+                            if not candidate.dispatched
+                        }
+                        due_fire_times.update(schedule.missed_fire_times)
+                        fire_times = (
+                            []
+                            if schedule.next_fire_time is None
+                            or schedule.next_fire_time in due_fire_times
+                            else [schedule.next_fire_time]
+                        )
                         next_fire_time: datetime | None = None
                         calculate_next = schedule.trigger.next
+                        trigger_state = deepcopy(schedule.trigger.__getstate__())
+
                         while True:
                             try:
                                 fire_time = calculate_next()
@@ -986,6 +1011,8 @@ class AsyncScheduler:
                             # Stop if the calculated fire time is in the future
                             if fire_time is None or fire_time > now:
                                 next_fire_time = fire_time
+                                if fire_times and fire_time is not None:
+                                    schedule.trigger.__setstate__(trigger_state)
                                 break
 
                             # Only keep all the fire times if coalesce policy = "all"
@@ -994,18 +1021,115 @@ class AsyncScheduler:
                             elif schedule.coalesce is CoalescePolicy.latest:
                                 fire_times[0] = fire_time
 
+                        tracked_fire_times = {
+                            candidate.fire_time: candidate
+                            for candidate in schedule.candidates
+                        }
+                        fire_times = list(dict.fromkeys(fire_times))
+                        missed_fire_times = set(schedule.missed_fire_times)
+                        for fire_time in fire_times:
+                            if fire_time in tracked_fire_times:
+                                continue
+
+                            if (
+                                schedule.misfire_grace_time is not None
+                                and fire_time + schedule.misfire_grace_time <= now
+                            ):
+                                missed_fire_times.add(fire_time)
+                            else:
+                                tracked_fire_times[fire_time] = ScheduleCandidate(
+                                    fire_time=fire_time,
+                                    job_id=uuid4(),
+                                )
+
+                        if missed_fire_times:
+                            fire_times = [
+                                fire_time
+                                for fire_time in fire_times
+                                if fire_time not in missed_fire_times
+                            ]
+
+                        task = await self.data_store.get_task(schedule.task_id)
+                        if schedule.task_id not in task_slot_quotas:
+                            if task.max_running_jobs is None:
+                                task_slot_quotas[schedule.task_id] = None
+                            else:
+                                task_slot_quotas[schedule.task_id] = max(
+                                    0,
+                                    task.max_running_jobs
+                                    - task.running_jobs
+                                    - max(
+                                        0,
+                                        task_slot_usage[schedule.task_id]
+                                        - task.running_jobs,
+                                    ),
+                                )
+                        task_slot_quota = task_slot_quotas[schedule.task_id]
+
+                        available_quota: int | None = task_slot_quota
+                        if schedule.batch_limit is not None:
+                            available_quota = (
+                                schedule.batch_limit
+                                if available_quota is None
+                                else min(available_quota, schedule.batch_limit)
+                            )
+
+                        candidates = sorted(
+                            tracked_fire_times.values(), key=lambda item: item.fire_time
+                        )
+                        dispatchable = [
+                            candidate
+                            for candidate in candidates
+                            if not candidate.dispatched
+                        ]
+                        if available_quota is not None:
+                            dispatchable = dispatchable[:available_quota]
+
+                        dispatchable_ids = {
+                            candidate.job_id for candidate in dispatchable
+                        }
+                        candidates = [
+                            attrs.evolve(
+                                candidate,
+                                dispatched=candidate.dispatched
+                                or candidate.job_id in dispatchable_ids,
+                            )
+                            for candidate in candidates
+                        ]
+                        slots_remaining = (
+                            None
+                            if available_quota is None
+                            else max(0, available_quota - len(dispatchable))
+                        )
+                        task_slot_usage[schedule.task_id] += len(dispatchable)
+                        if task_slot_quota is not None:
+                            task_slot_quotas[schedule.task_id] = max(
+                                0, task_slot_quota - len(dispatchable)
+                            )
+
                         # Add one or more jobs to the job queue
                         max_jitter = (
                             schedule.max_jitter.total_seconds()
                             if schedule.max_jitter
                             else 0
                         )
-                        for i, fire_time in enumerate(fire_times):
+                        existing_jobs = {
+                            job.id: job
+                            for job in pending_jobs
+                            if job.id in dispatchable_ids
+                        }
+                        dispatched_candidates = [
+                            candidate
+                            for candidate in candidates
+                            if candidate.dispatched
+                        ]
+                        for i, candidate in enumerate(dispatchable):
+                            fire_time = candidate.fire_time
                             # Calculate a jitter if max_jitter > 0
                             jitter = _zero_timedelta
                             if max_jitter:
-                                if i + 1 < len(fire_times):
-                                    following_fire_time = fire_times[i + 1]
+                                if i + 1 < len(dispatchable):
+                                    following_fire_time = dispatchable[i + 1].fire_time
                                 else:
                                     following_fire_time = next_fire_time
 
@@ -1033,7 +1157,9 @@ class AsyncScheduler:
                             else:
                                 start_deadline = fire_time + schedule.misfire_grace_time
 
-                            job = Job(
+                            existing_job = existing_jobs.get(candidate.job_id)
+                            job = existing_job or Job(
+                                id=candidate.job_id,
                                 task_id=schedule.task_id,
                                 args=schedule.args,
                                 kwargs=schedule.kwargs,
@@ -1045,15 +1171,32 @@ class AsyncScheduler:
                                 result_expiration_time=schedule.job_result_expiration_time,
                                 metadata=schedule.metadata.copy(),
                             )
-                            await self.data_store.add_job(job)
+                            if existing_job is None:
+                                await self.data_store.add_job(job)
+                        stored_job_ids = {
+                            job.id for job in await self.data_store.get_jobs()
+                        }
+                        candidates = [
+                            candidate
+                            for candidate in candidates
+                            if not candidate.dispatched
+                            or candidate in dispatched_candidates
+                            or candidate.job_id in stored_job_ids
+                        ]
 
                         results.append(
                             ScheduleResult(
                                 schedule_id=schedule.id,
                                 task_id=schedule.task_id,
-                                trigger=schedule.trigger,
-                                last_fire_time=fire_times[-1],
+                                trigger=deepcopy(schedule.trigger),
+                                last_fire_time=max(
+                                    fire_times, default=schedule.last_fire_time
+                                ),
                                 next_fire_time=next_fire_time,
+                                candidates=candidates,
+                                missed_fire_times=tuple(sorted(missed_fire_times)),
+                                slot_quota=available_quota,
+                                slots_remaining=slots_remaining,
                             )
                         )
 
@@ -1066,14 +1209,31 @@ class AsyncScheduler:
                 wait_time = None
                 if len(schedules) < 100:
                     wakeup_deadline = await self.data_store.get_next_schedule_run_time()
+                    pending_candidates = any(
+                        any(not candidate.dispatched for candidate in result.candidates)
+                        for result in results
+                    )
                     if wakeup_deadline:
                         wait_time = (
                             wakeup_deadline - datetime.now(UTC)
                         ).total_seconds()
+                        if wait_time < 0:
+                            wait_time = 0
+                        if pending_candidates:
+                            wait_time = min(
+                                wait_time, self.lease_duration.total_seconds()
+                            )
                         self.logger.debug(
                             "Sleeping %.3f seconds until the next fire time (%s)",
                             wait_time,
                             wakeup_deadline,
+                        )
+                    elif pending_candidates:
+                        wait_time = self.lease_duration.total_seconds()
+                        self.logger.debug(
+                            "Waiting %.3f seconds for execution slots to become "
+                            "available",
+                            wait_time,
                         )
                     else:
                         self.logger.debug("Waiting for any due schedules to appear")

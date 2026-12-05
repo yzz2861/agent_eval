@@ -16,6 +16,7 @@ from .._events import (
     JobAdded,
     JobReleased,
     ScheduleAdded,
+    ScheduleCandidatesUpdated,
     ScheduleRemoved,
     ScheduleUpdated,
     TaskAdded,
@@ -185,6 +186,10 @@ class MemoryDataStore(BaseDataStore):
             # Re-add the schedule to its new position
             schedule.last_fire_time = result.last_fire_time
             schedule.next_fire_time = result.next_fire_time
+            schedule.candidates = tuple(result.candidates)
+            schedule.missed_fire_times = tuple(result.missed_fire_times)
+            schedule.slot_quota = result.slot_quota
+            schedule.slots_remaining = result.slots_remaining
             schedule.acquired_by = None
             schedule.acquired_until = None
             insort_right(self._schedules, schedule)
@@ -194,6 +199,15 @@ class MemoryDataStore(BaseDataStore):
                 next_fire_time=result.next_fire_time,
             )
             await self._event_broker.publish(event)
+            await self._event_broker.publish(
+                ScheduleCandidatesUpdated(
+                    schedule_id=result.schedule_id,
+                    task_id=schedule.task_id,
+                    slot_quota=result.slot_quota,
+                    slots_remaining=result.slots_remaining,
+                    candidates=tuple(result.candidates),
+                )
+            )
 
     async def get_next_schedule_run_time(self) -> datetime | None:
         for schedule in self._schedules:
@@ -210,6 +224,10 @@ class MemoryDataStore(BaseDataStore):
         return None
 
     async def add_job(self, job: Job) -> None:
+        if job.id in self._jobs_by_id:
+            self._logger.debug("Ignoring duplicate job %s", job.id)
+            return
+
         self._jobs_by_id[job.id] = job
         self._jobs_by_task_id[job.task_id].add(job)
         if job.schedule_id is not None:

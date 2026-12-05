@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, TypeAlias
@@ -18,6 +19,41 @@ from .abc import Serializer, Trigger
 MetadataType: TypeAlias = dict[
     str, str | int | bool | None | list["MetadataType"] | dict[str, "MetadataType"]
 ]
+
+
+@attrs.define(kw_only=True, frozen=True)
+class ScheduleCandidate:
+    """A specific scheduled occurrence that has not completed its lifecycle."""
+
+    fire_time: datetime = attrs.field(converter=as_aware_datetime)
+    job_id: UUID
+    dispatched: bool = False
+
+    def marshal(self) -> dict[str, Any]:
+        return {
+            "fire_time": self.fire_time.isoformat(),
+            "job_id": str(self.job_id),
+            "dispatched": self.dispatched,
+        }
+
+    @classmethod
+    def unmarshal(cls, marshalled: dict[str, Any]) -> ScheduleCandidate:
+        if isinstance(marshalled, ScheduleCandidate):
+            return marshalled
+
+        return cls(
+            fire_time=(
+                datetime.fromisoformat(marshalled["fire_time"])
+                if isinstance(marshalled["fire_time"], str)
+                else marshalled["fire_time"]
+            ),
+            job_id=(
+                UUID(marshalled["job_id"])
+                if isinstance(marshalled["job_id"], str)
+                else marshalled["job_id"]
+            ),
+            dispatched=marshalled["dispatched"],
+        )
 
 
 def serialize(inst: Any, field: attrs.Attribute, value: Any) -> Any:
@@ -136,7 +172,14 @@ class Schedule:
         add to the scheduled time for each job created from this schedule
     :var ~datetime.timedelta job_result_expiration_time: minimum time to keep the job
         results in storage from the jobs created by this schedule
+    :var int | None batch_limit: maximum number of pending candidates dispatched as
+        jobs in one processing round
     :var metadata: key-value pairs for storing JSON compatible custom information
+    :var candidates: scheduled occurrences tracked by this schedule
+    :var slot_quota: number of execution slots available during the latest processing
+        round
+    :var slots_remaining: number of execution slots left after the latest processing
+        round
     :var ~datetime.datetime next_fire_time: the next time the task will be run
     :var ~datetime.datetime | None last_fire_time: the last time the task was scheduled
         to run
@@ -182,7 +225,20 @@ class Schedule:
         validator=optional(instance_of(timedelta)),
         on_setattr=frozen,
     )
+    batch_limit: int | None = attrs.field(
+        default=None,
+        validator=optional(and_(instance_of(int), gt(0))),
+        on_setattr=frozen,
+    )
     metadata: MetadataType = attrs.field(validator=valid_metadata, factory=dict)
+    candidates: tuple[ScheduleCandidate, ...] = attrs.field(
+        converter=tuple, factory=tuple
+    )
+    missed_fire_times: tuple[datetime, ...] = attrs.field(
+        converter=tuple, factory=tuple
+    )
+    slot_quota: int | None = attrs.field(default=None)
+    slots_remaining: int | None = attrs.field(default=None)
     next_fire_time: datetime | None = attrs.field(
         converter=as_aware_datetime,
         default=None,
@@ -198,6 +254,12 @@ class Schedule:
 
     def marshal(self, serializer: Serializer) -> dict[str, Any]:
         marshalled = attrs.asdict(self, recurse=False, value_serializer=serialize)
+        marshalled["candidates"] = [
+            candidate.marshal() for candidate in self.candidates
+        ]
+        marshalled["missed_fire_times"] = [
+            fire_time.isoformat() for fire_time in self.missed_fire_times
+        ]
         marshalled["trigger"] = serializer.serialize(self.trigger)
         marshalled["args"] = serializer.serialize(self.args)
         marshalled["kwargs"] = serializer.serialize(self.kwargs)
@@ -209,6 +271,21 @@ class Schedule:
 
     @classmethod
     def unmarshal(cls, serializer: Serializer, marshalled: dict[str, Any]) -> Schedule:
+        marshalled.setdefault("batch_limit", None)
+        marshalled["candidates"] = [
+            ScheduleCandidate.unmarshal(candidate)
+            if isinstance(candidate, dict)
+            else candidate
+            for candidate in marshalled.get("candidates", ())
+        ]
+        marshalled["missed_fire_times"] = [
+            datetime.fromisoformat(fire_time)
+            if isinstance(fire_time, str)
+            else fire_time
+            for fire_time in marshalled.get("missed_fire_times", ())
+        ]
+        marshalled.setdefault("slot_quota", None)
+        marshalled.setdefault("slots_remaining", None)
         marshalled["trigger"] = serializer.deserialize(marshalled["trigger"])
         marshalled["args"] = serializer.deserialize(marshalled["args"])
         marshalled["kwargs"] = serializer.deserialize(marshalled["kwargs"])
@@ -249,6 +326,11 @@ class ScheduleResult:
     :ivar trigger: the schedule's trigger
     :ivar last_fire_time: the schedule's trigger
     :ivar next_fire_time: the next
+    :ivar candidates: the candidate occurrences and their dispatch state
+    :ivar missed_fire_times: occurrences that were not queued before their grace time
+        expired
+    :ivar slot_quota: execution slots available in this processing round
+    :ivar slots_remaining: execution slots not used by this processing round
     """
 
     schedule_id: str
@@ -256,6 +338,10 @@ class ScheduleResult:
     trigger: Trigger
     last_fire_time: datetime
     next_fire_time: datetime | None
+    candidates: Sequence[ScheduleCandidate] = ()
+    missed_fire_times: Sequence[datetime] = ()
+    slot_quota: int | None = None
+    slots_remaining: int | None = None
 
 
 @attrs.define(kw_only=True, order=False)

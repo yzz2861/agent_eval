@@ -31,6 +31,7 @@ from .._events import (
     JobAdded,
     JobReleased,
     ScheduleAdded,
+    ScheduleCandidatesUpdated,
     ScheduleRemoved,
     ScheduleUpdated,
     TaskAdded,
@@ -424,6 +425,7 @@ class MongoDBDataStore(BaseExternalDataStore):
         updated_schedules: list[tuple[str, datetime | None]] = []
         finished_schedule_ids: list[str] = []
         task_ids = {result.schedule_id: result.task_id for result in results}
+        results_by_id = {result.schedule_id: result for result in results}
 
         requests: list[UpdateOne | DeleteOne] = []
         for result in results:
@@ -449,6 +451,14 @@ class MongoDBDataStore(BaseExternalDataStore):
                     "trigger": serialized_trigger,
                     **marshal_timestamp(result.last_fire_time, "last_fire_time"),
                     **marshal_timestamp(result.next_fire_time, "next_fire_time"),
+                    "candidates": [
+                        candidate.marshal() for candidate in result.candidates
+                    ],
+                    "missed_fire_times": [
+                        fire_time.isoformat() for fire_time in result.missed_fire_times
+                    ],
+                    "slot_quota": result.slot_quota,
+                    "slots_remaining": result.slots_remaining,
                 },
             }
             requests.append(UpdateOne(filters, update))
@@ -469,6 +479,16 @@ class MongoDBDataStore(BaseExternalDataStore):
                 next_fire_time=next_fire_time,
             )
             await self._event_broker.publish(event)
+            result = results_by_id[schedule_id]
+            await self._event_broker.publish(
+                ScheduleCandidatesUpdated(
+                    schedule_id=schedule_id,
+                    task_id=task_ids[schedule_id],
+                    slot_quota=result.slot_quota,
+                    slots_remaining=result.slots_remaining,
+                    candidates=tuple(result.candidates),
+                )
+            )
 
         for schedule_id in finished_schedule_ids:
             await self._event_broker.publish(
@@ -503,7 +523,10 @@ class MongoDBDataStore(BaseExternalDataStore):
         marshal_document(document)
         async for attempt in self._retry():
             with attempt:
-                await self._jobs.insert_one(document)
+                try:
+                    await self._jobs.insert_one(document)
+                except DuplicateKeyError:
+                    return
 
         event = JobAdded(
             job_id=job.id,

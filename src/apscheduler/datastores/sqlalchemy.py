@@ -62,6 +62,7 @@ from .._events import (
     JobDeserializationFailed,
     JobReleased,
     ScheduleAdded,
+    ScheduleCandidatesUpdated,
     ScheduleDeserializationFailed,
     ScheduleRemoved,
     ScheduleUpdated,
@@ -356,7 +357,12 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("max_jitter", interval_type),
             Column("job_executor", Unicode(500), nullable=False),
             Column("job_result_expiration_time", interval_type),
+            Column("batch_limit", Integer),
             Column("metadata", json_type, nullable=False),
+            Column("candidates", json_type, nullable=False),
+            Column("missed_fire_times", json_type, nullable=False),
+            Column("slot_quota", Integer),
+            Column("slots_remaining", Integer),
             *last_fire_time_tzoffset_columns,
             *next_fire_time_tzoffset_columns,
             Column("acquired_by", Unicode(500), index=True),
@@ -705,6 +711,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         next_fire_times = {
             result.schedule_id: result.next_fire_time for result in results
         }
+        results_by_id = {result.schedule_id: result for result in results}
         async for attempt in self._retry():
             with attempt:
                 async with self._begin_transaction() as conn:
@@ -732,6 +739,16 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                     "p_trigger": serialized_trigger,
                                     "p_last_fire_time": result.last_fire_time,
                                     "p_next_fire_time": result.next_fire_time,
+                                    "p_candidates": [
+                                        candidate.marshal()
+                                        for candidate in result.candidates
+                                    ],
+                                    "p_missed_fire_times": [
+                                        fire_time.isoformat()
+                                        for fire_time in result.missed_fire_times
+                                    ],
+                                    "p_slot_quota": result.slot_quota,
+                                    "p_slots_remaining": result.slots_remaining,
                                 }
                             )
                         else:
@@ -745,6 +762,16 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                     **marshal_timestamp(
                                         result.next_fire_time, "p_next_fire_time"
                                     ),
+                                    "p_candidates": [
+                                        candidate.marshal()
+                                        for candidate in result.candidates
+                                    ],
+                                    "p_missed_fire_times": [
+                                        fire_time.isoformat()
+                                        for fire_time in result.missed_fire_times
+                                    ],
+                                    "p_slot_quota": result.slot_quota,
+                                    "p_slots_remaining": result.slots_remaining,
                                 }
                             )
 
@@ -755,6 +782,14 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         p_trigger: BindParameter = bindparam("p_trigger")
                         p_last_fire_time: BindParameter = bindparam("p_last_fire_time")
                         p_next_fire_time: BindParameter = bindparam("p_next_fire_time")
+                        p_candidates: BindParameter = bindparam("p_candidates")
+                        p_missed_fire_times: BindParameter = bindparam(
+                            "p_missed_fire_times"
+                        )
+                        p_slot_quota: BindParameter = bindparam("p_slot_quota")
+                        p_slots_remaining: BindParameter = bindparam(
+                            "p_slots_remaining"
+                        )
                         if not self._supports_tzaware_timestamps:
                             extra_values["last_fire_time_utcoffset"] = bindparam(
                                 "p_last_fire_time_utcoffset"
@@ -775,6 +810,10 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 trigger=p_trigger,
                                 last_fire_time=p_last_fire_time,
                                 next_fire_time=p_next_fire_time,
+                                candidates=p_candidates,
+                                missed_fire_times=p_missed_fire_times,
+                                slot_quota=p_slot_quota,
+                                slots_remaining=p_slots_remaining,
                                 acquired_by=None,
                                 acquired_until=None,
                                 **extra_values,
@@ -791,6 +830,16 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                                 next_fire_time=next_fire_times[schedule_id],
                             )
                             update_events.append(event)
+                            result = results_by_id[schedule_id]
+                            update_events.append(
+                                ScheduleCandidatesUpdated(
+                                    schedule_id=schedule_id,
+                                    task_id=task_ids[schedule_id],
+                                    slot_quota=result.slot_quota,
+                                    slots_remaining=result.slots_remaining,
+                                    candidates=tuple(result.candidates),
+                                )
+                            )
 
                     # Remove schedules that failed to serialize
                     if finished_schedule_ids:
@@ -843,10 +892,13 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
     async def add_job(self, job: Job) -> None:
         marshalled = job.marshal(self.serializer)
         insert = self._t_jobs.insert().values(**marshalled)
-        async for attempt in self._retry():
-            with attempt:
-                async with self._begin_transaction() as conn:
-                    await self._execute(conn, insert)
+        try:
+            async for attempt in self._retry():
+                with attempt:
+                    async with self._begin_transaction() as conn:
+                        await self._execute(conn, insert)
+        except IntegrityError:
+            return
 
         event = JobAdded(
             job_id=job.id,

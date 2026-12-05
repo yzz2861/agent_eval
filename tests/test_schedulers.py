@@ -42,6 +42,7 @@ from apscheduler import (
     JobReleased,
     RunState,
     ScheduleAdded,
+    ScheduleCandidatesUpdated,
     ScheduleLookupError,
     Scheduler,
     ScheduleRemoved,
@@ -1164,6 +1165,205 @@ class TestAsyncScheduler:
                 job_added_event = await scheduler.get_next_event(JobAdded)
 
             assert job_added_event.schedule_id == "foo"
+
+    async def test_schedule_batching_tracks_candidates_across_windows(
+        self, raw_datastore: DataStore, timezone: ZoneInfo
+    ) -> None:
+        pytest.importorskip("time_machine")
+        from time_machine import travel
+
+        start = datetime(2026, 1, 1, tzinfo=timezone)
+        trigger = IntervalTrigger(seconds=1, start_time=start)
+        events: list[Event] = []
+
+        async def wait_for_candidate_event() -> ScheduleCandidatesUpdated:
+            for _ in range(300):
+                candidate_events = [
+                    event
+                    for event in events
+                    if isinstance(event, ScheduleCandidatesUpdated)
+                ]
+                if candidate_events:
+                    return candidate_events[-1]
+                await sleep(0.01)
+            pytest.fail("Timed out waiting for a candidate update")
+
+        with travel(start, tick=False):
+            first = AsyncScheduler(
+                identity="scheduler-1",
+                data_store=raw_datastore,
+                role=SchedulerRole.scheduler,
+                cleanup_interval=None,
+            )
+            async with first:
+                first.subscribe(
+                    events.append,
+                    {JobAdded, ScheduleCandidatesUpdated, ScheduleRemoved},
+                )
+                await first.configure_task(
+                    dummy_async_job,
+                    id="batch-task",
+                    max_running_jobs=2,
+                )
+                await first.add_schedule(
+                    "batch-task",
+                    trigger,
+                    id="batch-schedule",
+                    coalesce=CoalescePolicy.all,
+                    batch_limit=2,
+                )
+                await first.start_in_background()
+                first_window = await wait_for_candidate_event()
+                assert first_window.slot_quota == 2
+                assert first_window.slots_remaining == 1
+                assert len(first_window.candidates) == 1
+                assert all(
+                    candidate.dispatched for candidate in first_window.candidates
+                )
+
+            jobs = await raw_datastore.get_jobs()
+            job_ids = {job.id for job in jobs}
+            assert len(jobs) == 1
+            schedule = (await raw_datastore.get_schedules({"batch-schedule"}))[0]
+            assert {candidate.job_id for candidate in schedule.candidates} == job_ids
+
+            second = AsyncScheduler(
+                identity="scheduler-2",
+                data_store=raw_datastore,
+                role=SchedulerRole.scheduler,
+                cleanup_interval=None,
+            )
+            await second.__aenter__()
+            second.subscribe(
+                events.append,
+                {JobAdded, ScheduleCandidatesUpdated, ScheduleRemoved},
+            )
+            await second.start_in_background()
+            try:
+                # Simulate the two jobs still occupying the task's execution slots.
+                task = await raw_datastore.get_task("batch-task")
+                task.running_jobs = 2
+                events_before = len(events)
+                travel.current.shift(1)
+                for _ in range(300):
+                    if len(events) > events_before and any(
+                        isinstance(event, ScheduleCandidatesUpdated)
+                        for event in events[events_before:]
+                    ):
+                        second_window = next(
+                            event
+                            for event in reversed(events)
+                            if isinstance(event, ScheduleCandidatesUpdated)
+                        )
+                        break
+                    await sleep(0.01)
+                else:
+                    pytest.fail("Timed out waiting for the second window")
+                assert second_window.slot_quota == 0
+                assert second_window.slots_remaining == 0
+                assert len(second_window.candidates) == 2
+                assert (
+                    sum(candidate.dispatched for candidate in second_window.candidates)
+                    == 1
+                )
+                assert len(await raw_datastore.get_jobs()) == 1
+
+                task.running_jobs = 0
+                travel.current.shift(1)
+                events_before = len(events)
+                for _ in range(300):
+                    if len(events) > events_before and any(
+                        isinstance(event, ScheduleCandidatesUpdated)
+                        for event in events[events_before:]
+                    ):
+                        third_window = next(
+                            event
+                            for event in reversed(events)
+                            if isinstance(event, ScheduleCandidatesUpdated)
+                        )
+                        break
+                    await sleep(0.01)
+                else:
+                    pytest.fail("Timed out waiting for the third window")
+                assert third_window.slot_quota == 1
+                assert third_window.slots_remaining == 0
+                assert len(third_window.candidates) == 3
+                assert (
+                    sum(candidate.dispatched for candidate in third_window.candidates)
+                    == 2
+                )
+
+                jobs = await raw_datastore.get_jobs()
+                assert len(jobs) == 2
+                candidate_ids = {
+                    candidate.job_id
+                    for candidate in third_window.candidates
+                    if candidate.dispatched
+                }
+                assert {job.id for job in jobs} == candidate_ids
+
+                removed_event = anyio.Event()
+
+                def schedule_removed(event: Event) -> None:
+                    events.append(event)
+                    removed_event.set()
+
+                with second.subscribe(schedule_removed, {ScheduleRemoved}):
+                    await second.remove_schedule("batch-schedule")
+                    with fail_after(3):
+                        await removed_event.wait()
+            finally:
+                await second.stop()
+                await second.wait_until_stopped()
+                await second.__aexit__(None, None, None)
+
+        job_added_ids = {
+            event.job_id for event in events if isinstance(event, JobAdded)
+        }
+        candidate_events = [
+            event for event in events if isinstance(event, ScheduleCandidatesUpdated)
+        ]
+        assert len(job_added_ids) == 2
+        assert candidate_events[-1].candidates[-1].fire_time == start + timedelta(
+            seconds=2
+        )
+
+    async def test_schedule_records_missed_instances_separately(
+        self, raw_datastore: DataStore, timezone: ZoneInfo
+    ) -> None:
+        past_fire_time = datetime.now(timezone) - timedelta(seconds=1)
+        trigger = DateTrigger(past_fire_time)
+        events: list[Event] = []
+        async with AsyncScheduler(
+            data_store=raw_datastore,
+            role=SchedulerRole.scheduler,
+            cleanup_interval=None,
+        ) as scheduler:
+            scheduler.subscribe(events.append, {ScheduleCandidatesUpdated})
+            await scheduler.configure_task(dummy_async_job, max_running_jobs=2)
+            await scheduler.add_schedule(
+                dummy_async_job,
+                trigger,
+                id="missed-schedule",
+                misfire_grace_time=0,
+                batch_limit=2,
+            )
+            await scheduler.start_in_background()
+            for _ in range(300):
+                if any(
+                    isinstance(event, ScheduleCandidatesUpdated) for event in events
+                ):
+                    break
+                await sleep(0.01)
+            else:
+                pytest.fail("Timed out waiting for missed instance accounting")
+
+        schedule = (await raw_datastore.get_schedules({"missed-schedule"}))[0]
+        assert schedule.candidates == ()
+        assert schedule.missed_fire_times == (past_fire_time,)
+        assert schedule.slot_quota == 2
+        assert schedule.slots_remaining == 2
+        assert not await raw_datastore.get_jobs()
 
     async def test_scheduler_crash_reap_abandoned_jobs(
         self, raw_datastore: DataStore, timezone: ZoneInfo
