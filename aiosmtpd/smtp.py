@@ -11,6 +11,7 @@ import logging
 import re
 import socket
 import ssl
+import threading
 from base64 import b64decode, b64encode
 from email._header_value_parser import get_addr_spec, get_angle_addr
 from email.errors import HeaderParseError
@@ -57,10 +58,17 @@ class _DataState(enum.Enum):
     TOO_MUCH = enum.auto()
 
 
+@public
+class MissingSizePolicy(enum.Enum):
+    REJECT = enum.auto()
+    DEFAULT_SIZE = enum.auto()
+
+
 AuthCallbackType = Callable[[str, bytes, bytes], bool]
 AuthenticatorType = Callable[["SMTP", "Session", "Envelope", str, Any], "AuthResult"]
 AuthMechanismType = Callable[["SMTP", List[str]], Awaitable[Any]]
 _TriStateType = Union[None, _Missing, bytes]
+MissingSizeStrategy = Union[int, MissingSizePolicy, Callable[[str, List[str]], int]]
 
 RT = TypeVar("RT")  # "ReturnType"
 DecoratorType = Callable[[Callable[..., RT]], Callable[..., RT]]
@@ -76,6 +84,7 @@ PeerType = Union[tuple[str, int], tuple[str, int, int, int], str, None]
 __all__ = [
     "AuthCallbackType",
     "AuthMechanismType",
+    "MissingSizePolicy",
     "MISSING",
     "__version__",
 ]  # Will be added to by @public
@@ -204,6 +213,142 @@ class Envelope:
         self.original_content: Optional[bytes] = None
         self.rcpt_tos: List[str] = []
         self.rcpt_options: List[str] = []
+        self.declared_message_size: Optional[int] = None
+        self.storage_reservation: Optional["StorageReservation"] = None
+
+
+@public
+class StorageReservation:
+    def __init__(self, estimated_size: int):
+        self.estimated_size = estimated_size
+        self.actual_size: Optional[int] = None
+        self.recipients: set[str] = set()
+        self.settled = False
+        self.released = False
+
+    @property
+    def reserved_size(self) -> int:
+        return self.estimated_size * len(self.recipients)
+
+
+@public
+class StorageQuota:
+    def __init__(
+        self,
+        capacity: int,
+        *,
+        default_size: int,
+        missing_size_strategy: MissingSizeStrategy = MissingSizePolicy.DEFAULT_SIZE,
+    ):
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 0:
+            raise ValueError("capacity must be a non-negative integer")
+        if (
+            isinstance(default_size, bool)
+            or not isinstance(default_size, int)
+            or default_size < 0
+        ):
+            raise ValueError("default_size must be a non-negative integer")
+        if not isinstance(
+            missing_size_strategy, (int, MissingSizePolicy)
+        ) and not callable(missing_size_strategy):
+            raise TypeError("invalid missing_size_strategy")
+        if isinstance(missing_size_strategy, bool) or (
+            isinstance(missing_size_strategy, int) and missing_size_strategy < 0
+        ):
+            raise ValueError("missing_size_strategy must be non-negative")
+        self.capacity = capacity
+        self.default_size = default_size
+        self.missing_size_strategy = missing_size_strategy
+        self.used = 0
+        self.reserved = 0
+        self._lock = threading.Lock()
+
+    @property
+    def available(self) -> int:
+        return self.capacity - self.used - self.reserved
+
+    def create_reservation(
+        self,
+        declared_size: Optional[int],
+        sender: str,
+        mail_options: List[str],
+    ) -> Optional[StorageReservation]:
+        if declared_size is None:
+            if self.missing_size_strategy is MissingSizePolicy.REJECT:
+                return None
+            if isinstance(self.missing_size_strategy, int):
+                declared_size = self.missing_size_strategy
+            elif callable(self.missing_size_strategy):
+                declared_size = self.missing_size_strategy(sender, mail_options)
+            else:
+                declared_size = self.default_size
+        if (
+            isinstance(declared_size, bool)
+            or not isinstance(declared_size, int)
+            or declared_size < 0
+        ):
+            raise ValueError("reserved size must be a non-negative integer")
+        return StorageReservation(declared_size)
+
+    async def reserve_recipient(
+        self, reservation: StorageReservation, recipient: str
+    ) -> bool:
+        if reservation.released or reservation.settled:
+            raise RuntimeError("Cannot add recipients to a completed reservation")
+        if recipient in reservation.recipients:
+            return True
+        with self._lock:
+            required = self.reserved + self.used + reservation.estimated_size
+            if required > self.capacity:
+                return False
+            self.reserved += reservation.estimated_size
+            reservation.recipients.add(recipient)
+            return True
+
+    async def settle(self, reservation: StorageReservation, actual_size: int) -> bool:
+        if (
+            isinstance(actual_size, bool)
+            or not isinstance(actual_size, int)
+            or actual_size < 0
+        ):
+            raise ValueError("actual_size must be a non-negative integer")
+        if reservation.released or reservation.settled:
+            raise RuntimeError("Cannot settle a completed reservation")
+        actual_total = actual_size * len(reservation.recipients)
+        with self._lock:
+            self.reserved -= reservation.reserved_size
+            if self.used + actual_total > self.capacity:
+                self.reserved += reservation.reserved_size
+                return False
+            self.used += actual_total
+            reservation.actual_size = actual_size
+            reservation.settled = True
+            return True
+
+    async def release(self, reservation: StorageReservation) -> None:
+        self.release_nowait(reservation)
+
+    async def release_recipient(
+        self, reservation: StorageReservation, recipient: str
+    ) -> None:
+        if reservation.released or reservation.settled:
+            raise RuntimeError("Cannot change a completed reservation")
+        with self._lock:
+            if recipient not in reservation.recipients:
+                return
+            reservation.recipients.remove(recipient)
+            self.reserved -= reservation.estimated_size
+
+    def release_nowait(self, reservation: StorageReservation) -> None:
+        with self._lock:
+            if reservation.released:
+                return
+            if reservation.settled:
+                assert reservation.actual_size is not None
+                self.used -= reservation.actual_size * len(reservation.recipients)
+            else:
+                self.reserved -= reservation.reserved_size
+            reservation.released = True
 
 
 # This is here to enable debugging output when the -E option is given to the
@@ -337,6 +482,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             auth_callback: Optional[AuthCallbackType] = None,
             command_call_limit: Union[int, Dict[str, int], None] = None,
             authenticator: Optional[AuthenticatorType] = None,
+            storage_quota: Optional[StorageQuota] = None,
             proxy_protocol_timeout: Optional[Union[int, float]] = None,
             loop: Optional[asyncio.AbstractEventLoop] = None
     ):
@@ -349,6 +495,7 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.event_handler = handler
         assert data_size_limit is None or isinstance(data_size_limit, int)
         self.data_size_limit = data_size_limit
+        self.storage_quota = storage_quota
         self.enable_SMTPUTF8 = enable_SMTPUTF8
         self._decode_data = decode_data
         self.command_size_limits.clear()
@@ -536,6 +683,7 @@ class SMTP(asyncio.StreamReaderProtocol):
     def connection_lost(self, error: Optional[Exception]) -> None:
         assert self.session is not None
         log.info('%r connection lost', self.session.peer)
+        self._set_rset_state()
         assert self._timeout_handle is not None
         self._timeout_handle.cancel()
         # If STARTTLS was issued, then our transport is the SSL protocol
@@ -587,8 +735,16 @@ class SMTP(asyncio.StreamReaderProtocol):
         self._reader = reader
         self._writer = writer
 
-    def _set_post_data_state(self):
+    def _set_post_data_state(self, release_reservation: bool = True):
         """Reset state variables to their post-DATA state."""
+        if (
+            release_reservation
+            and self.envelope is not None
+            and self.envelope.storage_reservation
+        ):
+            reservation = self.envelope.storage_reservation
+            if self.storage_quota is not None:
+                self.storage_quota.release_nowait(reservation)
         self.envelope = self._create_envelope()
 
     def _set_rset_state(self):
@@ -1325,11 +1481,13 @@ class SMTP(asyncio.StreamReaderProtocol):
             return
         self.envelope.smtp_utf8 = smtputf8
         size = params.pop('SIZE', None)
+        declared_size: Optional[int] = None
         if size:
             if isinstance(size, bool) or not size.isdigit():
                 await self.push(syntaxerr)
                 return
-            elif self.data_size_limit and int(size) > self.data_size_limit:
+            declared_size = int(size)
+            if self.data_size_limit and declared_size > self.data_size_limit:
                 await self.push(
                     '552 Error: message size exceeds fixed maximum message '
                     'size')
@@ -1338,11 +1496,26 @@ class SMTP(asyncio.StreamReaderProtocol):
             await self.push(
                 '555 MAIL FROM parameters not recognized or not implemented')
             return
+        if self.storage_quota is not None:
+            reservation = self.storage_quota.create_reservation(
+                declared_size, address, mail_options
+            )
+            if reservation is None:
+                await self.push(
+                    '452 Error: message size declaration required'
+                )
+                return
+            self.envelope.storage_reservation = reservation
+        self.envelope.declared_message_size = declared_size
         status = await self._call_handler_hook('MAIL', address, mail_options)
         if status is MISSING:
             self.envelope.mail_from = address
             self.envelope.mail_options.extend(mail_options)
             status = '250 OK'
+        elif self.envelope.storage_reservation is not None:
+            assert self.storage_quota is not None
+            self.storage_quota.release_nowait(self.envelope.storage_reservation)
+            self.envelope.storage_reservation = None
         log.info('%r sender: %s', self.session.peer, address)
         await self.push(status)
 
@@ -1391,11 +1564,28 @@ class SMTP(asyncio.StreamReaderProtocol):
             )
             return
 
+        if self.envelope.storage_reservation is not None:
+            assert self.storage_quota is not None
+            is_duplicate = address in self.envelope.storage_reservation.recipients
+            accepted = await self.storage_quota.reserve_recipient(
+                self.envelope.storage_reservation, address
+            )
+            if not accepted:
+                await self.push(
+                    '452 Error: insufficient system storage'
+                )
+                return
+
         status = await self._call_handler_hook('RCPT', address, rcpt_options)
         if status is MISSING:
             self.envelope.rcpt_tos.append(address)
             self.envelope.rcpt_options.extend(rcpt_options)
             status = '250 OK'
+        elif self.envelope.storage_reservation is not None:
+            assert self.storage_quota is not None
+            reservation = self.envelope.storage_reservation
+            if not is_duplicate and address in reservation.recipients:
+                await self.storage_quota.release_recipient(reservation, address)
         log.info('%r recip: %s', self.session.peer, address)
         await self.push(status)
 
@@ -1503,6 +1693,16 @@ class SMTP(asyncio.StreamReaderProtocol):
         # Discard data immediately to prevent memory pressure
         data *= 0
 
+        if self.envelope.storage_reservation is not None:
+            assert self.storage_quota is not None
+            accepted = await self.storage_quota.settle(
+                self.envelope.storage_reservation, len(original_content)
+            )
+            if not accepted:
+                await self.push('452 Error: insufficient system storage')
+                self._set_post_data_state()
+                return
+
         content: Union[str, bytes]
         if self._decode_data:
             if self.enable_SMTPUTF8:
@@ -1515,36 +1715,46 @@ class SMTP(asyncio.StreamReaderProtocol):
                     # the server explicitly does not want to accept non-ascii,
                     # but the client ignores that and sends non-ascii anyway.
                     await self.push('500 Error: strict ASCII mode')
+                    self._set_post_data_state()
                     return
         else:
             content = original_content
         self.envelope.content = content
         self.envelope.original_content = original_content
 
-        # Call the new API first if it's implemented.
-        if "DATA" in self._handle_hooks:
-            status = await self._call_handler_hook('DATA')
+        try:
+            # Call the new API first if it's implemented.
+            if "DATA" in self._handle_hooks:
+                status = await self._call_handler_hook('DATA')
+            else:
+                # Backward compatibility.
+                status = MISSING
+                if hasattr(self.event_handler, 'process_message'):
+                    warn('Use handler.handle_DATA() instead of .process_message()',
+                         DeprecationWarning)
+                    assert self.session is not None
+                    args = (self.session.peer, self.envelope.mail_from,
+                            self.envelope.rcpt_tos, self.envelope.content)
+                    if inspect.iscoroutinefunction(
+                            self.event_handler.process_message):
+                        status = await self.event_handler.process_message(*args)
+                    else:
+                        status = self.event_handler.process_message(*args)
+                    # The deprecated API can return None which means, return the
+                    # default status.  Don't worry about coverage for this case as
+                    # it's a deprecated API that will go away after 1.0.
+                    if status is None:                  # pragma: nocover
+                        status = MISSING
+        except Exception:
+            self._set_post_data_state()
+            raise
+        if status is MISSING:
+            self.envelope.storage_reservation = None
+            self._set_post_data_state(release_reservation=False)
+            await self.push('250 OK')
         else:
-            # Backward compatibility.
-            status = MISSING
-            if hasattr(self.event_handler, 'process_message'):
-                warn('Use handler.handle_DATA() instead of .process_message()',
-                     DeprecationWarning)
-                assert self.session is not None
-                args = (self.session.peer, self.envelope.mail_from,
-                        self.envelope.rcpt_tos, self.envelope.content)
-                if inspect.iscoroutinefunction(
-                        self.event_handler.process_message):
-                    status = await self.event_handler.process_message(*args)
-                else:
-                    status = self.event_handler.process_message(*args)
-                # The deprecated API can return None which means, return the
-                # default status.  Don't worry about coverage for this case as
-                # it's a deprecated API that will go away after 1.0.
-                if status is None:                  # pragma: nocover
-                    status = MISSING
-        self._set_post_data_state()
-        await self.push('250 OK' if status is MISSING else status)
+            self._set_post_data_state()
+            await self.push(status)
 
     # Commands that have not been implemented.
     async def smtp_EXPN(self, arg: str):

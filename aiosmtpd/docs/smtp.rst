@@ -158,11 +158,40 @@ aiosmtpd.smtp
 
    For more information, please refer to the :ref:`auth` page.
 
+.. class:: MissingSizePolicy
+
+   Controls what happens when ``storage_quota`` is enabled and MAIL omits SIZE.
+
+   .. py:attribute:: DEFAULT_SIZE
+
+      Reserve ``default_size`` bytes for each accepted recipient.
+
+   .. py:attribute:: REJECT
+
+      Reject MAIL with a temporary ``452`` response until SIZE is declared.
+
+.. class:: StorageQuota(capacity, *, default_size, \
+   missing_size_strategy=MissingSizePolicy.DEFAULT_SIZE)
+
+   Asyncio-safe storage accounting shared by SMTP connections.
+
+   :param capacity: Total bytes available for reserved and delivered storage.
+   :param default_size: Per-recipient reservation when MAIL omits SIZE.
+   :param missing_size_strategy: Reservation behavior for messages without SIZE.
+      This can be :attr:`MissingSizePolicy.DEFAULT_SIZE`,
+      :attr:`MissingSizePolicy.REJECT`, an integer byte count, or a callable taking
+      the sender and MAIL options and returning the number of bytes to reserve.
+
+   The ``used`` and ``reserved`` attributes expose delivered and in-flight byte
+   counts. RSET, a new HELO/EHLO, rejected recipient handling, failed DATA processing,
+   or connection loss releases an unfinished reservation. Duplicate recipient
+   addresses reserve capacity only once.
+
 .. class:: SMTP(handler, *, data_size_limit=33554432, enable_SMTPUTF8=False, \
    decode_data=False, hostname=None, ident=None, tls_context=None, \
    require_starttls=False, timeout=300, auth_required=False, \
    auth_require_tls=True, auth_exclude_mechanism=None, auth_callback=None, \
-   authenticator=None, command_call_limit=None, \
+   authenticator=None, command_call_limit=None, storage_quota=None, \
    proxy_protocol_timeout=None, \
    loop=None)
 
@@ -181,6 +210,16 @@ aiosmtpd.smtp
 
       The limit in number of bytes that is accepted for client SMTP commands.
       It is returned to ESMTP clients in the ``250-SIZE`` response.
+
+   .. py:attribute:: storage_quota
+      :type: Optional[StorageQuota]
+      :value: None
+      :noindex:
+
+      Optional shared storage accounting. Each accepted recipient reserves the size
+      declared by MAIL SIZE, or the quota default when SIZE is omitted. When DATA
+      finishes, the reservation is replaced with the actual body length charged for
+      every unique accepted recipient.
 
    .. py:attribute:: enable_SMTPUTF8
       :type: bool
