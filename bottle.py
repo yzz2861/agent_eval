@@ -76,6 +76,7 @@ from datetime import date as datedate, datetime, timedelta
 from tempfile import NamedTemporaryFile
 from traceback import format_exc, print_exc
 from unicodedata import normalize
+from collections.abc import Mapping
 
 try:
     from ujson import dumps as json_dumps, loads as json_lds
@@ -902,6 +903,11 @@ class Bottle:
     def post(self, path=None, method='POST', **options):
         """ Equals :meth:`route` with a ``POST`` method parameter. """
         return self.route(path, method, **options)
+
+    def batch(self, path='/batch', **options):
+        """ Install a :class:`BatchPlugin` and return it. """
+        plugin = BatchPlugin(path=path, app=self, **options)
+        return self.install(plugin)
 
     def put(self, path=None, method='PUT', **options):
         """ Equals :meth:`route` with a ``PUT`` method parameter. """
@@ -2011,6 +2017,634 @@ class TemplatePlugin:
             return view(conf)(callback)
         else:
             return callback
+
+
+class BatchResult(object):
+    """The ordered result of one child request in a batch dispatch.
+
+    ``body`` is always bytes.  ``text`` decodes it with the child response
+    charset and ``headers`` is a case-insensitive :class:`HeaderDict` view.
+    ``error`` is set when the child could not be dispatched or its response
+    stream failed while being read.  ``truncated`` records that the optional
+    per-item byte or time budget stopped the stream.  A result owns the child
+    response iterator, but :meth:`close` is idempotent and safe to call after
+    the dispatcher has already consumed and closed that iterator.
+    """
+
+    def __init__(self, index, item, path=None, method=None, status=200,
+                 status_line=None, headerlist=None, body=b'', error=None,
+                 truncated=False, limit=None, limit_kind=None, closed=True):
+        self.index = index
+        self.item = item
+        self.path = path
+        self.method = method
+        self.status = int(status)
+        self.status_line = status_line or ('%d Unknown' % self.status)
+        self.headerlist = list(headerlist or [])
+        self.headers = HeaderDict()
+        for name, value in self.headerlist:
+            self.headers.append(name, value)
+        self.body = body or b''
+        self.error = error
+        self.truncated = bool(truncated)
+        self.limit = limit
+        self.limit_kind = limit_kind
+        self.closed = bool(closed)
+        self._body_iter = None
+
+    def get_header(self, name, default=None):
+        return self.headers.get(name, default)
+
+    header = get_header
+
+    @property
+    def status_code(self):
+        return self.status
+
+    @property
+    def location(self):
+        return self.get_header('Location')
+
+    @property
+    def charset(self):
+        content_type = self.headers.get('Content-Type', '')
+        if 'charset=' in content_type:
+            return content_type.split('charset=', 1)[1].split(';', 1)[0].strip()
+        return 'UTF-8'
+
+    @property
+    def text(self):
+        try:
+            return self.body.decode(self.charset)
+        except (UnicodeDecodeError, LookupError):
+            return None
+
+    body_text = text
+
+    @property
+    def ok(self):
+        return self.status < 400 and not self.error and not self.truncated
+
+    def close(self):
+        """Close the child response iterator (once)."""
+        if not self.closed:
+            _try_close(self._body_iter)
+            self._body_iter = None
+            self.closed = True
+
+    def as_dict(self):
+        """Return a JSON-serialisable representation of this result."""
+        headers = {}
+        for name, value in self.headerlist:
+            if name in headers:
+                if isinstance(headers[name], list):
+                    headers[name].append(value)
+                else:
+                    headers[name] = [headers[name], value]
+            else:
+                headers[name] = value
+        text = self.text
+        if text is None:
+            body = base64.b64encode(self.body).decode('ascii')
+            body_encoding = 'base64'
+        else:
+            body = text
+            body_encoding = self.charset
+        return {
+            'index': self.index,
+            'path': self.path,
+            'method': self.method,
+            'status': self.status,
+            'status_line': self.status_line,
+            'headers': headers,
+            'headerlist': list(self.headerlist),
+            'body': body,
+            'body_encoding': body_encoding,
+            'error': self.error,
+            'truncated': self.truncated,
+            'limit': self.limit,
+            'limit_kind': self.limit_kind,
+            'ok': self.ok,
+        }
+
+    def __getitem__(self, key):
+        if hasattr(self, key):
+            return getattr(self, key)
+        try:
+            return self.as_dict()[key]
+        except KeyError:
+            raise KeyError(key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __repr__(self):
+        return '<BatchResult %d status=%d%s>' % (
+            self.index, self.status, ' error=%r' % self.error if self.error else '')
+
+
+class _BatchContext(object):
+    """Capture and restore the thread-local Bottle request/response context."""
+
+    def __init__(self, environ, response_state):
+        self.environ = environ
+        self.response_state = response_state
+        self.active = isinstance(environ, Mapping) and \
+            'REQUEST_METHOD' in environ and 'PATH_INFO' in environ
+
+    @classmethod
+    def capture(cls):
+        try:
+            environ = request.environ
+        except RuntimeError:
+            environ = None
+        try:
+            response_state = (response._status_code, response._status_line,
+                              response._headers, response._cookies, response.body)
+        except RuntimeError:
+            response_state = None
+        return cls(environ, response_state)
+
+    def restore(self):
+        if self.environ is not None:
+            request.bind(self.environ)
+        if self.response_state is not None:
+            response.bind()
+            (response._status_code, response._status_line, response._headers,
+             response._cookies, response.body) = self.response_state
+
+
+class BatchDispatcher(object):
+    """Dispatch a batch envelope through one application's normal WSGI path.
+
+    Each item may specify ``path`` (or ``url``/``target``), ``method`` and
+    ``headers``.  The dispatcher builds a child WSGI environment, calls the
+    application's normal ``wsgi`` entry point and materialises the returned
+    iterator under an optional per-item budget.  That means redirects raised
+    as :class:`HTTPResponse`, error handlers, route plugins and streaming
+    generators all follow the same code path as an ordinary request.
+
+    The outer request/response context is restored after every child, so a
+    child that is closed at its byte limit cannot affect the next item or the
+    batch handler that is currently running.
+    """
+
+    def __init__(self, app=None, max_bytes=None, max_seconds=None, max_items=None):
+        self.app = app
+        self.max_bytes = max_bytes
+        self.max_seconds = max_seconds
+        self.max_items = max_items
+
+    @staticmethod
+    def _split_envelope(envelope):
+        if isinstance(envelope, Mapping):
+            for key in ('requests', 'items', 'batch', 'children', 'operations',
+                        'entries', 'calls', 'envelope'):
+                if key in envelope:
+                    items = envelope[key]
+                    if isinstance(items, Mapping) and any(
+                            subkey in items for subkey in
+                            ('requests', 'items', 'batch', 'children',
+                             'operations', 'entries', 'calls')):
+                        return BatchDispatcher._split_envelope(items)[0], envelope
+                    if isinstance(items, Mapping):
+                        items = [items]
+                    return list(items), envelope
+            if any(key in envelope for key in ('path', 'url', 'target', 'uri')):
+                return [envelope], {}
+            return [], envelope
+        if envelope is None:
+            return [], {}
+        return list(envelope), {}
+
+    @staticmethod
+    def _option(item, envelope_options, overrides, names, default):
+        for options in (overrides, item, envelope_options):
+            if not isinstance(options, Mapping):
+                continue
+            for name in names:
+                value = options.get(name)
+                if value is not None:
+                    return value
+        return default
+
+    @staticmethod
+    def _as_limit(value, name):
+        if value is None:
+            return None, None
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None, '%s must be a number' % name
+        if value < 0:
+            return None, '%s must not be negative' % name
+        return value, None
+
+    @staticmethod
+    def _wsgi_string(value):
+        if isinstance(value, (bytes, bytearray)):
+            value = bytes(value).decode('latin1')
+        if not isinstance(value, str):
+            value = str(value)
+        try:
+            value.encode('latin1')
+            return value
+        except UnicodeEncodeError:
+            return value.encode('utf8').decode('latin1')
+
+    @staticmethod
+    def _header_items(headers):
+        if headers is None:
+            return []
+        if hasattr(headers, 'allitems'):
+            return list(headers.allitems())
+        if hasattr(headers, 'items'):
+            return list(headers.items())
+        return list(headers)
+
+    def _base_environ(self, outer_environ):
+        if outer_environ is None:
+            return {
+                'REQUEST_METHOD': 'GET', 'SCRIPT_NAME': '', 'PATH_INFO': '/',
+                'QUERY_STRING': '', 'SERVER_NAME': '127.0.0.1',
+                'SERVER_PORT': '80', 'SERVER_PROTOCOL': 'HTTP/1.1',
+                'REMOTE_ADDR': '127.0.0.1', 'wsgi.url_scheme': 'http',
+                'wsgi.input': BytesIO(), 'wsgi.errors': sys.stderr,
+            }
+
+        env = outer_environ.copy()
+        host = env.get('HTTP_HOST')
+        for key in list(env):
+            if (key.startswith('HTTP_') or key.startswith('bottle.') or
+                    key.startswith('route.') or
+                    key in ('CONTENT_TYPE', 'CONTENT_LENGTH', 'wsgi.input')):
+                del env[key]
+        env['wsgi.input'] = BytesIO()
+        env.setdefault('wsgi.errors', sys.stderr)
+        if host:
+            env['HTTP_HOST'] = host
+        return env
+
+    def _item_parts(self, item):
+        if isinstance(item, str):
+            return {'path': item}, item
+        if isinstance(item, (tuple, list)):
+            values = list(item)
+            data = {'path': values[0] if values else None}
+            if len(values) > 1:
+                data['method'] = values[1]
+            if len(values) > 2:
+                data['headers'] = values[2]
+            return data, item
+        if isinstance(item, Mapping):
+            nested = item.get('request')
+            if isinstance(nested, Mapping):
+                data = dict(nested)
+                for key in ('max_bytes', 'max_seconds', 'timeout', 'limit'):
+                    if key in item and key not in data:
+                        data[key] = item[key]
+                return data, item
+            return item, item
+        if hasattr(item, 'path'):
+            data = {'path': item.path,
+                    'method': getattr(item, 'method', 'GET'),
+                    'headers': getattr(item, 'headers', None)}
+            return data, item
+        raise TypeError('Batch items must be mappings, strings or tuples.')
+
+    def _dispatch_one(self, index, item, envelope_options, overrides,
+                      outer_environ):
+        try:
+            data, option_source = self._item_parts(item)
+        except Exception as exc:
+            return BatchResult(index, item, status=400,
+                               status_line='400 Bad Request',
+                               error='invalid item: %s: %s' % (
+                                   type(exc).__name__, exc))
+
+        path = data.get('path') or data.get('url') or data.get('target') \
+            or data.get('uri')
+        if not path:
+            return BatchResult(index, item, status=400,
+                               status_line='400 Bad Request',
+                               error='item has no path')
+        path = str(path)
+        method = str(data.get('method') or data.get('verb') or 'GET').upper()
+        headers = data.get('headers', data.get('header'))
+        body = data.get('body', data.get('data', data.get('content')))
+        query = data.get('query')
+
+        max_bytes, error = self._as_limit(self._option(
+            option_source, envelope_options, overrides,
+            ('max_bytes', 'byte_limit', 'size_limit', 'max_body', 'limit'),
+            self.max_bytes), 'max_bytes')
+        if error:
+            return BatchResult(index, item, path=path, method=method,
+                               status=400, status_line='400 Bad Request',
+                               error=error)
+        max_seconds, error = self._as_limit(self._option(
+            option_source, envelope_options, overrides,
+            ('max_seconds', 'timeout', 'time_limit'), self.max_seconds),
+            'max_seconds')
+        if error:
+            return BatchResult(index, item, path=path, method=method,
+                               status=400, status_line='400 Bad Request',
+                               error=error)
+
+        try:
+            parts = urlsplit(path)
+            path_info = parts.path or '/'
+            if query is None:
+                query = parts.query
+        except Exception:
+            parts = None
+            path_info = path
+        if isinstance(query, Mapping):
+            query = urlencode(query, doseq=True)
+        query = '' if query is None else str(query)
+
+        env = self._base_environ(outer_environ)
+        env['PATH_INFO'] = self._wsgi_string(path_info)
+        env['QUERY_STRING'] = self._wsgi_string(query)
+        env['REQUEST_METHOD'] = method
+        if parts is not None and parts.scheme and parts.netloc:
+            env['HTTP_HOST'] = self._wsgi_string(parts.netloc)
+            env['wsgi.url_scheme'] = parts.scheme
+        if data.get('script_name'):
+            env['SCRIPT_NAME'] = self._wsgi_string(data.get('script_name'))
+
+        try:
+            for name, value in self._header_items(headers):
+                if isinstance(value, (list, tuple)):
+                    value = ', '.join(str(part) for part in value)
+                key = str(name).upper().replace('-', '_')
+                if key not in ('CONTENT_TYPE', 'CONTENT_LENGTH'):
+                    key = 'HTTP_' + key
+                env[key] = self._wsgi_string(value)
+        except Exception as exc:
+            return BatchResult(index, item, path=path, method=method,
+                               status=400, status_line='400 Bad Request',
+                               error='invalid header: %s: %s' % (
+                                   type(exc).__name__, exc))
+
+        if body is None:
+            body_bytes = b''
+        elif isinstance(body, bytes):
+            body_bytes = body
+        elif isinstance(body, bytearray):
+            body_bytes = bytes(body)
+        elif isinstance(body, str):
+            body_bytes = tob(body)
+        else:
+            body_bytes = tob(json_dumps(body))
+            env.setdefault('CONTENT_TYPE', 'application/json')
+        env['wsgi.input'] = BytesIO(body_bytes)
+        env['CONTENT_LENGTH'] = str(len(body_bytes))
+
+        status_holder = []
+        header_holder = []
+
+        def start_response(status, headerlist, exc_info=None):
+            if exc_info is not None and status_holder:
+                _raise(*exc_info)
+            status_holder[:] = [status]
+            header_holder[:] = list(headerlist)
+            return None
+
+        started = time.monotonic()
+        body_iter = None
+        dispatch_error = None
+        try:
+            app = self.app or default_app()
+            if hasattr(app, 'wsgi'):
+                body_iter = app.wsgi(env, start_response)
+            else:
+                body_iter = app(env, start_response)
+        except Exception as exc:
+            dispatch_error = '%s: %s' % (type(exc).__name__, exc)
+
+        status_line = status_holder[0] if status_holder \
+            else '500 Internal Server Error'
+        status_line = _wsgi_recode(str(status_line))
+        try:
+            status = int(status_line.split(None, 1)[0])
+        except (ValueError, IndexError):
+            status = 500
+            status_line = '500 Internal Server Error'
+        headerlist = [(_wsgi_recode(str(name)), _wsgi_recode(str(value)))
+                      for name, value in header_holder]
+
+        deadline = started + max_seconds if max_seconds is not None else None
+        body, truncated, limit_kind, read_error = self._consume_body(
+            body_iter, max_bytes, deadline)
+        error = dispatch_error or read_error
+
+        result = BatchResult(index, option_source, path=path, method=method,
+                             status=status, status_line=status_line,
+                             headerlist=headerlist, body=body, error=error,
+                             truncated=truncated, limit=(
+                                 max_bytes if limit_kind == 'bytes' else
+                                 max_seconds if limit_kind == 'time' else None),
+                             limit_kind=limit_kind)
+        result._body_iter = body_iter
+        if body_iter is not None:
+            # _consume_body already closed the iterator exactly once.  Mark the
+            # result as closed so a later caller-side close is a no-op.
+            result.closed = True
+            result._body_iter = None
+        return result
+
+    @staticmethod
+    def _consume_body(body_iter, max_bytes, deadline):
+        if body_iter is None:
+            return b'', False, None, None
+        if isinstance(body_iter, (bytes, bytearray)):
+            body_iter = iter([bytes(body_iter)])
+        elif isinstance(body_iter, str):
+            body_iter = iter([tob(body_iter)])
+        chunks = []
+
+        total = 0
+        truncated = False
+        limit_kind = None
+        read_error = None
+        try:
+            if body_iter is not None:
+                iterator = iter(body_iter)
+                while True:
+                    if deadline is not None and time.monotonic() > deadline:
+                        truncated, limit_kind = True, 'time'
+                        break
+                    try:
+                        chunk = next(iterator)
+                    except StopIteration:
+                        break
+                    except (KeyboardInterrupt, SystemExit, MemoryError):
+                        raise
+                    except Exception as exc:
+                        read_error = 'read failure: %s: %s' % (
+                            type(exc).__name__, exc)
+                        break
+                    if isinstance(chunk, str):
+                        chunk = tob(chunk)
+                    elif not isinstance(chunk, bytes):
+                        chunk = tob(chunk)
+                    if not chunk:
+                        continue
+                    if max_bytes is not None:
+                        remaining = int(max_bytes) - total
+                        if remaining <= 0:
+                            truncated, limit_kind = True, 'bytes'
+                            break
+                        if len(chunk) > remaining:
+                            chunks.append(chunk[:remaining])
+                            total += remaining
+                            truncated, limit_kind = True, 'bytes'
+                            break
+                    chunks.append(chunk)
+                    total += len(chunk)
+        finally:
+            _try_close(body_iter)
+        return b''.join(chunks), truncated, limit_kind, read_error
+
+    def dispatch(self, envelope, inherit=False, **options):
+        """Dispatch all items and return a list of :class:`BatchResult`.
+
+        Set ``inherit=True`` to copy the current request's non-secret WSGI
+        context (server name, protocol and host) into child environments.  The
+        installed :class:`BatchPlugin` does this automatically; a direct call
+        defaults to a clean, local test environment so a stale thread-local
+        request cannot leak into the batch.
+        """
+        items, envelope_options = self._split_envelope(envelope)
+        if self.max_items is not None and len(items) > self.max_items:
+            items = items[:self.max_items]
+        context = _BatchContext.capture()
+        results = []
+        try:
+            for index, item in enumerate(items):
+                results.append(self._dispatch_one(
+                    index, item, envelope_options, options,
+                    context.environ if inherit and context.active else None))
+        finally:
+            context.restore()
+        return results
+
+
+class BatchPlugin(BatchDispatcher):
+    """Install a JSON batch envelope endpoint on a Bottle application.
+
+    ``app.install(BatchPlugin('/batch'))`` adds ``POST /batch``.  The endpoint
+    accepts either a JSON array or an object containing one of ``requests``,
+    ``items``, ``batch``, ``children`` or ``operations``.  It replies with an
+    array of :meth:`BatchResult.as_dict` objects in the original order.  The
+    plugin can be removed with ``app.uninstall(plugin)``; its routes are then
+    removed from the application router as well.
+    """
+
+    name = 'batch'
+    api = 2
+
+    def __init__(self, *args, app=None, path='/batch', method='POST', **options):
+        # Accept BatchPlugin(app), BatchPlugin(path), and both positional
+        # orders without making either argument ambiguous.
+        if args:
+            first = args[0]
+            if isinstance(first, str):
+                path = first
+            else:
+                app = first
+        if len(args) > 1:
+            second = args[1]
+            if isinstance(second, str):
+                path = second
+            else:
+                app = second
+        if len(args) > 2:
+            raise TypeError('BatchPlugin accepts at most two positional arguments.')
+        max_bytes = options.pop('max_bytes', None)
+        max_seconds = options.pop('max_seconds', None)
+        max_items = options.pop('max_items', None)
+        self.route_name = options.pop('name', None)
+        self.route_config = options
+        self.methods = [str(verb).upper() for verb in makelist(method)]
+        self._routes = []
+        super(BatchPlugin, self).__init__(
+            app=app, max_bytes=max_bytes, max_seconds=max_seconds,
+            max_items=max_items)
+        if not path.startswith('/'):
+            path = '/' + path
+        self.path = path
+
+    def setup(self, app):
+        if self.app is not None and self.app is not app:
+            raise PluginError('BatchPlugin is already bound to another app.')
+        self.app = app
+        if not self._routes:
+            for verb in self.methods:
+                route_name = self.route_name if len(self.methods) == 1 else None
+                route = Route(app, self.path, verb, self.handle,
+                              name=route_name, skiplist=[self],
+                              **self.route_config)
+                route._batch_plugin = self
+                app.add_route(route)
+                self._routes.append(route)
+
+    def apply(self, callback, route):
+        # The batch endpoint is skipped explicitly.  Other routes are left
+        # untouched; installation must not change their plugin behaviour.
+        return callback
+
+    def __call__(self, func):
+        return func
+
+    def close(self):
+        app, routes = self.app, self._routes
+        self._routes = []
+        if app is None or not routes:
+            return
+        remaining = [route for route in app.routes
+                     if getattr(route, '_batch_plugin', None) is not self]
+        if len(remaining) != len(app.routes):
+            app.routes[:] = remaining
+            router = Router()
+            for route in app.routes:
+                router.add(route.rule, route.method, route, name=route.name)
+            object.__setattr__(app, 'router', router)
+            app.reset()
+
+    def handle(self):
+        """Read a JSON envelope and return the ordered result array."""
+        ctype = request.content_type.split(';', 1)[0].strip().lower()
+        if ctype and ctype not in ('application/json', 'application/json-rpc', 'text/json') \
+                and not ctype.endswith('+json'):
+            raise HTTPError(415, 'Batch endpoint expects JSON.',
+                            Accept='application/json')
+        raw = request.body.read()
+        if not raw:
+            envelope = []
+        else:
+            try:
+                envelope = json_loads(raw)
+            except (ValueError, TypeError) as exc:
+                raise HTTPError(400, 'Invalid batch envelope.', exception=exc)
+        results = self.dispatch(envelope, inherit=True)
+        response.content_type = 'application/json'
+        response.set_header('X-Batch-Count', str(len(results)))
+        return json_dumps([result.as_dict() for result in results])
+
+
+#: Short aliases for callers that prefer the component name.
+Batch = BatchPlugin
+BatchComponent = BatchPlugin
+
+
+def batch_dispatch(app, envelope, **options):
+    """One-shot helper around :class:`BatchDispatcher`."""
+    return BatchDispatcher(app, **options).dispatch(envelope)
 
 
 #: Not a plugin, but part of the plugin API. TODO: Find a better place.

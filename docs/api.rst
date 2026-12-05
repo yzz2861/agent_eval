@@ -125,6 +125,26 @@ The :class:`Response` class stores the HTTP status code as well as headers and c
    :members:
 
 
+Batch Dispatching
+=================
+
+The batch dispatcher runs child requests through the application's normal WSGI
+entry point, so route plugins, :class:`HTTPResponse` redirects, error handlers
+and streaming generators all keep their usual semantics.  Results are returned
+in the order of the envelope items.
+
+.. autoclass:: BatchDispatcher
+   :members:
+
+.. autoclass:: BatchPlugin
+   :members:
+
+.. autoclass:: BatchResult
+   :members:
+
+.. autofunction:: batch_dispatch
+
+
 Data Structures
 ===============
 
@@ -228,4 +248,3 @@ Misc utilities
 .. autofunction:: load
 
 .. autofunction:: load_app
-   
