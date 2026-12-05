@@ -3,6 +3,11 @@ Version 1.10.0
 
 Unreleased
 
+-   Add ``Signal.takeover`` to move a receiver's sender associations and
+    weak or strong subscription mode to another receiver. The handoff is
+    deferred while a signal is dispatching and can be rolled back before it
+    becomes effective.
+
 
 Version 1.9.0
 -------------

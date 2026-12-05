@@ -132,6 +132,36 @@ This function has been subscribed to ``ready`` but only when sent by
   Processing.
 
 
+Handing Over a Receiver
+-----------------------
+
+:meth:`Signal.takeover` moves a receiver's sender associations to another
+receiver. This is useful when an object that owns a receiver is replaced by
+a new instance. The weak or strong subscription mode is preserved, and a
+specific ``sender`` can be selected instead of moving every association.
+
+.. code-block:: python
+
+  >>> sig.takeover(old_instance.receive, new_instance.receive)
+  <Takeover applied <bound method ...> -> <bound method ...>>
+
+The handoff is atomic with respect to dispatch. If a send is already in
+progress, the takeover stays pending until that send finishes, so the packet
+is delivered completely to the old receiver or completely to the new receiver,
+never to both and never to neither. A pending handoff can be cancelled:
+
+.. code-block:: python
+
+  >>> transfer = sig.takeover(old, new, sender=processor_b, defer=True)
+  >>> transfer.pending
+  True
+  >>> transfer.rollback()
+  <Takeover rolled_back ...>
+
+A takeover may also be used as a context manager. A normal exit commits it,
+while an exception rolls it back.
+
+
 Sending and Receiving Data Through Signals
 ------------------------------------------
 
@@ -367,6 +397,9 @@ Basic Signals
     Symbol for "any sender".
 
 .. autoclass:: Signal
+   :members:
+
+.. autoclass:: Takeover
    :members:
 
 Named Signals
