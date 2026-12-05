@@ -2,6 +2,12 @@
 
 ## Development
 
+* Added the `ijson.typewatch` module with a runtime type observation
+  interface: it declares comparable observation scopes over the parse
+  events (covering nested arrays, repeated fields and missing values),
+  and records type widenings with their original candidates and exact
+  trigger location, without building the document in memory.
+
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).

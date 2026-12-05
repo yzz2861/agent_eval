@@ -153,6 +153,42 @@ using the ``basic_parse`` function:
                     if event == 'map_key' and value == 'name')
 
 
+Runtime type observation
+------------------------
+
+For validation-style workloads -- for instance checking a vendor's data feed
+to find out which records upgraded the type of a field -- the
+`ijson.typewatch` module observes the types of a JSON stream as it is
+parsed, without ever building the whole document in memory.
+Observation scopes are declared with ijson-style prefixes
+(so nested arrays and repeated fields are covered by a single declaration),
+and every time a value shows up whose type does not fit the candidates seen
+so far, a widening is recorded with the original candidates and the exact
+location that triggered it:
+
+.. code-block:: python
+
+    import ijson.typewatch
+
+    observer = ijson.typewatch.TypeObserver()
+    observer.declare('devices.item.firmware')
+    observer.declare('devices.item.serial', track_missing=True)
+    for chunk in stream:
+        observer.feed(chunk)  # any chunk size, even byte-at-a-time
+    report = observer.close()
+
+    for widening in report.widenings:
+        print(widening.previous, '->', widening.incoming, 'at', widening.path)
+
+Only values actually closed by the input affect the verdict:
+a number cut in the middle of its fraction produces no observation
+until the rest of the token arrives,
+and short reads and big chunks of the same document
+always yield the same final report.
+A one-shot `ijson.typewatch.observe(source, scopes)` helper is also
+available.
+
+
 Command line
 ------------
 
