@@ -30,6 +30,10 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   ``stream_with_context`` activates the generating context only while the
+    generator advances, and restores the previous context before yielding each
+    value. Streams from multiple apps can be interleaved in the same thread
+    while teardown still runs when each stream is closed.
 
 
 Version 3.1.3

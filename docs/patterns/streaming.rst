@@ -69,8 +69,11 @@ running, because the app has already returned control to the WSGI server at that
 point. If you try to access ``request``, you'll get a ``RuntimeError``.
 
 If your generator function relies on data in ``request``, use the
-:func:`.stream_with_context` wrapper. This will keep the request context active
-during the generator.
+:func:`.stream_with_context` wrapper. It activates the request context each
+time the generator advances, then restores the previously active context before
+yielding the value back to the caller. This keeps ``request``, ``session`` and
+``g`` available while still allowing streams from different apps to be
+interleaved in the same thread.
 
 .. code-block:: python
 

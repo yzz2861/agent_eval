@@ -19,6 +19,7 @@ from .globals import app_ctx
 from .globals import current_app
 from .globals import request
 from .globals import session
+from .signals import appcontext_popped
 from .signals import message_flashed
 
 if t.TYPE_CHECKING:  # pragma: no cover
@@ -112,6 +113,12 @@ def stream_with_context(
             return Response(stream_with_context(generate()))
 
     .. versionadded:: 0.9
+
+    .. versionchanged:: 3.2
+        The generating context is activated only while the generator advances,
+        and the previously active context is restored before each value is
+        yielded. This allows streams from multiple apps to be interleaved in
+        the same thread.
     """
     try:
         gen = iter(generator_or_function)  # type: ignore[arg-type]
@@ -130,19 +137,52 @@ def stream_with_context(
                 " context is active, such as in a view function."
             )
 
-        with ctx:
+        # Defer teardown until the stream is closed, but don't leave the
+        # context active while the caller handles a yielded chunk. Each step
+        # of the generator is handed back to the context that created it.
+        ctx._hold()
+        exc: BaseException | None = None
+        collect_errors: _CollectErrors | None = None
+
+        try:
             yield None  # type: ignore[misc]
 
-            try:
-                yield from gen
-            finally:
-                # Clean up in case the user wrapped a WSGI iterator.
-                if hasattr(gen, "close"):
-                    gen.close()
+            while True:
+                token = ctx._activate()
 
-    # Execute the generator to the sentinel value. This captures the current
-    # context and pushes it to preserve it. Further iteration will yield from
-    # the original iterator.
+                try:
+                    value = next(gen)
+                except StopIteration:
+                    break
+                finally:
+                    ctx._deactivate(token)
+
+                yield value
+        except BaseException as e:
+            exc = e
+            raise
+        finally:
+            token = ctx._activate()
+
+            try:
+                try:
+                    # Clean up in case the user wrapped a WSGI iterator.
+                    if hasattr(gen, "close"):
+                        gen.close()
+                finally:
+                    collect_errors = ctx._release_hold(exc)
+            finally:
+                ctx._deactivate(token)
+
+            if collect_errors is not None:
+                with collect_errors:
+                    appcontext_popped.send(ctx.app, _async_wrapper=ctx.app.ensure_sync)
+
+                collect_errors.raise_any("Errors during context teardown")
+
+    # Execute the generator to the sentinel value. This adds a hold on the
+    # current context so teardown is deferred until the stream is closed.
+    # Further iteration will yield from the original iterator.
     wrapped_g = generator()
     next(wrapped_g)
     return wrapped_g

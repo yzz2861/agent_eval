@@ -336,6 +336,12 @@ class AppContext:
         original push has been popped.
         """
 
+        self._hold_count: int = 0
+        """Track streaming responses that are still using this context after
+        the request has been popped. This defers teardown until the stream is
+        closed without keeping the context active between chunks.
+        """
+
     @classmethod
     def from_environ(cls, app: Flask, environ: WSGIEnvironment, /) -> te.Self:
         """Create an app context with request data from the given WSGI environ.
@@ -443,6 +449,66 @@ class AppContext:
             if self.url_adapter is not None:
                 self.match_request()
 
+    def _activate(self) -> contextvars.Token[AppContext]:
+        """Make this context active temporarily and return a token that can
+        restore the previously active context with :meth:`_deactivate`.
+
+        This is used to hand a generator back to the context that created it
+        for each step, without leaving it active while the caller handles the
+        yielded value.
+        """
+        return _cv_app.set(self)
+
+    @staticmethod
+    def _deactivate(token: contextvars.Token[AppContext]) -> None:
+        """Restore the context that was active before :meth:`_activate`."""
+        _cv_app.reset(token)
+
+    def _hold(self) -> None:
+        """Defer teardown while a streaming response still uses this context.
+
+        Called when :func:`flask.stream_with_context` is created. The context
+        is not made active here. It is activated only while the wrapped
+        generator advances, then the previous context is restored.
+        """
+        self._hold_count += 1
+
+    def _release_hold(self, exc: BaseException | None = None) -> _CollectErrors | None:
+        """Release a hold added by :meth:`_hold`.
+
+        If the request context has already been popped, and this was the last
+        hold, run teardown and return the collected errors so the caller can
+        emit the popped signal after deactivating the context. Otherwise return
+        ``None`` and let the pending pop handle cleanup.
+        """
+        if self._hold_count <= 0:
+            raise RuntimeError(
+                f"Cannot release a hold on this context ({self!r}), it was not held."
+            )
+
+        self._hold_count -= 1
+
+        if self._hold_count > 0 or self._push_count > 0:
+            return None
+
+        return self._teardown(exc)
+
+    def _teardown(self, exc: BaseException | None = None) -> _CollectErrors:
+        """Run teardown callbacks and collect any errors they raise."""
+        collect_errors = _CollectErrors()
+
+        if self._request is not None:
+            with collect_errors:
+                self.app.do_teardown_request(self, exc)
+
+            with collect_errors:
+                self._request.close()
+
+        with collect_errors:
+            self.app.do_teardown_appcontext(self, exc)
+
+        return collect_errors
+
     def pop(self, exc: BaseException | None = None) -> None:
         """Pop this context so that it is no longer the active context. Then
         call teardown functions and signals.
@@ -454,13 +520,19 @@ class AppContext:
         :exc:`RuntimeError` is raised. In some situations, such as streaming or
         testing, the context may have been pushed multiple times. It will only
         trigger cleanup once it has been popped as many times as it was pushed.
-        Until then, it will remain the active context.
+        Until then, it will remain the active context unless a streaming
+        response is holding the context.
 
         :param exc: An unhandled exception that was raised while the context was
             active. Passed to teardown functions.
 
         .. versionchanged:: 0.9
             Added the ``exc`` argument.
+
+        .. versionchanged:: 3.2
+            The context is no longer left active after the last push is popped
+            if a streaming response is still using it. Teardown is deferred
+            until the stream is closed.
         """
         if self._cv_token is None:
             raise RuntimeError(f"Cannot pop this context ({self!r}), it is not pushed.")
@@ -483,25 +555,19 @@ class AppContext:
         if self._push_count > 0:
             return
 
-        collect_errors = _CollectErrors()
+        collect_errors: _CollectErrors | None = None
 
-        if self._request is not None:
-            with collect_errors:
-                self.app.do_teardown_request(self, exc)
-
-            with collect_errors:
-                self._request.close()
-
-        with collect_errors:
-            self.app.do_teardown_appcontext(self, exc)
+        if self._hold_count == 0:
+            collect_errors = self._teardown(exc)
 
         _cv_app.reset(self._cv_token)
         self._cv_token = None
 
-        with collect_errors:
-            appcontext_popped.send(self.app, _async_wrapper=self.app.ensure_sync)
+        if collect_errors is not None:
+            with collect_errors:
+                appcontext_popped.send(self.app, _async_wrapper=self.app.ensure_sync)
 
-        collect_errors.raise_any("Errors during context teardown")
+            collect_errors.raise_any("Errors during context teardown")
 
     def __enter__(self) -> te.Self:
         self.push()

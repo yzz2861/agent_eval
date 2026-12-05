@@ -1,10 +1,9 @@
 import io
 import os
 
+import flask
 import pytest
 import werkzeug.exceptions
-
-import flask
 from flask.helpers import get_debug_flag
 
 
@@ -322,6 +321,159 @@ class TestStreaming:
 
         with client, client.get() as rv:
             assert rv.text == "flask"
+
+    def test_stream_with_context_interleaved_clients(self):
+        apps = [flask.Flask("first"), flask.Flask("second")]
+        log = []
+
+        for app in apps:
+
+            @app.get("/stream")
+            def stream():
+                name = flask.current_app.name
+                flask.g.owner = name
+
+                def generate():
+                    for i in range(3):
+                        log.append(
+                            (
+                                "chunk",
+                                name,
+                                i,
+                                flask.current_app.name,
+                                flask.request.path,
+                                flask.g.owner,
+                            )
+                        )
+                        yield f"{name}:{i};"
+
+                return flask.Response(flask.stream_with_context(generate()))
+
+            @app.teardown_request
+            def teardown_request(exc):
+                log.append(("teardown_request", flask.current_app.name, flask.g.owner))
+
+            @app.teardown_appcontext
+            def teardown_appcontext(exc):
+                log.append(
+                    ("teardown_appcontext", flask.current_app.name, flask.g.owner)
+                )
+
+        first_client = apps[0].test_client()
+        second_client = apps[1].test_client()
+        first_response = first_client.get("/stream", buffered=False)
+        second_response = second_client.get("/stream", buffered=False)
+        first_stream = first_response.response
+        second_stream = second_response.response
+
+        assert next(first_stream) == b"first:0;"
+        assert next(second_stream) == b"second:0;"
+        assert next(first_stream) == b"first:1;"
+        assert next(second_stream) == b"second:1;"
+
+        second_response.close()
+
+        assert next(first_stream) == b"first:2;"
+
+        with pytest.raises(StopIteration):
+            next(first_stream)
+
+        first_response.close()
+
+        assert log == [
+            ("chunk", "first", 0, "first", "/stream", "first"),
+            ("chunk", "second", 0, "second", "/stream", "second"),
+            ("chunk", "first", 1, "first", "/stream", "first"),
+            ("chunk", "second", 1, "second", "/stream", "second"),
+            ("teardown_request", "second", "second"),
+            ("teardown_appcontext", "second", "second"),
+            ("chunk", "first", 2, "first", "/stream", "first"),
+            ("teardown_request", "first", "first"),
+            ("teardown_appcontext", "first", "first"),
+        ]
+
+    def test_stream_with_context_nested_app(self):
+        preview = flask.Flask("preview")
+        main = flask.Flask("main")
+        log = []
+
+        @preview.get("/preview")
+        def preview_view():
+            flask.g.owner = "preview"
+
+            def generate():
+                for i in range(2):
+                    log.append(
+                        (
+                            "preview",
+                            i,
+                            flask.current_app.name,
+                            flask.request.path,
+                            flask.g.owner,
+                        )
+                    )
+                    yield f"preview:{i};"
+
+            return flask.Response(flask.stream_with_context(generate()))
+
+        @preview.teardown_request
+        def preview_teardown_request(exc):
+            log.append(("teardown_request", "preview", flask.current_app.name))
+
+        @preview.teardown_appcontext
+        def preview_teardown_appcontext(exc):
+            log.append(("teardown_appcontext", "preview", flask.current_app.name))
+
+        preview_client = preview.test_client()
+
+        @main.get("/merged")
+        def merged():
+            flask.g.owner = "main"
+            inner_response = preview_client.get("/preview", buffered=False)
+
+            # Calling the preview app returns to the outer context.
+            assert flask.current_app.name == "main"
+            assert flask.request.path == "/merged"
+            assert flask.g.owner == "main"
+
+            def merge():
+                for chunk in inner_response.response:
+                    log.append(
+                        (
+                            "main",
+                            flask.current_app.name,
+                            flask.request.path,
+                            flask.g.owner,
+                            chunk,
+                        )
+                    )
+                    yield chunk
+
+            return flask.Response(flask.stream_with_context(merge()))
+
+        @main.teardown_request
+        def main_teardown_request(exc):
+            log.append(("teardown_request", "main", flask.current_app.name))
+
+        @main.teardown_appcontext
+        def main_teardown_appcontext(exc):
+            log.append(("teardown_appcontext", "main", flask.current_app.name))
+
+        response = main.test_client().get("/merged", buffered=False)
+
+        assert list(response.response) == [b"preview:0;", b"preview:1;"]
+        response.close()
+
+        assert log == [
+            ("preview", 0, "preview", "/preview", "preview"),
+            ("main", "main", "/merged", "main", b"preview:0;"),
+            ("preview", 1, "preview", "/preview", "preview"),
+            ("main", "main", "/merged", "main", b"preview:1;"),
+            ("teardown_request", "preview", "preview"),
+            ("teardown_appcontext", "preview", "preview"),
+            ("teardown_request", "main", "main"),
+            ("teardown_appcontext", "main", "main"),
+        ]
 
 
 class TestHelpers:
