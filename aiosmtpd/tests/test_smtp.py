@@ -192,6 +192,70 @@ class StoreEnvelopeOnVRFYHandler:
         return S.S250_OK.to_str()
 
 
+class AddressPolicyHandler:
+    ARCHIVE_DOMAIN = b"archive.example"
+    UNICODE_DOMAIN = "unicode.example"
+
+    def __init__(self) -> None:
+        self.box: List[SMTPEnvelope] = []
+        self.reviewed_content: List[Union[bytes, str]] = []
+        self.archived_recipients: List[bytes] = []
+        self.normalized_recipients: List[str] = []
+
+    async def handle_MAIL(
+        self,
+        server: Server,
+        session: SMTPSession,
+        envelope: SMTPEnvelope,
+        address: str,
+        mail_options: List[str],
+    ) -> str:
+        if envelope.smtp_utf8 and "BODY=8BITMIME" not in mail_options:
+            return "501 5.5.4 SMTPUTF8 requires 8BITMIME transport"
+        envelope.mail_from = address
+        envelope.mail_options.extend(mail_options)
+        return S.S250_OK.to_str()
+
+    async def handle_RCPT(
+        self,
+        server: Server,
+        session: SMTPSession,
+        envelope: SMTPEnvelope,
+        address: str,
+        rcpt_options: List[str],
+    ) -> str:
+        original_address = envelope.original_rcpt_tos[-1]
+        _localpart, atsign, domain = original_address.rpartition(b"@")
+        if not atsign:
+            return "553 5.1.3 Recipient domain required"
+        if domain == self.ARCHIVE_DOMAIN:
+            if not envelope.smtp_utf8:
+                return "553 5.6.7 Archive recipient requires SMTPUTF8 transport"
+            envelope.rcpt_tos.append(address)
+            envelope.rcpt_options.extend(rcpt_options)
+            return S.S250_OK.to_str()
+        if domain == self.UNICODE_DOMAIN.encode("ascii"):
+            envelope.rcpt_tos.append(address)
+            envelope.rcpt_options.extend(rcpt_options)
+            return S.S250_OK.to_str()
+        return "550 5.1.1 Unknown recipient"
+
+    async def handle_DATA(
+        self, server: Server, session: SMTPSession, envelope: SMTPEnvelope
+    ) -> str:
+        self.reviewed_content.append(envelope.content)
+        for normalized, original in zip(
+            envelope.rcpt_tos, envelope.original_rcpt_tos
+        ):
+            domain = normalized.rpartition("@")[2]
+            if domain.encode("utf-8") == self.ARCHIVE_DOMAIN:
+                self.archived_recipients.append(original)
+            elif domain == self.UNICODE_DOMAIN:
+                self.normalized_recipients.append(normalized)
+        self.box.append(envelope)
+        return S.S250_OK.to_str()
+
+
 class ErroringHandler:
     error = None
     custom_response = False
@@ -1420,6 +1484,104 @@ class TestResetCommands:
 
 
 class TestSMTPWithController(_CommonMethods):
+    @controller_data(enable_SMTPUTF8=True, decode_data=False)
+    def test_envelope_address_views_are_transaction_scoped(
+        self, get_controller
+    ):
+        handler = AddressPolicyHandler()
+        controller = get_controller(handler)
+        controller.start()
+        Global.set_addr_from(controller)
+        client = SMTPClient(controller.hostname, controller.port)
+        try:
+            client.ehlo("example.org")
+
+            mail_response = client.docmd(
+                "MAIL FROM: <anne@example.org> SMTPUTF8"
+            )
+            assert mail_response == (
+                501,
+                b"SMTPUTF8 requires 8BITMIME transport",
+            )
+            assert controller.smtpd.envelope.original_mail_from is None
+
+            client.send(
+                b"MAIL FROM: <anne@example.org> SMTPUTF8 BODY=8BITMIME\r\n"
+            )
+            assert client.getreply() == S.S250_OK
+            client.send(b"RCPT TO: <history\xff@archive.example>\r\n")
+            assert client.getreply() == S.S250_OK
+            client.send(
+                "RCPT TO: <museum@unicode.example>\r\n".encode("utf-8")
+            )
+            assert client.getreply() == S.S250_OK
+            rejected_rcpt = client.docmd(
+                "RCPT TO: <nobody@unknown.example>"
+            )
+            assert rejected_rcpt == (550, b"Unknown recipient")
+            assert len(controller.smtpd.envelope.original_rcpt_tos) == 2
+            upgraded_body = (
+                b"Subject: upgraded\r\n\r\n\xff upgraded body\r\n"
+            )
+            assert client.data(upgraded_body) == S.S250_OK
+
+            client.ehlo("example.org")
+            plain_mail = client.docmd(
+                "MAIL FROM: <postmaster@example.org>"
+            )
+            assert plain_mail == S.S250_OK
+            archive_response = client.docmd(
+                "RCPT TO: <history@archive.example>"
+            )
+            assert archive_response == (
+                553,
+                b"Archive recipient requires SMTPUTF8 transport",
+            )
+            assert controller.smtpd.envelope.original_rcpt_tos == []
+            normalized_rcpt = client.docmd(
+                "RCPT TO: <inbox@unicode.example>"
+            )
+            assert normalized_rcpt == S.S250_OK
+            plain_body = b"Subject: plain\r\n\r\nplain body\r\n"
+            assert client.data(plain_body) == S.S250_OK
+
+            assert len(handler.box) == 2
+            upgraded_envelope, plain_envelope = handler.box
+            assert upgraded_envelope.smtp_utf8 is True
+            assert upgraded_envelope.original_mail_from == (
+                b"anne@example.org"
+            )
+            assert upgraded_envelope.rcpt_tos == [
+                "history@archive.example",
+                "museum@unicode.example",
+            ]
+            assert upgraded_envelope.original_rcpt_tos == [
+                b"history\xff@archive.example",
+                b"museum@unicode.example",
+            ]
+            assert upgraded_envelope.content == upgraded_body
+            assert plain_envelope.smtp_utf8 is False
+            assert plain_envelope.original_mail_from == (
+                b"postmaster@example.org"
+            )
+            assert plain_envelope.rcpt_tos == ["inbox@unicode.example"]
+            assert plain_envelope.original_rcpt_tos == [
+                b"inbox@unicode.example"
+            ]
+            assert plain_envelope.content == plain_body
+            assert handler.archived_recipients == [
+                b"history\xff@archive.example"
+            ]
+            assert handler.normalized_recipients == [
+                "museum@unicode.example",
+                "inbox@unicode.example",
+            ]
+            assert handler.reviewed_content == [upgraded_body, plain_body]
+            client.quit()
+        finally:
+            client.close()
+            controller.stop()
+
     @controller_data(data_size_limit=9999)
     def test_mail_with_size_too_large(self, plain_controller, client):
         self._ehlo(client)
@@ -1577,10 +1739,16 @@ class TestSMTPWithController(_CommonMethods):
         client.data("Test mail")
         assert len(handler.box) == 1
         envelope = handler.box[0]
-        mail_from2 = envelope.mail_from.encode("utf-8", errors="surrogateescape")
+        mail_from2 = envelope.mail_from.encode(
+            "utf-8", errors="surrogateescape"
+        )
         assert mail_from2 == mail_from
-        mail_to2 = envelope.rcpt_tos[0].encode("utf-8", errors="surrogateescape")
+        assert envelope.original_mail_from == mail_from
+        mail_to2 = envelope.rcpt_tos[0].encode(
+            "utf-8", errors="surrogateescape"
+        )
         assert mail_to2 == mail_to
+        assert envelope.original_rcpt_tos == [mail_to]
 
     @controller_data(decode_data=False)
     def test_data_line_too_long(self, plain_controller, client):

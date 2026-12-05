@@ -174,6 +174,8 @@ The following hooks are currently supported (in alphabetical order):
    If implemented,
    this hook MUST also set the :attr:`~.Envelope.mail_from` attribute
    and it MAY extend :attr:`~.Envelope.mail_options` (which is always a Python list).
+   The transport condition is available as
+   :attr:`~.Envelope.smtp_utf8` during this hook.
 
 .. py:method:: handle_NOOP(server, session, envelope, arg) -> str
    :async:
@@ -218,6 +220,11 @@ The following hooks are currently supported (in alphabetical order):
    If implemented,
    this hook SHOULD append the address to ``envelope.rcpt_tos``
    and it MAY extend ``envelope.rcpt_options`` (both of which are always Python lists).
+   The original destination bytes are available through
+   :attr:`~.Envelope.original_rcpt_tos` while this hook runs. If the hook rejects
+   the recipient, the server removes that temporary entry, allowing this hook to
+   cross-check the destination against the MAIL transport condition and select
+   byte storage or the decoded string entry point.
 
 .. py:method:: handle_RSET(server, session, envelope) -> str
    :async:

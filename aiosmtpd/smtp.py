@@ -198,11 +198,13 @@ class Session:
 class Envelope:
     def __init__(self) -> None:
         self.mail_from: Optional[str] = None
+        self.original_mail_from: Optional[bytes] = None
         self.mail_options: List[str] = []
         self.smtp_utf8 = False
         self.content: Union[None, bytes, str] = None
         self.original_content: Optional[bytes] = None
         self.rcpt_tos: List[str] = []
+        self.original_rcpt_tos: List[bytes] = []
         self.rcpt_options: List[str] = []
 
 
@@ -1224,6 +1226,14 @@ class SMTP(asyncio.StreamReaderProtocol):
             result[param] = value if eq else True
         return result
 
+    def _get_original_address(self, address: str) -> bytes:
+        return address.encode("utf-8", errors="surrogateescape")
+
+    def _is_success_status(self, status: object) -> bool:
+        if isinstance(status, bytes):
+            status = status.decode("ascii", errors="replace")
+        return isinstance(status, str) and status.startswith("2")
+
     # noinspection PyUnresolvedReferences
     def _syntax_available(self, method: Callable) -> bool:
         if not hasattr(method, '__smtp_syntax__'):
@@ -1338,11 +1348,16 @@ class SMTP(asyncio.StreamReaderProtocol):
             await self.push(
                 '555 MAIL FROM parameters not recognized or not implemented')
             return
+        original_mail_from = self._get_original_address(address)
+        previous_mail_from = self.envelope.original_mail_from
+        self.envelope.original_mail_from = original_mail_from
         status = await self._call_handler_hook('MAIL', address, mail_options)
         if status is MISSING:
             self.envelope.mail_from = address
             self.envelope.mail_options.extend(mail_options)
             status = '250 OK'
+        if not self._is_success_status(status):
+            self.envelope.original_mail_from = previous_mail_from
         log.info('%r sender: %s', self.session.peer, address)
         await self.push(status)
 
@@ -1391,11 +1406,22 @@ class SMTP(asyncio.StreamReaderProtocol):
             )
             return
 
+        original_rcpt_to = self._get_original_address(address)
+        assert self.envelope is not None
+        original_rcpt_tos = self.envelope.original_rcpt_tos
+        original_rcpt_index = len(original_rcpt_tos)
+        original_rcpt_tos.append(original_rcpt_to)
         status = await self._call_handler_hook('RCPT', address, rcpt_options)
         if status is MISSING:
             self.envelope.rcpt_tos.append(address)
             self.envelope.rcpt_options.extend(rcpt_options)
             status = '250 OK'
+        if not self._is_success_status(status):
+            if (
+                len(original_rcpt_tos) > original_rcpt_index
+                and original_rcpt_tos[original_rcpt_index] == original_rcpt_to
+            ):
+                del original_rcpt_tos[original_rcpt_index]
         log.info('%r recip: %s', self.session.peer, address)
         await self.push(status)
 

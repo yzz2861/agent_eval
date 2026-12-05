@@ -134,6 +134,18 @@ completed, or in certain error conditions as mandated by :rfc:`5321`.
       options provided by the client, such as those passed in by
       :meth:`smtplib.SMTP.sendmail`
 
+   .. attribute:: original_mail_from
+      :type: Optional[bytes]
+
+      The exact address bytes received in the accepted ``MAIL FROM`` command.
+      This preserves byte sequences that cannot be represented as UTF-8.
+
+   .. attribute:: smtp_utf8
+      :type: bool
+
+      Whether the accepted ``MAIL FROM`` command declared the ``SMTPUTF8``
+      transport condition.
+
    .. attribute:: content
       :type: AnyStr
 
@@ -155,6 +167,13 @@ completed, or in certain error conditions as mandated by :rfc:`5321`.
 
       Defaulting to the empty list, this attribute will contain a list of the
       email addresses provided in the ``RCPT TO`` commands.
+
+   .. attribute:: original_rcpt_tos
+      :type: List[bytes]
+
+      The exact address bytes received in each accepted ``RCPT TO`` command.
+      Entries stay aligned with :attr:`rcpt_tos`, which contains the decoded
+      address form for handlers that require a normalized string entry point.
 
    .. attribute:: rcpt_options
       :type: List[str]
