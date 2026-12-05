@@ -4,6 +4,83 @@ import bottle
 from .tools import ServerTestBase, chdir
 from bottle import tob, touni, HTTPResponse
 
+
+class TestRouteConditions(ServerTestBase):
+
+    def test_condition_runs_after_match_and_preserves_head(self):
+        active = ['yes']
+        calls = []
+
+        def condition():
+            calls.append(bottle.request.method)
+            if active[0]:
+                return HTTPResponse('retry later', 503, Retry_After='120')
+
+        @bottle.route('/geo', condition=condition)
+        def geo():
+            return 'geo'
+
+        self.assertStatus(503, '/geo')
+        self.assertBody('retry later', '/geo')
+        self.assertHeader('Retry-After', '120', '/geo')
+        self.assertStatus(503, '/geo', method='HEAD')
+        self.assertBody('', '/geo', method='HEAD')
+
+        before = len(calls)
+        active[0] = None
+        self.assertBody('geo', '/geo')
+        self.assertStatus(200, '/geo', method='HEAD')
+        self.assertBody('', '/geo', method='HEAD')
+        self.assertEqual(before + 3, len(calls))
+        self.assertEqual(['GET', 'GET', 'GET', 'HEAD', 'HEAD'], calls[:5])
+
+    def test_condition_does_not_affect_other_routes_or_matching(self):
+        calls = []
+
+        def condition():
+            calls.append('called')
+
+        @bottle.route('/one', condition=condition)
+        def one():
+            return 'one'
+
+        @bottle.route('/two')
+        def two():
+            return 'two'
+
+        self.assertBody('one', '/one')
+        self.assertBody('two', '/two')
+        self.assertStatus(404, '/missing')
+        self.assertEqual(['called'], calls)
+
+    def test_condition_short_circuits_plugins_but_after_hook_runs(self):
+        active = ['yes']
+
+        class EarlyPlugin(object):
+            api = 2
+            def apply(self, callback, route):
+                return lambda *a, **ka: HTTPResponse('plugin', 202)
+
+        def condition():
+            if active[0]:
+                return HTTPResponse('maintenance', 503)
+
+        @bottle.route('/plugin', condition=condition)
+        def plugin_route():
+            return 'route'
+
+        @bottle.hook('after_request')
+        def after_request():
+            bottle.response.set_header('X-Final', 'yes')
+
+        self.app.install(EarlyPlugin())
+        self.assertBody('maintenance', '/plugin')
+        self.assertHeader('X-Final', 'yes', '/plugin')
+        active[0] = None
+        self.assertBody('plugin', '/plugin')
+        self.assertHeader('X-Final', 'yes', '/plugin')
+
+
 class TestWsgi(ServerTestBase):
     ''' Tests for WSGI functionality, routing and output casting (decorators) '''
 

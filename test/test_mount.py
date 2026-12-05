@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import bottle
 from .tools import ServerTestBase, api
-from bottle import response
+from bottle import response, HTTPResponse
 
 class TestAppMounting(ServerTestBase):
     def setUp(self):
@@ -77,6 +77,17 @@ class TestAppMounting(ServerTestBase):
         self.assertBody('WSGI /', '/test/')
         self.assertHeader('X-Test', 'WSGI', '/test/')
         self.assertBody('WSGI /test/bar', '/test/test/bar')
+
+    def test_mount_wsgi_redirect_bypasses_conditions(self):
+        def wsgi_app(environ, start_response):
+            start_response('302 Found', [('Location', '/target')])
+            return [b'redirect']
+
+        self.app.config['condition'] = lambda: HTTPResponse('maintenance', 503)
+        self.app.mount('/test', wsgi_app)
+        self.assertStatus(302, '/test')
+        self.assertHeader('Location', '/target', '/test')
+        self.assertBody('redirect', '/test')
             
     def test_mount_cookie(self):
         @self.subapp.route('/cookie')

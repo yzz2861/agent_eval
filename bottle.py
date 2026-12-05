@@ -258,6 +258,133 @@ def _re_flatten(p):
                   len(m.group(1)) % 2 else m.group(1) + '(?:', p)
 
 
+#: Route configuration keys that may contain pre-response candidates.
+#: A candidate is evaluated only after the router has selected a route. It may
+#: return an :class:`HTTPResponse` (or any other response value) to finish the
+#: request early, or ``None``/``False`` to let the route callback run.
+_ROUTE_CONDITION_KEYS = (
+    'condition', 'conditions', 'route.condition', 'route.conditions',
+    'pre_response', 'pre_responses', 'pre_response_candidates',
+    'maintenance', 'maintenance_condition', 'maintenance_conditions',
+    'before', 'guard', 'when', 'at', 'predicate', 'precondition',
+    'preconditions', 'response_candidate', 'response_candidates'
+)
+
+_ROUTE_CONDITION_ATTRS = (
+    'conditions', 'condition', 'pre_response', 'pre_responses',
+    'pre_response_candidates', 'maintenance', 'maintenance_condition',
+    'maintenance_conditions', 'precondition', 'preconditions'
+)
+
+
+def _iter_condition_candidates(value):
+    """Yield callables (or ready-made responses) from a condition value."""
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            for candidate in _iter_condition_candidates(item):
+                yield candidate
+    elif isinstance(value, dict):
+        found = False
+        for key in _ROUTE_CONDITION_KEYS:
+            if key in value:
+                found = True
+                for candidate in _iter_condition_candidates(value[key]):
+                    yield candidate
+        if not found:
+            for item in value.values():
+                for candidate in _iter_condition_candidates(item):
+                    yield candidate
+    elif callable(value) or isinstance(value, HTTPResponse) \
+            or any(hasattr(value, name) for name in
+                   ('check', 'evaluate', 'matches', 'test')):
+        yield value
+
+
+_CONDITION_ARGUMENTS = {
+    'request': lambda request, route, args, now: request,
+    'req': lambda request, route, args, now: request,
+    'rq': lambda request, route, args, now: request,
+    'route': lambda request, route, args, now: route,
+    'app': lambda request, route, args, now: route.app,
+    'application': lambda request, route, args, now: route.app,
+    'environ': lambda request, route, args, now: request.environ,
+    'env': lambda request, route, args, now: request.environ,
+    'environment': lambda request, route, args, now: request.environ,
+    'url_args': lambda request, route, args, now: args,
+    'route_args': lambda request, route, args, now: args,
+    'args': lambda request, route, args, now: args,
+    'kwargs': lambda request, route, args, now: args,
+    'now': lambda request, route, args, now: now,
+    'when': lambda request, route, args, now: now,
+    'clock': lambda request, route, args, now: now,
+    'time': lambda request, route, args, now: now,
+    'timestamp': lambda request, route, args, now: now,
+    'request_time': lambda request, route, args, now: now,
+    'arrival': lambda request, route, args, now: now,
+    'entry_time': lambda request, route, args, now: now,
+    'path': lambda request, route, args, now: request.path,
+    'method': lambda request, route, args, now: request.method,
+    'context': lambda request, route, args, now: {
+        'request': request, 'route': route, 'url_args': args, 'now': now},
+    'ctx': lambda request, route, args, now: {
+        'request': request, 'route': route, 'url_args': args, 'now': now},
+}
+
+
+def _invoke_condition(candidate, route, args, now):
+    """Call a route condition with the context its signature asks for."""
+    if isinstance(candidate, HTTPResponse):
+        return candidate
+    if not callable(candidate):
+        for name in ('check', 'evaluate', 'matches', 'test'):
+            method = getattr(candidate, name, None)
+            if callable(method):
+                candidate = method
+                break
+        else:
+            return None
+
+    try:
+        parameters = list(inspect.signature(candidate).parameters.values())
+    except (TypeError, ValueError):
+        # Builtins and unusual callables may not support introspection.
+        return candidate()
+
+    if any(parameter.kind == parameter.VAR_KEYWORD
+           for parameter in parameters):
+        return candidate(request=request, route=route, app=route.app,
+                         environ=request.environ, url_args=args,
+                         route_args=args, now=now, clock=now,
+                         entry_time=now)
+    positional = []
+    keywords = {}
+    unknown = []
+    for parameter in parameters:
+        if parameter.kind in (parameter.VAR_POSITIONAL,
+                              parameter.VAR_KEYWORD):
+            continue
+        getter = _CONDITION_ARGUMENTS.get(parameter.name)
+        if getter is None:
+            if parameter.default is parameter.empty:
+                unknown.append(parameter)
+            continue
+        value = getter(request, route, args, now)
+        if parameter.kind == parameter.POSITIONAL_ONLY:
+            positional.append(value)
+        else:
+            keywords[parameter.name] = value
+    fallback = (request, route, now)
+    for index, parameter in enumerate(unknown):
+        value = fallback[index] if index < len(fallback) else None
+        if parameter.kind == parameter.POSITIONAL_ONLY:
+            positional.append(value)
+        else:
+            keywords[parameter.name] = value
+    return candidate(*positional, **keywords)
+
+
 class Router:
     """ A Router is an ordered collection of route->target pairs. It is used to
         efficiently match WSGI requests against a number of routes and return
@@ -326,8 +453,11 @@ class Router:
         if offset <= len(rule) or prefix:
             yield prefix + rule[offset:], None, None
 
-    def add(self, rule, method, target, name=None):
+    def add(self, rule, method, target, name=None, condition=None):
         """ Add a new rule or replace the target for an existing rule. """
+        if condition is not None and hasattr(target, 'add_condition'):
+            for candidate in _iter_condition_candidates(condition):
+                target.add_condition(candidate)
         anons = []  # Generated names of anonymous wildcards
         keys = []  # Names of keys
         pattern = ''  # Regular expression pattern with named groups
@@ -493,6 +623,77 @@ class Route:
         #: plugin configuration and meta-data.
         self.config = app.config._make_overlay()
         self.config.load_dict(config)
+        #: Additional pre-response candidates added at runtime.
+        self._extra_conditions = []
+        #: Conventional attribute names for route-level conditions.
+        self.pre_response = None
+        self.pre_responses = []
+        self.pre_response_candidates = []
+
+    def get_conditions(self):
+        """ Return the pre-response candidates declared for this route. """
+        seen, conditions = set(), []
+
+        def collect(value):
+            for candidate in _iter_condition_candidates(value):
+                marker = id(candidate)
+                if marker not in seen:
+                    seen.add(marker)
+                    conditions.append(candidate)
+
+        for key in _ROUTE_CONDITION_KEYS:
+            try:
+                collect(self.config.get(key))
+            except KeyError:
+                pass
+        for attr in _ROUTE_CONDITION_ATTRS:
+            if attr in self.__dict__:
+                collect(self.__dict__[attr])
+        collect(self._extra_conditions)
+        return conditions
+
+    def add_condition(self, condition):
+        """ Add a pre-response candidate to this route and return it. """
+        self._extra_conditions.append(condition)
+        self.reset()
+        return condition
+
+    add_pre_response = add_condition
+
+    @property
+    def condition(self):
+        """ The first pre-response candidate declared for this route. """
+        conditions = self.get_conditions()
+        return conditions[0] if conditions else None
+
+    @condition.setter
+    def condition(self, value):
+        self.config['condition'] = value
+        self._extra_conditions = []
+        self.reset()
+
+    @property
+    def conditions(self):
+        """ All pre-response candidates currently declared for this route. """
+        return self.get_conditions()
+
+    @conditions.setter
+    def conditions(self, value):
+        self.config['conditions'] = value
+        self._extra_conditions = []
+        self.reset()
+
+    def get_pre_response(self, url_args=None, now=None):
+        """ Run route conditions and return the first early response, if any. """
+        args = url_args or {}
+        for candidate in self.get_conditions():
+            result = _invoke_condition(candidate, self, args, now)
+            if result is None or isinstance(result, bool):
+                continue
+            return result
+        return None
+
+    apply_conditions = get_pre_response
 
     @cached_property
     def call(self):
@@ -529,7 +730,25 @@ class Route:
                 callback = plugin(callback)
             if callback is not self.callback:
                 update_wrapper(callback, self.callback)
-        return callback
+
+        def condition_wrapper(*args, **kwargs):
+            if self.method != 'PROXY' and 'mountpoint' not in self.config:
+                try:
+                    now = request.environ.get('bottle.request_time')
+                except RuntimeError:
+                    now = None
+                if now is None:
+                    clock = self.app.config.get('clock')
+                    now = clock() if callable(clock) else clock
+                if now is None:
+                    now = time.time()
+                response = self.get_pre_response(kwargs, now)
+                if response is not None:
+                    return response
+            return callback(*args, **kwargs)
+
+        update_wrapper(condition_wrapper, self.callback)
+        return condition_wrapper
 
     def get_undecorated_callback(self):
         """ Return the callback. If the callback is a decorated function, try to
@@ -831,6 +1050,17 @@ class Bottle:
             from the URL. Raise :exc:`HTTPError` (404/405) on a non-match."""
         return self.router.match(environ)
 
+    def add_condition(self, condition):
+        """ Add an application-wide pre-response candidate."""
+        conditions = list(_iter_condition_candidates(
+            self.config.get('conditions')))
+        conditions.append(condition)
+        self.config['conditions'] = conditions
+        self.reset()
+        return condition
+
+    add_pre_response = add_condition
+
     def get_url(self, routename, **kargs):
         """ Return a string that matches a named route """
         scriptname = request.environ.get('SCRIPT_NAME', '').strip('/') + '/'
@@ -875,6 +1105,9 @@ class Bottle:
 
             Any additional keyword arguments are stored as route-specific
             configuration and passed to plugins (see :meth:`Plugin.apply`).
+            A ``condition``, ``conditions`` or ``pre_response`` value is
+            checked after the route was matched and may return an
+            :class:`HTTPResponse` to finish the request early.
         """
         if callable(path): path, callback = None, path
         plugins = makelist(apply)
@@ -945,6 +1178,14 @@ class Bottle:
         environ['PATH_INFO'] = _wsgi_recode(path)
 
         environ['bottle.app'] = self
+        clock = environ.get('bottle.clock', self.config.get('clock'))
+        if clock is None:
+            environ['bottle.request_time'] = time.time()
+        elif callable(clock):
+            environ['bottle.request_time'] = clock()
+        else:
+            environ['bottle.request_time'] = clock
+        environ['bottle.now'] = environ['bottle.request_time']
         request.bind(environ)
         response.bind()
         out = None

@@ -54,6 +54,7 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* Routes may declare pre-response conditions through ``condition``, ``conditions`` or ``pre_response`` route configuration. They run after a route was matched and may return an ``HTTPResponse`` to finish the request early. Mount proxy routes are exempt so mounted redirects keep their original response.
 
 
 Release 0.13
@@ -272,4 +273,3 @@ This is an incomplete list of new features and improved functionality.
 * New :func:`get`, :func:`post`, :func:`put` and :func:`delete` decorators.
 * The :class:`SimpleTemplate` engine got full unicode support.
 * Lots of non-critical bugfixes.
-
