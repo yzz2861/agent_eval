@@ -49,6 +49,31 @@ a  key not present."""
 MetaDataType = Mapping[str, Any]
 
 
+class GenerationCommitStatus(enum.Enum):
+    """Describe the outcome of checking a generation commit ticket."""
+
+    NOT_PUBLISHED = "not_published"
+    PUBLISHED = "published"
+    SUPERSEDED = "superseded"
+
+
+class GenerationCommitTicket(NamedTuple):
+    """Identify a single value generation and its cache commit."""
+
+    key: KeyType
+    ticket_id: str
+    creation_time: float
+    value: ValuePayload
+
+
+class GenerationCommitResult(NamedTuple):
+    """Describe the currently observable state of a commit ticket."""
+
+    ticket: GenerationCommitTicket
+    status: GenerationCommitStatus
+    cached_value: ValuePayload | NoValueType
+
+
 KeyType = str
 """A cache key."""
 

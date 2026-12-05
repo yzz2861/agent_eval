@@ -6,13 +6,18 @@ import itertools
 import time
 from unittest import mock
 
+import pytest
+
 from dogpile.cache import CacheRegion
+from dogpile.cache import GenerationCommitError
 from dogpile.cache import exception
 from dogpile.cache import make_region
 from dogpile.cache import util
 from dogpile.cache.api import CacheBackend
 from dogpile.cache.api import CachedValue
 from dogpile.cache.api import CacheMutex
+from dogpile.cache.api import GenerationCommitStatus
+from dogpile.cache.api import GenerationCommitTicket
 from dogpile.cache.api import NO_VALUE
 from dogpile.cache.proxy import ProxyBackend
 from dogpile.cache.region import _backend_loader
@@ -566,6 +571,131 @@ class RegionTest:
             eq_(value_metadata.payload, "some value")
             eq_(value_metadata.cached_time, 100)
             eq_(value_metadata.age, 5)
+
+
+class GenerationCommitTicketTest:
+    class WriteFailureBackend(MockBackend):
+        fail_before_write = False
+        fail_after_write = False
+
+        def set(self, key, value):
+            if self.fail_before_write:
+                raise RuntimeError("write failed before publication")
+            super().set(key, value)
+            if self.fail_after_write:
+                raise RuntimeError("write failed after publication")
+
+    def _region(self):
+        reg = CacheRegion().configure("mock")
+        reg.backend = self.WriteFailureBackend({})
+        return reg
+
+    def test_retry_after_pre_write_error(self):
+        reg = self._region()
+        reg.backend.fail_before_write = True
+        creator = mock.Mock(side_effect=["first value", "second value"])
+
+        with pytest.raises(GenerationCommitError) as error_info:
+            reg.get_or_create_with_commit_ticket("some key", creator)
+
+        result = error_info.value.result
+        ticket = result.ticket
+        eq_(result.status, GenerationCommitStatus.NOT_PUBLISHED)
+        is_(result.cached_value, NO_VALUE)
+        eq_(creator.call_count, 1)
+
+        reg.backend.fail_before_write = False
+        retry_result = reg.get_or_create_with_commit_ticket(
+            "some key", creator, commit_ticket=ticket
+        )
+
+        eq_(retry_result, "second value")
+        eq_(reg.get("some key"), "second value")
+        eq_(creator.call_count, 2)
+        eq_(
+            reg.check_commit_ticket(ticket).status,
+            GenerationCommitStatus.SUPERSEDED,
+        )
+
+    def test_retry_after_post_write_error(self):
+        reg = self._region()
+        reg.backend.fail_after_write = True
+        creator = mock.Mock(return_value="some value")
+
+        with pytest.raises(GenerationCommitError) as error_info:
+            reg.get_or_create_with_commit_ticket("some key", creator)
+
+        result = error_info.value.result
+        ticket = result.ticket
+        eq_(result.status, GenerationCommitStatus.PUBLISHED)
+        eq_(result.cached_value, "some value")
+        eq_(creator.call_count, 1)
+
+        retry_result = reg.get_or_create_with_commit_ticket(
+            "some key", creator, commit_ticket=ticket
+        )
+
+        eq_(retry_result, "some value")
+        eq_(creator.call_count, 1)
+        eq_(
+            reg.check_commit_ticket(ticket).status,
+            GenerationCommitStatus.PUBLISHED,
+        )
+
+    def test_retry_after_newer_commit(self):
+        reg = self._region()
+        reg.backend.fail_after_write = True
+        creator = mock.Mock(return_value="first value")
+
+        with pytest.raises(GenerationCommitError) as error_info:
+            reg.get_or_create_with_commit_ticket("some key", creator)
+
+        ticket = error_info.value.result.ticket
+        reg.backend.fail_after_write = False
+        reg.set("some key", "newer value")
+
+        result = reg.get_or_create_with_commit_ticket(
+            "some key", creator, commit_ticket=ticket
+        )
+
+        eq_(result, "newer value")
+        eq_(creator.call_count, 1)
+        eq_(
+            reg.check_commit_ticket(ticket).status,
+            GenerationCommitStatus.SUPERSEDED,
+        )
+
+    def test_retry_with_key_mangler(self):
+        reg = CacheRegion(
+            key_mangler=lambda key: f"mangled:{key}"
+        ).configure(
+            "mock"
+        )
+        reg.backend = self.WriteFailureBackend({})
+        reg.backend.fail_after_write = True
+        creator = mock.Mock(return_value="some value")
+
+        with pytest.raises(GenerationCommitError) as error_info:
+            reg.get_or_create_with_commit_ticket("some key", creator)
+
+        ticket = error_info.value.result.ticket
+        original_key_ticket = GenerationCommitTicket(
+            key="some key",
+            ticket_id=ticket.ticket_id,
+            creation_time=ticket.creation_time,
+            value=ticket.value,
+        )
+        reg.backend.fail_after_write = False
+        result = reg.get_or_create_with_commit_ticket(
+            "some key", creator, commit_ticket=original_key_ticket
+        )
+
+        eq_(result, "some value")
+        eq_(creator.call_count, 1)
+        eq_(
+            reg.check_commit_ticket(original_key_ticket).status,
+            GenerationCommitStatus.PUBLISHED,
+        )
 
 
 class ProxyRegionTest(RegionTest):

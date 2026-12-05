@@ -14,6 +14,7 @@ import logging
 from numbers import Number
 import threading
 import time
+import uuid
 from typing import Any
 from typing import cast
 from typing import Type
@@ -28,6 +29,9 @@ from .api import CachedValue
 from .api import CacheMutex
 from .api import CacheReturnType
 from .api import CantDeserializeException
+from .api import GenerationCommitResult
+from .api import GenerationCommitStatus
+from .api import GenerationCommitTicket
 from .api import KeyType
 from .api import MetaDataType
 from .api import NO_VALUE
@@ -936,6 +940,54 @@ class CacheRegion:
         locked: bool = mutex.locked()
         return locked
 
+    def check_commit_ticket(
+        self,
+        commit_ticket: GenerationCommitTicket | None,
+        expiration_time: float | None = None,
+    ) -> GenerationCommitResult | None:
+        """Check whether a value generation was published by the backend.
+
+        A ticket can be in one of three checkable states:
+
+        * :attr:`.GenerationCommitStatus.NOT_PUBLISHED` means the backend
+          currently has no value for that ticket.
+        * :attr:`.GenerationCommitStatus.PUBLISHED` means the backend value
+          carries the ticket's identifier.
+        * :attr:`.GenerationCommitStatus.SUPERSEDED` means another value is
+          now stored for the same key.
+
+        """
+
+        if commit_ticket is None:
+            return None
+
+        ticket_key = commit_ticket.key
+        if self.key_mangler and self.key_mangler(ticket_key) != ticket_key:
+            cached_value = self._get_from_backend(
+                self.key_mangler(ticket_key)
+            )
+        else:
+            cached_value = self._get_from_backend(ticket_key)
+        if cached_value is NO_VALUE:
+            status = GenerationCommitStatus.NOT_PUBLISHED
+        elif cached_value.metadata.get("gid") == commit_ticket.ticket_id and (
+            expiration_time is not None
+            and cached_value.age > expiration_time
+        ):
+            status = GenerationCommitStatus.NOT_PUBLISHED
+        elif cached_value.metadata.get("gid") == commit_ticket.ticket_id:
+            status = GenerationCommitStatus.PUBLISHED
+        else:
+            status = GenerationCommitStatus.SUPERSEDED
+
+        return GenerationCommitResult(
+            ticket=commit_ticket,
+            status=status,
+            cached_value=(
+                NO_VALUE if cached_value is NO_VALUE else cached_value.payload
+            ),
+        )
+
     def get_or_create(
         self,
         key: KeyType,
@@ -1100,6 +1152,124 @@ class CacheRegion:
             get_value,
             expiration_time,
             async_creator,
+        ) as value:
+            return value
+
+    def get_or_create_with_commit_ticket(
+        self,
+        key: KeyType,
+        creator: Callable[..., ValuePayload],
+        expiration_time: float | None = None,
+        should_cache_fn: Callable[[ValuePayload], bool] | None = None,
+        creator_args: tuple[Any, Mapping[str, Any]] | None = None,
+        commit_ticket: GenerationCommitTicket | None = None,
+    ) -> ValuePayload:
+        """Return a cached value while making ambiguous writes retryable.
+
+        Each cache write receives a unique generation identifier stored in
+        the cached value metadata. If the write raises, the backend is read
+        immediately and the resulting :class:`.GenerationCommitResult` is
+        attached to :class:`.GenerationCommitError`. Pass the ticket back to
+        this method on retry; a published or superseded value is returned
+        without invoking the creator, while an unpublished write allows a new
+        generation to proceed.
+
+        :param commit_ticket: optional ticket returned by a previous failed
+         commit attempt.
+
+        """
+
+        orig_key = key
+        if self.key_mangler:
+            key = self.key_mangler(key)
+
+        if expiration_time is None:
+            expiration_time = self.expiration_time
+
+        if expiration_time == -1:
+            expiration_time = None
+
+        ticket_result = self.check_commit_ticket(
+            commit_ticket, expiration_time
+        )
+        if (
+            ticket_result is not None
+            and ticket_result.status
+            != GenerationCommitStatus.NOT_PUBLISHED
+        ):
+            if TYPE_CHECKING:
+                assert ticket_result.cached_value is not NO_VALUE
+            return ticket_result.cached_value
+
+        def get_value():
+            value = self._get_from_backend(key)
+            if self._is_cache_miss(value, orig_key):
+                raise NeedRegenerationException()
+
+            ct = cast(CachedValue, value).metadata["ct"]
+            if self.region_invalidator.is_soft_invalidated(ct):
+                if expiration_time is None:
+                    raise exception.DogpileCacheException(
+                        "Non-None expiration time required "
+                        "for soft invalidation"
+                    )
+                ct = time.time() - expiration_time - 0.0001
+
+            return value.payload, ct
+
+        def gen_value():
+            with self._log_time(orig_key):
+                if creator_args:
+                    created_value = creator(
+                        *creator_args[0], **creator_args[1]
+                    )
+                else:
+                    created_value = creator()
+
+            if (
+                expiration_time is None
+                and self.region_invalidator.was_soft_invalidated()
+            ):
+                raise exception.DogpileCacheException(
+                    "Non-None expiration time required "
+                    "for soft invalidation"
+                )
+
+            if not should_cache_fn or should_cache_fn(created_value):
+                creation_time = time.time()
+                ticket = GenerationCommitTicket(
+                    key=key,
+                    ticket_id=uuid.uuid4().hex,
+                    creation_time=creation_time,
+                    value=created_value,
+                )
+                value = self._value(
+                    created_value,
+                    {
+                        "ct": creation_time,
+                        "v": value_version,
+                        "gid": ticket.ticket_id,
+                    },
+                )
+                try:
+                    self._set_cached_value_to_backend(key, value)
+                except Exception as write_error:
+                    result = self.check_commit_ticket(ticket)
+                    if TYPE_CHECKING:
+                        assert result is not None
+                    raise exception.GenerationCommitError(
+                        result
+                    ) from write_error
+            else:
+                creation_time = time.time()
+
+            return created_value, creation_time
+
+        with Lock(
+            self._mutex(key),
+            gen_value,
+            get_value,
+            expiration_time,
         ) as value:
             return value
 
