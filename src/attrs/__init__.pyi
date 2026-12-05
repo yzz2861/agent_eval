@@ -35,6 +35,32 @@ from attr import validate as validate
 from attr import validators as validators
 from attr import attrib, asdict as asdict, astuple as astuple
 from attr import NothingType as NothingType
+from attr.contract import DEDUP_DIMENSIONS as DEDUP_DIMENSIONS
+from attr.contract import DIMENSIONS as DIMENSIONS
+from attr.contract import EQ as EQ
+from attr.contract import HASH as HASH
+from attr.contract import ORDER as ORDER
+from attr.contract import CompatibilityReport as CompatibilityReport
+from attr.contract import Contract as Contract
+from attr.contract import ContractConflict as ContractConflict
+from attr.contract import ContractConflictError as ContractConflictError
+from attr.contract import ContractDefinitionError as ContractDefinitionError
+from attr.contract import ContractEntry as ContractEntry
+from attr.contract import ContractError as ContractError
+from attr.contract import DedupKeyQueue as DedupKeyQueue
+from attr.contract import KeyStrategy as KeyStrategy
+from attr.contract import UndeclaredKeyError as UndeclaredKeyError
+from attr.contract import ValueContract as ValueContract
+from attr.contract import assert_compatible as assert_compatible
+from attr.contract import can_share_dedup_key as can_share_dedup_key
+from attr.contract import casefold_key as casefold_key
+from attr.contract import check_compatibility as check_compatibility
+from attr.contract import compare_contracts as compare_contracts
+from attr.contract import declared_key as declared_key
+from attr.contract import identity_key as identity_key
+from attr.contract import lower_key as lower_key
+from attr.contract import upper_key as upper_key
+from attr.contract import value_contract as value_contract
 
 if sys.version_info >= (3, 11):
     from typing import dataclass_transform

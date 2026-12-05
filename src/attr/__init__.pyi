@@ -22,6 +22,32 @@ from . import validators as validators
 from ._cmp import cmp_using as cmp_using
 from ._typing_compat import AttrsInstance_
 from ._version_info import VersionInfo
+from .contract import DEDUP_DIMENSIONS as DEDUP_DIMENSIONS
+from .contract import DIMENSIONS as DIMENSIONS
+from .contract import EQ as EQ
+from .contract import HASH as HASH
+from .contract import ORDER as ORDER
+from .contract import CompatibilityReport as CompatibilityReport
+from .contract import Contract as Contract
+from .contract import ContractConflict as ContractConflict
+from .contract import ContractConflictError as ContractConflictError
+from .contract import ContractDefinitionError as ContractDefinitionError
+from .contract import ContractEntry as ContractEntry
+from .contract import ContractError as ContractError
+from .contract import DedupKeyQueue as DedupKeyQueue
+from .contract import KeyStrategy as KeyStrategy
+from .contract import UndeclaredKeyError as UndeclaredKeyError
+from .contract import ValueContract as ValueContract
+from .contract import assert_compatible as assert_compatible
+from .contract import can_share_dedup_key as can_share_dedup_key
+from .contract import casefold_key as casefold_key
+from .contract import check_compatibility as check_compatibility
+from .contract import compare_contracts as compare_contracts
+from .contract import declared_key as declared_key
+from .contract import identity_key as identity_key
+from .contract import lower_key as lower_key
+from .contract import upper_key as upper_key
+from .contract import value_contract as value_contract
 from attrs import (
     define as define,
     field as field,
