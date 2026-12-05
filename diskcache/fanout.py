@@ -286,6 +286,65 @@ class FanoutCache:
         except (Timeout, sqlite3.OperationalError):
             return default
 
+    def batch_read(
+        self,
+        keys,
+        timeout=1.0,
+        max_attempts=3,
+        retry_delay=0.0,
+        on_attempt=None,
+        on_shard=None,
+    ):
+        """Read several published keys with one explicit common read point.
+
+        Each key is routed to its shard with the usual hash.  Pieces are read
+        concurrently across shards and each row signature is validated against
+        the version captured for the attempt.  If any piece is missing,
+        expired, locked or changed during the read, the entire item is
+        retried.  On timeout the result keeps per-shard outcomes but
+        `delivered` is False and accessing `values` raises
+        :class:`~diskcache.batch.BatchNotDelivered`; business values are never
+        partially delivered.
+
+        >>> fanout = FanoutCache()
+        >>> _ = fanout.set('rates', {'v': 1})
+        >>> _ = fanout.set('limits', {'v': 1})
+        >>> result = fanout.batch_read(['rates', 'limits'], max_attempts=1)
+        >>> result.delivered
+        True
+        >>> result.values['rates']
+        {'v': 1}
+        >>> fanout.close()
+
+        :param keys: parameter keys to read, one piece per key
+        :param float timeout: per-shard SQLite busy timeout in seconds
+        :param int max_attempts: maximum whole-batch retry attempts
+        :param float retry_delay: delay in seconds between attempts
+        :param callable on_attempt: optional ``on_attempt(result, attempt)``
+            callback after each non-delivered attempt
+        :param callable on_shard: optional per-piece read-point hook
+        :return: consistent batch result (with `history` when retried)
+        :rtype: diskcache.batch.BatchReadResult
+
+        """
+        from .batch import BatchPiece, ConsistentBatchReader
+
+        pieces = [
+            BatchPiece(self._hash(key) % self._count, key, name=key)
+            for key in keys
+        ]
+        reader = ConsistentBatchReader(self._shards, timeout=timeout)
+        try:
+            return reader.read_consistent(
+                pieces,
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
+                on_attempt=on_attempt,
+                on_shard=on_shard,
+            )
+        finally:
+            reader.close()
+
     def __getitem__(self, key):
         """Return corresponding value for `key` from cache.
 

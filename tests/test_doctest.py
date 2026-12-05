@@ -1,5 +1,6 @@
 import doctest
 
+import diskcache.batch
 import diskcache.core
 import diskcache.djangocache
 import diskcache.fanout
@@ -9,6 +10,11 @@ import diskcache.recipes
 
 def test_core():
     failures, _ = doctest.testmod(diskcache.core)
+    assert failures == 0
+
+
+def test_batch():
+    failures, _ = doctest.testmod(diskcache.batch)
     assert failures == 0
 
 

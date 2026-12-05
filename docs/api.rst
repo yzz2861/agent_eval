@@ -23,6 +23,33 @@ Read the :ref:`FanoutCache tutorial <tutorial-fanoutcache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+Consistent Batch Reads
+----------------------
+
+Read published parameter pieces from several shards at one explicit common
+read point.  ``FanoutCache.batch_read`` routes keys by hash and retries the
+whole batch when any piece is missing, expired, locked or changed during the
+read.  On timeout the result keeps per-shard outcomes while business values
+remain withheld until the batch is delivered.
+
+.. autoclass:: diskcache.ConsistentBatchReader
+   :members:
+
+.. autoclass:: diskcache.BatchPiece
+   :members:
+
+.. autoclass:: diskcache.BatchReadResult
+   :members:
+
+.. autoclass:: diskcache.ShardResult
+   :members:
+
+.. autoclass:: diskcache.ReadPoint
+   :members:
+
+.. autoclass:: diskcache.BatchNotDelivered
+   :members:
+
 DjangoCache
 -----------
 
