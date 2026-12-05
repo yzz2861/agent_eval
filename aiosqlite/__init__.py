@@ -22,6 +22,17 @@ from sqlite3 import (  # pylint: disable=redefined-builtin
 __author__ = "Amethyst Reese"
 from .__version__ import __version__
 from .core import connect, Connection, Cursor
+from .maintenance import (
+    MaintenanceAcquireTimeout,
+    MaintenanceBusy,
+    MaintenanceError,
+    MaintenanceLock,
+    MaintenanceRequest,
+    MaintenanceTimeout,
+    MaintenanceTimeoutError,
+    MaintenanceWindow,
+    MaintenanceWindowTimeout,
+)
 
 __all__ = [
     "__version__",
@@ -41,4 +52,13 @@ __all__ = [
     "ProgrammingError",
     "OperationalError",
     "NotSupportedError",
+    "MaintenanceError",
+    "MaintenanceTimeout",
+    "MaintenanceTimeoutError",
+    "MaintenanceAcquireTimeout",
+    "MaintenanceBusy",
+    "MaintenanceLock",
+    "MaintenanceRequest",
+    "MaintenanceWindow",
+    "MaintenanceWindowTimeout",
 ]

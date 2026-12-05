@@ -8,6 +8,7 @@ Core implementation of aiosqlite proxies
 import asyncio
 import logging
 import sqlite3
+from collections import deque
 from collections.abc import AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
@@ -18,8 +19,28 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .maintenance import (
+    DEFAULT_MAINTENANCE_POLL,
+    HISTORY_LIMIT,
+    MaintenanceBusy,
+    MaintenanceError,
+    MaintenanceRequest,
+    MaintenanceTimeout,
+    MaintenanceTimeoutError,
+    MaintenanceWindow,
+)
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = [
+    "connect",
+    "Connection",
+    "Cursor",
+    "MaintenanceError",
+    "MaintenanceTimeout",
+    "MaintenanceTimeoutError",
+    "MaintenanceBusy",
+    "MaintenanceRequest",
+    "MaintenanceWindow",
+]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -75,6 +96,26 @@ def _connection_worker_thread(tx: _TxQueue):
                 future.get_loop().call_soon_threadsafe(set_exception, future, e)
 
 
+def _coerce_maintenance_timeout(
+    timeout: Optional[float], kwargs: dict[str, Any]
+) -> Optional[float]:
+    """Accept timeout positionally or under common keyword aliases."""
+    if timeout is not None:
+        return timeout
+    for key in (
+        "deadline",
+        "wait_timeout",
+        "wait",
+        "max_wait",
+        "timeout_seconds",
+        "timeout_s",
+    ):
+        value = kwargs.get(key)
+        if value is not None:
+            return value
+    return None
+
+
 class Connection:
     def __init__(
         self,
@@ -88,6 +129,16 @@ class Connection:
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+
+        # Explicit maintenance-window support.  All of this state is touched
+        # only from the event-loop thread that drives the async API.
+        self._maintenance_waiters: dict[int, MaintenanceRequest] = {}
+        self._maintenance_window: Optional[MaintenanceWindow] = None
+        self._maintenance_history: deque[MaintenanceRequest] = deque(
+            maxlen=HISTORY_LIMIT
+        )
+        self._maintenance_last_reason: Optional[str] = None
+        self._maintenance_last_error: Optional[MaintenanceError] = None
 
         if loop is not None:
             warn(
@@ -152,6 +203,11 @@ class Connection:
         if not self._running or not self._connection:
             raise ValueError("Connection closed")
 
+        # While a maintenance window is held, every statement that does not
+        # belong to the owner task parks here instead of reaching the worker
+        # queue, so independent coroutines cannot interleave with maintenance.
+        await self._maintenance_gate()
+
         function = partial(fn, *args, **kwargs)
         future = asyncio.get_event_loop().create_future()
 
@@ -202,6 +258,8 @@ class Connection:
         if self._connection is None:
             return
 
+        await self._maintenance_close()
+
         try:
             await self._execute(self._conn.close)
         except Exception:
@@ -212,6 +270,202 @@ class Connection:
             future = self.stop()
             if future:
                 await future
+
+    # ------------------------------------------------------------------
+    # Explicit maintenance windows
+    # ------------------------------------------------------------------
+
+    def maintenance(
+        self,
+        timeout: Optional[float] = None,
+        *,
+        name: Optional[str] = None,
+        poll: float = DEFAULT_MAINTENANCE_POLL,
+        **kwargs: Any,
+    ) -> MaintenanceWindow:
+        """
+        Create an explicitly requestable maintenance window handle.
+
+        The returned object is both an awaitable and an async context
+        manager::
+
+            async with conn.maintenance(timeout=1.0, name="table-check") as mw:
+                async with conn.execute("PRAGMA integrity_check") as cursor:
+                    ...
+
+        Entering the window waits for transactions that were already active
+        to exit completely, then grants exclusive access: statements issued
+        by tasks other than the owner wait until the window is released.
+        If ``timeout`` elapses before the grant, :class:`MaintenanceTimeout`
+        is raised carrying an inspectable ``reason``; the same reason is
+        recorded on :attr:`last_maintenance_reason` and the request history.
+        """
+        timeout = _coerce_maintenance_timeout(timeout, kwargs)
+        label = name if name is not None else kwargs.get("label")
+        return MaintenanceWindow(self, timeout=timeout, name=label, poll=poll)
+
+    async def acquire_maintenance(
+        self,
+        timeout: Optional[float] = None,
+        *,
+        name: Optional[str] = None,
+        poll: float = DEFAULT_MAINTENANCE_POLL,
+        **kwargs: Any,
+    ) -> MaintenanceWindow:
+        """Apply for a maintenance window and return the granted lease.
+
+        This is the task-friendly form: the returned coroutine can be
+        wrapped in ``asyncio.create_task`` and cancelled to withdraw the
+        application; cancellation removes all pending waiter state.
+        """
+        window = self.maintenance(timeout, name=name, poll=poll, **kwargs)
+        return await window
+
+    async def release_maintenance(self, window: MaintenanceWindow) -> None:
+        """Release a previously granted maintenance window."""
+        await window.release()
+
+    maintenance_window = maintenance
+    maintenance_slot = maintenance
+    exclusive_maintenance = maintenance
+    acquire_maintenance_window = acquire_maintenance
+    request_maintenance = acquire_maintenance
+    request_maintenance_window = acquire_maintenance
+    begin_maintenance = acquire_maintenance
+    begin_maintenance_window = acquire_maintenance
+    enter_maintenance = acquire_maintenance
+
+    @property
+    def maintenance_active(self) -> bool:
+        """Whether a maintenance window is currently held."""
+        window = self._maintenance_window
+        return window is not None and window.active
+
+    @property
+    def in_maintenance(self) -> bool:
+        """Alias for :attr:`maintenance_active`."""
+        return self.maintenance_active
+
+    @property
+    def current_maintenance_window(self) -> Optional[MaintenanceWindow]:
+        """The currently granted window, or ``None``."""
+        return self._maintenance_window
+
+    @property
+    def maintenance_waiters(self) -> list[MaintenanceRequest]:
+        """Snapshot of the maintenance applications still waiting."""
+        return list(self._maintenance_waiters.values())
+
+    @property
+    def maintenance_waiter_count(self) -> int:
+        """Number of maintenance applications waiting for a grant."""
+        return len(self._maintenance_waiters)
+
+    @property
+    def maintenance_pending(self) -> int:
+        """Alias for :attr:`maintenance_waiter_count`."""
+        return self.maintenance_waiter_count
+
+    @property
+    def maintenance_pending_count(self) -> int:
+        """Alias for :attr:`maintenance_waiter_count`."""
+        return self.maintenance_waiter_count
+
+    @property
+    def pending_maintenance_waiters(self) -> int:
+        """Alias for :attr:`maintenance_waiter_count`."""
+        return self.maintenance_waiter_count
+
+    @property
+    def last_maintenance_reason(self) -> Optional[str]:
+        """Reason for the most recent denied or failed application."""
+        return self._maintenance_last_reason
+
+    @property
+    def maintenance_reason(self) -> Optional[str]:
+        """Alias for :attr:`last_maintenance_reason`."""
+        return self._maintenance_last_reason
+
+    @property
+    def last_maintenance_error(self) -> Optional[MaintenanceError]:
+        """The exception raised by the most recent failed application."""
+        return self._maintenance_last_error
+
+    @property
+    def maintenance_history(self) -> tuple[MaintenanceRequest, ...]:
+        """Settled maintenance requests (granted, denied or cancelled)."""
+        return tuple(self._maintenance_history)
+
+    def maintenance_status(self) -> dict[str, Any]:
+        """Return an inspectable snapshot of maintenance-window state."""
+        return {
+            "active": self.maintenance_active,
+            "window": self.current_maintenance_window,
+            "waiter_count": self.maintenance_waiter_count,
+            "waiters": [request.snapshot() for request in self.maintenance_waiters],
+            "last_reason": self._maintenance_last_reason,
+        }
+
+    maintenance_info = maintenance_status
+
+    async def _maintenance_gate(self) -> None:
+        """Park non-owner statements while a maintenance window is held."""
+        while True:
+            window = self._maintenance_window
+            if window is None or window.is_owner():
+                return
+            event = window.released_event
+            if event is None:
+                return
+            await event.wait()
+
+    def _maint_probe_in_transaction(self) -> bool:
+        """Worker-thread probe of the underlying connection transaction state."""
+        connection = self._connection
+        if connection is None:
+            raise ValueError("Connection closed")
+        return bool(connection.in_transaction)
+
+    def _maint_barrier_in_transaction(self) -> bool:
+        """FIFO barrier; every earlier queued call has completed by now."""
+        return self._maint_probe_in_transaction()
+
+    def _maintenance_deadline_reason(self, request: MaintenanceRequest) -> str:
+        """Build the stable, inspectable reason for a missed deadline."""
+        if request.timeout is None:
+            return (
+                f"maintenance application {request.name!r} could not enter "
+                "the maintenance window: an already-started transaction is "
+                "still active and did not exit"
+            )
+        return (
+            f"maintenance application {request.name!r} was not granted within "
+            f"{request.timeout:g}s: an already-started transaction is still "
+            "active and did not fully exit before the deadline"
+        )
+
+    def _maint_detach_window(self, window: MaintenanceWindow) -> None:
+        """Remove a claim from the active slot and wake its gate waiters."""
+        if self._maintenance_window is window:
+            self._maintenance_window = None
+        window.wake_gate()
+
+    async def _maintenance_close(self) -> None:
+        """Settle maintenance state before closing the underlying connection."""
+        reason = "connection closed before the maintenance window was granted"
+        for request in list(self._maintenance_waiters.values()):
+            failure = MaintenanceError(reason, timeout=request.timeout)
+            if request.finished_at is None:
+                request.deny(reason)
+                self._maintenance_history.append(request)
+            self._maintenance_waiters.pop(request.id, None)
+            self._maintenance_last_reason = reason
+            self._maintenance_last_error = failure
+
+        window = self._maintenance_window
+        if window is not None:
+            self._maintenance_window = None
+            window.detach_for_close()
 
     @contextmanager
     async def execute(

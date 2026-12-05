@@ -12,6 +12,21 @@ Connection
 .. autoclass:: Connection
     :special-members: __aenter__, __aexit__, __await__
 
+Maintenance windows
+-------------------
+
+.. autoclass:: aiosqlite.maintenance.MaintenanceWindow
+    :members:
+
+.. autoclass:: aiosqlite.maintenance.MaintenanceRequest
+    :members:
+
+.. autoexception:: aiosqlite.maintenance.MaintenanceError
+    :members:
+
+.. autoexception:: aiosqlite.maintenance.MaintenanceTimeout
+    :members:
+
 Cursors
 -------
 
@@ -48,4 +63,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-
