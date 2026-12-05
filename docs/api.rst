@@ -18,6 +18,19 @@ Cursors
 .. autoclass:: aiosqlite.cursor.Cursor
     :special-members: __aiter__, __anext__, __aenter__, __aexit__
 
+Versioned Collations
+--------------------
+
+.. automethod:: Connection.create_collation
+
+.. automethod:: Connection.register_collation
+
+.. automethod:: Connection.collation
+
+.. automodule:: aiosqlite.collation
+    :members:
+    :show-inheritance:
+
 Errors
 ------
 
@@ -48,4 +61,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

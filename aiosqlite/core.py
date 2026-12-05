@@ -9,6 +9,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncIterator, Generator, Iterable
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
@@ -16,6 +17,21 @@ from threading import Thread
 from typing import Any, Callable, Literal, Optional, Union
 from warnings import warn
 
+from .collation import (
+    CollationChange,
+    CollationError,
+    CollationHandle,
+    CollationInstallError,
+    CollationRegistry,
+    CollationVersion,
+    CollationVersionConflict,
+    IndexReport,
+    IndexSpec,
+    IndexSpecLike,
+    install_collation_sync,
+    normalize_index_specs,
+    verify_indexes_sync,
+)
 from .context import contextmanager
 from .cursor import Cursor
 
@@ -81,12 +97,18 @@ class Connection:
         connector: Callable[[], sqlite3.Connection],
         iter_chunk_size: int,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        collation_registry: Optional[CollationRegistry] = None,
     ) -> None:
         self._running = True
         self._connection: Optional[sqlite3.Connection] = None
         self._connector = connector
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
+        self._collation_registry: CollationRegistry = (
+            collation_registry or CollationRegistry()
+        )
+        # Concrete SQLite collation name -> immutable version pinned here.
+        self._collation_pins: dict[str, CollationVersion] = {}
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
 
         if loop is not None:
@@ -281,6 +303,176 @@ class Connection:
             deterministic=deterministic,
         )
 
+    async def create_collation(
+        self,
+        name: str,
+        callback: Optional[Callable[[str, str], int]],
+    ) -> None:
+        """
+        Create or replace a collation sequence on this connection.
+
+        Async wrapper around sqlite3.Connection.create_collation; the call runs
+        on the connection's worker thread. Pass None as callback to remove a
+        collation.
+
+        This is the low-level primitive: like sqlite3 itself, registering the
+        same name again replaces the callback. For versioned registration that
+        pins an immutable rule per connection, validates candidates and tracks
+        indexes, use register_collation.
+        """
+        await self._execute(self._conn.create_collation, name, callback)
+
+    async def register_collation(
+        self,
+        name: Union[str, CollationVersion],
+        compare: Optional[Callable[[str, str], int]] = None,
+        version: Optional[str] = None,
+        *,
+        registry: Optional[CollationRegistry] = None,
+        collation_name: Optional[str] = None,
+        indexes: Optional[Iterable[Union[str, IndexSpecLike]]] = None,
+        verify: bool = True,
+        rebuild: Union[bool, Iterable[str]] = False,
+        rebuild_indexes: Optional[Iterable[Union[str, IndexSpecLike]]] = None,
+        description: str = "",
+        changes: Iterable[CollationChange] = (),
+    ) -> CollationHandle:
+        """
+        Register and pin a versioned collation on this connection.
+
+        The collation rule is an immutable CollationVersion from a
+        CollationRegistry. This connection installs that exact version under
+        the SQLite collation name (defaults to the logical name) and never
+        overwrites a name it has already pinned to another version: a second
+        version on the same logical name raises CollationVersionConflict
+        instead of replacing the callback used by active reads. To serve a
+        new rule alongside the old one, open a new connection or pass a
+        distinct collation_name.
+
+        Candidate rules are probed before the pin is recorded. If installation
+        or probing fails, the candidate registration is rolled back and the
+        previously installed collations keep working; CollationInstallError is
+        raised with the original error chained.
+
+        Declared indexes (index names, IndexSpec objects or
+        (index, table) sequences) are verified against the pinned version and
+        reported on the returned CollationHandle. Pass rebuild=True to REINDEX
+        every declared index after verification, or an iterable of index names
+        to rebuild only those. The rebuild_indexes keyword is a shorthand for
+        declaring indexes and immediately rebuilding exactly those.
+        """
+        effective_registry = registry or self._collation_registry
+
+        if isinstance(name, CollationVersion):
+            spec = name
+            if compare is not None and compare is not spec.compare:
+                raise CollationError(
+                    "a CollationVersion was passed together with a different comparator"
+                )
+        elif compare is not None:
+            spec = effective_registry.register(
+                name,
+                version or "default",
+                compare,
+                description=description,
+                changes=tuple(changes),
+            )
+        else:
+            spec = effective_registry.get(name, version)
+
+        sqlite_name = collation_name or spec.name
+        declared_specs = normalize_index_specs(indexes)
+        rebuild_specs = (
+            normalize_index_specs(rebuild_indexes)
+            if rebuild_indexes is not None
+            else []
+        )
+        specs: list[IndexSpec] = []
+        seen_indexes: set[str] = set()
+        for candidate in [*declared_specs, *rebuild_specs]:
+            if candidate.index not in seen_indexes:
+                seen_indexes.add(candidate.index)
+                specs.append(candidate)
+
+        pinned = self._collation_pins.get(sqlite_name)
+        if pinned is not None:
+            if pinned.key == spec.key:
+                handle = CollationHandle(
+                    connection=self,
+                    registry=effective_registry,
+                    version=pinned,
+                    name=pinned.name,
+                    collation_name=sqlite_name,
+                    indexes=specs,
+                )
+                if verify:
+                    await handle.verify()
+                return handle
+
+            raise CollationVersionConflict(
+                f"collation {sqlite_name!r} on this connection is already pinned to "
+                f"{pinned.name}@{pinned.version}; refusing to overwrite it in place "
+                f"with {spec.name}@{spec.version}. Open a new connection for the other "
+                "version, or pass a distinct collation_name to install it alongside."
+            )
+
+        try:
+            await self._execute(
+                install_collation_sync, self._conn, sqlite_name, spec, specs
+            )
+        except CollationInstallError:
+            raise
+        except Exception as exc:
+            raise CollationInstallError(
+                f"failed to install collation {sqlite_name!r}@{spec.version}: {exc}"
+            ) from exc
+
+        self._collation_pins[sqlite_name] = spec
+
+        reports: list[IndexReport] = []
+        if verify:
+            reports = await self._execute(
+                verify_indexes_sync, self._conn, spec, sqlite_name, specs
+            )
+
+        handle = CollationHandle(
+            connection=self,
+            registry=effective_registry,
+            version=spec,
+            name=spec.name,
+            collation_name=sqlite_name,
+            indexes=specs,
+            reports=reports,
+        )
+
+        if rebuild:
+            if rebuild is True:
+                await handle.rebuild()
+            else:
+                await handle.rebuild(normalize_index_specs(rebuild))
+
+        if rebuild_specs:
+            await handle.rebuild(rebuild_specs)
+            handle.reports = await handle.verify(specs)
+
+        return handle
+
+    # Alternate vocabulary for callers that prefer add/install naming.
+    add_collation = register_collation
+    install_collation = register_collation
+
+    @asynccontextmanager
+    async def collation(
+        self,
+        name: Union[str, CollationVersion],
+        compare: Optional[Callable[[str, str], int]] = None,
+        version: Optional[str] = None,
+        **kwargs: Any,
+    ) -> AsyncIterator[CollationHandle]:
+        """Register a versioned collation and yield its CollationHandle."""
+        handle = await self.register_collation(name, compare, version, **kwargs)
+        yield handle
+
     @property
     def in_transaction(self) -> bool:
         return self._conn.in_transaction
@@ -445,6 +637,7 @@ def connect(
     *,
     iter_chunk_size=64,
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    collation_registry: Optional[CollationRegistry] = None,
     **kwargs: Any,
 ) -> Connection:
     """Create and return a connection proxy to the sqlite database."""
@@ -465,4 +658,4 @@ def connect(
 
         return sqlite3.connect(loc, **kwargs)
 
-    return Connection(connector, iter_chunk_size)
+    return Connection(connector, iter_chunk_size, collation_registry=collation_registry)

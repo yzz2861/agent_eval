@@ -21,6 +21,26 @@ from sqlite3 import (  # pylint: disable=redefined-builtin
 
 __author__ = "Amethyst Reese"
 from .__version__ import __version__
+from .collation import (
+    CollationChange,
+    CollationDiff,
+    CollationError,
+    CollationHandle,
+    CollationInstallError,
+    CollationManager,
+    CollationRegistry,
+    CollationRule,
+    CollationVersion,
+    CollationVersionConflict,
+    IndexIssue,
+    IndexReport,
+    IndexSpec,
+    default_registry,
+    diff_versions,
+    normalize_index_specs,
+    register_collation,
+    VersionedCollation,
+)
 from .core import connect, Connection, Cursor
 
 __all__ = [
@@ -41,4 +61,22 @@ __all__ = [
     "ProgrammingError",
     "OperationalError",
     "NotSupportedError",
+    "CollationRegistry",
+    "CollationVersion",
+    "CollationRule",
+    "CollationChange",
+    "CollationDiff",
+    "CollationHandle",
+    "CollationManager",
+    "CollationError",
+    "CollationVersionConflict",
+    "CollationInstallError",
+    "VersionedCollation",
+    "IndexSpec",
+    "IndexIssue",
+    "IndexReport",
+    "default_registry",
+    "diff_versions",
+    "normalize_index_specs",
+    "register_collation",
 ]
