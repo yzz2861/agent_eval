@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
     from .ddl.base import _ServerDefaultArgument
     from .operations.base import BatchOperations
+    from .operations.enum import EnumNarrowingContract
     from .operations.ops import AddColumnOp
     from .operations.ops import AddConstraintOp
     from .operations.ops import AlterColumnOp
@@ -51,6 +52,13 @@ _T = TypeVar("_T")
 _C = TypeVar("_C", bound=Callable[..., Any])
 
 ### end imports ###
+
+def narrow_enum(
+    contract: EnumNarrowingContract,
+    *,
+    table: Table | None = None,
+    legacy_acknowledged: bool = False,
+) -> None: ...
 
 def add_column(
     table_name: str,
@@ -1261,6 +1269,13 @@ def get_context() -> MigrationContext:
     currently in use.
 
     """
+
+def widen_enum(
+    contract: EnumNarrowingContract,
+    *,
+    table: Table | None = None,
+    legacy_acknowledged: bool = False,
+) -> None: ...
 
 def implementation_for(
     op_cls: Any, replace: bool = False
