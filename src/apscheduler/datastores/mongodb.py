@@ -18,7 +18,7 @@ import pymongo
 from attrs.validators import instance_of
 from bson import CodecOptions, UuidRepresentation
 from bson.codec_options import TypeEncoder, TypeRegistry
-from pymongo import ASCENDING, DeleteOne, UpdateOne
+from pymongo import ASCENDING, DeleteOne, ReturnDocument, UpdateOne
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.mongo_client import AsyncMongoClient
@@ -91,6 +91,16 @@ def unmarshal_timestamps(document: dict[str, Any]) -> None:
             tzinfo = timezone(offset)
             time_micro = document[key[:-10]]
             document[key[:-10]] = datetime.fromtimestamp(time_micro, tzinfo)
+
+
+def _consumer_identity(consumer: object) -> str | None:
+    if consumer is None:
+        return None
+    if isinstance(consumer, str):
+        return consumer
+
+    identity = getattr(consumer, "identity", None)
+    return identity if isinstance(identity, str) else str(consumer)
 
 
 @attrs.define(eq=False, repr=False)
@@ -752,17 +762,199 @@ class MongoDBDataStore(BaseExternalDataStore):
                     # Notify other schedulers
                     await self._event_broker.publish(event)
 
-    async def get_job_result(self, job_id: UUID) -> JobResult | None:
-        async for attempt in self._retry():
-            with attempt:
-                document = await self._jobs_results.find_one_and_delete({"_id": job_id})
+    @staticmethod
+    def _result_claim_filter(scheduler_id: str | None, now: datetime) -> dict[str, Any]:
+        claimed_until = int(now.timestamp() * 1000_000)
+        conditions: list[dict[str, Any]] = [{"claimed_by": None}]
+        if scheduler_id is not None:
+            conditions.append({"claimed_by": scheduler_id})
+        conditions.append({"claimed_until": {"$lte": claimed_until}})
+        return {"$or": conditions}
 
-        if document:
-            document["job_id"] = document.pop("_id")
-            unmarshal_timestamps(document)
-            return JobResult.unmarshal(self.serializer, document)
-        else:
+    def _result_to_job_result(
+        self, document: Mapping[str, Any] | None
+    ) -> JobResult | None:
+        if not document:
             return None
+
+        data = dict(document)
+        data["job_id"] = data.pop("_id")
+        unmarshal_timestamps(data)
+        return JobResult.unmarshal(self.serializer, data)
+
+    async def get_job_result(
+        self,
+        job_id: UUID,
+        *,
+        scheduler_id: str | None = None,
+        transfer_to: str | None = None,
+    ) -> JobResult | None:
+        now = datetime.now(UTC)
+        if transfer_to is not None:
+            claim_filter = self._result_claim_filter(scheduler_id, now)
+            document = await self._jobs_results.find_one({"_id": job_id})
+            if not document:
+                return None
+
+            claimed_until = document.get("expires_at")
+            update_doc: dict[str, Any] = {"claimed_by": transfer_to}
+            if claimed_until is not None:
+                update_doc["claimed_until"] = claimed_until
+                update_doc["claimed_until_utcoffset"] = document.get(
+                    "expires_at_utcoffset"
+                )
+
+            document = await self._jobs_results.find_one_and_update(
+                {"_id": job_id, **claim_filter},
+                {"$set": update_doc},
+                return_document=ReturnDocument.AFTER,
+            )
+            return self._result_to_job_result(document)
+
+        if scheduler_id is not None:
+            claim_filter = self._result_claim_filter(scheduler_id, now)
+            document = await self._jobs_results.find_one_and_delete(
+                {"_id": job_id, **claim_filter}
+            )
+        else:
+            document = await self._jobs_results.find_one_and_delete({"_id": job_id})
+
+        return self._result_to_job_result(document)
+
+    async def claim_job_result(
+        self, job_id: UUID, scheduler_id: str, lease_duration: timedelta
+    ) -> JobResult | None:
+        now = datetime.now(UTC)
+        claim_filter = self._result_claim_filter(scheduler_id, now)
+        claimed_until = now + lease_duration
+        timestamp = marshal_timestamp(claimed_until, "claimed_until")
+        document = await self._jobs_results.find_one_and_update(
+            {"_id": job_id, **claim_filter},
+            {
+                "$set": {
+                    "claimed_by": scheduler_id,
+                    **timestamp,
+                }
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._result_to_job_result(document)
+
+    async def transfer_job_result(
+        self,
+        job_id: UUID | JobResult,
+        scheduler_id: str | None = None,
+        recipient_id: str | None = None,
+        *,
+        source_scheduler_id: str | None = None,
+        lease_duration: timedelta | float | None = None,
+        to_scheduler_id: str | None = None,
+        transfer_to: str | None = None,
+        recipient: object | None = None,
+        to: object | None = None,
+        target: object | None = None,
+        target_scheduler_id: str | None = None,
+    ) -> JobResult | None:
+        if isinstance(job_id, JobResult):
+            result = job_id
+            if result.expires_at <= datetime.now(UTC):
+                return None
+
+            document = result.marshal(self.serializer)
+            document["_id"] = document.pop("job_id")
+            marshal_document(document)
+            await self._jobs_results.update_one(
+                {"_id": result.job_id},
+                {"$setOnInsert": document},
+                upsert=True,
+            )
+            job_id = result.job_id
+
+        new_recipient = next(
+            (
+                value
+                for value in (
+                    recipient_id,
+                    to_scheduler_id,
+                    transfer_to,
+                    recipient,
+                    to,
+                    target,
+                    target_scheduler_id,
+                )
+                if value is not None
+            ),
+            None,
+        )
+
+        source = source_scheduler_id
+        if new_recipient is None:
+            new_recipient = scheduler_id
+        else:
+            source = source or scheduler_id
+
+        if new_recipient is None:
+            return None
+
+        recipient_name = _consumer_identity(new_recipient)
+        source_name = _consumer_identity(source)
+        if recipient_name is None:
+            return None
+
+        now = datetime.now(UTC)
+        claim_filter = self._result_claim_filter(source_name, now)
+        document = await self._jobs_results.find_one({"_id": job_id})
+        if not document:
+            return None
+
+        if lease_duration is None:
+            update_doc: dict[str, Any] = {"claimed_by": recipient_name}
+            if document.get("expires_at") is not None:
+                update_doc["claimed_until"] = document["expires_at"]
+                update_doc["claimed_until_utcoffset"] = document.get(
+                    "expires_at_utcoffset"
+                )
+        else:
+            timestamp = marshal_timestamp(
+                now + timedelta(seconds=float(lease_duration)),
+                "claimed_until",
+            )
+            update_doc = {"claimed_by": recipient_name, **timestamp}
+
+        document = await self._jobs_results.find_one_and_update(
+            {"_id": job_id, **claim_filter},
+            {"$set": update_doc},
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._result_to_job_result(document)
+
+    async def confirm_job_result(
+        self, job_id: UUID, scheduler_id: str
+    ) -> JobResult | None:
+        now = datetime.now(UTC)
+        claim_filter = self._result_claim_filter(scheduler_id, now)
+        document = await self._jobs_results.find_one_and_delete(
+            {"_id": job_id, **claim_filter}
+        )
+        return self._result_to_job_result(document)
+
+    async def acknowledge_job_result(
+        self, job_id: UUID, scheduler_id: str
+    ) -> JobResult | None:
+        return await self.confirm_job_result(job_id, scheduler_id)
+
+    async def release_job_result(self, job_id: UUID, scheduler_id: str) -> bool:
+        result = await self._jobs_results.update_one(
+            {"_id": job_id, "claimed_by": scheduler_id},
+            {"$set": {"claimed_by": None, "claimed_until": None}},
+        )
+        return bool(result.modified_count)
+
+    async def release_job_result_claims(self, scheduler_id: str) -> None:
+        await self._jobs_results.update_many(
+            {"claimed_by": scheduler_id},
+            {"$set": {"claimed_by": None, "claimed_until": None}},
+        )
 
     async def extend_acquired_schedule_leases(
         self, scheduler_id: str, schedule_ids: set[str], duration: timedelta
@@ -834,6 +1026,11 @@ class MongoDBDataStore(BaseExternalDataStore):
                 async with self._client.start_session() as session:
                     # Purge expired job results
                     now = datetime.now(UTC)
+                    await self._jobs_results.update_many(
+                        {"claimed_until": {"$lte": int(now.timestamp() * 1000_000)}},
+                        {"$set": {"claimed_by": None, "claimed_until": None}},
+                        session=session,
+                    )
                     await self._jobs_results.delete_many(
                         {"expires_at": {"$lte": now.timestamp()}}, session=session
                     )

@@ -337,14 +337,103 @@ class DataStore(metaclass=ABCMeta):
         """
 
     @abstractmethod
-    async def get_job_result(self, job_id: UUID) -> JobResult | None:
+    async def get_job_result(
+        self,
+        job_id: UUID,
+        *,
+        scheduler_id: str | None = None,
+        transfer_to: str | None = None,
+    ) -> JobResult | None:
         """
         Retrieve the result of a job.
 
-        The result is removed from the store after retrieval.
+        By default, the result is removed from the store after retrieval.
+
+        If ``transfer_to`` is given, the result is instead handed off to that
+        scheduler/consumer and kept in the store until it is confirmed, expires, or
+        its claim lease expires. Only one consumer may hold custody of the result at
+        a time.
 
         :param job_id: the identifier of the job
+        :param scheduler_id: identifier of the scheduler/consumer requesting the result.
+            When given, a result that is currently held by another consumer is not
+            returned.
+        :param transfer_to: identifier of the scheduler/consumer to which the result
+            should be transferred instead of removing it
         :return: the result, or ``None`` if the result was not found
+        """
+
+    @abstractmethod
+    async def claim_job_result(
+        self, job_id: UUID, scheduler_id: str, lease_duration: timedelta
+    ) -> JobResult | None:
+        """
+        Claim a completed job result without consuming it.
+
+        A result can be claimed if it is unclaimed or if its previous claim has expired.
+        A consumer may always re-claim a result it already holds. The claim is released
+        either explicitly, by confirming the result, or automatically when the lease
+        expires.
+
+        :param job_id: the identifier of the job
+        :param scheduler_id: identifier of the scheduler/consumer claiming the result
+        :param lease_duration: how long the claim remains valid
+        :return: the claimed result, or ``None`` if it was missing or held by another
+            consumer
+        """
+
+    @abstractmethod
+    async def transfer_job_result(
+        self,
+        job_id: UUID | JobResult,
+        scheduler_id: str,
+        recipient_id: str,
+        *,
+        lease_duration: timedelta | None = None,
+    ) -> JobResult | None:
+        """
+        Transfer custody of a completed job result to another consumer.
+
+        The result is not removed from the store. After a successful transfer, only
+        ``recipient_id`` can retrieve or confirm the result until its claim expires
+        or the result itself expires. The transfer is atomic: if two consumers try to
+        transfer the same result at the same time, only one can succeed.
+
+        :param job_id: the identifier of the job
+        :param scheduler_id: identifier of the consumer currently requesting the
+            transfer (the current holder, or any consumer if the result is unclaimed)
+        :param recipient_id: identifier of the consumer that should receive custody
+        :param lease_duration: how long the transferred claim remains valid (defaults to
+            the lifetime of the result)
+        :return: the transferred result, or ``None`` if the transfer was not possible
+        """
+
+    @abstractmethod
+    async def confirm_job_result(
+        self, job_id: UUID, scheduler_id: str
+    ) -> JobResult | None:
+        """
+        Confirm receipt and remove a completed job result from the store.
+
+        Only the consumer currently holding custody of the result may confirm it. The
+        removal is atomic, so a result can be confirmed at most once.
+
+        :param job_id: the identifier of the job
+        :param scheduler_id: identifier of the scheduler/consumer confirming the result
+        :return: the confirmed result, or ``None`` if it was missing or held by another
+            consumer
+        """
+
+    @abstractmethod
+    async def release_job_result_claims(self, scheduler_id: str) -> None:
+        """
+        Release all job result claims held by the given scheduler/consumer.
+
+        This is called when a scheduler shuts down so that results it has not yet
+        confirmed can be picked up by another consumer.
+
+        :param scheduler_id: identifier of the scheduler/consumer whose claims should be
+            released
         """
 
     @abstractmethod

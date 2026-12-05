@@ -521,6 +521,17 @@ you need to pass an appropriate ``result_expiration_time`` parameter to
 :meth:`~Scheduler.get_job_result` with the job ID you got from
 :meth:`~Scheduler.add_job` to retrieve the result.
 
+By default, retrieving a job result removes it from the data store. If the consumer
+needs to hand the result over to another consumer (for example, a deployment publisher
+forwarding a conversion result to a reporting service), use
+:meth:`~Scheduler.get_job_result` with the ``transfer_to`` argument, or call
+:meth:`~Scheduler.transfer_job_result` explicitly. The result then remains available to
+the designated recipient until it is confirmed with
+:meth:`~Scheduler.confirm_job_result`, its claim lease expires, or the result's
+``result_expiration_time`` is exceeded and the data store cleans it up. A result can
+only be claimed by one consumer at a time, so concurrent hand-offs cannot deliver the
+same one-shot result twice.
+
 Context variables
 =================
 

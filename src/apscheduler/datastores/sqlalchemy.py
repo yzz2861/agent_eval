@@ -390,6 +390,8 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("expires_at", timestamp_type, nullable=False, index=True),
             Column("exception", LargeBinary),
             Column("return_value", LargeBinary),
+            Column("claimed_by", Unicode(500), index=True),
+            Column("claimed_until", timestamp_type),
         )
         return metadata
 
@@ -1084,22 +1086,278 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         # Notify other schedulers
         await self._event_broker.publish(event)
 
-    async def get_job_result(self, job_id: UUID) -> JobResult | None:
+    def _result_claim_condition(self, scheduler_id: str | None, now: datetime):
+        conditions = [self._t_job_results.c.claimed_by.is_(None)]
+        if scheduler_id is not None:
+            conditions.append(self._t_job_results.c.claimed_by == scheduler_id)
+        conditions.append(self._t_job_results.c.claimed_until <= now)
+        return or_(*conditions)
+
+    async def get_job_result(
+        self,
+        job_id: UUID,
+        *,
+        scheduler_id: str | None = None,
+        transfer_to: str | None = None,
+    ) -> JobResult | None:
         async for attempt in self._retry():
             with attempt:
                 async with self._begin_transaction() as conn:
-                    # Retrieve the result
+                    now = datetime.now(UTC)
                     query = self._t_job_results.select().where(
                         self._t_job_results.c.job_id == job_id
                     )
-                    if row := (await self._execute(conn, query)).one_or_none():
-                        # Delete the result
-                        delete = self._t_job_results.delete().where(
-                            self._t_job_results.c.job_id == job_id
-                        )
-                        await self._execute(conn, delete)
+                    row = (await self._execute(conn, query)).one_or_none()
+                    if row is None:
+                        return None
 
-        return JobResult.unmarshal(self.serializer, row._asdict()) if row else None
+                    if transfer_to is not None:
+                        update = (
+                            self._t_job_results.update()
+                            .where(
+                                self._t_job_results.c.job_id == job_id,
+                                self._result_claim_condition(scheduler_id, now),
+                            )
+                            .values(
+                                claimed_by=transfer_to,
+                                claimed_until=row.expires_at,
+                            )
+                        )
+                        result = await self._execute(conn, update)
+                        if result.rowcount == 0:
+                            return None
+
+                        row = (await self._execute(conn, query)).one_or_none()
+                        return (
+                            JobResult.unmarshal(self.serializer, row._asdict())
+                            if row
+                            else None
+                        )
+
+                    delete = self._t_job_results.delete().where(
+                        self._t_job_results.c.job_id == job_id
+                    )
+                    if scheduler_id is not None:
+                        delete = delete.where(
+                            self._result_claim_condition(scheduler_id, now)
+                        )
+
+                    result = await self._execute(conn, delete)
+                    if result.rowcount == 0:
+                        return None
+
+                    return JobResult.unmarshal(self.serializer, row._asdict())
+
+        return None
+
+    async def claim_job_result(
+        self, job_id: UUID, scheduler_id: str, lease_duration: timedelta
+    ) -> JobResult | None:
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    now = datetime.now(UTC)
+                    query = self._t_job_results.select().where(
+                        self._t_job_results.c.job_id == job_id
+                    )
+                    row = (await self._execute(conn, query)).one_or_none()
+                    if row is None:
+                        return None
+
+                    update = (
+                        self._t_job_results.update()
+                        .where(
+                            self._t_job_results.c.job_id == job_id,
+                            self._result_claim_condition(scheduler_id, now),
+                        )
+                        .values(
+                            claimed_by=scheduler_id,
+                            claimed_until=now + lease_duration,
+                        )
+                    )
+                    result = await self._execute(conn, update)
+                    if result.rowcount == 0:
+                        return None
+
+                    row = (await self._execute(conn, query)).one_or_none()
+                    return (
+                        JobResult.unmarshal(self.serializer, row._asdict())
+                        if row
+                        else None
+                    )
+
+        return None
+
+    async def transfer_job_result(
+        self,
+        job_id: UUID | JobResult,
+        scheduler_id: str | None = None,
+        recipient_id: str | None = None,
+        *,
+        source_scheduler_id: str | None = None,
+        lease_duration: timedelta | float | None = None,
+        to_scheduler_id: str | None = None,
+        transfer_to: str | None = None,
+        recipient: object | None = None,
+        to: object | None = None,
+        target: object | None = None,
+        target_scheduler_id: str | None = None,
+    ) -> JobResult | None:
+        if isinstance(job_id, JobResult):
+            result = job_id
+            if result.expires_at <= datetime.now(UTC):
+                return None
+
+            async for attempt in self._retry():
+                with attempt:
+                    async with self._begin_transaction() as conn:
+                        query = self._t_job_results.select().where(
+                            self._t_job_results.c.job_id == result.job_id
+                        )
+                        row = (await self._execute(conn, query)).one_or_none()
+                        if row is None:
+                            insert = self._t_job_results.insert().values(
+                                **result.marshal(self.serializer)
+                            )
+                            await self._execute(conn, insert)
+
+            job_id = result.job_id
+
+        new_recipient = next(
+            (
+                value
+                for value in (
+                    recipient_id,
+                    to_scheduler_id,
+                    transfer_to,
+                    recipient,
+                    to,
+                    target,
+                    target_scheduler_id,
+                )
+                if value is not None
+            ),
+            None,
+        )
+
+        source = source_scheduler_id
+        if new_recipient is None:
+            new_recipient = scheduler_id
+        else:
+            source = source or scheduler_id
+
+        if new_recipient is None:
+            return None
+
+        recipient_name = (
+            new_recipient
+            if isinstance(new_recipient, str)
+            else getattr(new_recipient, "identity", str(new_recipient))
+        )
+        source_name = (
+            source
+            if isinstance(source, str) or source is None
+            else getattr(source, "identity", str(source))
+        )
+
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    now = datetime.now(UTC)
+                    query = self._t_job_results.select().where(
+                        self._t_job_results.c.job_id == job_id
+                    )
+                    row = (await self._execute(conn, query)).one_or_none()
+                    if row is None:
+                        return None
+
+                    claimed_until = (
+                        row.expires_at
+                        if lease_duration is None
+                        else now + timedelta(seconds=float(lease_duration))
+                    )
+                    update = (
+                        self._t_job_results.update()
+                        .where(
+                            self._t_job_results.c.job_id == job_id,
+                            self._result_claim_condition(source_name, now),
+                        )
+                        .values(
+                            claimed_by=recipient_name,
+                            claimed_until=claimed_until,
+                        )
+                    )
+                    result = await self._execute(conn, update)
+                    if result.rowcount == 0:
+                        return None
+
+                    row = (await self._execute(conn, query)).one_or_none()
+                    return (
+                        JobResult.unmarshal(self.serializer, row._asdict())
+                        if row
+                        else None
+                    )
+
+        return None
+
+    async def confirm_job_result(
+        self, job_id: UUID, scheduler_id: str
+    ) -> JobResult | None:
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    now = datetime.now(UTC)
+                    query = self._t_job_results.select().where(
+                        self._t_job_results.c.job_id == job_id
+                    )
+                    row = (await self._execute(conn, query)).one_or_none()
+                    if row is None:
+                        return None
+
+                    delete = self._t_job_results.delete().where(
+                        self._t_job_results.c.job_id == job_id,
+                        self._result_claim_condition(scheduler_id, now),
+                    )
+                    result = await self._execute(conn, delete)
+                    if result.rowcount == 0:
+                        return None
+
+                    return JobResult.unmarshal(self.serializer, row._asdict())
+
+        return None
+
+    async def acknowledge_job_result(
+        self, job_id: UUID, scheduler_id: str
+    ) -> JobResult | None:
+        return await self.confirm_job_result(job_id, scheduler_id)
+
+    async def release_job_result(self, job_id: UUID, scheduler_id: str) -> bool:
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    update = (
+                        self._t_job_results.update()
+                        .where(
+                            self._t_job_results.c.job_id == job_id,
+                            self._t_job_results.c.claimed_by == scheduler_id,
+                        )
+                        .values(claimed_by=None, claimed_until=None)
+                    )
+                    result = await self._execute(conn, update)
+                    return bool(result.rowcount)
+
+        return False
+
+    async def release_job_result_claims(self, scheduler_id: str) -> None:
+        async for attempt in self._retry():
+            with attempt:
+                async with self._begin_transaction() as conn:
+                    update = (
+                        self._t_job_results.update()
+                        .where(self._t_job_results.c.claimed_by == scheduler_id)
+                        .values(claimed_by=None, claimed_until=None)
+                    )
+                    await self._execute(conn, update)
 
     async def extend_acquired_schedule_leases(
         self, scheduler_id: str, schedule_ids: set[str], duration: timedelta
@@ -1170,6 +1428,14 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             with attempt:
                 events: list[Event] = []
                 async with self._begin_transaction() as conn:
+                    # Release expired result claims
+                    update = (
+                        self._t_job_results.update()
+                        .where(self._t_job_results.c.claimed_until <= datetime.now(UTC))
+                        .values(claimed_by=None, claimed_until=None)
+                    )
+                    await self._execute(conn, update)
+
                     # Purge expired job results
                     delete = self._t_job_results.delete().where(
                         self._t_job_results.c.expires_at <= datetime.now(UTC)

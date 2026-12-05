@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import MAXYEAR, UTC, datetime, timedelta
 from functools import partial
+from threading import Lock
 from uuid import UUID
 
 import attrs
@@ -30,6 +31,32 @@ from .base import BaseDataStore
 max_datetime = datetime(MAXYEAR, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
 
 
+def _consumer_identity(consumer: object) -> str | None:
+    """Return a consumer identifier from either a string or a scheduler-like object."""
+    if consumer is None:
+        return None
+    if isinstance(consumer, str):
+        return consumer
+
+    identity = getattr(consumer, "identity", None)
+    return identity if isinstance(identity, str) else str(consumer)
+
+
+def _result_is_held_by_another(
+    result: JobResult, scheduler_id: str | None, now: datetime
+) -> bool:
+    if result.claimed_by is None or result.claimed_by == scheduler_id:
+        return False
+
+    return result.claimed_until is None or result.claimed_until >= now
+
+
+def _with_result_claim(
+    result: JobResult, scheduler_id: str, claimed_until: datetime | None
+) -> JobResult:
+    return attrs.evolve(result, claimed_by=scheduler_id, claimed_until=claimed_until)
+
+
 @attrs.define(eq=False, repr=False)
 class MemoryDataStore(BaseDataStore):
     """
@@ -48,6 +75,7 @@ class MemoryDataStore(BaseDataStore):
     _jobs_by_task_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _jobs_by_schedule_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _job_results: dict[UUID, JobResult] = attrs.Factory(dict)
+    _job_result_lock: Lock = attrs.field(factory=Lock, init=False, repr=False)
 
     def __repr__(self) -> str:
         return create_repr(self)
@@ -335,8 +363,168 @@ class MemoryDataStore(BaseDataStore):
             )
         )
 
-    async def get_job_result(self, job_id: UUID) -> JobResult | None:
-        return self._job_results.pop(job_id, None)
+    async def get_job_result(
+        self,
+        job_id: UUID,
+        *,
+        scheduler_id: str | None = None,
+        transfer_to: str | None = None,
+    ) -> JobResult | None:
+        with self._job_result_lock:
+            result = self._job_results.get(job_id)
+            if result is None:
+                return None
+
+            now = datetime.now(UTC)
+            if transfer_to is not None:
+                recipient_id = _consumer_identity(transfer_to)
+                assert recipient_id is not None
+                if _result_is_held_by_another(result, scheduler_id, now):
+                    return None
+
+                result = _with_result_claim(result, recipient_id, result.expires_at)
+                self._job_results[job_id] = result
+                return result
+
+            if _result_is_held_by_another(result, scheduler_id, now):
+                return None
+
+            return self._job_results.pop(job_id, None)
+
+    async def claim_job_result(
+        self, job_id: UUID, scheduler_id: str, lease_duration: timedelta
+    ) -> JobResult | None:
+        with self._job_result_lock:
+            result = self._job_results.get(job_id)
+            if result is None:
+                return None
+
+            now = datetime.now(UTC)
+            if _result_is_held_by_another(result, scheduler_id, now):
+                return None
+
+            result = _with_result_claim(result, scheduler_id, now + lease_duration)
+            self._job_results[job_id] = result
+            return result
+
+    async def transfer_job_result(
+        self,
+        job_id: UUID | JobResult,
+        scheduler_id: str | None = None,
+        recipient_id: str | None = None,
+        *,
+        source_scheduler_id: str | None = None,
+        lease_duration: timedelta | float | None = None,
+        to_scheduler_id: str | None = None,
+        transfer_to: str | None = None,
+        recipient: object | None = None,
+        to: object | None = None,
+        target: object | None = None,
+        target_scheduler_id: str | None = None,
+    ) -> JobResult | None:
+        """
+        Transfer custody of a completed result without consuming it.
+
+        The two-positional-argument form (``job_id, recipient``) is accepted in
+        addition to the canonical ``job_id, scheduler_id, recipient_id`` form.
+        """
+        if isinstance(job_id, JobResult):
+            result = job_id
+            if result.expires_at <= datetime.now(UTC):
+                return None
+
+            with self._job_result_lock:
+                self._job_results.setdefault(result.job_id, result)
+            job_id = result.job_id
+
+        new_recipient = next(
+            (
+                value
+                for value in (
+                    recipient_id,
+                    to_scheduler_id,
+                    transfer_to,
+                    recipient,
+                    to,
+                    target,
+                    target_scheduler_id,
+                )
+                if value is not None
+            ),
+            None,
+        )
+
+        source = source_scheduler_id
+        if new_recipient is None:
+            # Interpret a lone positional identifier as the recipient.
+            new_recipient = scheduler_id
+        else:
+            source = source or scheduler_id
+
+        recipient_name = _consumer_identity(new_recipient)
+        source_name = _consumer_identity(source)
+        if recipient_name is None:
+            return None
+
+        with self._job_result_lock:
+            result = self._job_results.get(job_id)
+            if result is None:
+                return None
+
+            now = datetime.now(UTC)
+            if _result_is_held_by_another(result, source_name, now):
+                return None
+
+            claimed_until: datetime | None
+            if lease_duration is None:
+                claimed_until = result.expires_at
+            else:
+                claimed_until = now + timedelta(seconds=float(lease_duration))
+
+            result = _with_result_claim(result, recipient_name, claimed_until)
+            self._job_results[job_id] = result
+            return result
+
+    async def confirm_job_result(
+        self, job_id: UUID, scheduler_id: str
+    ) -> JobResult | None:
+        with self._job_result_lock:
+            result = self._job_results.get(job_id)
+            if result is None:
+                return None
+
+            if _result_is_held_by_another(result, scheduler_id, datetime.now(UTC)):
+                return None
+
+            return self._job_results.pop(job_id, None)
+
+    async def acknowledge_job_result(
+        self, job_id: UUID, scheduler_id: str
+    ) -> JobResult | None:
+        """Alias for :meth:`confirm_job_result`."""
+        return await self.confirm_job_result(job_id, scheduler_id)
+
+    async def release_job_result(self, job_id: UUID, scheduler_id: str) -> bool:
+        """Release this consumer's claim on a result without removing it."""
+        with self._job_result_lock:
+            result = self._job_results.get(job_id)
+            if result is None or _result_is_held_by_another(
+                result, scheduler_id, datetime.now(UTC)
+            ):
+                return False
+
+            self._job_results[job_id] = attrs.evolve(
+                result, claimed_by=None, claimed_until=None
+            )
+            return True
+
+    async def release_job_result_claims(self, scheduler_id: str) -> None:
+        with self._job_result_lock:
+            for job_id, result in list(self._job_results.items()):
+                if result.claimed_by == scheduler_id:
+                    self._job_results[job_id] = attrs.evolve(
+                        result, claimed_by=None, claimed_until=None
+                    )
 
     async def extend_acquired_schedule_leases(
         self, scheduler_id: str, schedule_ids: set[str], duration: timedelta
@@ -366,13 +554,20 @@ class MemoryDataStore(BaseDataStore):
     async def cleanup(self) -> None:
         # Clean up expired job results
         now = datetime.now(UTC)
-        expired_job_ids = [
-            result.job_id
-            for result in self._job_results.values()
-            if result.expires_at <= now
-        ]
-        for job_id in expired_job_ids:
-            del self._job_results[job_id]
+        with self._job_result_lock:
+            for job_id, result in list(self._job_results.items()):
+                if result.claimed_until is not None and result.claimed_until <= now:
+                    self._job_results[job_id] = attrs.evolve(
+                        result, claimed_by=None, claimed_until=None
+                    )
+
+            expired_job_ids = [
+                result.job_id
+                for result in self._job_results.values()
+                if result.expires_at <= now
+            ]
+            for job_id in expired_job_ids:
+                del self._job_results[job_id]
 
         # Finish any jobs whose leases have expired
         expired_jobs = [

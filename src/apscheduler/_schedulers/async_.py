@@ -715,7 +715,11 @@ class AsyncScheduler:
         return await self.data_store.get_jobs()
 
     async def get_job_result(
-        self, job_id: UUID, *, wait: bool = True
+        self,
+        job_id: UUID,
+        *,
+        wait: bool = True,
+        transfer_to: object | None = None,
     ) -> JobResult | None:
         """
         Retrieve the result of a job.
@@ -723,6 +727,9 @@ class AsyncScheduler:
         :param job_id: the ID of the job
         :param wait: if ``True``, wait until the job has ended (one way or another),
             ``False`` to raise an exception if the result is not yet available
+        :param transfer_to: if given, hand the result off to this scheduler/consumer
+            instead of consuming it. The result remains in the data store until the
+            recipient confirms it or it expires.
         :returns: the job result, or ``None`` if the job finished but didn't record a
             result (``result_expiration_time`` was 0 or a similarly short time interval
             that did not allow for the result to be fetched before it was deleted)
@@ -734,13 +741,27 @@ class AsyncScheduler:
         self._check_initialized()
         wait_event = anyio.Event()
 
+        recipient_id: str | None = None
+        if transfer_to is not None:
+            if isinstance(transfer_to, str):
+                recipient_id = transfer_to
+            else:
+                recipient_id = getattr(transfer_to, "identity", None)
+
+            if not isinstance(recipient_id, str):
+                raise TypeError("transfer_to must be a scheduler or a scheduler ID")
+
         def listener(event: JobReleased) -> None:
             if event.job_id == job_id:
                 wait_event.set()
 
         with self.event_broker.subscribe(listener, {JobReleased}):
             job_exists = bool(await self.data_store.get_jobs([job_id]))
-            if result := await self.data_store.get_job_result(job_id):
+            if result := await self.data_store.get_job_result(
+                job_id,
+                scheduler_id=self.identity,
+                transfer_to=recipient_id,
+            ):
                 return result
 
             if job_exists and wait:
@@ -748,7 +769,145 @@ class AsyncScheduler:
             else:
                 raise JobLookupError(job_id)
 
-        return await self.data_store.get_job_result(job_id)
+        return await self.data_store.get_job_result(
+            job_id,
+            scheduler_id=self.identity,
+            transfer_to=recipient_id,
+        )
+
+    async def claim_job_result(
+        self, job_id: UUID, *, lease_duration: timedelta | float | None = None
+    ) -> JobResult | None:
+        """
+        Claim a completed job result without consuming it.
+
+        The result remains in the data store until it is confirmed, expires, or the
+        claim lease expires. This makes it possible to hand off a result safely when
+        the consumer may shut down before delivery has been confirmed.
+
+        :param job_id: the identifier of the job
+        :param lease_duration: how long the claim remains valid (defaults to the
+            scheduler's ``lease_duration``)
+        :return: the claimed result, or ``None`` if it was missing or held by another
+            consumer
+        """
+        self._check_initialized()
+        duration = (
+            self.lease_duration
+            if lease_duration is None
+            else as_timedelta(lease_duration)
+        )
+        return await self.data_store.claim_job_result(job_id, self.identity, duration)
+
+    async def transfer_job_result(
+        self,
+        job_id: UUID | JobResult,
+        recipient: object | None = None,
+        *,
+        to_scheduler_id: str | None = None,
+        transfer_to: object | None = None,
+        to: object | None = None,
+        target: object | None = None,
+        scheduler_id: str | None = None,
+        source_scheduler_id: str | None = None,
+        lease_duration: timedelta | float | None = None,
+    ) -> JobResult | None:
+        """
+        Explicitly transfer a completed job result to another scheduler/consumer.
+
+        The result is kept in the data store and becomes exclusively available to the
+        recipient until it is confirmed or expires. If the source scheduler exits
+        before the recipient confirms, the result can consequently still be retrieved
+        by the recipient.
+
+        :param job_id: the identifier of the job
+        :param recipient: the receiving scheduler or scheduler ID
+        :param to_scheduler_id: alternative way of specifying the recipient ID
+        :param transfer_to: alternative way of specifying the recipient
+        :param to: alternative way of specifying the recipient
+        :param target: alternative way of specifying the recipient
+        :param scheduler_id: alternative way of specifying the recipient ID
+        :param source_scheduler_id: identifier of the current holder (defaults to this
+            scheduler's identity)
+        :param lease_duration: how long the transferred claim remains valid (defaults
+            to the lifetime of the result)
+        :return: the transferred result, or ``None`` if the transfer was not possible
+        """
+        self._check_initialized()
+        recipient_obj = next(
+            (
+                value
+                for value in (
+                    recipient,
+                    to_scheduler_id,
+                    transfer_to,
+                    to,
+                    target,
+                    scheduler_id,
+                )
+                if value is not None
+            ),
+            None,
+        )
+        if recipient_obj is None:
+            return None
+
+        if isinstance(recipient_obj, str):
+            recipient_id = recipient_obj
+        else:
+            recipient_id = getattr(recipient_obj, "identity", None)
+
+        if not isinstance(recipient_id, str):
+            raise TypeError(
+                "the transfer recipient must be a scheduler or a scheduler ID"
+            )
+
+        duration = as_timedelta(lease_duration) if lease_duration is not None else None
+        return await self.data_store.transfer_job_result(
+            job_id,
+            source_scheduler_id or self.identity,
+            recipient_id,
+            lease_duration=duration,
+        )
+
+    async def handoff_job_result(
+        self,
+        job_id: UUID | JobResult,
+        recipient: object,
+        *,
+        lease_duration: timedelta | float | None = None,
+    ) -> JobResult | None:
+        """Alias for :meth:`transfer_job_result`."""
+        return await self.transfer_job_result(
+            job_id, recipient, lease_duration=lease_duration
+        )
+
+    async def confirm_job_result(self, job_id: UUID) -> JobResult | None:
+        """
+        Confirm receipt of a completed job result and remove it from the store.
+
+        Only the consumer currently holding the result may confirm it. Confirming is
+        atomic, so a result can be delivered to at most one consumer.
+
+        :param job_id: the identifier of the job
+        :return: the confirmed result, or ``None`` if it was missing or held by another
+            consumer
+        """
+        self._check_initialized()
+        return await self.data_store.confirm_job_result(job_id, self.identity)
+
+    async def acknowledge_job_result(self, job_id: UUID) -> JobResult | None:
+        """Alias for :meth:`confirm_job_result`."""
+        return await self.confirm_job_result(job_id)
+
+    async def release_job_result(self, job_id: UUID) -> bool:
+        """Release this scheduler's claim on a result without removing it."""
+        self._check_initialized()
+        release = getattr(self.data_store, "release_job_result", None)
+        if release is None:
+            return False
+
+        return bool(await release(job_id, self.identity))
 
     async def run_job(
         self,
@@ -820,6 +979,9 @@ class AsyncScheduler:
         For that, see :meth:`wait_until_stopped`.
 
         """
+        if self._services_initialized:
+            await self.data_store.release_job_result_claims(self.identity)
+
         if self._state is RunState.started and self._scheduler_cancel_scope:
             self._state = RunState.stopping
             self._scheduler_cancel_scope.cancel()

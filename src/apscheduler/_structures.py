@@ -372,6 +372,10 @@ class JobResult:
         exception being raised
     :var return_value: the return value from the task function (if the job ran to
         completion successfully)
+    :var str | None claimed_by: the unique identifier of the scheduler/consumer that
+        currently holds custody of the result, if any
+    :var ~datetime.datetime | None claimed_until: the time after which another consumer
+        is free to claim the result even if it is still marked as claimed
     """
 
     job_id: UUID
@@ -381,6 +385,20 @@ class JobResult:
     expires_at: datetime = attrs.field(converter=as_aware_datetime, repr=False)
     exception: BaseException | None = attrs.field(default=None, repr=False)
     return_value: Any = attrs.field(default=None, repr=False)
+    claimed_by: str | None = attrs.field(default=None, repr=False)
+    claimed_until: datetime | None = attrs.field(
+        converter=as_aware_datetime, default=None, repr=False
+    )
+
+    @property
+    def transferred_to(self) -> str | None:
+        """Alias for :attr:`claimed_by` describing the result's current recipient."""
+        return self.claimed_by
+
+    @property
+    def recipient(self) -> str | None:
+        """Alias for :attr:`claimed_by` describing the result's current recipient."""
+        return self.claimed_by
 
     @classmethod
     def from_job(

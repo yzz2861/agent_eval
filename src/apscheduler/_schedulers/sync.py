@@ -353,10 +353,92 @@ class Scheduler:
         portal = self._ensure_services_ready()
         return portal.call(self._async_scheduler.get_jobs)
 
-    def get_job_result(self, job_id: UUID, *, wait: bool = True) -> JobResult | None:
+    def get_job_result(
+        self,
+        job_id: UUID,
+        *,
+        wait: bool = True,
+        transfer_to: object | None = None,
+    ) -> JobResult | None:
         portal = self._ensure_services_ready()
         return portal.call(
-            partial(self._async_scheduler.get_job_result, job_id, wait=wait)
+            partial(
+                self._async_scheduler.get_job_result,
+                job_id,
+                wait=wait,
+                transfer_to=transfer_to,
+            )
+        )
+
+    def claim_job_result(
+        self, job_id: UUID, *, lease_duration: timedelta | float | None = None
+    ) -> JobResult | None:
+        """Claim a completed job result without consuming it."""
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(
+                self._async_scheduler.claim_job_result,
+                job_id,
+                lease_duration=lease_duration,
+            )
+        )
+
+    def transfer_job_result(
+        self,
+        job_id: UUID | JobResult,
+        recipient: object | None = None,
+        *,
+        to_scheduler_id: str | None = None,
+        transfer_to: object | None = None,
+        to: object | None = None,
+        target: object | None = None,
+        scheduler_id: str | None = None,
+        source_scheduler_id: str | None = None,
+        lease_duration: timedelta | float | None = None,
+    ) -> JobResult | None:
+        """Explicitly transfer a completed job result to another consumer."""
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(
+                self._async_scheduler.transfer_job_result,
+                job_id,
+                recipient,
+                to_scheduler_id=to_scheduler_id,
+                transfer_to=transfer_to,
+                to=to,
+                target=target,
+                scheduler_id=scheduler_id,
+                source_scheduler_id=source_scheduler_id,
+                lease_duration=lease_duration,
+            )
+        )
+
+    def handoff_job_result(
+        self,
+        job_id: UUID | JobResult,
+        recipient: object,
+        *,
+        lease_duration: timedelta | float | None = None,
+    ) -> JobResult | None:
+        """Alias for :meth:`transfer_job_result`."""
+        return self.transfer_job_result(
+            job_id, recipient, lease_duration=lease_duration
+        )
+
+    def confirm_job_result(self, job_id: UUID) -> JobResult | None:
+        """Confirm receipt of a result and remove it from the data store."""
+        portal = self._ensure_services_ready()
+        return portal.call(partial(self._async_scheduler.confirm_job_result, job_id))
+
+    def acknowledge_job_result(self, job_id: UUID) -> JobResult | None:
+        """Alias for :meth:`confirm_job_result`."""
+        return self.confirm_job_result(job_id)
+
+    def release_job_result(self, job_id: UUID) -> bool:
+        """Release this scheduler's claim on a result without removing it."""
+        portal = self._ensure_services_ready()
+        return bool(
+            portal.call(partial(self._async_scheduler.release_job_result, job_id))
         )
 
     def run_job(
