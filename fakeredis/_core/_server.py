@@ -163,6 +163,8 @@ class FakeServer:
         # Where each recent SCAN-family cursor resumes: (the iteration's sorted snapshot, the position in it), keyed by
         # (scan state, cursor). See `_scan`.
         self.scan_cursors: OrderedDict[tuple[Any, int], tuple[list[Any], int]] = OrderedDict()
+        # Optional test-only response-stage fixture installed by fakeredis.testing. Production code leaves it None.
+        self.stage_fixture: Any = None
 
     SCAN_CURSORS_LIMIT: ClassVar[int] = 1024
 

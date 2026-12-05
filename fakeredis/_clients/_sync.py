@@ -53,6 +53,7 @@ class FakeBaseConnection(FakeBaseConnectionMixin):
             db=self.db,
             lua_modules=self._lua_modules,
             client_info=self._client_info,
+            stage_fixture=self._stage_fixture,
         )
 
     def can_read(self, timeout: float | None = 0) -> bool:
@@ -76,13 +77,38 @@ class FakeBaseConnection(FakeBaseConnectionMixin):
                     self.disconnect()
                 raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
         else:
-            response = self._sock.responses.get()
+            response = self._read_response_from_queue()
 
         self._defer_health_check(self._health_check_clock())
         if isinstance(response, RaiseErrorTypes):
             raise response
         res = response if kwargs.get("disable_decoding", False) else self._decode(response)
         return res
+
+    def _read_response_from_queue(self) -> Any:
+        """Read one queued reply, waking when the fake socket is closed by a stage fixture."""
+        while True:
+            sock = self._sock
+            responses = sock.responses if sock is not None else None
+            if responses is None:
+                self.disconnect()
+                raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
+            try:
+                return responses.get_nowait()
+            except queue.Empty:
+                if not self._server.connected:
+                    try:
+                        return responses.get_nowait()
+                    except queue.Empty:
+                        self.disconnect()
+                        raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
+                selector = self._selector
+                if selector is None:
+                    selector = FakeSelector(sock)
+                    self._selector = selector
+                if selector is None or not selector.check_can_read(None):
+                    self.disconnect()
+                    raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
 
     def _get_from_local_cache(self, command: Sequence[str]) -> None:
         return None

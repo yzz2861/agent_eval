@@ -76,6 +76,7 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
             client_class=self._client_class,
             lua_modules=self._lua_modules,
             client_info=self._client_info,
+            stage_fixture=self._stage_fixture,
         )
         self._reader: FakeReader | None = FakeReader(self._sock)
         self._writer: FakeWriter | None = FakeWriter(self._sock)
@@ -98,7 +99,8 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
         if not self.is_connected:
             await self.connect()
         if timeout == 0:
-            return self._sock is not None and not self._sock.responses.empty()
+            responses = self._sock.responses if self._sock is not None else None
+            return responses is not None and not responses.empty()
         # asyncio.Queue has no "wait until non-empty without consuming" API, so wait on the socket's _response_available
         # event (set by put_response) rather than polling. timeout=None waits indefinitely.
         #
@@ -111,10 +113,14 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
         while True:
             if self._sock is None:
                 return False
-            if not self._sock.responses.empty():
+            responses = self._sock.responses
+            if responses is None:
+                return False
+            if not responses.empty():
                 return True
             self._sock._response_available.clear()
-            if not self._sock.responses.empty():  # mandatory recheck, see above
+            responses = self._sock.responses
+            if responses is not None and not responses.empty():  # mandatory recheck, see above
                 return True
             remaining = None if timeout is None else timeout - (loop.time() - start)
             if remaining is not None and remaining <= 0:
@@ -160,7 +166,15 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
                 raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
         timeout: float | None = kwargs.pop("timeout", None)
         can_read = await self.can_read(timeout)
-        return await self._reader.read(0) if can_read and self._reader else None
+        if not can_read:
+            if self._sock is None or self._sock.responses is None or not self._server.connected:
+                if kwargs.get("disconnect_on_error", True):
+                    await self.disconnect(nowait=True)
+                raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
+            return None
+        if self._reader is None:
+            return None
+        return await self._reader.read(0)
 
 
 class FakeAsyncRedisConnection(FakeBaseAsyncConnection, redis_async.Connection):

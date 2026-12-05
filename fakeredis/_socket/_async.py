@@ -37,6 +37,19 @@ class AsyncFakeSocket(FakeSocket):
             except RuntimeError:  # the loop is already closed
                 pass
 
+    def close(self) -> None:
+        super().close()
+        event = getattr(self, "_response_available", None)
+        if event is None:
+            return
+        if threading.get_ident() == self._loop_thread_ident:
+            event.set()
+        else:
+            try:
+                self._event_loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
     async def _async_blocking(
         self,
         timeout: float | None,

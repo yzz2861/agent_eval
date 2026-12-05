@@ -96,6 +96,7 @@ nav:
   - Guides:
       - Implementing support for a command: guides/implement-command.md
       - Write a new test case: guides/test-case.md
+      - Response-stage pipeline fixtures: guides/response-stage-fixture.md
   - About:
       - Release Notes: about/changelog.md
       - Contributing: about/contributing.md

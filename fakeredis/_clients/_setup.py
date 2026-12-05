@@ -146,6 +146,9 @@ def build_client_kwds(
             "client_class": client_class,
         }
         connection_kwargs.update({arg: kwds[arg] for arg in _CONNECTION_POOL_KWARGS if arg in kwds})
+        stage_fixture = kwargs.get("stage_fixture")
+        if stage_fixture is not None:
+            connection_kwargs["stage_fixture"] = stage_fixture
         kwds["connection_pool"] = connection_pool_class(**connection_kwargs)
     # Report fakeredis, not the client library, in CLIENT SETINFO / CLIENT INFO.
     if "lib_name" in kwds and "lib_version" in kwds and "driver_info" not in kwds:

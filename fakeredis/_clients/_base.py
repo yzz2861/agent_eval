@@ -27,6 +27,7 @@ class FakeBaseConnectionMixin:
         lua_modules: set[str] | None = None,
         writer: Any = None,
         connected: bool = True,
+        stage_fixture: Any = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -41,6 +42,7 @@ class FakeBaseConnectionMixin:
         self._client_class = client_class
         self._lua_modules = lua_modules
         self._writer = writer
+        self._stage_fixture = stage_fixture
         if self._server is None:
             if "path" in kwargs:
                 self.server_key = kwargs.pop("path")

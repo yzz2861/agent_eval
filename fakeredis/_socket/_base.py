@@ -61,6 +61,7 @@ class BaseFakeSocket(NotificationsMixin):
     ) -> None:
         # Copied: the connection passes in its own ClientInfo, which must not pick up this socket's id.
         info = dict(kwargs.pop("client_info", None) or {})
+        self._stage_fixture = kwargs.pop("stage_fixture", None)
         super().__init__(*args, **kwargs)
         self._server: FakeServer = server
         self._fileno = _get_next_file_no()
@@ -73,6 +74,12 @@ class BaseFakeSocket(NotificationsMixin):
         # Prevents parser from processing commands. Not used in this module, but set by aioredis module to prevent new
         # commands being processed while handling a blocking command.
         self._paused = False
+        # Test-only response-stage suspension state. The parser generator yields at an explicit boundary and is
+        # resumed by ResponseStageFixture.release() rather than by the normal _paused/resume() path.
+        self._stage_response_hold = False
+        self._stage_pending_response: Any = None
+        self._stage_response_record: Any = None
+        self._stage_suspend_pending = False
         # Set by CLIENT KILL. The owning client only notices when it next writes, matching a real server closing the
         # connection underneath it.
         self._killed = False
@@ -132,6 +139,52 @@ class BaseFakeSocket(NotificationsMixin):
         self._paused = False
         self._parser.send(b"")
 
+    def resume_stage(self) -> None:
+        """Resume a parser suspended at a test fixture stage boundary."""
+        self._parser.send(b"")
+
+    def _notify_stage_suspended(self) -> None:
+        gate = self._stage_gate()
+        if gate is not None:
+            gate.notify_stage_suspended(self)
+
+    def _stage_gate(self) -> Any:
+        return self._stage_fixture or getattr(self._server, "stage_fixture", None)
+
+    def _stage_before_command(self, command: str, arguments: list[bytes]) -> bool:
+        gate = self._stage_gate()
+        return bool(gate is not None and gate.before_command(self, command, arguments))
+
+    def _stage_before_response(self, command: str, result: Any) -> bool:
+        gate = self._stage_gate()
+        if gate is None:
+            return False
+        should_hold, record = gate.before_response(self, command, result)
+        self._stage_response_record = record
+        if should_hold:
+            self._stage_response_hold = True
+            self._stage_pending_response = result
+        return bool(should_hold)
+
+    def _stage_after_response_delivered(self) -> bool:
+        gate = self._stage_gate()
+        record = self._stage_response_record
+        if gate is None or record is None:
+            return False
+        return bool(gate.after_response_delivered(self, record))
+
+    def _deliver_stage_pending_response(self) -> None:
+        result = self._stage_pending_response
+        if result is None:
+            return
+        record = self._stage_response_record
+        self._stage_pending_response = None
+        self._stage_response_record = None
+        self.put_response(result)
+        gate = self._stage_gate()
+        if gate is not None and record is not None:
+            gate.after_response_delivered(self, record)
+
     def shutdown(self, _: Any) -> None:
         self._parser.close()
 
@@ -155,11 +208,13 @@ class BaseFakeSocket(NotificationsMixin):
     def close(self) -> None:
         # Mark ourselves for cleanup. This might be called from redis.Connection.__del__, which the garbage collection
         # could call at any time, and hence we can't safely take the server lock. We rely on list.append being atomic.
-        try:
-            self._server.sockets.remove(self)
-        except ValueError:  # already removed by CLIENT KILL
-            pass
-        self._server.closed_sockets.append(weakref.ref(self))
+        server = self._server
+        if server is not None:
+            try:
+                server.sockets.remove(self)
+            except ValueError:  # already removed by CLIENT KILL or a previous close
+                pass
+            server.closed_sockets.append(weakref.ref(self))
         self._server = None  # type: ignore
         self._db = None  # type: ignore
         self.responses = None
@@ -220,7 +275,16 @@ class BaseFakeSocket(NotificationsMixin):
                     buf += yield
                 fields.append(buf[:length])
                 buf = buf[length + 2 :]  # +2 to skip the CRLF
+            stage_command, stage_arguments = extract_command(fields)
+            if self._stage_before_command(stage_command, stage_arguments):
+                self._stage_suspend_pending = True
+                yield
             self._process_command(fields)
+            if self._stage_response_hold:
+                self._stage_response_hold = False
+                self._stage_suspend_pending = True
+                yield
+                self._deliver_stage_pending_response()
 
     def _process_command(self, fields: list[bytes]) -> None:
         if not fields:
@@ -280,7 +344,14 @@ class BaseFakeSocket(NotificationsMixin):
         self._reply_skip, self._reply_skip_next = self._reply_skip_next, False
         if suppressed or isinstance(result, NoResponse):
             return
+        if self._stage_before_response(cmd, result):
+            # The reply is produced but not yet delivered. The parser yields after _process_command returns and the
+            # stage fixture resumes it; _deliver_stage_pending_response() then queues this exact reply.
+            return
         self.put_response(result)
+        if self._stage_after_response_delivered():
+            # The reply is already in the client queue; pause before parsing the next command in the same batch.
+            self._stage_response_hold = True
 
     def _run_command(
         self, func: Callable[[Any], Any] | None, sig: Signature, args: list[Any], from_script: bool
@@ -411,3 +482,6 @@ class BaseFakeSocket(NotificationsMixin):
         if isinstance(data, str):
             data = data.encode("ascii")  # type: ignore
         self._parser.send(data)
+        if self._stage_suspend_pending:
+            self._stage_suspend_pending = False
+            self._notify_stage_suspended()

@@ -9,6 +9,14 @@ from ._clients import (
     TcpFakeServer,
 )
 from ._core import FakeServer
+from .testing import (
+    PipelineStageFixture,
+    ResponseStageFixture,
+    StageBoundary,
+    StagePause,
+    StageResponseRecord,
+    StageCommandRecord,
+)
 from .aioredis import FakeConnection as FakeAsyncConnection
 
 __version__ = _typing.lib_version
@@ -29,6 +37,12 @@ __all__ = [
     "FakeServer",
     "FakeStrictRedis",
     "TcpFakeServer",
+    "ResponseStageFixture",
+    "PipelineStageFixture",
+    "StageBoundary",
+    "StagePause",
+    "StageResponseRecord",
+    "StageCommandRecord",
 ]
 
 try:

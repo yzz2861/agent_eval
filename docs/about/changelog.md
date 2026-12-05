@@ -12,6 +12,8 @@ toc_depth: 2
 ### 🚀 Features
 
 - feat: `INFO` command (server, clients, persistence, replication, cluster and keyspace sections) #654
+- feat(test): add `ResponseStageFixture` for deterministic command/response boundary pauses, delivered-response
+  observations, and partial-pipeline disconnect tests across sync/async clients and ordinary/transaction pipelines
 
 ### 🐛 Bug Fixes
 
