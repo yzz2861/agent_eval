@@ -414,6 +414,10 @@ class MessageProxy:
         """Mark this message for rejection."""
         self.failed = True
 
+    def replace_message(self, message: Message) -> None:
+        """Replace the decoded message represented by this proxy."""
+        self._message = message
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._message, name)
 

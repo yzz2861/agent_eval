@@ -22,6 +22,7 @@ from .asyncio import AsyncIO
 from .callbacks import Callbacks
 from .current_message import CurrentMessage
 from .group_callbacks import GroupCallbacks
+from .message_versioning import MessageAdapter, MessagePayload, MessageVersioning, UnsupportedMessageVersion
 from .middleware import Middleware, MiddlewareError, SkipMessage
 from .pipelines import Pipelines
 from .retries import Retries
@@ -43,12 +44,16 @@ __all__ = [
     "Callbacks",
     "CurrentMessage",
     "GroupCallbacks",
+    "MessageAdapter",
+    "MessagePayload",
+    "MessageVersioning",
     "Pipelines",
     "Retries",
     "Shutdown",
     "ShutdownNotifications",
     "TimeLimit",
     "TimeLimitExceeded",
+    "UnsupportedMessageVersion",
 ]
 
 

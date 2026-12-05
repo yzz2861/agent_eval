@@ -106,6 +106,13 @@ Optional Middleware
 
 The following middleware classes are available, but not enabled by default.
 
+.. autoclass:: dramatiq.middleware.MessageVersioning
+   :members:
+.. autoclass:: dramatiq.middleware.MessageAdapter
+   :members:
+.. autoclass:: dramatiq.middleware.MessagePayload
+   :members:
+.. autoexception:: dramatiq.middleware.UnsupportedMessageVersion
 .. autoclass:: dramatiq.middleware.AsyncIO
 .. autoclass:: dramatiq.middleware.CurrentMessage
    :members: get_current_message

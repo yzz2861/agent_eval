@@ -249,6 +249,36 @@ by calling |get_current_message| on the |CurrentMessage| class::
       print(CurrentMessage.get_current_message())
 
 
+Versioning Messages
+^^^^^^^^^^^^^^^^^^^
+
+Use |MessageVersioning| when a rolling deployment changes an actor's
+message schema. Add it before the |Retries| middleware so each outgoing
+message is stamped before it is encoded and enqueued::
+
+  from dramatiq.brokers.stub import StubBroker
+  from dramatiq.middleware import MessageAdapter, MessageVersioning, default_middleware
+
+  broker = StubBroker(
+      middleware=[MessageVersioning()] + [middleware() for middleware in default_middleware]
+  )
+
+  def adapt_v1_to_v2(args, kwargs):
+      return (), {"x": args[0], "y": args[1]}
+
+  @dramatiq.actor(
+      broker=broker,
+      message_version=2,
+      message_adapters=(MessageAdapter(1, 2, adapt_v1_to_v2),),
+  )
+  def example(*, x, y):
+      ...
+
+Version 1 messages are adapted before the actor runs. Messages whose
+version cannot reach the actor's current version are rejected to the
+broker's dead-letter queue instead of being executed or retried.
+
+
 Enqueueing Messages from Other Languages
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

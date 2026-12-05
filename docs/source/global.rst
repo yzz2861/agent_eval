@@ -14,6 +14,7 @@
 .. |GroupCallbacks| replace:: :class:`GroupCallbacks<dramatiq.middleware.GroupCallbacks>`
 .. |Interrupt| replace:: :class:`Interrupt<dramatiq.middleware.Interrupt>`
 .. |MemcachedRLBackend| replace:: :class:`Memcached<dramatiq.rate_limits.backends.MemcachedBackend>`
+.. |MessageVersioning| replace:: :class:`MessageVersioning<dramatiq.middleware.MessageVersioning>`
 .. |Messages| replace:: :class:`Messages<dramatiq.Message>`
 .. |Middleware| replace:: :class:`Middleware<dramatiq.Middleware>`
 .. |MiddlewareError| replace:: :class:`MiddlewareError<dramatiq.middleware.MiddlewareError>`

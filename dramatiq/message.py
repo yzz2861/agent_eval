@@ -60,6 +60,15 @@ def generate_unique_id() -> str:
     return str(uuid.uuid4())
 
 
+def _normalize_original_message(fields: dict[str, Any]) -> None:
+    original_message = fields.get("options", {}).get("original_message")
+    if original_message is not None:
+        original_message["args"] = tuple(original_message["args"])
+    for arg in fields.get("args", ()):
+        if isinstance(arg, dict):
+            _normalize_original_message(arg)
+
+
 @dataclasses.dataclass(frozen=True)
 class Message(Generic[R]):
     """Encapsulates metadata about messages being sent to individual actors.
@@ -101,6 +110,9 @@ class Message(Generic[R]):
         result = {}
         for field in dataclasses.fields(self):
             result[field.name] = getattr(self, field.name)
+        original_message = result["options"].get("original_message")
+        if original_message is not None:
+            original_message["args"] = tuple(original_message["args"])
         return result
 
     @classmethod
@@ -114,6 +126,7 @@ class Message(Generic[R]):
         try:
             fields = global_encoder.decode(data)
             fields["args"] = tuple(fields["args"])
+            _normalize_original_message(fields)
             return cls(**fields)
         except Exception as e:
             raise DecodeError("Failed to decode message.", data, e) from e
