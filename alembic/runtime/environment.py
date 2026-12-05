@@ -4,6 +4,7 @@ from collections.abc import Collection
 from collections.abc import Mapping
 from collections.abc import MutableMapping
 from collections.abc import Sequence
+from contextvars import ContextVar
 from typing import Any
 from typing import Callable
 from typing import Literal
@@ -21,6 +22,7 @@ from typing_extensions import ContextManager
 from .migration import _ProxyTransaction
 from .migration import MigrationContext
 from .. import util
+from ..operations import AbstractOperations
 from ..operations import Operations
 from ..script.revision import _GetRevArg
 
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql.type_api import TypeEngine
 
     from .migration import MigrationInfo
+    from .staging import StagingTablePlan
     from ..autogenerate.api import AutogenContext
     from ..config import Config
     from ..ddl import DefaultImpl
@@ -40,6 +43,9 @@ if TYPE_CHECKING:
     from ..script.base import ScriptDirectory
 
 _RevNumber = Optional[Union[str, tuple[str, ...]]]
+
+_staging_invoke_depth = 0
+_staging_plan_var: ContextVar[Any] = ContextVar("staging_plan", default=None)
 
 ProcessRevisionDirectiveFn = Callable[
     [MigrationContext, _GetRevArg, list["MigrationScript"]], None
@@ -456,6 +462,8 @@ class EnvironmentContext(util.ModuleClsProxy):
         on_version_apply: (
             OnVersionApplyFn | Sequence[OnVersionApplyFn] | None
         ) = None,
+        check_staging_tables: bool = False,
+        staging_table_plan: StagingTablePlan | None = None,
         autogenerate_plugins: Sequence[str] | None = None,
         **kw: Any,
     ) -> None:
@@ -574,6 +582,15 @@ class EnvironmentContext(util.ModuleClsProxy):
 
             The expected signature is described by the
             :class:`.OnVersionApplyFn` protocol.
+
+        :param check_staging_tables: when True, validate that explicitly
+         declared staging tables do not remain active after the migration
+         plan completes. The same plan analysis is used in online and
+         offline mode.
+        :param staging_table_plan: an existing
+         :class:`.StagingTablePlan` in which staging table events and
+         unprovable ranges are recorded. When omitted and
+         ``check_staging_tables`` is True, a new plan is created.
 
         Parameters specific to the autogenerate feature, when
         ``alembic revision`` is run with the ``--autogenerate`` feature:
@@ -955,6 +972,8 @@ class EnvironmentContext(util.ModuleClsProxy):
         opts["script"] = self.script
 
         opts.update(kw)
+        opts["check_staging_tables"] = check_staging_tables
+        opts["staging_table_plan"] = staging_table_plan
 
         self._migration_context = MigrationContext.configure(
             connection=connection,
@@ -986,8 +1005,34 @@ class EnvironmentContext(util.ModuleClsProxy):
 
         """
         assert self._migration_context is not None
-        with Operations.context(self._migration_context):
-            self.get_context().run_migrations(**kw)
+        context = self._migration_context
+        plan = context.staging_table_plan
+        if plan is None:
+            with Operations.context(context):
+                context.run_migrations(**kw)
+            return
+
+        global _staging_invoke_depth
+        original_invoke = AbstractOperations.invoke
+        token = _staging_plan_var.set(plan)
+        is_outermost = _staging_invoke_depth == 0
+        _staging_invoke_depth += 1
+
+        def invoke(operations: AbstractOperations, operation: Any) -> Any:
+            current_plan = _staging_plan_var.get()
+            current_plan.record_invoked_operation(operation)
+            return original_invoke(operations, operation)
+
+        if is_outermost:
+            setattr(AbstractOperations, "invoke", invoke)
+        try:
+            with Operations.context(context):
+                context.run_migrations(**kw)
+        finally:
+            _staging_invoke_depth -= 1
+            _staging_plan_var.reset(token)
+            if _staging_invoke_depth == 0:
+                setattr(AbstractOperations, "invoke", original_invoke)
 
     def execute(
         self,

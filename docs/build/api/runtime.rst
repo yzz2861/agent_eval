@@ -38,3 +38,36 @@ not exposed to the end-user, except when the
 
 .. automodule:: alembic.runtime.migration
     :members: MigrationContext
+
+Staging Table Plans
+===================
+
+A :class:`.StagingTablePlan` records explicitly declared staging tables
+across an entire upgrade or downgrade. The same plan object is populated
+in online and offline execution, allowing both modes to produce the same
+cleanup conclusion.
+
+Mark a ``create_table()`` operation as a staging table using
+:func:`.declare_staging_table`::
+
+    from alembic import op
+    from alembic.runtime.staging import declare_staging_table
+
+    op.create_table(
+        "tmp_accounts",
+        Column("id", Integer),
+        **declare_staging_table("tmp_accounts"),
+    )
+
+Enable the check from ``env.py``::
+
+    context.configure(
+        connection=connection,
+        check_staging_tables=True,
+    )
+
+Unknown SQL and ambiguous same-name reuse produce an explicit
+"cannot prove" range instead of being treated as safe cleanup.
+
+.. automodule:: alembic.runtime.staging
+    :members: StagingTablePlan, StagingTableError, declare_staging_table

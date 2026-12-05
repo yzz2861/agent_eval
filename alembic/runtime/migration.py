@@ -27,6 +27,7 @@ from .. import ddl
 from .. import util
 from ..util import sqla_compat
 from ..util.compat import EncodedIO
+from .staging import StagingTablePlan
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Dialect
@@ -142,6 +143,22 @@ class MigrationContext:
         )
         self.on_version_apply_callbacks = opts.get("on_version_apply", ())
         self._transaction: Transaction | None = None
+        staging_plan = opts.get("staging_table_plan")
+        self.staging_table_plan: StagingTablePlan | None = (
+            staging_plan
+            if isinstance(staging_plan, StagingTablePlan)
+            else (
+                StagingTablePlan(direction="upgrade")
+                if opts.get("check_staging_tables")
+                else None
+            )
+        )
+        if "check_staging_tables" in opts:
+            self._validate_staging_tables = bool(
+                opts["check_staging_tables"] or staging_plan
+            )
+        else:
+            self._validate_staging_tables = staging_plan is not None
 
         if as_sql:
             self.connection = cast(
@@ -601,39 +618,72 @@ class MigrationContext:
         head_maintainer = HeadMaintainer(self, heads)
 
         assert self._migrations_fn is not None
-        for step in self._migrations_fn(heads, self):
-            with self.begin_transaction(_per_migration=True):
-                if self.as_sql and not head_maintainer.heads:
-                    # for offline mode, include a CREATE TABLE from
-                    # the base
-                    assert self.connection is not None
-                    self._version.create(self.connection)
-                log.info("Running %s", step)
-                if self.as_sql:
-                    self.impl.static_output(
-                        "-- Running %s" % (step.short_log,)
-                    )
-                step.migration_fn(**kw)
+        steps = list(self._migrations_fn(heads, self))
+        if self.staging_table_plan is not None and steps:
+            self.staging_table_plan.direction = (
+                "upgrade" if steps[0].is_upgrade else "downgrade"
+            )
+            self.staging_table_plan._current_direction = (
+                self.staging_table_plan.direction
+            )
+        try:
+            for step in steps:
+                with self.begin_transaction(_per_migration=True):
+                    if self.as_sql and not head_maintainer.heads:
+                        # for offline mode, include a CREATE TABLE from
+                        # the base
+                        assert self.connection is not None
+                        self._version.create(self.connection)
+                    log.info("Running %s", step)
+                    if self.as_sql:
+                        self.impl.static_output(
+                            "-- Running %s" % (step.short_log,)
+                        )
+                    with self._staging_table_revision(step):
+                        step.migration_fn(**kw)
 
-                # previously, we wouldn't stamp per migration
-                # if we were in a transaction, however given the more
-                # complex model that involves any number of inserts
-                # and row-targeted updates and deletes, it's simpler for now
-                # just to run the operations on every version
-                head_maintainer.update_to_step(step)
-                for callback in self.on_version_apply_callbacks:
-                    callback(
-                        ctx=self,
-                        step=step.info,
-                        heads=set(head_maintainer.heads),
-                        run_args=kw,
-                    )
+                    # previously, we wouldn't stamp per migration
+                    # if we were in a transaction, however given the more
+                    # complex model that involves any number of inserts
+                    # and row-targeted updates and deletes, it's simpler
+                    # for now
+                    # just to run the operations on every version
+                    head_maintainer.update_to_step(step)
+                    for callback in self.on_version_apply_callbacks:
+                        callback(
+                            ctx=self,
+                            step=step.info,
+                            heads=set(head_maintainer.heads),
+                            run_args=kw,
+                        )
+        finally:
+            if self.staging_table_plan is not None:
+                self.staging_table_plan._revision_order = [
+                    step.revision.revision for step in steps
+                ]
+                if self._validate_staging_tables:
+                    self.staging_table_plan.validate()
 
         # NOTE: offline ("--sql") mode intentionally does not emit a DROP
         # of the version table when ending at base.  Online mode never drops
         # the version table (e.g. ``downgrade base`` only deletes its row),
         # so dropping it in offline mode only was an inconsistency present
         # since the version table was first introduced.  See #1822.
+
+    @contextmanager
+    def _staging_table_revision(self, step: RevisionStep) -> Iterator[None]:
+        plan = self.staging_table_plan
+        if plan is None:
+            yield
+            return
+
+        direction = "upgrade" if step.is_upgrade else "downgrade"
+        with plan.record_revision(
+            step.revision.revision,
+            direction,
+            step.revision._versioned_down_revisions,
+        ):
+            yield
 
     def _in_connection_transaction(self) -> bool:
         try:

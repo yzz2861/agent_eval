@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from .runtime.environment import OnVersionApplyFn
     from .runtime.migration import _ProxyTransaction
     from .runtime.migration import MigrationContext
+    from .runtime.staging import StagingTablePlan
     from .script import ScriptDirectory
 
 ### end imports ###
@@ -193,6 +194,8 @@ def configure(
     on_version_apply: (
         OnVersionApplyFn | Sequence[OnVersionApplyFn] | None
     ) = None,
+    check_staging_tables: bool = False,
+    staging_table_plan: StagingTablePlan | None = None,
     autogenerate_plugins: Sequence[str] | None = None,
     **kw: Any,
 ) -> None:
@@ -311,6 +314,12 @@ def configure(
 
         The expected signature is described by the
         :class:`.OnVersionApplyFn` protocol.
+
+    :param check_staging_tables: when True, validate that explicitly
+        declared staging tables are removed before the migration plan
+        completes.
+    :param staging_table_plan: an existing :class:`.StagingTablePlan` used
+        to record and validate staging table operations.
 
     Parameters specific to the autogenerate feature, when
     ``alembic revision`` is run with the ``--autogenerate`` feature:
