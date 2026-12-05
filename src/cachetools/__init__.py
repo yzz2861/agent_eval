@@ -4,8 +4,10 @@ __all__ = (
     "Cache",
     "CacheInfo",
     "FIFOCache",
+    "IntervalIndex",
     "LFUCache",
     "LRUCache",
+    "RangeIndex",
     "RRCache",
     "TLRUCache",
     "TTLCache",
@@ -23,6 +25,35 @@ import random
 import time
 
 from . import keys
+from ._interval import IntervalIndex, RangeIndex
+
+IntervalIndex.__module__ = __name__
+
+
+def _index_ranges(indexer, key, value):
+    """Call an interval callback with the arguments it accepts."""
+    import inspect
+
+    try:
+        sig = inspect.signature(indexer)
+    except (TypeError, ValueError):
+        return indexer(key, value)
+    params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()):
+        return indexer(key, value)
+    if len(params) >= 2:
+        return indexer(key, value)
+    if len(params) == 1:
+        name = params[0].name.lower()
+        if name in ("key", "k", "cache_key"):
+            return indexer(key)
+        return indexer(value)
+    return indexer()
 
 
 class Cache(collections.abc.MutableMapping):
@@ -32,11 +63,39 @@ class Cache(collections.abc.MutableMapping):
 
     __size = None
 
-    def __init__(self, maxsize, getsizeof=None):
+    def __init__(
+        self,
+        maxsize,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
         if maxsize < 0:
             raise ValueError("maxsize must be non-negative")
         if getsizeof is not None:
             self.getsizeof = getsizeof
+        self.__range_index = None
+        self.__range_indexer = None
+        if index is None:
+            index = interval_index
+        if index is None:
+            index = range_index
+        if index is False:
+            index = None
+        elif index is True:
+            index = IntervalIndex()
+        elif isinstance(index, type) and issubclass(index, IntervalIndex):
+            index = index()
+        elif index is not None and not isinstance(index, IntervalIndex):
+            if callable(index):
+                self.__range_indexer = index
+                index = IntervalIndex()
+            else:
+                index = IntervalIndex(index)
+        if index is not None:
+            index._attach(self)
+            self.__range_index = index
         if self.getsizeof is not Cache.getsizeof:
             self.__size = {}
         self.__data = {}
@@ -61,6 +120,11 @@ class Cache(collections.abc.MutableMapping):
         data = self.__data
         size = self.__size
         maxsize = self.__maxsize
+        index = self.__range_index
+        indexer = self.__range_indexer
+        intervals = None
+        if indexer is not None:
+            intervals = _index_ranges(indexer, key, value)
         if size is None:
             if maxsize < 1:
                 raise ValueError("value too large")
@@ -90,6 +154,11 @@ class Cache(collections.abc.MutableMapping):
             data[key] = value
             size[key] = itemsize
             self.__currsize += diffsize
+        if index is not None and indexer is not None:
+            if intervals is None:
+                index.unregister(key)
+            else:
+                index.register(key, intervals)
 
     def __delitem__(self, key):
         size = self.__size
@@ -100,6 +169,9 @@ class Cache(collections.abc.MutableMapping):
             itemsize = size.pop(key)
             del self.__data[key]
             self.__currsize -= itemsize
+        index = self.__range_index
+        if index is not None:
+            index._discard(key)
 
     def __contains__(self, key):
         return key in self.__data
@@ -124,6 +196,9 @@ class Cache(collections.abc.MutableMapping):
         copy.__data = self.__data.copy()
         if self.__size is not None:
             copy.__size = self.__size.copy()
+        if self.__range_index is not None:
+            copy.__range_index = self.__range_index.__copy__()
+            copy.__range_index._rebind(copy)
         return copy
 
     # Note that we cannot simply inherit get(), pop() and setdefault()
@@ -165,8 +240,161 @@ class Cache(collections.abc.MutableMapping):
         size = self.__size
         if size is not None:
             size.clear()
+        index = self.__range_index
+        if index is not None:
+            index.clear()
         self.__data.clear()
         self.__currsize = 0
+
+    @property
+    def interval_index(self):
+        """The optional :class:`IntervalIndex` of this cache."""
+        index = self.__range_index
+        if index is None:
+            index = IntervalIndex()
+            index._attach(self)
+            self.__range_index = index
+        return index
+
+    @interval_index.setter
+    def interval_index(self, index):
+        if index is False:
+            index = None
+        elif index is True:
+            index = IntervalIndex()
+        elif isinstance(index, type) and issubclass(index, IntervalIndex):
+            index = index()
+        elif index is not None and not isinstance(index, IntervalIndex):
+            if callable(index):
+                self.__range_indexer = index
+                index = IntervalIndex()
+            else:
+                index = IntervalIndex(index)
+        if index is not None:
+            if not isinstance(index, IntervalIndex):
+                raise TypeError("index must be an IntervalIndex")
+            index._attach(self)
+        else:
+            self.__range_indexer = None
+        self.__range_index = index
+
+    range_index = interval_index
+    index = interval_index
+
+    def register(self, key, *ranges):
+        """Register one or more half-open ranges for a cache `key`."""
+        return self.interval_index.register(key, *ranges)
+
+    register_intervals = register
+    add = register
+    add_interval = register
+    add_intervals = register
+    add_range = register
+    add_ranges = register
+    set_intervals = register
+
+    def unregister(self, key, default=None):
+        """Remove all ranges registered for a cache `key`."""
+        return self.interval_index.unregister(key, default)
+
+    discard = unregister
+    remove = unregister
+    remove_interval = unregister
+    remove_intervals = unregister
+    remove_range = unregister
+    remove_ranges = unregister
+    unregister_intervals = unregister
+
+    def intervals(self, key, default=None):
+        """Return the ranges registered for a cache `key`."""
+        return self.interval_index.intervals(key, default)
+
+    ranges = intervals
+    get_intervals = intervals
+
+    def lookup(self, start, stop=None):
+        """Return live cache keys for a point or overlapping range."""
+        index = self.interval_index
+        keys = index.find(start, stop)
+        live = []
+        for key in keys:
+            try:
+                present = key in self
+            except TypeError:
+                present = False
+            if present:
+                live.append(key)
+            else:
+                index._discard(key)
+        return live
+
+    find = lookup
+    find_keys = lookup
+    match = lookup
+    matching_keys = lookup
+    query = lookup
+
+    def lookup_point(self, point):
+        """Return live cache keys registered for the given `point`."""
+        index = self.interval_index
+        keys = index.find_point(point)
+        live = []
+        for key in keys:
+            try:
+                present = key in self
+            except TypeError:
+                present = False
+            if present:
+                live.append(key)
+            else:
+                index._discard(key)
+        return live
+
+    find_point = lookup_point
+    contains_point = lookup_point
+
+    def lookup_interval(self, start, stop):
+        """Return live cache keys overlapping `[start, stop)`."""
+        return self.lookup(start, stop)
+
+    find_interval = lookup_interval
+    overlaps = lookup_interval
+    overlaps_interval = lookup_interval
+
+    def lookup_many(self, *ranges):
+        """Return live cache keys overlapping any of the given ranges."""
+        index = self.interval_index
+        keys = index.find_many(*ranges)
+        live = []
+        for key in keys:
+            try:
+                present = key in self
+            except TypeError:
+                present = False
+            if present:
+                live.append(key)
+            else:
+                index._discard(key)
+        return live
+
+    find_many = lookup_many
+    find_ranges = lookup_many
+    lookup_ranges = lookup_many
+    query_ranges = lookup_many
+
+    def invalidate(self, start, stop=None):
+        """Remove matching live cache keys and return those removed."""
+        return self.interval_index.invalidate(start, stop)
+
+    invalidate_range = invalidate
+    invalidate_interval = invalidate
+    invalidate_ranges = invalidate
+    affected = invalidate
+    discard_range = invalidate
+    discard_interval = invalidate
+    expire_range = invalidate
+    expire_interval = invalidate
+    invalidate_many = invalidate
 
     @property
     def maxsize(self):
@@ -187,8 +415,15 @@ class Cache(collections.abc.MutableMapping):
 class FIFOCache(Cache):
     """First In First Out (FIFO) cache implementation."""
 
-    def __init__(self, maxsize, getsizeof=None):
-        Cache.__init__(self, maxsize, getsizeof)
+    def __init__(
+        self,
+        maxsize,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
+        Cache.__init__(self, maxsize, getsizeof, index, interval_index, range_index)
         self.__order = collections.OrderedDict()
 
     def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
@@ -247,8 +482,15 @@ class LFUCache(Cache):
             prev.next = next
             next.prev = prev
 
-    def __init__(self, maxsize, getsizeof=None):
-        Cache.__init__(self, maxsize, getsizeof)
+    def __init__(
+        self,
+        maxsize,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
+        Cache.__init__(self, maxsize, getsizeof, index, interval_index, range_index)
         self.__root = root = LFUCache._Link(0)  # sentinel
         root.prev = root.next = root
         self.__links = {}
@@ -342,8 +584,15 @@ class LFUCache(Cache):
 class LRUCache(Cache):
     """Least Recently Used (LRU) cache implementation."""
 
-    def __init__(self, maxsize, getsizeof=None):
-        Cache.__init__(self, maxsize, getsizeof)
+    def __init__(
+        self,
+        maxsize,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
+        Cache.__init__(self, maxsize, getsizeof, index, interval_index, range_index)
         self.__order = collections.OrderedDict()
 
     def __getitem__(self, key, cache_getitem=Cache.__getitem__):
@@ -390,8 +639,16 @@ class LRUCache(Cache):
 class RRCache(Cache):
     """Random Replacement (RR) cache implementation."""
 
-    def __init__(self, maxsize, choice=random.choice, getsizeof=None):
-        Cache.__init__(self, maxsize, getsizeof)
+    def __init__(
+        self,
+        maxsize,
+        choice=random.choice,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
+        Cache.__init__(self, maxsize, getsizeof, index, interval_index, range_index)
         self.__choice = choice
         self.__index = {}
         self.__keys = []
@@ -478,8 +735,16 @@ class _TimedCache(Cache):
         def __getattr__(self, name):
             return getattr(self.__timer, name)
 
-    def __init__(self, maxsize, timer, getsizeof=None):
-        Cache.__init__(self, maxsize, getsizeof)
+    def __init__(
+        self,
+        maxsize,
+        timer,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
+        Cache.__init__(self, maxsize, getsizeof, index, interval_index, range_index)
         self.__timer = _TimedCache._Timer(timer)
 
     def __copy__(self):
@@ -554,8 +819,19 @@ class TTLCache(_TimedCache):
             prev.next = next
             next.prev = prev
 
-    def __init__(self, maxsize, ttl, timer=time.monotonic, getsizeof=None):
-        _TimedCache.__init__(self, maxsize, timer, getsizeof)
+    def __init__(
+        self,
+        maxsize,
+        ttl,
+        timer=time.monotonic,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
+        _TimedCache.__init__(
+            self, maxsize, timer, getsizeof, index, interval_index, range_index
+        )
         self.__root = root = TTLCache._Link()
         root.prev = root.next = root
         self.__links = collections.OrderedDict()
@@ -706,8 +982,19 @@ class TLRUCache(_TimedCache):
         def __lt__(self, other):
             return self.expires < other.expires
 
-    def __init__(self, maxsize, ttu, timer=time.monotonic, getsizeof=None):
-        _TimedCache.__init__(self, maxsize, timer, getsizeof)
+    def __init__(
+        self,
+        maxsize,
+        ttu,
+        timer=time.monotonic,
+        getsizeof=None,
+        index=None,
+        interval_index=None,
+        range_index=None,
+    ):
+        _TimedCache.__init__(
+            self, maxsize, timer, getsizeof, index, interval_index, range_index
+        )
         self.__items = collections.OrderedDict()
         self.__order = []
         self.__ttu = ttu

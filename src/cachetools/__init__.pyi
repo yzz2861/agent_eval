@@ -19,8 +19,10 @@ __all__: Final = (
     "Cache",
     "CacheInfo",
     "FIFOCache",
+    "IntervalIndex",
     "LFUCache",
     "LRUCache",
+    "RangeIndex",
     "RRCache",
     "TLRUCache",
     "TTLCache",
@@ -37,10 +39,86 @@ _T = TypeVar("_T")
 _KT = TypeVar("_KT")
 _VT = TypeVar("_VT")
 _TT = TypeVar("_TT", default=float)
+_IT = TypeVar("_IT", default=Any)
+
+class IntervalIndex(
+    MutableMapping[_KT, tuple[tuple[_IT, _IT], ...]], Generic[_KT, _IT]
+):
+    def __init__(
+        self,
+        cache: MutableMapping[Any, Any] | MutableMapping[_KT, Any] | None = None,
+    ) -> None: ...
+    @property
+    def cache(self) -> MutableMapping[Any, Any] | None: ...
+    def install(self, cache: MutableMapping[Any, Any]) -> IntervalIndex[_KT, _IT]: ...
+    def register(self, key: _KT, *ranges: Any) -> IntervalIndex[_KT, _IT]: ...
+    add: Callable[..., IntervalIndex[_KT, _IT]]
+    add_interval: Callable[..., IntervalIndex[_KT, _IT]]
+    add_intervals: Callable[..., IntervalIndex[_KT, _IT]]
+    add_range: Callable[..., IntervalIndex[_KT, _IT]]
+    add_ranges: Callable[..., IntervalIndex[_KT, _IT]]
+    set_intervals: Callable[..., IntervalIndex[_KT, _IT]]
+    register_intervals: Callable[..., IntervalIndex[_KT, _IT]]
+    def unregister(self, key: _KT, default: Any = None) -> Any: ...
+    discard: Callable[[_KT], Any]
+    remove: Callable[[_KT], Any]
+    remove_interval: Callable[[_KT], Any]
+    remove_intervals: Callable[[_KT], Any]
+    remove_range: Callable[[_KT], Any]
+    remove_ranges: Callable[[_KT], Any]
+    unregister_intervals: Callable[[_KT], Any]
+    def intervals(
+        self, key: _KT, default: Any = None
+    ) -> tuple[tuple[_IT, _IT], ...] | Any: ...
+    ranges: Callable[..., tuple[tuple[_IT, _IT], ...] | Any]
+    def get(
+        self, key: _KT, default: Any = None
+    ) -> tuple[tuple[_IT, _IT], ...] | Any: ...
+    get_intervals: Callable[..., tuple[tuple[_IT, _IT], ...] | Any]
+    def find(self, start: Any, stop: Any = None) -> list[_KT]: ...
+    lookup: Callable[..., list[_KT]]
+    match: Callable[..., list[_KT]]
+    overlaps: Callable[..., list[_KT]]
+    query: Callable[..., list[_KT]]
+    affected: Callable[..., list[_KT]]
+    find_keys: Callable[..., list[_KT]]
+    matching_keys: Callable[..., list[_KT]]
+    def find_point(self, point: Any) -> list[_KT]: ...
+    contains_point: Callable[[Any], list[_KT]]
+    def find_interval(self, start: Any, stop: Any) -> list[_KT]: ...
+    overlaps_interval: Callable[[Any, Any], list[_KT]]
+    def find_many(self, *ranges: Any) -> list[_KT]: ...
+    find_ranges: Callable[..., list[_KT]]
+    query_ranges: Callable[..., list[_KT]]
+    def invalidate(self, start: Any, stop: Any = None) -> list[_KT]: ...
+    invalidate_range: Callable[..., list[_KT]]
+    invalidate_interval: Callable[..., list[_KT]]
+    invalidate_ranges: Callable[..., list[_KT]]
+    discard_range: Callable[..., list[_KT]]
+    discard_interval: Callable[..., list[_KT]]
+    expire_range: Callable[..., list[_KT]]
+    expire_interval: Callable[..., list[_KT]]
+    invalidate_many: Callable[..., list[_KT]]
+    def clear(self) -> None: ...
+
+RangeIndex = IntervalIndex
 
 class Cache(MutableMapping[_KT, _VT]):
     def __init__(
-        self, maxsize: float, getsizeof: Callable[[_VT], float] | None = None
+        self,
+        maxsize: float,
+        getsizeof: Callable[[_VT], float] | None = None,
+        *,
+        index: bool
+        | IntervalIndex[_KT]
+        | Callable[[_KT, _VT], Any]
+        | MutableMapping[_KT, Any]
+        | None = None,
+        interval_index: bool
+        | IntervalIndex[_KT]
+        | MutableMapping[_KT, Any]
+        | None = None,
+        range_index: bool | IntervalIndex[_KT] | MutableMapping[_KT, Any] | None = None,
     ) -> None: ...
     def __getitem__(self, key: _KT) -> _VT: ...
     def __setitem__(self, key: _KT, value: _VT) -> None: ...
@@ -62,6 +140,88 @@ class Cache(MutableMapping[_KT, _VT]):
     def maxsize(self) -> float: ...
     @property
     def currsize(self) -> float: ...
+    @property
+    def interval_index(self) -> IntervalIndex[_KT]: ...
+    @interval_index.setter
+    def interval_index(
+        self,
+        index: bool
+        | IntervalIndex[_KT]
+        | Callable[[_KT, Any], Any]
+        | MutableMapping[_KT, Any]
+        | None,
+    ) -> None: ...
+    @property
+    def range_index(self) -> IntervalIndex[_KT]: ...
+    @range_index.setter
+    def range_index(
+        self,
+        index: bool
+        | IntervalIndex[_KT]
+        | Callable[[_KT, Any], Any]
+        | MutableMapping[_KT, Any]
+        | None,
+    ) -> None: ...
+    @property
+    def index(self) -> IntervalIndex[_KT]: ...
+    @index.setter
+    def index(
+        self,
+        index: bool
+        | IntervalIndex[_KT]
+        | Callable[[_KT, Any], Any]
+        | MutableMapping[_KT, Any]
+        | None,
+    ) -> None: ...
+    def register(self, key: _KT, *ranges: Any) -> IntervalIndex[_KT]: ...
+    register_intervals: Callable[..., IntervalIndex[_KT]]
+    add: Callable[..., IntervalIndex[_KT]]
+    add_interval: Callable[..., IntervalIndex[_KT]]
+    add_intervals: Callable[..., IntervalIndex[_KT]]
+    add_range: Callable[..., IntervalIndex[_KT]]
+    add_ranges: Callable[..., IntervalIndex[_KT]]
+    set_intervals: Callable[..., IntervalIndex[_KT]]
+    def unregister(self, key: _KT, default: Any = None) -> Any: ...
+    discard: Callable[[_KT], Any]
+    remove: Callable[[_KT], Any]
+    remove_interval: Callable[[_KT], Any]
+    remove_intervals: Callable[[_KT], Any]
+    remove_range: Callable[[_KT], Any]
+    remove_ranges: Callable[[_KT], Any]
+    unregister_intervals: Callable[[_KT], Any]
+    def intervals(
+        self, key: _KT, default: Any = None
+    ) -> tuple[tuple[Any, Any], ...] | Any: ...
+    ranges: Callable[..., tuple[tuple[Any, Any], ...] | Any]
+    get_intervals: Callable[..., tuple[tuple[Any, Any], ...] | Any]
+    def lookup(self, start: Any, stop: Any = None) -> list[_KT]: ...
+    find: Callable[..., list[_KT]]
+    find_keys: Callable[..., list[_KT]]
+    match: Callable[..., list[_KT]]
+    matching_keys: Callable[..., list[_KT]]
+    query: Callable[..., list[_KT]]
+    def lookup_point(self, point: Any) -> list[_KT]: ...
+    find_point: Callable[[Any], list[_KT]]
+    contains_point: Callable[[Any], list[_KT]]
+    def lookup_interval(self, start: Any, stop: Any) -> list[_KT]: ...
+    find_interval: Callable[[Any, Any], list[_KT]]
+    overlaps: Callable[[Any, Any], list[_KT]]
+    overlaps_interval: Callable[[Any, Any], list[_KT]]
+    def lookup_many(self, *ranges: Any) -> list[_KT]: ...
+    find_many: Callable[..., list[_KT]]
+    find_ranges: Callable[..., list[_KT]]
+    lookup_ranges: Callable[..., list[_KT]]
+    query_ranges: Callable[..., list[_KT]]
+    def invalidate(self, start: Any, stop: Any = None) -> list[_KT]: ...
+    invalidate_range: Callable[..., list[_KT]]
+    invalidate_interval: Callable[..., list[_KT]]
+    invalidate_ranges: Callable[..., list[_KT]]
+    affected: Callable[..., list[_KT]]
+    discard_range: Callable[..., list[_KT]]
+    discard_interval: Callable[..., list[_KT]]
+    expire_range: Callable[..., list[_KT]]
+    expire_interval: Callable[..., list[_KT]]
+    invalidate_many: Callable[..., list[_KT]]
     @staticmethod
     def getsizeof(value: _VT) -> float: ...
 
@@ -75,6 +235,10 @@ class RRCache(Cache[_KT, _VT]):
         maxsize: float,
         choice: Callable[[Sequence[_KT]], _KT] = random.choice,
         getsizeof: Callable[[_VT], float] | None = None,
+        *,
+        index: bool | IntervalIndex[_KT] | Callable[[_KT, _VT], Any] | None = None,
+        interval_index: bool | IntervalIndex[_KT] | None = None,
+        range_index: bool | IntervalIndex[_KT] | None = None,
     ) -> None: ...
     @property
     def choice(self) -> Callable[[Sequence[_KT]], _KT]: ...
@@ -85,6 +249,10 @@ class _TimedCache(Cache[_KT, _VT], Generic[_KT, _VT, _TT]):
         maxsize: float,
         timer: Callable[[], _TT],
         getsizeof: Callable[[_VT], float] | None = None,
+        *,
+        index: bool | IntervalIndex[_KT] | Callable[[_KT, _VT], Any] | None = None,
+        interval_index: bool | IntervalIndex[_KT] | None = None,
+        range_index: bool | IntervalIndex[_KT] | None = None,
     ) -> None: ...
 
     class _Timer(AbstractContextManager[_T]):
@@ -105,6 +273,9 @@ class TTLCache(_TimedCache[_KT, _VT, _TT]):
         ttl: float,
         *,
         getsizeof: Callable[[_VT], float] | None = None,
+        index: bool | IntervalIndex[_KT] | Callable[[_KT, _VT], Any] | None = None,
+        interval_index: bool | IntervalIndex[_KT] | None = None,
+        range_index: bool | IntervalIndex[_KT] | None = None,
     ) -> None: ...
     @overload
     def __init__(
@@ -113,6 +284,10 @@ class TTLCache(_TimedCache[_KT, _VT, _TT]):
         ttl: Any,  # must be "addable" to _TT
         timer: Callable[[], _TT],
         getsizeof: Callable[[_VT], float] | None = None,
+        *,
+        index: bool | IntervalIndex[_KT] | Callable[[_KT, _VT], Any] | None = None,
+        interval_index: bool | IntervalIndex[_KT] | None = None,
+        range_index: bool | IntervalIndex[_KT] | None = None,
     ) -> None: ...
     @property
     def ttl(self) -> Any: ...
@@ -126,6 +301,9 @@ class TLRUCache(_TimedCache[_KT, _VT, _TT]):
         ttu: Callable[[_KT, _VT, float], float],
         *,
         getsizeof: Callable[[_VT], float] | None = None,
+        index: bool | IntervalIndex[_KT] | Callable[[_KT, _VT], Any] | None = None,
+        interval_index: bool | IntervalIndex[_KT] | None = None,
+        range_index: bool | IntervalIndex[_KT] | None = None,
     ) -> None: ...
     @overload
     def __init__(
@@ -134,6 +312,10 @@ class TLRUCache(_TimedCache[_KT, _VT, _TT]):
         ttu: Callable[[_KT, _VT, _TT], _TT],
         timer: Callable[[], _TT],
         getsizeof: Callable[[_VT], float] | None = None,
+        *,
+        index: bool | IntervalIndex[_KT] | Callable[[_KT, _VT], Any] | None = None,
+        interval_index: bool | IntervalIndex[_KT] | None = None,
+        range_index: bool | IntervalIndex[_KT] | None = None,
     ) -> None: ...
     @property
     def ttu(self) -> Callable[[_KT, _VT, _TT], _TT]: ...

@@ -22,6 +22,7 @@ method calls.
 .. testsetup:: *
 
    from cachetools import cached, cachedmethod, LRUCache, TLRUCache, TTLCache
+   from cachetools import IntervalIndex
 
    from unittest import mock
    urllib = mock.MagicMock()
@@ -61,6 +62,14 @@ especially important when using a custom `getsizeof` function, since
 the size of an item's value will only be computed when the item is
 inserted into the cache.
 
+All cache classes also accept an optional interval index.  This is
+useful when cached values cover one or more ranges of a key
+dimension, such as water levels, and only some of those ranges need
+to be recomputed.  Register a key with :meth:`Cache.register` or let
+an `index` callable return its ranges when the item is stored.  Ranges
+are half-open, so the lower bound is included but the upper bound is
+not.  See :ref:`interval-index` for details.
+
 .. note::
 
    Please be aware that all these classes are *not* thread-safe.
@@ -69,7 +78,7 @@ inserted into the cache.
    suitable `lock` object.
 
 .. autoclass:: Cache(maxsize, getsizeof=None)
-   :members: currsize, getsizeof, maxsize
+   :members: currsize, getsizeof, index, interval_index, invalidate, lookup, maxsize, range_index, register
 
    This class discards arbitrary items using :meth:`popitem` to make
    space when necessary.  Derived classes may override :meth:`popitem`
@@ -236,6 +245,62 @@ inserted into the cache.
       returned by :attr:`timer`.
 
       :returns: An iterable of expired `(key, value)` pairs.
+
+
+.. _interval-index:
+
+Interval indexes
+================
+
+An interval index associates each cache key with zero or more
+half-open ranges.  It is optional and independent of a cache's
+eviction and expiration policy.  The cache itself still stores and
+retrieves values by key, so memoizing decorators continue to work
+unchanged.
+
+.. doctest::
+
+   >>> cache = LRUCache(maxsize=4, interval_index=True)
+   >>> cache["a"] = 1
+   >>> cache.register("a", (0, 10), (20, 30))
+   >>> cache.lookup(25)
+   ['a']
+   >>> cache.lookup(10)
+   []
+
+Ranges from different keys may be adjacent.  Since the upper bound is
+excluded, ``(0, 10)`` and ``(10, 20)`` do not overlap.  Registering a
+key again replaces all of its previous ranges, while keeping the
+cached value readable under the same key.
+
+:meth:`Cache.invalidate` removes the keys with any range overlapping
+the given half-open query range and returns the keys actually
+removed.  Items already evicted by the cache policy are not returned.
+For timed caches, expired items are removed first, so they are not
+reported as affected either.  Calling :meth:`Cache.lookup` only
+returns live keys and discards index entries for expired or evicted
+items.
+
+.. doctest::
+
+   >>> cache["b"] = 2
+   >>> cache.register("b", (10, 20))
+   >>> cache.invalidate(0, 10)
+   ['a']
+   >>> cache.lookup(15)
+   ['b']
+
+The index can also be attached after construction with
+:attr:`Cache.interval_index`, or created independently and installed
+with :meth:`IntervalIndex.install`.  The optional `index` constructor
+argument may be :const:`True`, an :class:`IntervalIndex` instance, or
+a callable returning ranges for an item's key and value.  Passing
+:const:`False` or :const:`None` disables it.
+:attr:`Cache.range_index` and :attr:`Cache.index` are aliases of
+:attr:`Cache.interval_index`.
+
+.. autoclass:: IntervalIndex(cache=None)
+   :members:
 
 
 Extending cache classes
