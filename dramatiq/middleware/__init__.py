@@ -21,6 +21,7 @@ from .age_limit import AgeLimit
 from .asyncio import AsyncIO
 from .callbacks import Callbacks
 from .current_message import CurrentMessage
+from .deferral import Defer, DeferralTicket, Deferrals
 from .group_callbacks import GroupCallbacks
 from .middleware import Middleware, MiddlewareError, SkipMessage
 from .pipelines import Pipelines
@@ -34,6 +35,9 @@ __all__ = [
     "Middleware",
     "MiddlewareError",
     "SkipMessage",
+    # Deferrals
+    "Defer",
+    "DeferralTicket",
     # Threading
     "Interrupt",
     "raise_thread_exception",
@@ -42,6 +46,7 @@ __all__ = [
     "AsyncIO",
     "Callbacks",
     "CurrentMessage",
+    "Deferrals",
     "GroupCallbacks",
     "Pipelines",
     "Retries",

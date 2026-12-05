@@ -110,6 +110,9 @@ The following middleware classes are available, but not enabled by default.
 .. autoclass:: dramatiq.middleware.CurrentMessage
    :members: get_current_message
    :member-order: bysource
+.. autoclass:: dramatiq.middleware.Deferrals
+   :members: get, notify, cancel, forget
+.. autoclass:: dramatiq.middleware.DeferralTicket
 .. autoclass:: dramatiq.middleware.GroupCallbacks
 .. autoclass:: dramatiq.middleware.prometheus.Prometheus
 
@@ -130,6 +133,7 @@ The class hierarchy for middleware exceptions:
     +-- Exception
     |   +-- dramatiq.middleware.MiddlewareError
     |       +-- dramatiq.middleware.SkipMessage
+    |           +-- dramatiq.middleware.Defer
     +-- dramatiq.middleware.Interrupt
         +-- dramatiq.middleware.Shutdown
         +-- dramatiq.middleware.TimeLimitExceeded
@@ -138,6 +142,8 @@ The class hierarchy for middleware exceptions:
 .. autoexception:: dramatiq.middleware.MiddlewareError
    :show-inheritance:
 .. autoexception:: dramatiq.middleware.SkipMessage
+   :show-inheritance:
+.. autoexception:: dramatiq.middleware.Defer
    :show-inheritance:
 .. autoexception:: dramatiq.middleware.Interrupt
    :show-inheritance:
