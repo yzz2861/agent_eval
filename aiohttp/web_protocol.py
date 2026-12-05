@@ -701,18 +701,22 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
                     request.remote,
                     exc_info=exc.__cause__,
                 )
+            request._cancel_continuations()
             resp = Response(
                 status=exc.status, reason=exc.reason, text=exc.text, headers=exc.headers
             )
             resp._cookies = exc._cookies
             resp, reset = await self.finish_response(request, resp, start_time)
         except asyncio.CancelledError:
+            request._cancel_continuations()
             raise
         except TimeoutError as exc:
             self.log_debug("Request handler timed out.", exc_info=exc)
+            request._cancel_continuations()
             resp = self.handle_error(request, 504)
             resp, reset = await self.finish_response(request, resp, start_time)
         except Exception as exc:
+            request._cancel_continuations()
             resp = self.handle_error(request, 500, exc)
             resp, reset = await self.finish_response(request, resp, start_time)
         else:
@@ -912,9 +916,16 @@ class RequestHandler(BaseProtocol, Generic[_Request]):
             await prepare_meth(request)
             await resp.write_eof()
         except ConnectionError:
+            request._cancel_continuations()
             await self.log_access(request, resp, start_time)
             return resp, True
+        except BaseException:
+            # The response was not fully written, so its continuation
+            # tickets must not leak into the application's shutdown stage.
+            request._cancel_continuations()
+            raise
 
+        request._commit_continuations()
         await self.log_access(request, resp, start_time)
         return resp, False
 

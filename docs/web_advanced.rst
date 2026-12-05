@@ -1232,6 +1232,46 @@ The task ``listen_to_redis`` will run forever.
 To shut it down correctly :attr:`Application.on_cleanup` signal handler
 may be used to send a cancellation to it.
 
+.. _aiohttp-web-continuation-tickets:
+
+Continuation tickets
+--------------------
+
+Sometimes a request only *starts* the real work: a handler may answer
+``202 Accepted`` as soon as a conversion is queued, while producing
+and persisting the actual results keeps running afterwards.  Spawning
+a bare :func:`asyncio.ensure_future` for such follow-up work is
+fragile: nothing references the task, and when the (sub-)application
+is shut down the unfinished work is silently dropped together with
+the request that started it.
+
+:meth:`Request.register_continuation` hands such a task to the
+application as a *continuation ticket*::
+
+  async def convert_map(request: web.Request) -> web.Response:
+      job = request.match_info["job"]
+      request.register_continuation(lambda: convert_and_store(job))
+      return web.Response(status=202, text="conversion started")
+
+Only an active request may register a ticket: once its response has
+been fully written, the ticket is owned by the request's
+:attr:`~Request.app` alone, which keeps it and waits for it during
+the application's shutdown stage.  If the request fails before its
+response is fully written (for example while preparing the
+response), the ticket is cancelled together with the request
+instead.
+
+Tickets are tracked per application, which is what makes
+:ref:`sub-applications <aiohttp-web-nested-applications>` safe to
+unload: shutting one down settles only its own tickets and never
+cancels a sibling's.  When a parent application shuts down, the
+whole tree stops issuing new tickets immediately and every
+application waits for its outstanding tickets to finish, parents
+before their sub-applications.  Ticket failures are logged to the
+owning application's :attr:`~Application.logger`; the outstanding
+tickets of an application can be inspected via
+:attr:`Application.continuations`.
+
 .. _aiohttp-web-complex-applications:
 
 Complex Applications

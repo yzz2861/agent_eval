@@ -3,7 +3,7 @@ import datetime
 import re
 import string
 import types
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping, MutableMapping
 from re import Pattern
 from tempfile import SpooledTemporaryFile
 from types import MappingProxyType
@@ -135,6 +135,11 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
     _post: MultiDictProxy[str | bytes | FileField] | None = None
     _read_bytes: bytes | None = None
     _pre_handler_error: HTTPBadRequest | None = None
+
+    # Continuation tickets registered by this request and not yet handed
+    # over to the application; None until the first registration.
+    _continuation_tickets: set[asyncio.Task[None]] | None = None
+    _continuations_open: bool = True
 
     def __init__(
         self,
@@ -927,6 +932,23 @@ class BaseRequest(MutableMapping[str | RequestKey[Any], Any], HeadersMixin):
             if isinstance(file_field_object, FileField):
                 file_field_object.file.close()
 
+    def _commit_continuations(self) -> None:
+        # The response has been fully written: the tickets are owned by
+        # the application alone from now on and are waited for during its
+        # shutdown stage.
+        self._continuations_open = False
+        self._continuation_tickets = None
+
+    def _cancel_continuations(self) -> None:
+        # The request failed before its response was fully written:
+        # its tickets are dropped together with it instead of leaking
+        # into the application's shutdown stage.
+        self._continuations_open = False
+        tickets, self._continuation_tickets = self._continuation_tickets, None
+        if tickets:
+            for ticket in tickets:
+                ticket.cancel()
+
 
 class Request(BaseRequest):
 
@@ -981,6 +1003,55 @@ class Request(BaseRequest):
         idx = lst.index(app)
         sublist = list(reversed(lst[: idx + 1]))
         return ChainMapProxy(sublist)
+
+    def register_continuation(
+        self,
+        continuation: (
+            Coroutine[Any, Any, None] | Callable[[], Coroutine[Any, Any, None]]
+        ),
+    ) -> asyncio.Task[None]:
+        """Register a continuation ticket for work outliving this request.
+
+        The ticket is scheduled as a task tracked by the request's
+        :attr:`app`: once the response has been fully written, the
+        application keeps the ticket and waits for it during its
+        shutdown stage, so a handler answering e.g. ``202 Accepted``
+        can safely leave its remaining work (such as persisting
+        results) running in the background.  If the request fails
+        before its response has been fully written, the ticket is
+        cancelled together with the request instead.
+
+        *continuation* is a coroutine, or a zero-argument callable
+        returning one.  Returns the ticket as an :class:`asyncio.Task`.
+
+        Only an active request may register tickets: calling this after
+        the response has finished, or while the application is shutting
+        down, raises :exc:`RuntimeError`.  A coroutine passed to
+        a rejected registration is closed, since it would never be
+        awaited.
+        """
+        rejection: str | None = None
+        if not self._continuations_open:
+            rejection = "the request has already been answered"
+        elif not self.app._accepting_continuations:
+            rejection = "the application is shutting down"
+        if rejection is not None:
+            if asyncio.iscoroutine(continuation):
+                # The coroutine would never be awaited; close it so its
+                # abandonment does not go reported as a leaked coroutine.
+                continuation.close()
+            raise RuntimeError("Cannot register a continuation ticket: " + rejection)
+        app = self.app
+        if callable(continuation):
+            continuation = continuation()
+        ticket = asyncio.create_task(continuation)
+        tickets = self._continuation_tickets
+        if tickets is None:
+            tickets = self._continuation_tickets = set()
+        tickets.add(ticket)
+        app._continuations.add(ticket)
+        ticket.add_done_callback(app._continuation_done)
+        return ticket
 
     async def _prepare_hook(self, response: StreamResponse) -> None:
         match_info = self._match_info

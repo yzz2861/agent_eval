@@ -584,6 +584,41 @@ and :ref:`aiohttp-web-signals` handlers.
 
       .. versionadded:: 3.2
 
+   .. method:: register_continuation(continuation)
+
+      Register a *continuation ticket* for work that should outlive
+      this request, and return the ticket as an :class:`asyncio.Task`.
+
+      The ticket is scheduled as a task tracked by the request's
+      :attr:`app`: once the response has been fully written, the
+      application keeps the ticket and waits for it during its
+      shutdown stage.  This allows a handler to answer e.g.
+      ``202 Accepted`` immediately while its remaining work (such as
+      persisting produced results) keeps running in the background
+      without being dropped when the request finishes.
+
+      If the request fails before its response has been fully
+      written, the ticket is cancelled together with the request
+      instead.
+
+      Tickets are tracked per application: shutting down a
+      sub-application settles only its own tickets and does not
+      affect sibling sub-applications in the same process.
+
+      :param continuation: a coroutine, or a zero-argument callable
+                           returning one, to run as the ticket's task.
+
+      :raise RuntimeError: if the request is no longer active (its
+                           response has finished) or the application
+                           is shutting down.  A coroutine passed to a
+                           rejected registration is closed, since it
+                           would never be awaited.
+
+      .. seealso:: :attr:`Application.continuations` and
+                   :ref:`aiohttp-web-continuation-tickets`.
+
+      .. versionadded:: 4.0
+
    .. note::
 
       You should never create the :class:`Request` instance manually
@@ -1609,6 +1644,15 @@ Application and Router
 
       :class:`logging.Logger` instance for storing application logs.
 
+   .. attribute:: continuations
+
+      Read-only snapshot (:class:`frozenset`) of the outstanding
+      continuation tickets handed over to this application by finished
+      responses and not completed yet, see
+      :meth:`Request.register_continuation`.
+
+      .. versionadded:: 4.0
+
    .. attribute:: debug
 
       Boolean value indicating whether the debug mode is turned on or off.
@@ -1782,6 +1826,13 @@ Application and Router
 
       The purpose of the method is calling :attr:`on_shutdown` signal
       handlers.
+
+      Shutting down also stops issuing new continuation tickets for
+      the whole application tree and waits for the outstanding ones
+      (see :meth:`Request.register_continuation`) to finish, parents
+      before their sub-applications.  Failures surfacing from tickets
+      during this wait are logged to the owning application's
+      :attr:`logger`.
 
    .. method:: cleanup()
       :async:

@@ -1,0 +1,6 @@
+Added continuation tickets: :meth:`aiohttp.web.Request.register_continuation`
+lets an active request hand follow-up work (e.g. persisting results after a
+``202 Accepted`` response) to its application as a task that is kept after
+the response finishes and awaited during the application's shutdown stage.
+Tickets are tracked per application, so unloading one sub-application never
+cancels a sibling's work -- by :user:`yzz`.

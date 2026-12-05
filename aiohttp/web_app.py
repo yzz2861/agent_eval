@@ -90,6 +90,9 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
         "_client_max_size",
         "_client_max_fields",
         "_cleanup_ctx",
+        "_continuations",
+        "_accepting_continuations",
+        "_awaiting_continuations",
     )
 
     def __init__(
@@ -131,6 +134,14 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
         self._cleanup_ctx = CleanupContext()
         self._on_startup.append(self._cleanup_ctx._on_startup)
         self._on_cleanup.append(self._cleanup_ctx._on_cleanup)
+        # Outstanding continuation tickets registered by requests routed to
+        # this application.  Kept here, not on the request, so the work
+        # survives the response it was registered from and is waited for
+        # when this application (and only this one) shuts down.
+        self._continuations: set[asyncio.Task[None]] = set()
+        self._accepting_continuations = True
+        self._awaiting_continuations = False
+        self._on_shutdown.append(self._settle_continuations)
         self._client_max_size = client_max_size
         self._client_max_fields = client_max_fields
 
@@ -339,6 +350,16 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
     def middlewares(self) -> _Middlewares:
         return self._middlewares
 
+    @property
+    def continuations(self) -> frozenset[asyncio.Task[None]]:
+        """Outstanding continuation tickets registered on this application.
+
+        Read-only snapshot of the tickets handed over by finished
+        responses and not completed yet, see
+        :meth:`Request.register_continuation`.
+        """
+        return frozenset(self._continuations)
+
     async def startup(self) -> None:
         """Causes on_startup signal
 
@@ -363,6 +384,38 @@ class Application(MutableMapping[str | AppKey[Any], Any]):
         else:
             # If an exception occurs in startup, ensure cleanup contexts are completed.
             await self._cleanup_ctx._on_cleanup(self)
+
+    def _continuation_done(self, ticket: asyncio.Task[None]) -> None:
+        self._continuations.discard(ticket)
+        if self._awaiting_continuations or ticket.cancelled():
+            # Failures surfacing during the shutdown wait are reported by
+            # _settle_continuations() instead.
+            return
+        if (exc := ticket.exception()) is not None:
+            self.logger.exception("Continuation ticket %r failed", ticket, exc_info=exc)
+
+    def _close_continuations(self) -> None:
+        # Stop issuing tickets for the whole tree up front, so a parent
+        # shutting down takes its sub-applications out of circulation
+        # immediately instead of after its own tickets have settled.
+        self._accepting_continuations = False
+        for subapp in self._subapps:
+            subapp._close_continuations()
+
+    async def _settle_continuations(self, app: "Application") -> None:
+        self._close_continuations()
+        self._awaiting_continuations = True
+        tickets = list(self._continuations)
+        if not tickets:
+            return
+        results = await asyncio.gather(*tickets, return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(
+                result, asyncio.CancelledError
+            ):
+                self.logger.exception(
+                    "Continuation ticket failed during shutdown", exc_info=result
+                )
 
     def _prepare_middleware(self) -> Iterator[Middleware]:
         yield from reversed(self._middlewares)
