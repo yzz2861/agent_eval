@@ -21,7 +21,7 @@ import warnings
 
 from .actor import Actor, actor
 from .broker import Broker, Consumer, MessageProxy, get_broker, set_broker
-from .composition import group, pipeline
+from .composition import ResultSlot, group, pipeline
 from .encoder import Encoder, JSONEncoder, PickleEncoder
 from .errors import (
     ActorNotFound,
@@ -40,6 +40,7 @@ from .generic import GenericActor
 from .logging import get_logger
 from .message import Message, get_encoder, set_encoder
 from .middleware import Middleware
+from .results import ResultValidationError
 from .worker import ConsumerThread, Worker, WorkerThread
 
 __all__ = [
@@ -54,6 +55,7 @@ __all__ = [
     "get_broker",
     "set_broker",
     # Composition
+    "ResultSlot",
     "group",
     "pipeline",
     # Encoding
@@ -80,6 +82,7 @@ __all__ = [
     "set_encoder",
     # Middlware
     "Middleware",
+    "ResultValidationError",
     # Workers
     "Worker",
     "ConsumerThread",

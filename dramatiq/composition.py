@@ -16,16 +16,52 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 from __future__ import annotations
 
+import dataclasses
 import time
-from typing import TYPE_CHECKING, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 from uuid import uuid4
 
 from .broker import get_broker
 from .rate_limits import Barrier
-from .results import ResultMissing
+from .results import ResultFailure, ResultMissing, ResultValidationError
 
 if TYPE_CHECKING:
     from .message import Message
+
+    SlotValidator = Callable[[Any], bool]
+else:
+    SlotValidator = Callable
+
+_UNSET = object()
+
+
+@dataclasses.dataclass
+class ResultSlot:
+    """An explicitly positioned message result in a group.
+
+    Parameters:
+      position: The logical result position. Tuples are preserved and
+        integers are treated as a one-dimensional position.
+      message: The message, group or pipeline that produces the result.
+      validator: An optional predicate that must accept a completed
+        result before it is exposed as a completed slot value.
+      expected_version: An optional application-level result version.
+        Results carrying a different ``result_version`` option are
+        rejected even when the replacing message has completed.
+    """
+
+    position: Any
+    message: Any
+    validator: Optional[SlotValidator] = None
+    expected_version: Any = None
+    attempt: int = dataclasses.field(default=0, compare=False)
+
+    def __post_init__(self):
+        if not isinstance(self.position, tuple):
+            self.position = (self.position,)
+
+    def copy(self):
+        return dataclasses.replace(self)
 
 
 class pipeline:
@@ -181,17 +217,52 @@ class pipeline:
 class group:
     """Run a group of actors in parallel.
 
+    Plain children retain Dramatiq's ordered group behavior. Children
+    wrapped in :class:`ResultSlot` additionally get stable positions,
+    application-level version checks, per-slot validation and partial
+    reads.
+
     Parameters:
-      children(Iterator[Message|group|pipeline]): A sequence of
-        messages, groups or pipelines.
+      children(Iterator[Message|group|pipeline|ResultSlot]): A sequence
+        of messages, groups, pipelines or result slots.
       broker(Broker): The broker to run the group on.  Defaults to the
         current global broker.
+      validators(Callable|dict[Any, Callable]): An optional validator
+        for all slots, or a mapping from slot position to validator.
     """
 
-    def __init__(self, children, *, broker=None):
-        self.children = list(children)
+    def __init__(self, children, *, broker=None, validators=None):
+        self.children = []
         self.broker = broker or get_broker()
         self.completion_callbacks = []
+        self.slots = {}
+        self.slot_mode = False
+
+        children = list(children)
+        explicit_slots = [isinstance(child, ResultSlot) for child in children]
+        has_explicit_slots = any(explicit_slots)
+        all_are_explicit_slots = all(explicit_slots) if explicit_slots else False
+        if has_explicit_slots and not all_are_explicit_slots:
+            raise TypeError("Groups cannot mix ResultSlot and non-slot children.")
+
+        if validators is not None and not callable(validators):
+            validators = dict(validators)
+
+        if has_explicit_slots:
+            self.slot_mode = True
+            for index, child in enumerate(children):
+                slot = child.copy()
+                validator = self._lookup_validator(validators, slot.position)
+                if validator is not None:
+                    slot.validator = validator
+                self._set_slot(slot, index, slot.message)
+        elif validators is not None:
+            self.slot_mode = True
+            for index, child in enumerate(children):
+                slot = ResultSlot((index,), child, self._lookup_validator(validators, (index,)))
+                self._set_slot(slot, index, child)
+        else:
+            self.children = children
 
     def __len__(self):
         """Returns the size of the group."""
@@ -218,6 +289,82 @@ class group:
           message(Message)
         """
         self.completion_callbacks.append(message.asdict())
+
+    @staticmethod
+    def _lookup_validator(validators, position):
+        if validators is None:
+            return None
+        if callable(validators):
+            return validators
+        if position in validators:
+            return validators[position]
+        if len(position) == 1 and position[0] in validators:
+            return validators[position[0]]
+        return None
+
+    def _set_slot(self, slot, index, child):
+        if slot.position in self.slots:
+            raise ValueError("Duplicate result slot position: %r" % (slot.position,))
+        self.slots[slot.position] = slot
+        self.children.insert(index, child)
+
+    @staticmethod
+    def _deadline_timeout(deadline):
+        if deadline is None:
+            return None
+        return max(0, int((deadline - time.monotonic()) * 1000))
+
+    @staticmethod
+    def _mark_slot_message(message, slot):
+        marked_version = message.options.get(
+            "result_version",
+            message.options.get("group_slot_version", slot.expected_version),
+        )
+        return message.copy(
+            options={
+                "group_slot_position": slot.position,
+                "group_slot_attempt": slot.attempt,
+                "group_slot_version": marked_version,
+                "result_version": marked_version,
+            }
+        )
+
+    def _mark_slot_child(self, child, slot):
+        if isinstance(child, pipeline):
+            marked_messages = []
+            for message in child.messages:
+                if message is child.messages[-1]:
+                    marked_messages.append(self._mark_slot_message(message, slot))
+                else:
+                    marked_messages.append(message)
+            return pipeline(marked_messages, broker=child.broker)
+        if isinstance(child, group):
+            marked_group = group(
+                [self._mark_slot_child(inner_child, slot) for inner_child in child.children],
+                broker=child.broker,
+            )
+            marked_group.slot_mode = child.slot_mode
+            return marked_group
+        return self._mark_slot_message(child, slot)
+
+    def _prepared_children(self):
+        if not self.slot_mode:
+            return self.children
+
+        prepared = []
+        for child in self.children:
+            slot = next(slot for slot in self.slots.values() if slot.message is child)
+            prepared.append(self._mark_slot_child(child, slot))
+        return prepared
+
+    def _terminal_messages(self, child):
+        if isinstance(child, pipeline):
+            yield from self._terminal_messages(child.messages[-1])
+        elif isinstance(child, group):
+            for inner_child in child.children:
+                yield from self._terminal_messages(inner_child)
+        else:
+            yield child
 
     @property
     def completed(self):
@@ -246,6 +393,9 @@ class group:
         Returns:
           int: The total number of results.
         """
+        if self.slot_mode:
+            return len(self.get_partial_results())
+
         count = 0
         for child in self.children:
             try:
@@ -259,6 +409,149 @@ class group:
 
         return count
 
+    def _get_slot_result(self, slot, *, block=False, timeout=None):
+        child = self._mark_slot_child(slot.message, slot)
+        backend = self.broker.get_results_backend()
+
+        if isinstance(child, (group, pipeline)):
+            result = child.get_result(block=block, timeout=timeout)
+        else:
+            result = child.get_result(backend=backend, block=block, timeout=timeout)
+
+        for terminal_message in self._terminal_messages(child):
+            slot_attempt = terminal_message.options.get("group_slot_attempt")
+            if slot_attempt != slot.attempt:
+                raise ResultValidationError(
+                    "Result for slot %r is from attempt %r but attempt %r is current."
+                    % (slot.position, slot_attempt, slot.attempt),
+                    slot=slot,
+                    result=None,
+                )
+
+            message_version = terminal_message.options.get(
+                "result_version",
+                terminal_message.options.get("group_slot_version"),
+            )
+            if slot.expected_version is not None and message_version != slot.expected_version:
+                error = ResultValidationError(
+                    "Result for slot %r has version %r but %r was expected."
+                    % (slot.position, message_version, slot.expected_version),
+                    slot=slot,
+                    result=result,
+                )
+                raise error
+
+        if slot.validator is not None and not slot.validator(result):
+            raise ResultValidationError(
+                "Result for slot %r failed validation." % (slot.position,),
+                slot=slot,
+                result=result,
+            )
+
+        return result
+
+    def get_slot_result(self, position, *, block=False, timeout=None):
+        """Get the validated result for one explicitly declared slot.
+
+        Missing, failed, stale and invalid results are never returned
+        as a completed value. Non-blocking reads raise
+        :class:`ResultMissing` for slots without an accepted result.
+        """
+        if not self.slot_mode:
+            raise RuntimeError("This group does not use result slots.")
+        if not isinstance(position, tuple):
+            position = (position,)
+        return self._get_slot_result(self.slots[position], block=block, timeout=timeout)
+
+    def get_partial_results(self):
+        """Return a mapping of position to every currently accepted result.
+
+        Slots that are missing, failed, stale or invalid are omitted,
+        so pending intermediate values are not exposed as completed
+        values.
+        """
+        results = {}
+        if not self.slot_mode:
+            return results
+
+        for position, slot in self.slots.items():
+            try:
+                results[position] = self._get_slot_result(slot)
+            except (ResultFailure, ResultMissing, ResultValidationError):
+                continue
+        return results
+
+    def get_slot_statuses(self):
+        """Return the current status of each explicitly declared slot."""
+        statuses = {}
+        for position, slot in self.slots.items():
+            try:
+                self._get_slot_result(slot)
+            except ResultValidationError:
+                statuses[position] = "invalid"
+            except ResultMissing:
+                statuses[position] = "missing"
+            except Exception as exception:
+                statuses[position] = "failed: " + type(exception).__name__
+            else:
+                statuses[position] = "complete"
+        return statuses
+
+    def get_slots(self):
+        """Return a copy of the current slots keyed by declared position."""
+        return dict(self.slots)
+
+    def get_missing_slots(self):
+        """Return positions whose current attempt has no readable result."""
+        return [position for position, status in self.get_slot_statuses().items() if status == "missing"]
+
+    def get_invalid_slots(self):
+        """Return positions whose latest result failed version or format checks."""
+        return [position for position, status in self.get_slot_statuses().items() if status == "invalid"]
+
+    def get_incomplete_slots(self):
+        """Return positions without an accepted completed result."""
+        return [position for position, status in self.get_slot_statuses().items() if status != "complete"]
+
+    def update_slot(
+        self,
+        position,
+        message,
+        *,
+        validator=_UNSET,
+        expected_version=_UNSET,
+        run=False,
+        delay=None,
+    ):
+        """Replace one slot without changing or clearing other slots."""
+        if not self.slot_mode:
+            raise RuntimeError("This group does not use result slots.")
+        if not isinstance(position, tuple):
+            position = (position,)
+
+        old_slot = self.slots[position]
+        new_slot = ResultSlot(
+            position,
+            message,
+            old_slot.validator if validator is _UNSET else validator,
+            old_slot.expected_version if expected_version is _UNSET else expected_version,
+            old_slot.attempt + 1,
+        )
+        self.slots[position] = new_slot
+
+        index = self.children.index(old_slot.message)
+        self.children[index] = message
+
+        marked_message = self._mark_slot_child(message, new_slot)
+        if run:
+            if isinstance(marked_message, (group, pipeline)):
+                marked_message.run(delay=delay)
+            else:
+                self.broker.enqueue(marked_message, delay=delay)
+        return self
+
+    replace_slot = update_slot
+
     def run(self, *, delay=None):
         """Run the actors in this group.
 
@@ -269,6 +562,8 @@ class group:
         Returns:
           group: This same group.
         """
+        children = self._prepared_children()
+
         if self.completion_callbacks:
             from .middleware.group_callbacks import GroupCallbacks
 
@@ -291,8 +586,8 @@ class group:
             completion_barrier = Barrier(rate_limiter_backend, completion_uuid, ttl=barrier_ttl)
             completion_barrier.create(len(self.children))
 
-            children = []
-            for child in self.children:
+            callback_children = []
+            for child in children:
                 if isinstance(child, group):
                     raise NotImplementedError
 
@@ -305,10 +600,10 @@ class group:
                         }
                     )
 
-                    children.append(pipeline(pipeline_children, broker=child.broker))
+                    callback_children.append(pipeline(pipeline_children, broker=child.broker))
 
                 else:
-                    children.append(
+                    callback_children.append(
                         child.copy(
                             options={
                                 "group_completion_uuid": completion_uuid,
@@ -316,8 +611,7 @@ class group:
                             }
                         )
                     )
-        else:
-            children = self.children
+            children = callback_children
 
         for child in children:
             if isinstance(child, (group, pipeline)):
@@ -343,6 +637,10 @@ class group:
         Returns:
           A result generator.
         """
+        if self.slot_mode:
+            yield from self._get_slot_results(block=block, timeout=timeout)
+            return
+
         deadline = None
         if timeout:
             deadline = time.monotonic() + timeout / 1000
@@ -358,6 +656,38 @@ class group:
             else:
                 backend = self.broker.get_results_backend()
                 yield child.get_result(backend=backend, block=block, timeout=timeout)
+
+    def get_result(self, *, block=False, timeout=None):
+        """Get all group results in their declared logical shape."""
+        results = list(self.get_results(block=block, timeout=timeout))
+        if not self.slot_mode:
+            return results
+        return self._shape_results(dict(zip(self.slots.keys(), results)))
+
+    def _get_slot_results(self, *, block=False, timeout=None):
+        deadline = None
+        if timeout:
+            deadline = time.monotonic() + timeout / 1000
+
+        for slot in self.slots.values():
+            slot_timeout = self._deadline_timeout(deadline)
+            yield self._get_slot_result(slot, block=block, timeout=slot_timeout)
+
+    @staticmethod
+    def _shape_results(values):
+        positions = list(values)
+        if all(len(position) == 1 for position in positions):
+            return [values[position] for position in sorted(positions)]
+
+        row_indices = sorted({position[0] for position in positions})
+        shaped = []
+        for row_index in row_indices:
+            row_positions = sorted(position for position in positions if position[0] == row_index)
+            if all(len(position) == 2 for position in row_positions):
+                shaped.append([values[position] for position in row_positions])
+            else:
+                shaped.append({position[1:]: values[position] for position in row_positions})
+        return shaped
 
     def wait(self, *, timeout=None):
         """Block until all the jobs in the group have finished or

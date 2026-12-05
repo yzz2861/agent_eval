@@ -35,6 +35,8 @@ Message Composition
 
 .. autoclass:: group
    :members:
+.. autoclass:: ResultSlot
+   :members:
 .. autoclass:: pipeline
    :members:
 

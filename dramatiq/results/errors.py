@@ -40,3 +40,12 @@ class ResultFailure(ResultError):
 
         self.orig_exc_type = orig_exc_type
         self.orig_exc_msg = orig_exc_msg
+
+
+class ResultValidationError(ResultError):
+    """Raised when a completed result does not satisfy a slot validator."""
+
+    def __init__(self, message="", *, slot=None, result=None):  # noqa: B042
+        super().__init__(message)
+        self.slot = slot
+        self.result = result

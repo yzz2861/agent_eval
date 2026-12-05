@@ -87,6 +87,35 @@ Or you can iterate over the results::
 Results are returned in the same order that the messages were added to
 the group.
 
+For workflows such as raster tiling, where each message fills a known
+grid cell and individual cells may be retried independently, wrap the
+messages in ``ResultSlot`` objects::
+
+  g = group([
+      ResultSlot((0, 0), crop_tile.message(0, 0), expected_version=2),
+      ResultSlot((0, 1), crop_tile.message(0, 1), expected_version=2),
+      ResultSlot((1, 0), crop_tile.message(1, 0), expected_version=2),
+      ResultSlot((1, 1), crop_tile.message(1, 1), expected_version=2),
+  ], validators=is_valid_tile).run()
+
+Before every cell has completed, ``get_partial_results`` returns only
+the slots whose results have completed and passed their checks.  Use
+``get_incomplete_slots`` or ``get_invalid_slots`` to find the cells
+that still need work.  Invalid, failed, stale or pending results are
+never included as completed values::
+
+  partial = g.get_partial_results()
+  missing = g.get_incomplete_slots()
+
+To replace one cell without discarding the other accepted cells, call
+``update_slot``.  Late results from the replaced attempt are ignored by
+the slot's attempt metadata::
+
+  g.update_slot((1, 0), crop_tile.message(1, 0), run=True)
+
+When all slots have been accepted, ``get_result`` preserves the
+declared two-dimensional positions.
+
 Pipelines
 ^^^^^^^^^
 

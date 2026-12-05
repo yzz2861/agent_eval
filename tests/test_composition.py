@@ -6,9 +6,9 @@ from threading import Condition, Event
 import pytest
 
 import dramatiq
-from dramatiq import group, middleware, pipeline
+from dramatiq import ResultSlot, group, middleware, pipeline
 from dramatiq.middleware import GroupCallbacks
-from dramatiq.results import Results, ResultTimeout
+from dramatiq.results import ResultFailure, ResultMissing, Results, ResultTimeout, ResultValidationError
 
 
 def test_messages_can_be_piped(stub_broker):
@@ -298,6 +298,193 @@ def test_groups_completion_count_works_for_tasks_finishing_out_of_order(stub_bro
 
     # Finally, completed should be true
     assert g.completed
+
+
+def test_group_slots_support_partial_reads_version_checks_and_2d_positions(stub_broker, result_backend):
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def tile(value):
+        return value
+
+    messages = {
+        (0, 0): tile.message({"version": 2, "data": "top-left"}),
+        (0, 1): tile.message_with_options(args=({"version": 1, "data": "top-right"},), result_version=1),
+        (1, 0): tile.message({"version": 2, "data": "bottom-left"}),
+        (1, 1): tile.message({"version": 2, "data": "bottom-right"}),
+    }
+    slots = [ResultSlot(position, message, expected_version=2) for position, message in messages.items()]
+    g = group(slots)
+    prepared = g._prepared_children()
+
+    # Simulate completion in an order unrelated to the declared grid.
+    for message in [prepared[2], prepared[0], prepared[3], prepared[1]]:
+        stub_broker.enqueue(message)
+        result_backend.store_result(message, tile(*message.args), 60000)
+
+    assert g.get_partial_results() == {
+        (0, 0): {"version": 2, "data": "top-left"},
+        (1, 0): {"version": 2, "data": "bottom-left"},
+        (1, 1): {"version": 2, "data": "bottom-right"},
+    }
+    assert g.get_incomplete_slots() == [(0, 1)]
+    assert g.get_slot_statuses()[(0, 1)] == "invalid"
+    with pytest.raises(ResultValidationError):
+        g.get_slot_result((0, 1))
+
+    replacement = tile.message({"version": 2, "data": "replaced"})
+    g.update_slot((0, 1), replacement, expected_version=2, run=True)
+    replacement_message = g._prepared_children()[1]
+    result_backend.store_result(replacement_message, tile(*replacement_message.args), 60000)
+
+    assert g.get_partial_results()[(0, 0)] == {"version": 2, "data": "top-left"}
+    assert g.get_result(block=True) == [
+        [{"version": 2, "data": "top-left"}, {"version": 2, "data": "replaced"}],
+        [{"version": 2, "data": "bottom-left"}, {"version": 2, "data": "bottom-right"}],
+    ]
+
+
+def test_group_slots_ignore_duplicate_delivery_and_replace_failed_slot(stub_broker, result_backend):
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def tile(payload):
+        return payload
+
+    good_message = tile.message({"format": "tile", "id": "good"})
+    failing_message = tile.message({"format": "broken"})
+    g = group(
+        [
+            ResultSlot((0, 0), good_message, validator=lambda result: result.get("format") == "tile"),
+            ResultSlot((0, 1), failing_message, validator=lambda result: result.get("format") == "tile"),
+        ]
+    )
+    prepared_good = g._prepared_children()[0]
+    prepared_failing = g._prepared_children()[1]
+
+    good_value = good_message.args[0]
+    stub_broker.enqueue(prepared_good)
+    result_backend.store_result(prepared_good, good_value, 60000)
+    stub_broker.enqueue(prepared_good)
+    result_backend.store_result(prepared_good, good_value, 60000)
+    stub_broker.enqueue(prepared_failing)
+    result_backend.store_exception(prepared_failing, RuntimeError("boom"), 60000)
+
+    assert g.get_partial_results() == {(0, 0): {"format": "tile", "id": "good"}}
+    assert g.get_slot_statuses() == {(0, 0): "complete", (0, 1): "failed: ResultFailure"}
+    with pytest.raises(ResultFailure):
+        g.get_slot_result((0, 1))
+
+    replacement = tile.message({"format": "tile", "id": "replaced"})
+    g.update_slot((0, 1), replacement, run=True)
+    prepared_replacement = g._prepared_children()[1]
+    result_backend.store_result(prepared_replacement, tile(*prepared_replacement.args), 60000)
+
+    assert g.get_result(block=True) == [[{"format": "tile", "id": "good"}, {"format": "tile", "id": "replaced"}]]
+
+
+def test_group_slot_replacement_ignores_late_attempts_without_clearing_other_slots(stub_broker, result_backend):
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def tile(value):
+        return value
+
+    first_message = tile.message({"format": "raw", "id": "first"})
+    stable_message = tile.message({"format": "tile", "id": "stable"})
+    g = group(
+        [
+            ResultSlot((0, 0), first_message, validator=lambda value: value.get("format") == "tile"),
+            ResultSlot((0, 1), stable_message, validator=lambda value: value.get("format") == "tile"),
+        ]
+    )
+    first_prepared = g._prepared_children()[0]
+    stable_prepared = g._prepared_children()[1]
+    result_backend.store_result(first_prepared, first_prepared.args[0], 60000)
+    result_backend.store_result(stable_prepared, stable_prepared.args[0], 60000)
+
+    replacement = tile.message({"format": "tile", "id": "replacement"})
+    g.update_slot((0, 0), replacement, run=True)
+    replacement_prepared = g._prepared_children()[0]
+    result_backend.store_result(replacement_prepared, replacement.args[0], 60000)
+    result_backend.store_result(first_prepared, first_prepared.args[0], 60000)
+
+    assert g.get_partial_results() == {
+        (0, 0): {"format": "tile", "id": "replacement"},
+        (0, 1): {"format": "tile", "id": "stable"},
+    }
+    assert g.get_slots()[(0, 0)].attempt == 1
+
+
+def test_group_slots_support_completion_callbacks(stub_broker, stub_worker, rate_limiter_backend):
+    stub_broker.add_middleware(GroupCallbacks(rate_limiter_backend))
+    completed = Event()
+
+    @dramatiq.actor
+    def tile():
+        return None
+
+    @dramatiq.actor
+    def finalize():
+        completed.set()
+
+    g = dramatiq.group([ResultSlot((0, index), tile.message()) for index in range(3)])
+    g.add_completion_callback(finalize.message())
+    g.run()
+
+    assert completed.wait(5)
+
+
+def test_group_slot_replacement_can_clear_version_requirement(stub_broker, result_backend):
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def tile(value):
+        return value
+
+    stale_message = tile.message_with_options(args=({"id": "stale"},), result_version=1)
+    g = dramatiq.group([ResultSlot((0, 0), stale_message, expected_version=2)])
+    stale_prepared = g._prepared_children()[0]
+    result_backend.store_result(stale_prepared, stale_prepared.args[0], 60000)
+    assert g.get_invalid_slots() == [(0, 0)]
+
+    replacement = tile.message({"id": "replacement"})
+    g.update_slot((0, 0), replacement, expected_version=None, run=True)
+    replacement_prepared = g._prepared_children()[0]
+    result_backend.store_result(replacement_prepared, replacement.args[0], 60000)
+
+    assert g.get_result() == [[{"id": "replacement"}]]
+
+
+def test_group_slots_do_not_expose_invalid_or_pending_values(stub_broker, result_backend):
+    stub_broker.add_middleware(Results(backend=result_backend))
+
+    @dramatiq.actor(store_results=True)
+    def tile(value):
+        return value
+
+    valid_message = tile.message({"format": "tile"})
+    invalid_message = tile.message({"format": "raw"})
+    pending_message = tile.message({"format": "tile"})
+    g = group(
+        [
+            ResultSlot((0, 0), valid_message, validator=lambda value: value.get("format") == "tile"),
+            ResultSlot((0, 1), invalid_message, validator=lambda value: value.get("format") == "tile"),
+            ResultSlot((1, 0), pending_message, validator=lambda value: value.get("format") == "tile"),
+        ]
+    )
+    prepared = g._prepared_children()
+    result_backend.store_result(prepared[0], prepared[0].args[0], 60000)
+    result_backend.store_result(prepared[1], prepared[1].args[0], 60000)
+
+    assert g.get_partial_results() == {(0, 0): {"format": "tile"}}
+    assert g.get_missing_slots() == [(1, 0)]
+    assert g.get_incomplete_slots() == [(0, 1), (1, 0)]
+    assert g.get_invalid_slots() == [(0, 1)]
+    with pytest.raises(ResultValidationError):
+        list(g.get_results())
+    with pytest.raises(ResultValidationError):
+        g.get_slot_result((0, 1))
 
 
 def test_pipeline_does_not_continue_to_next_actor_when_message_is_marked_as_failed(stub_broker, stub_worker):

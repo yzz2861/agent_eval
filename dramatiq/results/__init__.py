@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 from .backend import Missing, ResultBackend
-from .errors import ResultError, ResultFailure, ResultMissing, ResultTimeout
+from .errors import ResultError, ResultFailure, ResultMissing, ResultTimeout, ResultValidationError
 from .middleware import Results
 
 __all__ = [
@@ -28,5 +28,6 @@ __all__ = [
     "ResultFailure",
     "ResultTimeout",
     "ResultMissing",
+    "ResultValidationError",
     "Results",
 ]
