@@ -106,6 +106,19 @@ Read the :ref:`Settings tutorial <tutorial-settings>` for details.
    * `least-frequently-used` - evict least frequently used keys first.
    * `none` - never evict keys.
 
+Inspection
+----------
+
+.. autoclass:: diskcache.InspectResult
+   :members:
+
+.. autoexception:: diskcache.InspectError
+
+.. data:: diskcache.INSPECT_MISSING
+.. data:: diskcache.INSPECT_EXPIRED
+.. data:: diskcache.INSPECT_UNREADABLE
+.. data:: diskcache.INSPECT_FILE_MISSING
+
 Disk
 ----
 

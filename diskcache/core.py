@@ -11,6 +11,7 @@ import os
 import os.path as op
 import pickle
 import pickletools
+import shutil
 import sqlite3
 import struct
 import tempfile
@@ -384,6 +385,67 @@ class EmptyDirWarning(UserWarning):
     """Warning used by Cache.check for empty directories."""
 
 
+INSPECT_MISSING = Constant('INSPECT_MISSING')
+INSPECT_EXPIRED = Constant('INSPECT_EXPIRED')
+INSPECT_UNREADABLE = Constant('INSPECT_UNREADABLE')
+INSPECT_FILE_MISSING = Constant('INSPECT_FILE_MISSING')
+
+
+class InspectError(OSError):
+    """Raised when a read-only cache inspection cannot read the database."""
+
+
+class InspectResult(tuple):
+    """Read-only result of inspecting a cache key."""
+
+    __slots__ = ()
+
+    def __new__(
+        cls,
+        status,
+        key=None,
+        expire_time=None,
+        filename=None,
+        error=None,
+    ):
+        return tuple.__new__(
+            cls,
+            (status, key, expire_time, filename, error),
+        )
+
+    def __repr__(self):
+        return (
+            'InspectResult(status=%r, key=%r, expire_time=%r, filename=%r,'
+            ' error=%r)'
+            % self
+        )
+
+    @property
+    def status(self):
+        """Inspection status of the cache key."""
+        return self[0]
+
+    @property
+    def key(self):
+        """Deserialized cache key."""
+        return self[1]
+
+    @property
+    def expire_time(self):
+        """Expiration timestamp of the cache row."""
+        return self[2]
+
+    @property
+    def filename(self):
+        """Relative filename of the corresponding value file."""
+        return self[3]
+
+    @property
+    def error(self):
+        """Error encountered while checking the value file."""
+        return self[4]
+
+
 def args_to_key(base, args, kwargs, typed, ignore):
     """Create cache key out of function arguments.
 
@@ -673,6 +735,59 @@ class Cache:
                     time.sleep(0.001)
 
         return _execute_with_retry
+
+    @cl.contextmanager
+    def _inspect_transact(self, retry=False):
+        source_path = op.join(self._directory, DBNAME)
+        start = time.time()
+
+        while True:
+            snapshot_dir = tempfile.mkdtemp(prefix='diskcache-inspect-')
+            snapshot_path = op.join(snapshot_dir, DBNAME)
+
+            try:
+                if not op.exists(source_path):
+                    raise OSError(
+                        errno.ENOENT,
+                        'database file not found: %s' % source_path,
+                    )
+
+                for suffix in ('', '-wal', '-shm'):
+                    full_path = source_path + suffix
+
+                    if op.exists(full_path):
+                        shutil.copyfile(full_path, snapshot_path + suffix)
+
+                con = sqlite3.connect(
+                    snapshot_path,
+                    timeout=self._timeout,
+                    isolation_level=None,
+                )
+                break
+            except OSError as error:
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
+                raise InspectError(error.errno, str(error)) from None
+            except sqlite3.OperationalError as error:
+                shutil.rmtree(snapshot_dir, ignore_errors=True)
+                if retry and time.time() - start <= 60:
+                    time.sleep(0.001)
+                    continue
+                raise InspectError(None, str(error)) from None
+
+        try:
+            con.execute('BEGIN DEFERRED')
+            yield con.execute
+        except sqlite3.OperationalError:
+            con.execute('ROLLBACK')
+            raise Timeout from None
+        except BaseException:
+            con.execute('ROLLBACK')
+            raise
+        else:
+            con.execute('COMMIT')
+        finally:
+            con.close()
+            shutil.rmtree(snapshot_dir, ignore_errors=True)
 
     @cl.contextmanager
     def transact(self, retry=False):
@@ -1270,6 +1385,112 @@ class Cache:
         rows = sql(select, (db_key, raw, time.time())).fetchall()
 
         return bool(rows)
+
+    def _inspect_file(self, filename):
+        if filename is None:
+            return None, None
+
+        full_path = op.join(self._directory, filename)
+
+        try:
+            os.stat(full_path)
+        except OSError as error:
+            if error.errno == errno.ENOENT:
+                return INSPECT_FILE_MISSING, None
+            return INSPECT_UNREADABLE, error
+
+        return None, None
+
+    def inspect(self, key, retry=False):
+        """Inspect `key` without reading, updating, or deleting cache data.
+
+        The result status is ``None`` for a readable, unexpired item,
+        :data:`INSPECT_MISSING` when no row matches `key`,
+        :data:`INSPECT_EXPIRED` when the row has expired,
+        :data:`INSPECT_UNREADABLE` when the value file cannot be stat'd, and
+        :data:`INSPECT_FILE_MISSING` when the row references a missing file.
+
+        Only SQLite metadata and file metadata are read. Value files are never
+        opened and values are not deserialized. Statistics and eviction data
+        are not updated.
+
+        :param key: key for item
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: InspectResult for `key`
+        :raises Timeout: if database timeout occurs
+
+        """
+        db_key, raw = self._disk.put(key)
+        now = time.time()
+        select = (
+            'SELECT expire_time, filename FROM Cache'
+            ' WHERE key = ? AND raw = ?'
+        )
+
+        with self._inspect_transact(retry) as sql:
+            rows = sql(select, (db_key, raw)).fetchall()
+
+            if not rows:
+                return InspectResult(INSPECT_MISSING, key)
+
+            ((expire_time, filename),) = rows
+
+            if expire_time is not None and expire_time <= now:
+                return InspectResult(
+                    INSPECT_EXPIRED,
+                    key,
+                    expire_time,
+                    filename,
+                )
+
+            status, error = self._inspect_file(filename)
+            return InspectResult(status, key, expire_time, filename, error)
+
+    def inspect_all(self, retry=False):
+        """Return a stable, read-only snapshot of every cache row.
+
+        The SQLite database and existing WAL files are copied into a private
+        temporary directory. The query runs in one transaction against that
+        snapshot. File checks use :func:`os.stat`, so value files are not
+        opened and their contents are not read. The inspection does not update
+        statistics, expire rows, remove files, or modify the cache directory.
+
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: tuple of InspectResult values
+        :raises Timeout: if database timeout occurs
+
+        """
+        now = time.time()
+        select = (
+            'SELECT key, raw, expire_time, filename FROM Cache'
+            ' ORDER BY rowid'
+        )
+
+        with self._inspect_transact(retry) as sql:
+            rows = sql(select).fetchall()
+
+            results = []
+
+            for db_key, raw, expire_time, filename in rows:
+                item_key = self._disk.get(db_key, raw)
+
+                if expire_time is not None and expire_time <= now:
+                    status = INSPECT_EXPIRED
+                    error = None
+                else:
+                    status, error = self._inspect_file(filename)
+
+                results.append(
+                    InspectResult(
+                        status,
+                        item_key,
+                        expire_time,
+                        filename,
+                        error,
+                    )
+                )
+
+            return tuple(results)
 
     def pop(
         self, key, default=None, expire_time=False, tag=False, retry=False

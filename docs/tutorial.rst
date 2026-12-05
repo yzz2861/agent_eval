@@ -353,6 +353,20 @@ in bytes of the cache directory on disk.
 
 .. _tutorial-statistics:
 
+Use :meth:`inspect <diskcache.Cache.inspect>` and :meth:`inspect_all
+<diskcache.Cache.inspect_all>` for read-only diagnostics. These methods copy
+the SQLite database state into a private temporary snapshot and use ``os.stat``
+to check value files. They do not open value files, read their contents, update
+statistics, expire rows, delete files, or modify the cache directory. The
+possible statuses are :data:`INSPECT_MISSING
+<diskcache.INSPECT_MISSING>`, :data:`INSPECT_EXPIRED
+<diskcache.INSPECT_EXPIRED>`, :data:`INSPECT_UNREADABLE
+<diskcache.INSPECT_UNREADABLE>`, and :data:`INSPECT_FILE_MISSING
+<diskcache.INSPECT_FILE_MISSING>`. An unexpired, readable item has a status of
+``None``. :meth:`inspect_all <diskcache.Cache.inspect_all>` performs one scan
+against a single snapshot so the returned rows form a stable observation
+point.
+
 The second is :meth:`stats <diskcache.Cache.stats>` which returns cache hits
 and misses. Cache statistics must first be enabled.
 

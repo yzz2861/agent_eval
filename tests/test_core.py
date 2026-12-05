@@ -614,6 +614,185 @@ def test_integrity_check(cache):
     assert len(cache.check()) == 0
 
 
+def test_inspect_statuses(cache):
+    cache.reset('cull_limit', 0)
+    large_value = b'x' * 2**20
+    cache.set('ok', large_value)
+    cache.set('expired', large_value, expire=0.001)
+    time.sleep(0.01)
+    cache.set('missing-file', large_value)
+    cache.set('unreadable', large_value)
+
+    with cache.get('missing-file', read=True) as reader:
+        missing_path = reader.name
+    os.remove(missing_path)
+
+    with cache.get('unreadable', read=True) as reader:
+        unreadable_path = reader.name
+
+    missing = cache.inspect('missing')
+    ok = cache.inspect('ok')
+    expired = cache.inspect('expired')
+    missing_file = cache.inspect('missing-file')
+
+    real_stat = os.stat
+
+    def stat_denied(path):
+        if path == unreadable_path:
+            error = PermissionError()
+            error.errno = errno.EACCES
+            raise error
+        return real_stat(path)
+
+    with mock.patch('diskcache.core.os.stat', side_effect=stat_denied):
+        unreadable = cache.inspect('unreadable')
+
+    assert missing == (
+        dc.INSPECT_MISSING,
+        'missing',
+        None,
+        None,
+        None,
+    )
+    assert ok.status is None
+    assert ok.key == 'ok'
+    assert ok.expire_time is None
+    assert ok.filename is not None
+    assert ok.error is None
+    assert expired.status is dc.INSPECT_EXPIRED
+    assert expired.expire_time < time.time()
+    assert missing_file.status is dc.INSPECT_FILE_MISSING
+    assert unreadable.status is dc.INSPECT_UNREADABLE
+    assert unreadable.error.errno == errno.EACCES
+
+
+def test_inspect_does_not_open_value_files_or_mutate(cache):
+    class TrackingDisk(dc.Disk):
+        opened_paths = []
+
+        def fetch(self, mode, filename, value, read):
+            self.opened_paths.append(filename)
+            return super().fetch(mode, filename, value, read)
+
+    with dc.Cache(cache.directory, disk=TrackingDisk) as tracking:
+        tracking.set('large', b'y' * 2**20)
+        tracking.set('inline', 'small')
+        tracking.stats(enable=True, reset=True)
+
+        rows_before = tracking._sql(
+            'SELECT key, access_count, filename FROM Cache ORDER BY rowid'
+        ).fetchall()
+        directory_before = set(os.listdir(tracking.directory))
+
+        results = tracking.inspect_all()
+        single = tracking.inspect('large')
+        directory_after = set(os.listdir(tracking.directory))
+
+        rows_after = tracking._sql(
+            'SELECT key, access_count, filename FROM Cache ORDER BY rowid'
+        ).fetchall()
+
+    assert [result.key for result in results] == ['large', 'inline']
+    assert single.status is None
+    assert TrackingDisk.opened_paths == []
+    assert rows_after == rows_before
+    assert directory_after == directory_before
+    assert tracking.stats(reset=True) == (0, 0)
+    assert len(tracking.check()) == 0
+
+
+def test_inspect_empty_cache(cache):
+    assert cache.inspect('missing') == (
+        dc.INSPECT_MISSING,
+        'missing',
+        None,
+        None,
+        None,
+    )
+    assert cache.inspect_all() == ()
+    cache.close()
+    cache.close()
+
+
+def test_inspect_missing_database(cache):
+    cache.close()
+    os.remove(op.join(cache.directory, 'cache.db'))
+
+    with pytest.raises(dc.InspectError):
+        cache.inspect('missing')
+
+
+def test_inspect_all_stable_during_writer_updates(cache):
+    cache.reset('cull_limit', 0)
+    cache.set('key', b'z' * 2**20)
+    reader = dc.Cache(cache.directory)
+    writer = dc.Cache(cache.directory)
+    reader_remove = mock.Mock()
+    reader._disk.remove = reader_remove
+    scan_started = threading.Event()
+    release_scan = threading.Event()
+    errors = []
+    snapshot_filename = cache.inspect('key').filename
+    snapshot_path = op.join(cache.directory, snapshot_filename)
+
+    real_stat = os.stat
+
+    def paused_stat(path):
+        if path == snapshot_path:
+            scan_started.set()
+            release_scan.wait(5)
+        return real_stat(path)
+
+    def write_concurrently():
+        try:
+            assert scan_started.wait(5)
+            with mock.patch.object(writer._disk, 'remove'):
+                for count in range(20):
+                    writer.set('key', b'w' * 2**20)
+                    writer.set('new-%d' % count, b'n' * 2**20)
+        except BaseException as error:  # pragma: no cover
+            errors.append(error)
+        finally:
+            release_scan.set()
+
+    before_rows = reader._sql(
+        'SELECT rowid, key, raw, expire_time, filename FROM Cache'
+        ' ORDER BY rowid'
+    ).fetchall()
+    before_files = {
+        filename
+        for (_, _, _, _, filename) in before_rows
+        if filename is not None
+    }
+
+    thread = threading.Thread(target=write_concurrently)
+    thread.start()
+
+    with mock.patch('diskcache.core.os.stat', side_effect=paused_stat):
+        results = reader.inspect_all()
+
+    thread.join()
+    reader.close()
+    writer.close()
+
+    assert errors == []
+    assert reader_remove.call_count == 0
+    assert [result.key for result in results] == ['key']
+    assert results[0].filename in before_files
+
+    after_rows = cache._sql(
+        'SELECT rowid, key, raw, expire_time, filename FROM Cache'
+        ' ORDER BY rowid'
+    ).fetchall()
+    assert len(after_rows) == 21
+
+    for row in before_rows:
+        assert row in after_rows or row[1] == 'key'
+
+    for filename in before_files:
+        assert op.exists(op.join(cache.directory, filename))
+
+
 def test_expire(cache):
     cache.reset('cull_limit', 0)  # Disable expiring keys on `set`.
     now = time.time()
