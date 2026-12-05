@@ -363,6 +363,10 @@ class StreamsCommandsMixin(CommandsMixinBase):
             raise SimpleError(msgs.WRONG_ARGS_MSG6.format("xack"))
         if key.value is None:
             return 0
+        if key.value.group_alias_is_retired(group_name):
+            # A test-only handover can leave a retired name behind. Unlike an ordinary missing group (XACK answers
+            # 0), the deprecated name must fail loudly so a straggler still using it is visible in the test.
+            raise SimpleError(msgs.XNACK_NOGROUP_MSG.format(key.key.decode(), group_name.decode()))
         group: StreamGroup = key.value.group_get(group_name)
         if not group:
             return 0

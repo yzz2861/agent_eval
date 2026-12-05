@@ -607,6 +607,12 @@ class XStream(BaseModel):
         self._values_dict: dict[StreamEntryKey, list[bytes]] = {}
         self._nodes: list[_StreamNode] = []
         self._groups: dict[bytes, StreamGroup] = {}
+        # Legacy group name -> canonical name. This is populated by the test-server handover helper only; a normal
+        # FakeServer never has any aliases.
+        self._group_aliases: dict[bytes, bytes] = {}
+        # Aliases retired by the handover. Looking one up is an error even where the command would otherwise treat a
+        # missing group as a no-op (XACK), so tests can prove the old name is no longer accepted.
+        self._retired_group_aliases: set[bytes] = set()
         self._max_deleted_id = MIN_KEY
         self._entries_added = 0
         self._last_id = MIN_KEY  # the last ID XADD handed out, even if that entry is gone since
@@ -624,8 +630,47 @@ class XStream(BaseModel):
         if max_size is not None and 1 <= max_size <= 10000:
             self._idmp_max_size = max_size
 
+    def resolve_group_name(self, group_name: bytes) -> bytes:
+        """Follow the test-only legacy-name handover to the group's canonical name."""
+        seen: set[bytes] = set()
+        while group_name in self._group_aliases and group_name not in seen:
+            seen.add(group_name)
+            group_name = self._group_aliases[group_name]
+        return group_name
+
     def group_get(self, group_name: bytes) -> StreamGroup | None:
-        return self._groups.get(group_name, None)
+        return self._groups.get(self.resolve_group_name(group_name), None)
+
+    def group_alias_add(self, legacy_name: bytes, canonical_name: bytes) -> None:
+        """Make `legacy_name` resolve to `canonical_name` until the compatibility window is closed."""
+        if legacy_name == canonical_name:
+            raise ValueError("a group cannot be aliased to itself")
+        self._group_aliases[legacy_name] = canonical_name
+        self._retired_group_aliases.discard(legacy_name)
+
+    def group_alias_retire(self, legacy_name: bytes) -> bool:
+        """Stop resolving a legacy name, remembering it so commands can reject it explicitly."""
+        if legacy_name not in self._group_aliases:
+            return False
+        del self._group_aliases[legacy_name]
+        self._retired_group_aliases.add(legacy_name)
+        return True
+
+    def group_alias_is_retired(self, group_name: bytes) -> bool:
+        return group_name in self._retired_group_aliases
+
+    def group_rename(self, legacy_name: bytes, canonical_name: bytes) -> None:
+        """Rename a group in place, preserving its consumers and PEL, then open the alias window."""
+        group = self._groups.get(legacy_name)
+        if group is None:
+            raise KeyError(legacy_name)
+        if canonical_name in self._groups or canonical_name in self._group_aliases:
+            raise ValueError(f"consumer group {canonical_name!r} already exists")
+        del self._groups[legacy_name]
+        self._retired_group_aliases.discard(canonical_name)
+        group.name = canonical_name
+        self._groups[canonical_name] = group
+        self.group_alias_add(legacy_name, canonical_name)
 
     def group_add(self, name: bytes, last_delivered_key: StreamEntryKey, entries_read: int | None) -> None:
         """Add a consumer group that reads the entries after `last_delivered_key`.
@@ -634,11 +679,17 @@ class XStream(BaseModel):
         :param last_delivered_key: The group reads the entries after this one.
         :param entries_read: How many entries the group has read, None if unknown.
         """
+        self._retired_group_aliases.discard(name)
         self._groups[name] = StreamGroup(self, name, last_delivered_key, entries_read)
 
     def group_delete(self, group_name: bytes) -> int:
-        if group_name in self._groups:
-            del self._groups[group_name]
+        resolved_name = self.resolve_group_name(group_name)
+        if resolved_name in self._groups:
+            del self._groups[resolved_name]
+            for alias, canonical in list(self._group_aliases.items()):
+                if canonical == resolved_name:
+                    del self._group_aliases[alias]
+                    self._retired_group_aliases.add(alias)
             return 1
         return 0
 

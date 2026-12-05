@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 
 from fakeredis._core._database import Database
 from fakeredis._typing import ServerType, VersionType
-from fakeredis.model import AccessControlList, Hash
+from fakeredis.model import AccessControlList, Hash, XStream
 
 LOGGER = logging.getLogger("fakeredis")
 
@@ -229,6 +229,52 @@ class FakeServer:
             client_id = self._next_client_id
             self._next_client_id += 1
         return client_id
+
+    @staticmethod
+    def _stream_key(key: bytes | str) -> bytes:
+        return key.encode() if isinstance(key, str) else key
+
+    def _stream_for_group_handover(self, key: bytes | str, db: int | None) -> XStream:
+        """The stream at `key`, for the test-only consumer group handover helpers.
+
+        With `db` None, the one database holding the stream is found for callers (the fixture) that do not care
+        which database a client happens to use.
+        """
+        stream_key = self._stream_key(key)
+        indexes = list(self.dbs) if db is None else [db]
+        matches: list[XStream] = []
+        for index in indexes:
+            database = self.dbs.get(index)
+            item = None if database is None else database._dict.get(stream_key)
+            if item is not None and isinstance(item.value, XStream):
+                matches.append(item.value)
+        if not matches:
+            raise KeyError(stream_key)
+        if len(matches) > 1:
+            raise ValueError(f"stream {stream_key!r} exists in more than one database; pass db explicitly")
+        return matches[0]
+
+    def begin_stream_group_migration(
+        self, key: bytes | str, legacy_name: bytes | str, canonical_name: bytes | str, *, db: int | None = None
+    ) -> None:
+        """Rename a consumer group in place and keep its old name as a compatibility alias.
+
+        This is a test-only helper, exercised through the `stream_group_alias` fixture. The group object is renamed
+        rather than copied, so its consumers and pending entries list keep the same identity and any messages already
+        claimed under the old name still belong to their consumer. Until `end_stream_group_migration` is called,
+        XREADGROUP, XPENDING, XACK and blocking reads accept either name. Afterwards the old name is rejected.
+        """
+        legacy, canonical = self._stream_key(legacy_name), self._stream_key(canonical_name)
+        with self.lock:
+            stream = self._stream_for_group_handover(key, db)
+            stream.group_rename(legacy, canonical)
+
+    def end_stream_group_migration(self, key: bytes | str, legacy_name: bytes | str, *, db: int | None = None) -> bool:
+        """Close the compatibility window: the old group name is no longer resolved."""
+        legacy = self._stream_key(legacy_name)
+        with self.lock:
+            stream = self._stream_for_group_handover(key, db)
+            return stream.group_alias_retire(legacy)
 
     @staticmethod
     def get_server(key: str, version: VersionType, server_type: ServerType) -> FakeServer:

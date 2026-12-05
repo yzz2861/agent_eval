@@ -41,6 +41,9 @@ with `-m fake`, or switch to `redis8`.
 - `real_server_details` — a `ServerDetails` with `server_type` (`redis`, `valkey`, `dragonfly`, `kividb`) and versions;
   use it when the expected reply differs by server.
 - `fake_server`, `tcp_server_address` — the shared `FakeServer`, and a `TcpFakeServer` serving it over TCP.
+- `stream_group_alias` — test-only consumer-group name handover for stream migration tests: `begin(key, old, new, db=...)`
+  renames the group in place while keeping the old name as a compatibility alias, and `end(...)` closes the window so
+  the old name is rejected. Fake-only; a real server cannot alias group names.
 
 ## Markers
 

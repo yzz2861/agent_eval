@@ -12,6 +12,8 @@ toc_depth: 2
 ### 🚀 Features
 
 - feat: `INFO` command (server, clients, persistence, replication, cluster and keyspace sections) #654
+- feat(test): fixture-only handover of a stream consumer group's old name to its migrated name, shared by
+  `XREADGROUP`, `XPENDING`, `XACK` and blocking reads
 
 ### 🐛 Bug Fixes
 

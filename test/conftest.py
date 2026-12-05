@@ -35,6 +35,25 @@ class ServerDetails:
         return self.redis_version
 
 
+class StreamGroupAliasFixture:
+    """Test-only handover of a stream consumer group's old name to its new one.
+
+    The aliases live on the `FakeServer`, never on a production client: a test opts in by asking this fixture to rename
+    the group, and later closes the window explicitly. All aliases are scoped to one database on the fixture's server.
+    """
+
+    def __init__(self, server: fakeredis.FakeServer) -> None:
+        self._server = server
+
+    def begin(
+        self, key: bytes | str, legacy_name: bytes | str, canonical_name: bytes | str, *, db: int | None = None
+    ) -> None:
+        self._server.begin_stream_group_migration(key, legacy_name, canonical_name, db=db)
+
+    def end(self, key: bytes | str, legacy_name: bytes | str, *, db: int | None = None) -> bool:
+        return self._server.end_stream_group_migration(key, legacy_name, db=db)
+
+
 def _check_lua_module_supported() -> bool:
     redis = fakeredis.FakeRedis(lua_modules={"cjson"})
     try:
@@ -87,6 +106,12 @@ def _fake_server(request: pytest.FixtureRequest, real_server_details: ServerDeta
     )
     server.connected = request.node.get_closest_marker("disconnected") is None
     return server
+
+
+@pytest.fixture
+def stream_group_alias(fake_server: fakeredis.FakeServer) -> StreamGroupAliasFixture:
+    """Opt a FakeServer stream into the legacy consumer-group-name handover."""
+    return StreamGroupAliasFixture(fake_server)
 
 
 @pytest_asyncio.fixture(name="tcp_server_address")
