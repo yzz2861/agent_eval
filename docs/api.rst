@@ -10,6 +10,9 @@ Data structures
 .. autoclass:: apscheduler.ScheduleResult
 .. autoclass:: apscheduler.Job
 .. autoclass:: apscheduler.JobResult
+.. autoclass:: apscheduler.JoinDependency
+.. autoclass:: apscheduler.JoinMember
+.. autoclass:: apscheduler.JoinStatus()
 
 Decorators
 ----------
@@ -91,6 +94,11 @@ Events
 .. autoclass:: apscheduler.SchedulerStopped
 .. autoclass:: apscheduler.JobAcquired
 .. autoclass:: apscheduler.JobReleased
+.. autoclass:: apscheduler.JoinAdded
+.. autoclass:: apscheduler.JoinMemberRecorded
+.. autoclass:: apscheduler.JoinReady
+.. autoclass:: apscheduler.JoinFailed
+.. autoclass:: apscheduler.JoinRemoved
 
 Enumerated types
 ----------------
@@ -138,6 +146,7 @@ Exceptions
 .. autoexception:: apscheduler.JobLookupError
 .. autoexception:: apscheduler.CallableLookupError
 .. autoexception:: apscheduler.JobResultNotReady
+.. autoexception:: apscheduler.JoinLookupError
 .. autoexception:: apscheduler.JobCancelled
 .. autoexception:: apscheduler.JobDeadlineMissed
 .. autoexception:: apscheduler.ConflictingIdError

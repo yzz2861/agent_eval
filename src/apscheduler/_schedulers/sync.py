@@ -16,8 +16,9 @@ import attrs
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 
 from .. import current_scheduler
-from .._enums import CoalescePolicy, ConflictPolicy, RunState, SchedulerRole
+from .._enums import CoalescePolicy, ConflictPolicy, JobOutcome, RunState, SchedulerRole
 from .._events import Event, T_Event
+from .._joins import JoinDependency
 from .._structures import Job, JobResult, MetadataType, Schedule, Task, TaskDefaults
 from .._utils import UnsetValue, create_repr, unset
 from ..abc import DataStore, EventBroker, JobExecutor, Subscription, Trigger
@@ -335,6 +336,9 @@ class Scheduler:
         job_executor: str | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
         result_expiration_time: timedelta | float = 0,
+        join_id: str | JoinDependency | None = None,
+        join: str | JoinDependency | None = None,
+        join_member_id: str | UUID | None = None,
     ) -> UUID:
         portal = self._ensure_services_ready()
         return portal.call(
@@ -346,6 +350,9 @@ class Scheduler:
                 job_executor=job_executor,
                 metadata=metadata,
                 result_expiration_time=result_expiration_time,
+                join_id=join_id,
+                join=join,
+                join_member_id=join_member_id,
             )
         )
 
@@ -358,6 +365,111 @@ class Scheduler:
         return portal.call(
             partial(self._async_scheduler.get_job_result, job_id, wait=wait)
         )
+
+    def add_join_dependency(
+        self,
+        dependency: JoinDependency | str,
+        *,
+        threshold: int = 3,
+        expected_members: int | None = None,
+        failure_threshold: int | None = None,
+        max_failures: int | None = None,
+        successor: TaskType | Callable[..., Any] | str | None = None,
+        successor_args: Iterable[Any] | None = None,
+        successor_kwargs: Mapping[str, Any] | None = None,
+        successor_executor: str | UnsetValue = unset,
+        metadata: MetadataType | UnsetValue = unset,
+        conflict_policy: ConflictPolicy = ConflictPolicy.exception,
+    ) -> JoinDependency:
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(
+                self._async_scheduler.add_join_dependency,
+                dependency,
+                threshold=threshold,
+                expected_members=expected_members,
+                failure_threshold=failure_threshold,
+                max_failures=max_failures,
+                successor=successor,
+                successor_args=successor_args,
+                successor_kwargs=successor_kwargs,
+                successor_executor=successor_executor,
+                metadata=metadata,
+                conflict_policy=conflict_policy,
+            )
+        )
+
+    def add_join(self, *args: Any, **kwargs: Any) -> JoinDependency:
+        return self.add_join_dependency(*args, **kwargs)
+
+    def get_join_dependency(self, join_id: str) -> JoinDependency:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.get_join_dependency, join_id)
+
+    def get_join_dependencies(self) -> list[JoinDependency]:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.get_join_dependencies)
+
+    def remove_join_dependency(self, join_id: str) -> None:
+        portal = self._ensure_services_ready()
+        portal.call(self._async_scheduler.remove_join_dependency, join_id)
+
+    def bind_join_member(
+        self, join_id: str, job_id: UUID, member_id: str | None = None
+    ) -> str:
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(
+                self._async_scheduler.bind_join_member,
+                join_id,
+                job_id,
+                member_id,
+            )
+        )
+
+    def record_join_result(
+        self,
+        join_id: str,
+        member_id: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        result: JobResult | None = None,
+        outcome: JobOutcome | str | None = None,
+        return_value: Any = None,
+        value: Any = None,
+        exception: BaseException | None = None,
+        success: bool | None = None,
+        finished_at: datetime | None = None,
+    ) -> JoinDependency:
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(
+                self._async_scheduler.record_join_result,
+                join_id,
+                member_id,
+                job_id=job_id,
+                result=result,
+                outcome=outcome,
+                return_value=return_value,
+                value=value,
+                exception=exception,
+                success=success,
+                finished_at=finished_at,
+            )
+        )
+
+    def wait_for_join(
+        self, join_id: str, *, timeout: float | None = None
+    ) -> JoinDependency:
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(self._async_scheduler.wait_for_join, join_id, timeout=timeout)
+        )
+
+    def wait_for_join_result(
+        self, join_id: str, *, timeout: float | None = None
+    ) -> JoinDependency:
+        return self.wait_for_join(join_id, timeout=timeout)
 
     def run_job(
         self,

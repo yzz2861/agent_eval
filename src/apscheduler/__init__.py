@@ -9,6 +9,7 @@ from ._decorators import task as task
 from ._enums import CoalescePolicy as CoalescePolicy
 from ._enums import ConflictPolicy as ConflictPolicy
 from ._enums import JobOutcome as JobOutcome
+from ._enums import JoinStatus as JoinStatus
 from ._enums import RunState as RunState
 from ._enums import SchedulerRole as SchedulerRole
 from ._events import DataStoreEvent as DataStoreEvent
@@ -18,6 +19,11 @@ from ._events import JobAdded as JobAdded
 from ._events import JobDeserializationFailed as JobDeserializationFailed
 from ._events import JobReleased as JobReleased
 from ._events import JobRemoved as JobRemoved
+from ._events import JoinAdded as JoinAdded
+from ._events import JoinFailed as JoinFailed
+from ._events import JoinMemberRecorded as JoinMemberRecorded
+from ._events import JoinReady as JoinReady
+from ._events import JoinRemoved as JoinRemoved
 from ._events import ScheduleAdded as ScheduleAdded
 from ._events import ScheduleDeserializationFailed as ScheduleDeserializationFailed
 from ._events import ScheduleRemoved as ScheduleRemoved
@@ -35,10 +41,14 @@ from ._exceptions import JobCancelled as JobCancelled
 from ._exceptions import JobDeadlineMissed as JobDeadlineMissed
 from ._exceptions import JobLookupError as JobLookupError
 from ._exceptions import JobResultNotReady as JobResultNotReady
+from ._exceptions import JoinLookupError as JoinLookupError
 from ._exceptions import MaxIterationsReached as MaxIterationsReached
 from ._exceptions import ScheduleLookupError as ScheduleLookupError
 from ._exceptions import SerializationError as SerializationError
 from ._exceptions import TaskLookupError as TaskLookupError
+from ._joins import JoinDependency as JoinDependency
+from ._joins import JoinMember as JoinMember
+from ._joins import JoinMemberRecord as JoinMemberRecord
 from ._retry import RetryMixin as RetryMixin
 from ._retry import RetrySettings as RetrySettings
 from ._schedulers.async_ import AsyncScheduler as AsyncScheduler

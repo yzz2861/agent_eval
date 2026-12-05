@@ -17,6 +17,13 @@ class ScheduleLookupError(LookupError):
         super().__init__(f"No schedule by the id of {schedule_id!r} was found")
 
 
+class JoinLookupError(LookupError):
+    """Raised when a join dependency cannot be found."""
+
+    def __init__(self, join_id: str):
+        super().__init__(f"No join dependency by the id of {join_id!r} was found")
+
+
 class JobLookupError(LookupError):
     """Raised when the job store cannot find a job for update or removal."""
 

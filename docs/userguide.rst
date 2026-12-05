@@ -521,6 +521,68 @@ you need to pass an appropriate ``result_expiration_time`` parameter to
 :meth:`~Scheduler.get_job_result` with the job ID you got from
 :meth:`~Scheduler.add_job` to retrieve the result.
 
+Joining a quorum of results
+===========================
+
+When a downstream processing step only needs a subset of parallel parent results,
+declare a :class:`~apscheduler.JoinDependency` with a required success threshold.
+For example, three successful satellite strip results can start the stitching job,
+while a fourth strip that finishes later is still archived in the join:
+
+.. code-block:: python
+
+    from datetime import timedelta
+
+    from apscheduler import AsyncScheduler, JoinDependency, JoinStatus, task
+
+
+    @task(job_executor="async", max_running_jobs=4)
+    async def process_strip(strip_id: str) -> str:
+        return f"/archive/{strip_id}.tif"
+
+
+    async def stitch_strips() -> None:
+        # The successor job is queued by the join once, with the join ID in its
+        # metadata and the archived successful member job IDs.
+        ...
+
+
+    async with AsyncScheduler() as scheduler:
+        await scheduler.configure_task(
+            "stitch_strips", func=stitch_strips, job_executor="async"
+        )
+        join = JoinDependency(
+            id="satellite-scene-42",
+            threshold=3,
+            expected_members=4,
+            successor_task_id="stitch_strips",
+        )
+        await scheduler.add_join_dependency(join)
+
+        for strip_id in ("strip-0", "strip-1", "strip-2", "strip-3"):
+            await scheduler.add_job(
+                process_strip,
+                args=(strip_id,),
+                join_id=join.id,
+                join_member_id=strip_id,
+                result_expiration_time=timedelta(minutes=10),
+            )
+
+        state = await scheduler.wait_for_join(join.id, timeout=30)
+        if state.status is JoinStatus.triggered:
+            print("Stitching queued as job", state.successor_job_id)
+        elif state.status is JoinStatus.failed:
+            print("Not enough strips can succeed:", state.failure_reason)
+
+The join counts every terminal non-successful outcome as a failure. When
+``expected_members`` is known, it derives the number of failures after which the
+remaining candidates can no longer reach ``threshold``. Once the threshold is reached,
+the join transitions to ``triggered`` and enqueues the successor exactly once; later
+results are still stored in ``JoinDependency.members`` but do not start another
+successor. Observers can either call :meth:`~AsyncScheduler.wait_for_join` or
+subscribe to :class:`~apscheduler.JoinReady` and :class:`~apscheduler.JoinFailed`.
+The synchronous :class:`~Scheduler` exposes the same methods.
+
 Context variables
 =================
 

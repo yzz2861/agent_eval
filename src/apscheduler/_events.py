@@ -10,7 +10,7 @@ import attrs
 from attrs.converters import optional
 
 from ._converters import as_aware_datetime, as_enum, as_uuid
-from ._enums import JobOutcome
+from ._enums import JobOutcome, JoinStatus
 from ._structures import Job, JobResult
 from ._utils import qualified_name
 
@@ -179,6 +179,65 @@ class JobDeserializationFailed(DataStoreEvent):
 
     job_id: UUID = attrs.field(converter=as_uuid)
     exception: BaseException
+
+
+@attrs.define(kw_only=True, frozen=True)
+class JoinAdded(DataStoreEvent):
+    """Signals that a declarative join dependency was registered."""
+
+    join_id: str
+    threshold: int
+    expected_members: int | None = attrs.field(default=None, converter=optional(int))
+
+
+@attrs.define(kw_only=True, frozen=True)
+class JoinRemoved(DataStoreEvent):
+    """Signals that a join dependency was removed."""
+
+    join_id: str
+
+
+@attrs.define(kw_only=True, frozen=True)
+class JoinMemberRecorded(DataStoreEvent):
+    """Signals that a terminal member result was archived by a join."""
+
+    join_id: str
+    member_id: str
+    job_id: UUID | None = attrs.field(default=None, converter=optional(as_uuid))
+    outcome: JobOutcome = attrs.field(converter=as_enum(JobOutcome))
+    success_count: int
+    failure_count: int
+
+
+@attrs.define(kw_only=True, frozen=True)
+class JoinReady(DataStoreEvent):
+    """Signals that a join threshold was reached and its successor was emitted once."""
+
+    join_id: str
+    threshold: int
+    success_count: int
+    status: JoinStatus = JoinStatus.triggered
+    successor_job_id: UUID | None = attrs.field(
+        default=None, converter=optional(as_uuid)
+    )
+
+
+@attrs.define(kw_only=True, frozen=True)
+class JoinFailed(DataStoreEvent):
+    """Signals that failures made a join unable to reach its threshold."""
+
+    join_id: str
+    success_count: int
+    failure_count: int
+    failure_threshold: int | None = None
+    reason: str | None = None
+
+
+JoinDependencyAdded = JoinAdded
+JoinDependencyRemoved = JoinRemoved
+JoinMemberResultRecorded = JoinMemberRecorded
+JoinThresholdReached = JoinReady
+JoinImpossible = JoinFailed
 
 
 #

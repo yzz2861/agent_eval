@@ -48,6 +48,11 @@ from .._exceptions import (
     JobLookupError,
     ScheduleLookupError,
 )
+from .._joins import (
+    JOIN_ID_METADATA_KEY,
+    JOIN_MEMBER_ID_METADATA_KEY,
+    JoinDependency,
+)
 from .._marshalling import callable_from_ref, callable_to_ref
 from .._structures import (
     Job,
@@ -654,6 +659,9 @@ class AsyncScheduler:
         job_executor: str | UnsetValue = unset,
         metadata: MetadataType | UnsetValue = unset,
         result_expiration_time: timedelta | float = 0,
+        join_id: str | JoinDependency | None = None,
+        join: str | JoinDependency | None = None,
+        join_member_id: str | UUID | None = None,
     ) -> UUID:
         """
         Add a job to the data store.
@@ -677,6 +685,15 @@ class AsyncScheduler:
         args = tuple(args or ())
         kwargs = dict(kwargs or {})
 
+        join_reference = join_id.id if isinstance(join_id, JoinDependency) else join_id
+        if join_reference is None and join is not None:
+            join_reference = join.id if isinstance(join, JoinDependency) else join
+        join_metadata: MetadataType | None = None
+        if join_reference is not None:
+            join_metadata = {JOIN_ID_METADATA_KEY: str(join_reference)}
+            if join_member_id is not None:
+                join_metadata[JOIN_MEMBER_ID_METADATA_KEY] = str(join_member_id)
+
         # Unpack the function and positional + keyword arguments from a partial()
         if isinstance(func_or_task_id, partial):
             args = func_or_task_id.args + args
@@ -698,13 +715,16 @@ class AsyncScheduler:
             func_or_task_id = getattr(method_class, func_or_task_id.__name__)
 
         task = await self.configure_task(func_or_task_id)
+        job_metadata = merge_metadata(task.metadata, metadata)
+        if join_metadata is not None:
+            job_metadata.update(join_metadata)
         job = Job(
             task_id=task.id,
             args=args or (),
             kwargs=kwargs or {},
             executor=task.job_executor if job_executor is unset else job_executor,
             result_expiration_time=result_expiration_time,
-            metadata=merge_metadata(task.metadata, metadata),
+            metadata=job_metadata,
         )
         await self.data_store.add_job(job)
         return job.id
@@ -749,6 +769,186 @@ class AsyncScheduler:
                 raise JobLookupError(job_id)
 
         return await self.data_store.get_job_result(job_id)
+
+    def _join_data_store(self) -> MemoryDataStore:
+        if not isinstance(self.data_store, MemoryDataStore):
+            raise TypeError(
+                "JoinDependency coordination is currently supported by MemoryDataStore"
+            )
+
+        return self.data_store
+
+    async def add_join_dependency(
+        self,
+        dependency: JoinDependency | str,
+        *,
+        threshold: int = 3,
+        expected_members: int | None = None,
+        failure_threshold: int | None = None,
+        max_failures: int | None = None,
+        successor: TaskType | Callable[..., Any] | str | None = None,
+        successor_args: Iterable[Any] | None = None,
+        successor_kwargs: Mapping[str, Any] | None = None,
+        successor_executor: str | UnsetValue = unset,
+        metadata: MetadataType | UnsetValue = unset,
+        conflict_policy: ConflictPolicy = ConflictPolicy.exception,
+    ) -> JoinDependency:
+        """
+        Register a declarative join dependency with the memory data store.
+
+        If ``successor`` is a callable, it is configured as a task and the join
+        uses its task ID when the threshold is reached. The successor job is queued
+        at most once.
+        """
+        self._check_initialized()
+        if isinstance(dependency, JoinDependency):
+            join = dependency
+            if successor is not None:
+                join.successor = successor
+            if successor_args is not None:
+                join.successor_args = tuple(successor_args)
+            if successor_kwargs is not None:
+                join.successor_kwargs = dict(successor_kwargs)
+            if successor_executor is not unset:
+                join.successor_executor = successor_executor
+            if metadata is not unset:
+                join.metadata = merge_metadata(join.metadata, metadata)
+        else:
+            join = JoinDependency(
+                id=dependency,
+                threshold=threshold,
+                expected_members=expected_members,
+                failure_threshold=failure_threshold,
+                max_failures=max_failures,
+                successor=successor,
+                successor_args=successor_args,
+                successor_kwargs=successor_kwargs,
+                successor_executor=(
+                    None if successor_executor is unset else successor_executor
+                ),
+                metadata=None if metadata is unset else metadata,
+            )
+
+        successor_target = join.successor
+        if callable(successor_target):
+            target = successor_target
+            extra_args: tuple[Any, ...] = ()
+            extra_kwargs: dict[str, Any] = {}
+
+            if isinstance(target, partial):
+                extra_args = tuple(target.args)
+                extra_kwargs = dict(target.keywords)
+                target = target.func
+
+            if ismethod(target):
+                extra_args = (target.__self__, *extra_args)
+                target = target.__func__
+            elif (
+                isbuiltin(target)
+                and target.__self__ is not None
+                and not ismodule(target.__self__)
+            ):
+                extra_args = (target.__self__, *extra_args)
+                target = getattr(type(target.__self__), target.__name__)
+
+            task = await self.configure_task(
+                target,
+                job_executor=(
+                    join.successor_executor
+                    if join.successor_executor is not None
+                    else unset
+                ),
+                metadata=join.metadata,
+            )
+            join.successor_task_id = task.id
+            join.successor_executor = join.successor_executor or task.job_executor
+            join.successor_args = (*extra_args, *join.successor_args)
+            join.successor_kwargs = {**extra_kwargs, **join.successor_kwargs}
+
+        store = self._join_data_store()
+        return await store.add_join_dependency(join, conflict_policy)
+
+    async def add_join(self, *args: Any, **kwargs: Any) -> JoinDependency:
+        """Alias for :meth:`add_join_dependency`."""
+        return await self.add_join_dependency(*args, **kwargs)
+
+    async def get_join_dependency(self, join_id: str) -> JoinDependency:
+        """Retrieve a registered join dependency and its current state."""
+        self._check_initialized()
+        return await self._join_data_store().get_join_dependency(join_id)
+
+    async def get_join_dependencies(self) -> list[JoinDependency]:
+        """Retrieve all registered join dependencies."""
+        self._check_initialized()
+        return await self._join_data_store().get_join_dependencies()
+
+    async def remove_join_dependency(self, join_id: str) -> None:
+        """Remove a join dependency from the memory data store."""
+        self._check_initialized()
+        await self._join_data_store().remove_join_dependency(join_id)
+
+    async def bind_join_member(
+        self, join_id: str, job_id: UUID, member_id: str | None = None
+    ) -> str:
+        """Bind an existing job ID to a join member identity."""
+        self._check_initialized()
+        return await self._join_data_store().bind_join_member(
+            join_id, job_id, member_id
+        )
+
+    async def record_join_result(
+        self,
+        join_id: str,
+        member_id: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        result: JobResult | None = None,
+        outcome: JobOutcome | str | None = None,
+        return_value: Any = None,
+        value: Any = None,
+        exception: BaseException | None = None,
+        success: bool | None = None,
+        finished_at: datetime | None = None,
+    ) -> JoinDependency:
+        """Manually archive a member result and advance the join state machine."""
+        self._check_initialized()
+        return await self._join_data_store().record_join_result(
+            join_id,
+            member_id,
+            job_id=job_id,
+            result=result,
+            outcome=outcome,
+            return_value=return_value,
+            value=value,
+            exception=exception,
+            success=success,
+            finished_at=finished_at,
+        )
+
+    async def wait_for_join(
+        self,
+        join_id: str,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> JoinDependency:
+        """
+        Wait until a join reaches its threshold or is declared impossible.
+
+        The returned live :class:`JoinDependency` distinguishes ``triggered``
+        (threshold reached and one successor queued) from ``failed`` (the failure
+        count makes the threshold unreachable).
+        """
+        self._check_initialized()
+        return await self._join_data_store().wait_for_join(join_id, timeout=timeout)
+
+    async def wait_for_join_result(
+        self,
+        join_id: str,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> JoinDependency:
+        """Alias for :meth:`wait_for_join`."""
+        return await self.wait_for_join(join_id, timeout=timeout)
 
     async def run_job(
         self,

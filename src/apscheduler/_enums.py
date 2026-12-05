@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
 
 
 class SchedulerRole(Enum):
@@ -112,6 +112,33 @@ class ConflictPolicy(Enum):
     replace = auto()
     do_nothing = auto()
     exception = auto()
+
+
+class JoinStatus(StrEnum):
+    """
+    Status of a declarative join dependency.
+
+    .. attribute:: waiting
+
+        The join is still collecting terminal member results.
+
+    .. attribute:: ready
+
+        The threshold was reached without a configured successor job.
+
+    .. attribute:: triggered
+
+        The threshold was reached and exactly one successor job was queued.
+
+    .. attribute:: failed
+
+        Recorded failures make reaching the threshold impossible.
+    """
+
+    waiting = "waiting"
+    ready = "ready"
+    triggered = "triggered"
+    failed = "failed"
 
 
 class CoalescePolicy(Enum):

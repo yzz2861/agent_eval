@@ -5,16 +5,24 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import MAXYEAR, UTC, datetime, timedelta
 from functools import partial
-from uuid import UUID
+from typing import Any
+from uuid import UUID, uuid4
 
+import anyio
 import attrs
 
 from .. import JobOutcome
-from .._enums import ConflictPolicy
+from .._converters import as_enum
+from .._enums import ConflictPolicy, JoinStatus
 from .._events import (
     JobAcquired,
     JobAdded,
     JobReleased,
+    JoinAdded,
+    JoinFailed,
+    JoinMemberRecorded,
+    JoinReady,
+    JoinRemoved,
     ScheduleAdded,
     ScheduleRemoved,
     ScheduleUpdated,
@@ -22,7 +30,15 @@ from .._events import (
     TaskRemoved,
     TaskUpdated,
 )
-from .._exceptions import ConflictingIdError, TaskLookupError
+from .._exceptions import ConflictingIdError, JoinLookupError, TaskLookupError
+from .._joins import (
+    JOIN_ID_METADATA_KEY,
+    JOIN_MEMBER_ID_METADATA_KEY,
+    JOIN_MEMBER_IDS_METADATA_KEY,
+    JOIN_SUCCESSOR_METADATA_KEY,
+    JoinDependency,
+    JoinMember,
+)
 from .._structures import Job, JobResult, Schedule, ScheduleResult, Task
 from .._utils import create_repr
 from .base import BaseDataStore
@@ -48,6 +64,9 @@ class MemoryDataStore(BaseDataStore):
     _jobs_by_task_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _jobs_by_schedule_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _job_results: dict[UUID, JobResult] = attrs.Factory(dict)
+    _join_dependencies: dict[str, JoinDependency] = attrs.Factory(dict)
+    _join_member_index: dict[UUID, tuple[str, str]] = attrs.Factory(dict)
+    _join_lock: anyio.Lock = attrs.Factory(anyio.Lock)
 
     def __repr__(self) -> str:
         return create_repr(self)
@@ -334,9 +353,258 @@ class MemoryDataStore(BaseDataStore):
                 job.scheduled_fire_time,
             )
         )
+        await self._record_released_join(result, job)
 
     async def get_job_result(self, job_id: UUID) -> JobResult | None:
         return self._job_results.pop(job_id, None)
+
+    async def add_join_dependency(
+        self,
+        dependency: JoinDependency,
+        conflict_policy: ConflictPolicy = ConflictPolicy.exception,
+    ) -> JoinDependency:
+        """Register a declarative join dependency in this memory store."""
+        async with self._join_lock:
+            existing = self._join_dependencies.get(dependency.id)
+            if existing is not None:
+                if conflict_policy is ConflictPolicy.do_nothing:
+                    return existing
+                if conflict_policy is ConflictPolicy.exception:
+                    raise ConflictingIdError(dependency.id)
+
+            self._join_dependencies[dependency.id] = dependency
+            await self._event_broker.publish(
+                JoinAdded(
+                    join_id=dependency.id,
+                    threshold=dependency.threshold,
+                    expected_members=dependency.expected_members,
+                )
+            )
+            return dependency
+
+    async def get_join_dependency(self, join_id: str) -> JoinDependency:
+        """Return a registered join dependency."""
+        try:
+            return self._join_dependencies[join_id]
+        except KeyError:
+            raise JoinLookupError(join_id) from None
+
+    async def get_join_dependencies(self) -> list[JoinDependency]:
+        """Return all registered join dependencies, sorted by ID."""
+        return sorted(self._join_dependencies.values(), key=lambda join: join.id)
+
+    async def wait_for_join(
+        self,
+        join_id: str,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> JoinDependency:
+        """Wait until a join reaches its threshold or is declared impossible."""
+        dependency = await self.get_join_dependency(join_id)
+        if dependency.status is not JoinStatus.waiting:
+            return dependency
+
+        wakeup_event = anyio.Event()
+
+        def listener(event: JoinReady | JoinFailed) -> None:
+            if event.join_id == join_id:
+                wakeup_event.set()
+
+        subscription = self._event_broker.subscribe(listener, {JoinReady, JoinFailed})
+        try:
+            dependency = await self.get_join_dependency(join_id)
+            if dependency.status is JoinStatus.waiting:
+                if timeout is None:
+                    await wakeup_event.wait()
+                else:
+                    with anyio.fail_after(timeout):
+                        await wakeup_event.wait()
+        finally:
+            subscription.unsubscribe()
+
+        return await self.get_join_dependency(join_id)
+
+    async def remove_join_dependency(self, join_id: str) -> None:
+        """Remove a join dependency and its member-job bindings."""
+        async with self._join_lock:
+            await self.get_join_dependency(join_id)
+            del self._join_dependencies[join_id]
+            for job_id, binding in list(self._join_member_index.items()):
+                if binding[0] == join_id:
+                    del self._join_member_index[job_id]
+
+            await self._event_broker.publish(JoinRemoved(join_id=join_id))
+
+    async def bind_join_member(
+        self, join_id: str, job_id: UUID, member_id: str | None = None
+    ) -> str:
+        """Associate a job with a join member identity."""
+        async with self._join_lock:
+            await self.get_join_dependency(join_id)
+            resolved_member_id = (
+                str(member_id) if member_id is not None else str(job_id)
+            )
+            self._join_member_index[job_id] = (join_id, resolved_member_id)
+            return resolved_member_id
+
+    async def record_join_result(
+        self,
+        join_id: str,
+        member_id: str | None = None,
+        *,
+        job_id: UUID | str | None = None,
+        result: JobResult | None = None,
+        outcome: JobOutcome | str | None = None,
+        return_value: Any = None,
+        value: Any = None,
+        exception: BaseException | None = None,
+        success: bool | None = None,
+        finished_at: datetime | None = None,
+    ) -> JoinDependency:
+        """Archive a terminal member result and advance the join state machine."""
+        recorded_at = finished_at or datetime.now(UTC)
+        if result is None:
+            if outcome is not None:
+                resolved_outcome = as_enum(JobOutcome)(outcome)
+            elif success is True:
+                resolved_outcome = JobOutcome.success
+            elif success is False:
+                resolved_outcome = JobOutcome.error
+            else:
+                resolved_outcome = JobOutcome.success
+
+            if job_id is None:
+                resolved_job_id = uuid4()
+            elif isinstance(job_id, UUID):
+                resolved_job_id = job_id
+            else:
+                resolved_job_id = UUID(str(job_id))
+
+            if resolved_outcome is JobOutcome.error and exception is None:
+                exception = RuntimeError(
+                    f"Join member {member_id or resolved_job_id} failed"
+                )
+
+            result = JobResult(
+                job_id=resolved_job_id,
+                outcome=resolved_outcome,
+                finished_at=recorded_at,
+                expires_at=recorded_at,
+                exception=exception,
+                return_value=return_value if return_value is not None else value,
+            )
+        else:
+            resolved_job_id = result.job_id
+
+        resolved_member_id = str(member_id or resolved_job_id)
+        member = JoinMember(
+            member_id=resolved_member_id,
+            job_id=resolved_job_id,
+            result=result,
+            recorded_at=result.finished_at,
+        )
+
+        async with self._join_lock:
+            dependency = await self.get_join_dependency(join_id)
+            transition = dependency.record(member)
+
+            if transition == "duplicate":
+                return dependency
+
+            await self._event_broker.publish(
+                JoinMemberRecorded(
+                    join_id=join_id,
+                    member_id=member.member_id,
+                    job_id=member.job_id,
+                    outcome=member.outcome,
+                    success_count=dependency.success_count,
+                    failure_count=dependency.failure_count,
+                )
+            )
+
+            if transition == "ready":
+                successor_job: Job | None = None
+                if dependency.successor_task_id is not None:
+                    successor_job = self._create_join_successor_job(dependency)
+                    await self.add_job(successor_job)
+                    dependency.successor_job_id = successor_job.id
+                    dependency.status = JoinStatus.triggered
+                    dependency.triggered_at = member.recorded_at
+                else:
+                    dependency.status = JoinStatus.ready
+                    dependency.triggered_at = member.recorded_at
+
+                await self._event_broker.publish(
+                    JoinReady(
+                        join_id=join_id,
+                        threshold=dependency.threshold,
+                        success_count=dependency.success_count,
+                        status=dependency.status,
+                        successor_job_id=dependency.successor_job_id,
+                    )
+                )
+            elif transition == "failed":
+                await self._event_broker.publish(
+                    JoinFailed(
+                        join_id=join_id,
+                        success_count=dependency.success_count,
+                        failure_count=dependency.failure_count,
+                        failure_threshold=dependency.failure_threshold,
+                        reason=dependency.failure_reason,
+                    )
+                )
+
+            return dependency
+
+    async def _record_released_join(self, result: JobResult, job: Job) -> None:
+        # The successor itself carries join context for its task, but its completion
+        # must not be archived as another member of the same join.
+        if job.metadata.get(JOIN_SUCCESSOR_METADATA_KEY) is True:
+            return
+
+        binding = self._join_member_index.pop(result.job_id, None)
+        if binding is not None:
+            join_id, member_id = binding
+        else:
+            join_id = job.metadata.get(JOIN_ID_METADATA_KEY)
+            member_id = job.metadata.get(JOIN_MEMBER_ID_METADATA_KEY)
+
+        if join_id is None:
+            return
+
+        await self.record_join_result(
+            str(join_id),
+            str(member_id) if member_id is not None else None,
+            result=result,
+        )
+
+    def _create_join_successor_job(self, dependency: JoinDependency) -> Job:
+        task_id = dependency.successor_task_id
+        if task_id is None:
+            raise JoinLookupError(dependency.id)
+
+        task = self._tasks.get(task_id)
+        if task is None:
+            raise TaskLookupError(task_id)
+
+        metadata = dict(dependency.metadata)
+        metadata[JOIN_ID_METADATA_KEY] = dependency.id
+        metadata[JOIN_SUCCESSOR_METADATA_KEY] = True
+        metadata[JOIN_MEMBER_IDS_METADATA_KEY] = [
+            str(member.job_id)
+            for member in dependency.successful_members
+            if member.job_id is not None
+        ]
+        metadata["join_threshold"] = dependency.threshold
+
+        return Job(
+            task_id=task_id,
+            args=tuple(dependency.successor_args),
+            kwargs=dict(dependency.successor_kwargs),
+            executor=dependency.successor_executor or task.job_executor,
+            result_expiration_time=dependency.successor_result_expiration_time,
+            metadata=metadata,
+        )
 
     async def extend_acquired_schedule_leases(
         self, scheduler_id: str, schedule_ids: set[str], duration: timedelta
