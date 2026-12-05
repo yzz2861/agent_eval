@@ -1,6 +1,17 @@
 """Key functions for memoizing decorators."""
 
-__all__ = ("hashkey", "methodkey", "typedkey", "typedmethodkey")
+import inspect
+
+__all__ = (
+    "hashkey",
+    "methodkey",
+    "signaturekey",
+    "signaturemethodkey",
+    "typedkey",
+    "typedmethodkey",
+    "typedsignaturekey",
+    "typedsignaturemethodkey",
+)
 
 
 class _HashedTuple(tuple):
@@ -59,3 +70,80 @@ def typedmethodkey(self, /, *args, **kwargs):
     else:
         key = args
     return key + tuple(map(type, args))
+
+
+def _signature_type(value):
+    if isinstance(value, tuple):
+        return (type(value), tuple(map(type, value)))
+    return type(value)
+
+
+def signaturekey(func, *, namespace=None):
+    """Return a signature-aware cache key function."""
+
+    return _signature_key_factory(func, namespace, False, False)
+
+
+def signaturemethodkey(func, *, namespace=None):
+    """Return a signature-aware cache key function for cached methods."""
+
+    return _signature_key_factory(func, namespace, False, True)
+
+
+def typedsignaturekey(func, *, namespace=None):
+    """Return a typed signature-aware cache key function."""
+
+    return _signature_key_factory(func, namespace, True, False)
+
+
+def typedsignaturemethodkey(func, *, namespace=None):
+    """Return a typed signature-aware cache key function for cached methods."""
+
+    return _signature_key_factory(func, namespace, True, True)
+
+
+def _signature_key_factory(func, namespace, typed, method):
+    signature = inspect.signature(func)
+    parameters = tuple(signature.parameters.values())
+    if method:
+        method_parameters = parameters[1:]
+    else:
+        method_parameters = parameters
+    kinds = tuple(parameter.kind for parameter in method_parameters)
+    names = tuple(parameter.name for parameter in method_parameters)
+    if namespace is None:
+        namespace = (func.__module__, func.__qualname__)
+    hash(namespace)
+    variadic_keyword = next(
+        (
+            parameter.name
+            for parameter in parameters
+            if parameter.kind is inspect.Parameter.VAR_KEYWORD
+        ),
+        None,
+    )
+
+    def key(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        values = tuple(
+            tuple(sorted(bound.arguments[name].items()))
+            if name == variadic_keyword
+            else bound.arguments.get(
+                name,
+                () if kind is inspect.Parameter.VAR_POSITIONAL else None,
+            )
+            for name, kind in zip(names, kinds)
+        )
+        cache_key = (namespace, tuple(zip(kinds, values)))
+        if typed:
+            type_values = tuple(
+                tuple((name, type(value)) for name, value in item)
+                if name == variadic_keyword
+                else _signature_type(item)
+                for name, item in zip(names, values)
+            )
+            cache_key += (_kwmark, type_values)
+        return cache_key
+
+    return key

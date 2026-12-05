@@ -1001,6 +1001,111 @@ class WeakRefMethodTest(unittest.TestCase):
         self.assertEqual(cached.get(1), 6)
 
 
+class SignatureMethodTest(unittest.TestCase):
+    def test_shared_cache_equivalent_calls_and_overrides(self):
+        cache = Cache(maxsize=16)
+
+        def base_compute(self, value, mode="base", *options, flag=False, **metadata):
+            Base.calls += 1
+            return value, mode, options, flag, tuple(sorted(metadata.items()))
+
+        def overridden_compute(
+            self, value, mode="overridden", *options, flag=True, **metadata
+        ):
+            Overridden.calls += 1
+            return super(Overridden, self).compute(
+                value, mode, *options, flag=flag, **metadata
+            ) + ("override",)
+
+        class Base:
+            calls = 0
+
+            compute = cachedmethod(
+                lambda self: cache,
+                key=keys.signaturemethodkey(base_compute),
+                info=True,
+            )(base_compute)
+
+        class First(Base):
+            pass
+
+        class Second(Base):
+            pass
+
+        class Overridden(Base):
+            calls = 0
+
+            compute = cachedmethod(
+                lambda self: cache,
+                key=keys.signaturemethodkey(overridden_compute),
+                info=True,
+            )(overridden_compute)
+
+        first = First()
+        second = Second()
+        overridden = Overridden()
+
+        self.assertEqual(first.compute(1), first.compute(1, "base"))
+        self.assertEqual(first.compute(1, "base"), first.compute(value=1))
+        self.assertEqual(
+            first.compute(1, "base", 2, flag=True, source="test"),
+            second.compute(1, "base", *(2,), flag=True, source="test"),
+        )
+        self.assertEqual(Base.calls, 2)
+        self.assertEqual(first.compute.cache_info(), (3, 2, 16, 2))
+        self.assertEqual(second.compute.cache_info(), (1, 0, 16, 2))
+
+        self.assertEqual(overridden.compute(1), overridden.compute(1, "overridden"))
+        self.assertEqual(overridden.compute(1), overridden.compute(value=1))
+        self.assertEqual(Overridden.calls, 1)
+        self.assertEqual(Base.calls, 3)
+        self.assertEqual(len(cache), 4)
+
+        with self.assertRaisesRegex(TypeError, "missing a required argument: 'value'"):
+            Base.compute(first)
+        with self.assertRaisesRegex(TypeError, "missing .* argument: 'value'"):
+            base_compute(first)
+        self.assertEqual(Base.calls, 3)
+        self.assertEqual(len(cache), 4)
+        with self.assertRaisesRegex(TypeError, "missing a required argument: 'value'"):
+            Base.compute(first, mode="base")
+        self.assertEqual(Base.calls, 3)
+        self.assertEqual(len(cache), 4)
+
+    def test_explicit_namespace_shares_cache_across_methods(self):
+        cache = Cache(maxsize=4)
+
+        def shared_method(self, value):
+            self.count += 1
+            return value
+
+        first_key = keys.signaturemethodkey(shared_method, namespace="shared")
+        second_key = keys.signaturemethodkey(shared_method, namespace="shared")
+
+        class Cached:
+            def __init__(self):
+                self.count = 0
+
+            first_cached = cachedmethod(
+                lambda self: cache,
+                key=first_key,
+            )(shared_method)
+            second_cached = cachedmethod(
+                lambda self: cache,
+                key=second_key,
+            )(shared_method)
+
+        cached = Cached()
+        self.assertEqual(cached.first_cached(1), 1)
+        self.assertEqual(cached.second_cached(1), 1)
+        self.assertEqual(cached.count, 1)
+        self.assertEqual(
+            cached.first_cached.cache_key(1), cached.second_cached.cache_key(1)
+        )
+        self.assertIn(cached.first_cached.cache_key(1), cache)
+        self.assertEqual(len(cache), 1)
+
+
 class NoneMethodTest(unittest.TestCase):
     def test_decorator(self):
         for cache in (None, Cache(2)):

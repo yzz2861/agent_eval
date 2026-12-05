@@ -583,23 +583,26 @@ often called with the same arguments:
       foo(1) called
       >>> foo(a=1)
 
-   If consistent behavior is required, a private helper function may
-   be introduced to avoid ambiguities, e.g.:
+   If consistent behavior is required, a signature-aware key function
+   may be used.  Equivalent calls then share one cache entry:
 
    .. doctest::
 
+      >>> from cachetools.keys import signaturekey
       >>> def foo(a=1):
-      ...     return _foo(a)
+      ...     print(f"foo({a}) called")
       ...
-      >>> @cached(LRUCache(maxsize=100))
-      ... def _foo(a):
-      ...     print(f"_foo({a}) called")
+      >>> key = signaturekey(foo)
+      >>> foo = cached(LRUCache(maxsize=100), key=key)(foo)
       ...
       >>> foo()
-      _foo(1) called
+      foo(1) called
       >>> foo()
       >>> foo(1)
       >>> foo(a=1)
+
+   A private helper function can still be used when a key function
+   cannot inspect the wrapped callable's signature.
 
    .. versionchanged:: 8.0
 
@@ -832,6 +835,22 @@ functions with the :func:`~cachetools.cached` and
    first positional argument, i.e. `self` when used with the
    :func:`~cachetools.cachedmethod` decorator.
 
+.. autofunction:: signaturekey
+
+   This function binds arguments to the wrapped function's signature
+   before building a cache key.  Default values, positional arguments
+   and keyword arguments are therefore normalized, while calls that
+   cannot be bound raise the same :exc:`TypeError` as a direct call.
+   The default `namespace` is derived from the function's module and
+   qualified name, and may be overridden for a shared cache.
+
+.. autofunction:: signaturemethodkey
+
+   This function is similar to :func:`signaturekey`, but ignores the
+   bound receiver of a decorated method.  Its namespace follows the
+   method, so inherited methods share an entry and overrides do not
+   return incompatible results through a shared cache.
+
 .. autofunction:: typedkey
 
    This function is similar to :func:`hashkey`, but arguments of
@@ -843,6 +862,16 @@ functions with the :func:`~cachetools.cached` and
    This function is similar to :func:`typedkey`, but ignores its
    first positional argument, i.e. `self` when used with the
    :func:`~cachetools.cachedmethod` decorator.
+
+.. autofunction:: typedsignaturekey
+
+   This function is similar to :func:`signaturekey`, but arguments of
+   different types yield distinct cache keys.
+
+.. autofunction:: typedsignaturemethodkey
+
+   This function is similar to :func:`signaturemethodkey`, but
+   arguments of different types yield distinct cache keys.
 
 These functions can also be helpful when implementing custom key
 functions for handling some non-hashable arguments.  For example,
