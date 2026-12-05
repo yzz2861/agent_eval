@@ -123,6 +123,7 @@ class FakeServer:
         version: VersionType = (8,),
         server_type: ServerType = "redis",
         config: dict[bytes, bytes] | None = None,
+        event_clock: Any | None = None,
     ) -> None:
         """Initialize a new FakeServer instance.
         :param version: The version of the server (e.g. 6, 7.4, "7.4.1", can also be a tuple)
@@ -153,6 +154,7 @@ class FakeServer:
             raise ValueError(f"Unsupported server type: {server_type}")
         self.server_type: ServerType = server_type
         self.config: dict[bytes, bytes] = config or {}
+        self.event_clock = event_clock
         self.acl: AccessControlList = AccessControlList()
         self.clients: dict[str, dict[str, Any]] = {}
         self._next_client_id = 1

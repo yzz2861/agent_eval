@@ -8,7 +8,18 @@ from ._clients import (
     FakeStrictRedis,
     TcpFakeServer,
 )
-from ._core import FakeServer
+from ._core import (
+    BLOCKING_REASON_CONNECTION_CLOSED,
+    BLOCKING_REASON_DATA,
+    BLOCKING_REASON_ENTRY,
+    BLOCKING_REASON_SERVER_CLOSED,
+    BLOCKING_REASON_TIMEOUT,
+    BlockingCandidate,
+    BlockingEventClock,
+    BlockingRace,
+    EventClock,
+    FakeServer,
+)
 from .aioredis import FakeConnection as FakeAsyncConnection
 
 __version__ = _typing.lib_version
@@ -28,6 +39,15 @@ __all__ = [
     "FakeRedisConnection",
     "FakeServer",
     "FakeStrictRedis",
+    "BLOCKING_REASON_CONNECTION_CLOSED",
+    "BLOCKING_REASON_DATA",
+    "BLOCKING_REASON_ENTRY",
+    "BLOCKING_REASON_SERVER_CLOSED",
+    "BLOCKING_REASON_TIMEOUT",
+    "BlockingCandidate",
+    "BlockingEventClock",
+    "BlockingRace",
+    "EventClock",
     "TcpFakeServer",
 ]
 

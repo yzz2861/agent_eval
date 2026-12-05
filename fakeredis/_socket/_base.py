@@ -87,6 +87,10 @@ class BaseFakeSocket(NotificationsMixin):
         # should be woken.
         self._blocked = False
         self._unblock_reason: bytes | None = None
+        self._closed = False
+        self._closed_by_event_clock = False
+        self._closing_response_pending = False
+        self._blocking_token: int | None = None
         self._subkey_events = []
         self._fieldsets = {}
         self._parser = self._parse_commands()
@@ -153,6 +157,24 @@ class BaseFakeSocket(NotificationsMixin):
         self._cleanup(self._server)
 
     def close(self) -> None:
+        self._closed = True
+        server = self._server
+        database = self._db
+        clock = getattr(server, "event_clock", None)
+        if clock is not None and database is not None and self._blocking_token is not None:
+            waiter = clock._waiters.get(self._blocking_token)
+            if waiter is not None:
+                waiter.pending_candidates.append(
+                    clock.BlockingCandidate(
+                        clock.BLOCKING_REASON_CONNECTION_CLOSED,
+                        clock.time,
+                        self,
+                    )
+                )
+                reason, _ = clock.resolve(self._blocking_token)
+                if reason == clock.BLOCKING_REASON_CONNECTION_CLOSED:
+                    self._closed_by_event_clock = True
+        keep_responses = self._closed_by_event_clock and getattr(self, "_closed_event", None) is not None
         # Mark ourselves for cleanup. This might be called from redis.Connection.__del__, which the garbage collection
         # could call at any time, and hence we can't safely take the server lock. We rely on list.append being atomic.
         try:
@@ -162,9 +184,12 @@ class BaseFakeSocket(NotificationsMixin):
         self._server.closed_sockets.append(weakref.ref(self))
         self._server = None  # type: ignore
         self._db = None  # type: ignore
-        self.responses = None
+        self.responses = queue.Queue() if keep_responses else None
         # Wake a FakeSelector waiting for a response that will now never come.
         self.response_ready.set()
+        if clock is not None and database is not None:
+            with database.condition:
+                database.condition.notify_all()
 
     def _unknown_command(self, command: str, args: str | None = None) -> SimpleError:
         """Build the server's "unknown command" error.
@@ -366,24 +391,51 @@ class BaseFakeSocket(NotificationsMixin):
         def empty() -> Any:
             return None if shape is None else shape(None)
 
-        deadline = time.time() + timeout if timeout else None
+        server = self._server
+        database = self._db
+        clock = server.event_clock
+        if clock is not None:
+            deadline = clock.time + timeout if timeout else None
+            token = clock.register_waiter(self, func, deadline, database)
+            self._blocking_token = token
+        else:
+            deadline = time.time() + timeout if timeout else None
+            token = None
         self._blocked = True
         try:
             while True:
-                timeout = (deadline - time.time()) if deadline is not None else None
-                if timeout is not None and timeout <= 0:
-                    return empty()
-                if self._db.condition.wait(timeout=timeout) is False:
-                    return empty()  # Timeout expired
+                if clock is None:
+                    if database is None or self._closed:
+                        return empty()
+                    timeout = (deadline - time.time()) if deadline is not None else None
+                    if timeout is not None and timeout <= 0:
+                        return empty()
+                    if self._db.condition.wait(timeout=timeout) is False:
+                        return empty()  # Timeout expired
+                else:
+                    if self._closed:
+                        return empty()
+                    waiter = clock._waiters[token]
+                    waiter_clock = clock
+                    waiter_clock.wait(waiter)
+                    reason, result = waiter_clock.resolve(token)
+                    if reason is not None:
+                        return result if shape is None else shape(result)
+                    continue
                 if self._unblock_reason is not None:
                     self._take_unblock_reason()
                     return empty()  # Unblocked with TIMEOUT: same empty result as a timeout
+                if self._closed:
+                    return empty()
                 ret = func(False)  # Second pass => first_pass=False
                 if ret is not None:
                     return ret if shape is None else shape(ret)
         finally:
             self._blocked = False
             self._unblock_reason = None
+            if clock is not None and token is not None:
+                clock.unregister_waiter(token)
+            self._blocking_token = None
 
     def _take_unblock_reason(self) -> None:
         """Consume a pending CLIENT UNBLOCK request, raising if it asked for ERROR."""

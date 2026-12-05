@@ -20,7 +20,19 @@ class FakeReader:
         self._socket = socket
 
     async def read(self, _: int) -> bytes:
-        return await self._socket.responses.get()  # type:ignore
+        if self._socket is None or self._socket._closed:
+            if self._socket is None or not self._socket.responses or self._socket.responses.empty():
+                raise redis_async.ConnectionError("Connection closed by server.")
+        if not self._socket._closed or not self._socket._closed_by_event_clock:
+            if self._socket._closed:
+                raise redis_async.ConnectionError("Connection closed by server.")
+            return await self._socket.responses.get()  # type:ignore
+        read_task = asyncio.ensure_future(self._socket.responses.get())
+        try:
+            return await read_task
+        finally:
+            if not read_task.done():
+                read_task.cancel()
 
     def at_eof(self) -> bool:
         return self._socket.responses.empty() and not self._socket._server.connected
@@ -89,16 +101,42 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
 
     async def disconnect(self, nowait: bool = False, **kwargs: Any) -> None:
         # Clear these BEFORE calling super().disconnect() to prevent ResourceWarning
+        socket = self._sock
+        reader = self._reader
+        if socket is not None:
+            self._closing_error = None
+            if socket._closing_response_pending:
+                if not socket.responses.empty():
+                    self._closing_error = socket.responses.get_nowait()
+                socket.close()
+        if reader is not None:
+            reader._socket = None
         self._sock = None
         self._reader = None
         self._writer = None
         await super().disconnect(**kwargs)
 
     async def can_read(self, timeout: float | None = 0) -> bool:
+        if self._sock is None:
+            if self._closing_error is not None:
+                return False
+            await self.connect()
+            if self._sock is None:
+                return False
+        if self._sock._closed:
+            if not self._sock._closed_by_event_clock:
+                return not self._sock.responses.empty()
+            for _ in range(100):
+                if not self._sock.responses.empty():
+                    return True
+                await asyncio.sleep(0)
+            return not self._sock.responses.empty()
+        if timeout == 0:
+            return not self._sock.responses.empty()
         if not self.is_connected:
             await self.connect()
-        if timeout == 0:
-            return self._sock is not None and not self._sock.responses.empty()
+        if self._sock is None:
+            return False
         # asyncio.Queue has no "wait until non-empty without consuming" API, so wait on the socket's _response_available
         # event (set by put_response) rather than polling. timeout=None waits indefinitely.
         #
@@ -109,7 +147,7 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
         loop = asyncio.get_running_loop()
         start = loop.time()
         while True:
-            if self._sock is None:
+            if self._sock is None or self._sock._closed:
                 return False
             if not self._sock.responses.empty():
                 return True
@@ -149,6 +187,11 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
         return self._decode(response)
 
     async def _read_response(self, **kwargs: Any) -> Any:
+        if self._sock is None and getattr(self, "_closing_error", None) is not None:
+            error = self._closing_error
+            self._closing_error = None
+            self._sock = None
+            raise error
         if not self._sock:
             raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
         if not self._server.connected:
@@ -160,7 +203,17 @@ class FakeBaseAsyncConnection(FakeBaseConnectionMixin):
                 raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
         timeout: float | None = kwargs.pop("timeout", None)
         can_read = await self.can_read(timeout)
-        return await self._reader.read(0) if can_read and self._reader else None
+        if can_read and self._reader:
+            response = await self._reader.read(0)
+            if getattr(self._sock, "_closing_response_pending", False):
+                self._sock._closing_response_pending = False
+                await self.disconnect()
+            return response
+        if self._sock._closed:
+            if kwargs.get("disconnect_on_error", True):
+                await self.disconnect()
+            raise self._connection_error_class(msgs.CONNECTION_ERROR_MSG)
+        return None
 
 
 class FakeAsyncRedisConnection(FakeBaseAsyncConnection, redis_async.Connection):

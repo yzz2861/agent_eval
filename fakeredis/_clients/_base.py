@@ -37,6 +37,7 @@ class FakeBaseConnectionMixin:
         self.server_key: str
         self._sock = None
         self._selector: FakeSelector | None = None
+        self._closing_error: Exception | None = None
         self._server = server
         self._client_class = client_class
         self._lua_modules = lua_modules
