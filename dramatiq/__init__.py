@@ -22,6 +22,20 @@ import warnings
 from .actor import Actor, actor
 from .broker import Broker, Consumer, MessageProxy, get_broker, set_broker
 from .composition import group, pipeline
+from .delivery import (
+    BatchIncomplete,
+    BatchManifest,
+    DeliveryError,
+    DeliveryPipeline,
+    DeliveryService,
+    DeliveryStage,
+    DeliveryTransientError,
+    FaultPlan,
+    FileSystemArtifactStore,
+    MemoryReceiptStore,
+    Receipt,
+    StubReceiptCourier,
+)
 from .encoder import Encoder, JSONEncoder, PickleEncoder
 from .errors import (
     ActorNotFound,
@@ -56,6 +70,19 @@ __all__ = [
     # Composition
     "group",
     "pipeline",
+    # Delivery pipeline
+    "DeliveryPipeline",
+    "DeliveryStage",
+    "DeliveryService",
+    "DeliveryError",
+    "DeliveryTransientError",
+    "BatchIncomplete",
+    "BatchManifest",
+    "Receipt",
+    "FaultPlan",
+    "FileSystemArtifactStore",
+    "MemoryReceiptStore",
+    "StubReceiptCourier",
     # Encoding
     "Encoder",
     "JSONEncoder",

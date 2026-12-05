@@ -79,6 +79,7 @@ how to use Dramatiq.
    troubleshooting
    advanced
    cookbook
+   delivery
 
 
 API Reference
