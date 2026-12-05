@@ -16,10 +16,11 @@ from threading import Thread
 from typing import Any, Callable, Literal, Optional, Union
 from warnings import warn
 
+from .blob import Blob
 from .context import contextmanager
 from .cursor import Cursor
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = ["connect", "Connection", "Cursor", "Blob"]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -187,6 +188,31 @@ class Connection:
     async def cursor(self) -> Cursor:
         """Create an aiosqlite cursor wrapping a sqlite3 cursor object."""
         return Cursor(self, await self._execute(self._conn.cursor))
+
+    @contextmanager
+    async def blobopen(
+        self,
+        table: str,
+        column: str,
+        row: int,
+        *,
+        readonly: bool = False,
+        name: str = "main",
+    ) -> Blob:
+        """Open a blob handle for incremental reads and writes."""
+        blobopen = getattr(self._conn, "blobopen", None)
+        if blobopen is None:
+            raise sqlite3.NotSupportedError("blobopen requires Python 3.11 or newer")
+
+        blob = await self._execute(
+            blobopen,
+            table,
+            column,
+            row,
+            readonly=readonly,
+            name=name,
+        )
+        return Blob(self, blob)
 
     async def commit(self) -> None:
         """Commit the current transaction."""

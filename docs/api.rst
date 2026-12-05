@@ -18,6 +18,14 @@ Cursors
 .. autoclass:: aiosqlite.cursor.Cursor
     :special-members: __aiter__, __anext__, __aenter__, __aexit__
 
+Blobs
+-----
+
+.. automethod:: aiosqlite.Connection.blobopen
+
+.. autoclass:: aiosqlite.blob.Blob
+    :special-members: __aenter__, __aexit__
+
 Errors
 ------
 
@@ -48,4 +56,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

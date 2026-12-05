@@ -8,11 +8,13 @@ from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
 from threading import Thread
-from unittest import IsolatedAsyncioTestCase, SkipTest
+from unittest import IsolatedAsyncioTestCase, SkipTest, skipUnless
 from unittest.mock import patch
 
 import aiosqlite
 from .helpers import setup_logger
+
+BLOBOPEN_SUPPORTED = hasattr(sqlite3.Connection, "blobopen")
 
 
 class SmokeTest(IsolatedAsyncioTestCase):
@@ -200,6 +202,101 @@ class SmokeTest(IsolatedAsyncioTestCase):
                 "insert into test_cursor_return_self values (5, 5);"
             )
             self.assertEqual(result, cursor)
+
+    @skipUnless(BLOBOPEN_SUPPORTED, "requires sqlite3.Connection.blobopen")
+    async def test_blob_chunked_write_visibility(self):
+        async with (
+            aiosqlite.connect(self.db) as writer,
+            aiosqlite.connect(self.db) as reader,
+        ):
+            await writer.execute(
+                "create table blobs (id integer primary key, data blob)"
+            )
+            await writer.execute("insert into blobs values (1, zeroblob(?))", [16])
+            await writer.commit()
+
+            expected = bytearray(16)
+            expected[0:5] = b"first"
+            expected[8:14] = b"second"
+
+            await writer.execute("begin")
+            async with writer.blobopen("blobs", "data", 1) as blob:
+                await blob.write(b"first")
+                await blob.seek(8)
+                self.assertEqual(await blob.tell(), 8)
+                await blob.write(b"second")
+                await blob.seek(0)
+                self.assertEqual(await blob.tell(), 0)
+                self.assertEqual(await blob.read(5), b"first")
+                self.assertEqual(await blob.tell(), 5)
+
+                async with writer.execute(
+                    "select data from blobs where id = 1"
+                ) as cursor:
+                    self.assertEqual(await cursor.fetchall(), [(bytes(expected),)])
+
+                async with reader.execute(
+                    "select data from blobs where id = 1"
+                ) as cursor:
+                    self.assertEqual(await cursor.fetchall(), [(b"\0" * 16,)])
+
+            await writer.commit()
+
+            async with reader.execute("select data from blobs where id = 1") as cursor:
+                self.assertEqual(await cursor.fetchall(), [(bytes(expected),)])
+
+    @skipUnless(BLOBOPEN_SUPPORTED, "requires sqlite3.Connection.blobopen")
+    async def test_blob_cancel_then_rollback_is_immediately_visible(self):
+        async with (
+            aiosqlite.connect(self.db) as writer,
+            aiosqlite.connect(self.db) as reader,
+        ):
+            await writer.execute(
+                "create table blobs (id integer primary key, data blob)"
+            )
+            await writer.execute("insert into blobs values (1, ?)", [b"old-data"])
+            await writer.commit()
+
+            await writer.execute("begin")
+            wrote = asyncio.Event()
+            release = asyncio.Event()
+
+            async def write_and_wait():
+                async with writer.blobopen("blobs", "data", 1) as blob:
+                    await blob.write(b"new")
+                    wrote.set()
+                    await release.wait()
+
+            task = asyncio.create_task(write_and_wait())
+            await wrote.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            await writer.rollback()
+
+            async with reader.execute("select data from blobs where id = 1") as cursor:
+                self.assertEqual(await cursor.fetchall(), [(b"old-data",)])
+
+    @skipUnless(BLOBOPEN_SUPPORTED, "requires sqlite3.Connection.blobopen")
+    async def test_blob_rollback_while_open_is_immediately_visible(self):
+        async with (
+            aiosqlite.connect(self.db) as writer,
+            aiosqlite.connect(self.db) as reader,
+        ):
+            await writer.execute(
+                "create table blobs (id integer primary key, data blob)"
+            )
+            await writer.execute("insert into blobs values (1, ?)", [b"old-data"])
+            await writer.commit()
+
+            await writer.execute("begin")
+            async with writer.blobopen("blobs", "data", 1) as blob:
+                await blob.write(b"new")
+                await writer.rollback()
+
+            async with reader.execute("select data from blobs where id = 1") as cursor:
+                self.assertEqual(await cursor.fetchall(), [(b"old-data",)])
 
     async def test_connection_properties(self):
         async with aiosqlite.connect(self.db) as db:
