@@ -6,16 +6,27 @@ The :doc:`tutorial` provides a helpful walkthrough of most methods.
 """
 
 from .core import (
+    Archive,
+    ArchiveCache,
+    ArchiveError,
+    ArchiveFileWarning,
     DEFAULT_SETTINGS,
     ENOVAL,
     EVICTION_POLICY,
     UNKNOWN,
     Cache,
+    CorruptFileError,
+    CorruptFileWarning,
+    DiskCache,
     Disk,
     EmptyDirWarning,
     JSONDisk,
+    LocalArchive,
+    MountedCache,
     Timeout,
     UnknownFileWarning,
+    archive,
+    mount,
 )
 from .fanout import FanoutCache
 from .persistent import Deque, Index
@@ -30,11 +41,18 @@ from .recipes import (
 )
 
 __all__ = [
+    'Archive',
+    'ArchiveCache',
+    'ArchiveError',
+    'ArchiveFileWarning',
     'Averager',
     'BoundedSemaphore',
     'Cache',
+    'CorruptFileError',
+    'CorruptFileWarning',
     'DEFAULT_SETTINGS',
     'Deque',
+    'DiskCache',
     'Disk',
     'ENOVAL',
     'EVICTION_POLICY',
@@ -42,13 +60,17 @@ __all__ = [
     'FanoutCache',
     'Index',
     'JSONDisk',
+    'LocalArchive',
+    'MountedCache',
     'Lock',
     'RLock',
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',
+    'archive',
     'barrier',
     'memoize_stampede',
+    'mount',
     'throttle',
 ]
 

@@ -1,21 +1,26 @@
 """Core disk and file backed cache API.
 """
 
+import base64
 import codecs
 import contextlib as cl
 import errno
 import functools as ft
+import hashlib
 import io
 import json
 import os
 import os.path as op
 import pickle
 import pickletools
+import shutil
 import sqlite3
 import struct
 import tempfile
 import threading
 import time
+import urllib.parse
+import uuid
 import warnings
 import zlib
 
@@ -36,6 +41,16 @@ class Constant(tuple):
 
 
 DBNAME = 'cache.db'
+ARCHIVE_MANIFEST = 'archive.json'
+ARCHIVE_MANIFEST_NAMES = (
+    ARCHIVE_MANIFEST,
+    'archive.manifest.json',
+    '.manifest.json',
+    'manifest.json',
+    'diskcache-archive.json',
+)
+ARCHIVE_ROOTS = 'archive_roots'
+ARCHIVE_CORRUPT = 'archive_corrupt'
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
 
@@ -376,6 +391,28 @@ class Timeout(Exception):
     """Database timeout expired."""
 
 
+class ArchiveError(Exception):
+    """Base error for local archive operations."""
+
+
+class CorruptFileError(IOError):
+    """Raised when an archived value fails an integrity check.
+
+    The exception is an :class:`IOError` subclass so existing cache methods
+    continue to treat an unreadable value as a cache miss by default. Callers
+    that need the details can use ``Cache.get(..., raise_errors=True)`` or the
+    ``corrupt`` property to inspect the recorded failure.
+    """
+
+
+class CorruptFileWarning(UserWarning):
+    """Warning used when a local archive value is corrupt."""
+
+
+class ArchiveFileWarning(UserWarning):
+    """Warning used when an archived value file is missing."""
+
+
 class UnknownFileWarning(UserWarning):
     """Warning used by Cache.check for unknown files."""
 
@@ -417,12 +454,22 @@ def args_to_key(base, args, kwargs, typed, ignore):
 class Cache:
     """Disk and file backed cache."""
 
-    def __init__(self, directory=None, timeout=60, disk=Disk, **settings):
+    def __init__(
+        self,
+        directory=None,
+        timeout=60,
+        disk=Disk,
+        archive=None,
+        archives=None,
+        **settings
+    ):
         """Initialize cache instance.
 
         :param str directory: cache directory
         :param float timeout: SQLite connection timeout
         :param disk: Disk type or subclass for serialization
+        :param archive: local archive directory to lazily mount
+        :param archives: iterable of local archive directories to mount
         :param settings: any of DEFAULT_SETTINGS
 
         """
@@ -441,6 +488,10 @@ class Cache:
         self._timeout = 0  # Manually handle retries during initialization.
         self._local = threading.local()
         self._txn_id = None
+        self._archive_lock = threading.RLock()
+        self._archive_manifests = {}
+        self._corrupt_files = {}
+        self._archive_roots = []
 
         if not op.isdir(directory):
             try:
@@ -505,6 +556,13 @@ class Cache:
             self.reset(key)
 
         ((self._page_size,),) = sql('PRAGMA page_size').fetchall()
+
+        # Load local archive mounts persisted in the Settings table. Row
+        # metadata is already stored in the Cache table, so a reopened cache
+        # can serve the entry list before any archived value is read.
+
+        self._archive_roots = self._load_archive_roots()
+        self._corrupt_files = self._load_corrupt_files()
 
         # Setup Cache table.
 
@@ -589,6 +647,20 @@ class Cache:
         self.close()
         self._timeout = timeout
         self._sql  # pylint: disable=pointless-statement
+
+        if isinstance(archive, (list, tuple)):
+            archives = archive
+            archive = None
+
+        if archive is not None:
+            self.mount(archive)
+
+        if archives is not None:
+            if isinstance(archives, (str, bytes, os.PathLike)):
+                archives = [archives]
+
+            for directory in archives:
+                self.mount(directory)
 
     @property
     def directory(self):
@@ -924,6 +996,866 @@ class Cache:
             for (filename,) in rows:
                 cleanup(filename)
 
+    @staticmethod
+    def _archive_encode(value):
+        """Encode an archive manifest value as base64-encoded pickle."""
+        if value is None:
+            return None
+
+        if isinstance(value, memoryview):
+            value = bytes(value)
+
+        data = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+        return base64.b64encode(data).decode('ascii')
+
+    @staticmethod
+    def _archive_decode(value):
+        """Decode an archive manifest value created by ``_archive_encode``."""
+        if value is None:
+            return None
+        return pickle.loads(base64.b64decode(value))
+
+    @staticmethod
+    def _archive_uri(path):
+        """Return a read-only SQLite URI for the given path."""
+        quoted = urllib.parse.quote(op.abspath(path), safe='/:')
+        return 'file:%s?mode=ro&immutable=1' % quoted
+
+    def _load_archive_roots(self):
+        value = getattr(self, ARCHIVE_ROOTS, None)
+
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = []
+
+        if not isinstance(value, list):
+            return []
+
+        roots = []
+
+        for root in value:
+            if isinstance(root, str):
+                root = {'path': root}
+
+            if not isinstance(root, dict) or not root.get('path'):
+                continue
+
+            roots.append(dict(root))
+
+        return roots
+
+    def _load_corrupt_files(self):
+        value = getattr(self, ARCHIVE_CORRUPT, None)
+
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = {}
+
+        return dict(value) if isinstance(value, dict) else {}
+
+    @property
+    def archives(self):
+        """List of archive directories mounted by this cache."""
+        result = []
+
+        for root in self._archive_roots:
+            directory = self._resolve_archive_root(root)
+            result.append(directory or root.get('path'))
+
+        return result
+
+    @property
+    def corrupt(self):
+        """Mapping of recorded corrupt archive values to their reason."""
+        return dict(self._corrupt_files)
+
+    @property
+    def corrupt_files(self):
+        """Alias for :attr:`corrupt`."""
+        return self.corrupt
+
+    @property
+    def mounted_archives(self):
+        """Alias for :attr:`archives`."""
+        return self.archives
+
+    def is_corrupt(self, key):
+        """Return ``True`` if ``key`` points at a marked corrupt value."""
+        db_key, raw = self._disk.put(key)
+        select = 'SELECT filename FROM Cache WHERE key = ? AND raw = ?'
+        rows = self._sql(select, (db_key, raw)).fetchall()
+
+        if not rows or rows[0][0] is None:
+            return False
+
+        filename = rows[0][0]
+
+        for root in self._archive_roots:
+            if self._is_corrupt(root, filename):
+                return True
+
+        return False
+
+    def is_mounted(self, archive):
+        """Return ``True`` if ``archive`` is mounted by this cache."""
+        archive_dir = self._archive_directory(archive)
+        real_dir = op.realpath(archive_dir)
+
+        for root in self._archive_roots:
+            candidate = self._resolve_archive_root(root)
+
+            if candidate and op.realpath(candidate) == real_dir:
+                return True
+
+        return False
+
+    def _archive_directory(self, archive):
+        """Normalize an archive path or archive-like object to a path."""
+        if isinstance(archive, (str, bytes, os.PathLike)):
+            path = archive
+        else:
+            path = getattr(archive, 'directory', None)
+
+        if path is None:
+            path = getattr(archive, 'path', None)
+
+        if path is None:
+            raise ArchiveError('archive must be a directory path')
+
+        path = os.fsdecode(path)
+        path = op.expanduser(op.expandvars(path))
+        path = op.abspath(path)
+
+        if op.isfile(path) and path.endswith('.json'):
+            path = op.dirname(path)
+
+        return path
+
+    def _resolve_archive_root(self, root):
+        """Resolve an archive root, allowing it to move with the cache."""
+        path = root.get('path')
+        archive_id = root.get('id')
+
+        if path and op.isdir(path):
+            return path
+
+        relative = root.get('relative')
+
+        if relative:
+            candidate = op.join(self._directory, relative)
+
+            if op.isdir(candidate):
+                return candidate
+
+        if path and op.isdir(path):
+            return path
+
+        # If the archive was moved to a sibling directory, find it by its
+        # stable manifest id rather than discarding the mounted entry list.
+        if archive_id:
+            parents = []
+
+            if path:
+                parents.append(op.dirname(path))
+
+            parents.append(op.dirname(self._directory))
+
+            for parent in parents:
+                if not op.isdir(parent):
+                    continue
+
+                children = []
+
+                with cl.suppress(OSError):
+                    children = os.listdir(parent)
+
+                for name in children:
+                    candidate = op.join(parent, name)
+
+                    if candidate == path or not op.isdir(candidate):
+                        continue
+
+                    manifest = self._read_manifest(candidate)
+
+                    if manifest is not None and (
+                        manifest.get('id') == archive_id
+                    ):
+                        root['path'] = candidate
+                        root['relative'] = op.relpath(
+                            candidate, self._directory
+                        )
+                        return candidate
+
+        return None
+
+    def _read_manifest(self, archive_dir):
+        """Read an archive manifest from disk, if one exists."""
+        for name in ARCHIVE_MANIFEST_NAMES:
+            path = op.join(archive_dir, name)
+
+            if not op.exists(path):
+                continue
+
+            try:
+                with open(path, encoding='utf-8') as reader:
+                    manifest = json.load(reader)
+            except (OSError, ValueError):
+                continue
+
+            if isinstance(manifest, dict) and manifest.get('entries'):
+                return manifest
+
+        return None
+
+    def _entries_from_db(self, archive_dir):
+        """Read entry metadata directly from an archive cache database."""
+        db_path = op.join(archive_dir, DBNAME)
+
+        if not op.exists(db_path):
+            raise ArchiveError(
+                'archive directory has no %s: %s' % (DBNAME, archive_dir)
+            )
+
+        select = (
+            'SELECT key, raw, store_time, expire_time, access_time,'
+            ' access_count, tag, size, mode, filename, value FROM Cache'
+        )
+        con = sqlite3.connect(self._archive_uri(db_path), uri=True)
+
+        try:
+            rows = con.execute(select).fetchall()
+        finally:
+            con.close()
+
+        entries = []
+        _disk_get = self._disk.get
+
+        for row in rows:
+            (
+                db_key,
+                raw,
+                store_time,
+                expire_time,
+                access_time,
+                access_count,
+                tag,
+                size,
+                mode,
+                filename,
+                value,
+            ) = row
+
+            entry = {
+                'key': self._archive_encode(_disk_get(db_key, raw)),
+                'raw': raw,
+                'store_time': store_time,
+                'expire_time': expire_time,
+                'access_time': access_time,
+                'access_count': access_count,
+                'tag': self._archive_encode(tag),
+                'size': size,
+                'mode': mode,
+                'filename': filename,
+                'value': self._archive_encode(value),
+                'checksum': None,
+                'mtime': None,
+            }
+
+            if filename is not None:
+                full_path = op.join(archive_dir, filename)
+
+                if op.exists(full_path):
+                    entry['mtime'] = op.getmtime(full_path)
+
+            entries.append(entry)
+
+        return entries
+
+    def _archive_manifest(self, archive_dir):
+        """Return (and cache) the manifest for an archive directory."""
+        real_dir = op.realpath(archive_dir)
+        manifest = self._archive_manifests.get(real_dir)
+
+        if manifest is None:
+            manifest = self._read_manifest(archive_dir)
+
+            if manifest is None:
+                manifest = {
+                    'id': real_dir,
+                    'version': 1,
+                    'entries': self._entries_from_db(archive_dir),
+                }
+
+            self._archive_manifests[real_dir] = manifest
+
+        return manifest
+
+    @staticmethod
+    def _manifest_entry(manifest, filename):
+        """Return manifest entry metadata for ``filename`` or ``None``."""
+        if filename is None:
+            return None
+
+        for entry in manifest.get('entries', ()):
+            if entry.get('filename') == filename:
+                return entry
+
+        return None
+
+    @staticmethod
+    def _sha256(path):
+        digest = hashlib.sha256()
+
+        with open(path, 'rb') as reader:
+            while True:
+                chunk = reader.read(2**20)
+
+                if not chunk:
+                    break
+
+                digest.update(chunk)
+
+        return digest.hexdigest()
+
+    @staticmethod
+    def _corrupt_key(root, filename):
+        archive_id = root.get('id') or root.get('path')
+        return '%s|%s' % (archive_id, filename)
+
+    def _is_corrupt(self, root, filename):
+        return self._corrupt_key(root, filename) in self._corrupt_files
+
+    def _persist_corrupt_files(self):
+        try:
+            self.reset(
+                ARCHIVE_CORRUPT,
+                json.dumps(self._corrupt_files, sort_keys=True),
+            )
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+    def _mark_corrupt(self, root, filename, message):
+        """Record and announce an unreadable archive value."""
+        key = self._corrupt_key(root, filename)
+
+        if key in self._corrupt_files:
+            return
+
+        self._corrupt_files[key] = message
+
+        self._persist_corrupt_files()
+
+        warnings.warn(message, CorruptFileWarning)
+
+    def _clear_corrupt(self, root, filename):
+        """Forget a corruption marker after a value passes validation."""
+        key = self._corrupt_key(root, filename)
+
+        if self._corrupt_files.pop(key, None) is not None:
+            self._persist_corrupt_files()
+
+    def _materialize(self, source, target, expected_hash=None, size=None):
+        """Copy an archive file to the live cache without a partial value.
+
+        The value is copied to a temporary file, verified, and then linked
+        into place. The link step fails if another writer has already created
+        the same live filename, which keeps the online value authoritative.
+        """
+        full_dir, _ = op.split(target)
+
+        os.makedirs(full_dir, exist_ok=True)
+        handle, temp_path = tempfile.mkstemp(
+            dir=full_dir, prefix='.diskcache-'
+        )
+        digest = hashlib.sha256()
+
+        try:
+            with os.fdopen(handle, 'wb') as writer:
+                with open(source, 'rb') as reader:
+                    while True:
+                        chunk = reader.read(2**20)
+
+                        if not chunk:
+                            break
+
+                        writer.write(chunk)
+                        digest.update(chunk)
+
+            real_size = op.getsize(temp_path)
+
+            if size is not None and real_size != size:
+                raise CorruptFileError(
+                    'corrupt archived file: %s, %d != %d'
+                    % (source, real_size, size)
+                )
+
+            if expected_hash is not None:
+                real_hash = digest.hexdigest()
+
+                if real_hash != expected_hash:
+                    raise CorruptFileError(
+                        'corrupt archived file: %s checksum mismatch'
+                        % source
+                    )
+
+            try:
+                os.link(temp_path, target)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                if error.errno != errno.EEXIST:
+                    raise
+        finally:
+            with cl.suppress(OSError):
+                os.remove(temp_path)
+
+    def _fetch_archive(
+        self,
+        filename,
+        mode,
+        db_value,
+        read,
+        size=None,
+        raise_errors=False,
+    ):
+        """Fetch a value from a mounted archive, materializing the file."""
+        if filename is None:
+            return ENOVAL
+
+        live_path = op.join(self._directory, filename)
+
+        # A live value is authoritative. Never resurrect an archived value
+        # when an online file already exists for the same entry.
+        if op.exists(live_path):
+            return ENOVAL
+
+        errors = []
+
+        for root in self._archive_roots:
+            archive_dir = self._resolve_archive_root(root)
+
+            if archive_dir is None:
+                continue
+
+            full_path = op.join(archive_dir, filename)
+
+            if not op.exists(full_path):
+                continue
+
+            manifest = self._archive_manifest(archive_dir)
+            entry = self._manifest_entry(manifest, filename)
+            expected_size = None if entry is None else entry.get('size')
+            expected_hash = None if entry is None else entry.get('checksum')
+            expected_mtime = None if entry is None else entry.get('mtime')
+
+            if expected_size is None:
+                expected_size = size
+
+            if expected_size is not None:
+                real_size = op.getsize(full_path)
+
+                if real_size != expected_size:
+                    message = (
+                        'corrupt archived file: %s, %d != %d'
+                        % (full_path, real_size, expected_size)
+                    )
+                    errors.append(message)
+                    self._mark_corrupt(root, filename, message)
+                    continue
+
+            if expected_hash is None and expected_mtime is not None:
+                real_mtime = op.getmtime(full_path)
+
+                if real_mtime != expected_mtime:
+                    message = (
+                        'corrupt archived file: %s modification changed'
+                        % full_path
+                    )
+                    errors.append(message)
+                    self._mark_corrupt(root, filename, message)
+                    continue
+
+            try:
+                self._materialize(
+                    full_path,
+                    live_path,
+                    expected_hash=expected_hash,
+                    size=expected_size,
+                )
+            except CorruptFileError as error:
+                errors.append(str(error))
+                self._mark_corrupt(root, filename, str(error))
+                continue
+
+            self._clear_corrupt(root, filename)
+
+            try:
+                return self._disk.fetch(mode, filename, db_value, read)
+            except IOError:
+                continue
+
+        if errors and raise_errors:
+            raise CorruptFileError(errors[-1])
+
+        return ENOVAL
+
+    def _fetch_value(
+        self,
+        mode,
+        filename,
+        db_value,
+        read,
+        size=None,
+        raise_errors=False,
+    ):
+        """Fetch a live value first, then fall back to a mounted archive."""
+        try:
+            return self._disk.fetch(mode, filename, db_value, read)
+        except IOError:
+            if filename is None:
+                raise
+
+            return self._fetch_archive(
+                filename,
+                mode,
+                db_value,
+                read,
+                size=size,
+                raise_errors=raise_errors,
+            )
+
+    def archive(self, directory=None, expire=None, retry=False):
+        """Write a self-contained local archive of this cache.
+
+        The cache database and all file-backed values are copied. A manifest
+        records absolute expiration times, relative filenames, and checksums,
+        so an archive can later be mounted lazily or moved to another
+        directory without resetting the original expiry information.
+
+        :param str directory: archive directory (default a new temp directory)
+        :param float expire: optional expiry applied to archived copies
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: path to the archive directory
+        :raises Timeout: if database timeout occurs
+
+        """
+        if directory is None:
+            directory = tempfile.mkdtemp(prefix='diskcache-archive-')
+
+        archive_dir = self._archive_directory(directory)
+        source_dir = op.realpath(self._directory)
+
+        if op.realpath(archive_dir) == source_dir:
+            raise ArchiveError('archive directory is the cache directory')
+
+        if op.exists(archive_dir):
+            if not op.isdir(archive_dir):
+                raise ArchiveError('archive path is not a directory')
+
+            if os.listdir(archive_dir):
+                raise ArchiveError(
+                    'archive directory is not empty: %s' % archive_dir
+                )
+        else:
+            os.makedirs(archive_dir, 0o755)
+
+        checksums = {}
+        entries = []
+        now = time.time()
+
+        with self._transact(retry) as (sql, _):
+            rows = sql(
+                'SELECT key, raw, store_time, expire_time, access_time,'
+                ' access_count, tag, size, mode, filename, value'
+                ' FROM Cache'
+            ).fetchall()
+
+            for row in rows:
+                (
+                    db_key,
+                    raw,
+                    store_time,
+                    expire_time,
+                    access_time,
+                    access_count,
+                    tag,
+                    size,
+                    mode,
+                    filename,
+                    value,
+                ) = row
+
+                if expire is not None:
+                    expire_time = now + expire
+
+                mtime = None
+
+                if filename is not None:
+                    source = op.join(self._directory, filename)
+                    target = op.join(archive_dir, filename)
+
+                    if not op.exists(source):
+                        for root in self._archive_roots:
+                            root_dir = self._resolve_archive_root(root)
+
+                            if root_dir is None:
+                                continue
+
+                            candidate = op.join(root_dir, filename)
+
+                            if op.exists(candidate):
+                                source = candidate
+                                break
+
+                    if op.exists(source):
+                        os.makedirs(op.dirname(target), exist_ok=True)
+                        shutil.copy2(source, target)
+                        mtime = op.getmtime(target)
+                        checksums[filename] = self._sha256(source)
+
+                entries.append(
+                    {
+                        'key': self._archive_encode(
+                            self._disk.get(db_key, raw)
+                        ),
+                        'raw': raw,
+                        'store_time': store_time,
+                        'expire_time': expire_time,
+                        'access_time': access_time,
+                        'access_count': access_count,
+                        'tag': self._archive_encode(tag),
+                        'size': size,
+                        'mode': mode,
+                        'filename': filename,
+                        'value': self._archive_encode(value),
+                        'checksum': checksums.get(filename),
+                        'mtime': mtime,
+                    }
+                )
+
+        # Copy the SQLite database so the archive can also be opened directly
+        # as a cache. The JSON manifest remains the portable source of entry
+        # metadata and emissions absolute expiry values.
+
+        source = self._con
+        target = sqlite3.connect(op.join(archive_dir, DBNAME))
+
+        try:
+            source.backup(target)
+            target.execute(
+                'DELETE FROM Settings WHERE key IN (?, ?)',
+                (ARCHIVE_ROOTS, ARCHIVE_CORRUPT),
+            )
+            target.commit()
+        finally:
+            target.close()
+
+        manifest = {
+            'id': uuid.uuid4().hex,
+            'version': 1,
+            'created': now,
+            'entries': entries,
+            'checksums': checksums,
+        }
+
+        with open(
+            op.join(archive_dir, ARCHIVE_MANIFEST), 'w', encoding='utf-8'
+        ) as writer:
+            json.dump(manifest, writer, sort_keys=True)
+
+        return archive_dir
+
+    def mount(self, archive, retry=False):
+        """Lazily mount a local archive by importing only its entry list.
+
+        File-backed values stay in the archive until they are accessed. An
+        existing live entry with the same key is never replaced, so ordinary
+        writes continue to use the online value. Mounting is idempotent and
+        can be repeated after an interrupted restore.
+
+        :param archive: archive directory, :class:`Archive`, or ``Cache``
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: count of newly imported entries
+        :raises ArchiveError: if the archive cannot be read
+        :raises Timeout: if database timeout occurs
+
+        """
+        archive_dir = self._archive_directory(archive)
+
+        if not op.isdir(archive_dir):
+            raise ArchiveError('archive directory not found: %s' % archive_dir)
+
+        if op.realpath(archive_dir) == op.realpath(self._directory):
+            raise ArchiveError('cannot mount a cache onto itself')
+
+        with self._archive_lock:
+            manifest = self._archive_manifest(archive_dir)
+            entries = manifest.get('entries', ())
+            archive_id = manifest.get('id') or op.realpath(archive_dir)
+            prefix = '%s|' % archive_id
+
+            for key in list(self._corrupt_files):
+                if key.startswith(prefix):
+                    del self._corrupt_files[key]
+
+            roots = self._load_archive_roots()
+            real_dir = op.realpath(archive_dir)
+            root = None
+
+            for candidate in roots:
+                if candidate.get('id') == archive_id:
+                    root = candidate
+                    break
+
+                candidate_dir = self._resolve_archive_root(candidate)
+
+                if candidate_dir and op.realpath(candidate_dir) == real_dir:
+                    root = candidate
+                    break
+
+            if root is None:
+                root = {'id': archive_id, 'path': archive_dir}
+                roots.append(root)
+            else:
+                root['path'] = archive_dir
+
+            relative = op.relpath(archive_dir, self._directory)
+            root['relative'] = relative
+
+            imported = 0
+            insert = (
+                'INSERT INTO Cache('
+                ' key, raw, store_time, expire_time, access_time,'
+                ' access_count, tag, size, mode, filename, value'
+                ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            )
+            select = 'SELECT rowid FROM Cache WHERE key = ? AND raw = ?'
+
+            with self._transact(retry) as (sql, _):
+                for entry in entries:
+                    key = self._archive_decode(entry.get('key'))
+                    db_key, raw = self._disk.put(key)
+
+                    if sql(select, (db_key, raw)).fetchall():
+                        continue
+
+                    tag = self._archive_decode(entry.get('tag'))
+                    value = self._archive_decode(entry.get('value'))
+                    filename = entry.get('filename')
+
+                    if filename is not None and op.exists(
+                        op.join(self._directory, filename)
+                    ):
+                        # An online file with the same name already exists.
+                        # Keep its live value and do not import stale
+                        # archive metadata over it.
+                        pass
+
+                    sql(
+                        insert,
+                        (
+                            db_key,
+                            raw,
+                            entry.get('store_time'),
+                            entry.get('expire_time'),
+                            entry.get('access_time'),
+                            entry.get('access_count', 0),
+                            tag,
+                            entry.get('size', 0),
+                            entry.get('mode', 0),
+                            filename,
+                            value,
+                        ),
+                    )
+                    imported += 1
+
+                sql(
+                    'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+                    (ARCHIVE_ROOTS, json.dumps(roots, sort_keys=True)),
+                )
+
+            self._archive_roots = roots
+            self.archive_roots = json.dumps(roots, sort_keys=True)
+            self._persist_corrupt_files()
+
+            return imported
+
+    def mount_archive(self, archive, retry=False):
+        """Alias for :meth:`mount`."""
+        return self.mount(archive, retry=retry)
+
+    def mount_archives(self, archives, retry=False):
+        """Mount each archive in ``archives``."""
+        return [self.mount(archive, retry=retry) for archive in archives]
+
+    def attach(self, archive, retry=False):
+        """Alias for :meth:`mount`."""
+        return self.mount(archive, retry=retry)
+
+    def restore(self, archive, retry=False):
+        """Alias for :meth:`mount`, which restores lazily."""
+        return self.mount(archive, retry=retry)
+
+    def unmount(self, archive=None, retry=False):
+        """Detach a mounted archive without deleting its stored files.
+
+        When every mounted archive is detached, archive-only entry metadata
+        is removed. This keeps the directory from retaining entries whose
+        values can no longer be read.
+
+        :param archive: archive to detach (default all archives)
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: count of archives detached
+
+        """
+        with self._archive_lock:
+            roots = self._load_archive_roots()
+
+            if archive is None:
+                detached = roots
+            else:
+                archive_dir = self._archive_directory(archive)
+                real_dir = op.realpath(archive_dir)
+                detached = []
+
+                for root in roots:
+                    candidate = self._resolve_archive_root(root)
+
+                    if candidate and op.realpath(candidate) == real_dir:
+                        detached.append(root)
+
+            if not detached:
+                return 0
+
+            roots = [root for root in roots if root not in detached]
+
+            with self._transact(retry) as (sql, _):
+                sql(
+                    'INSERT OR REPLACE INTO Settings VALUES (?, ?)',
+                    (ARCHIVE_ROOTS, json.dumps(roots, sort_keys=True)),
+                )
+
+            self._archive_roots = roots
+            self.archive_roots = json.dumps(roots, sort_keys=True)
+
+            return len(detached)
+
+    def detach(self, archive=None, retry=False):
+        """Alias for :meth:`unmount`."""
+        return self.unmount(archive, retry=retry)
+
+    def unmount_archive(self, archive, retry=False):
+        """Alias for :meth:`unmount`."""
+        return self.unmount(archive, retry=retry)
+
+    def detach_archive(self, archive, retry=False):
+        """Alias for :meth:`unmount`."""
+        return self.unmount(archive, retry=retry)
+
     def touch(self, key, expire=None, retry=False):
         """Touch `key` in cache and update `expire` time.
 
@@ -1128,6 +2060,7 @@ class Cache:
         expire_time=False,
         tag=False,
         retry=False,
+        raise_errors=False,
     ):
         """Retrieve value from cache. If `key` is missing, return `default`.
 
@@ -1142,6 +2075,8 @@ class Cache:
             (default False)
         :param bool tag: if True, return tag in tuple (default False)
         :param bool retry: retry if database timeout occurs (default False)
+        :param bool raise_errors: raise CorruptFileError for corrupt values
+            (default False, return default)
         :return: value for item or default if key not found
         :raises Timeout: if database timeout occurs
 
@@ -1170,9 +2105,22 @@ class Cache:
             ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
 
             try:
-                value = self._disk.fetch(mode, filename, db_value, read)
+                value = self._fetch_value(
+                    mode,
+                    filename,
+                    db_value,
+                    read,
+                    raise_errors=raise_errors,
+                )
+            except CorruptFileError:
+                if raise_errors:
+                    raise
+                return default
             except IOError:
                 # Key was deleted before we could retrieve result.
+                return default
+
+            if value is ENOVAL:
                 return default
 
         else:  # Slow path, transaction required.
@@ -1196,9 +2144,28 @@ class Cache:
                 ) = rows  # noqa: E127
 
                 try:
-                    value = self._disk.fetch(mode, filename, db_value, read)
+                    value = self._fetch_value(
+                        mode,
+                        filename,
+                        db_value,
+                        read,
+                        raise_errors=raise_errors,
+                    )
+                except CorruptFileError:
+                    if raise_errors:
+                        raise
+
+                    if self.statistics:
+                        sql(cache_miss)
+
+                    return default
                 except IOError:
                     # Key was deleted before we could retrieve result.
+                    if self.statistics:
+                        sql(cache_miss)
+                    return default
+
+                if value is ENOVAL:
                     if self.statistics:
                         sql(cache_miss)
                     return default
@@ -1229,7 +2196,9 @@ class Cache:
         :raises KeyError: if key is not found
 
         """
-        value = self.get(key, default=ENOVAL, retry=True)
+        value = self.get(
+            key, default=ENOVAL, retry=True, raise_errors=True
+        )
         if value is ENOVAL:
             raise KeyError(key)
         return value
@@ -1247,7 +2216,13 @@ class Cache:
         :raises Timeout: if database timeout occurs
 
         """
-        handle = self.get(key, default=ENOVAL, read=True, retry=retry)
+        handle = self.get(
+            key,
+            default=ENOVAL,
+            read=True,
+            retry=retry,
+            raise_errors=True,
+        )
         if handle is ENOVAL:
             raise KeyError(key)
         return handle
@@ -1316,13 +2291,16 @@ class Cache:
             sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
         try:
-            value = self._disk.fetch(mode, filename, db_value, False)
+            value = self._fetch_value(mode, filename, db_value, False)
         except IOError:
             # Key was deleted before we could retrieve result.
             return default
         finally:
             if filename is not None:
                 self._disk.remove(filename)
+
+        if value is ENOVAL:
+            return default
 
         if expire_time and tag:
             return value, db_expire_time, db_tag
@@ -1585,13 +2563,16 @@ class Cache:
                         break
 
             try:
-                value = self._disk.fetch(mode, name, db_value, False)
+                value = self._fetch_value(mode, name, db_value, False)
             except IOError:
                 # Key was deleted before we could retrieve result.
                 continue
             finally:
                 if name is not None:
                     self._disk.remove(name)
+
+            if value is ENOVAL:
+                continue
             break
 
         if expire_time and tag:
@@ -1699,9 +2680,12 @@ class Cache:
                         break
 
             try:
-                value = self._disk.fetch(mode, name, db_value, False)
+                value = self._fetch_value(mode, name, db_value, False)
             except IOError:
                 # Key was deleted before we could retrieve result.
+                continue
+
+            if value is ENOVAL:
                 continue
             break
 
@@ -1777,9 +2761,12 @@ class Cache:
             key = self._disk.get(db_key, raw)
 
             try:
-                value = self._disk.fetch(mode, name, db_value, False)
+                value = self._fetch_value(mode, name, db_value, False)
             except IOError:
                 # Key was deleted before we could retrieve result.
+                continue
+
+            if value is ENOVAL:
                 continue
             break
 
@@ -1953,6 +2940,73 @@ class Cache:
                                     (real_size, rowid),
                                 )
 
+                        continue
+
+                    archived = False
+
+                    for root in self._archive_roots:
+                        archive_dir = self._resolve_archive_root(root)
+
+                        if archive_dir is None:
+                            continue
+
+                        archive_path = op.join(archive_dir, filename)
+
+                        if not op.exists(archive_path):
+                            continue
+
+                        archived = True
+
+                        if self._is_corrupt(root, filename):
+                            break
+
+                        manifest = self._archive_manifest(archive_dir)
+                        entry = self._manifest_entry(manifest, filename)
+                        expected_size = (
+                            size if entry is None else entry.get('size')
+                        )
+                        real_size = op.getsize(archive_path)
+
+                        if expected_size is not None and (
+                            real_size != expected_size
+                        ):
+                            message = (
+                                'corrupt archived file: %s, %d != %d'
+                                % (archive_path, real_size, expected_size)
+                            )
+                            self._mark_corrupt(root, filename, message)
+                            break
+
+                        expected_hash = (
+                            None if entry is None else entry.get('checksum')
+                        )
+
+                        if expected_hash is not None:
+                            real_hash = self._sha256(archive_path)
+
+                            if real_hash != expected_hash:
+                                message = (
+                                    'corrupt archived file: %s'
+                                    ' checksum mismatch' % archive_path
+                                )
+                                self._mark_corrupt(root, filename, message)
+                                break
+                        elif entry is not None and (
+                            entry.get('mtime') is not None
+                        ):
+                            if op.getmtime(archive_path) != entry.get('mtime'):
+                                message = (
+                                    'corrupt archived file: %s'
+                                    ' modification changed' % archive_path
+                                )
+                                self._mark_corrupt(root, filename, message)
+                                break
+
+                        # The value file is available in a mounted archive.
+                        # Keep the metadata row; it is restored on access.
+                        break
+
+                    if archived:
                         continue
 
                     warnings.warn('file not found: %s' % full_path)
@@ -2370,6 +3424,18 @@ class Cache:
     def __setstate__(self, state):
         self.__init__(*state)
 
+    @classmethod
+    def from_archive(cls, archive, directory=None, **settings):
+        """Create a cache and lazily mount ``archive`` into it."""
+        cache = cls(directory, **settings)
+        cache.mount(archive)
+        return cache
+
+    @classmethod
+    def open_archive(cls, archive, directory=None, **settings):
+        """Alias for :meth:`from_archive`."""
+        return cls.from_archive(archive, directory, **settings)
+
     def reset(self, key, value=ENOVAL, update=True):
         """Reset `key` and `value` item from Settings table.
 
@@ -2453,3 +3519,118 @@ class Cache:
 
         setattr(self, key, value)
         return value
+
+
+class Archive:
+    """A local, read-only view of a cache archive directory."""
+
+    def __init__(self, directory):
+        """Initialize an archive from a directory path.
+
+        :param str directory: archive directory
+
+        """
+        directory = os.fsdecode(directory)
+        directory = op.expanduser(op.expandvars(directory))
+        self.directory = op.abspath(directory)
+        self.path = self.directory
+
+    def _manifest(self):
+        for name in ARCHIVE_MANIFEST_NAMES:
+            path = op.join(self.directory, name)
+
+            if not op.exists(path):
+                continue
+
+            try:
+                with open(path, encoding='utf-8') as reader:
+                    manifest = json.load(reader)
+            except (OSError, ValueError):
+                continue
+
+            if isinstance(manifest, dict):
+                return manifest
+
+        return None
+
+    @property
+    def entries(self):
+        """Entry metadata recorded by the archive manifest."""
+        manifest = self._manifest()
+
+        if manifest is not None:
+            return list(manifest.get('entries', ()))
+
+        db_path = op.join(self.directory, DBNAME)
+
+        if not op.exists(db_path):
+            return []
+
+        con = sqlite3.connect(Cache._archive_uri(db_path), uri=True)
+
+        try:
+            rows = con.execute(
+                'SELECT key, raw, expire_time, size, mode, filename'
+                ' FROM Cache'
+            ).fetchall()
+        finally:
+            con.close()
+
+        disk = Disk(self.directory)
+        entries = []
+
+        for db_key, raw, expire_time, size, mode, filename in rows:
+            entries.append(
+                {
+                    'key': disk.get(db_key, raw),
+                    'raw': raw,
+                    'expire_time': expire_time,
+                    'size': size,
+                    'mode': mode,
+                    'filename': filename,
+                }
+            )
+
+        return entries
+
+    def __len__(self):
+        return len(self.entries)
+
+    def mount(self, cache, retry=False):
+        """Mount this archive into ``cache``."""
+        return cache.mount(self, retry=retry)
+
+
+class ArchiveCache(Cache):
+    """Cache that mounts one or more local archives on initialization."""
+
+    def __init__(
+        self,
+        directory=None,
+        archive=None,
+        archives=None,
+        **settings
+    ):
+        super().__init__(
+            directory,
+            archive=archive,
+            archives=archives,
+            **settings
+        )
+
+
+def archive(cache, directory=None, **kwargs):
+    """Write a local archive for ``cache`` and return its path."""
+    return cache.archive(directory, **kwargs)
+
+
+def mount(archive, directory=None, **settings):
+    """Create a cache at ``directory`` and lazily mount ``archive`` into it."""
+    cache = Cache(directory, **settings)
+    cache.mount(archive)
+    return cache
+
+
+DiskCache = Cache
+LocalArchive = Archive
+MountedCache = ArchiveCache
