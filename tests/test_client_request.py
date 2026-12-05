@@ -2480,6 +2480,138 @@ async def test_upload_tracker_unretrieved_error_not_logged() -> None:
     assert isinstance(tracker.upload_complete.exception(), RuntimeError)
 
 
+def _wire_writer(loop: asyncio.AbstractEventLoop, sink: bytearray) -> StreamWriter:
+    """A real StreamWriter over a mock transport that flushes instantly."""
+    transport = mock.create_autospec(asyncio.Transport, spec_set=True, instance=True)
+    transport.is_closing.return_value = False
+    transport.get_write_buffer_size.return_value = 0
+    transport.write.side_effect = sink.extend
+    transport.writelines.side_effect = lambda chunks: [sink.extend(c) for c in chunks]
+    protocol = mock.Mock()
+    protocol.transport = transport
+    protocol._paused = False
+    return StreamWriter(protocol, loop)
+
+
+async def test_upload_tracker_jammed_chunk_not_counted(
+    conn: mock.Mock, make_client_request: _RequestMaker
+) -> None:
+    """A chunk stuck behind a gated source is not reported as sent.
+
+    While the write side is jammed at the second chunk, only the first
+    chunk may be counted; a request without a tracker is unaffected.
+    """
+    loop = asyncio.get_running_loop()
+    chunk1 = b"a" * 4096
+    chunk2 = b"b" * 4096
+    chunk1_written = asyncio.Event()
+    release_chunk2 = asyncio.Event()
+
+    async def gated_body() -> AsyncIterator[bytes]:
+        yield chunk1
+        chunk1_written.set()
+        await release_chunk2.wait()
+        yield chunk2
+
+    req = make_client_request(
+        "POST", URL("http://python.org/"), data=gated_body(), loop=loop
+    )
+    tracker = UploadTracker()
+    req._upload_tracker = tracker
+    req._upload_gen = tracker._attempt_started()
+
+    written = bytearray()
+    writer = _wire_writer(loop, written)
+
+    task = asyncio.create_task(req._write_bytes(writer, conn, None))
+    await chunk1_written.wait()
+    # Jammed at the second chunk: only the first chunk left the source.
+    assert tracker.bytes_written == len(chunk1)
+    assert not tracker.upload_complete.done()
+
+    # Progress is no longer polled here; a request without an observer
+    # must complete normally while the first one stays jammed.
+    plain = make_client_request(
+        "POST", URL("http://python.org/"), data=b"x" * 128, loop=loop
+    )
+    plain_written = bytearray()
+    await plain._write_bytes(_wire_writer(loop, plain_written), conn, None)
+    assert b"x" * 128 in plain_written
+
+    # The jammed second chunk is still not counted.
+    assert tracker.bytes_written == len(chunk1)
+    assert not tracker.upload_complete.done()
+
+    release_chunk2.set()
+    await task
+    tracker._finalize()
+    assert tracker.bytes_written == len(chunk1) + len(chunk2)
+    assert tracker.upload_complete.result() is None
+
+
+async def test_upload_tracker_jammed_chunk_aborted(
+    conn: mock.Mock, make_client_request: _RequestMaker
+) -> None:
+    """Cancelling a jammed upload settles the tracker as aborted."""
+    loop = asyncio.get_running_loop()
+    chunk1 = b"a" * 4096
+    chunk1_written = asyncio.Event()
+    never = asyncio.Event()
+
+    async def gated_body() -> AsyncIterator[bytes]:
+        yield chunk1
+        chunk1_written.set()
+        await never.wait()
+        yield b"b" * 4096  # pragma: no cover
+
+    req = make_client_request(
+        "POST", URL("http://python.org/"), data=gated_body(), loop=loop
+    )
+    tracker = UploadTracker()
+    req._upload_tracker = tracker
+    req._upload_gen = tracker._attempt_started()
+
+    writer = _wire_writer(loop, bytearray())
+
+    task = asyncio.create_task(req._write_bytes(writer, conn, None))
+    await chunk1_written.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    tracker._finalize()
+    assert tracker.bytes_written == len(chunk1)
+    assert isinstance(tracker.upload_complete.exception(), aiohttp.UploadAbortedError)
+
+
+async def test_upload_tracker_source_read_failure(
+    conn: mock.Mock, make_client_request: _RequestMaker
+) -> None:
+    """A failing body source settles the tracker with the upload error."""
+    loop = asyncio.get_running_loop()
+    chunk1 = b"a" * 4096
+
+    async def failing_body() -> AsyncIterator[bytes]:
+        yield chunk1
+        raise RuntimeError("boom")
+
+    req = make_client_request(
+        "POST", URL("http://python.org/"), data=failing_body(), loop=loop
+    )
+    tracker = UploadTracker()
+    req._upload_tracker = tracker
+    req._upload_gen = tracker._attempt_started()
+
+    writer = _wire_writer(loop, bytearray())
+
+    # The write failure is recorded on the connection, not raised here.
+    await req._write_bytes(writer, conn, None)
+
+    tracker._finalize()
+    assert tracker.bytes_written == len(chunk1)
+    assert isinstance(tracker.upload_complete.exception(), ClientConnectionError)
+
+
 async def test_cancel_during_expect100_preamble_closes_connection(
     conn: mock.Mock, make_client_request: _RequestMaker
 ) -> None:
