@@ -2,7 +2,12 @@ __author__ = 'Charles Leifer'
 __license__ = 'MIT'
 __version__ = '3.5.4'
 
+from huey.api import ActionCheckpoint
+from huey.api import ActionRecord
+from huey.api import ActionState
+from huey.api import ActionStatus
 from huey.api import BlackHoleHuey
+from huey.api import TaskState
 from huey.api import CySqliteHuey
 from huey.api import Huey
 from huey.api import FileHuey

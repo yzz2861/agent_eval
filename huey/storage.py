@@ -43,6 +43,7 @@ class BaseStorage(object):
     """
     blocking = False  # Does dequeue() block until ready, or should we poll?
     priority = True
+    action_prefix = 'action:'
 
     def __init__(self, name='huey', **storage_kwargs):
         self.name = name
@@ -279,6 +280,43 @@ class BaseStorage(object):
             Keys written by huey are returned as unicode strings.
         """
         raise NotImplementedError
+
+    # Durable two-phase action records. These are namespaced through the
+    # key/value store so every worker (and every process re-opening the same
+    # SQLite database) sees the same action id and its current state. The
+    # storage layer stores opaque bytes; Huey owns the serialization format.
+    def _action_key(self, action_id):
+        return self.action_prefix + str(action_id)
+
+    def put_action(self, action_id, data):
+        return self.put_data(self._action_key(action_id), data)
+
+    def put_action_if_empty(self, action_id, data):
+        return self.put_if_empty(self._action_key(action_id), data)
+
+    def peek_action(self, action_id):
+        return self.peek_data(self._action_key(action_id))
+
+    def pop_action(self, action_id):
+        return self.pop_data(self._action_key(action_id))
+
+    def delete_action(self, action_id):
+        return self.delete_data(self._action_key(action_id))
+
+    def action_items(self, limit=None):
+        prefix = self.action_prefix
+        items = []
+        for key, value in self.result_items().items():
+            if key.startswith(prefix):
+                items.append((key[len(prefix):], value))
+        items.sort(key=lambda item: item[0])
+        if limit:
+            items = items[:limit]
+        return items
+
+    def flush_actions(self):
+        for action_id, _ in self.action_items():
+            self.delete_action(action_id)
 
     def flush_results(self):
         """

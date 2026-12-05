@@ -4,6 +4,7 @@ import inspect
 import itertools
 import logging
 import re
+import threading
 import time
 import traceback
 import uuid
@@ -48,6 +49,213 @@ from huey.utils import utcnow
 
 logger = logging.getLogger('huey')
 _sentinel = object()
+
+
+class ActionState(object):
+    """Durable state names for two-phase device actions.
+
+    ``PREPARED`` means an intent was recorded but the command has not been
+    dispatched. ``PENDING_RECONCILIATION`` means the command may have reached
+    the device, but no receipt has been recorded yet. ``CONFIRMED`` means the
+    receipt is durable and the action must not be sent again.
+    """
+    PREPARED = 'prepared'
+    PENDING_RECONCILIATION = 'pending_reconciliation'
+    CONFIRMED = 'confirmed'
+
+    # Convenience aliases for callers that use different domain vocabulary.
+    PENDING = PENDING_RECONCILIATION
+    NEEDS_RECONCILIATION = PENDING_RECONCILIATION
+    PENDING_RECONCILE = PENDING_RECONCILIATION
+    PENDING_VERIFICATION = PENDING_RECONCILIATION
+    PENDING_REVIEW = PENDING_RECONCILIATION
+    RECONCILING = PENDING_RECONCILIATION
+    PREPARE = PREPARED
+    EXECUTION_CONFIRMED = CONFIRMED
+    ACKNOWLEDGED = CONFIRMED
+    CONFIRM = CONFIRMED
+
+    ALL = (PREPARED, PENDING_RECONCILIATION, CONFIRMED)
+
+
+ActionStatus = ActionState
+TaskState = ActionState
+
+
+class ActionRecord(object):
+    """Serializable record for a durable, non-idempotent device action."""
+    def __init__(self, action_id, task_id=None, state=ActionState.PREPARED,
+                 prepared_at=None, dispatched_at=None, confirmed_at=None,
+                 updated_at=None, attempts=0, receipt=None, reason=None,
+                 schedule=None, task_payload=None, recovered_at=None,
+                 recovery_count=0, settled=False, settled_at=None,
+                 metadata=None):
+        self.action_id = str(action_id) if action_id is not None else None
+        self.task_id = task_id
+        self.state = state
+        self.prepared_at = prepared_at
+        self.dispatched_at = dispatched_at
+        self.confirmed_at = confirmed_at
+        self.updated_at = updated_at
+        self.attempts = attempts
+        self.receipt = receipt
+        self.reason = reason
+        self.schedule = dict(schedule or {})
+        self.task_payload = task_payload
+        self.recovered_at = recovered_at
+        self.recovery_count = recovery_count
+        self.settled = settled
+        self.settled_at = settled_at
+        self.metadata = dict(metadata or {})
+
+    @property
+    def policy(self):
+        """The persisted follow-up scheduling policy for this action."""
+        return self.schedule
+
+    @property
+    def status(self):
+        return self.state
+
+    @property
+    def next_check_at(self):
+        return self.schedule.get('next_eta')
+
+    @property
+    def needs_reconciliation(self):
+        return self.state == ActionState.PENDING_RECONCILIATION
+
+    needs_device_query = needs_reconciliation
+    should_query_device = needs_reconciliation
+    awaiting_receipt = needs_reconciliation
+    pending_reconciliation = needs_reconciliation
+
+    @property
+    def can_dispatch(self):
+        """True only when the device action has not been handed off yet."""
+        return self.state == ActionState.PREPARED
+
+    @property
+    def must_not_repeat(self):
+        return self.state in (ActionState.PENDING_RECONCILIATION,
+                              ActionState.CONFIRMED)
+
+    @property
+    def is_confirmed(self):
+        return self.state == ActionState.CONFIRMED
+
+    @property
+    def is_prepared(self):
+        return self.state == ActionState.PREPARED
+
+    def to_dict(self):
+        return {
+            'action_id': self.action_id,
+            'task_id': self.task_id,
+            'state': self.state,
+            'prepared_at': self.prepared_at,
+            'dispatched_at': self.dispatched_at,
+            'confirmed_at': self.confirmed_at,
+            'updated_at': self.updated_at,
+            'attempts': self.attempts,
+            'receipt': self.receipt,
+            'reason': self.reason,
+            'schedule': self.schedule,
+            'task_payload': self.task_payload,
+            'recovered_at': self.recovered_at,
+            'recovery_count': self.recovery_count,
+            'settled': self.settled,
+            'settled_at': self.settled_at,
+            'metadata': self.metadata,
+        }
+
+    as_dict = to_dict
+
+    @classmethod
+    def from_dict(cls, data):
+        schedule = data.get('schedule') or data.get('policy') or {}
+        state = data.get('state') or ActionState.PREPARED
+        state = {
+            'pending': ActionState.PENDING_RECONCILIATION,
+            'needs_reconciliation': ActionState.PENDING_RECONCILIATION,
+            'pending_verification': ActionState.PENDING_RECONCILIATION,
+            'pending_review': ActionState.PENDING_RECONCILIATION,
+            'execution_confirmed': ActionState.CONFIRMED,
+            'acknowledged': ActionState.CONFIRMED,
+        }.get(state, state)
+        return cls(
+            data.get('action_id'),
+            task_id=data.get('task_id'),
+            state=state,
+            prepared_at=data.get('prepared_at'),
+            dispatched_at=data.get('dispatched_at'),
+            confirmed_at=data.get('confirmed_at'),
+            updated_at=data.get('updated_at'),
+            attempts=data.get('attempts') or 0,
+            receipt=data.get('receipt'),
+            reason=data.get('reason'),
+            schedule=schedule,
+            task_payload=data.get('task_payload'),
+            recovered_at=data.get('recovered_at'),
+            recovery_count=data.get('recovery_count') or 0,
+            settled=bool(data.get('settled')),
+            settled_at=data.get('settled_at'),
+            metadata=data.get('metadata'))
+
+    def __repr__(self):
+        return '<ActionRecord %s: %s task=%s>' % (
+            self.action_id, self.state, self.task_id)
+
+
+class ActionCheckpoint(object):
+    """Small convenience wrapper around the durable action API.
+
+    The checkpoint does not call the device itself. It makes the ordering
+    explicit: ``prepare()`` before dispatch, ``begin()`` before the device
+    call, and ``confirm()`` when the receipt arrives.
+    """
+    def __init__(self, huey, action_id=None, task=None, **options):
+        self.huey = huey
+        if action_id is None and task is not None:
+            action_id = getattr(task, 'action_id', None) or task.id
+        self.action_id = huey._action_id_from_task(action_id, task)
+        self.task = task
+        self.options = options
+
+    def get(self):
+        return self.huey.get_action(self.action_id)
+
+    def prepare(self):
+        return self.huey.prepare_action(
+            self.action_id, self.task, **self.options)
+
+    def begin(self, reason=None):
+        options = dict(self.options)
+        return self.huey.begin_action(
+            self.action_id, self.task, reason=reason, **options)
+
+    dispatch = begin
+
+    def confirm(self, receipt=None, metadata=None):
+        options = dict(self.options)
+        return self.huey.confirm_action(
+            self.action_id, self.task, receipt=receipt, metadata=metadata,
+            **options)
+
+    def pending(self, reason=None):
+        return self.begin(reason=reason)
+
+    @property
+    def state(self):
+        record = self.get()
+        return record.state if record is not None else None
+
+    def __enter__(self):
+        self.prepare()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
 
 
 class Huey(object):
@@ -125,6 +333,7 @@ class Huey(object):
         self._registry = Registry()
         self._signal = S.Signal()
         self._tasks_in_flight = set()
+        self._local = threading.local()
         self._timeout_handler = None  # This is consumer-specific.
 
     def get_task_wrapper_class(self):
@@ -400,6 +609,384 @@ class Huey(object):
     def delete(self, key):
         return self.storage.delete_data(key)
 
+    def _action_now(self):
+        return self._get_timestamp()
+
+    def _serialize_action(self, record):
+        return self.serializer.serialize(record.to_dict())
+
+    def _deserialize_action(self, action_id, data):
+        value = self.serializer.deserialize(data)
+        if isinstance(value, ActionRecord):
+            return value
+        if isinstance(value, dict):
+            record = ActionRecord.from_dict(value)
+            record.action_id = str(record.action_id or action_id)
+            return record
+        raise ValueError('invalid action record for %s' % action_id)
+
+    def _load_action(self, action_id):
+        data = self.storage.peek_action(action_id)
+        if data is EmptyData:
+            return
+        try:
+            return self._deserialize_action(action_id, data)
+        except Exception:
+            logger.exception('Unable to deserialize action %s.', action_id)
+
+    def _save_action(self, record):
+        record.updated_at = self._action_now()
+        self.storage.put_action(record.action_id, self._serialize_action(record))
+        return record
+
+    @staticmethod
+    def _action_id_from_task(action_id, task):
+        if action_id is None and task is not None:
+            action_id = getattr(task, 'action_id', None) or task.id
+        if action_id is None:
+            raise ValueError('action_id is required')
+        if isinstance(action_id, bytes):
+            action_id = action_id.decode('utf8')
+        return str(action_id)
+
+    @staticmethod
+    def _merge_action_policy(policy, retry_delay=None, retry_backoff=None,
+                             priority=None, max_retries=None,
+                             max_delay=None):
+        policy = dict(policy or {})
+        values = (('retry_delay', retry_delay),
+                  ('retry_backoff', retry_backoff),
+                  ('priority', priority),
+                  ('max_retries', max_retries),
+                  ('max_delay', max_delay))
+        for key, value in values:
+            if value is not None:
+                policy[key] = value
+            else:
+                policy.setdefault(key, None)
+        return policy
+
+    def _current_task(self):
+        return getattr(self._local, 'task', None)
+
+    def prepare_action(self, action_id=None, task=None, schedule=None,
+                       retry_delay=None, retry_backoff=None, priority=None,
+                       max_retries=None, max_delay=None, receipt=None,
+                       metadata=None):
+        """Record the intent to perform a non-idempotent device action.
+
+        This must be called *before* handing the command to the device. The
+        record is visible to all workers using the same queue. If a record
+        already exists it is returned unchanged (except for a missing task
+        payload), so retries can inspect the state without re-preparing.
+        """
+        if task is None:
+            task = self._current_task()
+        action_id = self._action_id_from_task(action_id, task)
+        schedule_explicit = schedule is not None or any(
+            value is not None for value in (retry_delay, retry_backoff,
+                                            priority, max_retries, max_delay))
+        if retry_delay is None and task is not None:
+            retry_delay = getattr(task, 'retry_delay', None)
+        if retry_backoff is None and task is not None:
+            retry_backoff = getattr(task, 'retry_backoff', None)
+        if priority is None and task is not None:
+            priority = getattr(task, 'priority', None)
+        policy = self._merge_action_policy(
+            schedule, retry_delay, retry_backoff, priority, max_retries,
+            max_delay)
+
+        task_payload = None
+        task_id = None
+        if task is not None:
+            task_id = task.id
+            task.action_id = action_id
+            task.action_state = ActionState.PREPARED
+            task_payload = self.serialize_task(task)
+
+        now = self._action_now()
+        record = ActionRecord(
+            action_id, task_id=task_id, state=ActionState.PREPARED,
+            prepared_at=now, updated_at=now, receipt=receipt,
+            schedule=policy, task_payload=task_payload, metadata=metadata)
+        if self.storage.put_action_if_empty(
+                action_id, self._serialize_action(record)):
+            return record
+
+        existing = self._load_action(action_id)
+        if existing is None:
+            # Storage implementation cannot atomically create the key; fall
+            # back to a normal write. This also covers custom stores whose
+            # put_if_empty() is a no-op.
+            return self._save_action(record)
+
+        changed = False
+        if task_id and not existing.task_id:
+            existing.task_id = task_id
+            changed = True
+        if task is not None:
+            task.action_state = existing.state
+            if existing.task_payload is None:
+                existing.task_payload = self.serialize_task(task)
+                changed = True
+        if metadata:
+            existing.metadata.update(metadata)
+            changed = True
+        if schedule_explicit:
+            existing.schedule.update(policy)
+            changed = True
+        if changed:
+            return self._save_action(existing)
+        return existing
+
+    def begin_action(self, action_id=None, task=None, reason=None, **kwargs):
+        """Mark an action as handed off, *before* sending it to the device.
+
+        Moving to ``PENDING_RECONCILIATION`` before the device call closes the
+        crash window where the device may have started but no receipt is
+        available. On retry this state tells the handler to query the device
+        instead of sending the command again.
+        """
+        record = self.prepare_action(action_id, task, **kwargs)
+        if record.state != ActionState.PREPARED:
+            if task is not None:
+                task.action_state = record.state
+            return record
+
+        now = self._action_now()
+        record.state = ActionState.PENDING_RECONCILIATION
+        record.attempts += 1
+        record.dispatched_at = now
+        if reason is not None:
+            record.reason = reason
+        policy = record.schedule
+        delay = policy.get('retry_delay') or 0
+        backoff = policy.get('retry_backoff') or 0
+        if delay and backoff and record.attempts > 1:
+            delay = delay * (backoff ** min(record.attempts - 1, 10))
+        max_delay = policy.get('max_delay')
+        if max_delay is not None and delay > max_delay:
+            delay = max_delay
+        policy['next_delay'] = delay
+        policy['next_eta'] = (now + datetime.timedelta(seconds=delay)
+                              if delay else None)
+        if task is not None:
+            task.action_state = record.state
+            record.task_payload = self.serialize_task(task)
+        return self._save_action(record)
+
+    def mark_action_dispatched(self, action_id=None, task=None, reason=None,
+                               **kwargs):
+        return self.begin_action(action_id, task, reason=reason, **kwargs)
+
+    def mark_action_pending(self, action_id=None, task=None, reason=None,
+                            **kwargs):
+        return self.begin_action(action_id, task, reason=reason, **kwargs)
+
+    def confirm_action(self, action_id=None, task=None, receipt=None,
+                       metadata=None, **kwargs):
+        """Persist the device receipt and make the action non-repeatable."""
+        if task is not None and receipt is None and not isinstance(task, Task):
+            # Allow confirm_action(action_id, receipt) shorthand.
+            task, receipt = None, task
+        if task is None:
+            task = self._current_task()
+        if action_id is None and task is not None:
+            action_id = getattr(task, 'action_id', None) or task.id
+        action_id = self._action_id_from_task(action_id, task)
+        record = self._load_action(action_id)
+        if record is None:
+            record = self.prepare_action(action_id, task, receipt=receipt,
+                                         **kwargs)
+
+        now = self._action_now()
+        changed = False
+        if record.state != ActionState.CONFIRMED:
+            record.state = ActionState.CONFIRMED
+            record.confirmed_at = now
+            changed = True
+        if receipt is not None and record.receipt != receipt:
+            record.receipt = receipt
+            changed = True
+        record.schedule['next_delay'] = 0
+        record.schedule['next_eta'] = None
+        if metadata:
+            record.metadata.update(metadata)
+            changed = True
+        if task is not None:
+            task.action_id = action_id
+            task.action_state = ActionState.CONFIRMED
+            payload = self.serialize_task(task)
+            if payload != record.task_payload:
+                record.task_payload = payload
+                changed = True
+        if changed or record.confirmed_at is None:
+            return self._save_action(record)
+        return record
+
+    ack_action = confirm_action
+    mark_action_confirmed = confirm_action
+
+    def get_action(self, action_id, peek=True):
+        if not peek:
+            data = self.storage.pop_action(action_id)
+            if data is EmptyData:
+                return
+            return self._deserialize_action(action_id, data)
+        return self._load_action(action_id)
+
+    def action_state(self, action_id):
+        record = self.get_action(action_id)
+        return record.state if record is not None else None
+
+    action_status = action_state
+
+    def needs_reconciliation(self, action_id):
+        record = self.get_action(action_id)
+        return bool(record and record.needs_reconciliation)
+
+    should_query_device = needs_reconciliation
+
+    def settle_action(self, action_id, result=None, metadata=None):
+        record = self._load_action(action_id)
+        if record is None:
+            return
+        record.settled = True
+        record.settled_at = self._action_now()
+        if result is not None:
+            record.metadata['result'] = result
+        if metadata:
+            record.metadata.update(metadata)
+        return self._save_action(record)
+
+    complete_action = settle_action
+
+    def _settle_task_action(self, task):
+        action_id = getattr(task, 'action_id', None)
+        if action_id:
+            self.settle_action(action_id)
+
+    def actions(self, state=None, include_settled=False, limit=None):
+        states = None
+        if state is not None:
+            states = (state,) if isinstance(state, str) else tuple(state)
+        records = []
+        for action_id, data in self.storage.action_items(limit=None):
+            try:
+                record = self._deserialize_action(action_id, data)
+            except Exception:
+                logger.exception('Unable to deserialize action %s.', action_id)
+                continue
+            if states is not None and record.state not in states:
+                continue
+            if not include_settled and record.settled:
+                continue
+            records.append(record)
+        records.sort(key=lambda r: (r.updated_at or r.prepared_at or '',
+                                    r.action_id))
+        if limit:
+            records = records[:limit]
+        return records
+
+    action_records = actions
+    action_items = actions
+
+    def pending_actions(self, include_prepared=True, limit=None):
+        states = [ActionState.PENDING_RECONCILIATION]
+        if include_prepared:
+            states.append(ActionState.PREPARED)
+        return self.actions(state=states, limit=limit)
+
+    def confirmed_actions(self, limit=None):
+        return self.actions(state=ActionState.CONFIRMED, limit=limit)
+
+    def delete_action(self, action_id):
+        return self.storage.delete_action(action_id)
+
+    def flush_actions(self):
+        return self.storage.flush_actions()
+
+    def _existing_task_ids(self):
+        task_ids = set()
+        for task in self.pending():
+            task_ids.add(task.id)
+        for task in self.scheduled():
+            task_ids.add(task.id)
+        return task_ids
+
+    def _action_recovery_delay(self, record):
+        if record.state != ActionState.PENDING_RECONCILIATION:
+            return 0
+        next_eta = record.next_check_at
+        if next_eta is not None:
+            now = self._action_now()
+            delay = (next_eta - now).total_seconds()
+            return max(delay, 0)
+        return 0
+
+    def recover_actions(self, requeue=True, states=None, force=False):
+        """Recover durable action records after a consumer restart.
+
+        Records written before dispatch (``PREPARED``), records written after
+        dispatch but before receipt (``PENDING_RECONCILIATION``), and records
+        written after receipt (``CONFIRMED``) are all returned. When the
+        original task payload was stored, it is re-enqueued (or scheduled
+        according to the persisted policy) and marked as recovered so another
+        worker can finish the business step without repeating the device action.
+        """
+        if states is not None:
+            states = (states,) if isinstance(states, str) else tuple(states)
+        records = [r for r in self.actions()
+                   if states is None or r.state in states]
+        if not requeue:
+            return records
+
+        existing_ids = self._existing_task_ids()
+        for record in records:
+            if record.settled or not record.task_payload:
+                continue
+            if record.recovered_at is not None and not force:
+                continue
+            try:
+                task = self.deserialize_task(record.task_payload)
+            except Exception:
+                logger.exception('Unable to deserialize task for action %s.',
+                                 record.action_id)
+                continue
+
+            task.action_id = record.action_id
+            task.action_state = record.state
+            policy = record.schedule
+            if task.priority is None and policy.get('priority') is not None:
+                task.priority = policy['priority']
+            if policy.get('retry_delay') is not None:
+                task.retry_delay = policy['retry_delay']
+            if policy.get('retry_backoff') is not None:
+                task.retry_backoff = policy['retry_backoff']
+            if task.retries == 0 and policy.get('max_retries'):
+                task.retries = policy['max_retries']
+            if task.id in existing_ids:
+                record.recovered_at = self._action_now()
+                record.recovery_count += 1
+            else:
+                delay = self._action_recovery_delay(record)
+                if delay:
+                    task.eta = self._action_now() + datetime.timedelta(
+                        seconds=delay)
+                    self.add_schedule(task)
+                else:
+                    self.enqueue(task)
+                existing_ids.add(task.id)
+                record.recovered_at = self._action_now()
+                record.recovery_count += 1
+            self._save_action(record)
+        return records
+
+    def action(self, action_id=None, task=None, **options):
+        return ActionCheckpoint(self, action_id, task, **options)
+
+    action_checkpoint = action
+
     def _timeout_context(self, task):
         if not task.timeout or self._timeout_handler is None:
             return noop_context()
@@ -448,10 +1035,13 @@ class Huey(object):
 
         try:
             self._tasks_in_flight.add(task)
+            previous_task = getattr(self._local, 'task', None)
+            self._local.task = task
             try:
                 with self._timeout_context(task):
                     task_value = task.execute()
             finally:
+                self._local.task = previous_task
                 # notify_interrupted_tasks() may have already popped it.
                 self._tasks_in_flight.discard(task)
                 duration = time.monotonic() - start
@@ -512,6 +1102,7 @@ class Huey(object):
         if exception is None:
             if store and (task_value is not None or self.store_none):
                 self.put_result(task.id, task_value)
+            self._settle_task_action(task)
             self._run_post_execute(task, task_value, exception)
             self._emit(S.SIGNAL_COMPLETE, task)
             if task.on_complete:
@@ -740,10 +1331,13 @@ class Huey(object):
         return self.storage.schedule_size()
 
     def all_results(self):
-        return self.storage.result_items()
+        prefix = self.storage.action_prefix
+        return {key: value for key, value in self.storage.result_items().items()
+                if not key.startswith(prefix)}
 
     def result_count(self):
-        return self.storage.result_store_size()
+        return max(0, self.storage.result_store_size() -
+                   len(self.storage.action_items()))
 
     def __bool__(self):
         return True
@@ -803,7 +1397,8 @@ class Task(object):
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
                  on_complete=None, on_error=None, expires_resolved=None,
-                 timeout=None, chord_config=None, retry_backoff=None):
+                 timeout=None, chord_config=None, retry_backoff=None,
+                 action_id=None, action_state=None):
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
@@ -821,6 +1416,8 @@ class Task(object):
         self.expires_resolved = expires_resolved
         self.timeout = timeout if timeout is not None else self.default_timeout
         self.chord_config = chord_config
+        self.action_id = action_id
+        self.action_state = action_state
         self._deadline = None
 
         self.on_complete = on_complete
@@ -851,6 +1448,8 @@ class Task(object):
             rep += ', on error %s' % self.on_error
         if self.chord_config:
             rep += ', chord %s' % self.chord_config.cid
+        if self.action_id:
+            rep += ' action=%s (%s)' % (self.action_id, self.action_state)
         return rep
 
     def __hash__(self):
@@ -1298,7 +1897,9 @@ class Result(object):
             timeout=self.task.timeout,
             chord_config=self.task.chord_config,
             on_complete=on_complete,
-            on_error=on_error)
+            on_error=on_error,
+            action_id=self.task.action_id,
+            action_state=self.task.action_state)
         return self.huey.enqueue(task)
 
     def reset(self):

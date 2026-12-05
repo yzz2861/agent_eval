@@ -3,6 +3,12 @@ Changelog
 
 ## Master
 
+* Add durable two-phase action records (``prepare_action()``,
+  ``begin_action()``, ``confirm_action()``) for non-idempotent external
+  operations. Records survive consumer restarts, expose explicit ``PREPARED``,
+  ``PENDING_RECONCILIATION`` and ``CONFIRMED`` states, and preserve the
+  original task payload plus follow-up scheduling policy for recovery.
+
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
 ## 3.5.4

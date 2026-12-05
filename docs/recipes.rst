@@ -34,6 +34,51 @@ under the supervisor's kill deadline (see :ref:`deployment-signals`). With
     stopwaitsecs=30
 
 
+.. _recipe-durable-device-actions:
+
+Durable Device Actions with Receipts
+-------------------------------------
+
+A physical action (for example, inserting a part into a slot) may be started
+by the device before the acknowledgement reaches Huey. If the consumer exits
+in that window, blindly retrying the task would send the action twice. Use an
+explicit durable action record and transition it to ``PENDING_RECONCILIATION``
+**before** writing the command to the device:
+
+.. code-block:: python
+
+    from huey import ActionState
+
+    @huey.task(context=True)
+    def insert_slot(slot_id, task=None):
+        action_id = 'slot-entry:%s' % slot_id
+        record = huey.get_action(action_id)
+
+        if record and record.state == ActionState.CONFIRMED:
+            return record.receipt
+        if record and record.state == ActionState.PENDING_RECONCILIATION:
+            # The device may already have started. Ask it, do not resend.
+            return device.get_status(action_id)
+
+        # Record intent, then mark the crash window before the device call.
+        huey.prepare_action(action_id, task=task)
+        huey.begin_action(action_id, task=task)
+        device.start_slot_entry(action_id)  # Non-idempotent device command.
+        receipt = device.wait_for_receipt(action_id)
+        huey.confirm_action(action_id, task=task, receipt=receipt)
+        return receipt
+
+The action id, state, device receipt, attempt count and follow-up scheduling
+policy are stored in the result/key-value store. They can be read by any
+worker using the queue. When a consumer starts, :py:meth:`Huey.recover_actions`
+re-enqueues the stored task payload (or schedules it using ``retry_delay`` and
+``retry_backoff``), so a SQLite-backed consumer can recover records written
+before the device call as well as records written after the receipt arrives.
+The handler branches on the persisted state: ``PREPARED`` may dispatch,
+``PENDING_RECONCILIATION`` must query the device, and ``CONFIRMED`` must finish
+without another device call.
+
+
 .. _recipe-monitoring:
 
 Monitoring Queue Depth

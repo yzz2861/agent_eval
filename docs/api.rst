@@ -759,6 +759,73 @@ Huey object
         remain in the ``_tasks_in_flight`` set, and this method emits
         ``SIGNAL_INTERRUPTED`` for each one.
 
+    .. py:method:: prepare_action(action_id, task=None, schedule=None, retry_delay=None, retry_backoff=None, priority=None, max_retries=None, max_delay=None, receipt=None, metadata=None)
+
+        Persist a durable two-phase action record before handing a
+        non-idempotent command to an external device. The record is visible to
+        every worker using the same queue and survives storage/consumer restarts.
+
+        The explicit states are available on :py:class:`ActionState`:
+
+        * ``PREPARED``: the intent is recorded, but the command has not been
+          handed off. A retry may dispatch it.
+        * ``PENDING_RECONCILIATION``: the command may have reached the device,
+          but no receipt is recorded. A retry must query the device using the
+          stored ``action_id`` and must not dispatch again.
+        * ``CONFIRMED``: the device receipt is durable. Do not query or
+          dispatch again; finish the business step using the receipt.
+
+        When ``task`` is supplied its payload is stored with the record so the
+        :py:meth:`recover_actions` startup path can re-enter the normal task.
+        The scheduling policy (``retry_delay``, ``retry_backoff``, ``priority``,
+        ``max_retries`` and ``max_delay``) is persisted with the record.
+
+    .. py:method:: begin_action(action_id, task=None, reason=None, **options)
+
+        Move a ``PREPARED`` record to ``PENDING_RECONCILIATION``. Call this
+        immediately *before* writing the command to the device. If the worker
+        exits at any point after this call, retries and consumers that reopen
+        the SQLite database will see that the device action may have started
+        and route the task to reconciliation rather than a second dispatch.
+
+    .. py:method:: confirm_action(action_id, task=None, receipt=None, metadata=None, **options)
+
+        Move the record to ``CONFIRMED`` and store the device receipt. The
+        operation is idempotent and never increments the dispatch count. A
+        confirmed record created directly (for example, from a receipt received
+        before Huey was restarted) is also supported.
+
+    .. py:method:: get_action(action_id, peek=True)
+
+        Read the durable action record. The default non-destructive read makes
+        the action id, state, receipt, attempt count and scheduling policy
+        available to any worker. Pass ``peek=False`` to consume the record.
+
+    .. py:method:: actions(state=None, include_settled=False, limit=None)
+
+        Return action records, optionally filtered by one state or a sequence
+        of states. :py:attr:`ActionRecord.needs_reconciliation` indicates that
+        the handler still needs to ask the device; ``can_dispatch`` indicates a
+        command that has not been handed off; ``must_not_repeat`` covers both
+        pending and confirmed actions.
+
+    .. py:method:: recover_actions(requeue=True, states=None, force=False)
+
+        Called automatically when a consumer starts. It reads all durable
+        action records and re-enqueues (or schedules using the persisted policy)
+        the original task payloads. Records whose task is already in the queue
+        are not duplicated. Handlers should branch on
+        ``get_action(action_id).state``: ``PREPARED`` may dispatch,
+        ``PENDING_RECONCILIATION`` must query the device, and ``CONFIRMED``
+        must finish without another device call.
+
+    .. py:method:: settle_action(action_id, result=None, metadata=None)
+
+        Mark an action record as settled after its business result is durable.
+        Settled records remain readable but are skipped by subsequent
+        :py:meth:`recover_actions` calls. This is done automatically for tasks
+        whose ``action_id`` was attached by :py:meth:`prepare_action`.
+
     .. py:method:: build_error_result(task, exception)
 
         :param task: the :py:class:`Task` that raised.
@@ -2543,4 +2610,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

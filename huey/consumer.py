@@ -548,6 +548,21 @@ class Consumer(object):
 
         self._logger.info('\n'.join(msg))
 
+        # A previous consumer may have exited after handing a non-idempotent
+        # action to a device, but before its receipt was persisted. Recover
+        # those durable records (and records written before dispatch or after
+        # receipt) before worker processes start. Recovered tasks re-enter the
+        # normal execution path, where the persisted action state tells the
+        # handler whether it may dispatch or must query the device.
+        try:
+            recovered = self.huey.recover_actions()
+        except Exception:
+            self._logger.exception('Error recovering durable actions.')
+        else:
+            if recovered:
+                self._logger.info('Recovered %d durable action(s).',
+                                  len(recovered))
+
         # Forked children must not share the parent's storage connection.
         if self.environment.forks:
             self.huey.storage.close()
