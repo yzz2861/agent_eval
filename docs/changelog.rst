@@ -53,6 +53,7 @@ Release 0.14 (in development)
 
 .. rubric:: New features
 
+* :class:`Bottle` applications now provide a :class:`RepresentationRegistry` for registering named resource representations. The standard :class:`JSONPlugin` uses these per-route representations to select a media type, serialization parameters and error classification for direct ``dict`` results and :class:`HTTPResponse` bodies.
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
 
 
@@ -272,4 +273,3 @@ This is an incomplete list of new features and improved functionality.
 * New :func:`get`, :func:`post`, :func:`put` and :func:`delete` decorators.
 * The :class:`SimpleTemplate` engine got full unicode support.
 * Lots of non-critical bugfixes.
-

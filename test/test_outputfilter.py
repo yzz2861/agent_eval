@@ -128,6 +128,125 @@ class TestOutputFilter(ServerTestBase):
         self.assertBody(bottle.json_dumps(['a']))
         self.assertHeader('Content-Type','application/json')
 
+    def test_representation_direct_and_httpresponse(self):
+        data = {
+            'reading': {'id': 1, 'value': 42.5},
+            'marker': {'id': 2, 'depth': 12.0},
+            'metadata': {'id': 3, 'name': 'core-sample'},
+        }
+        calls = []
+
+        def serializer(payload, **kwargs):
+            calls.append((payload['resource_kind'], payload, kwargs))
+            return bottle.json_dumps(payload, **kwargs)
+
+        self.app.representations.register(
+            'core-catalog',
+            media_type='application/vnd.core-catalog+json',
+            serializer=serializer,
+            serialization_kwargs={'sort_keys': True, 'separators': (',', ':')},
+            error_class=bottle.RepresentationError,
+        )
+
+        def direct(resource_kind):
+            result = dict(data[resource_kind])
+            result['resource_kind'] = resource_kind
+            return result
+
+        def response(resource_kind):
+            result = dict(data[resource_kind])
+            result['resource_kind'] = resource_kind
+            return bottle.HTTPResponse(result, 200)
+
+        def raised_response(resource_kind):
+            result = dict(data[resource_kind])
+            result['resource_kind'] = resource_kind
+            raise bottle.HTTPResponse(result, 200)
+
+        self.app.get('/direct/<resource_kind>', representation='core-catalog',
+                     callback=direct)
+        self.app.get('/response/<resource_kind>', representation='core-catalog',
+                     callback=response)
+        self.app.get('/raised/<resource_kind>', representation='core-catalog',
+                     callback=raised_response)
+
+        for resource_kind in ('reading', 'marker', 'metadata'):
+            direct_payload = dict(data[resource_kind])
+            direct_payload['resource_kind'] = resource_kind
+            expected = bottle.json_dumps(
+                direct_payload, sort_keys=True, separators=(',', ':'))
+
+            direct_result = self.urlopen('/direct/' + resource_kind)
+            response_result = self.urlopen('/response/' + resource_kind)
+            raised_result = self.urlopen('/raised/' + resource_kind)
+            self.assertEqual(tob(expected), direct_result['body'])
+            self.assertEqual('application/vnd.core-catalog+json',
+                             direct_result['header']['Content-Type'])
+            self.assertEqual(tob(expected), response_result['body'])
+            self.assertEqual('application/vnd.core-catalog+json',
+                             response_result['header']['Content-Type'])
+            self.assertEqual(tob(expected), raised_result['body'])
+            self.assertEqual('application/vnd.core-catalog+json',
+                             raised_result['header']['Content-Type'])
+
+        recorded_resources = [call[0] for call in calls]
+        self.assertEqual(recorded_resources, [
+            'reading', 'reading', 'reading',
+            'marker', 'marker', 'marker',
+            'metadata', 'metadata', 'metadata'
+        ])
+        self.assertTrue(all(call[2] == {
+            'sort_keys': True,
+            'separators': (',', ':'),
+        } for call in calls))
+
+    def test_representation_serialization_error_classification(self):
+        class SerializationFailure(Exception):
+            pass
+
+        def broken_serializer(payload):
+            raise SerializationFailure('unsupported payload')
+
+        self.app.representations.register(
+            'broken',
+            serializer=broken_serializer,
+            error_class=bottle.RepresentationError,
+        )
+        self.app.route('/', representation='broken')(lambda: {'ok': False})
+
+        result = self.urlopen('/')
+        self.assertEqual(400, result['code'])
+        self.assertIn(b'Error serializing representation', result['body'])
+
+    def test_unknown_representation_error_classification(self):
+        with self.assertRaises(bottle.RepresentationError) as context:
+            self.app.route('/', representation='missing') \
+                (lambda: {'ok': False})
+
+        self.assertEqual('missing', context.exception.representation)
+
+    def test_representation_route_config_overrides_global_config(self):
+        self.app.representations.register(
+            'global', media_type='application/x-global',
+            serializer=lambda payload, **kwargs: 'global')
+        self.app.representations.register(
+            'route', media_type='application/x-route',
+            serializer=lambda payload, **kwargs: 'route')
+        self.app.config['json.representation'] = 'global'
+
+        self.app.route('/global')(lambda: {'id': 1})
+        self.app.route('/route', json={'representation': 'route'}) \
+            (lambda: {'id': 2})
+        self.app.route('/flattened', representation={'name': 'route'}) \
+            (lambda: {'id': 3})
+
+        self.assertBody('global', '/global')
+        self.assertHeader('Content-Type', 'application/x-global', '/global')
+        self.assertBody('route', '/route')
+        self.assertHeader('Content-Type', 'application/x-route', '/route')
+        self.assertBody('route', '/flattened')
+        self.assertHeader('Content-Type', 'application/x-route', '/flattened')
+
     def test_generator_callback(self):
         @self.app.route('/')
         def test():

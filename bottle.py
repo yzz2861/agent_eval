@@ -621,6 +621,9 @@ class Bottle:
         #: A :class:`ResourceManager` for application files
         self.resources = ResourceManager()
 
+        #: Registered resource representations used by output plugins.
+        self.representations = RepresentationRegistry()
+
         self.routes = []  # List of installed :class:`Route` instances.
         self.router = Router()  # Maps requests to :class:`Route` instances.
         self.error_handler = {}
@@ -1952,6 +1955,118 @@ class PluginError(BottleException):
     pass
 
 
+class RepresentationError(HTTPError):
+    """Raised when a registered resource representation cannot serialize data."""
+
+    def __init__(self, representation, exception, status=400):
+        self.representation = representation
+        self.exception = exception
+        message = 'Error serializing representation %r: %s' % (
+            getattr(representation, 'name', representation), exception)
+        super(RepresentationError, self).__init__(status, message, exception)
+
+
+class Representation:
+    """A serializable representation of a resource."""
+
+    def __init__(self, name=None, media_type='application/json', serializer=None,
+                 serialization_kwargs=None, error_class=None):
+        self.name = name
+        self.media_type = media_type
+        self.serializer = serializer or json_dumps
+        self.serialization_kwargs = serialization_kwargs or {}
+        self.error_class = error_class
+
+    def serialize(self, data):
+        try:
+            return self.serializer(data, **self.serialization_kwargs)
+        except Exception as exc:
+            if self.error_class is None:
+                raise
+            if isinstance(self.error_class, type) \
+                    and issubclass(self.error_class, HTTPResponse):
+                if issubclass(self.error_class, RepresentationError):
+                    raise self.error_class(self, exc) from exc
+                raise self.error_class(
+                    status=400, body='Resource representation error',
+                    exception=exc
+                ) from exc
+            if isinstance(self.error_class, type) \
+                    and issubclass(self.error_class, RepresentationError):
+                raise self.error_class(self, exc) from exc
+            try:
+                raise self.error_class(str(exc)) from exc
+            except TypeError:
+                raise self.error_class(exc) from exc
+
+
+class RepresentationRegistry:
+    """A registry for named resource representations."""
+
+    def __init__(self):
+        self._representations = {}
+
+    def register(self, name=None, media_type=None, serializer=None,
+                 serialization_kwargs=None, error_class=None,
+                 representation=None, **aliases):
+        if isinstance(name, Representation):
+            representation = name
+            name = representation.name
+        if representation is None:
+            media_type = media_type or aliases.get('media_name') \
+                or aliases.get('content_type') or aliases.get('mimetype') \
+                or 'application/json'
+            serializer = serializer or aliases.get('dumps') \
+                or aliases.get('json_dumps') or aliases.get('dump_func')
+            serialization_kwargs = serialization_kwargs \
+                or aliases.get('serializer_kwargs') \
+                or aliases.get('serialize_kwargs') or aliases.get('kwargs')
+            error_class = error_class or aliases.get('error') \
+                or aliases.get('exception_class')
+            representation = Representation(
+                name, media_type, serializer, serialization_kwargs,
+                error_class)
+        elif not isinstance(representation, Representation):
+            representation = self._from_dict(representation)
+        if name is None:
+            name = representation.name
+        if name is None:
+            raise ValueError('Resource representation requires a name.')
+        representation.name = name
+        self._representations[name] = representation
+        return representation
+
+    def get(self, name, default=None):
+        if isinstance(name, Representation):
+            return name
+        if isinstance(name, dict):
+            return self._from_dict(name)
+        return self._representations.get(name, default)
+
+    def _from_dict(self, spec, default=None):
+        name = spec.get('name')
+        if name is not None and name in self._representations:
+            return self._representations[name]
+        return Representation(
+            name,
+            spec.get('media_type', spec.get('media_name',
+                spec.get('content_type', spec.get('mimetype',
+                'application/json')))),
+            spec.get('serializer', spec.get('dumps',
+                spec.get('json_dumps', spec.get('dump_func')))),
+            spec.get('serializer_kwargs', spec.get('serialization_kwargs',
+                spec.get('serialize_kwargs', spec.get('kwargs')))),
+            spec.get('error_class', spec.get('error',
+                spec.get('exception_class')))
+        ) if name is not None or default is None else default
+
+    def __contains__(self, name):
+        return name in self._representations
+
+    def __getitem__(self, name):
+        return self._representations[name]
+
+
 class JSONPlugin:
     name = 'json'
     api = 2
@@ -1965,11 +2080,36 @@ class JSONPlugin:
         app.config._define('json.dump_func', default=None,
                           help="If defined, use this function to transform"
                                " dict into json.")
+        app.config._define('json.representation', default=None,
+                          help="Named resource representation used for dict responses.")
+
+    def _representation(self, route):
+        spec = route.config.get('representation')
+        if spec is None and not route.config.get('representation.name'):
+            spec = route.config.get('json.representation')
+        if spec is None and route.config.get('representation.name'):
+            return route.app.representations.get({
+                key.split('.', 1)[1]: value
+                for key, value in route.config.items()
+                if key.startswith('representation.')
+            })
+        if isinstance(spec, Representation):
+            return spec
+        if isinstance(spec, dict):
+            return route.app.representations.get(spec)
+        if spec is not None:
+            representation = route.app.representations.get(spec)
+            if representation is None:
+                raise RepresentationError(
+                    spec, ValueError('Unknown resource representation'))
+            return representation
+        dumps = self.json_dumps or route.config['json.dump_func'] or json_dumps
+        return Representation('json', serializer=dumps)
 
     def apply(self, callback, route):
         if self.json_dumps is None and route.config['json.enable'] is False:
             return callback
-        dumps = self.json_dumps or route.config['json.dump_func'] or json_dumps
+        representation = self._representation(route)
 
         @functools.wraps(callback)
         def wrapper(*a, **ka):
@@ -1980,13 +2120,13 @@ class JSONPlugin:
 
             if isinstance(rv, dict):
                 # Attempt to serialize, raises exception on failure
-                json_response = dumps(rv)
+                json_response = representation.serialize(rv)
                 # Set content type only if serialization successful
-                response.content_type = 'application/json'
+                response.content_type = representation.media_type
                 return json_response
             elif isinstance(rv, HTTPResponse) and isinstance(rv.body, dict):
-                rv.body = dumps(rv.body)
-                rv.content_type = 'application/json'
+                rv.body = representation.serialize(rv.body)
+                rv.content_type = representation.media_type
             return rv
 
         return wrapper
