@@ -128,6 +128,7 @@ Table of contents
    shared_resources
    signals
    api
+   artifacts
    contrib
    troubleshooting
    recipes
@@ -144,4 +145,3 @@ Indices and tables
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-

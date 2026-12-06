@@ -14,6 +14,9 @@ from functools import partial
 from functools import wraps
 
 from huey import signals as S
+from huey.artifacts import ArtifactRef
+from huey.artifacts import ArtifactStore
+from huey.artifacts import RetentionPolicy
 from huey.constants import EmptyData
 from huey.consumer import Consumer
 from huey.exceptions import CancelExecution
@@ -95,7 +98,8 @@ class Huey(object):
     def __init__(self, name='huey', results=True, store_none=False, utc=True,
                  immediate=False, serializer=None, compression=False,
                  use_zlib=False, immediate_use_memory=True, storage_class=None,
-                 store_intermediate_errors=True, **storage_kwargs):
+                 store_intermediate_errors=True, artifact_namespace='default',
+                 artifact_retention=None, **storage_kwargs):
 
         self.name = name
         self.results = results
@@ -104,6 +108,9 @@ class Huey(object):
         self.utc = utc
         self._immediate = immediate
         self.immediate_use_memory = immediate_use_memory
+        self.artifact_namespace = artifact_namespace or 'default'
+        self.artifact_retention = RetentionPolicy.coerce(artifact_retention)
+        self._artifact_store = None
         if serializer is None:
             serializer = Serializer(compression, use_zlib=use_zlib)
         self.serializer = serializer
@@ -129,6 +136,46 @@ class Huey(object):
 
     def get_task_wrapper_class(self):
         return TaskWrapper
+
+    @property
+    def artifacts(self):
+        """Versioned artifact store associated with this Huey instance."""
+        if self._artifact_store is None:
+            self._artifact_store = ArtifactStore(
+                self,
+                namespace=self.artifact_namespace,
+                default_retention=self.artifact_retention)
+        return self._artifact_store
+
+    @property
+    def artifact_store(self):
+        return self.artifacts
+
+    def publish_artifact(self, *args, **kwargs):
+        return self.artifacts.publish(*args, **kwargs)
+
+    def get_artifact(self, *args, **kwargs):
+        return self.artifacts.get(*args, **kwargs)
+
+    def get_artifact_record(self, *args, **kwargs):
+        return self.artifacts.get_record(*args, **kwargs)
+
+    def artifact_history(self, *args, **kwargs):
+        return self.artifacts.history(*args, **kwargs)
+
+    def chain_history(self, chain_id=None):
+        if chain_id is None:
+            return self.artifacts.history()
+        return self.artifacts.chain_history(chain_id)
+
+    def replace_artifact(self, *args, **kwargs):
+        return self.artifacts.replace(*args, **kwargs)
+
+    def list_artifacts(self, *args, **kwargs):
+        return self.artifacts.list_artifacts(*args, **kwargs)
+
+    def apply_artifact_retention(self, *args, **kwargs):
+        return self.artifacts.apply_retention(*args, **kwargs)
 
     def create_storage(self):
         # When using immediate mode, the default behavior is to use an
@@ -169,7 +216,11 @@ class Huey(object):
         return Consumer(self, **options)
 
     def task(self, retries=0, retry_delay=0, retry_backoff=0, priority=None,
-             context=False, name=None, expires=None, timeout=None, **kwargs):
+             context=False, name=None, expires=None, timeout=None,
+             artifact=None, artifact_name=None, artifact_no=None,
+             artifact_id=None, artifact_version=None, consumes=None,
+             sources=None, input_artifacts=None, retention=None,
+             artifact_namespace=None, **kwargs):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             return TaskWrapper(
@@ -183,6 +234,11 @@ class Huey(object):
                 default_priority=priority,
                 default_expires=expires,
                 default_timeout=timeout,
+                artifact=artifact or artifact_name or artifact_no or artifact_id,
+                artifact_version=artifact_version,
+                consumes=consumes or sources or input_artifacts,
+                retention=retention,
+                artifact_namespace=artifact_namespace,
                 **kwargs)
         return decorator
 
@@ -370,6 +426,63 @@ class Huey(object):
             task = task.on_complete
         return results
 
+    def _prepare_artifact_sources(self, task):
+        config = task.artifact_config()
+        if not config.get('consumes'):
+            task._artifact_sources = []
+            return []
+        task._artifact_sources = self.artifacts._resolve_sources(
+            config['consumes'], config.get('namespace'))
+        return task._artifact_sources
+
+    def _publish_task_artifact(self, task, task_value):
+        config = task.artifact_config()
+        artifact_name = config.get('name')
+        if not artifact_name:
+            return None
+
+        sources = list(getattr(task, '_artifact_sources', []) or [])
+        upstream = config.get('upstream_artifact')
+        if upstream:
+            upstream_ref = ArtifactRef.coerce(
+                upstream, config.get('namespace'))
+            if not any(source.name == upstream_ref.name and
+                       source.version == upstream_ref.version
+                       for source in sources):
+                sources.append(upstream_ref)
+
+        chain_id = (config.get('chain_id') or
+                    task.artifact_context.get('chain_id') or task.id)
+        return self.artifacts.publish(
+            artifact_name,
+            task_value,
+            version=config.get('version'),
+            namespace=config.get('namespace'),
+            task_id=task.id,
+            chain_id=chain_id,
+            run_id=config.get('run_id'),
+            sources=sources,
+            retention=config.get('retention'),
+            metadata={'task_name': task.name},
+        )
+
+    def _link_next_artifact(self, task, artifact_record):
+        next_task = task.on_complete
+        if next_task is None:
+            return
+        context = next_task.artifact_context
+        context['source_task_id'] = task.id
+        context.setdefault('chain_id',
+                           task.artifact_context.get('chain_id') or task.id)
+        if task.artifact_context.get('run_id'):
+            context.setdefault('run_id', task.artifact_context['run_id'])
+        if artifact_record is not None:
+            context['upstream_artifact'] = artifact_record.ref().to_dict()
+        else:
+            published = self.artifacts.for_task(task.id)
+            if published is not None:
+                context['upstream_artifact'] = published.ref().to_dict()
+
     def dequeue(self):
         data = self.storage.dequeue()
         if data is not None:
@@ -450,6 +563,7 @@ class Huey(object):
             self._tasks_in_flight.add(task)
             try:
                 with self._timeout_context(task):
+                    self._prepare_artifact_sources(task)
                     task_value = task.execute()
             finally:
                 # notify_interrupted_tasks() may have already popped it.
@@ -514,7 +628,9 @@ class Huey(object):
                 self.put_result(task.id, task_value)
             self._run_post_execute(task, task_value, exception)
             self._emit(S.SIGNAL_COMPLETE, task)
+            artifact_record = self._publish_task_artifact(task, task_value)
             if task.on_complete:
+                self._link_next_artifact(task, artifact_record)
                 task.on_complete.extend_data(task_value)
                 self.enqueue(task.on_complete)
             if task.chord_config is not None:
@@ -803,7 +919,8 @@ class Task(object):
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
                  on_complete=None, on_error=None, expires_resolved=None,
-                 timeout=None, chord_config=None, retry_backoff=None):
+                 timeout=None, chord_config=None, retry_backoff=None,
+                 artifact_context=None):
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
@@ -825,6 +942,8 @@ class Task(object):
 
         self.on_complete = on_complete
         self.on_error = on_error
+        self.artifact_context = dict(artifact_context or {})
+        self._artifact_sources = []
 
     @property
     def data(self):
@@ -891,6 +1010,44 @@ class Task(object):
                 self.kwargs.setdefault(key, value)
         else:
             self.args = self.args + (data,)
+
+    def artifact_config(self):
+        """Merge per-instance artifact context with decorated class defaults."""
+        context = self.artifact_context or {}
+        task_class = type(self)
+
+        def configured_value(*keys):
+            for key in keys:
+                if key in context and context[key] is not None:
+                    return context[key]
+                if hasattr(task_class, key):
+                    class_value = getattr(task_class, key)
+                    if class_value is not None:
+                        return class_value
+            return None
+
+        artifact_name = configured_value(
+            'artifact', 'artifact_name', 'artifact_no', 'artifact_id')
+        if isinstance(artifact_name, bool):
+            artifact_name = self.name if artifact_name else None
+
+        consumes = configured_value(
+            'consumes', 'sources', 'input_artifacts') or []
+        if isinstance(consumes, str):
+            consumes = [consumes]
+
+        return {
+            'name': artifact_name,
+            'version': configured_value(
+                'artifact_version', 'artifact_number', 'version'),
+            'namespace': configured_value('artifact_namespace', 'namespace'),
+            'consumes': list(consumes),
+            'retention': configured_value('retention', 'retention_policy'),
+            'chain_id': context.get('chain_id'),
+            'run_id': context.get('run_id'),
+            'source_task_id': context.get('source_task_id'),
+            'upstream_artifact': context.get('upstream_artifact'),
+        }
 
     def then(self, task, *args, **kwargs):
         if self.on_complete:
@@ -1042,6 +1199,15 @@ class TaskWrapper(object):
         return self.func(*args, **kwargs)
 
     def s(self, *args, **kwargs):
+        artifact_context = dict(kwargs.pop('artifact_context', None) or {})
+        for artifact_key in (
+                'artifact', 'artifact_name', 'artifact_no', 'artifact_id',
+                'artifact_version', 'artifact_number', 'consumes', 'sources',
+                'input_artifacts', 'retention', 'artifact_namespace',
+                'namespace', 'chain_id', 'run_id', 'source_task_id',
+                'upstream_artifact'):
+            if artifact_key in kwargs:
+                artifact_context[artifact_key] = kwargs.pop(artifact_key)
         eta = kwargs.pop('eta', None)
         delay = kwargs.pop('delay', None)
         if delay is not None and isinstance(delay, datetime.timedelta):
@@ -1057,7 +1223,8 @@ class TaskWrapper(object):
                                retry_backoff=kwargs.pop('retry_backoff', None),
                                priority=kwargs.pop('priority', None),
                                expires=kwargs.pop('expires', None),
-                               timeout=kwargs.pop('timeout', None))
+                               timeout=kwargs.pop('timeout', None),
+                               artifact_context=artifact_context)
 
 
 class TaskLock(object):
@@ -1210,6 +1377,7 @@ class Result(object):
         self.task = task
         self.revoke_id = task.revoke_id
         self._result = EmptyData
+        self._artifact_record = None
 
     def __repr__(self):
         return '<Result: task %s>' % self.id
@@ -1217,6 +1385,17 @@ class Result(object):
     @property
     def id(self):
         return self.task.id
+
+    @property
+    def artifact(self):
+        """Artifact record published by this task, if artifact output is declared."""
+        if self._artifact_record is None:
+            self._artifact_record = self.huey.artifacts.for_task(self.id)
+        return self._artifact_record
+
+    @property
+    def artifact_record(self):
+        return self.artifact
 
     def __call__(self, *args, **kwargs):
         return self.get(*args, **kwargs)
@@ -1298,7 +1477,9 @@ class Result(object):
             timeout=self.task.timeout,
             chord_config=self.task.chord_config,
             on_complete=on_complete,
-            on_error=on_error)
+            on_error=on_error,
+            artifact_context=copy.deepcopy(
+                getattr(self.task, 'artifact_context', None)))
         return self.huey.enqueue(task)
 
     def reset(self):

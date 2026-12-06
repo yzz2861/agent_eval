@@ -16,6 +16,16 @@ from huey.api import SqliteHuey
 from huey.api import chord
 from huey.api import crontab
 from huey.api import group
+from huey.artifacts import ArtifactChain
+from huey.artifacts import ArtifactManager
+from huey.artifacts import ArtifactPipeline
+from huey.artifacts import ArtifactRecord
+from huey.artifacts import ArtifactRef
+from huey.artifacts import ArtifactStage
+from huey.artifacts import ArtifactStore
+from huey.artifacts import ArtifactRegistry
+from huey.artifacts import ArtifactVersion
+from huey.artifacts import RetentionPolicy
 from huey.exceptions import CancelExecution
 from huey.exceptions import RetryTask
 from huey.utils import Error
