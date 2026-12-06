@@ -18,6 +18,7 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .type_adapters import TypePolicy, resolve_type_policy
 
 __all__ = ["connect", "Connection", "Cursor"]
 
@@ -81,12 +82,14 @@ class Connection:
         connector: Callable[[], sqlite3.Connection],
         iter_chunk_size: int,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        type_policy: Optional[TypePolicy] = None,
     ) -> None:
         self._running = True
         self._connection: Optional[sqlite3.Connection] = None
         self._connector = connector
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
+        self._type_policy = type_policy
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
 
         if loop is not None:
@@ -143,9 +146,13 @@ class Connection:
         cursor.execute("SELECT last_insert_rowid()")
         return cursor.fetchone()
 
-    def _execute_fetchall(self, sql: str, parameters: Any) -> Iterable[sqlite3.Row]:
+    def _execute_fetchall(
+        self, sql: str, parameters: Any
+    ) -> tuple[
+        sqlite3.Cursor, Any, Optional[Callable[..., Any]], Iterable[sqlite3.Row]
+    ]:
         cursor = self._conn.execute(sql, parameters)
-        return cursor.fetchall()
+        return cursor, cursor.description, cursor.row_factory, cursor.fetchall()
 
     async def _execute(self, fn, *args, **kwargs):
         """Queue a function with the given arguments for execution."""
@@ -215,39 +222,73 @@ class Connection:
 
     @contextmanager
     async def execute(
-        self, sql: str, parameters: Optional[Iterable[Any]] = None
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        type_policy: Optional[TypePolicy] = None,
     ) -> Cursor:
         """Helper to create a cursor and execute the given query."""
         if parameters is None:
             parameters = []
+        policy = resolve_type_policy(self._type_policy, type_policy)
+        if policy is not None:
+            parameters = policy.encode_parameters(parameters)
         cursor = await self._execute(self._conn.execute, sql, parameters)
-        return Cursor(self, cursor)
+        return Cursor(self, cursor, policy=policy)
 
     @contextmanager
     async def execute_insert(
-        self, sql: str, parameters: Optional[Iterable[Any]] = None
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        type_policy: Optional[TypePolicy] = None,
     ) -> Optional[sqlite3.Row]:
         """Helper to insert and get the last_insert_rowid."""
         if parameters is None:
             parameters = []
+        policy = resolve_type_policy(self._type_policy, type_policy)
+        if policy is not None:
+            parameters = policy.encode_parameters(parameters)
         return await self._execute(self._execute_insert, sql, parameters)
 
     @contextmanager
     async def execute_fetchall(
-        self, sql: str, parameters: Optional[Iterable[Any]] = None
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        type_policy: Optional[TypePolicy] = None,
     ) -> Iterable[sqlite3.Row]:
         """Helper to execute a query and return all the data."""
         if parameters is None:
             parameters = []
-        return await self._execute(self._execute_fetchall, sql, parameters)
+        policy = resolve_type_policy(self._type_policy, type_policy)
+        if policy is not None:
+            parameters = policy.encode_parameters(parameters)
+
+        cursor, description, row_factory, rows = await self._execute(
+            self._execute_fetchall, sql, parameters
+        )
+        if policy is None:
+            return rows
+        return policy.decode_rows(rows, description, row_factory, cursor)
 
     @contextmanager
     async def executemany(
-        self, sql: str, parameters: Iterable[Iterable[Any]]
+        self,
+        sql: str,
+        parameters: Iterable[Iterable[Any]],
+        *,
+        type_policy: Optional[TypePolicy] = None,
     ) -> Cursor:
         """Helper to create a cursor and execute the given multiquery."""
+        policy = resolve_type_policy(self._type_policy, type_policy)
+        if policy is not None:
+            parameters = policy.encode_parameter_sets(parameters)
         cursor = await self._execute(self._conn.executemany, sql, parameters)
-        return Cursor(self, cursor)
+        return Cursor(self, cursor, policy=policy)
 
     @contextmanager
     async def executescript(self, sql_script: str) -> Cursor:
@@ -445,6 +486,7 @@ def connect(
     *,
     iter_chunk_size=64,
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    type_policy: Optional[TypePolicy] = None,
     **kwargs: Any,
 ) -> Connection:
     """Create and return a connection proxy to the sqlite database."""
@@ -465,4 +507,4 @@ def connect(
 
         return sqlite3.connect(loc, **kwargs)
 
-    return Connection(connector, iter_chunk_size)
+    return Connection(connector, iter_chunk_size, type_policy=type_policy)
