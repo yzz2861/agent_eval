@@ -10,6 +10,8 @@ Data structures
 .. autoclass:: apscheduler.ScheduleResult
 .. autoclass:: apscheduler.Job
 .. autoclass:: apscheduler.JobResult
+.. autoclass:: apscheduler.Artifact
+.. autoclass:: apscheduler.ArtifactWaitResult
 
 Decorators
 ----------
@@ -86,6 +88,7 @@ Events
 .. autoclass:: apscheduler.JobRemoved
 .. autoclass:: apscheduler.ScheduleDeserializationFailed
 .. autoclass:: apscheduler.JobDeserializationFailed
+.. autoclass:: apscheduler.ArtifactPublished
 .. autoclass:: apscheduler.SchedulerEvent
 .. autoclass:: apscheduler.SchedulerStarted
 .. autoclass:: apscheduler.SchedulerStopped
@@ -108,6 +111,9 @@ Enumerated types
     :show-inheritance:
 
 .. autoclass:: apscheduler.CoalescePolicy()
+    :show-inheritance:
+
+.. autoclass:: apscheduler.ArtifactWaitOutcome()
     :show-inheritance:
 
 Context variables

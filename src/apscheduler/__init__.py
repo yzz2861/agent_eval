@@ -6,11 +6,13 @@ from ._context import current_async_scheduler as current_async_scheduler
 from ._context import current_job as current_job
 from ._context import current_scheduler as current_scheduler
 from ._decorators import task as task
+from ._enums import ArtifactWaitOutcome as ArtifactWaitOutcome
 from ._enums import CoalescePolicy as CoalescePolicy
 from ._enums import ConflictPolicy as ConflictPolicy
 from ._enums import JobOutcome as JobOutcome
 from ._enums import RunState as RunState
 from ._enums import SchedulerRole as SchedulerRole
+from ._events import ArtifactPublished as ArtifactPublished
 from ._events import DataStoreEvent as DataStoreEvent
 from ._events import Event as Event
 from ._events import JobAcquired as JobAcquired
@@ -43,6 +45,8 @@ from ._retry import RetryMixin as RetryMixin
 from ._retry import RetrySettings as RetrySettings
 from ._schedulers.async_ import AsyncScheduler as AsyncScheduler
 from ._schedulers.sync import Scheduler as Scheduler
+from ._structures import Artifact as Artifact
+from ._structures import ArtifactWaitResult as ArtifactWaitResult
 from ._structures import Job as Job
 from ._structures import JobResult as JobResult
 from ._structures import Schedule as Schedule

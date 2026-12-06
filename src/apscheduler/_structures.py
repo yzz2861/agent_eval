@@ -10,7 +10,7 @@ from attr.setters import frozen
 from attrs.validators import and_, gt, instance_of, matches_re, min_len, optional
 
 from ._converters import as_aware_datetime, as_enum, as_timedelta
-from ._enums import CoalescePolicy, JobOutcome
+from ._enums import ArtifactWaitOutcome, CoalescePolicy, JobOutcome
 from ._utils import UnsetValue, unset
 from ._validators import if_not_unset, valid_metadata
 from .abc import Serializer, Trigger
@@ -438,3 +438,75 @@ class JobResult:
             return self.job_id == other.job_id
 
         return NotImplemented
+
+
+@attrs.define(kw_only=True, frozen=True)
+class Artifact:
+    """
+    Represents a named piece of data produced by a job, retrievable by its key.
+
+    Artifacts are a lightweight mechanism for jobs to publish results that other jobs
+    (or the application itself) can wait for, keyed by an arbitrary string such as a
+    time key (for example ``"2026-12-07T08"`` for an hourly product).
+
+    :var str key: the unique key of the artifact
+    :var value: the payload of the artifact
+    :var ~uuid.UUID | None producer_job_id: ID of the job that produced the artifact
+        (if any)
+    :var ~datetime.datetime created_at: the time when the artifact was published
+    """
+
+    key: str = attrs.field(validator=[instance_of(str), min_len(1)])
+    value: Any = attrs.field(default=None, repr=False)
+    producer_job_id: UUID | None = attrs.field(default=None)
+    created_at: datetime = attrs.field(
+        converter=as_aware_datetime,
+        factory=partial(datetime.now, UTC),
+    )
+
+    def __hash__(self) -> int:
+        return hash(self.key)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Artifact):
+            return self.key == other.key
+
+        return NotImplemented
+
+
+@attrs.define(kw_only=True, frozen=True)
+class ArtifactWaitResult:
+    """
+    Represents the outcome of waiting for an artifact.
+
+    :var str key: the key of the artifact that was waited for
+    :var ArtifactWaitOutcome outcome: indicates how the wait ended
+    :var Artifact | None artifact: the acquired artifact, or ``None`` if the wait
+        expired or the scheduler was shut down first
+    """
+
+    key: str = attrs.field(validator=[instance_of(str), min_len(1)])
+    outcome: ArtifactWaitOutcome = attrs.field(converter=as_enum(ArtifactWaitOutcome))
+    artifact: Artifact | None = attrs.field(default=None, repr=False)
+
+    @property
+    def value(self) -> Any:
+        """The value of the acquired artifact (``None`` if there isn't one)."""
+        return self.artifact.value if self.artifact is not None else None
+
+    def __bool__(self) -> bool:
+        return self.artifact is not None
+
+    def __str__(self) -> str:
+        if self.outcome is ArtifactWaitOutcome.acquired:
+            assert self.artifact is not None
+            return (
+                f"acquired artifact {self.key!r} published at "
+                f"{self.artifact.created_at.isoformat()}"
+            )
+        elif self.outcome is ArtifactWaitOutcome.expired:
+            return f"timed out waiting for artifact {self.key!r}"
+        else:
+            return (
+                f"wait for artifact {self.key!r} was aborted due to scheduler shutdown"
+            )

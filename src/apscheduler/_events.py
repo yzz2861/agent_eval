@@ -181,6 +181,21 @@ class JobDeserializationFailed(DataStoreEvent):
     exception: BaseException
 
 
+@attrs.define(kw_only=True, frozen=True)
+class ArtifactPublished(DataStoreEvent):
+    """
+    Signals that an artifact was published to the data store.
+
+    :ivar key: the key of the published artifact
+    :ivar producer_job_id: ID of the job that produced the artifact (if any)
+    """
+
+    key: str
+    producer_job_id: UUID | None = attrs.field(
+        default=None, converter=optional(as_uuid)
+    )
+
+
 #
 # Scheduler events
 #

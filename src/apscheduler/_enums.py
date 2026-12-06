@@ -135,3 +135,26 @@ class CoalescePolicy(Enum):
     earliest = auto()
     latest = auto()
     all = auto()
+
+
+class ArtifactWaitOutcome(Enum):
+    """
+    Used to indicate how waiting for an artifact ended.
+
+    .. attribute:: acquired
+
+        the artifact matching the requested key was published (or already existed)
+        before the wait ended
+
+    .. attribute:: expired
+
+        the wait expired before a matching artifact was published
+
+    .. attribute:: shutdown
+
+        the scheduler was shut down before a matching artifact was published
+    """
+
+    acquired = auto()
+    expired = auto()
+    shutdown = auto()

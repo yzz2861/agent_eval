@@ -6,6 +6,11 @@ APScheduler, see the :doc:`migration section <migration>`.
 
 **UNRELEASED**
 
+- Added lightweight job artifacts: jobs can publish named artifacts
+  (``scheduler.publish_artifact()``) and waiters can block until an artifact with an
+  exact key is published (``scheduler.wait_for_artifact()``), with readable results
+  for expired waits and scheduler shutdown (currently supported by the memory data
+  store)
 - **BREAKING** Switched the MongoDB data store to use the asynchronous API in
   ``pymongo`` and bumped the minimum ``pymongo`` version to v4.13.0
 - Bumped up the CBOR serializer's ``cbor2`` dependency to v6.0+

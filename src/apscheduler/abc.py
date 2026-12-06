@@ -11,7 +11,14 @@ from uuid import UUID
 if TYPE_CHECKING:
     from ._enums import ConflictPolicy
     from ._events import Event, T_Event
-    from ._structures import Job, JobResult, Schedule, ScheduleResult, Task
+    from ._structures import (
+        Artifact,
+        Job,
+        JobResult,
+        Schedule,
+        ScheduleResult,
+        Task,
+    )
 
 
 class Trigger(Iterator[datetime], metaclass=ABCMeta):
@@ -346,6 +353,37 @@ class DataStore(metaclass=ABCMeta):
         :param job_id: the identifier of the job
         :return: the result, or ``None`` if the result was not found
         """
+
+    async def publish_artifact(self, artifact: Artifact) -> None:
+        """
+        Publish an artifact, replacing any existing artifact with the same key.
+
+        Implementers must publish an :class:`~apscheduler.ArtifactPublished` event to
+        the event broker.
+
+        This is an optional capability; data stores that don't implement it raise
+        :exc:`NotImplementedError`.
+
+        :param artifact: the artifact to be published
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support artifacts"
+        )
+
+    async def get_artifact(self, key: str) -> Artifact | None:
+        """
+        Retrieve the artifact currently stored under the given key.
+
+        This is an optional capability; data stores that don't implement it raise
+        :exc:`NotImplementedError`.
+
+        :param key: the key of the artifact
+        :return: the artifact, or ``None`` if no artifact has been published under
+            this key
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support artifacts"
+        )
 
     @abstractmethod
     async def extend_acquired_schedule_leases(

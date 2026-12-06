@@ -30,8 +30,16 @@ from .. import JobAdded, SerializationError, TaskLookupError
 from .._context import current_async_scheduler, current_job
 from .._converters import as_enum, as_timedelta
 from .._decorators import TaskParameters, get_task_params
-from .._enums import CoalescePolicy, ConflictPolicy, JobOutcome, RunState, SchedulerRole
+from .._enums import (
+    ArtifactWaitOutcome,
+    CoalescePolicy,
+    ConflictPolicy,
+    JobOutcome,
+    RunState,
+    SchedulerRole,
+)
 from .._events import (
+    ArtifactPublished,
     Event,
     JobReleased,
     ScheduleAdded,
@@ -50,6 +58,8 @@ from .._exceptions import (
 )
 from .._marshalling import callable_from_ref, callable_to_ref
 from .._structures import (
+    Artifact,
+    ArtifactWaitResult,
     Job,
     JobResult,
     MetadataType,
@@ -749,6 +759,102 @@ class AsyncScheduler:
                 raise JobLookupError(job_id)
 
         return await self.data_store.get_job_result(job_id)
+
+    async def publish_artifact(self, key: str, value: Any = None) -> Artifact:
+        """
+        Publish an artifact to the data store.
+
+        Any artifact previously stored under the same key is replaced. If called from
+        within a running job, the artifact is attributed to that job.
+
+        :param key: the key to publish the artifact under (for example a time key
+            like ``"2026-12-07T08"``)
+        :param value: the payload of the artifact
+        :return: the published artifact
+
+        """
+        self._check_initialized()
+        job = current_job.get(None)
+        artifact = Artifact(
+            key=key, value=value, producer_job_id=job.id if job else None
+        )
+        await self.data_store.publish_artifact(artifact)
+        return artifact
+
+    async def get_artifact(self, key: str) -> Artifact | None:
+        """
+        Retrieve the artifact currently stored under the given key.
+
+        :param key: the key of the artifact
+        :return: the artifact, or ``None`` if no artifact has been published under
+            this key
+
+        """
+        self._check_initialized()
+        return await self.data_store.get_artifact(key)
+
+    async def wait_for_artifact(
+        self,
+        key: str,
+        *,
+        timeout: float | timedelta | None = None,  # noqa: ASYNC109
+    ) -> ArtifactWaitResult:
+        """
+        Wait until an artifact with the given key is published.
+
+        Only an artifact published under the exact given key releases the wait –
+        artifacts published under other keys (for example by backfill jobs updating
+        other hours) are ignored. If a matching artifact already exists, this method
+        returns immediately.
+
+        :param key: the key of the artifact to wait for
+        :param timeout: maximum time to wait (as seconds, or timedelta), or ``None``
+            to wait indefinitely
+        :return: the wait result, with an outcome of
+            :attr:`~apscheduler.ArtifactWaitOutcome.acquired`,
+            :attr:`~apscheduler.ArtifactWaitOutcome.expired` or
+            :attr:`~apscheduler.ArtifactWaitOutcome.shutdown`
+
+        """
+        self._check_initialized()
+        if self._state is RunState.stopping:
+            return ArtifactWaitResult(key=key, outcome=ArtifactWaitOutcome.shutdown)
+
+        was_running = self._state in (RunState.starting, RunState.started)
+        wakeup_event = anyio.Event()
+        scheduler_stopped = False
+
+        def listener(event: Event) -> None:
+            nonlocal scheduler_stopped
+            if isinstance(event, ArtifactPublished):
+                if event.key == key:
+                    wakeup_event.set()
+            else:  # SchedulerStopped
+                scheduler_stopped = True
+                wakeup_event.set()
+
+        timeout = as_timedelta(timeout) if timeout is not None else None
+        with self.event_broker.subscribe(
+            listener, {ArtifactPublished, SchedulerStopped}
+        ):
+            artifact = await self.data_store.get_artifact(key)
+            if artifact is None:
+                seconds = timeout.total_seconds() if timeout is not None else None
+                with move_on_after(seconds):
+                    await wakeup_event.wait()
+
+                artifact = await self.data_store.get_artifact(key)
+
+        if artifact is not None:
+            outcome = ArtifactWaitOutcome.acquired
+        elif scheduler_stopped or (
+            was_running and self._state in (RunState.stopping, RunState.stopped)
+        ):
+            outcome = ArtifactWaitOutcome.shutdown
+        else:
+            outcome = ArtifactWaitOutcome.expired
+
+        return ArtifactWaitResult(key=key, outcome=outcome, artifact=artifact)
 
     async def run_job(
         self,

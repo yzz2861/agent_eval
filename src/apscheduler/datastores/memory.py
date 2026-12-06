@@ -12,6 +12,7 @@ import attrs
 from .. import JobOutcome
 from .._enums import ConflictPolicy
 from .._events import (
+    ArtifactPublished,
     JobAcquired,
     JobAdded,
     JobReleased,
@@ -23,7 +24,7 @@ from .._events import (
     TaskUpdated,
 )
 from .._exceptions import ConflictingIdError, TaskLookupError
-from .._structures import Job, JobResult, Schedule, ScheduleResult, Task
+from .._structures import Artifact, Job, JobResult, Schedule, ScheduleResult, Task
 from .._utils import create_repr
 from .base import BaseDataStore
 
@@ -48,6 +49,7 @@ class MemoryDataStore(BaseDataStore):
     _jobs_by_task_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _jobs_by_schedule_id: dict[str, set[Job]] = attrs.Factory(partial(defaultdict, set))
     _job_results: dict[UUID, JobResult] = attrs.Factory(dict)
+    _artifacts: dict[str, Artifact] = attrs.Factory(dict)
 
     def __repr__(self) -> str:
         return create_repr(self)
@@ -337,6 +339,17 @@ class MemoryDataStore(BaseDataStore):
 
     async def get_job_result(self, job_id: UUID) -> JobResult | None:
         return self._job_results.pop(job_id, None)
+
+    async def publish_artifact(self, artifact: Artifact) -> None:
+        self._artifacts[artifact.key] = artifact
+        await self._event_broker.publish(
+            ArtifactPublished(
+                key=artifact.key, producer_job_id=artifact.producer_job_id
+            )
+        )
+
+    async def get_artifact(self, key: str) -> Artifact | None:
+        return self._artifacts.get(key)
 
     async def extend_acquired_schedule_leases(
         self, scheduler_id: str, schedule_ids: set[str], duration: timedelta

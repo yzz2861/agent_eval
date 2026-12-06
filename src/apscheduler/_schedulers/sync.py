@@ -18,7 +18,16 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 from .. import current_scheduler
 from .._enums import CoalescePolicy, ConflictPolicy, RunState, SchedulerRole
 from .._events import Event, T_Event
-from .._structures import Job, JobResult, MetadataType, Schedule, Task, TaskDefaults
+from .._structures import (
+    Artifact,
+    ArtifactWaitResult,
+    Job,
+    JobResult,
+    MetadataType,
+    Schedule,
+    Task,
+    TaskDefaults,
+)
 from .._utils import UnsetValue, create_repr, unset
 from ..abc import DataStore, EventBroker, JobExecutor, Subscription, Trigger
 from .async_ import AsyncScheduler, TaskType
@@ -357,6 +366,22 @@ class Scheduler:
         portal = self._ensure_services_ready()
         return portal.call(
             partial(self._async_scheduler.get_job_result, job_id, wait=wait)
+        )
+
+    def publish_artifact(self, key: str, value: Any = None) -> Artifact:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.publish_artifact, key, value)
+
+    def get_artifact(self, key: str) -> Artifact | None:
+        portal = self._ensure_services_ready()
+        return portal.call(self._async_scheduler.get_artifact, key)
+
+    def wait_for_artifact(
+        self, key: str, *, timeout: float | timedelta | None = None
+    ) -> ArtifactWaitResult:
+        portal = self._ensure_services_ready()
+        return portal.call(
+            partial(self._async_scheduler.wait_for_artifact, key, timeout=timeout)
         )
 
     def run_job(
