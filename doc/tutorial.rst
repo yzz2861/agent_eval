@@ -564,3 +564,99 @@ diff behavior. ``optimization=False`` disables moves but retains suffix
 detection. ``generate_test_ops=True`` also tests the original string before
 appending. As with custom operations, ``in_place=True, atomic=True`` uses
 the existing copy-based rollback fallback.
+
+
+Grouped patch views
+-------------------
+
+A diff of a structured document often contains many adjacent changes that
+belong together, such as every field of one record. ``GroupedJsonPatch``
+keeps the flat, executable RFC 6902 operation list and adds a view in which
+the caller declares which paths form a group. Each group offers its own
+executable patch and a readable summary.
+
+A group declaration maps a name to either a path string, a sequence of path
+strings, or a mapping with the optional members ``paths`` and ``groups``.
+An operation belongs to the deepest group whose declared paths contain its
+``path`` (and its ``from`` for ``move`` and ``copy``). Groups that no
+operation belongs to stay in the view as empty groups, and operations that
+no declared group contains are reported as ungrouped operations.
+
+.. code-block:: python
+
+    >>> src = {'records': [{'id': 'r1', 'name': 'Alpha'},
+    ...                    {'id': 'r2', 'name': 'Beta'},
+    ...                    {'id': 'r3', 'name': 'Gamma'}],
+    ...        'meta': {'note': 'old'}}
+    >>> dst = {'records': [{'id': 'r1', 'name': 'Alpha v2'},
+    ...                    {'id': 'r2', 'name': 'Beta v2'},
+    ...                    {'id': 'r3', 'name': 'Gamma v2'}],
+    ...        'meta': {'note': 'new'}}
+    >>> groups = {
+    ...     'identity': {'paths': ['/records'], 'groups': {
+    ...         'names': ['/records/0/name', '/records/1/name',
+    ...                   '/records/2/name']}},
+    ...     'metadata': '/meta',
+    ...     'empty': [],
+    ... }
+    >>> patch = jsonpatch.GroupedJsonPatch.from_diff(src, dst, groups=groups)
+    >>> patch.group('identity.names').as_patch(patch).patch
+    [{'op': 'replace', 'path': '/records/0/name', 'value': 'Alpha v2'}, {'op': 'replace', 'path': '/records/1/name', 'value': 'Beta v2'}, {'op': 'replace', 'path': '/records/2/name', 'value': 'Gamma v2'}]
+    >>> print(patch.group_summary())
+    Patch groups: 4 operation(s)
+      Group identity: 3 operation(s)
+        Group identity.names: 3 operation(s)
+          replace /records/0/name with "Alpha v2"
+          replace /records/1/name with "Beta v2"
+          replace /records/2/name with "Gamma v2"
+      Group metadata: 1 operation(s)
+        replace /meta/note with "new"
+      Group empty: 0 operation(s)
+
+The whole view is also available as plain data, for example to render a diff
+page or to serialize it alongside the patch:
+
+.. code-block:: python
+
+    >>> patch.to_grouped_dict()['groups'][2]
+    {'name': 'empty', 'paths': [], 'operations': [], 'groups': []}
+    >>> patch.apply(src) == dst
+    True
+
+Array moves keep their attribution, because both ends of a move are taken
+into account. A move whose ``from`` and ``path`` fall into different groups
+cannot belong to either one and is reported as an ungrouped operation:
+
+.. code-block:: python
+
+    >>> src = {'items': [1, 2, 3, 4], 'note': 'old'}
+    >>> dst = {'items': [4, 1, 2, 3], 'note': 'new'}
+    >>> patch = jsonpatch.GroupedJsonPatch.from_diff(
+    ...     src, dst, groups={'ordering': '/items', 'metadata': '/note'})
+    >>> patch.group('ordering').operations(patch)
+    [{'op': 'move', 'from': '/items/3', 'path': '/items/0'}]
+
+An existing patch can be grouped without diffing again with
+``GroupedJsonPatch.from_patch``. Applying the groups applies their
+operations in their original order. By default the whole grouped view is
+atomic: when an operation fails, every change is undone, so no group is ever
+left half applied. With ``group_atomic=True`` only the failing group rolls
+back, while the groups applied before it stay applied:
+
+.. code-block:: python
+
+    >>> failing = jsonpatch.GroupedJsonPatch.from_patch([
+    ...     {'op': 'replace', 'path': '/note', 'value': 'new'},
+    ...     {'op': 'test', 'path': '/version', 'value': 999},
+    ... ], groups={'metadata': '/note'})
+    >>> doc = {'note': 'old', 'version': 1}
+    >>> try:
+    ...     failing.apply_groups(doc, in_place=True)
+    ... except jsonpatch.JsonPatchTestFailed:
+    ...     print('rejected')
+    rejected
+    >>> doc
+    {'note': 'old', 'version': 1}
+
+``GroupedJsonPatchWithAppend`` combines grouped views with the string
+``append`` extension.

@@ -4447,6 +4447,318 @@ class StandardAppendIsolationTests(unittest.TestCase):
                          {'message': 'canonical'})
 
 
+class GroupedPatchTests(unittest.TestCase):
+
+    def test_from_diff_groups_adjacent_changes_and_round_trips(self):
+        src = {'records': [{'id': 'r1', 'name': 'Alpha'},
+                           {'id': 'r2', 'name': 'Beta'}],
+               'meta': {'note': 'old'}}
+        dst = copy.deepcopy(src)
+        dst['records'][0]['name'] = 'Alpha v2'
+        dst['records'][1]['name'] = 'Beta v2'
+        dst['meta']['note'] = 'new'
+        patch = jsonpatch.GroupedJsonPatch.from_diff(src, dst, groups={
+            'identity': '/records',
+            'metadata': '/meta',
+        })
+        self.assertEqual(patch.apply(copy.deepcopy(src)), dst)
+        self.assertEqual(
+            [op['path'] for op in patch.group('identity').operations(patch)],
+            ['/records/0/name', '/records/1/name'])
+        self.assertEqual(
+            [op['path'] for op in patch.group('metadata').operations(patch)],
+            ['/meta/note'])
+
+    def test_from_patch_wraps_existing_operation_list(self):
+        operations = [
+            {'op': 'replace', 'path': '/records/0/name', 'value': 'x'},
+            {'op': 'add', 'path': '/meta/note', 'value': 'n'},
+        ]
+        plain = jsonpatch.JsonPatch(operations)
+        patch = jsonpatch.GroupedJsonPatch.from_patch(plain, groups={
+            'identity': '/records', 'metadata': '/meta'})
+        self.assertIsInstance(patch, jsonpatch.GroupedJsonPatch)
+        self.assertEqual(patch.patch, operations)
+        self.assertEqual(patch.group('identity').as_patch(patch).patch,
+                         [operations[0]])
+        self.assertIsInstance(patch.group('identity').as_patch(patch),
+                              jsonpatch.JsonPatch)
+
+    def test_empty_group_is_kept_without_operations(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'replace', 'path': '/meta/note', 'value': 'n'},
+        ], groups={'metadata': '/meta', 'unused': [], 'also_unused': ()})
+        names = [group.name for group in patch.groups()]
+        self.assertEqual(names, ['metadata', 'unused', 'also_unused'])
+        self.assertTrue(patch.group('metadata'))
+        self.assertFalse(patch.group('unused'))
+        self.assertEqual(patch.group('unused').operations(patch), [])
+        self.assertEqual(patch.group('unused').as_patch(patch).patch, [])
+        view = patch.to_grouped_dict()
+        self.assertEqual([group['name'] for group in view['groups']], names)
+        unused = view['groups'][1]
+        self.assertEqual(unused['paths'], [])
+        self.assertEqual(unused['operations'], [])
+
+    def test_nested_groups_use_deepest_match_and_aggregate_subtree(self):
+        operations = [
+            {'op': 'replace', 'path': '/records/0/name', 'value': 'x'},
+            {'op': 'replace', 'path': '/records/0/id', 'value': 'y'},
+        ]
+        patch = jsonpatch.GroupedJsonPatch.from_patch(operations, groups={
+            'records': {'paths': ['/records'], 'groups': {
+                'names': '/records/0/name'}}})
+        records = patch.group('records')
+        names = patch.group('records.names')
+        self.assertEqual(names.operations(patch), [operations[0]])
+        self.assertEqual(records.operations(patch), [operations[1]])
+        self.assertEqual(records.all_operations(patch), operations)
+        self.assertEqual(records.as_patch(patch).patch, operations)
+        nested = patch.to_grouped_dict()['groups'][0]
+        self.assertEqual(nested['name'], 'records')
+        self.assertEqual(nested['groups'][0]['name'], 'names')
+
+    def test_array_move_is_attributed_with_from_and_path(self):
+        src = {'items': [1, 2, 3, 4], 'meta': {'note': 'old'}}
+        dst = {'items': [4, 1, 2, 3], 'meta': {'note': 'new'}}
+        patch = jsonpatch.GroupedJsonPatch.from_diff(src, dst, groups={
+            'ordering': '/items', 'metadata': '/meta'})
+        move_ops = patch.group('ordering').operations(patch)
+        self.assertEqual(len(move_ops), 1)
+        self.assertEqual(move_ops[0]['op'], 'move')
+        self.assertEqual(move_ops[0]['from'], '/items/3')
+        self.assertEqual(move_ops[0]['path'], '/items/0')
+        self.assertEqual(patch.apply(copy.deepcopy(src)), dst)
+
+    def test_cross_group_move_is_ungrouped(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'move', 'from': '/items/0', 'path': '/meta/moved'},
+            {'op': 'replace', 'path': '/meta/note', 'value': 'n'},
+        ], groups={'ordering': '/items', 'metadata': '/meta'})
+        self.assertEqual(patch.root_group.operations(patch), [patch.patch[0]])
+        self.assertEqual(patch.group('metadata').operations(patch),
+                         [patch.patch[1]])
+        grouped = patch.grouped_operations()
+        self.assertEqual([group.name for group, _ in grouped],
+                         [None, 'metadata'])
+
+    def test_group_application_rolls_back_everything_by_default(self):
+        operations = [
+            {'op': 'replace', 'path': '/meta/note', 'value': 'new'},
+            {'op': 'test', 'path': '/meta/version', 'value': 999},
+            {'op': 'replace', 'path': '/records/0/name', 'value': 'renamed'},
+        ]
+        patch = jsonpatch.GroupedJsonPatch.from_patch(operations, groups={
+            'metadata': '/meta', 'identity': '/records'})
+        doc = {'meta': {'note': 'old', 'version': 1},
+               'records': [{'name': 'Alpha'}]}
+        original = copy.deepcopy(doc)
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed) as raised:
+            patch.apply_groups(doc, in_place=True)
+        self.assertEqual(raised.exception.op.operation, operations[1])
+        # the guarding test sits outside the declared path, so the whole view
+        # rolls back and no half-written group remains
+        self.assertEqual(doc, original)
+
+    def test_group_atomic_keeps_successful_groups_and_rolls_back_failure(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'replace', 'path': '/records/0/name', 'value': 'renamed'},
+            {'op': 'replace', 'path': '/meta/note', 'value': 'new'},
+            {'op': 'test', 'path': '/meta/note', 'value': 'guarded'},
+        ], groups={'identity': '/records', 'metadata': '/meta'})
+        doc = {'records': [{'name': 'Alpha'}],
+               'meta': {'note': 'old'}}
+        original = copy.deepcopy(doc)
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            patch.apply_groups(doc, in_place=True, group_atomic=True)
+        # the identity group was completed; only the failed metadata group
+        # rolled back to its original values
+        self.assertEqual(doc, {
+            'records': [{'name': 'renamed'}],
+            'meta': original['meta'],
+        })
+
+    def test_later_groups_apply_after_a_group_succeeds(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'replace', 'path': '/records/0/name', 'value': 'renamed'},
+            {'op': 'replace', 'path': '/meta/note', 'value': 'new'},
+        ], groups={'identity': '/records', 'metadata': '/meta'})
+        doc = {'records': [{'name': 'Alpha'}], 'meta': {'note': 'old'}}
+        result = patch.apply_groups(doc, in_place=True)
+        self.assertIs(result, doc)
+        self.assertEqual(doc, {'records': [{'name': 'renamed'}],
+                               'meta': {'note': 'new'}})
+
+    def test_apply_groups_copies_when_not_in_place(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'replace', 'path': '/a', 'value': 2},
+        ], groups={'values': '/a'})
+        doc = {'a': 1}
+        result = patch.apply_groups(doc)
+        self.assertEqual(result, {'a': 2})
+        self.assertEqual(doc, {'a': 1})
+
+    def test_summary_describes_every_group_and_operation(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'move', 'from': '/items/1', 'path': '/items/0'},
+            {'op': 'replace', 'path': '/records/0/name', 'value': 'x'},
+        ], groups={
+            'identity': {'paths': ['/records'], 'groups': {
+                'names': '/records/0/name'}},
+            'empty': [],
+        })
+        summary = patch.group_summary()
+        self.assertIn('Patch groups: 2 operation(s)', summary)
+        self.assertIn('ungrouped: move /items/1 to /items/0', summary)
+        self.assertIn('Group identity: 1 operation(s)', summary)
+        self.assertIn('Group identity.names: 1 operation(s)', summary)
+        self.assertIn('Group empty: 0 operation(s)', summary)
+        self.assertIn("replace /records/0/name with \"x\"", summary)
+
+    def test_summary_handles_values_that_json_cannot_serialize(self):
+        class Weird:
+            def __repr__(self):
+                return '<weird>'
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'add', 'path': '/x', 'value': Weird()},
+        ], groups={'g': '/x'})
+        self.assertIn('add /x = "<weird>"', patch.group_summary())
+        circular = {}
+        circular['self'] = circular
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'add', 'path': '/x', 'value': circular},
+        ], groups={'g': '/x'})
+        self.assertIn('add /x =', patch.group_summary())
+
+    def test_multiple_paths_and_escaped_pointers_are_supported(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'replace', 'path': '/a/b', 'value': 1},
+            {'op': 'replace', 'path': '/a~1b/0', 'value': 2},
+            {'op': 'replace', 'path': '/other', 'value': 3},
+        ], groups={'paired': ['/a/b', '/a~1b']})
+        self.assertEqual(
+            [op['path'] for op in patch.group('paired').operations(patch)],
+            ['/a/b', '/a~1b/0'])
+        self.assertEqual(
+            [op['path'] for op in patch.root_group.operations(patch)],
+            ['/other'])
+
+    def test_custom_pointer_syntax_is_used_for_groups_and_operations(self):
+        src = {'a': {'b': 1, 'c': 2}}
+        dst = {'a': {'b': 9, 'c': 2}}
+        patch = jsonpatch.GroupedJsonPatch.from_diff(
+            src, dst, groups={'g': DotJsonPointer('a')},
+            pointer_cls=DotJsonPointer)
+        self.assertEqual(patch.patch, [
+            {'op': 'replace', 'path': 'a.b', 'value': 9}])
+        self.assertEqual(patch.group('g').indices, [0])
+        self.assertEqual(patch.apply(src), dst)
+
+    def test_generated_test_ops_belong_to_the_group_of_their_change(self):
+        src = {'records': [{'name': 'Alpha'}], 'note': 'old'}
+        dst = {'records': [{'name': 'Beta'}], 'note': 'old'}
+        patch = jsonpatch.GroupedJsonPatch.from_diff(
+            src, dst, groups={'identity': '/records'},
+            generate_test_ops=True)
+        ops = patch.group('identity').operations(patch)
+        self.assertEqual([op['op'] for op in ops], ['test', 'replace'])
+        self.assertTrue(all(op['path'].startswith('/records') for op in ops))
+
+    def test_nested_groups_empty_group_and_array_move_together(self):
+        src = {'queue': [{'id': 'x1', 'label': 'first'},
+                         {'id': 'x2', 'label': 'second'},
+                         {'id': 'x3', 'label': 'third'}],
+               'config': {'retries': 3}}
+        dst = copy.deepcopy(src)
+        dst['queue'].insert(0, dst['queue'].pop(2))
+        dst['queue'][2]['label'] = 'second (renamed)'
+        dst['config']['retries'] = 5
+        patch = jsonpatch.GroupedJsonPatch.from_diff(src, dst, groups={
+            'workqueue': {'paths': ['/queue'], 'groups': {
+                'labels': ['/queue/0/label', '/queue/1/label',
+                           '/queue/2/label']}},
+            'settings': '/config',
+            'placeholder': [],
+        })
+        self.assertEqual(patch.root_group.indices, [])
+        queue_ops = patch.group('workqueue').all_operations(patch)
+        self.assertIn('move', [op['op'] for op in queue_ops])
+        label_paths = [op['path'] for op in
+                       patch.group('workqueue.labels').operations(patch)]
+        self.assertEqual(label_paths, ['/queue/1/label'])
+        self.assertFalse(patch.group('placeholder'))
+        self.assertEqual(patch.apply(copy.deepcopy(src)), dst)
+        json.dumps(patch.to_grouped_dict())
+
+    def test_rejects_invalid_group_names_paths_and_duplicates(self):
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            jsonpatch.GroupedJsonPatch.from_patch([], groups={1: '/a'})
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            jsonpatch.GroupedJsonPatch.from_patch([], groups={'g': 'not-a-pointer'})
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            jsonpatch.GroupedJsonPatch.from_patch([], groups={
+                'outer': {'paths': '/a', 'groups': ['not', 'a', 'mapping']}})
+        # two groups with the same name in one parent collide in group()
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            root = jsonpatch.PatchGroup(None, ())
+            root.add_group(jsonpatch.PatchGroup('same', (), root))
+            root.add_group(jsonpatch.PatchGroup('same', (), root))
+
+    def test_rejects_malformed_declarations_and_accepts_pointer_objects(self):
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            jsonpatch.GroupedJsonPatch.from_patch([], groups=[('g', '/a')])
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            jsonpatch.GroupedJsonPatch.from_patch([], groups={'g': 5})
+        with self.assertRaises(jsonpatch.InvalidJsonPatch):
+            jsonpatch.GroupedJsonPatch.from_patch([], groups={'g': b'/a'})
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'replace', 'path': '/a/b', 'value': 1},
+        ], groups={'g': jsonpointer.JsonPointer('/a')})
+        self.assertEqual(patch.group('g').indices, [0])
+
+    def test_pointer_parts_keep_sibling_paths_apart(self):
+        patch = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'replace', 'path': '/ab', 'value': 1},
+            {'op': 'replace', 'path': '/a/c', 'value': 2},
+        ], groups={'a': '/a'})
+        self.assertEqual(patch.group('a').indices, [1])
+        self.assertEqual(patch.root_group.indices, [0])
+        root_scoped = jsonpatch.GroupedJsonPatch.from_patch([
+            {'op': 'add', 'path': '/a', 'value': 1},
+            {'op': 'remove', 'path': '/b/c'},
+        ], groups={'all': ''})
+        self.assertEqual(root_scoped.group('all').indices, [0, 1])
+
+    def test_flat_patch_behavior_is_unchanged(self):
+        operations = [{'op': 'replace', 'path': '/a', 'value': 2}]
+        patch = jsonpatch.GroupedJsonPatch.from_patch(operations)
+        self.assertEqual(patch.patch, operations)
+        self.assertEqual(patch.apply({'a': 1}), {'a': 2})
+        self.assertEqual(json.loads(patch.to_string()), operations)
+        self.assertEqual(patch.groups(), [])
+
+
+class GroupedAppendPatchTests(unittest.TestCase):
+
+    def test_append_diff_is_grouped_and_applied_atomically(self):
+        src = {'message': 'Hello', 'title': 'Sir'}
+        dst = {'message': 'Hello World', 'title': 'Sir'}
+        patch = jsonpatch.GroupedJsonPatchWithAppend.from_diff(
+            src, dst, groups={'greeting': '/message'})
+        operations = patch.group('greeting').operations(patch)
+        self.assertEqual(operations, [
+            {'op': 'append', 'path': '/message', 'value': ' World'}])
+        self.assertEqual(patch.apply(copy.deepcopy(src)), dst)
+        failure = jsonpatch.GroupedJsonPatchWithAppend.from_patch([
+            {'op': 'append', 'path': '/message', 'value': '!'},
+            {'op': 'test', 'path': '/message', 'value': 'different'},
+        ], groups={'greeting': '/message'})
+        doc = {'message': 'Hello'}
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            failure.apply_groups(doc, in_place=True, group_atomic=True)
+        self.assertEqual(doc, {'message': 'Hello'})
+
+
 def load_tests(loader, tests, pattern):
     """ Adds the doctests of jsonpatch to the tests of this module """
     tests.addTests(doctest.DocTestSuite(jsonpatch))

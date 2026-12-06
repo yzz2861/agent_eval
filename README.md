@@ -33,6 +33,17 @@ See the [tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.h
 for examples.
 Both sender and receiver must support the extension.
 
+Grouped patch views
+-------------------
+`GroupedJsonPatch` wraps the flat RFC 6902 operation list with a view in
+which the caller declares which JSON Pointer paths form a group. It builds
+on the existing `from_diff()` (or wraps an existing patch with
+`from_patch()`), and gives every group an executable sub-patch plus a
+readable summary. Empty and nested groups are kept, array moves are
+attributed from both their `from` and `path`, and `apply_groups()` applies
+the groups atomically, so a failed application never leaves a group half
+written. `GroupedJsonPatchWithAppend` adds the string `append` extension.
+
 Type hints
 ----------
 jsonpatch ships type stubs (in the `jsonpatch-stubs` directory, as

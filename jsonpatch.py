@@ -1601,6 +1601,354 @@ class _AppendDiffBuilder(DiffBuilder):
             super()._item_replaced(path, key, item, old_item)
 
 
+def _pointer_parts(location, pointer_cls):
+    """The parts of a JSON Pointer given as a string or pointer object."""
+    if isinstance(location, pointer_cls):
+        return tuple(location.parts)
+    try:
+        return tuple(pointer_cls(location).parts)
+    except (JsonPointerException, TypeError) as ex:
+        raise InvalidJsonPatch("Invalid group path {0!r}".format(location)) \
+            from ex
+
+
+def _is_within(parts, scope):
+    """Whether the location ``parts`` is the scope itself or inside it."""
+    return parts[:len(scope)] == scope
+
+
+def _operation_endpoints(operation, pointer_cls):
+    """The locations an operation touches: its path, and also its 'from'."""
+    endpoints = [_pointer_parts(operation['path'], pointer_cls)]
+    if 'from' in operation:
+        endpoints.append(_pointer_parts(operation['from'], pointer_cls))
+    return endpoints
+
+
+def _short_value(value, limit=40):
+    """A compact, single-line rendering of a value for a readable summary."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                          default=str)
+    except (TypeError, ValueError):
+        text = repr(value)
+    text = text.replace('\n', ' ')
+    if len(text) > limit:
+        text = text[:limit - 1] + '\u2026'
+    return text
+
+
+class PatchGroup:
+    """A declared group of patch operations.
+
+    A group owns the operations whose locations (both ``path`` and, for
+    ``move`` and ``copy``, ``from``) are at or under one of the paths the
+    caller declared for it. Groups can contain further groups; an operation
+    belongs to the deepest group whose declared paths contain it.
+
+    A group that no generated operation belongs to is kept as an empty group,
+    so the view still reports the fields the caller asked for.
+    """
+
+    def __init__(self, name, paths, parent=None):
+        #: Name of the group, or ``None`` for the root of the view
+        self.name = name
+        #: Full path of names from the root to this group
+        self.full_name = (() if parent is None else parent.full_name + (name,))
+        #: The paths declared for the group, each split into pointer parts
+        self.paths = tuple(paths)
+        #: Nested groups, in declaration order
+        self.groups = []
+        #: Indices into the operation list of the owning patch
+        self.indices = []
+        self._by_name = {}
+        self.parent = parent
+
+    def add_group(self, group):
+        if group.name in self._by_name:
+            raise InvalidJsonPatch(
+                "Duplicate group name {0!r}".format(group.name))
+        self.groups.append(group)
+        self._by_name[group.name] = group
+
+    def find_group(self, name):
+        """Returns the nested group with the (possibly dotted) ``name``."""
+        names = name if isinstance(name, tuple) else tuple(name.split('.'))
+        group = self
+        for part in names:
+            group = group._by_name[part]
+        return group
+
+    def walk(self):
+        """Yields this group and all nested groups, depth first."""
+        yield self
+        for group in self.groups:
+            yield from group.walk()
+
+    def __bool__(self):
+        return bool(self.indices) or any(self.groups)
+
+    def operations(self, patch):
+        """The operations of this group itself, in their original order."""
+        return [patch.patch[index] for index in self.indices]
+
+    def all_operations(self, patch):
+        """The operations of this group and of all its nested groups.
+
+        Their relative order is the order they have in the whole patch, so
+        the result is an executable patch for everything under the group.
+        """
+        indices = set(self.indices)
+        for group in self.walk():
+            indices.update(group.indices)
+        return [patch.patch[index] for index in sorted(indices)]
+
+    def as_patch(self, patch):
+        """An executable :class:`JsonPatch` of the whole group subtree."""
+        return type(patch)(self.all_operations(patch),
+                           pointer_cls=patch.pointer_cls)
+
+    def to_dict(self, patch):
+        """A JSON-serializable description of the group subtree."""
+        return {
+            'name': self.name,
+            'paths': [_to_pointer(path) for path in self.paths],
+            'operations': self.operations(patch),
+            'groups': [group.to_dict(patch) for group in self.groups],
+        }
+
+    def summary(self, patch):
+        """A readable, indented summary of the group and its operations."""
+        lines = []
+        self._summary_lines(patch, lines, 0)
+        return '\n'.join(lines)
+
+    def _summary_lines(self, patch, lines, depth):
+        indent = '  ' * depth
+        total = len(self.all_operations(patch))
+        if self.name is None:
+            heading = 'Patch groups'
+        else:
+            heading = 'Group {0}'.format('.'.join(self.full_name))
+        lines.append('{0}{1}: {2} operation(s)'.format(indent, heading, total))
+        for operation in self.operations(patch):
+            label = 'ungrouped: ' if self.name is None else ''
+            lines.append(indent + '  ' + label +
+                         _describe_operation(operation))
+        for group in self.groups:
+            group._summary_lines(patch, lines, depth + 1)
+
+
+def _describe_operation(operation):
+    """A one-line, human-readable description of one operation."""
+    op = operation['op']
+    path = operation['path']
+    if op == 'add':
+        return 'add {0} = {1}'.format(path, _short_value(operation['value']))
+    if op == 'remove':
+        return 'remove {0}'.format(path)
+    if op == 'replace':
+        return 'replace {0} with {1}'.format(
+            path, _short_value(operation['value']))
+    if op == 'move':
+        return 'move {0} to {1}'.format(operation['from'], path)
+    if op == 'copy':
+        return 'copy {0} to {1}'.format(operation['from'], path)
+    if op == 'test':
+        return 'test {0} == {1}'.format(path, _short_value(operation['value']))
+    if op == 'append':
+        return 'append {1} to {0}'.format(path,
+                                          _short_value(operation['value']))
+    return '{0} {1}'.format(op, path)
+
+
+class GroupedJsonPatch(JsonPatch):
+    """A :class:`JsonPatch` whose operations are additionally organized into
+    caller-declared groups.
+
+    The flat, RFC 6902 operation list of :class:`JsonPatch` is kept, so the
+    patch stays executable and serializable as before. On top of it, each
+    group offers an executable sub-patch and a readable summary. Groups are
+    applied one at a time. By default :meth:`apply_groups` applies the whole
+    view atomically, undoing every change when an operation fails; with
+    ``group_atomic=True`` only the failing group is undone. Either way, a
+    group never leaves partial changes behind.
+
+    A group declaration maps a group name to either
+
+    * a path string,
+    * a sequence of path strings, or
+    * a mapping with the optional members ``paths`` (a path or a sequence of
+      paths) and ``groups`` (further group declarations).
+
+    An empty group, declared without any path, is allowed and stays in the
+    view with no operations. Operations that no declared group contains are
+    kept on the root group as ungrouped operations.
+    """
+
+    #: The DiffBuilder used by from_diff; overridden by the append variant
+    diff_builder_cls = DiffBuilder
+
+    def __init__(self, patch, groups=None, pointer_cls=JsonPointer):
+        super().__init__(patch, pointer_cls=pointer_cls)
+        self.root_group = PatchGroup(None, ())
+        self._build_groups(groups or {})
+
+    @classmethod
+    def from_patch(cls, patch, groups=None, pointer_cls=JsonPointer):
+        """Groups the operations of an existing :class:`JsonPatch`.
+
+        :param patch: A JsonPatch or a sequence of operation dictionaries.
+        :param groups: The group declarations, see :class:`GroupedJsonPatch`.
+        """
+        operations = patch.patch if isinstance(patch, JsonPatch) else list(patch)
+        return cls(operations, groups=groups, pointer_cls=pointer_cls)
+
+    @classmethod
+    def from_diff(cls, src, dst, groups=None, optimization=True, dumps=None,
+                  pointer_cls=JsonPointer, generate_test_ops=False):
+        """Like :meth:`JsonPatch.from_diff`, but organizes the generated
+        operations into the declared ``groups``."""
+        json_dumper = dumps or cls.json_dumper
+        builder = cls.diff_builder_cls(
+            src, dst, json_dumper, pointer_cls=pointer_cls,
+            optimization=optimization,
+            generate_test_ops=generate_test_ops)
+        builder._compare_values((), None, src, dst)
+        ops = _json_copy(list(builder.execute()))
+        return cls(ops, groups=groups, pointer_cls=pointer_cls)
+
+    def _build_groups(self, declarations):
+        if not isinstance(declarations, Mapping):
+            raise InvalidJsonPatch(
+                'Group declarations must be a mapping of group names to '
+                'path declarations')
+        declared = []
+
+        def parse(name, spec, parent):
+            if not isinstance(name, str):
+                raise InvalidJsonPatch(
+                    "Group names must be strings, got {0!r}".format(name))
+            if isinstance(spec, Mapping):
+                paths = spec.get('paths', ())
+                nested = spec.get('groups')
+            else:
+                paths, nested = spec, None
+            if isinstance(paths, (str, bytes, self.pointer_cls)):
+                paths = (paths,)
+            if not isinstance(paths, Sequence) or isinstance(paths, (str, bytes)):
+                raise InvalidJsonPatch(
+                    'The paths of group {!r} must be a path or paths'.format(name))
+            scopes = tuple(_pointer_parts(path, self.pointer_cls)
+                           for path in paths)
+            group = PatchGroup(name, scopes, parent)
+            if any(item.name == name and item.parent is parent
+                   for item in declared):
+                raise InvalidJsonPatch(
+                    "Duplicate group name {0!r}".format(name))
+            declared.append(group)
+            parent.add_group(group)
+            if nested is not None and not isinstance(nested, Mapping):
+                raise InvalidJsonPatch(
+                    "The nested groups of {0!r} must be a mapping"
+                    .format('.'.join(group.full_name)))
+            if nested is not None:
+                for child_name, child_spec in nested.items():
+                    parse(child_name, child_spec, group)
+
+        for name, spec in declarations.items():
+            parse(name, spec, self.root_group)
+
+        for index, operation in enumerate(self.patch):
+            endpoints = _operation_endpoints(operation, self.pointer_cls)
+            owner = self.root_group
+            best_depth = -1
+            for group in declared:
+                depth = len(group.full_name)
+                if depth <= best_depth:
+                    continue
+                if all(any(_is_within(endpoint, scope) for scope in group.paths)
+                       for endpoint in endpoints):
+                    owner, best_depth = group, depth
+            owner.indices.append(index)
+
+    def groups(self):
+        """All groups in depth-first declaration order, including empty ones."""
+        return [group for group in self.root_group.walk()
+                if group is not self.root_group]
+
+    def group(self, name):
+        """Returns the group with the (possibly dotted) ``name``."""
+        return self.root_group.find_group(name)
+
+    def grouped_operations(self):
+        """A list of ``(group, operations)`` pairs in declaration order.
+
+        The root group, holding operations that no declared group contains,
+        comes first when it has operations. Each operations list keeps the
+        original order of the whole patch.
+        """
+        return [(group, group.operations(self))
+                for group in self.root_group.walk() if group.indices]
+
+    def to_grouped_dict(self):
+        """A JSON-serializable view of the root group and its groups."""
+        return self.root_group.to_dict(self)
+
+    def group_summary(self):
+        """A readable summary of every group and its operations."""
+        return self.root_group.summary(self)
+
+    def apply_groups(self, obj, in_place=False, group_atomic=False):
+        """Applies the groups one at a time.
+
+        The groups (and the ungrouped operations) are applied in the order of
+        their first operation in the patch; operations keep their original
+        order within every group.
+
+        By default the whole grouped view is applied atomically: if any
+        operation fails, every change made so far is undone, so the document
+        is either fully patched or left unchanged. With
+        ``group_atomic=True``, each group is instead applied with its own
+        journal: a failing group rolls back only its own changes and then
+        raises, while groups applied earlier stay applied. Either way, a
+        group never leaves partial changes behind.
+
+        :param group_atomic: Roll back only the failing group instead of the
+                             whole view.
+        :return: The resulting document.
+        """
+        units = [group for group in self.root_group.walk() if group.indices]
+        units.sort(key=lambda group: group.indices[0])
+        if not in_place:
+            obj = copy.deepcopy(obj)
+        elif group_atomic:
+            for group in units:
+                sub_patch = type(self)(group.operations(self),
+                                       pointer_cls=self.pointer_cls)
+                obj = sub_patch.apply(obj, in_place=True, atomic=True)
+            return obj
+        saved = copy.deepcopy(obj)
+        original = obj
+        try:
+            for group in units:
+                for operation in group.operations(self):
+                    obj = self._get_operation(operation).apply(obj)
+        except BaseException:
+            _restore(original, saved)
+            raise
+        return obj
+
+
+class GroupedJsonPatchWithAppend(GroupedJsonPatch):
+    """A :class:`GroupedJsonPatch` that also supports the ``append``
+    operation, mirroring :class:`JsonPatchWithAppend`."""
+
+    operations = MappingProxyType(dict(JsonPatch.operations,
+                                       append=AppendOperation))
+    diff_builder_cls = _AppendDiffBuilder
+
+
 class _NonStringKey(str):
     """ Takes the place of an object key that is not a string in the parts
     of an operation.
