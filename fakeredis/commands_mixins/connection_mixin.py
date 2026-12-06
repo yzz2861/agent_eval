@@ -54,6 +54,7 @@ class ConnectionCommandsMixin(CommandsMixinBase):
     def select(self, index: int) -> SimpleString:
         self._db = self._server.dbs[index]
         self._db_num = index
+        self._client_info["db"] = index
         return OK
 
     @command(name="CLIENT SETINFO", fixed=(bytes, bytes), repeat=())
