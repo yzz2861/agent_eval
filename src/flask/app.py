@@ -49,6 +49,7 @@ from .signals import request_finished
 from .signals import request_started
 from .signals import request_tearing_down
 from .templating import Environment
+from .url_builder import URLBuilder
 from .wrappers import Request
 from .wrappers import Response
 
@@ -1147,6 +1148,7 @@ class Flask(App):
         /,
         endpoint: str,
         *,
+        _builder: URLBuilder | None = None,
         _anchor: str | None = None,
         _method: str | None = None,
         _scheme: str | None = None,
@@ -1183,6 +1185,9 @@ class Flask(App):
         :param endpoint: The endpoint name associated with the URL to
             generate. If this starts with a ``.``, the current blueprint
             name (if any) will be used.
+        :param _builder: Build the URL from this read-only
+            :class:`URLBuilder` snapshot instead of the active context or
+            app configuration.
         :param _anchor: If given, append this as ``#anchor`` to the URL.
         :param _method: If given, generate the URL associated with this
             method for the endpoint.
@@ -1199,6 +1204,16 @@ class Flask(App):
         .. versionadded:: 2.2
             Moved from ``flask.url_for``, which calls this method.
         """
+        if _builder is not None:
+            return _builder.url_for(
+                endpoint,
+                _anchor=_anchor,
+                _method=_method,
+                _scheme=_scheme,
+                _external=_external,
+                **values,
+            )
+
         if (ctx := _cv_app.get(None)) is not None and ctx.has_request:
             url_adapter = ctx.url_adapter
             blueprint_name = ctx.request.blueprint
@@ -1263,6 +1278,54 @@ class Flask(App):
             rv = f"{rv}#{_anchor}"
 
         return rv
+
+    def url_builder(
+        self,
+        *,
+        request: Request | None = None,
+        server_name: str | None = None,
+        application_root: str | None = None,
+        url_scheme: str | None = None,
+        script_name: str | None = None,
+        subdomain: str | None = None,
+        label: str | None = None,
+    ) -> URLBuilder:
+        """Create a read-only snapshot for building URLs later.
+
+        The snapshot copies the current URL map, URL default functions, and
+        deployment settings. It can be passed to a background task or another
+        thread and used without an app or request context. Registering a
+        blueprint after the snapshot was created does not change the links it
+        can build.
+
+        If a request context is active, the request's ``SCRIPT_NAME``, host,
+        scheme, and blueprint are captured. Otherwise the app's
+        :data:`APPLICATION_ROOT`, :data:`SERVER_NAME`, and
+        :data:`PREFERRED_URL_SCHEME` are used. The values can be overridden
+        explicitly with the corresponding arguments.
+
+        :param request: Capture this request instead of the active request.
+        :param server_name: Override the configured server name.
+        :param application_root: Override the configured application root.
+        :param url_scheme: Override the configured URL scheme.
+        :param script_name: Override the mount prefix used for building URLs.
+        :param subdomain: Override the subdomain used for building URLs.
+        :param label: A name for the deployment recorded in the snapshot.
+
+        .. versionadded:: 3.2
+        """
+        return URLBuilder.from_app(
+            self,
+            request=request,
+            server_name=server_name,
+            application_root=application_root,
+            url_scheme=url_scheme,
+            script_name=script_name,
+            subdomain=subdomain,
+            label=label,
+        )
+
+    url_snapshot = url_builder
 
     def make_response(self, rv: ft.ResponseReturnValue) -> Response:
         """Convert the return value from a view function to an instance of

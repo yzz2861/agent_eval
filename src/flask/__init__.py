@@ -20,6 +20,8 @@ from .helpers import send_file as send_file
 from .helpers import send_from_directory as send_from_directory
 from .helpers import stream_with_context as stream_with_context
 from .helpers import url_for as url_for
+from .helpers import url_builder as url_builder
+from .helpers import url_snapshot as url_snapshot
 from .json import jsonify as jsonify
 from .signals import appcontext_popped as appcontext_popped
 from .signals import appcontext_pushed as appcontext_pushed
@@ -35,5 +37,11 @@ from .templating import render_template as render_template
 from .templating import render_template_string as render_template_string
 from .templating import stream_template as stream_template
 from .templating import stream_template_string as stream_template_string
+from .url_builder import BuiltLink as BuiltLink
+from .url_builder import LinkSnapshot as LinkSnapshot
+from .url_builder import URLBuilder as URLBuilder
+from .url_builder import URLContext as URLContext
+from .url_builder import URLDeployment as URLDeployment
+from .url_builder import URLSnapshot as URLSnapshot
 from .wrappers import Request as Request
 from .wrappers import Response as Response

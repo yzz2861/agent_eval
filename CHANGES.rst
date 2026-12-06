@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add ``Flask.url_builder()`` and ``flask.url_builder()`` to create a
+    read-only snapshot of the URL map and deployment settings. The snapshot
+    records the deployment and request/app context used to create it, can be
+    used from background tasks without a request context, and is not changed
+    by blueprints that are registered later.
 
 
 Version 3.1.3

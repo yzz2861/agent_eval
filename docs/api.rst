@@ -196,6 +196,17 @@ Useful Functions and Classes
 
 .. autofunction:: url_for
 
+.. autofunction:: url_builder
+
+.. autoclass:: URLBuilder
+   :members:
+
+.. autoclass:: URLDeployment
+   :members:
+
+.. autoclass:: URLContext
+   :members:
+
 .. autofunction:: abort
 
 .. autofunction:: redirect

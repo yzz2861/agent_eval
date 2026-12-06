@@ -22,6 +22,8 @@ from .globals import session
 from .signals import message_flashed
 
 if t.TYPE_CHECKING:  # pragma: no cover
+    from .url_builder import URLBuilder
+    from .wrappers import Request
     from .wrappers import Response
 
 
@@ -200,6 +202,7 @@ def make_response(*args: t.Any) -> Response:
 def url_for(
     endpoint: str,
     *,
+    _builder: URLBuilder | None = None,
     _anchor: str | None = None,
     _method: str | None = None,
     _scheme: str | None = None,
@@ -215,6 +218,9 @@ def url_for(
     :param endpoint: The endpoint name associated with the URL to
         generate. If this starts with a ``.``, the current blueprint
         name (if any) will be used.
+    :param _builder: Build the URL from this read-only
+        :class:`URLBuilder` snapshot instead of the active context or
+        app configuration.
     :param _anchor: If given, append this as ``#anchor`` to the URL.
     :param _method: If given, generate the URL associated with this
         method for the endpoint.
@@ -241,14 +247,65 @@ def url_for(
     .. versionchanged:: 0.9
        Calls ``app.handle_url_build_error`` on build errors.
     """
+    if _builder is not None:
+        return _builder.url_for(
+            endpoint,
+            _anchor=_anchor,
+            _method=_method,
+            _scheme=_scheme,
+            _external=_external,
+            **values,
+        )
+
     return current_app.url_for(
         endpoint,
+        _builder=_builder,
         _anchor=_anchor,
         _method=_method,
         _scheme=_scheme,
         _external=_external,
         **values,
     )
+
+
+def url_builder(
+    *,
+    request: Request | None = None,
+    server_name: str | None = None,
+    application_root: str | None = None,
+    url_scheme: str | None = None,
+    script_name: str | None = None,
+    subdomain: str | None = None,
+    label: str | None = None,
+) -> URLBuilder:
+    """Create a read-only URL-building snapshot for the current app.
+
+    This calls :meth:`current_app.url_builder() <flask.Flask.url_builder>`.
+    The snapshot can be used later, including from a background thread without
+    a request context.
+
+    :param request: Capture this request instead of the active request.
+    :param server_name: Override the configured server name.
+    :param application_root: Override the configured application root.
+    :param url_scheme: Override the configured URL scheme.
+    :param script_name: Override the mount prefix used for building URLs.
+    :param subdomain: Override the subdomain used for building URLs.
+    :param label: A name for the deployment recorded in the snapshot.
+
+    .. versionadded:: 3.2
+    """
+    return current_app.url_builder(
+        request=request,
+        server_name=server_name,
+        application_root=application_root,
+        url_scheme=url_scheme,
+        script_name=script_name,
+        subdomain=subdomain,
+        label=label,
+    )
+
+
+url_snapshot = url_builder
 
 
 def redirect(
