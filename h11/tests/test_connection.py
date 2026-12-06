@@ -2,7 +2,15 @@ from typing import Any, cast, Dict, List, Optional, Tuple, Type
 
 import pytest
 
-from .._connection import _body_framing, _keep_alive, Connection, NEED_DATA, PAUSED
+from .._connection import (
+    _body_framing,
+    _keep_alive,
+    Connection,
+    FULL,
+    METADATA,
+    NEED_DATA,
+    PAUSED,
+)
 from .._events import (
     ConnectionClosed,
     Data,
@@ -16,6 +24,7 @@ from .._state import (
     CLOSED,
     DONE,
     ERROR,
+    IDLE,
     MIGHT_SWITCH_PROTOCOL,
     MUST_CLOSE,
     SEND_BODY,
@@ -236,6 +245,85 @@ def test_chunk_boundaries() -> None:
 
     conn.receive_data(b"0\r\n\r\n")
     assert conn.next_event() == EndOfMessage()
+
+
+def test_metadata_body_mode_two_cycles() -> None:
+    conn = Connection(CLIENT, body_mode=METADATA)
+    conn.send(Request(method="GET", target="/", headers=[("Host", "example.com")]))
+    conn.send(EndOfMessage())
+    conn.receive_data(
+        b"HTTP/1.1 200 OK\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"\r\n"
+        b"5\r\nhello\r\n"
+        b"0\r\nX-Trailer: yes\r\n\r\n"
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Length: 5\r\n"
+        b"\r\n"
+        b"world"
+    )
+
+    assert conn.next_event() == Response(
+        status_code=200,
+        reason=b"OK",
+        headers=[(b"transfer-encoding", b"chunked")],
+    )
+    assert conn.next_event() == Data(
+        data=b"", length=5, chunk_start=True, chunk_end=True
+    )
+    assert conn.next_event() == EndOfMessage(headers=[(b"x-trailer", b"yes")])
+    assert conn.next_event() is PAUSED
+    assert conn.states == {CLIENT: DONE, SERVER: DONE}
+
+    conn.start_next_cycle()
+    conn.body_mode = FULL
+    assert conn.states == {CLIENT: IDLE, SERVER: IDLE}
+    conn.send(Request(method="GET", target="/2", headers=[("Host", "example.com")]))
+    conn.send(EndOfMessage())
+    assert conn.states == {CLIENT: DONE, SERVER: SEND_RESPONSE}
+
+    assert conn.next_event() == Response(
+        status_code=200,
+        reason=b"OK",
+        headers=[(b"content-length", b"5")],
+    )
+    assert conn.next_event() == Data(data=b"world", length=5)
+    assert conn.next_event() == EndOfMessage()
+    assert conn.next_event() is NEED_DATA
+    assert conn.states == {CLIENT: DONE, SERVER: DONE}
+
+
+def test_metadata_body_mode_can_switch_back_mid_body() -> None:
+    conn = Connection(CLIENT, body_mode=METADATA)
+    conn.send(Request(method="GET", target="/", headers=[("Host", "example.com")]))
+    conn.send(EndOfMessage())
+    conn.receive_data(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n01234")
+    assert conn.next_event() == Response(
+        status_code=200,
+        reason=b"OK",
+        headers=[(b"content-length", b"10")],
+    )
+    assert conn.next_event() == Data(data=b"", length=5)
+
+    conn.metadata_only = False
+    conn.receive_data(b"56789")
+    assert conn.next_event() == Data(data=b"56789", length=5)
+    assert conn.next_event() == EndOfMessage()
+    assert conn.states == {CLIENT: DONE, SERVER: DONE}
+
+
+def test_body_mode_validation() -> None:
+    with pytest.raises(ValueError):
+        Connection(CLIENT, body_mode="metadata")  # type: ignore
+
+    conn = Connection(CLIENT)
+    with pytest.raises(ValueError):
+        conn.body_mode = "metadata"  # type: ignore
+
+    assert Connection(CLIENT, metadata_only=True).body_mode is METADATA
+    assert Connection(CLIENT, metadata_only=False).body_mode is FULL
+    with pytest.raises(ValueError):
+        Connection(CLIENT, body_mode=METADATA, metadata_only=True)
 
 
 def test_client_talking_to_http10_server() -> None:

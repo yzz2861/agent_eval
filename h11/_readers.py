@@ -120,6 +120,8 @@ def maybe_read_from_SEND_RESPONSE_server(
 
 
 class ContentLengthReader:
+    metadata = False
+
     def __init__(self, length: int) -> None:
         self._length = length
         self._remaining = length
@@ -127,6 +129,12 @@ class ContentLengthReader:
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._remaining == 0:
             return EndOfMessage()
+        if self.metadata:
+            count = buf.maybe_discard_at_most(self._remaining)
+            if count is None:
+                return None
+            self._remaining -= count
+            return Data(data=b"", length=count)
         data = buf.maybe_extract_at_most(self._remaining)
         if data is None:
             return None
@@ -146,6 +154,8 @@ chunk_header_re = re.compile(chunk_header.encode("ascii"))
 
 
 class ChunkedReader:
+    metadata = False
+
     def __init__(self) -> None:
         self._bytes_in_chunk = 0
         # After reading a chunk, we have to throw away the trailing \r\n.
@@ -192,6 +202,19 @@ class ChunkedReader:
         else:
             chunk_start = False
         assert self._bytes_in_chunk > 0
+        if self.metadata:
+            count = buf.maybe_discard_at_most(self._bytes_in_chunk)
+            if count is None:
+                return None
+            self._bytes_in_chunk -= count
+            if self._bytes_in_chunk == 0:
+                self._bytes_to_discard = b"\r\n"
+                chunk_end = True
+            else:
+                chunk_end = False
+            return Data(
+                data=b"", length=count, chunk_start=chunk_start, chunk_end=chunk_end
+            )
         data = buf.maybe_extract_at_most(self._bytes_in_chunk)
         if data is None:
             return None
@@ -211,7 +234,14 @@ class ChunkedReader:
 
 
 class Http10Reader:
+    metadata = False
+
     def __call__(self, buf: ReceiveBuffer) -> Optional[Data]:
+        if self.metadata:
+            count = buf.maybe_discard_at_most(999999999)
+            if count is None:
+                return None
+            return Data(data=b"", length=count)
         data = buf.maybe_extract_at_most(999999999)
         if data is None:
             return None

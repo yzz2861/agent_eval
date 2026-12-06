@@ -383,6 +383,11 @@ def t_body_reader(thunk: Any, data: bytes, expected: Any, do_eof: bool = False) 
         assert _run_reader(thunk(), buf, False) == expected
 
 
+def _metadata_reader(reader: Any) -> Any:
+    reader.metadata = True
+    return reader
+
+
 def test_ContentLengthReader() -> None:
     t_body_reader(lambda: ContentLengthReader(0), b"", [EndOfMessage()])
 
@@ -390,6 +395,14 @@ def test_ContentLengthReader() -> None:
         lambda: ContentLengthReader(10),
         b"0123456789",
         [Data(data=b"0123456789"), EndOfMessage()],
+    )
+
+
+def test_ContentLengthReader_metadata() -> None:
+    t_body_reader(
+        lambda: _metadata_reader(ContentLengthReader(10)),
+        b"0123456789",
+        [Data(data=b"", length=10), EndOfMessage()],
     )
 
 
@@ -471,6 +484,39 @@ def test_ChunkedReader() -> None:
     # Confirm we check both bytes individually
     t_body_reader(ChunkedReader, b"3\r\nxxx\r_1a\r\n", [LocalProtocolError])
     t_body_reader(ChunkedReader, b"3\r\nxxx_\n1a\r\n", [LocalProtocolError])
+
+
+def test_ChunkedReader_metadata() -> None:
+    t_body_reader(
+        lambda: _metadata_reader(ChunkedReader()),
+        b"5\r\n01234\r\n"
+        + b"10\r\n0123456789abcdef\r\n"
+        + b"0\r\nSome: header\r\n\r\n",
+        [
+            Data(data=b"", length=21),
+            EndOfMessage(headers=[("Some", "header")]),
+        ],
+    )
+
+    t_body_reader(
+        lambda: _metadata_reader(ChunkedReader()), b"0\r\n\r\n", [EndOfMessage()]
+    )
+
+
+def test_Http10Reader_metadata() -> None:
+    t_body_reader(
+        lambda: _metadata_reader(Http10Reader()),
+        b"asdf",
+        [Data(data=b"", length=4)],
+        do_eof=False,
+    )
+
+    t_body_reader(
+        lambda: _metadata_reader(Http10Reader()),
+        b"asdf",
+        [Data(data=b"", length=4), EndOfMessage()],
+        do_eof=True,
+    )
 
 
 def test_ContentLengthWriter() -> None:

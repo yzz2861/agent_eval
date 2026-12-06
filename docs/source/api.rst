@@ -413,6 +413,8 @@ The Connection object
    .. autoattribute:: states
    .. autoattribute:: our_state
    .. autoattribute:: their_state
+   .. autoattribute:: body_mode
+   .. autoattribute:: metadata_only
 
    .. attribute:: their_http_version
 
@@ -837,6 +839,46 @@ deliver events as they arrive. Something like:
 And your code that uses this will have to remember to check for
 :attr:`~Connection.they_are_waiting_for_100_continue` at the
 appropriate time.
+
+
+.. _metadata-body-mode:
+
+Metadata-only body consumption
+------------------------------
+
+Some applications only need the structure of an incoming message: for
+example, a local bandwidth meter may only care about how many body bytes
+were transferred and about trailing headers, without retaining the body
+content itself. h11 exposes this through :attr:`Connection.body_mode`.
+
+.. data:: FULL
+          METADATA
+
+   The two values accepted by :attr:`Connection.body_mode`.
+
+The default mode is :data:`FULL`, which returns the actual body bytes in
+:class:`Data` events. Setting ``conn.body_mode = h11.METADATA`` switches
+the connection to metadata-only consumption. In this mode h11 still emits
+:class:`Data` events so that callers observe the same event sequence and
+chunk boundaries, but it discards the payload without materializing a
+copy. Each event has ``data == b""`` and records the number of consumed
+body bytes in :attr:`Data.length`. :class:`EndOfMessage` is unchanged and
+still carries any chunked trailers.
+
+The mode can be changed at any time, including part way through a body:
+
+.. code-block:: python
+
+   conn = h11.Connection(h11.CLIENT, body_mode=h11.METADATA)
+   # ... consume one response without retaining its body ...
+   conn.start_next_cycle()
+   conn.body_mode = h11.FULL
+   # ... the next response is returned with its body bytes ...
+
+Bytes already discarded in metadata mode cannot be recovered. Switching
+back to :data:`FULL` only affects body bytes that are read afterwards.
+The boolean :attr:`Connection.metadata_only` property is a convenience
+view of the same setting.
 
 
 .. _closing:

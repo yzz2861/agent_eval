@@ -45,7 +45,7 @@ from ._util import (  # Import the internal things we need
 from ._writers import WRITERS, WritersType
 
 # Everything in __all__ gets re-exported as part of the h11 public API.
-__all__ = ["Connection", "NEED_DATA", "PAUSED"]
+__all__ = ["Connection", "NEED_DATA", "PAUSED", "FULL", "METADATA"]
 
 
 class NEED_DATA(Sentinel, metaclass=Sentinel):
@@ -53,6 +53,18 @@ class NEED_DATA(Sentinel, metaclass=Sentinel):
 
 
 class PAUSED(Sentinel, metaclass=Sentinel):
+    pass
+
+
+class FULL(Sentinel, metaclass=Sentinel):
+    """Body-reading mode that returns the message body bytes in Data events."""
+
+    pass
+
+
+class METADATA(Sentinel, metaclass=Sentinel):
+    """Body-reading mode that discards body bytes but records their length."""
+
     pass
 
 
@@ -162,13 +174,31 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        body_mode:
+            Initial value for :attr:`body_mode`, either :data:`FULL` (the
+            default) or :data:`METADATA`.
+
+        metadata_only (bool):
+            Keyword-only convenience alias for ``body_mode=METADATA`` (or
+            ``FULL`` when false). May not be combined with a non-default
+            *body_mode*.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        body_mode: Type[Sentinel] = FULL,
+        *,
+        metadata_only: Optional[bool] = None,
     ) -> None:
+        if metadata_only is not None:
+            if body_mode is not FULL:
+                raise ValueError("pass only one of body_mode and metadata_only")
+            body_mode = METADATA if metadata_only else FULL
+        if body_mode not in (FULL, METADATA):
+            raise ValueError(f"expected FULL or METADATA, not {body_mode!r}")
         self._max_incomplete_event_size = max_incomplete_event_size
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
@@ -180,11 +210,13 @@ class Connection:
         else:
             self.their_role = CLIENT
         self._cstate = ConnectionState()
+        self._body_mode = body_mode
 
         # Callables for converting data->events or vice-versa given the
         # current state
         self._writer = self._get_io_object(self.our_role, None, WRITERS)
         self._reader = self._get_io_object(self.their_role, None, READERS)
+        self._sync_reader_body_mode()
 
         # Holds any unprocessed received data
         self._receive_buffer = ReceiveBuffer()
@@ -231,6 +263,48 @@ class Connection:
     @property
     def they_are_waiting_for_100_continue(self) -> bool:
         return self.their_role is CLIENT and self.client_is_waiting_for_100_continue
+
+    @property
+    def body_mode(self) -> Type[Sentinel]:
+        """How incoming message bodies are exposed by :meth:`next_event`.
+
+        :data:`FULL` (the default) returns the actual body bytes in each
+        :class:`Data` event. :data:`METADATA` consumes and discards body
+        bytes without retaining them, returning :class:`Data` events whose
+        ``data`` is empty and whose ``length`` is the number of bytes
+        consumed. Chunk boundaries and trailing headers are preserved in
+        both modes.
+
+        This can be changed at any time. Switching back to :data:`FULL`
+        affects body bytes read after the switch; bytes already discarded
+        in metadata mode cannot be recovered.
+        """
+        return self._body_mode
+
+    @body_mode.setter
+    def body_mode(self, mode: Type[Sentinel]) -> None:
+        if mode not in (FULL, METADATA):
+            raise ValueError(f"expected FULL or METADATA, not {mode!r}")
+        self._body_mode = mode
+        self._sync_reader_body_mode()
+
+    @property
+    def metadata_only(self) -> bool:
+        """Boolean convenience view of :attr:`body_mode`."""
+        return self._body_mode is METADATA
+
+    @metadata_only.setter
+    def metadata_only(self, enabled: bool) -> None:
+        self.body_mode = METADATA if enabled else FULL
+
+    def set_body_mode(self, mode: Type[Sentinel]) -> None:
+        """Set :attr:`body_mode`; provided as an explicit method form."""
+
+        self.body_mode = mode
+
+    def _sync_reader_body_mode(self) -> None:
+        if self._reader is not None and hasattr(self._reader, "metadata"):
+            setattr(self._reader, "metadata", self._body_mode is METADATA)
 
     def start_next_cycle(self) -> None:
         """Attempt to reset our connection state for a new request/response
@@ -349,6 +423,7 @@ class Connection:
             self._writer = self._get_io_object(self.our_role, event, WRITERS)
         if self.their_state != old_states[self.their_role]:
             self._reader = self._get_io_object(self.their_role, event, READERS)
+            self._sync_reader_body_mode()
 
     @property
     def trailing_data(self) -> Tuple[bytes, bool]:
@@ -420,6 +495,7 @@ class Connection:
         if state is MIGHT_SWITCH_PROTOCOL or state is SWITCHED_PROTOCOL:
             return PAUSED
         assert self._reader is not None
+        self._sync_reader_body_mode()
         event = self._reader(self._receive_buffer)
         if event is None:
             if not self._receive_buffer and self._receive_buffer_closed:

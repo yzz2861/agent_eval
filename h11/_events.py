@@ -8,7 +8,7 @@
 import re
 from abc import ABC
 from dataclasses import dataclass
-from typing import List, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 from ._abnf import method, request_target
 from ._headers import Headers, normalize_and_validate
@@ -288,20 +288,34 @@ class Data(Event):
        shouldn't use this attribute at all; see
        :ref:`chunk-delimiters-are-bad` for details.
 
+    .. attribute:: length
+
+       The number of message-body bytes represented by this event. In
+       the default full-read mode this is always ``len(data)``. When a
+       :class:`Connection` is in :data:`METADATA` body mode, ``data``
+       is empty and this attribute carries the number of bytes that were
+       consumed and discarded.
+
     """
 
-    __slots__ = ("data", "chunk_start", "chunk_end")
+    __slots__ = ("data", "chunk_start", "chunk_end", "length")
 
     data: bytes
     chunk_start: bool
     chunk_end: bool
+    length: int
 
     def __init__(
-        self, data: bytes, chunk_start: bool = False, chunk_end: bool = False
+        self,
+        data: bytes,
+        chunk_start: bool = False,
+        chunk_end: bool = False,
+        length: Optional[int] = None,
     ) -> None:
         object.__setattr__(self, "data", data)
         object.__setattr__(self, "chunk_start", chunk_start)
         object.__setattr__(self, "chunk_end", chunk_end)
+        object.__setattr__(self, "length", len(data) if length is None else length)
 
     # This is an unhashable type.
     __hash__ = None  # type: ignore

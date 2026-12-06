@@ -84,6 +84,22 @@ class ReceiveBuffer:
 
         return self._extract(count)
 
+    def maybe_discard_at_most(self, count: int) -> Optional[int]:
+        """
+        Discard up to *count* bytes from the front of the buffer without
+        materializing a copy of them.
+
+        Returns the number of bytes discarded, or ``None`` if the buffer is
+        empty.
+        """
+        n = min(count, len(self._data))
+        if n == 0:
+            return None
+        del self._data[:n]
+        self._next_line_search = 0
+        self._multiple_lines_search = 0
+        return n
+
     def maybe_extract_next_line(self) -> Optional[bytearray]:
         """
         Extract the first line, if it is completed in the buffer.
