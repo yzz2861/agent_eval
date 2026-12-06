@@ -258,6 +258,57 @@ available filters and tests. This is useful to see what's available to
 use in the template without setting up a debugger.
 
 
+.. _batching-extension:
+
+Batch Extension
+---------------
+
+**Import name:** ``jinja2.BatchExtension``
+
+When a loop or an included template performs many lookups of the same
+kind (for example fetching a note by record number), calling the backend
+once per item serializes the render into many small requests. The
+``{% batch %}`` block declares one lookup callable and an accessor name,
+then merges every accessor call inside the block into a single request
+while preserving the rendered order:
+
+.. code-block:: html+jinja
+
+    {% batch fetch_notes as note %}
+    {% for clause in clauses %}
+      <p>{{ clause.id }}: {{ note(clause.note_id) }}</p>
+    {% endfor %}
+    {% endbatch %}
+
+``fetch_notes`` receives the iterable of distinct keys that were actually
+requested and must return a mapping of key to value. The example above
+calls it once with the unique ``note_id`` values instead of once per
+clause. The same key requested more than once is fetched only once.
+
+The block is rendered in two passes. A first, output-less pass records
+every key requested by a branch that is actually entered; keys from
+branches that are not entered are never requested. The collected keys are
+then fetched in one call and the block is rendered a second time serving
+each accessor call from the result, so output order is unchanged. The
+lookup callable may be a regular function or a coroutine/awaitable-returning
+function when rendering with an async environment. Includes executed
+inside the block share the same batch, and nested batch blocks remain
+independent batches.
+
+If the lookup callable raises, the exception is stored and re-raised from
+the accessor expression that requested the failing data during the second
+pass, so the template traceback still points at the triggering line. A
+missing key raises ``KeyError`` from that same accessor. Cancelling an
+async render cancels the in-flight batch request and no further request is
+started.
+
+Because the collection pass does not yet have the values available, using
+an accessor result directly in a way that needs its value during that
+pass (such as ``{% if note(x) %}``) raises a
+:class:`~jinja2.exceptions.TemplateRuntimeError`. Use the accessor for
+output, or make the decision from data you already have before the block.
+
+
 .. _writing-extensions:
 
 Writing Extensions

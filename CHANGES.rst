@@ -13,6 +13,9 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add the ``BatchExtension`` and its ``{% batch %}`` block, which merges
+    repeated lookup calls inside a loop or include into a single batched
+    request while preserving output order.
 
 
 Version 3.1.6
