@@ -1,0 +1,3 @@
+Added :class:`~aiohttp.web.FileSource`, a ref-counted, explicitly
+borrowable file source for serving concurrent ranges from an already-open
+temporary file with :class:`~aiohttp.web.FileResponse`.

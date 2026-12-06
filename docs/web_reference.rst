@@ -979,7 +979,8 @@ and :ref:`aiohttp-web-signals` handlers::
       :attr:`~aiohttp.StreamResponse.body`, represented as :class:`str`.
 
 
-.. class:: FileResponse(*, path, chunk_size=256*1024, status=200, reason=None, headers=None, text_charset=None)
+.. class:: FileResponse(*, path=None, chunk_size=256*1024, status=200, reason=None, \
+                        headers=None, text_charset=None, source=None, fileobj=None)
    :canonical: aiohttp.web_fileresponse.FileResponse
 
    The response class used to send files, inherited from :class:`StreamResponse`.
@@ -989,6 +990,15 @@ and :ref:`aiohttp-web-signals` handlers::
    The actual :attr:`body` sending happens in overridden :meth:`~StreamResponse.prepare`.
 
    :param path: Path to file. Accepts both :class:`str` and :class:`pathlib.Path`.
+                Alternatively, an already-open file object or a
+                :class:`FileSource` may be passed as the first argument.
+
+   :param source: A :class:`FileSource` to borrow from. The response does not
+                  close a source supplied by the caller; the source owner must
+                  close it after the last response finishes.
+
+   :param fileobj: An already-open binary file object. The response owns and
+                   closes it after the last reader releases its borrow.
    :param int chunk_size: Chunk size in bytes which will be passed into
                           :meth:`io.RawIOBase.read` in the event that the
                           ``sendfile`` system call is not supported.
@@ -1016,6 +1026,49 @@ and :ref:`aiohttp-web-signals` handlers::
                             charset is added.
 
                             .. versionadded:: 3.15
+
+
+.. class:: FileSource(fileobj, *, size=None, mtime_ns=None, close=True)
+   :canonical: aiohttp.web_fileresponse.FileSource
+
+   A ref-counted source for serving the same open file from multiple
+   :class:`FileResponse` objects, including concurrently. Every call to
+   :meth:`borrow` returns a context-managed reader with an independent file
+   descriptor where the platform supports descriptor duplication.
+
+   The source keeps *fileobj* open until the owner and all borrowed readers
+   have released it. Call :meth:`close` (or use the source as a context
+   manager) to release the owner reference. :attr:`closed` and
+   :attr:`close_count` expose the resulting lifecycle state.
+
+   :param fileobj: Open binary file object to serve.
+   :param int size: File size in bytes. Detected from ``fstat()`` or the file
+                    object when omitted.
+   :param int mtime_ns: Modification time in nanoseconds used for ETags.
+                         Detected from ``fstat()`` when omitted.
+   :param bool close: Close *fileobj* when the last reader leaves (``True`` by
+                      default).
+
+   .. method:: borrow
+
+      Return a context-managed reader with its own position. Closing the
+      reader releases its reference to the source.
+
+      :param int offset: Initial byte offset for the reader.
+      :param int count: Maximum number of bytes to read. Readers are not
+                        limited when this is omitted.
+
+      .. versionadded:: 4.0
+
+   .. attribute:: closed
+
+      ``True`` once all references have been released.
+
+   .. attribute:: reader_count
+
+      Number of currently borrowed readers.
+
+   .. versionadded:: 4.0
 
 
 .. class:: WebSocketResponse(*, timeout=10.0, receive_timeout=None, \
