@@ -28,6 +28,12 @@ from .recipes import (
     memoize_stampede,
     throttle,
 )
+from .snapshot import (
+    ShardRow,
+    ShardSnapshot,
+    ShardSnapshotManager,
+    WindowSegment,
+)
 
 __all__ = [
     'Averager',
@@ -47,6 +53,10 @@ __all__ = [
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',
+    'ShardRow',
+    'ShardSnapshot',
+    'ShardSnapshotManager',
+    'WindowSegment',
     'barrier',
     'memoize_stampede',
     'throttle',

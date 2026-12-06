@@ -11,6 +11,7 @@ import time
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
 from .persistent import Deque, Index
+from .snapshot import ShardSnapshotManager
 
 
 class FanoutCache:
@@ -54,6 +55,7 @@ class FanoutCache:
         self._caches = {}
         self._deques = {}
         self._indexes = {}
+        self._snapshot_manager = ShardSnapshotManager(self)
 
     @property
     def directory(self):
@@ -503,6 +505,110 @@ class FanoutCache:
         total_hits = sum(hits for hits, _ in results)
         total_misses = sum(misses for _, misses in results)
         return total_hits, total_misses
+
+    def shard_stats(self):
+        """Return raw per-shard counter mappings from Settings tables.
+
+        The existing stats method sums hits and misses across shards.
+        This method instead returns one mapping per shard containing the
+        persistent hits, misses, writes, evictions and expirations counters
+        plus the count and size gauges. The read only issues SELECT
+        statements and is side-effect free.
+
+        For controlled sampling windows with start/reset/stop boundaries
+        and window deltas, use start_shard_snapshot and
+        read_shard_snapshot.
+
+        :return: list of per-shard metric dictionaries in shard order
+
+        """
+        return [shard.counters() for shard in self._shards]
+
+    @property
+    def shard_snapshots(self):
+        """Return the ShardSnapshotManager for this fanout cache.
+
+        The manager owns the start/stop/reset lifecycle and the frozen
+        snapshots for shard-scoped sampling windows.
+
+        """
+        return self._snapshot_manager
+
+    def start_shard_snapshot(self, enable_statistics=True):
+        """Start a controllable per-shard statistics sampling window.
+
+        Records a baseline of every shard's persistent counters (hits,
+        misses, writes, evictions, expirations) and enables hits/misses
+        collection on all shards.  The returned snapshot is the zero-delta
+        baseline marking sampling start.
+
+        The counters live in each shard's SQLite Settings table, so worker
+        processes sharing this cache directory contribute to the same
+        per-shard counts.
+
+        :param bool enable_statistics: enable hits/misses counting
+            (default True)
+        :return: the initial active ShardSnapshot
+        :raises RuntimeError: if a window is already active
+
+        """
+        return self._snapshot_manager.start(
+            enable_statistics=enable_statistics
+        )
+
+    def read_shard_snapshot(self):
+        """Read the current per-shard snapshot without side effects.
+
+        The read only SELECTs the shard Settings counters.  It does not
+        enable or disable statistics, reset counters, update access
+        metadata or trigger eviction, so ordinary cache access semantics
+        are preserved.  After stop_shard_snapshot the frozen final
+        snapshot is returned with stale=True; before any start an idle
+        raw-counter view is returned.
+
+        :return: the current active, frozen-stale or idle ShardSnapshot
+
+        """
+        return self._snapshot_manager.read()
+
+    def reset_shard_snapshot(self):
+        """Zero all per-shard counters and begin a fresh window segment.
+
+        The segment since start (or the previous reset) is closed with its
+        final per-shard deltas and retained in the snapshot.  Counters are
+        then reset to zero and a new zero-baseline segment starts, giving
+        an explicit zeroing boundary in the count table.
+
+        :return: the active snapshot for the new zeroed segment
+        :raises RuntimeError: if no window is active
+
+        """
+        return self._snapshot_manager.reset()
+
+    def stop_shard_snapshot(self, disable_statistics=True):
+        """Stop sampling and freeze the final per-shard snapshot.
+
+        Closes the open segment with its final deltas and, by default,
+        switches hits/misses collection off on every shard so normal reads
+        resume the fast path.  Later read_shard_snapshot calls return the
+        same frozen record flagged stale.
+
+        :param bool disable_statistics: turn off hits/misses counting
+        :return: the frozen final ShardSnapshot
+        :raises RuntimeError: if no window is active
+
+        """
+        return self._snapshot_manager.stop(
+            disable_statistics=disable_statistics
+        )
+
+    # Short aliases for the control verbs.
+    start_snapshot = start_shard_snapshot
+    read_snapshot = read_shard_snapshot
+    reset_snapshot = reset_shard_snapshot
+    stop_snapshot = stop_shard_snapshot
+    snapshot = read_shard_snapshot
+    shard_snapshot = read_shard_snapshot
 
     def volume(self):
         """Return estimated total size of cache on disk.

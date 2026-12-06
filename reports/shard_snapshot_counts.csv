@@ -1,0 +1,81 @@
+segment,window,boundary,shard,metric,expected_hand_calc,measured_snapshot,match
+0,窗口① 采样开始,start -> reset (归零),0,hits,7,7,yes
+0,窗口① 采样开始,start -> reset (归零),1,hits,7,7,yes
+0,窗口① 采样开始,start -> reset (归零),2,hits,14,14,yes
+0,窗口① 采样开始,start -> reset (归零),3,hits,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),0,misses,1,1,yes
+0,窗口① 采样开始,start -> reset (归零),1,misses,1,1,yes
+0,窗口① 采样开始,start -> reset (归零),2,misses,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),3,misses,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),0,writes,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),1,writes,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),2,writes,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),3,writes,10,10,yes
+0,窗口① 采样开始,start -> reset (归零),0,evictions,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),1,evictions,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),2,evictions,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),3,evictions,6,6,yes
+0,窗口① 采样开始,start -> reset (归零),0,expirations,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),1,expirations,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),2,expirations,0,0,yes
+0,窗口① 采样开始,start -> reset (归零),3,expirations,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),0,hits,3,3,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),1,hits,3,3,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),2,hits,6,6,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),3,hits,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),0,misses,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),1,misses,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),2,misses,1,1,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),3,misses,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),0,writes,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),1,writes,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),2,writes,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),3,writes,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),0,evictions,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),1,evictions,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),2,evictions,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),3,evictions,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),0,expirations,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),1,expirations,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),2,expirations,0,0,yes
+1,窗口② 归零后,reset (归零) -> stop (停止/陈旧),3,expirations,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,0,hits,3,3,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,1,hits,3,3,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,2,hits,6,6,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,3,hits,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,0,misses,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,1,misses,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,2,misses,1,1,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,3,misses,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,0,writes,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,1,writes,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,2,writes,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,3,writes,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,0,evictions,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,1,evictions,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,2,evictions,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,3,evictions,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,0,expirations,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,1,expirations,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,2,expirations,0,0,yes
+post-reset,zero-boundary,db-raw-after-stop-vs-segment1,3,expirations,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,0,hits,10,10,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,1,hits,10,10,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,2,hits,20,20,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,3,hits,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,0,misses,1,1,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,1,misses,1,1,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,2,misses,1,1,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,3,misses,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,0,writes,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,1,writes,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,2,writes,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,3,writes,10,10,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,0,evictions,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,1,evictions,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,2,evictions,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,3,evictions,6,6,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,0,expirations,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,1,expirations,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,2,expirations,0,0,yes
+session-total,seg0-plus-seg1,hand-ledger-vs-snapshot-sum,3,expirations,0,0,yes

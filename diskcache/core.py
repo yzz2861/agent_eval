@@ -65,6 +65,9 @@ METADATA = {
     'size': 0,
     'hits': 0,
     'misses': 0,
+    'writes': 0,
+    'evictions': 0,
+    'expirations': 0,
 }
 
 EVICTION_POLICY = {
@@ -800,6 +803,11 @@ class Cache:
                 (db_key, raw),
             ).fetchall()
 
+            sql(
+                'UPDATE Settings SET value = value + 1'
+                ' WHERE key = "writes"'
+            )
+
             if rows:
                 ((rowid, old_filename),) = rows
                 cleanup(old_filename)
@@ -897,6 +905,12 @@ class Cache:
             )
             sql(delete_expired, (now, cull_limit))
 
+            sql(
+                'UPDATE Settings SET value = value + ?'
+                ' WHERE key = "expirations"',
+                (len(rows),),
+            )
+
             for (filename,) in rows:
                 cleanup(filename)
 
@@ -920,6 +934,12 @@ class Cache:
                 select_policy.format(fields='rowid', now=now)
             )
             sql(delete, (cull_limit,))
+
+            sql(
+                'UPDATE Settings SET value = value + ?'
+                ' WHERE key = "evictions"',
+                (len(rows),),
+            )
 
             for (filename,) in rows:
                 cleanup(filename)
@@ -2146,6 +2166,12 @@ class Cache:
                     )
                     sql(delete, (10,))
 
+                    sql(
+                        'UPDATE Settings SET value = value + ?'
+                        ' WHERE key = "evictions"',
+                        (len(rows),),
+                    )
+
                     for (filename,) in rows:
                         cleanup(filename)
         except Timeout:
@@ -2326,6 +2352,23 @@ class Cache:
         self.reset('statistics', enable)
 
         return result
+
+    def counters(self):
+        """Return persistent counters and gauges from Settings table.
+
+        The mapping contains metadata metrics maintained for each shard:
+        hits, misses, writes, evictions and expirations counters plus the
+        current count and size gauges.
+
+        This is a plain read: it only runs SELECT statements and does not
+        enable statistics, reset any counter, update access metadata, or
+        trigger culling. It is safe to call while snapshot reads happen
+        without changing normal cache semantics.
+
+        :return: mapping of metric name to integer value
+
+        """
+        return {key: self.reset(key) for key in METADATA}
 
     def volume(self):
         """Return estimated total size of cache on disk.
