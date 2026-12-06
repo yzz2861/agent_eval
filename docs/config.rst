@@ -111,6 +111,15 @@ The following configuration values are used internally by Flask:
 
     Default: ``None``
 
+.. py:data:: TRACE_ERROR_HANDLERS
+
+    Log each error handler selection at debug level. The log includes the
+    exception being handled, the blueprint and application rules considered,
+    and the handler that was selected. If a handler raises, a warning is logged
+    before the next selection is made.
+
+    Default: ``False``
+
 .. py:data:: SECRET_KEY
 
     A secret key that will be used for securely signing the session cookie

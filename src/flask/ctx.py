@@ -18,6 +18,7 @@ if t.TYPE_CHECKING:
     import typing_extensions as te
     from _typeshed.wsgi import WSGIEnvironment
 
+    from .app import _ErrorHandlerSelection
     from .app import Flask
     from .sessions import SessionMixin
     from .wrappers import Request
@@ -321,6 +322,7 @@ class AppContext:
         self._session: SessionMixin | None = session
         self._flashes: list[tuple[str, str]] | None = None
         self._after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
+        self._error_handler_selections: list[_ErrorHandlerSelection] = []
 
         try:
             self.url_adapter = app.create_url_adapter(self._request)

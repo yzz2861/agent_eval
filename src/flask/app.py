@@ -6,6 +6,8 @@ import os
 import sys
 import typing as t
 import weakref
+from dataclasses import dataclass
+from dataclasses import field
 from datetime import timedelta
 from functools import update_wrapper
 from inspect import iscoroutinefunction
@@ -67,6 +69,33 @@ T_teardown = t.TypeVar("T_teardown", bound=ft.TeardownCallable)
 T_template_filter = t.TypeVar("T_template_filter", bound=ft.TemplateFilterCallable)
 T_template_global = t.TypeVar("T_template_global", bound=ft.TemplateGlobalCallable)
 T_template_test = t.TypeVar("T_template_test", bound=ft.TemplateTestCallable)
+
+
+@dataclass
+class _ErrorHandlerCandidate:
+    """A registered rule considered during error handler selection."""
+
+    blueprint: ft.AppOrBlueprintKey
+    code: int | None
+    exception_class: type[Exception]
+    handler: ft.ErrorHandlerCallable
+
+
+@dataclass
+class _ErrorHandlerSelection:
+    """The rules and result for one error handler selection attempt."""
+
+    exception: Exception
+    candidates: list[_ErrorHandlerCandidate] = field(default_factory=list)
+    handler: ft.ErrorHandlerCallable | None = None
+    handler_raised: Exception | None = None
+
+    @property
+    def handler_name(self) -> str:
+        if self.handler is None:
+            return "none"
+
+        return getattr(self.handler, "__qualname__", repr(self.handler))
 
 
 def _make_timedelta(value: timedelta | int | None) -> timedelta | None:
@@ -227,6 +256,7 @@ class Flask(App):
         "SEND_FILE_MAX_AGE_DEFAULT": None,
         "TRAP_BAD_REQUEST_ERRORS": None,
         "TRAP_HTTP_EXCEPTIONS": False,
+        "TRACE_ERROR_HANDLERS": False,
         "EXPLAIN_TEMPLATE_LOADING": False,
         "PREFERRED_URL_SCHEME": "http",
         "TEMPLATES_AUTO_RELOAD": None,
@@ -872,10 +902,20 @@ class Flask(App):
         if isinstance(e, RoutingException):
             return e
 
-        handler = self._find_error_handler(e, ctx.request.blueprints)
+        if not self._trace_error_handlers():
+            handler = self._find_error_handler(e, ctx.request.blueprints)
+
+            if handler is None:
+                return e
+
+            return self.ensure_sync(handler)(e)
+
+        selection = self._find_error_handler_selection(ctx, e)
+        handler = selection.handler
+
         if handler is None:
             return e
-        return self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        return self._call_error_handler(ctx, e, handler, selection)
 
     def handle_user_exception(
         self, ctx: AppContext, e: Exception
@@ -906,14 +946,28 @@ class Flask(App):
         if isinstance(e, HTTPException) and not self.trap_http_exception(e):
             return self.handle_http_exception(ctx, e)
 
-        handler = self._find_error_handler(e, ctx.request.blueprints)
+        if not self._trace_error_handlers():
+            handler = self._find_error_handler(e, ctx.request.blueprints)
+
+            if handler is None:
+                raise
+
+            return self.ensure_sync(handler)(e)
+
+        selection = self._find_error_handler_selection(ctx, e)
+        handler = selection.handler
 
         if handler is None:
             raise
 
-        return self.ensure_sync(handler)(e)  # type: ignore[no-any-return]
+        return self._call_error_handler(ctx, e, handler, selection)
 
-    def handle_exception(self, ctx: AppContext, e: Exception) -> Response:
+    def handle_exception(
+        self,
+        ctx: AppContext,
+        e: Exception,
+        from_error_handler: bool = False,
+    ) -> Response:
         """Handle an exception that did not have an error handler
         associated with it, or that was raised from an error handler.
         This always causes a 500 ``InternalServerError``.
@@ -929,6 +983,9 @@ class Flask(App):
         ``500``, it will be used. For consistency, the handler will
         always receive the ``InternalServerError``. The original
         unhandled exception is available as ``e.original_exception``.
+
+        When ``TRACE_ERROR_HANDLERS`` is enabled, an exception raised by
+        that handler is wrapped and submitted for one more selection.
 
         .. versionchanged:: 3.2
             Takes ``ctx: AppContext`` as the first parameter. The old signature
@@ -946,7 +1003,10 @@ class Flask(App):
         .. versionadded:: 0.3
         """
         exc_info = sys.exc_info()
-        got_request_exception.send(self, _async_wrapper=self.ensure_sync, exception=e)
+        if not from_error_handler:
+            got_request_exception.send(
+                self, _async_wrapper=self.ensure_sync, exception=e
+            )
         propagate = self.config["PROPAGATE_EXCEPTIONS"]
 
         if propagate is None:
@@ -960,15 +1020,118 @@ class Flask(App):
 
             raise e
 
-        self.log_exception(ctx, exc_info)
+        if not from_error_handler:
+            self.log_exception(ctx, exc_info)
         server_error: InternalServerError | ft.ResponseReturnValue
         server_error = InternalServerError(original_exception=e)
-        handler = self._find_error_handler(server_error, ctx.request.blueprints)
+
+        if not self._trace_error_handlers():
+            handler = self._find_error_handler(server_error, ctx.request.blueprints)
+
+            if handler is not None:
+                server_error = self.ensure_sync(handler)(server_error)
+
+            return self.finalize_request(ctx, server_error, from_error_handler=True)
+
+        selection = self._find_error_handler_selection(ctx, server_error)
+        handler = selection.handler
 
         if handler is not None:
-            server_error = self.ensure_sync(handler)(server_error)
+            try:
+                server_error = self._call_error_handler(
+                    ctx, server_error, handler, selection
+                )
+            except Exception as handler_error:
+                if from_error_handler or not self._trace_error_handlers():
+                    raise
+
+                return self.handle_exception(ctx, handler_error, True)
 
         return self.finalize_request(ctx, server_error, from_error_handler=True)
+
+    def _trace_error_handlers(self) -> bool:
+        return self.config["TRACE_ERROR_HANDLERS"]
+
+    def _find_error_handler_selection(
+        self, ctx: AppContext, e: Exception
+    ) -> _ErrorHandlerSelection:
+        selection = _ErrorHandlerSelection(exception=e)
+        ctx._error_handler_selections.append(selection)
+
+        for name, code, exception_class, handler in self._iter_error_handler_candidates(
+            e, ctx.request.blueprints
+        ):
+            candidate = _ErrorHandlerCandidate(
+                blueprint=name,
+                code=code,
+                exception_class=exception_class,
+                handler=handler,
+            )
+
+            selection.candidates.append(candidate)
+
+            if selection.handler is None:
+                selection.handler = handler
+
+        self._log_error_handler_selection(ctx, selection)
+
+        return selection
+
+    def _log_error_handler_selection(
+        self, ctx: AppContext, selection: _ErrorHandlerSelection
+    ) -> None:
+        candidate_names = [
+            self._format_error_handler_candidate(candidate)
+            for candidate in selection.candidates
+        ]
+        self.logger.debug(
+            "Error handler selection on %s [%s] for %s: candidates=%s selected=%s",
+            ctx.request.path,
+            ctx.request.method,
+            type(selection.exception).__name__,
+            candidate_names,
+            selection.handler_name,
+        )
+
+    @staticmethod
+    def _format_error_handler_candidate(candidate: _ErrorHandlerCandidate) -> str:
+        scope = (
+            f"blueprint {candidate.blueprint!r}"
+            if candidate.blueprint is not None
+            else "application"
+        )
+        code = f" code={candidate.code}" if candidate.code is not None else ""
+        handler_name = getattr(
+            candidate.handler, "__qualname__", repr(candidate.handler)
+        )
+        return (
+            f"{scope}{code} class={candidate.exception_class.__name__}"
+            f" handler={handler_name}"
+        )
+
+    def _call_error_handler(
+        self,
+        ctx: AppContext,
+        e: Exception,
+        handler: ft.ErrorHandlerCallable,
+        selection: _ErrorHandlerSelection | None = None,
+    ) -> ft.ResponseReturnValue:
+        try:
+            return self.ensure_sync(handler)(e)
+        except Exception as handler_error:
+            if selection is not None and self._trace_error_handlers():
+                selection.handler_raised = handler_error
+                self.logger.warning(
+                    "Error handler %s raised %s while handling %s on %s [%s];"
+                    " selecting another handler",
+                    selection.handler_name,
+                    type(handler_error).__name__,
+                    type(e).__name__,
+                    ctx.request.path,
+                    ctx.request.method,
+                )
+
+            raise
 
     def log_exception(
         self,

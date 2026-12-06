@@ -254,6 +254,15 @@ exceptions in addition to explicit 500 errors. In debug mode, a handler
 for "500 Internal Server Error" will not be used. Instead, the
 interactive debugger will be shown.
 
+Error Handler Tracing
+`````````````````````
+
+Set ``TRACE_ERROR_HANDLERS`` to log how Flask selects an error handler. Each
+debug message shows the exception, every blueprint and application rule
+considered, and the selected handler. If the selected handler raises, Flask
+logs a warning and then performs the next selection. The logger must be set to
+the debug level to see these messages.
+
 
 Custom Error Pages
 ------------------

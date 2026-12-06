@@ -874,12 +874,27 @@ class App(Scaffold):
         blueprint handler for an exception class, app handler for an exception
         class, or ``None`` if a suitable handler is not found.
         """
+        for _, _, _, handler in self._iter_error_handler_candidates(e, blueprints):
+            return handler
+
+        return None
+
+    def _iter_error_handler_candidates(
+        self, e: Exception, blueprints: list[str]
+    ) -> cabc.Iterator[
+        tuple[
+            ft.AppOrBlueprintKey,
+            int | None,
+            type[Exception],
+            ft.ErrorHandlerCallable,
+        ]
+    ]:
         exc_class, code = self._get_exc_class_and_code(type(e))
         names = (*blueprints, None)
 
         for c in (code, None) if code is not None else (None,):
             for name in names:
-                handler_map = self.error_handler_spec[name][c]
+                handler_map = self.error_handler_spec.get(name, {}).get(c, {})
 
                 if not handler_map:
                     continue
@@ -888,8 +903,7 @@ class App(Scaffold):
                     handler = handler_map.get(cls)
 
                     if handler is not None:
-                        return handler
-        return None
+                        yield name, c, cls, handler
 
     def trap_http_exception(self, e: Exception) -> bool:
         """Checks if an HTTP exception should be trapped or not.  By default
