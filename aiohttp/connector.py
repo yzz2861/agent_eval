@@ -7,9 +7,10 @@ import traceback
 import warnings
 from asyncio.base_events import BaseEventLoop
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from http import HTTPStatus
+from ipaddress import ip_address
 from itertools import chain, cycle, islice
 from time import monotonic
 from types import TracebackType
@@ -755,13 +756,24 @@ class BaseConnector:
             return None
 
         t1 = monotonic()
-        while conns:
+        # Connections to endpoint addresses that are no longer current are
+        # kept in the pool instead of being closed.  They are simply not
+        # handed out while the address is absent, which lets an in-flight
+        # response finish and lets DNS reverting to the old address make the
+        # connection reusable again.
+        deferred: list[tuple[ResponseHandler, float]] = []
+        for _ in range(len(conns)):
             proto, t0 = conns.popleft()
-            # We will we reuse the connection if its connected and
-            # the keepalive timeout has not been exceeded
-            if proto.is_connected() and (
+            within_keepalive = (
                 self._keepalive_timeout is None or t1 - t0 <= self._keepalive_timeout
+            )
+            if (
+                proto.is_connected()
+                and within_keepalive
+                and self._is_connection_reusable(key, proto)
             ):
+                if deferred:
+                    conns.extend(deferred)
                 if not conns:
                     # The very last connection was reclaimed: drop the key
                     del self._conns[key]
@@ -777,6 +789,12 @@ class BaseConnector:
                             raise
                 return Connection(self, key, proto, self._loop)
 
+            if proto.is_connected() and within_keepalive:
+                # Temporarily unusable because its endpoint is no longer in
+                # the resolver result.  Keep it for a possible DNS revert.
+                deferred.append((proto, t0))
+                continue
+
             # Connection cannot be reused, close it
             transport = proto.transport
             proto.close()
@@ -784,9 +802,19 @@ class BaseConnector:
             if not self._cleanup_closed_disabled and key.is_ssl:
                 self._cleanup_closed_transports.append(transport)
 
-        # No more connections: drop the key
-        del self._conns[key]
+        # No current connection was found.  Keep endpoint-stale connections
+        # around so a DNS revert can make them usable again.
+        if deferred:
+            conns.extend(deferred)
+        else:
+            del self._conns[key]
         return None
+
+    def _is_connection_reusable(
+        self, key: "ConnectionKey", proto: ResponseHandler
+    ) -> bool:
+        """Return True if *proto* still belongs to the current endpoint set."""
+        return True
 
     def _release_waiter(self) -> None:
         """
@@ -869,6 +897,7 @@ class _DNSCacheTable:
         self._addrs_rr: OrderedDict[
             tuple[str, int], tuple[Iterator[ResolveResult], int]
         ] = OrderedDict()
+        self._addrs: dict[tuple[str, int], tuple[ResolveResult, ...]] = {}
         self._timestamps: dict[tuple[str, int], float] = {}
         self._ttl = ttl
         self._max_size = max_size
@@ -881,6 +910,7 @@ class _DNSCacheTable:
             self._addrs_rr.move_to_end(key)
 
         self._addrs_rr[key] = (cycle(addrs), len(addrs))
+        self._addrs[key] = tuple(addrs)
 
         if self._ttl is not None:
             self._timestamps[key] = monotonic()
@@ -888,13 +918,20 @@ class _DNSCacheTable:
         if len(self._addrs_rr) > self._max_size:
             oldest_key, _ = self._addrs_rr.popitem(last=False)
             self._timestamps.pop(oldest_key, None)
+            self._addrs.pop(oldest_key, None)
+
+    def update(self, key: tuple[str, int], addrs: list[ResolveResult]) -> None:
+        """Replace the addresses for *key*, resetting round-robin state."""
+        self.add(key, addrs)
 
     def remove(self, key: tuple[str, int]) -> None:
         self._addrs_rr.pop(key, None)
+        self._addrs.pop(key, None)
         self._timestamps.pop(key, None)
 
     def clear(self) -> None:
         self._addrs_rr.clear()
+        self._addrs.clear()
         self._timestamps.clear()
 
     def next_addrs(self, key: tuple[str, int]) -> list[ResolveResult]:
@@ -910,6 +947,10 @@ class _DNSCacheTable:
             return False
 
         return self._timestamps[key] + self._ttl < monotonic()
+
+    def addresses(self, key: tuple[str, int]) -> tuple[ResolveResult, ...]:
+        """Return the current addresses for *key* without rotating them."""
+        return self._addrs[key]
 
 
 def _make_ssl_context(verified: bool) -> SSLContext:
@@ -1055,6 +1096,7 @@ class TCPConnector(BaseConnector):
         self._happy_eyeballs_delay = happy_eyeballs_delay
         self._interleave = interleave
         self._resolve_host_tasks: set[asyncio.Task[list[ResolveResult]]] = set()
+        self._address_generation: dict[tuple[str, int], int] = {}
         self._socket_factory = socket_factory
         self._ssl_shutdown_timeout: float | None
 
@@ -1113,6 +1155,160 @@ class TCPConnector(BaseConnector):
             raise ValueError("either both host and port or none of them are allowed")
         else:
             self._cached_hosts.clear()
+
+    @staticmethod
+    def _validate_addresses(
+        addrs: Iterable[ResolveResult],
+    ) -> list[ResolveResult]:
+        """Validate and materialize resolver results for an explicit update."""
+        if isinstance(addrs, (str, bytes)):
+            raise TypeError("addrs must be an iterable of ResolveResult mappings")
+        try:
+            materialized = list(addrs)
+        except TypeError as exc:
+            raise TypeError(
+                "addrs must be an iterable of ResolveResult mappings"
+            ) from exc
+
+        if not materialized:
+            raise ValueError("addrs must contain at least one address")
+
+        for addr in materialized:
+            if not isinstance(addr, Mapping):
+                raise ValueError(f"invalid address entry {addr!r}: expected a mapping")
+
+            try:
+                host = addr["host"]
+                port = addr["port"]
+            except KeyError as exc:
+                raise ValueError(
+                    f"invalid address entry {addr!r}: missing {exc.args[0]!r}"
+                ) from exc
+
+            if not isinstance(host, str):
+                raise ValueError(
+                    f"invalid address entry {addr!r}: host must be a string"
+                )
+            try:
+                parsed_host = ip_address(host)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid address entry {addr!r}: host is not an IP address"
+                ) from exc
+
+            if isinstance(port, bool) or not isinstance(port, int):
+                raise ValueError(
+                    f"invalid address entry {addr!r}: port must be an integer"
+                )
+            if not 0 <= port <= 65535:
+                raise ValueError(
+                    f"invalid address entry {addr!r}: port is out of range"
+                )
+
+            family = addr.get("family")
+            if family is not None:
+                if isinstance(family, bool) or not isinstance(family, int):
+                    raise ValueError(
+                        f"invalid address entry {addr!r}: family must be an integer"
+                    )
+                expected_family = (
+                    socket.AF_INET6 if parsed_host.version == 6 else socket.AF_INET
+                )
+                if family not in (0, expected_family):
+                    raise ValueError(
+                        f"invalid address entry {addr!r}: family does not match host"
+                    )
+
+            if "hostname" in addr and not isinstance(addr["hostname"], str):
+                raise ValueError(
+                    f"invalid address entry {addr!r}: hostname has an invalid type"
+                )
+            if "proto" in addr and (
+                isinstance(addr["proto"], bool) or not isinstance(addr["proto"], int)
+            ):
+                raise ValueError(
+                    f"invalid address entry {addr!r}: proto has an invalid type"
+                )
+            if "flags" in addr and (
+                isinstance(addr["flags"], bool) or not isinstance(addr["flags"], int)
+            ):
+                raise ValueError(
+                    f"invalid address entry {addr!r}: flags has an invalid type"
+                )
+
+        return materialized
+
+    def update_addresses(
+        self,
+        host: str,
+        port: int,
+        addrs: Iterable[ResolveResult] | None = None,
+        *,
+        addresses: Iterable[ResolveResult] | None = None,
+    ) -> None:
+        """Replace the cached resolution result for *host* and *port*.
+
+        The update is applied atomically.  A resolver lookup that was already
+        in flight when this method is called will not overwrite the explicit
+        result when it completes.  Existing connections are left untouched:
+        in-flight responses can finish, but idle connections whose endpoint
+        is absent from *addrs* will not be handed out again.
+        """
+        if addresses is not None:
+            if addrs is not None:
+                raise TypeError("pass either addrs or addresses, not both")
+            addrs = addresses
+        if addrs is None:
+            raise TypeError("missing required argument: addrs")
+        if not isinstance(host, str) or not host:
+            raise ValueError("host must be a non-empty string")
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise ValueError("port must be an integer")
+        if not 0 <= port <= 65535:
+            raise ValueError("port is out of range")
+
+        validated = self._validate_addresses(addrs)
+        key = (host, port)
+
+        # Bump the generation before touching the cache so an in-flight
+        # resolver task can detect that its result is stale.
+        self._address_generation[key] = self._address_generation.get(key, 0) + 1
+        self._cached_hosts.update(key, validated)
+
+        # Wake any lookups waiting on the previous resolver call.  They
+        # return the explicit result from the cache.
+        if futures := self._throttle_dns_futures.pop(key, None):
+            for future in futures:
+                set_result(future, None)
+
+    def update_dns_cache(
+        self,
+        host: str,
+        port: int,
+        addrs: Iterable[ResolveResult] | None = None,
+        *,
+        addresses: Iterable[ResolveResult] | None = None,
+    ) -> None:
+        """Alias for :meth:`update_addresses`."""
+        self.update_addresses(host, port, addrs, addresses=addresses)
+
+    def _is_connection_reusable(
+        self, key: "ConnectionKey", proto: ResponseHandler
+    ) -> bool:
+        addr = getattr(proto, "_connected_addr", None)
+        if addr is None or key.proxy is not None or key.port is None:
+            return True
+
+        host = key.host
+        if host.endswith(".."):
+            host = host.rstrip(".") + "."
+        cache_key = (host, key.port)
+        try:
+            cached = self._cached_hosts.addresses(cache_key)
+        except KeyError:
+            return True
+
+        return addr in {(entry["host"], entry["port"]) for entry in cached}
 
     async def _resolve_host(
         self, host: str, port: int, traces: Sequence["Trace"] | None = None
@@ -1184,12 +1380,15 @@ class TCPConnector(BaseConnector):
 
         # update dict early, before any await (#4014)
         self._throttle_dns_futures[key] = futures = set()
+        generation = self._address_generation.get(key, 0)
         # In this case we need to create a task to ensure that we can shield
         # the task from cancellation as cancelling this lookup should not cancel
         # the underlying lookup or else the cancel event will get broadcast to
         # all the waiters across all connections.
         #
-        coro = self._resolve_host_with_throttle(key, host, port, futures, traces)
+        coro = self._resolve_host_with_throttle(
+            key, host, port, futures, traces, generation
+        )
         if sys.version_info >= (3, 14):
             # Try to send immediately to avoid having to schedule the task.
             loop = asyncio.get_running_loop()
@@ -1226,6 +1425,7 @@ class TCPConnector(BaseConnector):
         port: int,
         futures: set[asyncio.Future[None]],
         traces: Sequence["Trace"] | None,
+        generation: int,
     ) -> list[ResolveResult]:
         """Resolve host and set result for all waiters.
 
@@ -1245,7 +1445,10 @@ class TCPConnector(BaseConnector):
                 for trace in traces:
                     await trace.send_dns_resolvehost_end(host)
 
-            self._cached_hosts.add(key, addrs)
+            # An explicit update may have arrived while the resolver was
+            # running.  Never let the older lookup overwrite it.
+            if self._address_generation.get(key, 0) == generation:
+                self._cached_hosts.add(key, addrs)
             for fut in futures:
                 set_result(fut, None)
         except BaseException as e:
@@ -1256,7 +1459,10 @@ class TCPConnector(BaseConnector):
                 set_exception(fut, e)
             raise
         finally:
-            self._throttle_dns_futures.pop(key)
+            # An explicit update may have replaced this throttle entry with
+            # a newer lookup while we were running.  Only remove our own entry.
+            if self._throttle_dns_futures.get(key) is futures:
+                del self._throttle_dns_futures[key]
 
         return self._cached_hosts.next_addrs(key)
 
@@ -1457,6 +1663,18 @@ class TCPConnector(BaseConnector):
             )
         return addr_infos
 
+    @staticmethod
+    def _set_connection_addr(
+        transport: asyncio.BaseTransport, proto: ResponseHandler
+    ) -> None:
+        """Record the endpoint a fresh connection was actually made to."""
+        peer = transport.get_extra_info("peername")
+        if not isinstance(peer, tuple) or len(peer) < 2:
+            return
+        host, port = peer[0], peer[1]
+        if isinstance(host, str) and isinstance(port, int):
+            proto._connected_addr = (host, port)
+
     async def _create_direct_connection(
         self,
         req: ClientRequestBase,
@@ -1512,6 +1730,8 @@ class TCPConnector(BaseConnector):
                 last_exc = exc
                 aiohappyeyeballs.pop_addr_infos_interleave(addr_infos, self._interleave)
                 continue
+
+            self._set_connection_addr(transp, proto)
 
             if req.is_ssl() and fingerprint:
                 try:

@@ -57,6 +57,11 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
         self._closed: None | asyncio.Future[None] = None
         self._connection_lost_called = False
 
+        # The IP address and destination port this protocol is connected to.
+        # The connector uses it to avoid reusing a pooled connection after a
+        # resolver update removed that endpoint.
+        self._connected_addr: tuple[str, int] | None = None
+
     @property
     def closed(self) -> None | asyncio.Future[None]:
         """Future that is set when the connection is closed.

@@ -1405,6 +1405,26 @@ is controlled by *force_close* constructor's parameter).
       Remove specific entry if both *host* and *port* are specified,
       clear all cache otherwise.
 
+   .. method:: update_addresses(self, host, port, addrs)
+
+      Replace the cached resolution result for *host* and *port* with
+      *addrs*.  *addrs* is an iterable of
+      :class:`~aiohttp.abc.ResolveResult` mappings.
+
+      The update is atomic: a resolver lookup that is already running will
+      not overwrite the explicitly supplied result when it completes.  Each
+      entry must contain a string IP address in ``host`` and an integer in
+      ``port`` within the valid port range; ``ValueError`` is raised for
+      malformed or empty address lists.
+
+      Existing connections are not closed.  Connections that are currently
+      in use may finish normally, while idle pooled connections whose remote
+      endpoint is absent from *addrs* are not reused for new requests.  If a
+      later update restores that endpoint, those connections become eligible
+      for reuse again.
+
+      .. versionadded:: 4.0
+
 
 .. class:: UnixConnector(path, *, conn_timeout=None, \
                          keepalive_timeout=30, limit=100, \
