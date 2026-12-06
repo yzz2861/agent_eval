@@ -45,6 +45,22 @@ and configuration associated with the *current* request::
     def is_admin(user):
         return user == request.app.config['myapp.admin_user']
 
+The :attr:`Request.config <BaseRequest.config>` property provides a
+request-local snapshot of the effective configuration. Route-specific values
+take precedence over the configuration of the application that owns the route,
+which takes precedence over the application that handles the request. This
+makes it possible to share routes between multiple applications and configure
+their defaults where the routes are merged or mounted::
+
+    from bottle import request
+    def render(format=None):
+        format = format or request.config['format']
+        return format
+
+The snapshot is created when the route is matched, so changes to application
+configuration do not affect requests that are already in flight. Requests that
+start later see the updated configuration.
+
 Naming Convention
 =================
 

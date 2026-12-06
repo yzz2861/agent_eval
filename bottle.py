@@ -956,6 +956,8 @@ class Bottle:
                 environ['route.handle'] = route
                 environ['bottle.route'] = route
                 environ['route.url_args'] = args
+                environ.pop('bottle.request.config', None)
+                environ['bottle.request.config'] = request.config
                 out = route.call(**args)
             except HTTPResponse as E:
                 out = E
@@ -1145,6 +1147,28 @@ class BaseRequest:
     def url_args(self):
         """ The arguments extracted from the URL. """
         raise RuntimeError('This request is not connected to a route.')
+
+    @DictProperty('environ', 'bottle.request.config', read_only=True)
+    def config(self):
+        """ A request-local snapshot of the effective configuration.
+
+        Route-specific values override the configuration of the application
+        that owns the route, which in turn overrides the configuration of the
+        application currently handling the request. The latter is the parent
+        application when a child application is mounted, so delayed updates to
+        the parent configuration are merged as defaults as long as they were
+        made before the request started. Once created, the snapshot keeps its
+        values for the lifetime of the request, even if configuration changes
+        while the request is still in flight.
+        """
+        config = ConfigDict()
+        app = self.environ.get('bottle.app')
+        route = self.environ.get('bottle.route')
+        if app is not None:
+            config.update(app.config)
+        if route is not None:
+            config.update(route.config)
+        return config
 
     @property
     def path(self):

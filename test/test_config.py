@@ -1,7 +1,7 @@
 import os
 import tempfile
 import unittest
-from bottle import ConfigDict
+from bottle import Bottle, ConfigDict, LocalRequest
 
 
 class TestConfDict(unittest.TestCase):
@@ -162,6 +162,87 @@ class TestConfDict(unittest.TestCase):
         import gc; gc.collect()
         root._make_overlay()  # This triggers the weakref-collect
         self.assertEqual(len(root._overlays), 1)
+
+
+class TestRequestConfig(unittest.TestCase):
+    def request_for(self, app, route):
+        return LocalRequest({'bottle.app': app, 'bottle.route': route})
+
+    def test_route_config_overrides_app_config(self):
+        app = Bottle()
+        app.config.update({'format': 'app', 'theme': 'ops'})
+
+        @app.route('/reports', format='route')
+        def reports():
+            pass
+
+        req = self.request_for(app, app.routes[0])
+        self.assertEqual('route', req.config['format'])
+        self.assertEqual('ops', req.config['theme'])
+
+    def test_mounted_app_config_and_request_snapshot(self):
+        parent = Bottle()
+        parent.config.update({'format': 'parent-default', 'theme': 'ops'})
+
+        def render():
+            return 'rendered'
+
+        v1, v2, v3 = Bottle(), Bottle(), Bottle()
+        v1.config['format'] = 'html'
+        v2.config['format'] = 'json'
+        v1.route('/page')(render)
+        v2.route('/page')(render)
+        v3.route('/page')(render)
+        parent.mount('/v1/', v1)
+        parent.mount('/v2/', v2)
+        parent.mount('/v3/', v3)
+
+        get_route = lambda prefix: next(
+            r for r in parent.routes if r.rule == prefix + 'page')
+        req1 = self.request_for(parent, get_route('/v1/'))
+        conf1 = req1.config
+
+        self.assertEqual('html', conf1['format'])
+        self.assertEqual('ops', conf1['theme'])
+        req2 = self.request_for(parent, get_route('/v2/'))
+        conf2 = req2.config
+        self.assertEqual('json', conf2['format'])
+
+        parent.config['format'] = 'parent-updated'
+        self.assertEqual('html', conf1['format'])
+        self.assertEqual('json', conf2['format'])
+
+        req3 = self.request_for(parent, get_route('/v3/'))
+        conf3 = req3.config
+        self.assertEqual('parent-updated', conf3['format'])
+        self.assertEqual(
+            ['html', 'json', 'parent-updated'],
+            [conf1['format'], conf2['format'], conf3['format']])
+
+    def test_shared_routes_use_parent_config_defaults(self):
+        shared = Bottle()
+
+        @shared.route('/static/<name>')
+        def static(name):
+            return name
+
+        v1 = Bottle()
+        v1.config['format'] = 'html'
+        v1.merge(shared)
+        v2 = Bottle()
+        v2.config['format'] = 'json'
+        v2.merge(shared)
+
+        route = shared.routes[0]
+        conf1 = self.request_for(v1, route).config
+        conf2 = self.request_for(v2, route).config
+        self.assertEqual('html', conf1['format'])
+        self.assertEqual('json', conf2['format'])
+
+        v1.config['format'] = 'html-updated'
+        self.assertEqual('html', conf1['format'])
+        self.assertEqual(
+            'html-updated', self.request_for(v1, route).config['format'])
 
 
 class TestINIConfigLoader(unittest.TestCase):
