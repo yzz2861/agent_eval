@@ -8,7 +8,7 @@ Core implementation of aiosqlite proxies
 import asyncio
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Generator, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
@@ -19,7 +19,7 @@ from warnings import warn
 from .context import contextmanager
 from .cursor import Cursor
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = ["connect", "Batch", "Connection", "Cursor"]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -27,6 +27,69 @@ LOG = logging.getLogger("aiosqlite")
 
 
 IsolationLevel = Optional[Literal["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]]
+
+DEFAULT_SEGMENT_BYTES = 64 * 1024
+
+
+class Batch:
+    """
+    A single batch of parameters for :meth:`Connection.execute_batches`.
+
+    Each batch declares its own commit behavior: either atomic (the whole
+    batch is applied as a single transaction) or segmented (the batch is
+    split into segments of at most segment_bytes estimated parameter bytes,
+    and each segment is committed separately).
+
+    If an outer transaction is active on the connection when the batch is
+    executed, no commits are issued at all and the outer transaction keeps
+    the final say over durability.
+    """
+
+    __slots__ = ("parameters", "atomic", "segment_bytes")
+
+    def __init__(
+        self,
+        parameters: Iterable[Iterable[Any]],
+        *,
+        atomic: bool = True,
+        segment_bytes: int = DEFAULT_SEGMENT_BYTES,
+    ) -> None:
+        self.parameters = parameters
+        self.atomic = atomic
+        self.segment_bytes = segment_bytes
+
+
+def _estimate_row_bytes(parameters: Iterable[Any]) -> int:
+    """Rough estimate of the wire size of a single row of parameters."""
+    size = 0
+    for value in parameters:
+        if value is None:
+            size += 1
+        elif isinstance(value, (str, bytes, bytearray, memoryview)):
+            size += len(value)
+        elif isinstance(value, (int, float)):
+            size += 8
+        else:
+            size += len(str(value))
+    return size
+
+
+def _segment_rows(
+    rows: list[Iterable[Any]], segment_bytes: int
+) -> Generator[list[Iterable[Any]], None, None]:
+    """Split rows into segments of at most segment_bytes estimated bytes."""
+    segment: list[Iterable[Any]] = []
+    size = 0
+    for row in rows:
+        row_size = _estimate_row_bytes(row)
+        if segment and size + row_size > segment_bytes:
+            yield segment
+            segment = []
+            size = 0
+        segment.append(row)
+        size += row_size
+    if segment:
+        yield segment
 
 
 def set_result(fut: asyncio.Future, result: Any) -> None:
@@ -147,6 +210,36 @@ class Connection:
         cursor = self._conn.execute(sql, parameters)
         return cursor.fetchall()
 
+    def _execute_atomic_batch(self, sql: str, rows: list[Iterable[Any]]) -> int:
+        """Apply a whole batch as a single transaction. Runs on the worker."""
+        if self._conn.in_transaction:
+            # An outer transaction is active; it keeps the final say.
+            cursor = self._conn.executemany(sql, rows)
+            return cursor.rowcount
+
+        self._conn.execute("BEGIN")
+        try:
+            cursor = self._conn.executemany(sql, rows)
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._conn.commit()
+        return cursor.rowcount
+
+    def _execute_batch_segment(self, sql: str, rows: list[Iterable[Any]]) -> int:
+        """Apply a single byte-sized segment and commit it. Runs on the worker."""
+        outer = self._conn.in_transaction
+        try:
+            cursor = self._conn.executemany(sql, rows)
+        except BaseException:
+            if not outer:
+                self._conn.rollback()
+            raise
+        if not outer:
+            # An outer transaction keeps the final say; only commit our own.
+            self._conn.commit()
+        return cursor.rowcount
+
     async def _execute(self, fn, *args, **kwargs):
         """Queue a function with the given arguments for execution."""
         if not self._running or not self._connection:
@@ -248,6 +341,43 @@ class Connection:
         """Helper to create a cursor and execute the given multiquery."""
         cursor = await self._execute(self._conn.executemany, sql, parameters)
         return Cursor(self, cursor)
+
+    async def execute_batches(
+        self,
+        sql: str,
+        source: AsyncIterable[Union[Batch, Iterable[Iterable[Any]]]],
+    ) -> int:
+        """
+        Execute the given query against batches of parameters produced by an
+        asynchronous source, returning the total number of rows written.
+
+        The source is only asked for the next batch after the previous batch
+        has been persisted, so producers can generate parameters lazily based
+        on what has already landed. The source itself is consumed on the event
+        loop, while all sqlite3 work stays on the connection's worker thread.
+
+        Each item pulled from the source may be a plain iterable of parameter
+        rows (applied atomically) or a :class:`Batch` declaring its own commit
+        behavior: atomic batches are applied as a single transaction, while
+        non-atomic batches are split into byte-sized segments that are
+        committed one at a time. If an outer transaction is active on the
+        connection, no commits are issued and the outer transaction keeps the
+        final say over durability.
+        """
+        total = 0
+        async for item in source:
+            batch = item if isinstance(item, Batch) else Batch(item)
+            rows = list(batch.parameters)
+            if not rows:
+                continue
+            if batch.atomic:
+                total += await self._execute(self._execute_atomic_batch, sql, rows)
+            else:
+                for segment in _segment_rows(rows, batch.segment_bytes):
+                    total += await self._execute(
+                        self._execute_batch_segment, sql, segment
+                    )
+        return total
 
     @contextmanager
     async def executescript(self, sql_script: str) -> Cursor:

@@ -18,6 +18,12 @@ Cursors
 .. autoclass:: aiosqlite.cursor.Cursor
     :special-members: __aiter__, __anext__, __aenter__, __aexit__
 
+Batches
+-------
+
+.. autoclass:: Batch
+    :members:
+
 Errors
 ------
 
@@ -48,4 +54,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

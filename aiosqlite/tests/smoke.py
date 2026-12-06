@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
 
@@ -425,6 +425,124 @@ class SmokeTest(IsolatedAsyncioTestCase):
                     "COMMIT;",
                 ],
             )
+
+    async def test_execute_batches_waits_for_persistence(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table archive (id integer, payload text)")
+            await db.commit()
+
+            counts_at_pull = []
+
+            async def source():
+                for packet in range(3):
+                    # the source is only asked for the next packet after the
+                    # previous packet has been persisted
+                    rows = await db.execute_fetchall(
+                        "select count(*) from archive"
+                    )
+                    counts_at_pull.append(rows[0][0])
+                    yield [(packet * 3 + j, "x") for j in range(3)]
+
+            written = await db.execute_batches(
+                "insert into archive values (?, ?)", source()
+            )
+            self.assertEqual(written, 9)
+            self.assertEqual(counts_at_pull, [0, 3, 6])
+
+            async with db.execute("select count(*) from archive") as cursor:
+                (count,) = await cursor.fetchone()
+            self.assertEqual(count, 9)
+
+    async def _backfill_with_failure_and_cancel(self, atomic: bool) -> int:
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table archive (id integer, payload text)")
+            await db.commit()
+
+            sql = "insert into archive values (?, ?)"
+            blocker = Event()
+
+            def wait_for_blocker():
+                blocker.wait(timeout=10)
+
+            # hold the worker thread so both writers queue up behind it
+            block = asyncio.ensure_future(db._execute(wait_for_blocker))
+
+            async def failing_source():
+                for packet in range(2):
+                    yield [(packet * 3 + j, "a" * 50) for j in range(3)]
+                raise RuntimeError("failed to fetch third packet")
+
+            async def other_source():
+                yield aiosqlite.Batch(
+                    [(100 + j, "b" * 120) for j in range(10)],
+                    atomic=atomic,
+                    segment_bytes=300,
+                )
+
+            backfill = asyncio.ensure_future(
+                db.execute_batches(sql, failing_source())
+            )
+            other = asyncio.ensure_future(db.execute_batches(sql, other_source()))
+
+            await asyncio.sleep(0.1)
+            other.cancel()
+            blocker.set()
+
+            await block
+            with self.assertRaisesRegex(RuntimeError, "third packet"):
+                await backfill
+            with self.assertRaises(asyncio.CancelledError):
+                await other
+
+            async with db.execute("select count(*) from archive") as cursor:
+                (count,) = await cursor.fetchone()
+            return count
+
+    async def test_execute_batches_atomic_failure_and_cancel(self):
+        count = await self._backfill_with_failure_and_cancel(atomic=True)
+        # 6 rows from the two persisted backfill packets, plus all 10 rows of
+        # the other writer: an atomic batch cannot be split once dispatched
+        self.assertEqual(count, 16)
+
+    async def test_execute_batches_segmented_failure_and_cancel(self):
+        count = await self._backfill_with_failure_and_cancel(atomic=False)
+        # 6 rows from the two persisted backfill packets, plus only the first
+        # committed segment (2 rows) of the cancelled writer
+        self.assertEqual(count, 8)
+
+    async def test_execute_batches_outer_transaction_final_say(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table archive (id integer, payload text)")
+            await db.commit()
+
+            sql = "insert into archive values (?, ?)"
+
+            def segmented_source():
+                async def source():
+                    yield aiosqlite.Batch(
+                        [(1, "x" * 100), (2, "y" * 100)],
+                        atomic=False,
+                        segment_bytes=120,
+                    )
+
+                return source()
+
+            # outer transaction active: no inner commits, rollback discards all
+            await db.execute("BEGIN")
+            written = await db.execute_batches(sql, segmented_source())
+            self.assertEqual(written, 2)
+            await db.rollback()
+            async with db.execute("select count(*) from archive") as cursor:
+                (count,) = await cursor.fetchone()
+            self.assertEqual(count, 0)
+
+            # outer transaction commits: everything persists
+            await db.execute("BEGIN")
+            await db.execute_batches(sql, segmented_source())
+            await db.commit()
+            async with db.execute("select count(*) from archive") as cursor:
+                (count,) = await cursor.fetchone()
+            self.assertEqual(count, 2)
 
     async def test_cursor_on_closed_connection(self):
         db = await aiosqlite.connect(self.db)
