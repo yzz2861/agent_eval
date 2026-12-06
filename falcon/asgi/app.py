@@ -62,6 +62,7 @@ from falcon.errors import HTTPBadRequest
 from falcon.errors import WebSocketDisconnected
 from falcon.http_error import HTTPError
 from falcon.http_status import HTTPStatus
+from falcon.media.entities import MediaEntity
 from falcon.media.multipart import MultipartFormHandler
 from falcon.util.deprecation import DeprecatedWarning
 from falcon.util.misc import _has_arg_name
@@ -620,19 +621,15 @@ class App(falcon.app.App[_ReqT, _RespT]):
                         #   None is ambiguous (the media handler might return None).
                         if resp._media_rendered is _UNSET:
                             opt = resp.options
-                            if not resp.content_type:
-                                resp.content_type = opt.default_media_type
+                            content_type = resp.content_type or opt.default_media_type
 
                             handler, serialize_sync, _ = opt.media_handlers._resolve(
-                                resp.content_type, opt.default_media_type
+                                content_type, opt.default_media_type
                             )
 
-                            if serialize_sync:
-                                resp._media_rendered = serialize_sync(resp._media)
-                            else:
-                                resp._media_rendered = await handler.serialize_async(
-                                    resp._media, resp.content_type
-                                )
+                            await resp._render_media_async(handler, serialize_sync)
+                            if resp.status_code != 304:
+                                resp.content_type = content_type
 
                         data = resp._media_rendered
                 else:
@@ -646,16 +643,21 @@ class App(falcon.app.App[_ReqT, _RespT]):
             else:
                 # NOTE(vytas): Custom response type.
                 data = await resp.render_body()
-
         except Exception as ex:
-            if not await self._handle_exception(req, resp, ex, params):
+            media_entity = resp._media
+            try:
+                handled = await self._handle_exception(req, resp, ex, params)
+            finally:
+                if isinstance(media_entity, MediaEntity):
+                    await media_entity.close_async()
+            if not handled:
                 raise
-
             req_succeeded = False
 
         try:
             resp_status: int = resp.status_code
             default_media_type: str | None = self.resp_options.default_media_type
+            close_media = isinstance(resp._media, MediaEntity)
 
             if req.method == 'HEAD' or resp_status in _BODILESS_STATUS_CODES:
                 #
@@ -704,6 +706,8 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 #   off a function call since this is a hot/critical code path.
                 if resp._registered_callbacks:
                     self._schedule_callbacks(resp)
+                if close_media:
+                    await resp._close_media_async()
                 return
 
             # NOTE(vytas): Server-sent events take precedence over data (if any),
@@ -744,6 +748,8 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 #   off a function call since this is a hot/critical code path.
                 if resp._registered_callbacks:
                     self._schedule_callbacks(resp)
+                if close_media:
+                    await resp._close_media_async()
                 return
 
         except Exception as ex:

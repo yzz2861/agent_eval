@@ -206,19 +206,16 @@ class Response(response.Response):
                 # NOTE(kgriffs): We use a special _UNSET singleton since
                 #   None is ambiguous (the media handler might return None).
                 if self._media_rendered is _UNSET:
-                    if not self.content_type:
-                        self.content_type = self.options.default_media_type
+                    default_media_type = self.options.default_media_type
+                    content_type = self.content_type or default_media_type
 
                     handler, serialize_sync, _ = self.options.media_handlers._resolve(
-                        self.content_type, self.options.default_media_type
+                        content_type, default_media_type
                     )
 
-                    if serialize_sync:
-                        self._media_rendered = serialize_sync(self._media)
-                    else:
-                        self._media_rendered = await handler.serialize_async(
-                            self._media, self.content_type
-                        )
+                    await self._render_media_async(handler, serialize_sync)
+                    if self.status_code != 304:
+                        self.content_type = content_type
 
                 data = self._media_rendered
         else:

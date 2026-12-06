@@ -59,6 +59,7 @@ from falcon.errors import HTTPBadRequest
 from falcon.errors import HTTPInternalServerError
 from falcon.http_error import HTTPError
 from falcon.http_status import HTTPStatus
+from falcon.media.entities import MediaEntity
 from falcon.middleware import CORSMiddleware
 from falcon.request import Request
 from falcon.request import RequestOptions
@@ -82,6 +83,33 @@ _BODILESS_STATUS_CODES = frozenset(
         status.HTTP_304,
     ]
 )
+
+
+class _ClosingBodyIterable:
+    def __init__(self, body: Iterable[bytes], close_media: Callable[[], None]) -> None:
+        self._body = body
+        self._close_media = close_media
+
+    def __iter__(self) -> Iterable[bytes]:
+        return iter(self._body)
+
+    def close(self) -> None:
+        self._close_media()
+        close = getattr(self._body, 'close', None)
+        if close is not None:
+            close()
+
+
+class _EmptyClosingIterable:
+    def __init__(self, close_media: Callable[[], None]) -> None:
+        self._close_media = close_media
+
+    def __iter__(self) -> Iterable[bytes]:
+        return iter(())
+
+    def close(self) -> None:
+        self._close_media()
+
 
 _TYPELESS_STATUS_CODES = frozenset(
     [
@@ -507,6 +535,9 @@ class App(Generic[_ReqT, _RespT]):
         try:
             body, length = self._get_body(resp, env.get('wsgi.file_wrapper'))
         except Exception as ex:
+            media_entity = resp._media
+            if isinstance(media_entity, MediaEntity):
+                media_entity.close()
             if not self._handle_exception(req, resp, ex, params):
                 raise
 
@@ -519,6 +550,7 @@ class App(Generic[_ReqT, _RespT]):
         try:
             resp_status: str = code_to_http_status(resp.status)
             default_media_type: str | None = self.resp_options.default_media_type
+            should_close_media = isinstance(resp._media, MediaEntity)
 
             if req.method == 'HEAD' or resp_status in _BODILESS_STATUS_CODES:
                 body = []
@@ -557,6 +589,12 @@ class App(Generic[_ReqT, _RespT]):
                     resp._headers['content-length'] = str(length)
 
             headers: list[tuple[str, str]] = resp._wsgi_headers(default_media_type)
+
+            if should_close_media:
+                if req.method == 'HEAD' or resp_status in _BODILESS_STATUS_CODES:
+                    body = _EmptyClosingIterable(resp._close_media)
+                else:
+                    body = _ClosingBodyIterable(body, resp._close_media)
 
             # Return the response per the WSGI spec.
             start_response(resp_status, headers)

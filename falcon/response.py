@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from datetime import datetime
@@ -38,6 +39,7 @@ from falcon.constants import _DEFAULT_STATIC_MEDIA_TYPES
 from falcon.constants import DEFAULT_MEDIA_TYPE
 from falcon.errors import HeaderNotSupported
 from falcon.media import Handlers
+from falcon.media.entities import MediaEntity
 from falcon.response_helpers import _format_content_disposition
 from falcon.response_helpers import _format_etag_header
 from falcon.response_helpers import _format_header_value_list
@@ -257,12 +259,72 @@ class Response:
             See also :ref:`media` for more information regarding media
             handling.
         """  # noqa D205
-        return self._media
+        media = self._media
+        if isinstance(media, MediaEntity):
+            return media.selected.media
+
+        return media
+
+    @property
+    def media_entity(self) -> MediaEntity | None:
+        """The media entity assigned to the response, if any."""
+        media = self._media
+        if isinstance(media, MediaEntity):
+            return media
+
+        return None
 
     @media.setter
     def media(self, value: Any) -> None:
         self._media = value
         self._media_rendered = _UNSET
+
+    def _close_media(self) -> None:
+        media = self._media
+        if isinstance(media, MediaEntity):
+            media.close()
+
+    async def _close_media_async(self) -> None:
+        media = self._media
+        if isinstance(media, MediaEntity):
+            await media.close_async()
+
+    def _render_media(self, handler: Any) -> bytes:
+        media = self._media
+        if isinstance(media, MediaEntity):
+            representation = media.selected
+            if representation.rendered is not _UNSET:
+                self._media_rendered = representation.rendered
+            else:
+                self._media_rendered = handler.serialize(
+                    representation.media, self.content_type
+                )
+                representation.rendered = self._media_rendered
+        else:
+            self._media_rendered = handler.serialize(media, self.content_type)
+
+        return self._media_rendered
+
+    async def _render_media_async(
+        self, handler: Any, serialize_sync: Callable[..., bytes] | None
+    ) -> bytes:
+        media = self._media
+        if isinstance(media, MediaEntity):
+            representation = media.selected
+            if representation.rendered is not _UNSET:
+                self._media_rendered = representation.rendered
+            else:
+                self._media_rendered = await representation.render_async(
+                    handler, self.content_type
+                )
+        elif serialize_sync:
+            self._media_rendered = serialize_sync(media)
+        else:
+            self._media_rendered = await handler.serialize_async(
+                media, self.content_type
+            )
+
+        return self._media_rendered
 
     def render_body(self) -> bytes | None:
         """Get the raw bytestring content for the response body.
@@ -290,16 +352,16 @@ class Response:
                 # NOTE(kgriffs): We use a special _UNSET singleton since
                 #   None is ambiguous (the media handler might return None).
                 if self._media_rendered is _UNSET:
-                    if not self.content_type:
-                        self.content_type = self.options.default_media_type
+                    default_media_type = self.options.default_media_type
+                    content_type = self.content_type or default_media_type
 
                     handler, _, _ = self.options.media_handlers._resolve(
-                        self.content_type, self.options.default_media_type
+                        content_type, default_media_type
                     )
 
-                    self._media_rendered = handler.serialize(
-                        self._media, self.content_type
-                    )
+                    self._render_media(handler)
+                    if self.status_code != 304:
+                        self.content_type = content_type
 
                 data = self._media_rendered
         else:

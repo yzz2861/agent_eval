@@ -249,6 +249,39 @@ Supported Handler Types
 
 .. _custom-media-handler-type:
 
+Derived Media Entities
+----------------------
+
+:class:`~falcon.media.MediaEntity` allows one resource object to produce
+several independent representations for the same response. Each call to
+:meth:`~falcon.media.MediaEntity.capture` snapshots the current media value.
+The snapshot is deep-copied by default, allowing later middleware to continue
+mutating the main object without changing a compact receipt captured earlier.
+
+.. code:: python
+
+    entity = falcon.media.MediaEntity(document)
+    receipt = entity.capture('receipt', fields=('id', 'receipt'))
+
+    document['status'] = 'ready'
+    entity.select('receipt')
+    resp.media = entity
+
+The configured response media handler still serializes the selected
+representation. Use :meth:`~falcon.media.MediaEntity.apply_conditional`
+(or its asynchronous counterpart in ASGI responders) to calculate and compare
+an ETag, return ``304 Not Modified`` when appropriate, and preserve the
+representation lifecycle. Close hooks supplied to captured representations are
+invoked after the WSGI iterable or ASGI response stream has completed.
+
+.. autoclass:: falcon.media.MediaEntity
+    :members:
+    :member-order: bysource
+
+.. autoclass:: falcon.media.MediaRepresentation
+    :members:
+    :member-order: bysource
+
 Custom Handler Type
 -------------------
 
