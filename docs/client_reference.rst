@@ -1098,7 +1098,8 @@ is controlled by *force_close* constructor's parameter).
 
 .. class:: BaseConnector(*, keepalive_timeout=15, \
                          force_close=False, limit=100, limit_per_host=0, \
-                         enable_cleanup_closed=False, loop=None)
+                         enable_cleanup_closed=False, loop=None, \
+                         conn_stats_callback=None)
    :canonical: aiohttp.connector.BaseConnector
 
    Base class for all connectors.
@@ -1139,6 +1140,13 @@ is controlled by *force_close* constructor's parameter).
       is used for getting default event loop.
 
       .. deprecated:: 2.0
+
+   :param conn_stats_callback: optional callable invoked with the
+      finalized :class:`aiohttp.ConnectionStats` snapshot each time a
+      connection is lost. When ``None`` (default), no per-connection
+      statistics are collected.
+
+      .. versionadded:: 4.0
 
    .. attribute:: closed
 
@@ -1191,6 +1199,53 @@ is controlled by *force_close* constructor's parameter).
 
       Abstract method for actual connection establishing, should be
       overridden in subclasses.
+
+
+.. class:: ConnectionStats()
+   :canonical: aiohttp.client_proto.ConnectionStats
+
+   Cumulative delivery statistics for a single client connection.
+
+   An instance is created per transport when the connector is built with
+   *conn_stats_callback*; the callback receives the finalized snapshot
+   when the connection is lost. Because the object is bound to the
+   transport, responses from different redirect hops are attributed to
+   whichever connection actually carried them.
+
+   .. versionadded:: 4.0
+
+   .. attribute:: conn_id
+
+      Unique identifier of the connection, useful for correlating a
+      report with the connection it describes.
+
+   .. attribute:: raw_bytes_read
+
+      Bytes received from the transport, before any decoding.
+
+   .. attribute:: decoded_bytes_delivered
+
+      Payload bytes handed to the application after decompression and
+      chunked decoding.
+
+   .. attribute:: responses_completed
+
+      Number of responses whose payload was fully consumed.
+
+   .. attribute:: responses_released
+
+      Number of responses released or closed before the payload was
+      fully consumed.
+
+   .. attribute:: pending_responses
+
+      Number of responses started but not yet accounted for. Always
+      ``0`` in a finalized snapshot.
+
+   .. attribute:: finalized
+
+      ``True`` once the connection is lost and the snapshot was
+      reported to *conn_stats_callback*.
 
 
 .. py:class:: AddrInfoType

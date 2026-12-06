@@ -51,6 +51,7 @@ from .client import (
 )
 from .client_middleware_digest_auth import DigestAuthMiddleware
 from .client_middlewares import ClientHandlerType, ClientMiddlewareType
+from .client_proto import ConnectionStats
 from .compression_utils import set_zlib_backend
 from .connector import AddrInfoType, SocketFactoryType
 from .cookiejar import CookieJar, DummyCookieJar
@@ -139,6 +140,7 @@ __all__: tuple[str, ...] = (
     "ClientTimeout",
     "ClientWebSocketResponse",
     "ClientWSTimeout",
+    "ConnectionStats",
     "ConnectionTimeoutError",
     "ContentTypeError",
     "Fingerprint",

@@ -77,6 +77,7 @@ __all__ = ("ClientRequest", "ClientResponse", "RequestInfo", "Fingerprint")
 
 if TYPE_CHECKING:
     from .client import ClientSession
+    from .client_proto import ConnectionStats
     from .connector import Connection
     from .tracing import Trace
 
@@ -431,6 +432,8 @@ class ClientResponse(HeadersMixin):
     _upgraded: bool = False  # parser saw a Connection: upgrade token
 
     _connection: "Connection | None" = None  # current connection
+    _conn_stats: "ConnectionStats | None" = None  # stats of current connection
+    _conn_stats_counted = False  # response already accounted in _conn_stats
     _cookies: SimpleCookie | None = None
     _raw_cookie_headers: tuple[str, ...] | None = None
     _continue: asyncio.Future[bool] | None = None
@@ -705,6 +708,11 @@ class ClientResponse(HeadersMixin):
         self._closed = False
         self._protocol = connection.protocol
         self._connection = connection
+        protocol = self._protocol
+        conn_stats = getattr(protocol, "conn_stats", None)
+        if conn_stats is not None:
+            self._conn_stats = conn_stats
+            self._conn_stats.pending_responses += 1
 
         with self._timer:
             while True:
@@ -744,8 +752,22 @@ class ClientResponse(HeadersMixin):
         # payload
         self.content = payload
 
-        if self._traces and payload is not EMPTY_PAYLOAD:
-            payload._on_chunk_received = self._on_chunk_response_received
+        if payload is not EMPTY_PAYLOAD:
+            if self._conn_stats is not None:
+                # Bind the stats object now: the payload may already be at
+                # EOF (and the response accounted for) before the
+                # application reads buffered chunks.
+                stats = self._conn_stats
+                if self._traces:
+                    payload._on_chunk_received = functools.partial(
+                        self._on_chunk_stats_and_traces, stats
+                    )
+                else:
+                    payload._on_chunk_received = functools.partial(
+                        self._on_chunk_stats, stats
+                    )
+            elif self._traces:
+                payload._on_chunk_received = self._on_chunk_response_received
 
         # cookies
         if cookie_hdrs := self.headers._md.getall(hdrs.SET_COOKIE, ()):
@@ -771,6 +793,7 @@ class ClientResponse(HeadersMixin):
         return self._closed
 
     def close(self) -> None:
+        self._count_response_stats()
         if not self._released:
             self._notify_content()
 
@@ -784,6 +807,7 @@ class ClientResponse(HeadersMixin):
             self._connection = None
 
     def release(self) -> None:
+        self._count_response_stats()
         if not self._released:
             self._notify_content()
 
@@ -820,12 +844,33 @@ class ClientResponse(HeadersMixin):
             )
 
     def _release_connection(self) -> None:
+        self._count_response_stats()
         if self._connection is not None:
             if self.__writer is None:
                 self._connection.release()
                 self._connection = None
             else:
                 self.__writer.add_done_callback(lambda f: self._release_connection())
+
+    def _count_response_stats(self) -> None:
+        stats = self._conn_stats
+        if stats is None or self._conn_stats_counted:
+            return
+        self._conn_stats_counted = True
+        if stats.finalized:
+            # The connection was already lost and accounted for this
+            # response as released.
+            return
+        stats.pending_responses -= 1
+        content = self.content
+        if (
+            content is None
+            or content is EMPTY_PAYLOAD
+            or (content.is_eof() and content.exception() is None)
+        ):
+            stats.responses_completed += 1
+        else:
+            stats.responses_released += 1
 
     async def _wait_released(self) -> None:
         if self.__writer is not None:
@@ -873,6 +918,15 @@ class ClientResponse(HeadersMixin):
         except BaseException:
             self.close()
             raise
+
+    async def _on_chunk_stats(self, stats: "ConnectionStats", chunk: bytes) -> None:
+        stats.decoded_bytes_delivered += len(chunk)
+
+    async def _on_chunk_stats_and_traces(
+        self, stats: "ConnectionStats", chunk: bytes
+    ) -> None:
+        stats.decoded_bytes_delivered += len(chunk)
+        await self._on_chunk_response_received(chunk)
 
     async def read(self) -> bytes:
         """Read response payload."""

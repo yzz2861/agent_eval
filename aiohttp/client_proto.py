@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Protocol
@@ -30,10 +31,64 @@ class _Payload(ErrorableProtocol, Protocol):
     def is_eof(self) -> bool: ...
 
 
+_conn_ids = itertools.count(1)
+
+
+class ConnectionStats:
+    """Cumulative delivery statistics for a single client connection.
+
+    An instance is created per transport when the connector is built with
+    ``conn_stats_callback``; the callback receives the finalized snapshot
+    when the connection is lost. Because the object is bound to the
+    transport, responses from different redirect hops are attributed to
+    whichever connection actually carried them.
+    """
+
+    __slots__ = (
+        "conn_id",
+        "raw_bytes_read",
+        "decoded_bytes_delivered",
+        "responses_completed",
+        "responses_released",
+        "pending_responses",
+        "finalized",
+    )
+
+    def __init__(self) -> None:
+        self.conn_id = next(_conn_ids)
+        # Bytes received from the transport, before any decoding.
+        self.raw_bytes_read = 0
+        # Payload bytes handed to the application after decompression
+        # and chunked decoding.
+        self.decoded_bytes_delivered = 0
+        # Responses whose payload was fully consumed.
+        self.responses_completed = 0
+        # Responses released or closed before the payload was fully consumed.
+        self.responses_released = 0
+        # Responses started but not yet accounted for.
+        self.pending_responses = 0
+        # True once the connection is lost and the snapshot was reported.
+        self.finalized = False
+
+    def __repr__(self) -> str:
+        return (
+            f"<ConnectionStats conn={self.conn_id} "
+            f"raw_bytes_read={self.raw_bytes_read} "
+            f"decoded_bytes_delivered={self.decoded_bytes_delivered} "
+            f"responses_completed={self.responses_completed} "
+            f"responses_released={self.responses_released}>"
+        )
+
+
 class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamReader]]):
     """Helper class to adapt between Protocol and StreamReader."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        conn_stats_callback: Callable[[ConnectionStats], None] | None = None,
+    ) -> None:
         BaseProtocol.__init__(self, loop=loop, parser=None)
         DataQueue.__init__(self, loop)
 
@@ -56,6 +111,11 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
 
         self._closed: None | asyncio.Future[None] = None
         self._connection_lost_called = False
+
+        self._conn_stats_cb = conn_stats_callback
+        self.conn_stats: ConnectionStats | None = (
+            ConnectionStats() if conn_stats_callback is not None else None
+        )
 
     @property
     def closed(self) -> None | asyncio.Future[None]:
@@ -192,6 +252,19 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
 
         super().connection_lost(reraised_exc)
 
+        stats = self.conn_stats
+        if stats is not None:
+            # Responses still in flight can never finish now; account for
+            # them as released so the snapshot reflects the final state.
+            if stats.pending_responses:
+                stats.responses_released += stats.pending_responses
+                stats.pending_responses = 0
+            stats.finalized = True
+            cb, self._conn_stats_cb = self._conn_stats_cb, None
+            if cb is not None:
+                with suppress(Exception):
+                    cb(stats)
+
     def eof_received(self) -> None:
         # should call parser.feed_eof() most likely
         self._drop_timeout()
@@ -211,7 +284,7 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
     def _drain_tail(self) -> None:
         if self._tail:
             data, self._tail = self._tail, b""
-            self.data_received(data)
+            self._feed_data(data)
         # Tested empty-first so a read_bufsize of 0 cannot wedge the connection.
         still_bound = bool(self._tail) and len(self._tail) >= self._read_bufsize
         if self._buffer_paused and not still_bound:
@@ -316,6 +389,15 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
             set_exception(self._payload, exc)
 
     def data_received(self, data: bytes) -> None:
+        stats = self.conn_stats
+        if stats is not None:
+            stats.raw_bytes_read += len(data)
+        self._feed_data(data)
+
+    def _feed_data(self, data: bytes) -> None:
+        # Same as data_received() but for bytes that were already counted
+        # when they arrived from the transport (drained tail, upgrade
+        # remainder), so they must not be counted twice.
         if self._payload_parser_failed:
             # Dropped, not closed on, so queued messages stay answerable and
             # the peer's FIN still arrives. Discarded bytes are not progress,
@@ -404,4 +486,4 @@ class ResponseHandler(BaseProtocol, DataQueue[tuple[RawResponseMessage, StreamRe
                 self._drop_timeout()
 
         if upgraded and tail:
-            self.data_received(tail)
+            self._feed_data(tail)

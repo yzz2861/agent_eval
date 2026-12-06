@@ -35,7 +35,7 @@ from .client_exceptions import (
     cert_errors,
     ssl_errors,
 )
-from .client_proto import ResponseHandler
+from .client_proto import ConnectionStats, ResponseHandler
 from .client_reqrep import (
     SSL_ALLOWED_TYPES,
     ClientRequest,
@@ -301,6 +301,9 @@ class BaseConnector:
                             Disabled by default.
     timeout_ceil_threshold - Trigger ceiling of timeout values when
                              it's above timeout_ceil_threshold.
+    conn_stats_callback - (optional) Callable invoked with the finalized
+        ConnectionStats snapshot each time a connection is lost. When
+        None (default), no per-connection statistics are collected.
     loop - Optional event loop.
     """
 
@@ -321,6 +324,7 @@ class BaseConnector:
         limit_per_host: int = 0,
         enable_cleanup_closed: bool = False,
         timeout_ceil_threshold: float = 5,
+        conn_stats_callback: Callable[[ConnectionStats], None] | None = None,
     ) -> None:
         if force_close:
             if keepalive_timeout is not None and keepalive_timeout is not sentinel:
@@ -363,7 +367,9 @@ class BaseConnector:
         ] = defaultdict(OrderedDict)
 
         self._loop = loop
-        self._factory = functools.partial(ResponseHandler, loop=loop)
+        self._factory = functools.partial(
+            ResponseHandler, loop=loop, conn_stats_callback=conn_stats_callback
+        )
 
         # start keep-alive connection cleanup task
         self._cleanup_handle: asyncio.TimerHandle | None = None
@@ -1007,6 +1013,7 @@ class TCPConnector(BaseConnector):
         interleave: int | None = None,
         socket_factory: SocketFactoryType | None = None,
         ssl_shutdown_timeout: _SENTINEL | None | float = sentinel,
+        conn_stats_callback: Callable[[ConnectionStats], None] | None = None,
     ):
         super().__init__(
             keepalive_timeout=keepalive_timeout,
@@ -1015,6 +1022,7 @@ class TCPConnector(BaseConnector):
             limit_per_host=limit_per_host,
             enable_cleanup_closed=enable_cleanup_closed,
             timeout_ceil_threshold=timeout_ceil_threshold,
+            conn_stats_callback=conn_stats_callback,
         )
 
         self._ssl: bool | Fingerprint | SSLContext
@@ -1635,12 +1643,14 @@ class UnixConnector(BaseConnector):
         keepalive_timeout: _SENTINEL | float | None = sentinel,
         limit: int = 100,
         limit_per_host: int = 0,
+        conn_stats_callback: Callable[[ConnectionStats], None] | None = None,
     ) -> None:
         super().__init__(
             force_close=force_close,
             keepalive_timeout=keepalive_timeout,
             limit=limit,
             limit_per_host=limit_per_host,
+            conn_stats_callback=conn_stats_callback,
         )
         self._path = path
 
@@ -1695,12 +1705,14 @@ class NamedPipeConnector(BaseConnector):
         keepalive_timeout: _SENTINEL | float | None = sentinel,
         limit: int = 100,
         limit_per_host: int = 0,
+        conn_stats_callback: Callable[[ConnectionStats], None] | None = None,
     ) -> None:
         super().__init__(
             force_close=force_close,
             keepalive_timeout=keepalive_timeout,
             limit=limit,
             limit_per_host=limit_per_host,
+            conn_stats_callback=conn_stats_callback,
         )
         if not isinstance(
             self._loop,

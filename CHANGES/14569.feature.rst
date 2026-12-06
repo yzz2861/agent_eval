@@ -1,0 +1,5 @@
+Added an optional ``conn_stats_callback`` connector parameter that reports a
+finalized :class:`aiohttp.ConnectionStats` snapshot (raw bytes read, decoded
+bytes delivered, responses completed vs. released early) each time a
+connection is lost, so per-connection delivery can be measured across
+keep-alive reuse and redirects -- by :user:`conn-stats-dev`.
