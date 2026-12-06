@@ -2,6 +2,11 @@
 
 ## Development
 
+* Added a ``number_lexeme`` option to ``parse``/``items``/``kvitems`` (and
+  their coroutine, generator and async variants) that delivers the original
+  JSON number token together with its converted value at selected JSON paths.
+  The result is an ``ijson.NumberLexeme`` ``(lexeme, value)`` tuple.  Number
+  conversion errors now report the JSON path at which they occurred.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).

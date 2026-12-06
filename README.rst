@@ -393,6 +393,18 @@ to give users more fine-grained control over certain operations:
   Future versions of ijson
   might change the default value of this option
   to ``True``.
+- The ``number_lexeme`` option (defaults to ``None``)
+  keeps the original lexical representation of numbers at a selected JSON
+  location and delivers it together with the converted value.  Its value can
+  be a JSON path (e.g., ``number_lexeme='meter.item.reading'``), an iterable
+  of such paths, or ``True`` to select every number.  A path selects numbers
+  at that location and in the subtree below it.  For a selected number
+  the event value is an ``ijson.NumberLexeme``, a ``(lexeme, value)`` tuple
+  whose elements are also available as the ``lexeme`` and ``value``
+  attributes.  Both ``items`` and ``kvitems`` inherit this behavior, and for
+  them a path may be relative to their prefix.  Numbers at other locations
+  are converted exactly as before.  Conversion failures raise
+  ``ijson.NumberConversionError`` and include the failing JSON path.
 - The ``multiple_values`` option (defaults to ``False``)
   controls whether multiple top-level values are supported.
   JSON content should contain a single top-level value

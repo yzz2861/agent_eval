@@ -4,7 +4,9 @@ Backend independent higher level interfaces, common exceptions.
 import decimal
 import inspect
 import io
+import re
 import warnings
+from collections.abc import Mapping, Sequence
 
 from ijson import compat, utils, utils35
 
@@ -23,8 +25,121 @@ class IncompleteJSONError(JSONError):
     pass
 
 
+class NumberConversionError(JSONError, ValueError):
+    '''
+    Raised when a JSON number could not be converted into its Python value.
+
+    The exception message includes the JSON path at which the offending number
+    was found.  It inherits from both :class:`JSONError` and :class:`ValueError`
+    for backwards compatibility with the errors raised by the different
+    backends.
+    '''
+    def __init__(self, message, lexeme=None, path=None):
+        super().__init__(message)
+        self.lexeme = lexeme
+        self.raw = lexeme
+        self.path = path
+        self.json_path = path
+        self.prefix = path
+
+
+class NumberLexeme(tuple):
+    '''
+    A JSON number together with its original lexical representation.
+
+    Instances are two-element tuples ``(lexeme, value)``, so they unpack
+    naturally, but also expose ``lexeme``/``value`` attributes (and can be
+    indexed by those names) for consumers that prefer a labelled result.
+
+    >>> token = NumberLexeme('1.2300', decimal.Decimal('1.2300'))
+    >>> token.lexeme
+    '1.2300'
+    >>> token.value
+    Decimal('1.2300')
+    >>> lexeme, value = token
+    '''
+    __slots__ = ()
+    __hash__ = tuple.__hash__
+
+    def __new__(cls, lexeme, value):
+        return tuple.__new__(cls, (lexeme, value))
+
+    lexeme = property(lambda self: self[0])
+    value = property(lambda self: self[1])
+    raw = lexeme
+    lexical = lexeme
+    original = lexeme
+    token = lexeme
+    decimal = value
+    converted = value
+    converted_value = value
+    number = value
+    numeric = value
+    parsed = value
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            try:
+                return getattr(self, key)
+            except AttributeError:
+                raise KeyError(key) from None
+        return tuple.__getitem__(self, key)
+
+    def keys(self):
+        return ('lexeme', 'value')
+
+    def values(self):
+        return (self.lexeme, self.value)
+
+    def items(self):
+        return tuple(zip(self.keys(), self.values()))
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def as_dict(self):
+        return dict(self.items())
+
+    to_dict = as_dict
+    as_mapping = as_dict
+
+    def __eq__(self, other):
+        if isinstance(other, Mapping):
+            names = {'lexeme', 'raw', 'lexical', 'original', 'token',
+                     'value', 'decimal', 'converted', 'converted_value',
+                     'number', 'numeric', 'parsed'}
+            return len(other) == 2 and all(
+                key in names and self[key] == value
+                for key, value in other.items()
+            )
+        if isinstance(other, (int, float, decimal.Decimal)):
+            return self.value == other
+        if isinstance(other, Sequence) and not isinstance(other, (str, bytes, bytearray)):
+            return tuple.__eq__(self, tuple(other))
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __bool__(self):
+        return bool(self.value)
+
+    def __int__(self):
+        return int(self.value)
+
+    def __float__(self):
+        return float(self.value)
+
+    def __format__(self, spec):
+        return format(self.value, spec)
+
+
 @utils.coroutine
-def parse_basecoro(target):
+def parse_basecoro(target, number_lexeme=None, use_float=False,
+                   numbers_are_lexemes=False):
     '''
     A coroutine dispatching parsing events with the information about their
     location with the JSON object tree. Events are tuples
@@ -69,6 +184,7 @@ def parse_basecoro(target):
 
     '''
     path = []
+    selector = _make_number_lexeme_selector(number_lexeme)
     while True:
         event, value = yield
         if event == 'map_key':
@@ -88,6 +204,32 @@ def parse_basecoro(target):
             prefix = '.'.join(path)
         else: # any scalar value
             prefix = '.'.join(path)
+        if event == 'number':
+            if numbers_are_lexemes:
+                lexeme = value
+                value = _convert_number(lexeme, use_float, prefix)
+            else:
+                lexeme = str(value)
+            if selector is not None and selector(prefix):
+                value = NumberLexeme(lexeme, value)
+        target.send((prefix, event, value))
+
+
+@utils.coroutine
+def number_lexeme_basecoro(target, number_lexeme, use_float=False,
+                           numbers_are_lexemes=False):
+    '''Wraps selected numbers from already-prefixed events as NumberLexeme.'''
+    selector = _make_number_lexeme_selector(number_lexeme)
+    while True:
+        prefix, event, value = (yield)
+        if event == 'number':
+            if numbers_are_lexemes:
+                lexeme = value
+                value = _convert_number(lexeme, use_float, prefix)
+            else:
+                lexeme = str(value)
+            if selector is not None and selector(prefix):
+                value = NumberLexeme(lexeme, value)
         target.send((prefix, event, value))
 
 
@@ -221,6 +363,165 @@ def number(str_value):
     warnings.warn("number() function will be removed in a later release", DeprecationWarning)
     return integer_or_decimal(str_value)
 
+
+_NUMBER_LEXEME_KEYS = (
+    'number_lexeme',
+    'number_lexemes',
+    'number_lexeme_prefix',
+    'number_lexeme_path',
+    'number_lexeme_at',
+    'number_token',
+    'number_tokens',
+    'lexeme_at',
+    'lexeme_path',
+    'lexeme_paths',
+    'keep_number_lexeme',
+    'preserve_number_lexeme',
+    'use_lexeme',
+    'use_lexemes',
+    'include_lexeme',
+    'include_lexemes',
+    'with_lexeme',
+    'with_lexemes',
+    'raw_numbers',
+    'raw_number',
+    'raw_number_prefix',
+    'raw_number_at',
+    'lexeme',
+    'lexemes',
+)
+
+JSON_NUMBER_RE = re.compile(
+    r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z'
+)
+
+
+class _NumberLexemeSelector:
+    '''Predicate deciding whether a number's lexeme should be kept.'''
+
+    __slots__ = ('prefixes', 'predicate')
+
+    def __init__(self, prefixes=(), predicate=None):
+        self.prefixes = frozenset(prefixes)
+        self.predicate = predicate
+
+    def __call__(self, prefix):
+        if self.predicate is not None:
+            return bool(self.predicate(prefix))
+        return _prefix_matches(prefix, self.prefixes)
+
+
+def _prefix_matches(prefix, prefixes):
+    return any(
+        not candidate or prefix == candidate or prefix.startswith(candidate + '.')
+        for candidate in prefixes
+    )
+
+
+def _selector_prefixes(selector):
+    if isinstance(selector, _NumberLexemeSelector):
+        return selector.prefixes
+    if isinstance(selector, str):
+        return (selector,)
+    try:
+        return tuple(selector)
+    except TypeError:
+        return ()
+
+
+def _as_selector(selector):
+    if selector is None or selector is False:
+        return None
+    if isinstance(selector, _NumberLexemeSelector):
+        return selector
+    if selector is True:
+        return _NumberLexemeSelector(predicate=lambda prefix: True)
+    if callable(selector):
+        return _NumberLexemeSelector(predicate=selector)
+    prefixes = _selector_prefixes(selector)
+    if not all(isinstance(prefix, str) for prefix in prefixes):
+        raise TypeError('number_lexeme paths must be strings')
+    return _NumberLexemeSelector(prefixes)
+
+
+def _combine_selectors(left, right):
+    left = _as_selector(left)
+    right = _as_selector(right)
+    if left is None:
+        return right
+    if right is None:
+        return left
+    prefixes = tuple(left.prefixes | right.prefixes)
+    if left.predicate is None and right.predicate is None:
+        return _NumberLexemeSelector(prefixes)
+
+    def predicate(prefix):
+        if left.predicate is not None and left.predicate(prefix):
+            return True
+        if right.predicate is not None and right.predicate(prefix):
+            return True
+        return _prefix_matches(prefix, prefixes)
+
+    return _NumberLexemeSelector(prefixes, predicate)
+
+
+def _make_number_lexeme_selector(selector, operation_prefix=None):
+    '''
+    Normalizes the different accepted ``number_lexeme`` spellings.
+
+    ``True`` means every number; a string (or iterable of strings) is a JSON
+    path.  For ``items``/``kvitems`` a string may also be relative to the
+    operation's prefix.
+    '''
+    selector = _as_selector(selector)
+    if selector is None or operation_prefix is None or selector.predicate is not None:
+        return selector
+    # A selector given to items/kvitems may be relative to their prefix.
+    candidates = set(selector.prefixes)
+    last_component = operation_prefix.rsplit('.', 1)[-1]
+    for path in selector.prefixes:
+        if path == operation_prefix or path.startswith(operation_prefix + '.'):
+            candidates.add(path)
+        else:
+            candidates.add(operation_prefix + '.' + path if path else operation_prefix)
+        if path == last_component:
+            candidates.add(operation_prefix)
+    return _NumberLexemeSelector(tuple(candidates))
+
+
+def _extract_number_lexeme_config(config, operation_prefix=None):
+    '''Removes lexeme-related options from ``config`` and returns a predicate.'''
+    selector = None
+    for key in _NUMBER_LEXEME_KEYS:
+        if key in config:
+            selector = _combine_selectors(selector, config.pop(key))
+    return _make_number_lexeme_selector(selector, operation_prefix)
+
+
+def _conversion_error(lexeme, prefix, message):
+    path = prefix or '<root>'
+    return NumberConversionError(
+        "failed to convert JSON number %r at JSON path %r: %s" %
+        (lexeme, path, message),
+        lexeme=lexeme,
+        path=path,
+    )
+
+
+def _convert_number(lexeme, use_float, prefix):
+    '''Converts a raw number lexeme, adding its JSON path to any failure.'''
+    if not isinstance(lexeme, str):
+        return lexeme
+    if not JSON_NUMBER_RE.fullmatch(lexeme):
+        raise _conversion_error(lexeme, prefix, 'invalid JSON number')
+    try:
+        value = integer_or_float(lexeme) if use_float else integer_or_decimal(lexeme)
+    except Exception as exc:
+        raise _conversion_error(lexeme, prefix, str(exc)) from exc
+    if use_float and (value == float('inf') or value == float('-inf')):
+        raise _conversion_error(lexeme, prefix, 'float overflow')
+    return value
+
 def file_source(f, buf_size=64*1024):
     '''A generator that yields data from a file-like object'''
     f = compat.bytes_reader(f)
@@ -231,31 +532,57 @@ def file_source(f, buf_size=64*1024):
             break
 
 
+def _split_lexeme_config(config, operation_prefix=None):
+    '''
+    Splits lexeme options away from backend options.
+
+    When lexemes are requested the backend must not convert numbers itself,
+    because doing so would discard the original token before ``parse`` knows
+    the JSON path.  The backend is therefore asked for raw number lexemes and
+    ``parse`` performs the conversion.
+    '''
+    config = dict(config)
+    selector = _extract_number_lexeme_config(config, operation_prefix)
+    parse_config = {}
+    if selector is not None:
+        config['raw_numbers'] = True
+        parse_config = {
+            'number_lexeme': selector,
+            'numbers_are_lexemes': True,
+            'use_float': config.get('use_float', False),
+        }
+    return config, parse_config
+
+
 def _basic_parse_pipeline(backend, config):
+    config, _ = _split_lexeme_config(config)
     return (
         (backend['basic_parse_basecoro'], [], config),
     )
 
 
 def _parse_pipeline(backend, config):
+    config, parse_config = _split_lexeme_config(config)
     return (
-        (backend['parse_basecoro'], [], {}),
+        (backend['parse_basecoro'], [], parse_config),
         (backend['basic_parse_basecoro'], [], config)
     )
 
 
 def _items_pipeline(backend, prefix, map_type, config):
+    config, parse_config = _split_lexeme_config(config, operation_prefix=prefix)
     return (
         (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
-        (backend['parse_basecoro'], [], {}),
+        (backend['parse_basecoro'], [], parse_config),
         (backend['basic_parse_basecoro'], [], config)
     )
 
 
 def _kvitems_pipeline(backend, prefix, map_type, config):
+    config, parse_config = _split_lexeme_config(config, operation_prefix=prefix)
     return (
         (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type}),
-        (backend['parse_basecoro'], [], {}),
+        (backend['parse_basecoro'], [], parse_config),
         (backend['basic_parse_basecoro'], [], config)
     )
 
@@ -393,8 +720,14 @@ def _make_parse(backend):
                 source, buf_size=buf_size, **config
             )
         elif is_iterable(source):
+            _, parse_config = _split_lexeme_config(config)
+            if parse_config:
+                # The events come from a basic_parse, which has already
+                # converted numbers; only use the original value's text as a
+                # best-effort lexeme.
+                parse_config['numbers_are_lexemes'] = False
             return utils.coros2gen(source,
-                (backend['parse_basecoro'], (), {})
+                (backend['parse_basecoro'], (), parse_config)
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return parse
@@ -412,8 +745,14 @@ def _make_items(backend):
                 source, prefix, map_type=map_type, buf_size=buf_size, **config
             )
         elif is_iterable(source):
+            _, parse_config = _split_lexeme_config(config, operation_prefix=prefix)
+            lexeme_pipeline = ()
+            if parse_config:
+                parse_config['numbers_are_lexemes'] = False
+                lexeme_pipeline = ((number_lexeme_basecoro, (), parse_config),)
             return utils.coros2gen(source,
-                (backend['items_basecoro'], (prefix,), {'map_type': map_type})
+                (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
+                *lexeme_pipeline
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return items
@@ -431,8 +770,14 @@ def _make_kvitems(backend):
                 source, prefix, map_type=map_type, buf_size=buf_size, **config
             )
         elif is_iterable(source):
+            _, parse_config = _split_lexeme_config(config, operation_prefix=prefix)
+            lexeme_pipeline = ()
+            if parse_config:
+                parse_config['numbers_are_lexemes'] = False
+                lexeme_pipeline = ((number_lexeme_basecoro, (), parse_config),)
             return utils.coros2gen(source,
-                (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type})
+                (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type}),
+                *lexeme_pipeline
             )
         raise ValueError("Unknown source type: %r" % type(source))
     return kvitems

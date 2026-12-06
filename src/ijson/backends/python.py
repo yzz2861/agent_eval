@@ -140,7 +140,7 @@ inf = float("inf")
 neg_inf = float("-inf")
 
 @utils.coroutine
-def parse_value(target, multivalue, use_float):
+def parse_value(target, multivalue, use_float, raw_numbers=False):
     """
     Parses results coming out of the Lexer into ijson events, which are sent to
     `target`. A stack keeps track of the type of object being parsed at the time
@@ -222,6 +222,12 @@ def parse_value(target, multivalue, use_float):
                     push(_PARSE_OBJECT_KEY)
             # A number
             else:
+                if raw_numbers:
+                    if 'true'.startswith(symbol) or 'false'.startswith(symbol) or 'null'.startswith(symbol):
+                        raise common.IncompleteJSONError('Incomplete JSON content')
+                    send(('number', symbol))
+                    pop()
+                    continue
                 # JSON numbers can't contain leading zeros
                 if ((len(symbol) > 1 and symbol[0] == '0' and symbol[1] not in ('e', 'E', '.')) or
                     (len(symbol) > 2 and symbol[0:2] == '-0' and symbol[2] not in ('e', 'E', '.'))):
@@ -289,7 +295,7 @@ def parse_string(symbol):
 
 
 def basic_parse_basecoro(target, multiple_values=False, allow_comments=False,
-                         use_float=False):
+                         use_float=False, raw_numbers=False):
     '''
     Iterator yielding unprefixed events.
 
@@ -299,7 +305,8 @@ def basic_parse_basecoro(target, multiple_values=False, allow_comments=False,
     '''
     if allow_comments:
         raise ValueError("Comments are not supported by the python backend")
-    return utf8_encoder(Lexer(parse_value(target, multiple_values, use_float)))
+    return utf8_encoder(Lexer(parse_value(target, multiple_values, use_float,
+                                           raw_numbers=raw_numbers)))
 
 
 common.enrich_backend(globals(), c_comments=False)
