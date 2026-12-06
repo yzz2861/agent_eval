@@ -29,6 +29,7 @@ from h11._state import (
     SERVER,
     SWITCHED_PROTOCOL,
 )
+from h11._stepped import MemoryShortWriter, SteppedSender
 from h11._util import LocalProtocolError, ProtocolError, RemoteProtocolError
 from h11._version import __version__
 
@@ -59,4 +60,6 @@ __all__ = (
     "ProtocolError",
     "LocalProtocolError",
     "RemoteProtocolError",
+    "SteppedSender",
+    "MemoryShortWriter",
 )

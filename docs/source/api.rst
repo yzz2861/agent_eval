@@ -446,6 +446,43 @@ The Connection object
    .. autoattribute:: trailing_data
 
 
+.. _stepped-sending:
+
+Sending with explicit delivery confirmation
+-------------------------------------------
+
+:meth:`Connection.send` generates a whole event's worth of bytes at
+once and immediately advances the connection state, so anything
+watching the connection can't tell the difference between "bytes
+generated" and "bytes actually delivered" -- which matters when the
+underlying transport only accepts a few bytes per ``write()`` call (a
+"short write"). :class:`SteppedSender` wraps a :class:`Connection` and
+makes delivery explicit: each event's bytes are produced by the
+connection's real writer (so the framing is identical to
+:meth:`Connection.send`), but the next event can only be prepared once
+every byte of the previous one has been confirmed as delivered (or
+cancelled).
+
+.. autoclass:: SteppedSender
+
+   .. automethod:: prepare
+   .. automethod:: peek
+   .. automethod:: confirm
+   .. automethod:: write_to
+   .. automethod:: flush_to
+   .. automethod:: cancel
+
+   .. autoattribute:: connection
+   .. autoattribute:: has_pending
+   .. autoattribute:: pending_bytes
+
+.. autoclass:: MemoryShortWriter
+
+   .. automethod:: write
+
+   .. autoattribute:: received
+
+
 .. _error-handling:
 
 Error handling
