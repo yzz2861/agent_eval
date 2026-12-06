@@ -4,6 +4,10 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+- Add ``CronSchedule`` and ``pair_sampling_and_calibration()`` to pair sampling and
+  calibration cron matches by local monthly ordinal, report unpaired occurrences,
+  support month spans and hot-zone windows, and provide bidirectional occurrence lookup.
+
 
 7.0.0 (2026-11-08)
 ------------------

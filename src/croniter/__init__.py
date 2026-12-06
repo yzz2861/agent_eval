@@ -18,6 +18,15 @@ from .croniter import (
     croniter_range,
     datetime_to_timestamp,
 )
+from .schedule_matching import (
+    CronSchedule,
+    MonthlyOccurrencePairing,
+    OccurrencePair,
+    ScheduledOccurrence,
+    ScheduleOccurrencePairing,
+    UnpairedOccurrence,
+    pair_sampling_and_calibration,
+)
 
 __all__ = [
     "DAY_FIELD",
@@ -37,5 +46,12 @@ __all__ = [
     "cron_m",
     "croniter",
     "croniter_range",
+    "CronSchedule",
+    "MonthlyOccurrencePairing",
+    "OccurrencePair",
+    "ScheduledOccurrence",
+    "ScheduleOccurrencePairing",
+    "UnpairedOccurrence",
+    "pair_sampling_and_calibration",
     "datetime_to_timestamp",
 ]

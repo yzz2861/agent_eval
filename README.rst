@@ -452,6 +452,58 @@ List the first Saturday of every month in 2019::
     >>>     print(dt)
 
 
+Pairing two cron schedules by local monthly ordinal
+===================================================
+Use ``CronSchedule`` and ``pair_sampling_and_calibration()`` when sampling and
+calibration are driven by separate cron expressions. Matches are generated with
+``croniter_range`` and numbered in each schedule's own timezone and local month.
+The first sample in a month pairs with the first calibration, and so on. Any
+occurrence without a same-ordinal counterpart is returned explicitly in
+``unpaired``.
+
+The month boundary itself must have a timezone definition. If both schedules use
+the same timezone, that timezone is used automatically; if they differ, pass
+``month_timezone`` explicitly::
+
+    >>> from zoneinfo import ZoneInfo
+    >>> from croniter import CronSchedule, pair_sampling_and_calibration
+    >>> new_york = ZoneInfo("America/New_York")
+    >>> los_angeles = ZoneInfo("America/Los_Angeles")
+    >>> sampling = CronSchedule("0 9 * * 1", new_york)
+    >>> calibration = CronSchedule("0 8 * * 2", los_angeles)
+    >>> pairing = pair_sampling_and_calibration(
+    ...     sampling,
+    ...     calibration,
+    ...     (2026, 3),
+    ...     (2026, 4),
+    ...     month_timezone=new_york,
+    ... )
+
+A hot-zone window can limit the query to aware datetimes while preserving each
+occurrence's ordinal in the full local month::
+
+    >>> from datetime import datetime
+    >>> hot_zone_window = (
+    ...     datetime(2026, 3, 16, 8, tzinfo=new_york),
+    ...     datetime(2026, 3, 17, 10, tzinfo=new_york),
+    ... )
+    >>> pairing = pair_sampling_and_calibration(
+    ...     sampling,
+    ...     calibration,
+    ...     (2026, 3),
+    ...     month_timezone=new_york,
+    ...     hot_zone_window=hot_zone_window,
+    ... )
+
+Use ``lookup_occurrence()`` for bidirectional lookup. Passing either a sampling
+or calibration datetime returns the containing ``OccurrencePair``; an unpaired
+datetime returns its ``UnpairedOccurrence`` instead. Window filtering can itself
+leave an occurrence unpaired; the reason distinguishes that from an ordinal that
+is absent in the full local month.
+Use ``lookup_ordinal(month, ordinal)`` to retrieve the same result by local
+monthly ordinal.
+
+
 Hashed expressions
 ==================
 
