@@ -46,6 +46,7 @@ from falcon._typing import AsgiSend
 from falcon._typing import AsgiSinkCallable
 from falcon._typing import AsyncMiddleware
 from falcon._typing import Resource
+from falcon._typing import SerializeSync
 from falcon._typing import SinkPrefix
 import falcon.app
 from falcon.app_helpers import AsyncPreparedMiddlewareResult
@@ -62,7 +63,9 @@ from falcon.errors import HTTPBadRequest
 from falcon.errors import WebSocketDisconnected
 from falcon.http_error import HTTPError
 from falcon.http_status import HTTPStatus
+from falcon.media.base import BaseHandler
 from falcon.media.multipart import MultipartFormHandler
+from falcon.typing import MediaStream
 from falcon.util.deprecation import DeprecatedWarning
 from falcon.util.misc import _has_arg_name
 from falcon.util.misc import is_python_func
@@ -93,6 +96,13 @@ _BODILESS_STATUS_CODES = frozenset([100, 101, 204, 304])
 _TYPELESS_STATUS_CODES = frozenset([204, 304])
 
 _FALLBACK_WS_ERROR_CODE = 3011
+
+
+class _MediaStreamFinished:
+    """Sentinel used to signal that a media stream producer has finished."""
+
+
+_MEDIA_STREAM_FINISHED = _MediaStreamFinished()
 
 
 class App(falcon.app.App[_ReqT, _RespT]):
@@ -656,6 +666,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
         try:
             resp_status: int = resp.status_code
             default_media_type: str | None = self.resp_options.default_media_type
+            media_stream = getattr(resp, '_media_stream', None)
+            if data is not None:
+                media_stream = None
 
             if req.method == 'HEAD' or resp_status in _BODILESS_STATUS_CODES:
                 #
@@ -706,12 +719,12 @@ class App(falcon.app.App[_ReqT, _RespT]):
                     self._schedule_callbacks(resp)
                 return
 
-            # NOTE(vytas): Server-sent events take precedence over data (if any),
-            #   and they are rendered outside of this try block (along with
+            # NOTE(vytas): Server-sent events take precedence over data (if
+            #   any), and are rendered outside this try block (along with
             #   streams) below.
             # PERF(vytas): Operate directly on the resp private interface to
             #   reduce overhead since this is a hot/critical code path.
-            if data is not None and not resp._sse:
+            if data is not None and not resp._sse and not media_stream:
                 # PERF(kgriffs): Böse mußt sein. Operate directly on resp._headers
                 #   to reduce overhead since this is a hot/critical code path.
                 # NOTE(kgriffs): We always set content-length to match the
@@ -753,6 +766,19 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
         # PERF(vytas): Operate directly on the resp private interface to reduce
         #   overhead since this is a hot/critical code path.
+        if media_stream:
+            await self._send_media_stream(
+                resp,
+                media_stream,
+                receive,
+                send,
+                resp_status,
+                default_media_type,
+            )
+            if resp._registered_callbacks:
+                self._schedule_callbacks(resp)
+            return
+
         if resp._sse:
             sse_emitter = resp._sse
             if isasyncgenfunction(sse_emitter):
@@ -911,6 +937,157 @@ class App(falcon.app.App[_ReqT, _RespT]):
         #   off a function call since this is a hot/critical code path.
         if resp._registered_callbacks:
             self._schedule_callbacks(resp)
+
+    async def _send_media_stream(
+        self,
+        resp: Response,
+        media_stream: MediaStream,
+        receive: AsgiReceive,
+        send: AsgiSend,
+        resp_status: int,
+        default_media_type: str | None,
+    ) -> None:
+        """Serialize and send a response media stream.
+
+        Args:
+            resp: Response object containing the media stream and options.
+            media_stream: Async iterator yielding media objects.
+            receive: ASGI callable used to detect client disconnection.
+            send: ASGI callable used to send response events.
+            resp_status: HTTP status code to send in the response start event.
+            default_media_type: Media type to use when the response does not
+                specify one.
+        """
+        handler, serialize_sync = self._resolve_media_stream_handler(resp)
+        media_queue: asyncio.Queue[bytes | Exception | _MediaStreamFinished] = (
+            asyncio.Queue()
+        )
+        disconnected = asyncio.Event()
+
+        async def watch_disconnect() -> None:
+            while True:
+                received_event = await receive()
+                if received_event['type'] == EventType.HTTP_DISCONNECT:
+                    disconnected.set()
+                    break
+
+        watcher = asyncio.create_task(watch_disconnect())
+        producer = asyncio.create_task(
+            self._produce_media_stream(
+                media_stream,
+                handler,
+                serialize_sync,
+                resp.content_type,
+                media_queue,
+                _MEDIA_STREAM_FINISHED,
+            )
+        )
+        should_close_media_stream = False
+
+        try:
+            await send(
+                {
+                    'type': EventType.HTTP_RESPONSE_START,
+                    'status': resp_status,
+                    'headers': resp._asgi_headers(default_media_type),
+                }
+            )
+
+            queue_getter = asyncio.create_task(media_queue.get())
+
+            while True:
+                done, _pending = await asyncio.wait(
+                    {
+                        watcher,
+                        queue_getter,
+                    },
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if disconnected.is_set():
+                    should_close_media_stream = True
+                    return
+
+                if queue_getter not in done:
+                    continue
+
+                queued_item = queue_getter.result()
+                if queued_item is _MEDIA_STREAM_FINISHED:
+                    break
+
+                if isinstance(queued_item, Exception):
+                    raise queued_item
+
+                await send(
+                    {
+                        'type': EventType.HTTP_RESPONSE_BODY,
+                        'body': queued_item,
+                        'more_body': True,
+                    }
+                )
+                await asyncio.sleep(0)
+                queue_getter = asyncio.create_task(media_queue.get())
+        finally:
+            for task in (producer, watcher, queue_getter):
+                if not task.done():
+                    task.cancel()
+
+            for task in (producer, watcher, queue_getter):
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            if producer.cancelled():
+                should_close_media_stream = True
+
+            close = getattr(media_stream, 'aclose', None)
+            if should_close_media_stream and close is not None:
+                await close()
+
+        await send(_EVT_RESP_EOF)
+
+    @staticmethod
+    def _resolve_media_stream_handler(
+        resp: Response,
+    ) -> tuple[BaseHandler, SerializeSync | None]:
+        """Resolve the media handler used by a streaming media response."""
+
+        if not resp.content_type:
+            resp.content_type = resp.options.default_media_type
+
+        handler, serialize_sync, _ = resp.options.media_handlers._resolve(
+            resp.content_type, resp.options.default_media_type
+        )
+        assert handler is not None
+
+        return handler, serialize_sync
+
+    @staticmethod
+    async def _produce_media_stream(
+        media_stream: MediaStream,
+        handler: BaseHandler,
+        serialize_sync: SerializeSync | None,
+        content_type: str,
+        media_queue: asyncio.Queue[bytes | Exception | _MediaStreamFinished],
+        stream_finished: _MediaStreamFinished,
+    ) -> None:
+        """Serialize media stream items and place them on a queue."""
+
+        try:
+            async for media_item in media_stream:
+                if serialize_sync:
+                    serialized_media = serialize_sync(media_item)
+                else:
+                    serialized_media = await handler.serialize_async(
+                        media_item, content_type
+                    )
+
+                await media_queue.put(serialized_media)
+        except Exception as ex:
+            await media_queue.put(ex)
+        finally:
+            await media_queue.put(stream_finished)
 
     def add_middleware(
         self,

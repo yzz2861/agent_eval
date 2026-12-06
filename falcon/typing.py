@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     'Headers',
+    'MediaStream',
     'ReadableIO',
     'AsyncReadableIO',
     'SSEEmitter',
@@ -35,6 +36,12 @@ Headers = dict[str, str]
 annotated as a read-only mapping instead of this type.)
 
 .. versionadded:: 4.0
+"""
+
+MediaStream = AsyncIterator[object]
+"""Async iterator over media objects to serialize and stream individually.
+
+.. versionadded:: 4.5
 """
 
 

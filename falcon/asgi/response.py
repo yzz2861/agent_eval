@@ -29,6 +29,7 @@ from falcon import response
 from falcon._typing import _UNSET
 from falcon._typing import ResponseCallbacks
 from falcon.typing import AsyncReadableIO
+from falcon.typing import MediaStream
 from falcon.typing import SSEEmitter
 from falcon.util.misc import _encode_items_to_latin1
 from falcon.util.misc import is_python_func
@@ -50,6 +51,7 @@ class Response(response.Response):
     #   us avoid having to implement __init__ and incur the overhead of
     #   an additional function call.
     _sse: SSEEmitter | None = None
+    _media_stream: MediaStream | None = None
     _registered_callbacks: list[ResponseCallbacks] | None = None
 
     stream: AsyncReadableIO | AsyncIterator[bytes] | None  # type: ignore[assignment]
@@ -88,6 +90,28 @@ class Response(response.Response):
     Note:
         If the stream length is known in advance, you may wish to
         also set the Content-Length header on the response.
+    """
+
+    media_stream: MediaStream | None
+    """Async iterator whose objects are serialized and streamed individually.
+
+    Each object is passed to the media handler selected for the response
+    content type, or the configured default media type when it is not set.
+    Serialized objects are sent as separate ASGI body events, allowing clients
+    to process completed results before slower ones finish.
+
+    Applications include a stable position or identifier in each object when
+    results may become available out of order. Exceptions raised by the
+    iterator are handled by Falcon's normal error handling; catch errors for
+    individual business items in the application and yield an error object at
+    the corresponding position instead.
+
+    If the client disconnects or the request task is cancelled, Falcon closes
+    the iterator so that cleanup in an async context manager or try/finally
+    block propagates cancellation to still-running work.
+
+    This attribute takes precedence over the stream and SSE attributes, while
+    text, data, and media continue to take precedence when they are set.
     """
 
     @property
@@ -141,6 +165,25 @@ class Response(response.Response):
     @sse.setter
     def sse(self, value: SSEEmitter | None) -> None:
         self._sse = value
+
+    @property
+    def media_stream(self) -> MediaStream | None:
+        """Get the async iterator used to stream serialized media objects."""
+
+        return self._media_stream
+
+    @media_stream.setter
+    def media_stream(self, value: MediaStream | None) -> None:
+        """Set the async iterator used to stream serialized media objects."""
+
+        if value is not None and not isinstance(value, AsyncIterator):
+            raise TypeError(
+                'Response.media_stream must be an async iterable, not an '
+                'async generator function. Obtain an iterator by calling the '
+                'function first.'
+            )
+
+        self._media_stream = value
 
     def set_stream(
         self,
