@@ -1561,6 +1561,168 @@ def croniter_range(
         return
 
 
+class CroniterIntersection:
+    """
+    Result of croniter_intersection().
+
+    Attributes:
+        status: one of MATCH, NO_MATCH or BUDGET_EXHAUSTED.
+        match: the first fire time shared by both expressions, or None when
+            no shared fire time was found.
+        certain_until: the instant up to which the answer is certain: no
+            shared fire time exists at or before it (within the scanned
+            window). None means the certainty is unbounded, which happens
+            when one of the expressions provably has no further fire times.
+        iterations: how many schedule steps (get_next calls) the search
+            consumed across both expressions.
+    """
+
+    MATCH = "match"
+    NO_MATCH = "no_match"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+
+    __slots__ = ("status", "match", "certain_until", "iterations")
+
+    def __init__(self, status, match, certain_until, iterations):
+        self.status = status
+        self.match = match
+        self.certain_until = certain_until
+        self.iterations = iterations
+
+    @property
+    def is_match(self):
+        return self.status == self.MATCH
+
+    @property
+    def is_certain(self):
+        """True when the whole requested window was scanned (no budget cut)."""
+        return self.status in (self.MATCH, self.NO_MATCH)
+
+    def __eq__(self, other):
+        if not isinstance(other, CroniterIntersection):
+            return NotImplemented
+        return all(getattr(self, k) == getattr(other, k) for k in self.__slots__)
+
+    def __repr__(self):
+        return (
+            f"{type(self).__name__}(status={self.status!r}, match={self.match!r}, "
+            f"certain_until={self.certain_until!r}, iterations={self.iterations!r})"
+        )
+
+
+class _BudgetExhausted(Exception):
+    pass
+
+
+def _intersection_coerce_dt(value, tzinfo):
+    if isinstance(value, (int, float)):
+        return datetime.datetime.fromtimestamp(value, tz=tzinfo or UTC_DT)
+    if tzinfo is not None:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=tzinfo)
+        return value.astimezone(tzinfo)
+    return value
+
+
+def croniter_intersection(
+    expr_a,
+    expr_b,
+    start_time=None,
+    end_time=None,
+    max_iterations=None,
+    day_or=True,
+    second_at_beginning=False,
+    tzinfo=None,
+    max_years_between_matches=None,
+    _croniter=None,
+):
+    """
+    Search for the first fire time shared by two cron expressions, scanning
+    forward from start_time (inclusive) to end_time (exclusive).
+
+    max_iterations caps how many schedule steps (get_next calls, including
+    the two priming steps) the search may consume across both expressions;
+    None means no cap. When the cap is hit, the returned
+    CroniterIntersection has status BUDGET_EXHAUSTED and its certain_until
+    tells up to which instant the absence of a shared fire time is proven,
+    so the caller can either approve the certain prefix, resume the search
+    from certain_until, or retry with a larger budget.
+
+    start_time/end_time accept aware or naive datetimes or UNIX timestamps;
+    tzinfo localizes naive values (or converts aware ones), so any timezone
+    and any start point can be used. Expressions may use the 6-field
+    (seconds) and 7-field (seconds + year) formats, see
+    second_at_beginning.
+    """
+    _croniter = _croniter or croniter
+    if start_time is None:
+        start_time = datetime.datetime.now(tzinfo or UTC_DT)
+    start_time = _intersection_coerce_dt(start_time, tzinfo)
+    if end_time is not None:
+        end_time = _intersection_coerce_dt(end_time, tzinfo)
+        if end_time <= start_time:
+            raise ValueError(f"end_time ({end_time!r}) must be after start_time ({start_time!r})")
+    if max_iterations is not None:
+        if isinstance(max_iterations, bool) or not isinstance(max_iterations, int):
+            raise TypeError(
+                "max_iterations must be an int >= 1 or None, "
+                f"not {type(max_iterations).__name__} (got {max_iterations!r})"
+            )
+        if max_iterations < 1:
+            raise ValueError(
+                f"max_iterations must be an int >= 1 or None, not {max_iterations!r}"
+            )
+    if max_years_between_matches is None and end_time is not None:
+        max_years_between_matches = end_time.year - start_time.year + 2
+
+    def make_it(expr):
+        return _croniter(
+            expr,
+            start_time,
+            ret_type=datetime.datetime,
+            day_or=day_or,
+            max_years_between_matches=max_years_between_matches,
+            second_at_beginning=second_at_beginning,
+        )
+
+    it_a, it_b = make_it(expr_a), make_it(expr_b)
+    iterations = 0
+
+    def fire(it):
+        nonlocal iterations
+        if max_iterations is not None and iterations >= max_iterations:
+            raise _BudgetExhausted
+        iterations += 1
+        try:
+            return it.get_next(datetime.datetime)
+        except CroniterBadDateError:
+            return None
+
+    certain_until = start_time
+    try:
+        next_a = fire(it_a)
+        next_b = fire(it_b)
+        while next_a is not None and next_b is not None:
+            certain_until = min(next_a, next_b)
+            if end_time is not None and certain_until >= end_time:
+                break
+            if next_a == next_b:
+                return CroniterIntersection(
+                    CroniterIntersection.MATCH, next_a, next_a, iterations
+                )
+            if next_a < next_b:
+                next_a = fire(it_a)
+            else:
+                next_b = fire(it_b)
+        return CroniterIntersection(
+            CroniterIntersection.NO_MATCH, None, end_time, iterations
+        )
+    except _BudgetExhausted:
+        return CroniterIntersection(
+            CroniterIntersection.BUDGET_EXHAUSTED, None, certain_until, iterations
+        )
+
+
 class HashExpander:
     def __init__(self, cronit):
         self.cron = cronit

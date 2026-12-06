@@ -452,6 +452,17 @@ List the first Saturday of every month in 2019::
     >>>     print(dt)
 
 
+Checking whether two schedules ever coincide
+==============================================
+Use the ``croniter_intersection()`` function to find the first fire time shared by two cron expressions, scanning forward from ``start_time`` (inclusive) to the optional ``end_time`` (exclusive). Both 6-field (seconds) and 7-field (seconds + year) expressions are supported, and ``start_time``/``end_time`` may be naive or timezone-aware datetimes (or UNIX timestamps, combined with the ``tzinfo`` argument), so any timezone and start point works.
+
+The ``max_iterations`` argument caps how many schedule steps the search may consume. The returned ``CroniterIntersection`` reports one of three statuses: ``match`` (``match`` holds the first shared fire time), ``no_match`` (the whole window was scanned, no shared fire time exists), or ``budget_exhausted``. In the last case ``certain_until`` tells up to which instant the absence of a shared fire time is proven, so the caller can approve the certain prefix, resume the search from ``certain_until``, or retry with a larger budget::
+
+    >>> from croniter import croniter_intersection
+    >>> croniter_intersection("30 9 * * *", "30 9 * * 1", datetime(2026, 12, 8), day_or=False)
+    CroniterIntersection(status='match', match=datetime.datetime(2026, 12, 14, 9, 30), certain_until=datetime.datetime(2026, 12, 14, 9, 30), iterations=8)
+
+
 Hashed expressions
 ==================
 
