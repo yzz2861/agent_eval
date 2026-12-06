@@ -713,6 +713,9 @@ class MongoDBDataStore(BaseExternalDataStore):
         *,
         decrement_running_job_count: bool = True,
     ) -> JobReleased:
+        if result.scheduler_id is None:
+            result = attrs.evolve(result, scheduler_id=scheduler_id)
+
         # Record the job result
         if result.expires_at > result.finished_at:
             document = result.marshal(self.serializer)

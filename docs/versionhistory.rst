@@ -6,6 +6,11 @@ APScheduler, see the :doc:`migration section <migration>`.
 
 **UNRELEASED**
 
+- Added a two-phase job ticket flow: ``read_jobs()`` reserves jobs for a short period,
+  ``claim_job()`` atomically claims a valid ticket before execution, and expired
+  unclaimed reservations return to the queue. ``acquire_jobs()`` remains compatible and
+  reserves and claims in one step. Job results now carry the producing scheduler, the
+  ticket token, queued/reserved/claimed timestamps, and stale-result attribution.
 - **BREAKING** Switched the MongoDB data store to use the asynchronous API in
   ``pymongo`` and bumped the minimum ``pymongo`` version to v4.13.0
 - Bumped up the CBOR serializer's ``cbor2`` dependency to v6.0+

@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 from logging import Logger
 from typing import Any, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import anyio
 import attrs
@@ -379,6 +379,9 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("created_at", timestamp_type, nullable=False, index=True),
             Column("acquired_by", Unicode(500), index=True),
             Column("acquired_until", timestamp_type),
+            Column("acquired_at", timestamp_type),
+            Column("claimed_at", timestamp_type),
+            Column("claim_token", Uuid),
         )
         Table(
             "job_results",
@@ -390,6 +393,12 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
             Column("expires_at", timestamp_type, nullable=False, index=True),
             Column("exception", LargeBinary),
             Column("return_value", LargeBinary),
+            Column("scheduler_id", Unicode(500)),
+            Column("claim_token", Uuid),
+            Column("created_at", timestamp_type),
+            Column("acquired_at", timestamp_type),
+            Column("claimed_at", timestamp_type),
+            Column("stale", Boolean, nullable=False, server_default=literal(False)),
         )
         return metadata
 
@@ -916,6 +925,7 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                     running_job_count_increments: dict[str, int] = defaultdict(
                         lambda: 0
                     )
+                    claim_token = uuid4()
                     for row in result:
                         job_dict = row._asdict()
                         task_max_running_jobs = job_dict.pop("max_running_jobs")
@@ -972,7 +982,10 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         task_job_slots_left[job.task_id] -= 1
                         running_job_count_increments[job.task_id] += 1
                         job.acquired_by = scheduler_id
+                        job.acquired_at = now
                         job.acquired_until = acquired_until
+                        job.claimed_at = now
+                        job.claim_token = claim_token
                         acquired_jobs.append(job)
                         events.append(
                             JobAcquired.from_job(job, scheduler_id=scheduler_id)
@@ -984,7 +997,11 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
                         update = (
                             self._t_jobs.update()
                             .values(
-                                acquired_by=scheduler_id, acquired_until=acquired_until
+                                acquired_by=scheduler_id,
+                                acquired_at=now,
+                                acquired_until=acquired_until,
+                                claimed_at=now,
+                                claim_token=claim_token,
                             )
                             .where(self._t_jobs.c.id.in_(acquired_job_ids))
                         )
@@ -1044,6 +1061,9 @@ class SQLAlchemyDataStore(BaseExternalDataStore):
         *,
         decrement_running_job_count: bool = True,
     ) -> JobReleased:
+        if result.scheduler_id is None:
+            result = attrs.evolve(result, scheduler_id=scheduler_id)
+
         # Record the job result
         if result.expires_at > result.finished_at:
             marshalled = result.marshal(self.serializer)

@@ -18,6 +18,7 @@ from ._events import JobAdded as JobAdded
 from ._events import JobDeserializationFailed as JobDeserializationFailed
 from ._events import JobReleased as JobReleased
 from ._events import JobRemoved as JobRemoved
+from ._events import JobReservationExpired as JobReservationExpired
 from ._events import ScheduleAdded as ScheduleAdded
 from ._events import ScheduleDeserializationFailed as ScheduleDeserializationFailed
 from ._events import ScheduleRemoved as ScheduleRemoved
@@ -45,6 +46,7 @@ from ._schedulers.async_ import AsyncScheduler as AsyncScheduler
 from ._schedulers.sync import Scheduler as Scheduler
 from ._structures import Job as Job
 from ._structures import JobResult as JobResult
+from ._structures import JobTicket as JobTicket
 from ._structures import Schedule as Schedule
 from ._structures import ScheduleResult as ScheduleResult
 from ._structures import Task as Task

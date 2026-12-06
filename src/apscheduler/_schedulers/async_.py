@@ -34,6 +34,7 @@ from .._enums import CoalescePolicy, ConflictPolicy, JobOutcome, RunState, Sched
 from .._events import (
     Event,
     JobReleased,
+    JobReservationExpired,
     ScheduleAdded,
     SchedulerStarted,
     SchedulerStopped,
@@ -714,6 +715,32 @@ class AsyncScheduler:
         self._check_initialized()
         return await self.data_store.get_jobs()
 
+    async def read_jobs(self, limit: int | None = None) -> Sequence[Job]:
+        """
+        Read job tickets and reserve the returned jobs for this scheduler.
+
+        The jobs are only reserved for ``lease_duration``; call :meth:`claim_job`
+        before executing them. This allows a candidate list to be shown first and for
+        unclaimed entries to become available to other schedulers after a short hold.
+
+        :param limit: maximum number of job tickets to read
+        :return: the reserved jobs
+        """
+        self._check_initialized()
+        return await self.data_store.read_jobs(
+            self.identity, self.lease_duration, limit
+        )
+
+    async def claim_job(self, job: Job) -> bool:
+        """
+        Claim a job ticket previously returned by :meth:`read_jobs`.
+
+        :param job: the job ticket to claim
+        :return: ``True`` if the ticket was still valid and is now claimed
+        """
+        self._check_initialized()
+        return await self.data_store.claim_job(self.identity, job, self.lease_duration)
+
     async def get_job_result(
         self, job_id: UUID, *, wait: bool = True
     ) -> JobResult | None:
@@ -1139,7 +1166,8 @@ class AsyncScheduler:
             # Fetch new jobs every time
             exit_stack.enter_context(
                 self.event_broker.subscribe(
-                    check_queue_capacity, {JobAdded, JobReleased}
+                    check_queue_capacity,
+                    {JobAdded, JobReleased, JobReservationExpired},
                 )
             )
 
@@ -1150,10 +1178,18 @@ class AsyncScheduler:
             while self._state is RunState.started:
                 limit = self.max_concurrent_jobs - len(self._running_jobs)
                 if limit > 0:
-                    jobs = await self.data_store.acquire_jobs(
+                    jobs = await self.data_store.read_jobs(
                         self.identity, self.lease_duration, limit
                     )
                     for job in jobs:
+                        if not await self.data_store.claim_job(
+                            self.identity, job, self.lease_duration
+                        ):
+                            self.logger.info(
+                                "Discarding expired ticket for job %s", job.id
+                            )
+                            continue
+
                         task = await self.data_store.get_task(job.task_id)
                         func = self._get_task_callable(task)
                         self._running_jobs.add(job)
@@ -1173,6 +1209,17 @@ class AsyncScheduler:
 
     async def _run_job(self, job: Job, func: Callable[..., Any], executor: str) -> None:
         try:
+            # Re-validate the ticket immediately before running. A scheduler must never
+            # execute a job whose reservation expired or was taken over in the meantime.
+            if not await self.data_store.claim_job(
+                self.identity, job, self.lease_duration
+            ):
+                self.logger.info(
+                    "Not executing job %s because its ticket is no longer valid",
+                    job.id,
+                )
+                return
+
             # Check if the job started before the deadline
             start_time = datetime.now(UTC)
             if job.start_deadline is not None and start_time > job.start_deadline:
@@ -1226,4 +1273,4 @@ class AsyncScheduler:
             finally:
                 current_job.reset(token)
         finally:
-            self._running_jobs.remove(job)
+            self._running_jobs.discard(job)

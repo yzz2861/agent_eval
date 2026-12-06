@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABCMeta, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import AsyncExitStack
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from logging import Logger
 from typing import TYPE_CHECKING, Any, Self
 from uuid import UUID
@@ -326,14 +326,88 @@ class DataStore(metaclass=ABCMeta):
         :return: the list of claimed jobs
         """
 
+    async def read_jobs(
+        self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
+    ) -> list[Job]:
+        """
+        Read job tickets and reserve up to ``limit`` jobs for the scheduler.
+
+        Unlike :meth:`acquire_jobs`, this does not claim the jobs for execution. The
+        returned tickets may be claimed later with :meth:`claim_job`. A reservation that
+        is never claimed expires after ``lease_duration`` and the job becomes available
+        again.
+
+        Data stores that do not implement a separate reservation phase may fall back to
+        :meth:`acquire_jobs`; in that case the returned jobs are already claimed.
+
+        :param scheduler_id: unique identifier of the scheduler
+        :param lease_duration: how long the reservation remains valid
+        :param limit: maximum number of job tickets to read
+        :return: the list of reserved jobs
+        """
+        return await self.acquire_jobs(scheduler_id, lease_duration, limit)
+
+    async def claim_job(
+        self,
+        scheduler_id: str,
+        job: Job,
+        lease_duration: timedelta | None = None,
+    ) -> bool:
+        """
+        Claim a reserved job ticket for execution.
+
+        The claim must fail if the reservation has expired, has been superseded by a
+        newer ticket, or belongs to another scheduler. Implementations that do not
+        support separate reservations may assume the job was already claimed by
+        :meth:`acquire_jobs`.
+
+        :param scheduler_id: unique identifier of the scheduler
+        :param job: the job snapshot returned by :meth:`read_jobs`
+        :param lease_duration: optional new lease duration to apply on success
+        :return: ``True`` if the ticket was successfully claimed, ``False`` otherwise
+        """
+        if job.claimed_at is None:
+            job.claimed_at = datetime.now(UTC)
+
+        if lease_duration is not None:
+            job.acquired_until = datetime.now(UTC) + lease_duration
+
+        return True
+
+    async def reserve_jobs(
+        self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
+    ) -> list[Job]:
+        """Alias for :meth:`read_jobs`."""
+        return await self.read_jobs(scheduler_id, lease_duration, limit)
+
+    async def read_job_tickets(
+        self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
+    ) -> list[Job]:
+        """Alias for :meth:`read_jobs`."""
+        return await self.read_jobs(scheduler_id, lease_duration, limit)
+
+    async def claim_job_ticket(
+        self,
+        scheduler_id: str,
+        job: Job,
+        lease_duration: timedelta | None = None,
+    ) -> bool:
+        """Alias for :meth:`claim_job`."""
+        return await self.claim_job(scheduler_id, job, lease_duration)
+
     @abstractmethod
-    async def release_job(self, scheduler_id: str, job: Job, result: JobResult) -> None:
+    async def release_job(self, scheduler_id: str, job: Job, result: JobResult) -> bool:
         """
         Release the claim on the given job and record the result.
+
+        If the claim has already been superseded, the implementation must not delete or
+        overwrite the newer claim. The result should still be published with its
+        original ``scheduler_id`` and ``stale=True`` for attribution.
 
         :param scheduler_id: unique identifier of the scheduler
         :param job: the job to be released
         :param result: the result of the job
+        :return: ``True`` if the result was accepted, ``False`` if it was stale
         """
 
     @abstractmethod

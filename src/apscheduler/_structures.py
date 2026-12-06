@@ -283,6 +283,12 @@ class Job:
         acquired the job for execution
     :var str | None acquired_until: the time after which other schedulers are free to
         acquire the job for processing even if it is still marked as acquired
+    :var ~datetime.datetime | None acquired_at: the time when a scheduler read this
+        job's ticket and reserved it for processing
+    :var ~datetime.datetime | None claimed_at: the time when a scheduler claimed the
+        ticket for actual execution (``None`` while the ticket is merely reserved)
+    :var ~uuid.UUID | None claim_token: unique token for the current reservation and
+        claim; stale results carrying an older token are not allowed to release the job
     """
 
     id: UUID = attrs.field(factory=uuid4, on_setattr=frozen)
@@ -317,6 +323,29 @@ class Job:
     acquired_until: datetime | None = attrs.field(
         converter=as_aware_datetime, default=None, repr=False
     )
+    acquired_at: datetime | None = attrs.field(
+        converter=as_aware_datetime, default=None, repr=False
+    )
+    claimed_at: datetime | None = attrs.field(
+        converter=as_aware_datetime, default=None, repr=False
+    )
+    claim_token: UUID | None = attrs.field(default=None, repr=False)
+
+    @property
+    def pending_duration(self) -> timedelta:
+        """Time spent waiting for the current ticket to be claimed."""
+        end = self.claimed_at or datetime.now(UTC)
+        return end - self.created_at
+
+    @property
+    def claim_wait_time(self) -> timedelta:
+        """Alias for :attr:`pending_duration`."""
+        return self.pending_duration
+
+    @property
+    def time_to_claim(self) -> timedelta:
+        """Alias for :attr:`pending_duration`."""
+        return self.pending_duration
 
     @property
     def original_scheduled_time(self) -> datetime | None:
@@ -356,6 +385,11 @@ class Job:
         return NotImplemented
 
 
+# Compatibility alias: a job snapshot carrying a reservation is also exposed as a
+# "ticket" in the two-phase acquisition flow.
+JobTicket = Job
+
+
 @attrs.define(kw_only=True, frozen=True, eq=False)
 class JobResult:
     """
@@ -372,6 +406,14 @@ class JobResult:
         exception being raised
     :var return_value: the return value from the task function (if the job ran to
         completion successfully)
+    :var str | None scheduler_id: ID of the scheduler that produced this result
+    :var ~uuid.UUID | None claim_token: the ticket token under which the job ran
+    :var ~datetime.datetime | None created_at: the time the job was queued
+    :var ~datetime.datetime | None acquired_at: the time a scheduler reserved the job
+    :var ~datetime.datetime | None claimed_at: the time the reservation was claimed for
+        execution
+    :var bool stale: ``True`` if this result belongs to a reservation that was
+        superseded before (or during) execution
     """
 
     job_id: UUID
@@ -381,6 +423,18 @@ class JobResult:
     expires_at: datetime = attrs.field(converter=as_aware_datetime, repr=False)
     exception: BaseException | None = attrs.field(default=None, repr=False)
     return_value: Any = attrs.field(default=None, repr=False)
+    scheduler_id: str | None = attrs.field(default=None, repr=False)
+    claim_token: UUID | None = attrs.field(default=None, repr=False)
+    created_at: datetime | None = attrs.field(
+        converter=as_aware_datetime, default=None, repr=False
+    )
+    acquired_at: datetime | None = attrs.field(
+        converter=as_aware_datetime, default=None, repr=False
+    )
+    claimed_at: datetime | None = attrs.field(
+        converter=as_aware_datetime, default=None, repr=False
+    )
+    stale: bool = attrs.field(default=False, repr=False)
 
     @classmethod
     def from_job(
@@ -392,6 +446,7 @@ class JobResult:
         started_at: datetime | None = None,
         exception: BaseException | None = None,
         return_value: Any = None,
+        scheduler_id: str | None = None,
     ) -> JobResult:
         real_finished_at = finished_at or datetime.now(UTC)
         expires_at = real_finished_at + job.result_expiration_time
@@ -403,7 +458,38 @@ class JobResult:
             expires_at=expires_at,
             exception=exception,
             return_value=return_value,
+            scheduler_id=scheduler_id,
+            claim_token=job.claim_token,
+            created_at=job.created_at,
+            acquired_at=job.acquired_at,
+            claimed_at=job.claimed_at,
         )
+
+    @property
+    def pending_duration(self) -> timedelta:
+        """Time from queuing to claiming (or to the furthest known stage)."""
+        end = self.claimed_at or self.started_at or self.finished_at
+        start = self.created_at or self.acquired_at
+        if start is None:
+            return timedelta()
+        return end - start
+
+    @property
+    def claim_wait_time(self) -> timedelta:
+        """Alias for :attr:`pending_duration`."""
+        return self.pending_duration
+
+    @property
+    def time_to_claim(self) -> timedelta:
+        """Alias for :attr:`pending_duration`."""
+        return self.pending_duration
+
+    @property
+    def execution_duration(self) -> timedelta | None:
+        """Time between the executor starting and finishing the job."""
+        if self.started_at is None:
+            return None
+        return self.finished_at - self.started_at
 
     def marshal(self, serializer: Serializer) -> dict[str, Any]:
         marshalled = attrs.asdict(self, value_serializer=serialize)

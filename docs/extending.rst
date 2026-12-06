@@ -133,6 +133,8 @@ several abstract methods:
 * :meth:`~abc.DataStore.add_job`
 * :meth:`~abc.DataStore.get_jobs`
 * :meth:`~abc.DataStore.acquire_jobs`
+* :meth:`~abc.DataStore.read_jobs` (optional; defaults to ``acquire_jobs``)
+* :meth:`~abc.DataStore.claim_job` (optional; defaults to accepting the acquisition)
 * :meth:`~abc.DataStore.release_job`
 * :meth:`~abc.DataStore.get_job_result`
 * :meth:`~abc.DataStore.extend_acquired_schedule_leases`

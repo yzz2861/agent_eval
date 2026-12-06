@@ -353,6 +353,16 @@ class Scheduler:
         portal = self._ensure_services_ready()
         return portal.call(self._async_scheduler.get_jobs)
 
+    def read_jobs(self, limit: int | None = None) -> Sequence[Job]:
+        """Read a short-lived candidate list of job tickets."""
+        portal = self._ensure_services_ready()
+        return portal.call(partial(self._async_scheduler.read_jobs, limit=limit))
+
+    def claim_job(self, job: Job) -> bool:
+        """Claim a job ticket returned by :meth:`read_jobs`."""
+        portal = self._ensure_services_ready()
+        return portal.call(partial(self._async_scheduler.claim_job, job))
+
     def get_job_result(self, job_id: UUID, *, wait: bool = True) -> JobResult | None:
         portal = self._ensure_services_ready()
         return portal.call(

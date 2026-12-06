@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from datetime import MAXYEAR, UTC, datetime, timedelta
 from functools import partial
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import attrs
 
@@ -15,6 +15,7 @@ from .._events import (
     JobAcquired,
     JobAdded,
     JobReleased,
+    JobReservationExpired,
     ScheduleAdded,
     ScheduleRemoved,
     ScheduleUpdated,
@@ -233,9 +234,39 @@ class MemoryDataStore(BaseDataStore):
             job for job in self._jobs_by_id.values() if ids is None or job.id in ids
         ]
 
-    async def acquire_jobs(
-        self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
+    async def _clear_reservation(
+        self, job: Job, *, decrement_running_jobs: bool
+    ) -> None:
+        if decrement_running_jobs and job.acquired_by is not None:
+            task = self._tasks[job.task_id]
+            task.running_jobs -= 1
+
+        job.acquired_by = None
+        job.acquired_at = None
+        job.acquired_until = None
+        job.claimed_at = None
+        job.claim_token = None
+
+    async def _expire_reservation(self, job: Job) -> None:
+        """Make a reserved but unclaimed job available again."""
+        scheduler_id = job.acquired_by
+        await self._clear_reservation(job, decrement_running_jobs=True)
+        if scheduler_id is not None:
+            await self._event_broker.publish(
+                JobReservationExpired(job_id=job.id, scheduler_id=scheduler_id)
+            )
+
+    async def _reserve_jobs(
+        self,
+        scheduler_id: str,
+        lease_duration: timedelta,
+        limit: int | None,
+        *,
+        claim: bool,
     ) -> list[Job]:
+        if limit == 0:
+            return []
+
         now = datetime.now(UTC)
         acquired_until = now + lease_duration
         jobs: list[Job] = []
@@ -247,16 +278,26 @@ class MemoryDataStore(BaseDataStore):
             if job.acquired_until is not None:
                 if job.acquired_until >= now:
                     continue
+
+                # The previous reservation expired without being claimed. Clear it and
+                # let the loop continue so this job can be reserved again.
+                if job.claimed_at is None:
+                    await self._expire_reservation(job)
                 else:
+                    # The previous claim may still be running. Free its slot before
+                    # issuing a fresh ticket; a result from the old ticket will be
+                    # rejected as stale when (or if) it arrives.
                     task.running_jobs -= 1
+                    job.acquired_by = None
+                    job.acquired_at = None
+                    job.acquired_until = None
+                    job.claimed_at = None
+                    job.claim_token = None
 
             # Discard the job if its start deadline has passed
             if job.start_deadline and job.start_deadline < now:
-                job_results[job] = JobResult(
-                    job_id=job.id,
-                    outcome=JobOutcome.missed_start_deadline,
-                    finished_at=now,
-                    expires_at=now + job.result_expiration_time,
+                job_results[job] = JobResult.from_job(
+                    job, JobOutcome.missed_start_deadline, finished_at=now
                 )
                 continue
 
@@ -277,7 +318,10 @@ class MemoryDataStore(BaseDataStore):
             # Mark the job as acquired by this worker
             jobs.append(job)
             job.acquired_by = scheduler_id
+            job.acquired_at = now
             job.acquired_until = acquired_until
+            job.claim_token = uuid4()
+            job.claimed_at = now if claim else None
 
             # Increment the number of running jobs for this task
             task.running_jobs += 1
@@ -296,15 +340,140 @@ class MemoryDataStore(BaseDataStore):
         for job, result in job_results.items():
             await self.release_job(scheduler_id, job, result)
 
-        return jobs
+        # Return snapshots rather than the canonical stored objects. If a reservation
+        # expires and another scheduler reacquires the job, the old scheduler must keep
+        # the old token so its eventual result is correctly identified as stale.
+        return [attrs.evolve(job) for job in jobs]
 
-    async def release_job(self, scheduler_id: str, job: Job, result: JobResult) -> None:
+    async def read_jobs(
+        self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
+    ) -> list[Job]:
+        """Reserve up to ``limit`` jobs without claiming them for execution."""
+        return await self._reserve_jobs(
+            scheduler_id, lease_duration, limit, claim=False
+        )
+
+    async def acquire_jobs(
+        self, scheduler_id: str, lease_duration: timedelta, limit: int | None = None
+    ) -> list[Job]:
+        """Reserve and immediately claim jobs (the legacy acquisition API)."""
+        return await self._reserve_jobs(scheduler_id, lease_duration, limit, claim=True)
+
+    async def claim_job(
+        self,
+        scheduler_id: str,
+        job: Job,
+        lease_duration: timedelta | None = None,
+    ) -> bool:
+        """Atomically claim a previously reserved job ticket.
+
+        The claim succeeds only if the stored reservation still belongs to
+        ``scheduler_id``, carries the same claim token and has not expired. On success,
+        the job's ``claimed_at`` timestamp is set and both the stored job and the passed
+        snapshot are updated.
+        """
+        stored_job = self._jobs_by_id.get(job.id)
+        if stored_job is None:
+            return False
+
+        now = datetime.now(UTC)
+        token_matches = job.claim_token is None or (
+            stored_job.claim_token == job.claim_token
+        )
+        if (
+            stored_job.acquired_by != scheduler_id
+            or not token_matches
+            or stored_job.acquired_until is None
+        ):
+            return False
+
+        if stored_job.acquired_until <= now:
+            # The ticket expired. If this scheduler still owns the stale reservation,
+            # release it so another scheduler can read a fresh ticket.
+            if stored_job.claim_token == job.claim_token:
+                await self._expire_reservation(stored_job)
+            return False
+
+        if stored_job.claimed_at is None:
+            stored_job.claimed_at = now
+        if lease_duration is not None:
+            stored_job.acquired_until = now + lease_duration
+
+        # Keep the caller's snapshot in sync with the authoritative stored state.
+        job.acquired_by = stored_job.acquired_by
+        job.acquired_at = stored_job.acquired_at
+        job.acquired_until = stored_job.acquired_until
+        job.claimed_at = stored_job.claimed_at
+        job.claim_token = stored_job.claim_token
+        return True
+
+    async def release_job(self, scheduler_id: str, job: Job, result: JobResult) -> bool:
+        stored_job = self._jobs_by_id.get(result.job_id)
+        if stored_job is None:
+            await self._event_broker.publish(
+                JobReleased.from_result(
+                    attrs.evolve(
+                        result,
+                        scheduler_id=scheduler_id,
+                        claim_token=job.claim_token,
+                        created_at=result.created_at or job.created_at,
+                        acquired_at=result.acquired_at or job.acquired_at,
+                        claimed_at=result.claimed_at or job.claimed_at,
+                        stale=True,
+                    ),
+                    scheduler_id,
+                    job.task_id,
+                    job.schedule_id,
+                    job.scheduled_fire_time,
+                )
+            )
+            return False
+
+        # Results from an old instance / expired ticket must not release or overwrite a
+        # job that has meanwhile been reserved or claimed by another scheduler.
+        current_claim_matches = (
+            stored_job.acquired_by == scheduler_id
+            and stored_job.claimed_at is not None
+            and (job.claim_token is None or stored_job.claim_token == job.claim_token)
+        )
+        discard_without_claim = (
+            stored_job.acquired_by is None and job.acquired_by is None
+        )
+        if not current_claim_matches and not discard_without_claim:
+            await self._event_broker.publish(
+                JobReleased.from_result(
+                    attrs.evolve(
+                        result,
+                        scheduler_id=scheduler_id,
+                        claim_token=job.claim_token,
+                        created_at=result.created_at or job.created_at,
+                        acquired_at=result.acquired_at or job.acquired_at,
+                        claimed_at=result.claimed_at or job.claimed_at,
+                        stale=True,
+                    ),
+                    scheduler_id,
+                    stored_job.task_id,
+                    stored_job.schedule_id,
+                    stored_job.scheduled_fire_time,
+                )
+            )
+            return False
+
+        attributed_result = attrs.evolve(
+            result,
+            scheduler_id=scheduler_id,
+            claim_token=stored_job.claim_token,
+            created_at=result.created_at or stored_job.created_at,
+            acquired_at=result.acquired_at or stored_job.acquired_at,
+            claimed_at=result.claimed_at or stored_job.claimed_at,
+        )
+
         # Record the job result
-        if result.expires_at > result.finished_at:
-            self._job_results[result.job_id] = result
+        if attributed_result.expires_at > attributed_result.finished_at:
+            self._job_results[attributed_result.job_id] = attributed_result
 
         # Decrement the number of running jobs for this task
-        if job.acquired_by:
+        if stored_job.acquired_by:
             self._tasks[job.task_id].running_jobs -= 1
 
         # Delete the job
@@ -327,13 +496,14 @@ class MemoryDataStore(BaseDataStore):
         # Notify other schedulers
         await self._event_broker.publish(
             JobReleased.from_result(
-                result,
+                attributed_result,
                 scheduler_id,
                 job.task_id,
                 job.schedule_id,
                 job.scheduled_fire_time,
             )
         )
+        return True
 
     async def get_job_result(self, job_id: UUID) -> JobResult | None:
         return self._job_results.pop(job_id, None)
@@ -358,6 +528,12 @@ class MemoryDataStore(BaseDataStore):
         now = datetime.now(UTC)
         for job in list(self._jobs_by_id.values()):
             if job.acquired_by == scheduler_id:
+                if job.claimed_at is None:
+                    # A reservation that was never claimed carries no execution result;
+                    # simply make it available to other schedulers again.
+                    await self._expire_reservation(job)
+                    continue
+
                 result = JobResult.from_job(
                     job=job, outcome=JobOutcome.abandoned, finished_at=now
                 )
@@ -381,6 +557,12 @@ class MemoryDataStore(BaseDataStore):
             if job.acquired_until is not None and job.acquired_until < now
         ]
         for job in expired_jobs:
+            if job.claimed_at is None:
+                # An unclaimed reservation has merely timed out; the job itself is still
+                # pending and must remain available for a fresh ticket.
+                await self._expire_reservation(job)
+                continue
+
             result = JobResult.from_job(
                 job=job, outcome=JobOutcome.abandoned, finished_at=now
             )

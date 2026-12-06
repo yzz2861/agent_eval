@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from traceback import format_tb
 from typing import Any, TypeVar
@@ -218,6 +218,10 @@ class JobAcquired(SchedulerEvent):
     :param schedule_id: ID of the schedule that
     :param scheduled_start: the time the job was scheduled to start via a schedule (if
         any)
+    :param acquired_at: the time the scheduler reserved the job ticket
+    :param claimed_at: the time the reservation was claimed for execution (``None`` if
+        the event only announces a short-lived reservation)
+    :param claim_token: the token identifying the job ticket
     """
 
     job_id: UUID = attrs.field(converter=as_uuid)
@@ -225,6 +229,13 @@ class JobAcquired(SchedulerEvent):
     task_id: str
     schedule_id: str | None = None
     scheduled_start: datetime | None = attrs.field(converter=as_aware_datetime)
+    acquired_at: datetime | None = attrs.field(
+        converter=optional(as_aware_datetime), default=None
+    )
+    claimed_at: datetime | None = attrs.field(
+        converter=optional(as_aware_datetime), default=None
+    )
+    claim_token: UUID | None = attrs.field(converter=optional(as_uuid), default=None)
 
     @classmethod
     def from_job(cls, job: Job, scheduler_id: str) -> JobAcquired:
@@ -242,7 +253,25 @@ class JobAcquired(SchedulerEvent):
             task_id=job.task_id,
             schedule_id=job.schedule_id,
             scheduled_start=job.scheduled_fire_time,
+            acquired_at=job.acquired_at,
+            claimed_at=job.claimed_at,
+            claim_token=job.claim_token,
         )
+
+
+@attrs.define(kw_only=True, frozen=True)
+class JobReservationExpired(DataStoreEvent):
+    """
+    Signals that a scheduler's reservation on a job expired before it was claimed.
+
+    The job itself remains queued and is available for a fresh ticket.
+
+    :param job_id: the ID of the job whose reservation expired
+    :param scheduler_id: the scheduler that held the expired reservation
+    """
+
+    job_id: UUID = attrs.field(converter=as_uuid)
+    scheduler_id: str
 
 
 @attrs.define(kw_only=True, frozen=True)
@@ -265,6 +294,13 @@ class JobReleased(SchedulerEvent):
         :attr:`JobOutcome.error`
     :param exception_traceback: the traceback lines from the exception if ``outcome`` is
         :attr:`JobOutcome.error`
+    :param scheduler_id: the scheduler that produced the result
+    :param claim_token: the ticket token under which the job ran
+    :param created_at: the time the job was queued
+    :param acquired_at: the time the job's ticket was reserved
+    :param claimed_at: the time the reservation was claimed for execution
+    :param stale: ``True`` if the result belongs to a ticket that had already been
+        superseded when the result arrived
     """
 
     job_id: UUID = attrs.field(converter=as_uuid)
@@ -277,6 +313,38 @@ class JobReleased(SchedulerEvent):
     exception_type: str | None = None
     exception_message: str | None = None
     exception_traceback: list[str] | None = None
+    claim_token: UUID | None = attrs.field(converter=optional(as_uuid), default=None)
+    created_at: datetime | None = attrs.field(
+        converter=optional(as_aware_datetime), default=None
+    )
+    acquired_at: datetime | None = attrs.field(
+        converter=optional(as_aware_datetime), default=None
+    )
+    claimed_at: datetime | None = attrs.field(
+        converter=optional(as_aware_datetime), default=None
+    )
+    stale: bool = False
+
+    @property
+    def pending_duration(self) -> timedelta:
+        """Time from queuing to claiming (or to the furthest known stage)."""
+        end = self.claimed_at or self.started_at or self.timestamp
+        start = self.created_at or self.acquired_at
+        if start is None:
+            return timedelta()
+        return end - start
+
+    @property
+    def claim_wait_time(self) -> timedelta:
+        """Alias for :attr:`pending_duration`."""
+        return self.pending_duration
+
+    @property
+    def execution_duration(self) -> timedelta | None:
+        """Time between the executor starting and finishing the job."""
+        if self.started_at is None:
+            return None
+        return self.timestamp - self.started_at
 
     @classmethod
     def from_result(
@@ -317,6 +385,11 @@ class JobReleased(SchedulerEvent):
             outcome=result.outcome,
             scheduled_start=scheduled_fire_time,
             started_at=result.started_at,
+            claim_token=result.claim_token,
+            created_at=result.created_at,
+            acquired_at=result.acquired_at,
+            claimed_at=result.claimed_at,
+            stale=result.stale,
             exception_type=exception_type,
             exception_message=exception_message,
             exception_traceback=exception_traceback,
