@@ -11,6 +11,7 @@ import logging
 import re
 import socket
 import ssl
+from collections.abc import Mapping
 from base64 import b64decode, b64encode
 from email._header_value_parser import get_addr_spec, get_angle_addr
 from email.errors import HeaderParseError
@@ -57,6 +58,71 @@ class _DataState(enum.Enum):
     TOO_MUCH = enum.auto()
 
 
+@public
+class TimeoutPhase(str, enum.Enum):
+    """The part of the SMTP conversation that a timeout deadline covers."""
+
+    PROXY = "proxy"
+    GREETING = "greeting"
+    COMMAND = "command"
+    IDLE = "command"
+    DATA = "data"
+    HANDLER = "handler"
+    TLS = "tls"
+
+
+@public
+class TimeoutEvent(dict):
+    """A recorded deadline activity.
+
+    It is a normal mapping (so ``event["activity"]`` works) but also exposes
+    the same fields as attributes for convenient inspection.
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self[name]
+        except KeyError as error:
+            raise AttributeError(name) from error
+
+
+TIMEOUT_RESPONSES = {
+    TimeoutPhase.PROXY: None,
+    TimeoutPhase.GREETING: "421 4.4.2 Greeting timeout, closing connection",
+    TimeoutPhase.COMMAND: "421 4.4.2 Idle timeout, closing connection",
+    TimeoutPhase.DATA: "421 4.4.2 Data transfer timeout, closing connection",
+    TimeoutPhase.HANDLER: "451 4.3.0 Message handler timeout",
+    TimeoutPhase.TLS: None,
+}
+"""SMTP replies used when a phase-specific deadline expires."""
+
+
+HANDLER_TIMEOUT_RESPONSE = "451 4.3.0 Local message handler timeout"
+"""Reply for a handler that exceeded its dedicated processing budget."""
+
+NOTABLE_TIMEOUT_ACTIVITIES = frozenset(
+    {
+        "connection_made",
+        "data_start",
+        "data_complete",
+        "handler_start",
+        "handler_complete",
+        "handler_timeout",
+        "tls_handshake_start",
+        "tls_handshake_complete",
+    }
+)
+
+TIMEOUT_PHASE_LABELS = {
+    TimeoutPhase.PROXY: "proxy",
+    TimeoutPhase.GREETING: "greeting",
+    TimeoutPhase.COMMAND: "idle",
+    TimeoutPhase.DATA: "data transfer",
+    TimeoutPhase.HANDLER: "handler",
+    TimeoutPhase.TLS: "tls",
+}
+
+
 AuthCallbackType = Callable[[str, bytes, bytes], bool]
 AuthenticatorType = Callable[["SMTP", "Session", "Envelope", str, Any], "AuthResult"]
 AuthMechanismType = Callable[["SMTP", List[str]], Awaitable[Any]]
@@ -90,6 +156,7 @@ EMPTY_BARR = bytearray()
 EMPTYBYTES = b''
 MISSING = _Missing.MISSING
 VALID_AUTHMECH = re.compile(r"[A-Z0-9_-]+\Z")
+_UNSET = object()
 
 # https://tools.ietf.org/html/rfc3207.html#page-3
 ALLOWED_BEFORE_STARTTLS = {"NOOP", "EHLO", "STARTTLS", "QUIT"}
@@ -275,6 +342,11 @@ class TLSSetupException(Exception):
 
 
 @public
+class HandlerTimeoutError(Exception):
+    """Raised when a message handler exceeds its processing budget."""
+
+
+@public
 def sanitize(text: bytes) -> bytes:
     m = CLIENT_AUTH_B.match(text)
     if m:
@@ -330,7 +402,10 @@ class SMTP(asyncio.StreamReaderProtocol):
             ident: Optional[str] = None,
             tls_context: Optional[ssl.SSLContext] = None,
             require_starttls: bool = False,
-            timeout: float = 300,
+            timeout: Union[float, Mapping[str, float]] = 300,
+            data_timeout: Optional[float] = None,
+            handler_timeout: Optional[float] = None,
+            tls_timeout: Optional[float] = None,
             auth_required: bool = False,
             auth_require_tls: bool = True,
             auth_exclude_mechanism: Optional[Iterable[str]] = None,
@@ -367,8 +442,44 @@ class SMTP(asyncio.StreamReaderProtocol):
                 log.warning("tls_context.check_hostname == True; "
                             "this might cause client connection problems")
         self.require_starttls = tls_context and require_starttls
-        self._timeout_duration = timeout
+        (
+            command_timeout,
+            _config_data_timeout,
+            _config_handler_timeout,
+            _config_tls_timeout,
+        ) = self._split_timeout_config(timeout)
+        self._timeout_duration = command_timeout
+        self._data_timeout_duration = (
+            data_timeout
+            if data_timeout is not None
+            else _config_data_timeout
+            if _config_data_timeout is not _UNSET
+            else command_timeout
+        )
+        self._handler_timeout_duration = (
+            handler_timeout
+            if handler_timeout is not None
+            else _config_handler_timeout
+            if _config_handler_timeout is not _UNSET
+            else None
+        )
+        self._tls_timeout_duration = (
+            tls_timeout
+            if tls_timeout is not None
+            else _config_tls_timeout
+            if _config_tls_timeout is not _UNSET
+            else command_timeout
+        )
+        self._data_timeout = self._data_timeout_duration
+        self._handler_timeout = self._handler_timeout_duration
+        self._tls_timeout = self._tls_timeout_duration
+        self._command_timeout = self._timeout_duration
+        self._idle_timeout = self._timeout_duration
         self._timeout_handle: Optional[asyncio.TimerHandle] = None
+        self._timeout_phase = TimeoutPhase.COMMAND
+        self._timeout_activity: Optional[str] = "connection"
+        self._timeout_events: List[TimeoutEvent] = []
+        self._timeout_fired = False
         self._tls_handshake_okay = True
         self._tls_protocol: Optional[sslproto.SSLProtocol] = None
         self._original_transport: Optional[asyncio.BaseTransport] = None
@@ -474,12 +585,191 @@ class SMTP(asyncio.StreamReaderProtocol):
     def _create_envelope(self) -> Envelope:
         return Envelope()
 
+    @staticmethod
+    def _split_timeout_config(
+        timeout: Union[float, Mapping[str, float]]
+    ) -> Tuple[Optional[float], Any, Any, Any]:
+        """
+        Split a timeout value into its phase-specific components.
+
+        A plain number keeps the historical meaning (the idle command timeout).
+        A mapping can override ``command``/``idle``, ``data``, ``handler`` and
+        ``tls`` independently.  The handler phase is unlimited unless explicitly
+        configured, because a busy handler is not an idle client.
+        """
+
+        def _coerce(value: Any) -> Optional[float]:
+            if value is _UNSET:
+                return _UNSET  # type: ignore[return-value]
+            if value is None:
+                return None
+            value = float(value)
+            return value if value > 0 else None
+
+        if isinstance(timeout, Mapping):
+            normalized = {str(key).lower(): value for key, value in timeout.items()}
+
+            def _lookup(*keys: str, default: Any = _UNSET) -> Any:
+                for key in keys:
+                    if key in normalized:
+                        return normalized[key]
+                return default
+
+            command = _lookup(
+                "command", "command_timeout", "idle", "idle_timeout",
+                "default", default=300,
+            )
+            data = _lookup(
+                "data", "data_timeout", "data_transfer",
+                "data_transfer_timeout",
+            )
+            handler = _lookup(
+                "handler", "handler_timeout", "archive", "archive_timeout",
+                "processing", "processing_timeout",
+            )
+            tls = _lookup(
+                "tls", "tls_timeout", "handshake", "handshake_timeout",
+                "starttls",
+            )
+        else:
+            command = timeout
+            data = handler = tls = _UNSET
+        return (
+            _coerce(command),
+            _coerce(data),
+            _coerce(handler),
+            _coerce(tls),
+        )
+
+    def _duration_for_phase(self, phase: TimeoutPhase) -> Optional[float]:
+        if phase is TimeoutPhase.DATA:
+            return self._data_timeout_duration
+        if phase is TimeoutPhase.HANDLER:
+            return self._handler_timeout_duration
+        if phase is TimeoutPhase.TLS:
+            return self._tls_timeout_duration
+        if phase is TimeoutPhase.PROXY:
+            return self._proxy_timeout
+        return self._timeout_duration
+
+    def _record_timeout_activity(
+        self,
+        activity: str,
+        phase: TimeoutPhase,
+        duration: Optional[float],
+    ) -> None:
+        """Record an activity which starts, defers or suspends a deadline."""
+        now = self.loop.time()
+        event = TimeoutEvent(
+            phase=phase.value,
+            phase_enum=phase,
+            phase_label=TIMEOUT_PHASE_LABELS.get(phase, phase.value),
+            activity=activity,
+            duration=duration,
+            deferred=duration is not None,
+            peer=self.session.peer if self.session else None,
+            timestamp=now,
+        )
+        self._timeout_events.append(event)
+        if len(self._timeout_events) > 4096:
+            del self._timeout_events[:-4096]
+        self._timeout_activity = activity
+        logfunc = (
+            log.info
+            if activity in NOTABLE_TIMEOUT_ACTIVITIES
+            else log.debug
+        )
+        logfunc(
+            "%r timeout deadline activity=%s phase=%s duration=%r",
+            self.session.peer if self.session else None,
+            activity,
+            phase.value,
+            duration,
+        )
+
+    def _cancel_timeout(self) -> None:
+        if self._timeout_handle is not None:
+            self._timeout_handle.cancel()
+            self._timeout_handle = None
+
+    def _set_timeout_phase(
+        self, phase: Union[TimeoutPhase, str], activity: Optional[str] = None
+    ) -> None:
+        phase = TimeoutPhase(phase)
+        self._timeout_phase = phase
+        self._record_timeout_activity(
+            activity or phase.value, phase, self._duration_for_phase(phase)
+        )
+
+    def _begin_handler_phase(self) -> None:
+        """Suspend client idle timing while the message handler is working."""
+        self._cancel_timeout()
+        self._set_timeout_phase(TimeoutPhase.HANDLER, "handler_start")
+
+    @property
+    def timeout_phase(self) -> TimeoutPhase:
+        return self._timeout_phase
+
+    @property
+    def timeout_events(self) -> List[TimeoutEvent]:
+        return list(self._timeout_events)
+
+    @property
+    def timeout_activity(self) -> Optional[str]:
+        return self._timeout_activity
+
+    @property
+    def last_timeout_activity(self) -> Optional[str]:
+        return self._timeout_activity
+
+    @property
+    def timeout_history(self) -> List[TimeoutEvent]:
+        return self.timeout_events
+
     async def _call_handler_hook(self, command: str, *args) -> Any:
         hook = self._handle_hooks.get(command)
         if hook is None:
             return MISSING
         status = await hook(self, self.session, self.envelope, *args)
         return status
+
+    async def _run_data_handler(self) -> Any:
+        """Invoke the message handler using the same fallback rules as DATA."""
+        if "DATA" in self._handle_hooks:
+            return await self._call_handler_hook("DATA")
+
+        # Backward compatibility.
+        status = MISSING
+        if hasattr(self.event_handler, "process_message"):
+            warn(
+                "Use handler.handle_DATA() instead of .process_message()",
+                DeprecationWarning,
+            )
+            assert self.session is not None
+            args = (
+                self.session.peer,
+                self.envelope.mail_from,
+                self.envelope.rcpt_tos,
+                self.envelope.content,
+            )
+            if inspect.iscoroutinefunction(self.event_handler.process_message):
+                status = await self.event_handler.process_message(*args)
+            else:
+                status = self.event_handler.process_message(*args)
+            # The deprecated API can return None which means, return the
+            # default status.
+            if status is None:  # pragma: nocover
+                status = MISSING
+        return status
+
+    async def _run_data_handler_with_timeout(self) -> Any:
+        duration = self._handler_timeout_duration
+        if duration is None or duration <= 0:
+            return await self._run_data_handler()
+        try:
+            return await asyncio.wait_for(self._run_data_handler(), duration)
+        except asyncio.TimeoutError:
+            raise HandlerTimeoutError() from None
 
     @property
     def max_command_size_limit(self) -> int:
@@ -505,8 +795,17 @@ class SMTP(asyncio.StreamReaderProtocol):
         self._set_rset_state()
         self.session = self._create_session()
         self.session.peer = transport.get_extra_info('peername')
-        self._reset_timeout()
         seen_starttls = (self._original_transport is not None)
+        if seen_starttls:
+            # TLS negotiation replaces the transport; start a fresh deadline for
+            # the encrypted session instead of carrying the plaintext one over.
+            self._reset_timeout(
+                phase=TimeoutPhase.TLS, activity="tls_connection_made"
+            )
+        else:
+            self._reset_timeout(
+                phase=TimeoutPhase.COMMAND, activity="connection_made"
+            )
         if self.transport is not None and seen_starttls:
             # It is STARTTLS connection over normal connection.
             self._reader._transport = transport  # type: ignore[attr-defined]
@@ -533,11 +832,24 @@ class SMTP(asyncio.StreamReaderProtocol):
             self._handler_coroutine = self.loop.create_task(
                 self._handle_client())
 
+    def data_received(self, data: bytes) -> None:
+        # During DATA, even a partial line is forward progress for a slow
+        # instrument.  Defer the deadline before handing the bytes to the
+        # stream reader so chunked uploads are not mistaken for idleness.
+        if data and not self._timeout_fired and (
+            self._timeout_phase is TimeoutPhase.DATA
+        ):
+            self._reset_timeout(
+                self._data_timeout_duration,
+                phase=TimeoutPhase.DATA,
+                activity="data_received",
+            )
+        super().data_received(data)
+
     def connection_lost(self, error: Optional[Exception]) -> None:
         assert self.session is not None
         log.info('%r connection lost', self.session.peer)
-        assert self._timeout_handle is not None
-        self._timeout_handle.cancel()
+        self._cancel_timeout()
         # If STARTTLS was issued, then our transport is the SSL protocol
         # transport, and we need to close the original transport explicitly,
         # otherwise an unexpected eof_received() will be called *after* the
@@ -562,22 +874,80 @@ class SMTP(asyncio.StreamReaderProtocol):
             return False
         return super().eof_received()
 
-    def _reset_timeout(self, duration: Optional[float] = None) -> None:
-        if self._timeout_handle is not None:
-            self._timeout_handle.cancel()
-        self._timeout_handle = self.loop.call_later(
-            duration or self._timeout_duration, self._timeout_cb
+    def _reset_timeout(
+        self,
+        duration: Any = _UNSET,
+        *,
+        phase: Optional[Union[TimeoutPhase, str]] = None,
+        activity: Optional[str] = None,
+    ) -> None:
+        """Rearm the deadline for the current (or explicitly given) phase."""
+        if self._timeout_fired:
+            return
+        if phase is None:
+            phase = self._timeout_phase
+        elif not isinstance(phase, TimeoutPhase):
+            phase = TimeoutPhase(phase)
+        self._timeout_phase = phase
+        if duration is _UNSET:
+            duration = self._duration_for_phase(phase)
+        if duration is not None:
+            duration = float(duration)
+            if duration <= 0:
+                duration = None
+        self._cancel_timeout()
+        self._record_timeout_activity(
+            activity or phase.value, phase, duration
         )
+        if duration is not None:
+            self._timeout_handle = self.loop.call_later(
+                duration, self._timeout_cb
+            )
+
+    def _send_timeout_response(self, response: Optional[str]) -> None:
+        """Buffer a distinguishable final reply before the transport closes."""
+        if response is None or self.transport is None:
+            return
+        try:
+            encoded = response.encode(
+                'utf-8' if self.enable_SMTPUTF8 else 'ascii'
+            )
+            self._writer.write(encoded + b"\r\n")
+            log.debug(
+                "%r << %r",
+                self.session.peer if self.session else None,
+                encoded,
+            )
+        except Exception:
+            log.exception(
+                "%r could not send timeout response",
+                self.session.peer if self.session else None,
+            )
 
     def _timeout_cb(self):
-        assert self.session is not None
-        log.info('%r connection timeout', self.session.peer)
-
-        # Calling close() on the transport will trigger connection_lost(),
-        # which gracefully closes the SSL transport if required and cleans
-        # up state.
-        assert self.transport is not None
-        self.transport.close()
+        if self._timeout_fired:
+            return
+        self._timeout_fired = True
+        self._timeout_handle = None
+        phase = self._timeout_phase
+        response = TIMEOUT_RESPONSES.get(
+            phase, "421 4.4.2 Connection timeout, closing connection"
+        )
+        last_activity = self._timeout_activity
+        self._record_timeout_activity("timeout", phase, None)
+        log.info(
+            "%r %s timeout (last activity: %s)",
+            self.session.peer if self.session else None,
+            TIMEOUT_PHASE_LABELS.get(phase, phase.value),
+            last_activity,
+        )
+        self._send_timeout_response(response)
+        if self.transport is not None:
+            # Calling close() on the transport will trigger connection_lost(),
+            # which gracefully closes the SSL transport if required and cleans
+            # up state.  Promises buffered data (including the reply above) are
+            # flushed by the transport before it is closed.
+            self.transport.close()
 
     def _cb_client_connected(
             self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -623,7 +993,11 @@ class SMTP(asyncio.StreamReaderProtocol):
         log.info('%r handling connection', self.session.peer)
 
         if self._proxy_timeout is not None:
-            self._reset_timeout(self._proxy_timeout)
+            self._reset_timeout(
+                self._proxy_timeout,
+                phase=TimeoutPhase.PROXY,
+                activity="proxy_start",
+            )
             log.debug("%r waiting PROXY handshake", self.session.peer)
             self.session.proxy_data = await get_proxy(self._reader)
             if self.session.proxy_data:
@@ -638,7 +1012,9 @@ class SMTP(asyncio.StreamReaderProtocol):
                 assert self.transport is not None
                 self.transport.close()
                 return
-            self._reset_timeout()
+            self._reset_timeout(
+                phase=TimeoutPhase.COMMAND, activity="proxy_complete"
+            )
 
         await self.push('220 {} {}'.format(self.hostname, self.__ident__))
         if self._enforce_call_limit:
@@ -760,7 +1136,10 @@ class SMTP(asyncio.StreamReaderProtocol):
                     continue
 
                 # Received a valid command, reset the timer.
-                self._reset_timeout()
+                self._reset_timeout(
+                    phase=TimeoutPhase.COMMAND,
+                    activity="command:" + command.lower(),
+                )
                 await method(arg)
             except asyncio.CancelledError:
                 # The connection got reset during the DATA command.
@@ -799,6 +1178,13 @@ class SMTP(asyncio.StreamReaderProtocol):
                         # shouldn't be None, but pytype isn't able to infer that
                         # so ignore the error related to wrong argument types.
                         await self.push(status)  # pytype: disable=wrong-arg-types
+                        if self.transport is not None and not self._timeout_fired:
+                            # A handler exception must not leave the session
+                            # without an idle deadline.
+                            self._reset_timeout(
+                                phase=TimeoutPhase.COMMAND,
+                                activity="command_error",
+                            )
 
     async def check_helo_needed(self, helo: str = "HELO") -> bool:
         """
@@ -918,6 +1304,9 @@ class SMTP(asyncio.StreamReaderProtocol):
             await self.push('454 TLS not available')
             return
         await self.push('220 Ready to start TLS')
+        self._reset_timeout(
+            phase=TimeoutPhase.TLS, activity="tls_handshake_start"
+        )
         # Create a waiter Future to wait for SSL handshake to complete
         waiter = self.loop.create_future()
         # Create SSL layer.
@@ -946,6 +1335,12 @@ class SMTP(asyncio.StreamReaderProtocol):
             raise
         except Exception as error:
             raise TLSSetupException() from error
+        # The handshake completed and connection_made() rebuilt the transport.
+        # Rebuild timing explicitly too, so the encrypted session gets a full
+        # command deadline even if the client was slow during the handshake.
+        self._reset_timeout(
+            phase=TimeoutPhase.COMMAND, activity="tls_handshake_complete"
+        )
 
     @syntax("AUTH <mechanism>")
     async def smtp_AUTH(self, arg: str) -> None:
@@ -1427,6 +1822,11 @@ class SMTP(asyncio.StreamReaderProtocol):
             return
 
         await self.push('354 End data with <CR><LF>.<CR><LF>')
+        self._reset_timeout(
+            self._data_timeout_duration,
+            phase=TimeoutPhase.DATA,
+            activity="data_start",
+        )
         data: List[bytearray] = []
 
         num_bytes: int = 0
@@ -1441,6 +1841,13 @@ class SMTP(asyncio.StreamReaderProtocol):
                 line: bytes = await self._reader.readuntil(b'\r\n')
                 log.debug('DATA readline: %s', line)
                 assert line.endswith(b'\r\n')
+                # Data arriving from the peer is forward progress: it defers
+                # the DATA deadline even if the whole upload takes a long time.
+                self._reset_timeout(
+                    self._data_timeout_duration,
+                    phase=TimeoutPhase.DATA,
+                    activity="data_received",
+                )
             except asyncio.CancelledError:
                 # The connection got reset during the DATA command.
                 log.info('Connection lost during DATA')
@@ -1458,6 +1865,11 @@ class SMTP(asyncio.StreamReaderProtocol):
                 # Drain the stream anyways
                 line = await self._reader.read(e.consumed)
                 assert not line.endswith(b'\r\n')
+                self._reset_timeout(
+                    self._data_timeout_duration,
+                    phase=TimeoutPhase.DATA,
+                    activity="data_received",
+                )
             # A lone dot in a line signals the end of DATA.
             if not line_fragments and line == b'.\r\n':
                 break
@@ -1489,6 +1901,9 @@ class SMTP(asyncio.StreamReaderProtocol):
             elif state == _DataState.TOO_MUCH:  # pragma: nobranch
                 await self.push('552 Error: Too much mail data')
             self._set_post_data_state()
+            self._reset_timeout(
+                phase=TimeoutPhase.COMMAND, activity="data_rejected"
+            )
             return
 
         # If unfinished_line is non-empty, then the connection was closed.
@@ -1515,36 +1930,50 @@ class SMTP(asyncio.StreamReaderProtocol):
                     # the server explicitly does not want to accept non-ascii,
                     # but the client ignores that and sends non-ascii anyway.
                     await self.push('500 Error: strict ASCII mode')
+                    self._reset_timeout(
+                        phase=TimeoutPhase.COMMAND, activity="data_rejected"
+                    )
                     return
         else:
             content = original_content
         self.envelope.content = content
         self.envelope.original_content = original_content
 
-        # Call the new API first if it's implemented.
-        if "DATA" in self._handle_hooks:
-            status = await self._call_handler_hook('DATA')
-        else:
-            # Backward compatibility.
-            status = MISSING
-            if hasattr(self.event_handler, 'process_message'):
-                warn('Use handler.handle_DATA() instead of .process_message()',
-                     DeprecationWarning)
-                assert self.session is not None
-                args = (self.session.peer, self.envelope.mail_from,
-                        self.envelope.rcpt_tos, self.envelope.content)
-                if inspect.iscoroutinefunction(
-                        self.event_handler.process_message):
-                    status = await self.event_handler.process_message(*args)
-                else:
-                    status = self.event_handler.process_message(*args)
-                # The deprecated API can return None which means, return the
-                # default status.  Don't worry about coverage for this case as
-                # it's a deprecated API that will go away after 1.0.
-                if status is None:                  # pragma: nocover
-                    status = MISSING
+        # A stuck archive handler is server-side work, not client idleness.
+        # Suspend the command idle deadline while it runs (and optionally use
+        # a distinct, explicitly configured handler budget).
+        self._begin_handler_phase()
+        try:
+            status = await self._run_data_handler_with_timeout()
+        except HandlerTimeoutError:
+            self._record_timeout_activity(
+                "handler_timeout",
+                TimeoutPhase.HANDLER,
+                self._handler_timeout_duration,
+            )
+            log.warning(
+                "%r message handler exceeded %r seconds",
+                self.session.peer if self.session else None,
+                self._handler_timeout_duration,
+            )
+            self._set_post_data_state()
+            await self.push(HANDLER_TIMEOUT_RESPONSE)
+            self._reset_timeout(
+                phase=TimeoutPhase.COMMAND, activity="handler_timeout"
+            )
+            return
+        self._record_timeout_activity(
+            "handler_complete",
+            TimeoutPhase.HANDLER,
+            self._handler_timeout_duration,
+        )
         self._set_post_data_state()
         await self.push('250 OK' if status is MISSING else status)
+        # The message is complete.  Start a fresh command/idle deadline so a
+        # peer that does nothing after DATA gets a distinct idle timeout.
+        self._reset_timeout(
+            phase=TimeoutPhase.COMMAND, activity="data_complete"
+        )
 
     # Commands that have not been implemented.
     async def smtp_EXPN(self, arg: str):

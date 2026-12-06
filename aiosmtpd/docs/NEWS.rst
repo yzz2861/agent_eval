@@ -16,6 +16,9 @@ Fixed/Improved
   during verification, so authentication can succeed. The user database gained a
   ``salt`` column, so re-run ``make_user_db.py`` if you already have one.
   (Closes #475)
+* Added phase-aware timeout handling.  ``DATA`` progress defers the transfer
+  deadline, message handler work is not reported as client idleness, and
+  ``STARTTLS`` rebuilds command timing after the handshake.
 
 
 1.4.6 (2024-05-18)

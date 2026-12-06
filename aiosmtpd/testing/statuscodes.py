@@ -104,11 +104,26 @@ class SMTP_STATUS_CODES:
     S354_DATA_ENDWITH = StatusCode(354, b"End data with <CR><LF>.<CR><LF>")
 
     S421_TOO_MANY = StatusCode(421, b"4.7.0 %b sent too many times")
+    S421_IDLE_TIMEOUT = StatusCode(
+        421, b"4.4.2 Idle timeout, closing connection"
+    )
+    S421_DATA_TIMEOUT = StatusCode(
+        421, b"4.4.2 Data transfer timeout, closing connection"
+    )
+    S421_PROXY_TIMEOUT = StatusCode(
+        421, b"4.4.2 PROXY protocol timeout, closing connection"
+    )
+    S421_TLS_TIMEOUT = StatusCode(
+        421, b"4.4.2 TLS handshake timeout, closing connection"
+    )
 
     S450_DEST_GREYLIST = StatusCode(
         450, b"4.2.0 Recipient address rejected: Greylisted"
     )
     S450_SERVICE_UNAVAIL = StatusCode(450, b"4.3.2 Service currently unavailable")
+    S451_HANDLER_TIMEOUT = StatusCode(
+        451, b"4.3.0 Local message handler timeout"
+    )
     S452_TOO_MANY_CONN = StatusCode(452, b"4.7.0 Too many connections")
     S454_TLS_NA = StatusCode(454, b"TLS not available")
 

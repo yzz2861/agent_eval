@@ -239,13 +239,52 @@ aiosmtpd.smtp
       ``{"NOOP", "EHLO", "STARTTLS", "QUIT"}``
 
    .. py:attribute:: timeout
-      :type: Union[int, float]
+      :type: Union[int, float, Mapping[str, float]]
       :value: 300
 
       The number of seconds to wait between valid SMTP commands.
       After this time the connection will be closed by the server.
 
+      A mapping can instead configure the phases independently using the keys
+      ``command`` (alias ``idle`` or ``default``), ``data``, ``handler`` and
+      ``tls``.  For example::
+
+         SMTP(handler, timeout={"command": 300, "data": 300, "handler": 600})
+
+      During ``DATA`` reception every received chunk or line defers the ``data``
+      deadline, so a client may take much longer than one deadline to finish as
+      long as it keeps making progress.  While ``handle_DATA()`` is running, the client idle
+      deadline is suspended: a slow or stuck archive handler is server work, not
+      client idleness.  If a dedicated handler budget is configured, expiry
+      produces the distinct ``451 4.3.0 Local message handler timeout`` reply.
+
       The default is 300 seconds, as per :rfc:`2821`.
+
+   .. py:attribute:: data_timeout
+      :type: Optional[Union[int, float]]
+      :value: None
+
+      Overrides the inactivity deadline used while receiving ``DATA``.  It
+      defaults to :attr:`timeout`.  The deadline is rebuilt after every chunk or
+      line received from the peer.
+
+   .. py:attribute:: handler_timeout
+      :type: Optional[Union[int, float]]
+      :value: None
+
+      Optional processing budget for ``handle_DATA()``.  It is disabled by
+      default so that server-side processing is never reported as client idleness.
+      When configured and exceeded, the server replies with
+      ``451 4.3.0 Local message handler timeout`` and keeps the SMTP session
+      available for another transaction.
+
+   .. py:attribute:: tls_timeout
+      :type: Optional[Union[int, float]]
+      :value: None
+
+      Overrides the deadline for the ``STARTTLS`` handshake.  It defaults to
+      :attr:`timeout`.  A successful TLS handshake rebuilds the command deadline
+      for the encrypted session.
 
    .. py:attribute:: auth_required
       :type: bool
