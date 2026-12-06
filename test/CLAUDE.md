@@ -87,3 +87,17 @@ plus the per-test markers below.
 
 `test_mixins/test_streams_commands.py::test_xadd_redis__green` can fail on `-m real` with `assert <ts> <= <ts - 1>`. The
 Docker server's clock can sit about 1 ms behind the host's. It fails on a clean tree too, so it isn't a regression.
+
+## Offline partition notification view
+
+`test/partition_monitor/` is a fully offline harness for scenarios where one shared `FakeServer` serves several
+business partitions on different logical DBs and key-change notifications must be attributed to the DB channel that
+actually published them. `OfflinePartitionView` subscribes one DB-scoped `__keyspace@<db>__:*` pattern per
+partition, records monotonic `EventRecord`s with `checkpoint()` cursors and `command_span()` start/end
+sequences, keeps per-generation inboxes that `reconfigure()` detaches as `legacy_queues` (the old queue stays
+readable), and answers delivery routing through `route()` / `recipients()`. `PartitionWriter` and
+`DbLedger` mirror every mutation with its read-back value so subscriber streams reconcile with the DBs
+record by record. `test/test_partition_keyspace_view.py` is the dual-DB same-key acceptance suite (sync plus
+async) and deliberately does not use the real-server `r`/`fake_server` fixtures; run it with
+`.venv/bin/python test/test_partition_keyspace_view.py` or
+`pytest test/test_partition_keyspace_view.py`.
