@@ -9,7 +9,14 @@ import sqlite3
 import tempfile
 import time
 
-from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
+from .core import (
+    DEFAULT_SETTINGS,
+    ENOVAL,
+    REPAIRLOGNAME,
+    Cache,
+    Disk,
+    Timeout,
+)
 from .persistent import Deque, Index
 
 
@@ -17,7 +24,13 @@ class FanoutCache:
     """Cache that shards keys and values."""
 
     def __init__(
-        self, directory=None, shards=8, timeout=0.010, disk=Disk, **settings
+        self,
+        directory=None,
+        shards=8,
+        timeout=0.010,
+        disk=Disk,
+        read_only=False,
+        **settings,
     ):
         """Initialize cache instance.
 
@@ -25,6 +38,7 @@ class FanoutCache:
         :param int shards: number of shards to distribute writes
         :param float timeout: SQLite connection timeout
         :param disk: `Disk` instance for serialization
+        :param bool read_only: open shards without write operations
         :param settings: any of `DEFAULT_SETTINGS`
 
         """
@@ -36,20 +50,35 @@ class FanoutCache:
 
         default_size_limit = DEFAULT_SETTINGS['size_limit']
         size_limit = settings.pop('size_limit', default_size_limit) / shards
+        repair_log = settings.pop('repair_log', None)
 
         self._count = shards
         self._directory = directory
         self._disk = disk
-        self._shards = tuple(
-            Cache(
-                directory=op.join(directory, '%03d' % num),
-                timeout=timeout,
-                disk=disk,
-                size_limit=size_limit,
-                **settings,
+        shard_caches = []
+        for num in range(shards):
+            shard_repair_log = repair_log
+            if shard_repair_log is None:
+                shard_repair_log = op.join(
+                    op.dirname(directory.rstrip(op.sep)),
+                    '%s-%03d-%s'
+                    % (op.basename(directory.rstrip(op.sep)), num, REPAIRLOGNAME),
+                )
+            elif shards > 1 and hasattr(shard_repair_log, 'join'):
+                root, ext = op.splitext(shard_repair_log)
+                shard_repair_log = '%s-%03d%s' % (root, num, ext)
+            shard_caches.append(
+                Cache(
+                    directory=op.join(directory, '%03d' % num),
+                    timeout=timeout,
+                    disk=disk,
+                    repair_log=shard_repair_log,
+                    read_only=read_only,
+                    size_limit=size_limit,
+                    **settings,
+                )
             )
-            for num in range(shards)
-        )
+        self._shards = tuple(shard_caches)
         self._hash = self._shards[0].disk.hash
         self._caches = {}
         self._deques = {}
@@ -407,6 +436,19 @@ class FanoutCache:
         """
         warnings = (shard.check(fix, retry) for shard in self._shards)
         return functools.reduce(operator.iadd, warnings, [])
+
+    def replay_repairs(self, repair, retry=False):
+        """Replay persistent repair records in every shard.
+
+        :param callable repair: returns replacement value for a recorded key
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: list of ``(record, status)`` replay results
+
+        """
+        results = []
+        for shard in self._shards:
+            results.extend(shard.replay_repairs(repair, retry))
+        return results
 
     def expire(self, retry=False):
         """Remove expired items from cache.

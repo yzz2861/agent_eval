@@ -365,6 +365,61 @@ def test_getitem_keyerror(cache):
         cache[0]
 
 
+def test_repair_replay_after_shard_value_moves():
+    parent_dir = tempfile.mkdtemp()
+    cache_dir = op.join(parent_dir, 'cache')
+    repair_log = op.join(parent_dir, 'repair.log')
+    value = b'abcd' * 2**20
+
+    try:
+        with dc.FanoutCache(
+            cache_dir,
+            shards=1,
+            repair_log=repair_log,
+        ) as cache:
+            cache.set('moved', value)
+            shard = cache._shards[0]
+            ((filename,),) = shard._sql(
+                'SELECT filename FROM Cache WHERE key = ?', ('moved',)
+            ).fetchall()
+            full_path = op.join(shard.directory, filename)
+            moved_path = full_path + '.moved'
+            os.rename(full_path, moved_path)
+
+            assert cache.get('moved') is None
+            assert op.exists(repair_log)
+            cache.close()
+            os.chmod(cache_dir, 0o555)
+
+        with dc.FanoutCache(
+            cache_dir,
+            shards=1,
+            repair_log=repair_log,
+            read_only=True,
+        ) as readonly_cache:
+            assert readonly_cache.get('moved') is None
+            assert op.exists(repair_log)
+
+        os.chmod(cache_dir, 0o755)
+
+        with dc.FanoutCache(
+            cache_dir, shards=1, repair_log=repair_log
+        ) as cache:
+            cache['moved'] = b'new' * 2**20
+            results = cache.replay_repairs(lambda key: value)
+
+            assert results[0][1] == 'superseded'
+            assert cache['moved'] == b'new' * 2**20
+            assert not op.exists(repair_log)
+            assert op.exists(moved_path)
+            os.chmod(cache_dir, 0o755)
+    finally:
+        if op.exists(cache_dir):
+            os.chmod(cache_dir, 0o755)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        shutil.rmtree(parent_dir, ignore_errors=True)
+
+
 def test_expire(cache):
     cache.reset('cull_limit', 0)
 

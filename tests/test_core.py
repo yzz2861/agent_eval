@@ -338,6 +338,103 @@ def test_get_ioerror_fast_path(cache):
         assert cache.get(0) is None
 
 
+def test_repair_replay_restores_only_unchanged_rows():
+    parent_dir = tempfile.mkdtemp()
+    cache_dir = op.join(parent_dir, 'cache')
+    repair_log = op.join(parent_dir, 'repair.log')
+    value = b'abcd' * 2**20
+    replacements = {
+        'repaired': value,
+        'superseded': value,
+        'deleted': value,
+    }
+
+    try:
+        with dc.Cache(cache_dir, repair_log=repair_log) as cache:
+            cache.stats(enable=True)
+            cache.reset('eviction_policy', 'least-recently-used')
+            cache.set('repaired', value)
+            cache.set('superseded', value)
+            cache.set('deleted', value)
+
+            for key in ('repaired', 'superseded', 'deleted'):
+                filename = cache._sql(
+                    'SELECT filename FROM Cache WHERE key = ?',
+                    (key,),
+                ).fetchone()[0]
+                os.remove(op.join(cache.directory, filename))
+            cache.close()
+            os.chmod(cache_dir, 0o555)
+
+        with dc.Cache(
+            cache_dir, repair_log=repair_log, read_only=True
+        ) as readonly_cache:
+            for key in ('repaired', 'superseded', 'deleted'):
+                assert readonly_cache.get(key) is None
+            with pytest.raises(OSError) as exc_info:
+                readonly_cache.replay_repairs(replacements.__getitem__)
+            assert exc_info.value.errno == errno.EROFS
+
+            assert op.exists(repair_log)
+
+        os.chmod(cache_dir, 0o755)
+
+        with dc.Cache(cache_dir, repair_log=repair_log) as cache:
+            cache['superseded'] = b'new' * 2**20
+            cache.delete('deleted')
+
+            results = cache.replay_repairs(replacements.__getitem__)
+
+            statuses = {
+                cache._disk.get(record['key'], record['raw']): status
+                for record, status in results
+            }
+            assert statuses == {
+                'repaired': 'repaired',
+                'superseded': 'superseded',
+                'deleted': 'missing',
+            }
+            assert cache['repaired'] == value
+            assert cache['superseded'] == b'new' * 2**20
+            assert cache.get('deleted') is None
+            assert not op.exists(repair_log)
+    finally:
+        if op.exists(cache_dir):
+            os.chmod(cache_dir, 0o755)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        shutil.rmtree(parent_dir, ignore_errors=True)
+
+
+def test_repair_replay_keeps_log_when_repair_fails():
+    parent_dir = tempfile.mkdtemp()
+    cache_dir = op.join(parent_dir, 'cache')
+    repair_log = op.join(parent_dir, 'repair.log')
+    value = b'abcd' * 2**20
+
+    try:
+        with dc.Cache(cache_dir, repair_log=repair_log) as cache:
+            cache.set('key', value)
+            filename = cache._sql(
+                'SELECT filename FROM Cache WHERE key = ?', ('key',)
+            ).fetchone()[0]
+            os.remove(op.join(cache.directory, filename))
+            assert cache.get('key') is None
+
+        with dc.Cache(cache_dir, repair_log=repair_log) as cache:
+            with pytest.raises(ZeroDivisionError):
+                cache.replay_repairs(lambda key: 1 / 0)
+
+            assert op.exists(repair_log)
+            assert cache.replay_repairs(lambda key: value)[0][1] == 'repaired'
+            assert cache['key'] == value
+            assert not op.exists(repair_log)
+    finally:
+        if op.exists(cache_dir):
+            os.chmod(cache_dir, 0o755)
+        shutil.rmtree(cache_dir, ignore_errors=True)
+        shutil.rmtree(parent_dir, ignore_errors=True)
+
+
 def test_get_expired_slow_path(cache):
     cache.stats(enable=True)
     cache.reset('eviction_policy', 'least-recently-used')

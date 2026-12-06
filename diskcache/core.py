@@ -18,6 +18,7 @@ import threading
 import time
 import warnings
 import zlib
+from urllib.request import pathname2url
 
 
 def full_name(func):
@@ -36,6 +37,7 @@ class Constant(tuple):
 
 
 DBNAME = 'cache.db'
+REPAIRLOGNAME = 'repair.log'
 ENOVAL = Constant('ENOVAL')
 UNKNOWN = Constant('UNKNOWN')
 
@@ -384,6 +386,10 @@ class EmptyDirWarning(UserWarning):
     """Warning used by Cache.check for empty directories."""
 
 
+class RepairRecord(dict):
+    """Persistent record of a value file that could not be read."""
+
+
 def args_to_key(base, args, kwargs, typed, ignore):
     """Create cache key out of function arguments.
 
@@ -417,12 +423,22 @@ def args_to_key(base, args, kwargs, typed, ignore):
 class Cache:
     """Disk and file backed cache."""
 
-    def __init__(self, directory=None, timeout=60, disk=Disk, **settings):
+    def __init__(
+        self,
+        directory=None,
+        timeout=60,
+        disk=Disk,
+        repair_log=UNKNOWN,
+        read_only=False,
+        **settings,
+    ):
         """Initialize cache instance.
 
         :param str directory: cache directory
         :param float timeout: SQLite connection timeout
         :param disk: Disk type or subclass for serialization
+        :param repair_log: path or file for missing-value repair records
+        :param bool read_only: open database without write operations
         :param settings: any of DEFAULT_SETTINGS
 
         """
@@ -438,9 +454,18 @@ class Cache:
         directory = op.expandvars(directory)
 
         self._directory = directory
+        if repair_log is UNKNOWN:
+            parent_dir, cache_name = op.split(directory.rstrip(op.sep))
+            repair_log = op.join(
+                parent_dir or op.curdir,
+                cache_name + '-' + REPAIRLOGNAME,
+            )
+        self._repair_log = repair_log
+        self._read_only = read_only
         self._timeout = 0  # Manually handle retries during initialization.
         self._local = threading.local()
         self._txn_id = None
+        self._repair_lock = threading.Lock()
 
         if not op.isdir(directory):
             try:
@@ -457,12 +482,17 @@ class Cache:
 
         # Setup Settings table.
 
-        try:
+        if read_only:
             current_settings = dict(
                 sql('SELECT key, value FROM Settings').fetchall()
             )
-        except sqlite3.OperationalError:
-            current_settings = {}
+        else:
+            try:
+                current_settings = dict(
+                    sql('SELECT key, value FROM Settings').fetchall()
+                )
+            except sqlite3.OperationalError:
+                current_settings = {}
 
         sets = DEFAULT_SETTINGS.copy()
         sets.update(current_settings)
@@ -473,15 +503,17 @@ class Cache:
 
         # Chance to set pragmas before any tables are created.
 
-        for key, value in sorted(sets.items()):
-            if key.startswith('sqlite_'):
-                self.reset(key, value, update=False)
+        if not read_only:
+            for key, value in sorted(sets.items()):
+                if key.startswith('sqlite_'):
+                    self.reset(key, value, update=False)
 
-        sql(
-            'CREATE TABLE IF NOT EXISTS Settings ('
-            ' key TEXT NOT NULL UNIQUE,'
-            ' value)'
-        )
+        if not read_only:
+            sql(
+                'CREATE TABLE IF NOT EXISTS Settings ('
+                ' key TEXT NOT NULL UNIQUE,'
+                ' value)'
+            )
 
         # Setup Disk object (must happen after settings initialized).
 
@@ -494,15 +526,27 @@ class Cache:
 
         # Set cached attributes: updates settings and sets pragmas.
 
-        for key, value in sets.items():
-            query = 'INSERT OR REPLACE INTO Settings VALUES (?, ?)'
-            sql(query, (key, value))
-            self.reset(key, value)
+        if not read_only:
+            for key, value in sets.items():
+                query = 'INSERT OR REPLACE INTO Settings VALUES (?, ?)'
+                sql(query, (key, value))
+                self.reset(key, value)
 
-        for key, value in METADATA.items():
-            query = 'INSERT OR IGNORE INTO Settings VALUES (?, ?)'
-            sql(query, (key, value))
-            self.reset(key)
+            for key, value in METADATA.items():
+                query = 'INSERT OR IGNORE INTO Settings VALUES (?, ?)'
+                sql(query, (key, value))
+                self.reset(key)
+        else:
+            for key, value in sets.items():
+                setattr(self, key, value)
+            for key in METADATA:
+                setattr(self, key, METADATA[key])
+
+        if read_only:
+            self.close()
+            self._timeout = timeout
+            self._sql  # pylint: disable=pointless-statement
+            return
 
         ((self._page_size,),) = sql('PRAGMA page_size').fetchall()
 
@@ -606,6 +650,16 @@ class Cache:
         return self._disk
 
     @property
+    def repair_log(self):
+        """Path or file-like object for persistent repair records."""
+        return self._repair_log
+
+    @property
+    def read_only(self):
+        """Whether the cache database was opened without write operations."""
+        return self._read_only
+
+    @property
     def _con(self):
         # Check process ID to support process forking. If the process
         # ID changes, close the connection and update the process ID.
@@ -620,11 +674,35 @@ class Cache:
         con = getattr(self._local, 'con', None)
 
         if con is None:
-            con = self._local.con = sqlite3.connect(
-                op.join(self._directory, DBNAME),
-                timeout=self._timeout,
-                isolation_level=None,
-            )
+            db_path = op.join(self._directory, DBNAME)
+            if self._read_only:
+                encoded_path = pathname2url(op.abspath(db_path))
+                try:
+                    con = sqlite3.connect(
+                        'file:%s?mode=ro' % encoded_path,
+                        timeout=self._timeout,
+                        isolation_level=None,
+                        uri=True,
+                    )
+                    con.execute('SELECT 1').fetchall()
+                except sqlite3.OperationalError:
+                    try:
+                        con.close()
+                    except (UnboundLocalError, AttributeError):
+                        pass
+                    con = sqlite3.connect(
+                        'file:%s?immutable=1' % encoded_path,
+                        timeout=self._timeout,
+                        isolation_level=None,
+                        uri=True,
+                    )
+            else:
+                con = sqlite3.connect(
+                    db_path,
+                    timeout=self._timeout,
+                    isolation_level=None,
+                )
+            self._local.con = con
 
             # Some SQLite pragmas work on a per-connection basis so
             # query the Settings table and reset the pragmas. The
@@ -745,6 +823,143 @@ class Cache:
             for name in filenames:
                 if name is not None:
                     _disk_remove(name)
+
+    def _record_repair(self, row):
+        record = RepairRecord(
+            zip(
+                ('rowid', 'store_time', 'filename', 'key', 'raw'),
+                row,
+            )
+        )
+        line = (
+            json.dumps(record, sort_keys=True, default=self._json_default)
+            + '\n'
+        )
+
+        with self._repair_lock:
+            repair_log = self._repair_log
+
+            if hasattr(repair_log, 'write'):
+                repair_log.write(line)
+                repair_log.flush()
+                if hasattr(repair_log, 'fileno'):
+                    os.fsync(repair_log.fileno())
+                return
+
+            parent_dir = op.dirname(repair_log)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+
+            with open(repair_log, 'a', encoding='utf-8') as writer:
+                writer.write(line)
+                writer.flush()
+                os.fsync(writer.fileno())
+
+    def _read_repairs(self):
+        repair_log = self._repair_log
+
+        if hasattr(repair_log, 'read'):
+            if hasattr(repair_log, 'seek'):
+                repair_log.seek(0)
+            content = repair_log.read()
+        else:
+            try:
+                with open(repair_log, encoding='utf-8') as reader:
+                    content = reader.read()
+            except IOError as error:
+                if error.errno == errno.ENOENT:
+                    return []
+                raise
+
+        records = []
+        for line in content.splitlines():
+            if line:
+                record = json.loads(line)
+                record['key'] = self._json_key_decode(record['key'])
+                records.append(record)
+        return records
+
+    @staticmethod
+    def _json_default(value):
+        if type(value) is sqlite3.Binary:
+            return {'__sqlite_binary__': bytes(value).hex()}
+        raise TypeError(
+            'Object of type %s is not JSON serializable'
+            % type(value).__name__
+        )
+
+    @staticmethod
+    def _json_key_decode(value):
+        if isinstance(value, dict) and '__sqlite_binary__' in value:
+            return sqlite3.Binary(bytes.fromhex(value['__sqlite_binary__']))
+        return value
+
+    def replay_repairs(self, repair, retry=False):
+        """Replay persistent missing-value repair records.
+
+        `repair` is called with the original key and must return the value to
+        store. Records are replayed only while the cache still refers to the
+        row recorded during the failed read. Rows replaced by a newer write are
+        left untouched.
+
+        :param callable repair: returns replacement value for a recorded key
+        :param bool retry: retry if database timeout occurs (default False)
+        :return: list of ``(record, status)`` replay results
+
+        """
+        if self._read_only:
+            raise OSError(errno.EROFS, 'cache is read-only')
+
+        results = []
+        seen = set()
+        select = (
+            'SELECT rowid, store_time, filename FROM Cache'
+            ' WHERE key = ? AND raw = ?'
+        )
+
+        for record in self._read_repairs():
+            identity = (
+                record['rowid'],
+                record['store_time'],
+                record['filename'],
+                repr(record['key']),
+                record['raw'],
+            )
+            if identity in seen:
+                continue
+            seen.add(identity)
+
+            args = (record['key'], record['raw'])
+            rows = self._sql(select, args).fetchall()
+
+            if not rows:
+                status = 'missing'
+            elif [tuple(row) for row in rows] != [
+                (
+                    record['rowid'],
+                    record['store_time'],
+                    record['filename'],
+                )
+            ]:
+                status = 'superseded'
+            else:
+                key = self._disk.get(record['key'], record['raw'])
+                self.set(key, repair(key), retry=retry)
+                status = 'repaired'
+
+            results.append((record, status))
+
+        if results:
+            repair_log = self._repair_log
+            if hasattr(repair_log, 'truncate'):
+                repair_log.seek(0)
+                repair_log.truncate()
+                repair_log.flush()
+            else:
+                with cl.suppress(FileNotFoundError):
+                    os.remove(repair_log)
+
+        return results
 
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.
@@ -1149,7 +1364,8 @@ class Cache:
         db_key, raw = self._disk.put(key)
         update_column = EVICTION_POLICY[self.eviction_policy]['get']
         select = (
-            'SELECT rowid, expire_time, tag, mode, filename, value'
+            'SELECT rowid, store_time, expire_time, tag, mode, filename,'
+            ' value'
             ' FROM Cache WHERE key = ? AND raw = ?'
             ' AND (expire_time IS NULL OR expire_time > ?)'
         )
@@ -1159,7 +1375,7 @@ class Cache:
         elif expire_time or tag:
             default = (default, None)
 
-        if not self.statistics and update_column is None:
+        if (not self.statistics and update_column is None) or self._read_only:
             # Fast path, no transaction necessary.
 
             rows = self._sql(select, (db_key, raw, time.time())).fetchall()
@@ -1167,12 +1383,26 @@ class Cache:
             if not rows:
                 return default
 
-            ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
+            (
+                (
+                    rowid,
+                    store_time,
+                    db_expire_time,
+                    db_tag,
+                    mode,
+                    filename,
+                    db_value,
+                ),
+            ) = rows
 
             try:
                 value = self._disk.fetch(mode, filename, db_value, read)
-            except IOError:
+            except IOError as error:
                 # Key was deleted before we could retrieve result.
+                if error.errno == errno.ENOENT:
+                    self._record_repair(
+                        (rowid, store_time, filename, db_key, raw)
+                    )
                 return default
 
         else:  # Slow path, transaction required.
@@ -1183,34 +1413,78 @@ class Cache:
                 'UPDATE Settings SET value = value + 1 WHERE key = "misses"'
             )
 
-            with self._transact(retry) as (sql, _):
-                rows = sql(select, (db_key, raw, time.time())).fetchall()
+            if self._read_only:
+                rows = self._sql(
+                    select, (db_key, raw, time.time())
+                ).fetchall()
 
                 if not rows:
-                    if self.statistics:
-                        sql(cache_miss)
                     return default
 
                 (
-                    (rowid, db_expire_time, db_tag, mode, filename, db_value),
-                ) = rows  # noqa: E127
+                    (
+                        rowid,
+                        store_time,
+                        db_expire_time,
+                        db_tag,
+                        mode,
+                        filename,
+                        db_value,
+                    ),
+                ) = rows
 
                 try:
                     value = self._disk.fetch(mode, filename, db_value, read)
-                except IOError:
+                except IOError as error:
                     # Key was deleted before we could retrieve result.
-                    if self.statistics:
-                        sql(cache_miss)
+                    if error.errno == errno.ENOENT:
+                        self._record_repair(
+                            (rowid, store_time, filename, db_key, raw)
+                        )
                     return default
+            else:
+                with self._transact(retry) as (sql, _):
+                    rows = sql(select, (db_key, raw, time.time())).fetchall()
 
-                if self.statistics:
-                    sql(cache_hit)
+                    if not rows:
+                        if self.statistics:
+                            sql(cache_miss)
+                        return default
 
-                now = time.time()
-                update = 'UPDATE Cache SET %s WHERE rowid = ?'
+                    (
+                        (
+                            rowid,
+                            store_time,
+                            db_expire_time,
+                            db_tag,
+                            mode,
+                            filename,
+                            db_value,
+                        ),
+                    ) = rows
 
-                if update_column is not None:
-                    sql(update % update_column.format(now=now), (rowid,))
+                    try:
+                        value = self._disk.fetch(
+                            mode, filename, db_value, read
+                        )
+                    except IOError as error:
+                        # Key was deleted before we could retrieve result.
+                        if error.errno == errno.ENOENT:
+                            self._record_repair(
+                                (rowid, store_time, filename, db_key, raw)
+                            )
+                        if self.statistics:
+                            sql(cache_miss)
+                        return default
+
+                    if self.statistics:
+                        sql(cache_hit)
+
+                    now = time.time()
+                    update = 'UPDATE Cache SET %s WHERE rowid = ?'
+
+                    if update_column is not None:
+                        sql(update % update_column.format(now=now), (rowid,))
 
         if expire_time and tag:
             return (value, db_expire_time, db_tag)
