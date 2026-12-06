@@ -67,6 +67,7 @@ setup(name=PACKAGE,
           'console_scripts': [
               'jsondiff = jsonpatch_cli:jsondiff_main',
               'jsonpatch = jsonpatch_cli:jsonpatch_main',
+              'jsonpatch-order = jsonpatch_cli:order_main',
           ]
       },
       classifiers=CLASSIFIERS,

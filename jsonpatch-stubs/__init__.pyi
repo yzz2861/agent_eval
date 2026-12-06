@@ -122,8 +122,80 @@ class JsonPatch:
     ) -> Self: ...
     def to_string(self, dumps: Callable[[Any], str] | None = None) -> str: ...
     def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
+    def analyze_order(
+        self,
+        other: JsonPatch,
+        document: Any = None,
+        labels: Iterable[str] = ("A", "B"),
+    ) -> PatchOrderReport: ...
+    def merge_with(
+        self,
+        other: JsonPatch,
+        document: Any = None,
+        rewrite: bool = True,
+    ) -> JsonPatch: ...
 
 class JsonPatchWithAppend(JsonPatch): ...
+
+class PatchOrderError(JsonPatchException): ...
+
+class PatchOrderReport:
+    patches: list[dict[str, Any]]
+    labels: list[str]
+    order: list[str]
+    recommended_order: list[str]
+    feasible_raw_orders: list[list[str]]
+    raw_order_runs: list[dict[str, Any]]
+    individual_valid: list[bool | None]
+    commutative: bool
+    rewrite: bool
+    rewrite_changes: list[dict[str, Any]]
+    dependencies: list[dict[str, Any]]
+    order_sensitive_pairs: list[dict[str, Any]]
+    non_commutative: list[dict[str, Any]]
+    non_commutative_commands: list[dict[str, Any]]
+    command_marks: dict[str, dict[str, Any]]
+    merged: JsonPatch | None
+    merged_patch: list[dict[str, Any]]
+    merged_applicable: bool | None
+    merge_error: str | None
+    final_document: Any
+    notes: list[str]
+    def __init__(self, **fields: Any) -> None: ...
+    def __getitem__(self, key: str) -> Any: ...
+    def get(self, key: str, default: Any = ...) -> Any: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def to_json(self, indent: int = 2, ensure_ascii: bool = False) -> str: ...
+    def apply(self, document: Any, in_place: bool = False) -> Any: ...
+
+def analyze_patch_order(
+    patches: Iterable[Any],
+    document: Any = None,
+    labels: Iterable[str] | None = None,
+    pointer_cls: type[JsonPointer] = ...,
+    rewrite: bool = True,
+    order: Iterable[str | int] | None = None,
+) -> PatchOrderReport: ...
+
+query_patch_order = analyze_patch_order
+
+def merge_patches(
+    patches: Iterable[Any],
+    document: Any = None,
+    labels: Iterable[str] | None = None,
+    pointer_cls: type[JsonPointer] = ...,
+    rewrite: bool = True,
+    order: Iterable[str | int] | None = None,
+) -> JsonPatch: ...
+
+def compose_ordered_patches(
+    patches: Iterable[Any],
+    document: Any = None,
+    labels: Iterable[str] | None = None,
+    pointer_cls: type[JsonPointer] = ...,
+    rewrite: bool = True,
+    order: Iterable[str | int] | None = None,
+) -> JsonPatch: ...
 
 # Computes the operations for JsonPatch.from_diff; mostly an implementation
 # detail, so its internal methods are typed loosely.

@@ -36,6 +36,7 @@ import bisect
 import collections
 import copy
 import functools
+import itertools
 import json
 from collections.abc import (Mapping, MutableMapping, MutableSequence,
                              Sequence)
@@ -1179,6 +1180,42 @@ class JsonPatch:
         cls = self.operations[op]
         return cls(operation, pointer_cls=self.pointer_cls)
 
+    def analyze_order(self, other, document=None, labels=("A", "B")):
+        """Analyze the composable ordering of this patch and ``other``.
+
+        This is a convenience wrapper around :func:`analyze_patch_order` for
+        the common case of two cooperating patches built against the same
+        document.  The returned :class:`PatchOrderReport` marks coordinate
+        dependencies (for example array indices shifted by a ``move``) and
+        commands whose raw order cannot be swapped, and carries a rewritten
+        ``merged`` patch that applies to ``document``.
+
+        >>> base = {'parts': [{'id': 'P1'}, {'id': 'P2'}]}
+        >>> first = JsonPatch([{'op': 'replace', 'path': '/parts/0/id',
+        ...                    'value': 'P1X'}])
+        >>> second = JsonPatch([{'op': 'replace', 'path': '/parts/1/id',
+        ...                     'value': 'P2X'}])
+        >>> report = first.analyze_order(second, document=base)
+        >>> report.commutative
+        True
+        >>> report.merged.apply(base) == {'parts': [{'id': 'P1X'}, {'id': 'P2X'}]}
+        True
+        """
+        return analyze_patch_order(
+            [self, other], document=document, labels=list(labels),
+            pointer_cls=self.pointer_cls)
+
+    def merge_with(self, other, document=None, rewrite=True):
+        """Merge this patch with ``other`` into one applicable :class:`JsonPatch`.
+
+        Array-index shifts caused by structural operations in either patch
+        are compensated by rewriting the other patch's pointer paths, so the
+        result can be applied to the original ``document`` in one pass.
+        """
+        return merge_patches(
+            [self, other], document=document,
+            pointer_cls=self.pointer_cls, rewrite=rewrite)
+
 
 class JsonPatchWithAppend(JsonPatch):
     """A JsonPatch with an optional, non-RFC string append operation.
@@ -1867,3 +1904,830 @@ def _to_existing_last(pointer, doc):
         raise JsonPointerException("invalid array index '{0}'".format(part))
 
     return subobj, part
+
+
+# ---------------------------------------------------------------------------
+# Concurrent patch ordering
+#
+# Two collaborators can each produce a patch against the same original
+# document. Their test operations all hold on that document, but an array
+# move (or an add/remove) in one patch shifts the indices referenced by the
+# other patch's later paths. The machinery below replays the structural
+# operations, translates pointer coordinates through the resulting index
+# permutations, marks cross-patch dependencies and commands that are not
+# interchangeable, and builds one merged patch that applies to the original
+# document.
+# ---------------------------------------------------------------------------
+
+
+class PatchOrderError(JsonPatchException):
+    """Raised when patches cannot be arranged into one applicable patch."""
+
+
+class PatchOrderReport:
+    """Result of analyze_patch_order.
+
+    Fields are available as attributes and through mapping-style access;
+    to_dict returns a JSON-serializable description and to_json serializes
+    it. The merged attribute is the combined JsonPatch (with shifted paths
+    rewritten) and final_document is the result of applying it to the base
+    document when one was given.
+    """
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def __getitem__(self, key):
+        try:
+            return self.__dict__[key]
+        except KeyError:
+            raise KeyError(key) from None
+
+    def get(self, key, default=None):
+        return self.__dict__.get(key, default)
+
+    def to_dict(self):
+        """Return a JSON-serializable copy of the analysis report."""
+        data = {}
+        for key, value in self.__dict__.items():
+            if key == 'merged':
+                data['merged_patch'] = list(self.merged.patch) if self.merged else None
+            elif key == 'final_document' and value is not None:
+                data[key] = _json_copy(value)
+            else:
+                data[key] = value
+        return data
+
+    def to_json(self, indent=2, ensure_ascii=False):
+        """Serialize to_dict as a JSON string."""
+        return json.dumps(self.to_dict(), indent=indent,
+                          ensure_ascii=ensure_ascii)
+
+    def apply(self, document, in_place=False):
+        """Apply the recommended merged patch to document."""
+        return self.merged.apply(document, in_place=in_place)
+
+    def __repr__(self):
+        return ('<PatchOrderReport order={0!r} dependencies={1} '
+                'order_sensitive_pairs={2} merged_applicable={3}>').format(
+                    self.order, len(self.dependencies),
+                    len(self.order_sensitive_pairs),
+                    self.merged_applicable)
+
+
+_PATCH_LABEL_LETTERS = ('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H')
+
+
+def _coerce_order_patch(patch, pointer_cls):
+    """Normalize a patch-like input to a JsonPatch."""
+    if isinstance(patch, JsonPatch):
+        return JsonPatch(list(patch.patch), pointer_cls=pointer_cls)
+    if isinstance(patch, (str, bytes)):
+        return JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+    return JsonPatch(patch, pointer_cls=pointer_cls)
+
+
+def _index_token(value):
+    """Return the array index denoted by a pointer token, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _identity_mapping(parts):
+    return parts
+
+
+def _insert_index_mapping(container, index):
+    """Map coordinates through inserting one item at index in an array.
+
+    An original (pre-insertion) index k >= index moves to k + 1.
+    """
+    depth = len(container)
+
+    def mapping(parts):
+        if len(parts) > depth and tuple(parts[:depth]) == container:
+            old_index = _index_token(parts[depth])
+            if old_index is not None and old_index >= index:
+                parts = list(parts)
+                parts[depth] = str(old_index + 1)
+                return tuple(parts)
+        return parts
+
+    return mapping
+
+
+def _delete_index_mapping(container, index):
+    """Map coordinates through deleting the item at index in an array.
+
+    Indices below index stay put, indices above shift down by one, and the
+    deleted index maps to None to signal that the location is gone.
+    """
+    depth = len(container)
+
+    def mapping(parts):
+        if len(parts) > depth and tuple(parts[:depth]) == container:
+            old_index = _index_token(parts[depth])
+            if old_index is not None:
+                if old_index == index:
+                    return None
+                if old_index > index:
+                    parts = list(parts)
+                    parts[depth] = str(old_index - 1)
+                    return tuple(parts)
+        return parts
+
+    return mapping
+
+
+def _move_permutation_mapping(container, source_index, target_index):
+    """Map every original array index through a same-array move.
+
+    The move is executed as a removal at source_index followed by an
+    insertion at target_index resolved on the shortened array, exactly as
+    MoveOperation does.
+    """
+    source = source_index
+    target = target_index
+    depth = len(container)
+
+    def moved_index(old_index):
+        if old_index == source:
+            return target
+        if old_index < source:
+            return old_index if old_index < target else old_index + 1
+        return old_index - 1 if old_index <= target else old_index
+
+    def mapping(parts):
+        if len(parts) > depth and tuple(parts[:depth]) == container:
+            old_index = _index_token(parts[depth])
+            if old_index is not None:
+                parts = list(parts)
+                parts[depth] = str(moved_index(old_index))
+                return tuple(parts)
+        return parts
+
+    return mapping
+
+
+def _compose_mappings(*mappings):
+    """Apply several coordinate mappings in order; None means deleted."""
+    def mapping(parts):
+        for single in mappings:
+            parts = single(parts)
+            if parts is None:
+                return None
+        return parts
+
+    return mapping
+
+
+def _parts_with_index(container, index):
+    return tuple(container) + (str(index),)
+
+
+class _CoordinateRewriter:
+    """Translate pointer parts through the structural shifts of a patch.
+
+    The rewriter replays operations on a private copy of the base document so
+    that array containers and lengths are known. Each replayed operation
+    contributes a coordinate mapping for the document state active before
+    that operation; mappings compose in replay order.
+    """
+
+    def __init__(self, base_document, pointer_cls):
+        self.pointer_cls = pointer_cls
+        self.document = copy.deepcopy(base_document) if base_document is not None else None
+        self.mappings = []
+        self.events = []
+
+    def replay(self, operations):
+        compiled = JsonPatch(list(operations),
+                             pointer_cls=self.pointer_cls)._ops
+        for operation in compiled:
+            mapping, event = self._mapping_for(operation)
+            self.mappings.append(mapping)
+            self.events.append(event)
+            if self.document is not None:
+                self.document = operation.apply(self.document)
+        return self
+
+    def rewrite_parts(self, parts):
+        parts = tuple(parts)
+        for mapping in self.mappings:
+            parts = mapping(parts)
+            if parts is None:
+                return None
+        return parts
+
+    def rewrite_path(self, path):
+        if not isinstance(path, str):
+            return path
+        original_parts = tuple(self.pointer_cls(path).parts)
+        rewritten_parts = self.rewrite_parts(original_parts)
+        if rewritten_parts is None:
+            return None
+        if rewritten_parts == original_parts:
+            return path
+        return path_join(rewritten_parts, self.pointer_cls)
+
+    def _array_location(self, pointer):
+        """Return (container_parts, array_or_None, index_or_None)."""
+        container = tuple(pointer.parts[:-1])
+        if self.document is None:
+            return container, None, _index_token(pointer.parts[-1])
+        subobj, part = pointer.to_last(self.document)
+        if isinstance(subobj, MutableSequence):
+            if part == '-':
+                return container, subobj, len(subobj)
+            index = part if isinstance(part, int) else _index_token(part)
+            return container, subobj, index
+        return container, None, None
+
+    def _mapping_for(self, operation):
+        kind = operation.operation.get('op')
+        if kind == 'add':
+            return self._insert_mapping(operation.pointer, 'array-insert',
+                                        operation.location)
+        if kind == 'remove':
+            return self._delete_mapping(operation.pointer, 'array-delete',
+                                        operation.location)
+        if kind == 'copy':
+            return self._insert_mapping(operation.pointer, 'array-copy-insert',
+                                        operation.location)
+        if kind == 'move':
+            return self._move_mapping(operation)
+        return _identity_mapping, {'kind': 'none', 'op': kind}
+
+    def _insert_mapping(self, pointer, event_kind, location):
+        container, array, index = self._array_location(pointer)
+        if array is None or index is None:
+            return _identity_mapping, {'kind': 'none', 'op': event_kind}
+        event = {
+            'kind': event_kind,
+            'path': location,
+            'container': path_join(container, self.pointer_cls),
+            'index': index,
+        }
+        return _insert_index_mapping(container, index), event
+
+    def _delete_mapping(self, pointer, event_kind, location):
+        container, array, index = self._array_location(pointer)
+        if array is None or index is None:
+            return _identity_mapping, {'kind': 'none', 'op': event_kind}
+        event = {
+            'kind': event_kind,
+            'path': location,
+            'container': path_join(container, self.pointer_cls),
+            'index': index,
+        }
+        return _delete_index_mapping(container, index), event
+
+    def _move_mapping(self, operation):
+        from_pointer = operation._from_pointer()
+        source_container, source_array, source_index = \
+            self._array_location(from_pointer)
+        target_container, target_array, target_index = \
+            self._array_location(operation.pointer)
+
+        if source_array is not None and target_array is not None and \
+                source_container == target_container and \
+                source_index is not None and target_index is not None:
+            # The library removes first and inserts into the shortened array,
+            # so a '-' target denotes the end of the post-removal array.
+            if operation.pointer.parts[-1] == '-':
+                target_index = len(source_array) - 1
+            permutation = _move_permutation_mapping(
+                source_container, source_index, target_index)
+            index_map = {}
+            for old_index in range(len(source_array)):
+                mapped_parts = permutation(
+                    _parts_with_index(source_container, old_index))
+                index_map[old_index] = int(mapped_parts[-1])
+            event = {
+                'kind': 'array-move-permutation',
+                'from': operation.operation.get('from'),
+                'path': operation.location,
+                'container': path_join(source_container, self.pointer_cls),
+                'source_index': source_index,
+                'target_index': target_index,
+                'index_map': index_map,
+            }
+            return permutation, event
+
+        mappings = []
+        event = {
+            'kind': 'array-move-shift',
+            'from': operation.operation.get('from'),
+            'path': operation.location,
+        }
+        if source_array is not None and source_index is not None:
+            mappings.append(_delete_index_mapping(source_container,
+                                                  source_index))
+            event['source_container'] = path_join(source_container,
+                                                  self.pointer_cls)
+            event['source_index'] = source_index
+        if target_array is not None and target_index is not None:
+            mappings.append(_insert_index_mapping(target_container,
+                                                 target_index))
+            event['target_container'] = path_join(target_container,
+                                                 self.pointer_cls)
+            event['target_index'] = target_index
+        if not mappings:
+            return _identity_mapping, {'kind': 'none', 'op': 'move'}
+        return _compose_mappings(*mappings), event
+
+
+def _simulate_operations(operations, document, pointer_cls):
+    """Apply raw operation dicts sequentially to a copy of document."""
+    if document is None:
+        return {'applicable': None, 'result': None, 'failed_index': None,
+                'error_type': None, 'error': 'no base document provided'}
+    doc = copy.deepcopy(document)
+    try:
+        compiled = JsonPatch(list(operations),
+                             pointer_cls=pointer_cls)._ops
+    except Exception as ex:  # invalid patch structure
+        return {'applicable': False, 'result': None, 'failed_index': None,
+                'error_type': type(ex).__name__, 'error': str(ex)}
+    for index, operation in enumerate(compiled):
+        try:
+            doc = operation.apply(doc)
+        except Exception as ex:  # any failure marks the order
+            return {
+                'applicable': False,
+                'result': None,
+                'failed_index': index,
+                'error_type': type(ex).__name__,
+                'error': str(ex),
+                'op': _plain_operation(operation.operation, pointer_cls),
+            }
+    return {'applicable': True, 'result': doc, 'failed_index': None,
+            'error_type': None, 'error': None}
+
+
+def _pointer_changes(source_op, target_op, document, pointer_cls):
+    """Return how source_op shifts the path/from of target_op."""
+    rewriter = _CoordinateRewriter(document, pointer_cls)
+    try:
+        rewriter.replay([source_op])
+    except Exception:
+        # The source command is not applicable to the base document on its
+        # own; the order simulations record that failure. Coordinate mapping
+        # for the pair is unavailable, so report no static rewrite here.
+        return []
+    event = rewriter.events[0] if rewriter.events else {'kind': 'none'}
+    changes = []
+    for member in ('path', 'from'):
+        original = target_op.get(member)
+        if not isinstance(original, str):
+            continue
+        rewritten = rewriter.rewrite_path(original)
+        if rewritten != original:
+            changes.append({
+                'member': member,
+                'pointer': original,
+                'rewritten_pointer': rewritten,
+                'deleted': rewritten is None,
+                'event': event,
+            })
+    return changes
+
+
+_MUTATING_OPS = {'add', 'remove', 'replace', 'move', 'copy'}
+
+
+def _anchor_pointers(op):
+    """All pointer strings an operation reads or writes."""
+    anchors = []
+    for member in ('path', 'from'):
+        value = op.get(member)
+        if isinstance(value, str) and value not in anchors:
+            anchors.append(value)
+    return anchors
+
+
+def _same_target_write(op_a, op_b, pointer_cls):
+    """Whether two mutating commands address the same pointer location."""
+    if op_a.get('op') not in _MUTATING_OPS or \
+            op_b.get('op') not in _MUTATING_OPS:
+        return False
+    try:
+        parts_a = {tuple(pointer_cls(p).parts) for p in _anchor_pointers(op_a)}
+        parts_b = {tuple(pointer_cls(p).parts) for p in _anchor_pointers(op_b)}
+    except JsonPointerException:
+        return False
+    return bool(parts_a & parts_b)
+
+
+def _analyze_op_pair(op_a, op_b, document, pointer_cls):
+    """Classify the interaction of one cross-patch operation pair."""
+    a_to_b = _pointer_changes(op_a, op_b, document, pointer_cls)
+    b_to_a = _pointer_changes(op_b, op_a, document, pointer_cls)
+
+    swap_a_first = swap_b_first = None
+    commutative = True
+    reason = None
+
+    if document is not None:
+        swap_a_first = _simulate_operations([op_a, op_b], document,
+                                            pointer_cls)
+        swap_b_first = _simulate_operations([op_b, op_a], document,
+                                            pointer_cls)
+        a_ok = swap_a_first['applicable']
+        b_ok = swap_b_first['applicable']
+        if a_ok is False or b_ok is False:
+            commutative = False
+            if a_ok is False and b_ok is True:
+                reason = 'a-then-b-fails'
+            elif b_ok is False and a_ok is True:
+                reason = 'b-then-a-fails'
+            else:
+                reason = 'both-orders-fail'
+        elif not _json_equal(swap_a_first['result'],
+                             swap_b_first['result']):
+            commutative = False
+            reason = 'orders-produce-different-documents'
+    elif a_to_b or b_to_a or _same_target_write(op_a, op_b, pointer_cls):
+        commutative = False
+        reason = 'static-order-sensitive'
+
+    return {
+        'a_to_b': a_to_b,
+        'b_to_a': b_to_a,
+        'swap_a_first': swap_a_first,
+        'swap_b_first': swap_b_first,
+        'commutative': commutative,
+        'reason': reason,
+    }
+
+
+def _order_run_summary(simulation):
+    if simulation is None:
+        return None
+    return {
+        'applicable': simulation['applicable'],
+        'failed_index': simulation['failed_index'],
+        'error_type': simulation['error_type'],
+        'error': simulation['error'],
+    }
+
+
+def _resolve_order(order, labels, count):
+    if order is None:
+        return tuple(range(count))
+    indices = []
+    for item in order:
+        if isinstance(item, int) and not isinstance(item, bool):
+            if not 0 <= item < count:
+                raise InvalidJsonPatch('order index out of range: {0}'.format(item))
+            indices.append(item)
+        else:
+            try:
+                indices.append(labels.index(str(item)))
+            except ValueError:
+                raise InvalidJsonPatch('unknown patch label: {0!r}'.format(item))
+    if sorted(indices) != list(range(count)):
+        raise InvalidJsonPatch('order must be a permutation of all patches')
+    return tuple(indices)
+
+
+def analyze_patch_order(patches, document=None, labels=None,
+                       pointer_cls=JsonPointer, rewrite=True, order=None):
+    """Query composable ordering of two or more patches against one doc.
+
+    The patches are expected to have been produced against the same base
+    document (their test operations hold on it). The report contains:
+
+    raw_order_runs and feasible_raw_orders describe which whole-patch
+    concatenation orders apply to document unchanged; dependencies list
+    pointer coordinates shifted by a structural command of another patch
+    with the rewritten pointer and responsible array event;
+    order_sensitive_pairs (also exposed as non_commutative) lists cross-patch
+    command pairs whose two swap orders fail or yield different documents;
+    command_marks gives per-command dependency/order markers; merged is a
+    JsonPatch concatenating the patches in order (default input order) with
+    shifted paths rewritten so it applies to the original document, and
+    merged_applicable plus final_document verify the result.
+
+    :param patches: iterable of patch-like values (JsonPatch, lists of
+        operation dicts, or JSON patch strings).
+    :param document: shared base document the patches were built against.
+        Required for empirical order verification and precise index mapping;
+        without it only static path analysis is performed.
+    :param labels: optional labels for the patches, defaulting to A, B, ...
+    :param pointer_cls: JSON pointer class used for parsing and rewriting.
+    :param rewrite: rewrite shifted paths when building the merged patch.
+    :param order: optional permutation of labels (or indices) for the merged
+        patch; defaults to the input order.
+    :return: a PatchOrderReport.
+    """
+    patch_list = [_coerce_order_patch(patch, pointer_cls) for patch in patches]
+    count = len(patch_list)
+    if count == 0:
+        raise InvalidJsonPatch('analyze_patch_order requires at least one patch')
+
+    if labels is None:
+        labels = [_PATCH_LABEL_LETTERS[i] if i < len(_PATCH_LABEL_LETTERS)
+                  else 'patch-{0}'.format(i + 1) for i in range(count)]
+    labels = [str(label) for label in labels]
+    if len(labels) != count:
+        raise InvalidJsonPatch('labels must have one entry per patch')
+
+    canonical = _resolve_order(order, labels, count)
+    raw_operations = [list(patch.patch) for patch in patch_list]
+
+    individual = []
+    for operations in raw_operations:
+        individual.append(_simulate_operations(operations, document,
+                                              pointer_cls))
+
+    marks = {}
+    for label, operations in zip(labels, raw_operations):
+        for index, operation in enumerate(operations):
+            marks['{0}#{1}'.format(label, index)] = {
+                'patch': label,
+                'index': index,
+                'op': copy.deepcopy(operation),
+                'dependency_ids': [],
+                'shifts_caused': [],
+                'order_sensitive_with': [],
+            }
+
+    dependencies = []
+    sensitive_pairs = []
+    dependency_counter = 0
+
+    def add_dependency(source_label, source_index, target_label,
+                        target_index, change):
+        nonlocal dependency_counter
+        dependency_counter += 1
+        dependency_id = 'dep-{0}'.format(dependency_counter)
+        source_patch_index = labels.index(source_label)
+        record = {
+            'id': dependency_id,
+            'kind': 'array-coordinate-shift'
+            if change['event'].get('kind', '').startswith('array-')
+            else 'path-overlap',
+            'source': {
+                'patch': source_label,
+                'index': source_index,
+                'op': copy.deepcopy(
+                    raw_operations[source_patch_index][source_index]),
+            },
+            'target': {'patch': target_label, 'index': target_index},
+            'member': change['member'],
+            'pointer': change['pointer'],
+            'rewritten_pointer': change['rewritten_pointer'],
+            'deleted': change['deleted'],
+            'event': change['event'],
+            'resolution': 'rewrite-paths' if not change['deleted']
+            else 'location-removed',
+        }
+        dependencies.append(record)
+        marks['{0}#{1}'.format(target_label, target_index)][
+            'dependency_ids'].append(dependency_id)
+        marks['{0}#{1}'.format(source_label, source_index)][
+            'shifts_caused'].append(dependency_id)
+        return dependency_id
+
+    for first in range(count):
+        for second in range(first + 1, count):
+            label_a = labels[first]
+            label_b = labels[second]
+            for index_a, op_a in enumerate(raw_operations[first]):
+                for index_b, op_b in enumerate(raw_operations[second]):
+                    interaction = _analyze_op_pair(
+                        op_a, op_b, document, pointer_cls)
+                    for change in interaction['a_to_b']:
+                        add_dependency(label_a, index_a, label_b, index_b,
+                                       change)
+                    for change in interaction['b_to_a']:
+                        add_dependency(label_b, index_b, label_a, index_a,
+                                       change)
+                    if not interaction['commutative']:
+                        pair_id = 'nc-{0}'.format(len(sensitive_pairs) + 1)
+                        pair_record = {
+                            'id': pair_id,
+                            'patch_a': label_a,
+                            'op_a_index': index_a,
+                            'op_a': copy.deepcopy(op_a),
+                            'patch_b': label_b,
+                            'op_b_index': index_b,
+                            'op_b': copy.deepcopy(op_b),
+                            'commutative': False,
+                            'reason': interaction['reason'],
+                            'a_then_b': _order_run_summary(
+                                interaction['swap_a_first']),
+                            'b_then_a': _order_run_summary(
+                                interaction['swap_b_first']),
+                        }
+                        sensitive_pairs.append(pair_record)
+                        marks['{0}#{1}'.format(label_a, index_a)][
+                            'order_sensitive_with'].append(
+                                '{0}#{1}'.format(label_b, index_b))
+                        marks['{0}#{1}'.format(label_b, index_b)][
+                            'order_sensitive_with'].append(
+                                '{0}#{1}'.format(label_a, index_a))
+
+    if count <= 4:
+        permutations = list(itertools.permutations(range(count)))
+    else:
+        permutations = [tuple(range(count)), tuple(reversed(range(count)))]
+
+    order_runs = []
+    run_results = []
+    for permutation in permutations:
+        combined = [operation for patch_index in permutation
+                    for operation in raw_operations[patch_index]]
+        simulation = _simulate_operations(combined, document, pointer_cls)
+        run_results.append(simulation)
+        order_runs.append({
+            'order': [labels[index] for index in permutation],
+            'applicable': simulation['applicable'],
+            'failed_index': simulation['failed_index'],
+            'error_type': simulation['error_type'],
+            'error': simulation['error'],
+        })
+
+    feasible_orders = [run['order'] for run in order_runs
+                       if run['applicable'] is True]
+    applicable_results = [run['result'] for run in run_results
+                          if run['applicable'] is True]
+    results_equal = True
+    if len(applicable_results) > 1:
+        results_equal = all(
+            _json_equal(applicable_results[0], result)
+            for result in applicable_results[1:])
+    commutative = document is not None and \
+        all(run['applicable'] is True for run in order_runs) and results_equal
+
+    merged_operations = []
+    rewrite_changes = []
+    rewriter = _CoordinateRewriter(document, pointer_cls)
+    for position, patch_index in enumerate(canonical):
+        source_operations = raw_operations[patch_index]
+        emitted = []
+        if rewrite and document is not None and position > 0:
+            for operation in source_operations:
+                new_operation = copy.deepcopy(operation)
+                for member in ('path', 'from'):
+                    original_path = new_operation.get(member)
+                    if not isinstance(original_path, str):
+                        continue
+                    rewritten_path = rewriter.rewrite_path(original_path)
+                    if rewritten_path is None:
+                        rewrite_changes.append({
+                            'patch': labels[patch_index], 'member': member,
+                            'from': original_path, 'to': None,
+                            'deleted': True,
+                        })
+                    elif rewritten_path != original_path:
+                        rewrite_changes.append({
+                            'patch': labels[patch_index], 'member': member,
+                            'from': original_path, 'to': rewritten_path,
+                            'deleted': False,
+                        })
+                        new_operation[member] = rewritten_path
+                emitted.append(new_operation)
+        else:
+            emitted = [copy.deepcopy(operation)
+                       for operation in source_operations]
+        merged_operations.extend(emitted)
+        try:
+            rewriter.replay(emitted)
+        except Exception:
+            # The simulation of the complete merged patch below reports
+            # applicability; a replay failure only desynchronizes coordinate
+            # mappings for any later patch.
+            pass
+
+    merged_patch = None
+    merge_error = None
+    try:
+        merged_patch = JsonPatch(merged_operations,
+                                 pointer_cls=pointer_cls)
+    except InvalidJsonPatch as ex:
+        merge_error = str(ex)
+
+    merge_simulation = _simulate_operations(
+        merged_operations, document, pointer_cls)
+    merged_applicable = merge_simulation['applicable'] \
+        if merged_patch is not None else False
+
+    if merged_applicable is True:
+        recommended_order = [labels[index] for index in canonical]
+    elif feasible_orders:
+        recommended_order = feasible_orders[0]
+    else:
+        recommended_order = [labels[index] for index in canonical]
+
+    non_commutative_commands = []
+    for mark_key, mark in marks.items():
+        if mark['order_sensitive_with'] or mark['dependency_ids']:
+            non_commutative_commands.append({
+                'command': mark_key,
+                'patch': mark['patch'],
+                'index': mark['index'],
+                'op': mark['op'],
+                'dependency_ids': mark['dependency_ids'],
+                'shifts_caused': mark['shifts_caused'],
+                'order_sensitive_with': mark['order_sensitive_with'],
+            })
+
+    notes = []
+    if document is None:
+        notes.append('No base document supplied; analysis is static and '
+                     'merged applicability was not verified.')
+    if dependencies:
+        notes.append('{0} pointer path(s) are shifted by array structural '
+                     'commands; the merged patch rewrites them.'.format(
+                         len(dependencies)))
+    if sensitive_pairs:
+        notes.append('{0} cross-patch command pair(s) are not interchangeable '
+                     'with raw paths.'.format(len(sensitive_pairs)))
+    if merged_applicable is True:
+        notes.append('The merged patch applies to the base document.')
+    elif merged_applicable is False:
+        notes.append('The merged patch does not apply: {0}'.format(
+            merge_simulation['error'] or merge_error))
+
+    return PatchOrderReport(
+        patches=[{'label': label, 'operations': copy.deepcopy(operations)}
+                 for label, operations in zip(labels, raw_operations)],
+        labels=labels,
+        order=[labels[index] for index in canonical],
+        recommended_order=recommended_order,
+        feasible_raw_orders=feasible_orders,
+        raw_order_runs=order_runs,
+        individual_valid=[sim['applicable'] for sim in individual],
+        commutative=commutative,
+        rewrite=rewrite and document is not None,
+        rewrite_changes=rewrite_changes,
+        dependencies=dependencies,
+        order_sensitive_pairs=sensitive_pairs,
+        non_commutative=sensitive_pairs,
+        non_commutative_commands=non_commutative_commands,
+        command_marks=marks,
+        merged=merged_patch,
+        merged_patch=merged_operations,
+        merged_applicable=merged_applicable,
+        merge_error=merge_simulation['error'] or merge_error,
+        final_document=merge_simulation['result'] if merged_applicable is True
+        else None,
+        notes=notes,
+    )
+
+
+# Descriptive alias for the primary query entry point.
+query_patch_order = analyze_patch_order
+
+
+def merge_patches(patches, document=None, labels=None,
+                  pointer_cls=JsonPointer, rewrite=True, order=None):
+    """Merge several patches into one JsonPatch that applies.
+
+    Runs analyze_patch_order for the requested order (default input order
+    with path rewriting). If that merged patch is not applicable and a
+    different permutation is, every permutation is tried and the first
+    applicable rewritten merge is returned. Without a base document the
+    rewritten concatenation is returned without an applicability check.
+
+    :raises PatchOrderError: if no ordering yields an applicable merge.
+    """
+    patch_list = [_coerce_order_patch(patch, pointer_cls) for patch in patches]
+    report = analyze_patch_order(
+        patch_list, document=document, labels=labels,
+        pointer_cls=pointer_cls, rewrite=rewrite, order=order)
+    if report.merged is not None and report.merged_applicable is not False:
+        return report.merged
+
+    if document is not None:
+        count = len(patch_list)
+        label_list = labels if labels is not None else [
+            _PATCH_LABEL_LETTERS[i] if i < len(_PATCH_LABEL_LETTERS)
+            else 'patch-{0}'.format(i + 1) for i in range(count)]
+        for permutation in itertools.permutations(range(count)):
+            alternative = analyze_patch_order(
+                patch_list, document=document, labels=label_list,
+                pointer_cls=pointer_cls, rewrite=rewrite,
+                order=list(permutation))
+            if alternative.merged_applicable is True:
+                return alternative.merged
+
+    raise PatchOrderError(
+        'No ordering of the patches produces an applicable merged patch; '
+        'inspect analyze_patch_order order_sensitive_pairs and dependencies '
+        'for the conflicting commands.', op=None)
+
+
+def compose_ordered_patches(patches, document=None, labels=None,
+                            pointer_cls=JsonPointer, rewrite=True, order=None):
+    """Alias for merge_patches emphasizing ordered composition."""
+    return merge_patches(patches, document=document, labels=labels,
+                         pointer_cls=pointer_cls, rewrite=rewrite, order=order)

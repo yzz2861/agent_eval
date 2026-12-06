@@ -4447,6 +4447,307 @@ class StandardAppendIsolationTests(unittest.TestCase):
                          {'message': 'canonical'})
 
 
+class PatchOrderingPartsDrawingTests(unittest.TestCase):
+    """Two cooperating edits on one parts drawing: unrelated vs dependent."""
+
+    BASE = {
+        'drawing': {'number': 'ZT-2026-073', 'name': 'parts drawing',
+                    'revision': 'A'},
+        'parts': [
+            {'id': 'P-01', 'name': 'base', 'qty': 1},
+            {'id': 'P-02', 'name': 'bracket', 'qty': 2},
+            {'id': 'P-03', 'name': 'pin', 'qty': 4},
+            {'id': 'P-04', 'name': 'cover', 'qty': 1},
+        ],
+        'review': {'status': 'draft', 'checker': None},
+    }
+
+    UNRELATED_A = [
+        {'op': 'test', 'path': '/drawing/revision', 'value': 'A'},
+        {'op': 'replace', 'path': '/drawing/revision', 'value': 'B'},
+        {'op': 'add', 'path': '/drawing/editor', 'value': 'engineer-a'},
+    ]
+    UNRELATED_B = [
+        {'op': 'test', 'path': '/review/status', 'value': 'draft'},
+        {'op': 'replace', 'path': '/review/status', 'value': 'checked'},
+        {'op': 'add', 'path': '/review/checker', 'value': 'engineer-b'},
+    ]
+
+    DEPENDENT_A = [
+        {'op': 'test', 'path': '/parts/0/id', 'value': 'P-01'},
+        {'op': 'move', 'from': '/parts/0', 'path': '/parts/2'},
+    ]
+    DEPENDENT_B = [
+        {'op': 'test', 'path': '/parts/1/id', 'value': 'P-02'},
+        {'op': 'replace', 'path': '/parts/1/qty', 'value': 5},
+        {'op': 'add', 'path': '/parts/1/remark', 'value': 'reinforced'},
+    ]
+
+    EXPECTED_UNRELATED = {
+        'drawing': {'number': 'ZT-2026-073', 'name': 'parts drawing',
+                    'revision': 'B', 'editor': 'engineer-a'},
+        'parts': [
+            {'id': 'P-01', 'name': 'base', 'qty': 1},
+            {'id': 'P-02', 'name': 'bracket', 'qty': 2},
+            {'id': 'P-03', 'name': 'pin', 'qty': 4},
+            {'id': 'P-04', 'name': 'cover', 'qty': 1},
+        ],
+        'review': {'status': 'checked', 'checker': 'engineer-b'},
+    }
+    EXPECTED_DEPENDENT = {
+        'drawing': {'number': 'ZT-2026-073', 'name': 'parts drawing',
+                    'revision': 'A'},
+        'parts': [
+            {'id': 'P-02', 'name': 'bracket', 'qty': 5,
+             'remark': 'reinforced'},
+            {'id': 'P-03', 'name': 'pin', 'qty': 4},
+            {'id': 'P-01', 'name': 'base', 'qty': 1},
+            {'id': 'P-04', 'name': 'cover', 'qty': 1},
+        ],
+        'review': {'status': 'draft', 'checker': None},
+    }
+
+    def test_both_patches_are_valid_on_base(self):
+        for patch in (self.UNRELATED_A, self.UNRELATED_B,
+                      self.DEPENDENT_A, self.DEPENDENT_B):
+            result = jsonpatch.JsonPatch(patch).apply(copy.deepcopy(self.BASE))
+            self.assertIsNotNone(result)
+
+    def test_unrelated_edits_are_commutative_and_merge_applies(self):
+        report = jsonpatch.analyze_patch_order(
+            [self.UNRELATED_A, self.UNRELATED_B],
+            document=copy.deepcopy(self.BASE), labels=('A', 'B'))
+
+        self.assertIsInstance(report, jsonpatch.PatchOrderReport)
+        self.assertTrue(report.commutative)
+        self.assertEqual(report.dependencies, [])
+        self.assertEqual(report.order_sensitive_pairs, [])
+        self.assertEqual(report.non_commutative, [])
+        self.assertTrue(report.merged_applicable)
+        self.assertEqual(report.final_document, self.EXPECTED_UNRELATED)
+        self.assertEqual(report.feasible_raw_orders, [['A', 'B'], ['B', 'A']])
+
+        merged = jsonpatch.merge_patches(
+            [self.UNRELATED_A, self.UNRELATED_B],
+            document=copy.deepcopy(self.BASE))
+        self.assertIsInstance(merged, jsonpatch.JsonPatch)
+        self.assertEqual(merged.apply(copy.deepcopy(self.BASE)),
+                         self.EXPECTED_UNRELATED)
+
+        # The JsonPatch instance methods are an equivalent entry point.
+        patch_a = jsonpatch.JsonPatch(self.UNRELATED_A)
+        patch_b = jsonpatch.JsonPatch(self.UNRELATED_B)
+        method_report = patch_a.analyze_order(
+            patch_b, document=copy.deepcopy(self.BASE))
+        self.assertTrue(method_report.commutative)
+        self.assertEqual(patch_a.merge_with(
+            patch_b, document=copy.deepcopy(self.BASE)).apply(
+                copy.deepcopy(self.BASE)), self.EXPECTED_UNRELATED)
+
+        serialized = json.loads(report.to_json())
+        self.assertEqual(serialized['merged_patch'], report.merged.patch)
+
+    def test_dependent_move_marks_dependencies_and_rewrites_paths(self):
+        report = jsonpatch.analyze_patch_order(
+            [self.DEPENDENT_A, self.DEPENDENT_B],
+            document=copy.deepcopy(self.BASE), labels=('A', 'B'))
+
+        self.assertFalse(report.commutative)
+        self.assertTrue(report.merged_applicable)
+        self.assertEqual(report.final_document, self.EXPECTED_DEPENDENT)
+
+        runs = {tuple(run['order']): run for run in report.raw_order_runs}
+        self.assertFalse(runs[('A', 'B')]['applicable'])
+        self.assertEqual(runs[('A', 'B')]['error_type'],
+                         'JsonPatchTestFailed')
+        self.assertEqual(runs[('A', 'B')]['failed_index'], 2)
+        self.assertTrue(runs[('B', 'A')]['applicable'])
+        self.assertEqual(report.feasible_raw_orders, [['B', 'A']])
+
+        rewrites = {(dep['pointer'], dep['rewritten_pointer'])
+                    for dep in report.dependencies}
+        self.assertIn(('/parts/1/id', '/parts/0/id'), rewrites)
+        self.assertIn(('/parts/1/qty', '/parts/0/qty'), rewrites)
+        self.assertIn(('/parts/1/remark', '/parts/0/remark'), rewrites)
+        move_dep = next(dep for dep in report.dependencies
+                        if dep['member'] == 'path'
+                        and dep['pointer'] == '/parts/1/id')
+        self.assertEqual(move_dep['event']['kind'],
+                         'array-move-permutation')
+        self.assertEqual(move_dep['event']['index_map'],
+                         {0: 2, 1: 0, 2: 1, 3: 3})
+        self.assertEqual(move_dep['source']['op']['op'], 'move')
+
+        self.assertEqual(len(report.order_sensitive_pairs), 3)
+        for pair in report.order_sensitive_pairs:
+            self.assertEqual(pair['op_a']['op'], 'move')
+            self.assertEqual(pair['patch_a'], 'A')
+            self.assertEqual(pair['patch_b'], 'B')
+        reasons = {pair['reason'] for pair in report.order_sensitive_pairs}
+        self.assertIn('a-then-b-fails', reasons)
+        self.assertIn('orders-produce-different-documents', reasons)
+
+        marks = report.command_marks
+        self.assertEqual(marks['A#1']['shifts_caused'],
+                         [dep['id'] for dep in report.dependencies])
+        self.assertTrue(marks['B#0']['dependency_ids'])
+        self.assertIn('A#1', marks['B#0']['order_sensitive_with'])
+
+        merged_paths = [op['path'] for op in report.merged.patch]
+        self.assertIn('/parts/0/id', merged_paths)
+        self.assertIn('/parts/0/qty', merged_paths)
+        self.assertIn('/parts/0/remark', merged_paths)
+        self.assertNotIn('/parts/1/qty', merged_paths)
+
+        # The emitted patch is plain JSON and applies through the public API.
+        encoded = json.dumps(report.merged.patch, ensure_ascii=False)
+        reparsed = jsonpatch.JsonPatch.from_string(encoded)
+        self.assertEqual(reparsed.apply(copy.deepcopy(self.BASE)),
+                         self.EXPECTED_DEPENDENT)
+
+        merged_entry = jsonpatch.merge_patches(
+            [self.DEPENDENT_A, self.DEPENDENT_B],
+            document=copy.deepcopy(self.BASE))
+        self.assertEqual(merged_entry.apply(copy.deepcopy(self.BASE)),
+                         self.EXPECTED_DEPENDENT)
+
+    def test_naive_concatenation_misapplies_without_rewrite(self):
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            jsonpatch.JsonPatch(
+                self.DEPENDENT_A + self.DEPENDENT_B).apply(
+                    copy.deepcopy(self.BASE))
+
+        # --no-rewrite style analysis still reports the raw failure and
+        # leaves the concatenation untouched.
+        report = jsonpatch.analyze_patch_order(
+            [self.DEPENDENT_A, self.DEPENDENT_B],
+            document=copy.deepcopy(self.BASE), rewrite=False)
+        self.assertFalse(report.merged_applicable)
+        self.assertEqual(report.merged.patch,
+                         self.DEPENDENT_A + self.DEPENDENT_B)
+
+
+class PatchOrderTransformTests(unittest.TestCase):
+    def test_move_permutation_mapping_matches_actual_application(self):
+        for length in range(1, 7):
+            for source in range(length):
+                targets = list(range(length)) + ['-']
+                for target_token in targets:
+                    target = str(target_token)
+                    operation = {
+                        'op': 'move',
+                        'from': '/arr/{0}'.format(source),
+                        'path': '/arr/{0}'.format(target),
+                    }
+                    document = {'arr': list(range(length))}
+                    rewriter = jsonpatch._CoordinateRewriter(
+                        document, jsonpatch.JsonPointer)
+                    rewriter.replay([operation])
+                    index_map = rewriter.events[0]['index_map']
+
+                    applied = jsonpatch.JsonPatch([operation]).apply(
+                        copy.deepcopy(document))['arr']
+                    observed = {original: applied.index(original)
+                                for original in range(length)}
+                    self.assertEqual(
+                        index_map, observed,
+                        'move {0} -> {1} on length {2}'.format(
+                            source, target, length))
+
+    def test_insert_and_delete_shift_mappings(self):
+        document = {'arr': ['a', 'b', 'c', 'd']}
+        insert = {'op': 'add', 'path': '/arr/1', 'value': 'x'}
+        rewriter = jsonpatch._CoordinateRewriter(
+            document, jsonpatch.JsonPointer)
+        rewriter.replay([insert])
+        self.assertEqual(rewriter.rewrite_path('/arr/0'), '/arr/0')
+        self.assertEqual(rewriter.rewrite_path('/arr/1'), '/arr/2')
+        self.assertEqual(rewriter.rewrite_path('/arr/3'), '/arr/4')
+
+        remove = {'op': 'remove', 'path': '/arr/1'}
+        rewriter = jsonpatch._CoordinateRewriter(
+            document, jsonpatch.JsonPointer)
+        rewriter.replay([remove])
+        self.assertEqual(rewriter.rewrite_path('/arr/0'), '/arr/0')
+        self.assertIsNone(rewriter.rewrite_path('/arr/1'))
+        self.assertEqual(rewriter.rewrite_path('/arr/2'), '/arr/1')
+        self.assertEqual(rewriter.rewrite_path('/arr/3'), '/arr/2')
+
+    def test_cross_array_move_rewrites_both_arrays(self):
+        document = {'a': [0, 1, 2], 'b': [10, 20]}
+        move = {'op': 'move', 'from': '/a/0', 'path': '/b/1'}
+        rewriter = jsonpatch._CoordinateRewriter(
+            document, jsonpatch.JsonPointer)
+        rewriter.replay([move])
+        self.assertEqual(rewriter.rewrite_path('/a/2'), '/a/1')
+        self.assertEqual(rewriter.rewrite_path('/b/1'), '/b/2')
+        self.assertEqual(rewriter.rewrite_path('/b/0'), '/b/0')
+
+
+class PatchOrderConflictAndCliTests(unittest.TestCase):
+    def test_same_target_writes_are_marked_non_commutative(self):
+        base = {'node': {'value': 'original'}}
+        patch_a = [{'op': 'replace', 'path': '/node/value', 'value': 'A'}]
+        patch_b = [{'op': 'replace', 'path': '/node/value', 'value': 'B'}]
+        report = jsonpatch.analyze_patch_order(
+            [patch_a, patch_b], document=base, labels=('A', 'B'))
+
+        self.assertFalse(report.commutative)
+        self.assertEqual(len(report.order_sensitive_pairs), 1)
+        pair = report.order_sensitive_pairs[0]
+        self.assertEqual(pair['reason'],
+                         'orders-produce-different-documents')
+        # The merged patch still applies; input order makes B's write win.
+        self.assertTrue(report.merged_applicable)
+        self.assertEqual(report.final_document['node']['value'], 'B')
+
+    def test_merge_patches_recovers_feasible_order_after_delete(self):
+        base = {'items': ['a', 'b']}
+        remove_first = [{'op': 'remove', 'path': '/items/0'}]
+        guard = [{'op': 'test', 'path': '/items/0', 'value': 'a'}]
+        merged = jsonpatch.merge_patches(
+            [remove_first, guard], document=copy.deepcopy(base))
+        self.assertEqual(merged.apply(copy.deepcopy(base)),
+                         {'items': ['b']})
+
+    def test_merge_patches_raises_when_no_order_applies(self):
+        base = {'present': 1}
+        broken = [{'op': 'replace', 'path': '/missing/value', 'value': 1}]
+        unrelated = [{'op': 'replace', 'path': '/present', 'value': 2}]
+        with self.assertRaises(jsonpatch.PatchOrderError):
+            jsonpatch.merge_patches(
+                [broken, unrelated], document=copy.deepcopy(base))
+
+    def test_order_cli_prints_merged_patch(self):
+        import jsonpatch_cli
+
+        directory = tempfile.mkdtemp()
+        base_path = os.path.join(directory, 'base.json')
+        a_path = os.path.join(directory, 'a.json')
+        b_path = os.path.join(directory, 'b.json')
+        with open(base_path, 'w', encoding='utf-8') as stream:
+            json.dump({'parts': [{'id': 'P1'}, {'id': 'P2'}]}, stream)
+        with open(a_path, 'w', encoding='utf-8') as stream:
+            json.dump([{'op': 'move', 'from': '/parts/0',
+                        'path': '/parts/1'}], stream)
+        with open(b_path, 'w', encoding='utf-8') as stream:
+            json.dump([{'op': 'test', 'path': '/parts/1/id',
+                        'value': 'P2'}], stream)
+
+        old_argv = sys.argv
+        sys.argv = ['jsonpatch-order', base_path, a_path, b_path]
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                jsonpatch_cli.order_main()
+        finally:
+            sys.argv = old_argv
+
+        printed = json.loads(output.getvalue())
+        self.assertTrue(any(op['path'] == '/parts/0/id'
+                            and op.get('value') == 'P2' for op in printed))
+
+
 def load_tests(loader, tests, pattern):
     """ Adds the doctests of jsonpatch to the tests of this module """
     tests.addTests(doctest.DocTestSuite(jsonpatch))

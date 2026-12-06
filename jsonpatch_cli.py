@@ -215,3 +215,70 @@ def patch_files():
                 # without unlinking it first.
                 os.unlink(pathname)
                 raise
+
+
+order_parser = argparse.ArgumentParser(
+    prog='jsonpatch-order',
+    description=('Analyze the composable ordering of two patches built '
+                 'against the same JSON document, mark dependencies and '
+                 'order-sensitive commands, and print a merged patch that '
+                 'applies to the base document.'))
+order_parser.add_argument('BASE', type=argparse.FileType('r', encoding='utf-8'),
+                          help='Base document both patches were built against')
+order_parser.add_argument('PATCH_A', type=argparse.FileType('r', encoding='utf-8'),
+                          help='First patch (JSON array of operations)')
+order_parser.add_argument('PATCH_B', type=argparse.FileType('r', encoding='utf-8'),
+                          help='Second patch (JSON array of operations)')
+order_parser.add_argument('--label-a', default='A', help='Label for PATCH_A')
+order_parser.add_argument('--label-b', default='B', help='Label for PATCH_B')
+order_parser.add_argument('--indent', type=int, default=2,
+                          help='Indent output by n spaces')
+order_parser.add_argument('-u', '--preserve-unicode', action='store_true',
+                          help='Output Unicode character as-is without using Code Point')
+order_parser.add_argument('--report', action='store_true',
+                          help='Print the full ordering analysis report as JSON '
+                               'instead of only the merged patch')
+order_parser.add_argument('--no-rewrite', action='store_true',
+                          help='Concatenate in input order without rewriting '
+                               'shifted paths')
+order_parser.add_argument('-o', '--output', type=argparse.FileType('w', encoding='utf-8'),
+                           default=None, help='Write output to this file instead of stdout')
+order_parser.add_argument('-v', '--version', action='version',
+                          version='%(prog)s ' + jsonpatch.__version__)
+
+
+def order_main():
+    """Entry point for the jsonpatch-order console script."""
+    _run(order_parser, order_files)
+
+
+def order_files():
+    """Analyze two patches and print the report or the merged patch."""
+    args = order_parser.parse_args()
+    with _input_files(args.BASE, args.PATCH_A, args.PATCH_B):
+        base = _load(args.BASE)
+        patch_a = _load(args.PATCH_A)
+        patch_b = _load(args.PATCH_B)
+
+    report = jsonpatch.analyze_patch_order(
+        [patch_a, patch_b], document=base,
+        labels=(args.label_a, args.label_b),
+        rewrite=not args.no_rewrite)
+
+    if args.report:
+        output = report.to_json(indent=args.indent,
+                                ensure_ascii=not args.preserve_unicode)
+    else:
+        output = json.dumps(report.merged.patch, indent=args.indent,
+                             ensure_ascii=not args.preserve_unicode)
+
+    if args.output is not None:
+        with args.output as stream:
+            stream.write(output + '\n')
+    else:
+        print(output)
+
+    if report.merged_applicable is False:
+        order_parser.exit(
+            3, '{0}: error: merged patch is not applicable: {1}\n'.format(
+                order_parser.prog, report.merge_error))

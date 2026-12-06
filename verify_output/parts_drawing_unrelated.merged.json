@@ -1,0 +1,32 @@
+[
+  {
+    "op": "test",
+    "path": "/drawing/revision",
+    "value": "A"
+  },
+  {
+    "op": "replace",
+    "path": "/drawing/revision",
+    "value": "B"
+  },
+  {
+    "op": "add",
+    "path": "/drawing/editor",
+    "value": "甲工程师"
+  },
+  {
+    "op": "test",
+    "path": "/review/status",
+    "value": "draft"
+  },
+  {
+    "op": "replace",
+    "path": "/review/status",
+    "value": "checked"
+  },
+  {
+    "op": "add",
+    "path": "/review/checker",
+    "value": "乙工程师"
+  }
+]

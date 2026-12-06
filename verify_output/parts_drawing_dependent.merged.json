@@ -1,0 +1,27 @@
+[
+  {
+    "op": "test",
+    "path": "/parts/0/id",
+    "value": "P-01"
+  },
+  {
+    "op": "move",
+    "from": "/parts/0",
+    "path": "/parts/2"
+  },
+  {
+    "op": "test",
+    "path": "/parts/0/id",
+    "value": "P-02"
+  },
+  {
+    "op": "replace",
+    "path": "/parts/0/qty",
+    "value": 5
+  },
+  {
+    "op": "add",
+    "path": "/parts/0/remark",
+    "value": "加强筋"
+  }
+]

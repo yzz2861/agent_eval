@@ -1,0 +1,632 @@
+{
+  "patches": [
+    {
+      "label": "甲",
+      "operations": [
+        {
+          "op": "test",
+          "path": "/parts/0/id",
+          "value": "P-01"
+        },
+        {
+          "op": "move",
+          "from": "/parts/0",
+          "path": "/parts/2"
+        }
+      ]
+    },
+    {
+      "label": "乙",
+      "operations": [
+        {
+          "op": "test",
+          "path": "/parts/1/id",
+          "value": "P-02"
+        },
+        {
+          "op": "replace",
+          "path": "/parts/1/qty",
+          "value": 5
+        },
+        {
+          "op": "add",
+          "path": "/parts/1/remark",
+          "value": "加强筋"
+        }
+      ]
+    }
+  ],
+  "labels": [
+    "甲",
+    "乙"
+  ],
+  "order": [
+    "甲",
+    "乙"
+  ],
+  "recommended_order": [
+    "甲",
+    "乙"
+  ],
+  "feasible_raw_orders": [
+    [
+      "乙",
+      "甲"
+    ]
+  ],
+  "raw_order_runs": [
+    {
+      "order": [
+        "甲",
+        "乙"
+      ],
+      "applicable": false,
+      "failed_index": 2,
+      "error_type": "JsonPatchTestFailed",
+      "error": "P-03 (<class 'str'>) is not equal to tested value P-02 (<class 'str'>)"
+    },
+    {
+      "order": [
+        "乙",
+        "甲"
+      ],
+      "applicable": true,
+      "failed_index": null,
+      "error_type": null,
+      "error": null
+    }
+  ],
+  "individual_valid": [
+    true,
+    true
+  ],
+  "commutative": false,
+  "rewrite": true,
+  "rewrite_changes": [
+    {
+      "patch": "乙",
+      "member": "path",
+      "from": "/parts/1/id",
+      "to": "/parts/0/id",
+      "deleted": false
+    },
+    {
+      "patch": "乙",
+      "member": "path",
+      "from": "/parts/1/qty",
+      "to": "/parts/0/qty",
+      "deleted": false
+    },
+    {
+      "patch": "乙",
+      "member": "path",
+      "from": "/parts/1/remark",
+      "to": "/parts/0/remark",
+      "deleted": false
+    }
+  ],
+  "dependencies": [
+    {
+      "id": "dep-1",
+      "kind": "array-coordinate-shift",
+      "source": {
+        "patch": "甲",
+        "index": 1,
+        "op": {
+          "op": "move",
+          "from": "/parts/0",
+          "path": "/parts/2"
+        }
+      },
+      "target": {
+        "patch": "乙",
+        "index": 0
+      },
+      "member": "path",
+      "pointer": "/parts/1/id",
+      "rewritten_pointer": "/parts/0/id",
+      "deleted": false,
+      "event": {
+        "kind": "array-move-permutation",
+        "from": "/parts/0",
+        "path": "/parts/2",
+        "container": "/parts",
+        "source_index": 0,
+        "target_index": 2,
+        "index_map": {
+          "0": 2,
+          "1": 0,
+          "2": 1,
+          "3": 3
+        }
+      },
+      "resolution": "rewrite-paths"
+    },
+    {
+      "id": "dep-2",
+      "kind": "array-coordinate-shift",
+      "source": {
+        "patch": "甲",
+        "index": 1,
+        "op": {
+          "op": "move",
+          "from": "/parts/0",
+          "path": "/parts/2"
+        }
+      },
+      "target": {
+        "patch": "乙",
+        "index": 1
+      },
+      "member": "path",
+      "pointer": "/parts/1/qty",
+      "rewritten_pointer": "/parts/0/qty",
+      "deleted": false,
+      "event": {
+        "kind": "array-move-permutation",
+        "from": "/parts/0",
+        "path": "/parts/2",
+        "container": "/parts",
+        "source_index": 0,
+        "target_index": 2,
+        "index_map": {
+          "0": 2,
+          "1": 0,
+          "2": 1,
+          "3": 3
+        }
+      },
+      "resolution": "rewrite-paths"
+    },
+    {
+      "id": "dep-3",
+      "kind": "array-coordinate-shift",
+      "source": {
+        "patch": "甲",
+        "index": 1,
+        "op": {
+          "op": "move",
+          "from": "/parts/0",
+          "path": "/parts/2"
+        }
+      },
+      "target": {
+        "patch": "乙",
+        "index": 2
+      },
+      "member": "path",
+      "pointer": "/parts/1/remark",
+      "rewritten_pointer": "/parts/0/remark",
+      "deleted": false,
+      "event": {
+        "kind": "array-move-permutation",
+        "from": "/parts/0",
+        "path": "/parts/2",
+        "container": "/parts",
+        "source_index": 0,
+        "target_index": 2,
+        "index_map": {
+          "0": 2,
+          "1": 0,
+          "2": 1,
+          "3": 3
+        }
+      },
+      "resolution": "rewrite-paths"
+    }
+  ],
+  "order_sensitive_pairs": [
+    {
+      "id": "nc-1",
+      "patch_a": "甲",
+      "op_a_index": 1,
+      "op_a": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "patch_b": "乙",
+      "op_b_index": 0,
+      "op_b": {
+        "op": "test",
+        "path": "/parts/1/id",
+        "value": "P-02"
+      },
+      "commutative": false,
+      "reason": "a-then-b-fails",
+      "a_then_b": {
+        "applicable": false,
+        "failed_index": 1,
+        "error_type": "JsonPatchTestFailed",
+        "error": "P-03 (<class 'str'>) is not equal to tested value P-02 (<class 'str'>)"
+      },
+      "b_then_a": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      }
+    },
+    {
+      "id": "nc-2",
+      "patch_a": "甲",
+      "op_a_index": 1,
+      "op_a": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "patch_b": "乙",
+      "op_b_index": 1,
+      "op_b": {
+        "op": "replace",
+        "path": "/parts/1/qty",
+        "value": 5
+      },
+      "commutative": false,
+      "reason": "orders-produce-different-documents",
+      "a_then_b": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      },
+      "b_then_a": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      }
+    },
+    {
+      "id": "nc-3",
+      "patch_a": "甲",
+      "op_a_index": 1,
+      "op_a": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "patch_b": "乙",
+      "op_b_index": 2,
+      "op_b": {
+        "op": "add",
+        "path": "/parts/1/remark",
+        "value": "加强筋"
+      },
+      "commutative": false,
+      "reason": "orders-produce-different-documents",
+      "a_then_b": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      },
+      "b_then_a": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      }
+    }
+  ],
+  "non_commutative": [
+    {
+      "id": "nc-1",
+      "patch_a": "甲",
+      "op_a_index": 1,
+      "op_a": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "patch_b": "乙",
+      "op_b_index": 0,
+      "op_b": {
+        "op": "test",
+        "path": "/parts/1/id",
+        "value": "P-02"
+      },
+      "commutative": false,
+      "reason": "a-then-b-fails",
+      "a_then_b": {
+        "applicable": false,
+        "failed_index": 1,
+        "error_type": "JsonPatchTestFailed",
+        "error": "P-03 (<class 'str'>) is not equal to tested value P-02 (<class 'str'>)"
+      },
+      "b_then_a": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      }
+    },
+    {
+      "id": "nc-2",
+      "patch_a": "甲",
+      "op_a_index": 1,
+      "op_a": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "patch_b": "乙",
+      "op_b_index": 1,
+      "op_b": {
+        "op": "replace",
+        "path": "/parts/1/qty",
+        "value": 5
+      },
+      "commutative": false,
+      "reason": "orders-produce-different-documents",
+      "a_then_b": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      },
+      "b_then_a": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      }
+    },
+    {
+      "id": "nc-3",
+      "patch_a": "甲",
+      "op_a_index": 1,
+      "op_a": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "patch_b": "乙",
+      "op_b_index": 2,
+      "op_b": {
+        "op": "add",
+        "path": "/parts/1/remark",
+        "value": "加强筋"
+      },
+      "commutative": false,
+      "reason": "orders-produce-different-documents",
+      "a_then_b": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      },
+      "b_then_a": {
+        "applicable": true,
+        "failed_index": null,
+        "error_type": null,
+        "error": null
+      }
+    }
+  ],
+  "non_commutative_commands": [
+    {
+      "command": "甲#1",
+      "patch": "甲",
+      "index": 1,
+      "op": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "dependency_ids": [],
+      "shifts_caused": [
+        "dep-1",
+        "dep-2",
+        "dep-3"
+      ],
+      "order_sensitive_with": [
+        "乙#0",
+        "乙#1",
+        "乙#2"
+      ]
+    },
+    {
+      "command": "乙#0",
+      "patch": "乙",
+      "index": 0,
+      "op": {
+        "op": "test",
+        "path": "/parts/1/id",
+        "value": "P-02"
+      },
+      "dependency_ids": [
+        "dep-1"
+      ],
+      "shifts_caused": [],
+      "order_sensitive_with": [
+        "甲#1"
+      ]
+    },
+    {
+      "command": "乙#1",
+      "patch": "乙",
+      "index": 1,
+      "op": {
+        "op": "replace",
+        "path": "/parts/1/qty",
+        "value": 5
+      },
+      "dependency_ids": [
+        "dep-2"
+      ],
+      "shifts_caused": [],
+      "order_sensitive_with": [
+        "甲#1"
+      ]
+    },
+    {
+      "command": "乙#2",
+      "patch": "乙",
+      "index": 2,
+      "op": {
+        "op": "add",
+        "path": "/parts/1/remark",
+        "value": "加强筋"
+      },
+      "dependency_ids": [
+        "dep-3"
+      ],
+      "shifts_caused": [],
+      "order_sensitive_with": [
+        "甲#1"
+      ]
+    }
+  ],
+  "command_marks": {
+    "甲#0": {
+      "patch": "甲",
+      "index": 0,
+      "op": {
+        "op": "test",
+        "path": "/parts/0/id",
+        "value": "P-01"
+      },
+      "dependency_ids": [],
+      "shifts_caused": [],
+      "order_sensitive_with": []
+    },
+    "甲#1": {
+      "patch": "甲",
+      "index": 1,
+      "op": {
+        "op": "move",
+        "from": "/parts/0",
+        "path": "/parts/2"
+      },
+      "dependency_ids": [],
+      "shifts_caused": [
+        "dep-1",
+        "dep-2",
+        "dep-3"
+      ],
+      "order_sensitive_with": [
+        "乙#0",
+        "乙#1",
+        "乙#2"
+      ]
+    },
+    "乙#0": {
+      "patch": "乙",
+      "index": 0,
+      "op": {
+        "op": "test",
+        "path": "/parts/1/id",
+        "value": "P-02"
+      },
+      "dependency_ids": [
+        "dep-1"
+      ],
+      "shifts_caused": [],
+      "order_sensitive_with": [
+        "甲#1"
+      ]
+    },
+    "乙#1": {
+      "patch": "乙",
+      "index": 1,
+      "op": {
+        "op": "replace",
+        "path": "/parts/1/qty",
+        "value": 5
+      },
+      "dependency_ids": [
+        "dep-2"
+      ],
+      "shifts_caused": [],
+      "order_sensitive_with": [
+        "甲#1"
+      ]
+    },
+    "乙#2": {
+      "patch": "乙",
+      "index": 2,
+      "op": {
+        "op": "add",
+        "path": "/parts/1/remark",
+        "value": "加强筋"
+      },
+      "dependency_ids": [
+        "dep-3"
+      ],
+      "shifts_caused": [],
+      "order_sensitive_with": [
+        "甲#1"
+      ]
+    }
+  },
+  "merged_patch": [
+    {
+      "op": "test",
+      "path": "/parts/0/id",
+      "value": "P-01"
+    },
+    {
+      "op": "move",
+      "from": "/parts/0",
+      "path": "/parts/2"
+    },
+    {
+      "op": "test",
+      "path": "/parts/0/id",
+      "value": "P-02"
+    },
+    {
+      "op": "replace",
+      "path": "/parts/0/qty",
+      "value": 5
+    },
+    {
+      "op": "add",
+      "path": "/parts/0/remark",
+      "value": "加强筋"
+    }
+  ],
+  "merged_applicable": true,
+  "merge_error": null,
+  "final_document": {
+    "drawing": {
+      "number": "ZT-2026-073",
+      "name": "协作制图零件图",
+      "revision": "A"
+    },
+    "parts": [
+      {
+        "id": "P-02",
+        "name": "支架",
+        "qty": 5,
+        "remark": "加强筋"
+      },
+      {
+        "id": "P-03",
+        "name": "销轴",
+        "qty": 4
+      },
+      {
+        "id": "P-01",
+        "name": "底座",
+        "qty": 1
+      },
+      {
+        "id": "P-04",
+        "name": "盖板",
+        "qty": 1
+      }
+    ],
+    "review": {
+      "status": "draft",
+      "checker": null
+    }
+  },
+  "notes": [
+    "3 pointer path(s) are shifted by array structural commands; the merged patch rewrites them.",
+    "3 cross-patch command pair(s) are not interchangeable with raw paths.",
+    "The merged patch applies to the base document."
+  ]
+}

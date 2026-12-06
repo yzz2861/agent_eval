@@ -33,6 +33,38 @@ See the [tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.h
 for examples.
 Both sender and receiver must support the extension.
 
+Ordering concurrent patches
+---------------------------
+
+When two collaborators each produce a patch against the same document, all
+of their `test` operations can hold on the original document even though an
+array `move` (or `add`/`remove`) in one patch shifts the indices referenced
+by the other patch's later paths. `jsonpatch.analyze_patch_order()` queries
+the composable ordering of two or more patches, marks cross-patch
+dependencies and command pairs that cannot be swapped in both orders, and
+returns a `PatchOrderReport` carrying a path-rewritten `merged` `JsonPatch`
+that applies to the original document:
+
+    import jsonpatch
+
+    report = jsonpatch.analyze_patch_order([patch_a, patch_b], document=doc)
+    report.commutative             # True for disjoint, unrelated edits
+    report.dependencies            # e.g. /parts/1/id -> /parts/0/id
+    report.order_sensitive_pairs   # commands not interchangeable raw
+    report.merged.apply(doc)       # the applicable merged patch
+
+    merged = jsonpatch.merge_patches([patch_a, patch_b], document=doc)
+
+`JsonPatch` also provides `analyze_order(other, document=doc)` and
+`merge_with(other, document=doc)`. The `jsonpatch-order` console script prints
+the merged patch, or the full analysis with `--report`:
+
+    jsonpatch-order base.json patch-a.json patch-b.json --report
+
+`verify_parts_drawing.py` exercises one unrelated-edit group and one
+array-move dependency group on a parts drawing; the merged patches and
+report are written to `verify_output/`.
+
 Type hints
 ----------
 jsonpatch ships type stubs (in the `jsonpatch-stubs` directory, as
