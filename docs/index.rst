@@ -343,6 +343,99 @@ subclass with mutable state of its own should therefore extend
    ([], ['a'])
 
 
+Readiness subscriptions
+========================
+
+A cache can publish readiness changes for selected keys.  A
+subscription only receives events for its own keys, so two callers
+waiting on different parts of the cache do not wake each other up.
+Each event records its kind, key, value, time and source cache.
+
+.. autoclass:: ReadinessEvent
+.. autoclass:: Readiness
+.. autoclass:: ReadinessSubscription
+.. autoclass:: CompositeSubscription
+
+.. doctest::
+
+   >>> cache = LRUCache(maxsize=2)
+   >>> cache['shared'] = 'old'
+   >>> left = cache.subscribe(('shared', 'left'))
+   >>> right = cache.subscribe(('shared', 'right'))
+   >>> left.get(block=False).kind
+   'ready'
+   >>> cache['left'] = 1
+   >>> cache['right'] = 2
+   >>> [(event.kind, event.key) for event in left.drain()]
+   [('ready', 'left'), ('evict', 'shared')]
+   >>> [(event.kind, event.key) for event in right.drain()]
+   [('ready', 'shared'), ('evict', 'shared'), ('ready', 'right')]
+
+When a value has to be generated asynchronously, failures can be
+reported without storing an exception in the cache.  Failure events
+are replayed to later subscriptions until a successful value
+replaces them.  Explicit removals, capacity evictions and TTL
+expiration use distinct event kinds.
+
+.. doctest::
+
+   >>> cache.readiness.fail('left', RuntimeError('unavailable'))
+   >>> event = left.get()
+   >>> event.kind, type(event.value).__name__
+   ('failure', 'RuntimeError')
+   >>> cache['left'] = 'ready'
+   >>> left.get().kind
+   'ready'
+   >>> cache['right']
+   2
+   >>> cache['other'] = 3
+   >>> [(event.kind, event.key) for event in left.drain()]
+   [('evict', 'left')]
+
+Subscriptions from independent caches can be combined with the ``&``
+operator.  The combined stream preserves each event's source, which
+allows a warmer to wait for two independent vocabularies while a
+third-party caller subscribes to only one of them.
+
+.. doctest::
+
+   >>> words = LRUCache(maxsize=2)
+   >>> aliases = LRUCache(maxsize=2)
+   >>> words['shared'] = 'word'
+   >>> aliases['shared'] = 'alias'
+   >>> both = words.subscribe(('shared', 'word')) & aliases.subscribe(
+   ...     ('shared', 'alias')
+   ... )
+   >>> [(event.key, event.value) for event in both.drain()]
+   [('shared', 'word'), ('shared', 'alias')]
+   >>> both.close()
+
+For timed caches, event time comes from the cache's own `timer`.
+This makes expiration events deterministic in tests.
+
+.. doctest::
+
+   >>> class Timer:
+   ...     def __init__(self):
+   ...         self.now = 0
+   ...     def __call__(self):
+   ...         return self.now
+
+   >>> timer = Timer()
+   >>> timed = TTLCache(maxsize=2, ttl=1, timer=timer)
+   >>> timed['term'] = 'value'
+   >>> events = timed.subscribe(('term',))
+   >>> events.drain()[0].time
+   0
+   >>> timer.now = 2
+   >>> timed.expire()
+   [('term', 'value')]
+   >>> event = events.get()
+   >>> event.kind, event.key, event.time
+   ('expire', 'term', 2)
+   >>> events.close()
+
+
 Memoizing decorators
 ====================
 

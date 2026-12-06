@@ -9,6 +9,10 @@ __all__ = (
     "RRCache",
     "TLRUCache",
     "TTLCache",
+    "Readiness",
+    "ReadinessEvent",
+    "ReadinessSubscription",
+    "CompositeSubscription",
     "cached",
     "cachedmethod",
 )
@@ -22,6 +26,12 @@ import heapq
 import random
 import time
 
+from ._readiness import (
+    CompositeSubscription,
+    Readiness,
+    ReadinessEvent,
+    ReadinessSubscription,
+)
 from . import keys
 
 
@@ -42,6 +52,7 @@ class Cache(collections.abc.MutableMapping):
         self.__data = {}
         self.__currsize = 0
         self.__maxsize = maxsize
+        self._readiness = None
 
     def __repr__(self):
         return "%s(%s, maxsize=%r, currsize=%r)" % (
@@ -61,38 +72,57 @@ class Cache(collections.abc.MutableMapping):
         data = self.__data
         size = self.__size
         maxsize = self.__maxsize
-        if size is None:
-            if maxsize < 1:
-                raise ValueError("value too large")
-            elif key in data:
-                data[key] = value
+        readiness = self._readiness
+        try:
+            if size is None:
+                if maxsize < 1:
+                    raise ValueError("value too large")
+                elif key in data:
+                    data[key] = value
+                else:
+                    while self.__currsize + 1 > maxsize:
+                        if readiness is not None:
+                            readiness._event_kind = ReadinessEvent.EVICT
+                        self.popitem()
+                    data[key] = value
+                    self.__currsize += 1
             else:
-                while self.__currsize + 1 > maxsize:
-                    self.popitem()
+                itemsize = self.getsizeof(value)
+                if itemsize > maxsize:
+                    raise ValueError("value too large")
+                if itemsize < 0:
+                    raise ValueError("value size must be non-negative")
+                if key not in data:
+                    diffsize = itemsize
+                    while self.__currsize + diffsize > maxsize:
+                        if readiness is not None:
+                            readiness._event_kind = ReadinessEvent.EVICT
+                        self.popitem()
+                else:
+                    diffsize = itemsize - size[key]
+                    while self.__currsize + diffsize > maxsize:
+                        if readiness is not None:
+                            readiness._event_kind = ReadinessEvent.EVICT
+                        self.popitem()
+                        if key not in data:
+                            diffsize = itemsize
                 data[key] = value
-                self.__currsize += 1
-        else:
-            itemsize = self.getsizeof(value)
-            if itemsize > maxsize:
-                raise ValueError("value too large")
-            if itemsize < 0:
-                raise ValueError("value size must be non-negative")
-            if key not in data:
-                diffsize = itemsize
-                while self.__currsize + diffsize > maxsize:
-                    self.popitem()
-            else:
-                diffsize = itemsize - size[key]
-                while self.__currsize + diffsize > maxsize:
-                    self.popitem()
-                    if key not in data:
-                        diffsize = itemsize
-            data[key] = value
-            size[key] = itemsize
-            self.__currsize += diffsize
+                size[key] = itemsize
+                self.__currsize += diffsize
+        except BaseException:
+            if readiness is not None:
+                readiness._event_kind = None
+            raise
+        if readiness is not None:
+            readiness._event_kind = None
+            readiness._emit(ReadinessEvent.READY, key, value)
 
     def __delitem__(self, key):
+        readiness = self._readiness
         size = self.__size
+        if readiness is not None:
+            value = self.__data[key]
+            kind = readiness._event_kind or ReadinessEvent.DELETE
         if size is None:
             del self.__data[key]
             self.__currsize -= 1
@@ -100,9 +130,18 @@ class Cache(collections.abc.MutableMapping):
             itemsize = size.pop(key)
             del self.__data[key]
             self.__currsize -= itemsize
+        if readiness is not None:
+            readiness._event_kind = None
+            readiness._emit(kind, key, value)
 
     def __contains__(self, key):
         return key in self.__data
+
+    def _contains(self, key):
+        return key in self.__data
+
+    def _get(self, key):
+        return self.__data[key]
 
     def __missing__(self, key):
         raise KeyError(key)
@@ -124,7 +163,13 @@ class Cache(collections.abc.MutableMapping):
         copy.__data = self.__data.copy()
         if self.__size is not None:
             copy.__size = self.__size.copy()
+        copy._readiness = None
         return copy
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_readiness"] = None
+        return state
 
     # Note that we cannot simply inherit get(), pop() and setdefault()
     # from MutableMapping, since these rely on __getitem__ raising a
@@ -162,11 +207,29 @@ class Cache(collections.abc.MutableMapping):
     # optimized version for each Cache subclass.
 
     def clear(self):
+        readiness = self._readiness
+        if readiness is not None:
+            items = list(self.__data.items())
+            readiness._clear_failures()
         size = self.__size
         if size is not None:
             size.clear()
         self.__data.clear()
         self.__currsize = 0
+        if readiness is not None:
+            for key, value in items:
+                readiness._emit(ReadinessEvent.EVICT, key, value)
+
+    @property
+    def readiness(self):
+        """The readiness registry associated with the cache."""
+        if self._readiness is None:
+            Readiness(self)
+        return self._readiness
+
+    def subscribe(self, keys, *, immediate=True):
+        """Subscribe to readiness events for the given keys."""
+        return self.readiness.subscribe(keys, immediate=immediate)
 
     @property
     def maxsize(self):
@@ -508,6 +571,17 @@ class _TimedCache(Cache):
         """The timer function used by the cache."""
         return self.__timer
 
+    @property
+    def readiness(self):
+        """The readiness registry associated with the cache."""
+        if self._readiness is None:
+            Readiness(self, self.timer)
+        return self._readiness
+
+    def subscribe(self, keys, *, immediate=True):
+        """Subscribe to readiness events for the given keys."""
+        return self.readiness.subscribe(keys, immediate=immediate)
+
     def get(self, *args, **kwargs):
         with self.__timer:
             return Cache.get(self, *args, **kwargs)
@@ -597,10 +671,26 @@ class TTLCache(_TimedCache):
         link.insert(self.__root)
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
-        cache_delitem(self, key)
-        link = self.__links.pop(key)
+        readiness = self._readiness
+        link = self.__links.get(key)
+        if link is not None and not (self.timer() < link.expires):
+            if readiness is not None:
+                readiness._event_kind = ReadinessEvent.EXPIRE
+        try:
+            cache_delitem(self, key)
+        except BaseException:
+            if readiness is not None:
+                readiness._event_kind = None
+            raise
+        if link is None:
+            link = self.__links.pop(key)
+        else:
+            self.__links.pop(key)
         link.unlink()
-        if not (self.timer() < link.expires):
+        expired = not (self.timer() < link.expires)
+        if readiness is not None:
+            readiness._event_kind = None
+        if expired:
             raise KeyError(key)
 
     def __iter__(self):
@@ -658,10 +748,12 @@ class TTLCache(_TimedCache):
         cache_delitem = Cache.__delitem__
         cache_getitem = Cache.__getitem__
         while curr is not root and not (time < curr.expires):
+            next = curr.next
             expired.append((curr.key, cache_getitem(self, curr.key)))
+            if self._readiness is not None:
+                self._readiness._event_kind = ReadinessEvent.EXPIRE
             cache_delitem(self, curr.key)
             del links[curr.key]
-            next = curr.next
             curr.unlink()
             curr = next
         return expired
@@ -752,11 +844,23 @@ class TLRUCache(_TimedCache):
         heapq.heappush(self.__order, item)
 
     def __delitem__(self, key, cache_delitem=Cache.__delitem__):
-        with self.timer as time:
-            # no self.expire() for performance reasons, e.g. when evicting [#67]
-            cache_delitem(self, key)
+        readiness = self._readiness
+        try:
+            with self.timer as time:
+                if readiness is not None:
+                    item = self.__items[key]
+                    if not (time < item.expires):
+                        readiness._event_kind = ReadinessEvent.EXPIRE
+                # no self.expire() for performance reasons, e.g. when evicting [#67]
+                cache_delitem(self, key)
+        except BaseException:
+            if readiness is not None:
+                readiness._event_kind = None
+            raise
         item = self.__items.pop(key)
         item.removed = True
+        if readiness is not None:
+            readiness._event_kind = None
         if not (time < item.expires):
             raise KeyError(key)
 
@@ -810,6 +914,8 @@ class TLRUCache(_TimedCache):
             item = heapq.heappop(order)
             if not item.removed:
                 expired.append((item.key, cache_getitem(self, item.key)))
+                if self._readiness is not None:
+                    self._readiness._event_kind = ReadinessEvent.EXPIRE
                 cache_delitem(self, item.key)
                 del items[item.key]
         return expired

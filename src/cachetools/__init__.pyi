@@ -1,5 +1,5 @@
 import random
-from collections.abc import Callable, Iterator, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, MutableMapping, Sequence
 from contextlib import AbstractContextManager
 from typing import (
     Any,
@@ -15,6 +15,13 @@ from typing import (
     type_check_only,
 )
 
+from ._readiness import (
+    CompositeSubscription,
+    Readiness,
+    ReadinessEvent,
+    ReadinessSubscription,
+)
+
 __all__: Final = (
     "Cache",
     "CacheInfo",
@@ -24,6 +31,10 @@ __all__: Final = (
     "RRCache",
     "TLRUCache",
     "TTLCache",
+    "Readiness",
+    "ReadinessEvent",
+    "ReadinessSubscription",
+    "CompositeSubscription",
     "cached",
     "cachedmethod",
 )
@@ -39,6 +50,7 @@ _VT = TypeVar("_VT")
 _TT = TypeVar("_TT", default=float)
 
 class Cache(MutableMapping[_KT, _VT]):
+    _readiness: Readiness[Any, Any, Any] | None
     def __init__(
         self, maxsize: float, getsizeof: Callable[[_VT], float] | None = None
     ) -> None: ...
@@ -48,6 +60,14 @@ class Cache(MutableMapping[_KT, _VT]):
     def __missing__(self, key: _KT) -> _VT: ...
     def __iter__(self) -> Iterator[_KT]: ...
     def __len__(self) -> int: ...
+    def __getstate__(self) -> dict[str, Any]: ...
+    def _contains(self, key: _KT) -> bool: ...
+    def _get(self, key: _KT) -> _VT: ...
+    @property
+    def readiness(self) -> Readiness[_KT, _VT, float]: ...
+    def subscribe(
+        self, keys: Iterable[_KT], *, immediate: bool = True
+    ) -> ReadinessSubscription[_KT, _VT, float]: ...
     @overload
     def pop(self, key: _KT) -> _VT: ...
     @overload
@@ -80,6 +100,7 @@ class RRCache(Cache[_KT, _VT]):
     def choice(self) -> Callable[[Sequence[_KT]], _KT]: ...
 
 class _TimedCache(Cache[_KT, _VT], Generic[_KT, _VT, _TT]):
+    _readiness: Readiness[_KT, _VT, _TT] | None
     def __init__(
         self,
         maxsize: float,
@@ -96,6 +117,11 @@ class _TimedCache(Cache[_KT, _VT], Generic[_KT, _VT, _TT]):
 
     @property
     def timer(self) -> _Timer[_TT]: ...
+    @property
+    def readiness(self) -> Readiness[_KT, _VT, _TT]: ...
+    def subscribe(
+        self, keys: Iterable[_KT], *, immediate: bool = True
+    ) -> ReadinessSubscription[_KT, _VT, _TT]: ...
 
 class TTLCache(_TimedCache[_KT, _VT, _TT]):
     @overload  # without timer, _TT takes its default
