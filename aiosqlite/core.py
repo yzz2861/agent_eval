@@ -8,7 +8,7 @@ Core implementation of aiosqlite proxies
 import asyncio
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Generator, Iterable
+from collections.abc import AsyncIterator, Generator, Iterable, Sized
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
@@ -19,7 +19,14 @@ from warnings import warn
 from .context import contextmanager
 from .cursor import Cursor
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = [
+    "connect",
+    "Connection",
+    "Cursor",
+    "LimitError",
+    "SqlLengthLimitError",
+    "VariableNumberLimitError",
+]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -27,6 +34,44 @@ LOG = logging.getLogger("aiosqlite")
 
 
 IsolationLevel = Optional[Literal["DEFERRED", "IMMEDIATE", "EXCLUSIVE"]]
+LimitCategory = Literal["variable_number", "sql_length"]
+
+
+class LimitError(Exception):
+    def __init__(
+        self,
+        original: sqlite3.Error,
+        limit_category: LimitCategory,
+        limit_value: int,
+    ) -> None:
+        super().__init__(*original.args)
+        self.original_error = original
+        self.limit_category = limit_category
+        self.limit_value = limit_value
+
+
+class VariableNumberLimitError(LimitError, sqlite3.OperationalError):
+    pass
+
+
+class SqlLengthLimitError(LimitError, sqlite3.DataError):
+    pass
+
+
+_LIMIT_ERROR_MESSAGES: dict[
+    str, tuple[int, LimitCategory, type[LimitError]]
+] = {
+    "too many SQL variables": (
+        sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER,
+        "variable_number",
+        VariableNumberLimitError,
+    ),
+    "query string is too large": (
+        sqlite3.SQLITE_LIMIT_SQL_LENGTH,
+        "sql_length",
+        SqlLengthLimitError,
+    ),
+}
 
 
 def set_result(fut: asyncio.Future, result: Any) -> None:
@@ -221,6 +266,109 @@ class Connection:
         if parameters is None:
             parameters = []
         cursor = await self._execute(self._conn.execute, sql, parameters)
+        return Cursor(self, cursor)
+
+    @contextmanager
+    async def execute_with_limits(
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        variable_number_limit: Optional[int] = None,
+        sql_length_limit: Optional[int] = None,
+    ) -> Cursor:
+        """Execute a query and restore connection limits in the same scope.
+
+        SQLite may reuse a prepared statement for identical SQL, so limit
+        checks are performed before execution as well as by SQLite itself.
+        """
+        if parameters is None:
+            parameters = []
+
+        if not hasattr(self._conn, "getlimit") or not hasattr(
+            self._conn, "setlimit"
+        ):
+            raise sqlite3.NotSupportedError(
+                "temporary SQLite limits require Python 3.11 or newer"
+            )
+
+        requested_limits: tuple[tuple[int, int], ...] = tuple(
+            (category, limit)
+            for category, limit in (
+                (
+                    sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER,
+                    variable_number_limit,
+                ),
+                (sqlite3.SQLITE_LIMIT_SQL_LENGTH, sql_length_limit),
+            )
+            if limit is not None
+        )
+        if not requested_limits:
+            raise ValueError("at least one SQLite limit must be specified")
+        if any(
+            not isinstance(limit, int) or isinstance(limit, bool) or limit < 0
+            for _, limit in requested_limits
+        ):
+            raise ValueError("SQLite limits must be non-negative integers")
+
+        def execute() -> sqlite3.Cursor:
+            original_limits = tuple(
+                (category, self._conn.getlimit(category))
+                for category, _ in requested_limits
+            )
+            try:
+                for category, limit in requested_limits:
+                    self._conn.setlimit(category, limit)
+                sql_length = len(sql.encode("utf-8"))
+                if (
+                    sql_length_limit is not None
+                    and sql_length > sql_length_limit
+                ):
+                    error = sqlite3.DataError("query string is too large")
+                    raise SqlLengthLimitError(
+                        error,
+                        "sql_length",
+                        self._conn.getlimit(
+                            sqlite3.SQLITE_LIMIT_SQL_LENGTH
+                        ),
+                    ) from error
+
+                if (
+                    variable_number_limit is not None
+                    and isinstance(parameters, Sized)
+                    and len(parameters) > variable_number_limit
+                ):
+                    error = sqlite3.OperationalError(
+                        "too many SQL variables"
+                    )
+                    raise VariableNumberLimitError(
+                        error,
+                        "variable_number",
+                        self._conn.getlimit(
+                            sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+                        ),
+                    ) from error
+
+                try:
+                    return self._conn.execute(sql, parameters)
+                except sqlite3.Error as error:
+                    message = str(error)
+                    for (
+                        expected_message,
+                        (category, limit_category, exception_type),
+                    ) in _LIMIT_ERROR_MESSAGES.items():
+                        if message == expected_message:
+                            raise exception_type(
+                                error,
+                                limit_category,
+                                self._conn.getlimit(category),
+                            ) from error
+                    raise
+            finally:
+                for category, original_limit in original_limits:
+                    self._conn.setlimit(category, original_limit)
+
+        cursor = await self._execute(execute)
         return Cursor(self, cursor)
 
     @contextmanager

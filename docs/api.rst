@@ -42,10 +42,18 @@ Errors
 .. autoexception:: NotSupportedError
     :members:
 
+.. autoexception:: LimitError
+    :members:
+
+.. autoexception:: VariableNumberLimitError
+    :members:
+
+.. autoexception:: SqlLengthLimitError
+    :members:
+
 Advanced
 --------
 
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

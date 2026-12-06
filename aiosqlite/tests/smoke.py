@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
 
@@ -106,6 +106,157 @@ class SmokeTest(IsolatedAsyncioTestCase):
             rows = await cursor.fetchall()
 
         assert len(rows) == 10
+
+    async def test_execute_with_limits_interleaved_queries(self):
+        sql = "SELECT " + ", ".join(["?"] * 5)
+        parameters = tuple(range(5))
+        same_length_sql = "SELECT " + "1" * (len(sql) - len("SELECT "))
+
+        async with aiosqlite.connect(":memory:") as db:
+            cases = (
+                {
+                    "name": "variable_number",
+                    "limited_sql": sql,
+                    "limited_parameters": parameters,
+                    "normal_sql": sql,
+                    "normal_parameters": parameters,
+                    "expected_row": tuple(parameters),
+                    "limit_arguments": {
+                        "variable_number_limit": 3,
+                        "sql_length_limit": len(sql),
+                    },
+                    "exception_type": aiosqlite.VariableNumberLimitError,
+                    "limit_category": "variable_number",
+                    "limit_value": 3,
+                    "native_exception_type": sqlite3.OperationalError,
+                },
+                {
+                    "name": "sql_length",
+                    "limited_sql": same_length_sql,
+                    "limited_parameters": (),
+                    "normal_sql": same_length_sql,
+                    "normal_parameters": (),
+                    "expected_row": (
+                        int(same_length_sql.removeprefix("SELECT ")),
+                    ),
+                    "limit_arguments": {
+                        "variable_number_limit": len(parameters),
+                        "sql_length_limit": len(sql) - 1,
+                    },
+                    "exception_type": aiosqlite.SqlLengthLimitError,
+                    "limit_category": "sql_length",
+                    "limit_value": len(sql) - 1,
+                    "native_exception_type": sqlite3.DataError,
+                },
+                {
+                    "name": "first_triggered_limit",
+                    "limited_sql": sql,
+                    "limited_parameters": parameters,
+                    "normal_sql": sql,
+                    "normal_parameters": parameters,
+                    "expected_row": tuple(parameters),
+                    "limit_arguments": {
+                        "variable_number_limit": 1,
+                        "sql_length_limit": 1,
+                    },
+                    "exception_type": aiosqlite.SqlLengthLimitError,
+                    "limit_category": "sql_length",
+                    "limit_value": 1,
+                    "native_exception_type": sqlite3.DataError,
+                },
+            )
+
+            for case in cases:
+                with self.subTest(case=case["name"]):
+                    limited_query = asyncio.ensure_future(
+                        db.execute_with_limits(
+                            case["limited_sql"],
+                            case["limited_parameters"],
+                            **case["limit_arguments"],
+                        )
+                    )
+                    normal_query = asyncio.ensure_future(
+                        db.execute(
+                            case["normal_sql"], case["normal_parameters"]
+                        )
+                    )
+
+                    with self.assertRaises(
+                        case["exception_type"]
+                    ) as context:
+                        await limited_query
+
+                    async with await normal_query as cursor:
+                        self.assertEqual(
+                            await cursor.fetchall(), [case["expected_row"]]
+                        )
+
+                    self.assertEqual(
+                        context.exception.limit_category,
+                        case["limit_category"],
+                    )
+                    self.assertEqual(
+                        context.exception.limit_value, case["limit_value"]
+                    )
+                    self.assertIsInstance(
+                        context.exception, case["native_exception_type"]
+                    )
+
+                    async with db.execute(
+                        case["normal_sql"], case["normal_parameters"]
+                    ) as cursor:
+                        self.assertEqual(
+                            await cursor.fetchall(), [case["expected_row"]]
+                        )
+
+    async def test_execute_with_limits_recovers_after_cancellation(self):
+        sql = "SELECT " + ", ".join(["?"] * 5)
+        parameters = tuple(range(5))
+        entered_limit_scope = Event()
+        allow_finish = Event()
+        original_execute = sqlite3.Connection.execute
+
+        def blocked_execute(connection, query, query_parameters=()):
+            entered_limit_scope.set()
+            allow_finish.wait()
+            return original_execute(connection, query, query_parameters)
+
+        class BlockingConnection(sqlite3.Connection):
+            def execute(self, sql, parameters=(), /):
+                return blocked_execute(self, sql, parameters)
+
+        db = aiosqlite.Connection(
+            lambda: sqlite3.connect(
+                ":memory:", factory=BlockingConnection
+            ),
+            64,
+        )
+        await db
+        original_limit = await db._execute(
+            db._conn.getlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+        )
+
+        limited_query = asyncio.ensure_future(
+            db.execute_with_limits(sql, parameters, variable_number_limit=5)
+        )
+
+        await asyncio.sleep(0)
+        entered_limit_scope.wait()
+        limited_query.cancel()
+        allow_finish.set()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await limited_query
+
+        restored_limit = await db._execute(
+            db._conn.getlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+        )
+        self.assertEqual(restored_limit, original_limit)
+
+        async with db.execute(sql, parameters) as cursor:
+            self.assertEqual(await cursor.fetchall(), [tuple(parameters)])
+
+        await db.close()
 
     async def test_iterable_cursor(self):
         async with aiosqlite.connect(self.db) as db:
