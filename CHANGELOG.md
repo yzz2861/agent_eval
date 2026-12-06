@@ -3,6 +3,13 @@ Changelog
 
 ## Master
 
+* Periodic tasks may be registered with multiple configurations, each with
+  its own identity (config=) and parameter set, allowing the same
+  task to run on the same schedule with different parameters. Configurations
+  can be revoked and restored independently, and their identity is
+  independent of the schedule declaration, so revocation records remain
+  valid when the schedule changes.
+
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
 ## 3.5.4

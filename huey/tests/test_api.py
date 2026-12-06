@@ -1511,6 +1511,166 @@ class TestDecorators(BaseTestCase):
         assertPeriodic(datetime.datetime(2019, 1, 1, 0, 6), [])
 
 
+class TestPeriodicTaskConfigs(BaseTestCase):
+    def register_trial(self, **extra):
+        state = []
+        def run_trial(params):
+            state.append(params)
+            return params
+
+        trial_a = self.huey.periodic_task(
+            crontab(minute='*/10'), config='group-a',
+            kwargs={'params': 'a'}, name='run_trial')(run_trial)
+        trial_b = self.huey.periodic_task(
+            crontab(minute='*/10'), config='group-b',
+            kwargs={'params': 'b'}, name='run_trial')(run_trial)
+        return state, trial_a, trial_b
+
+    def test_same_schedule_multiple_configs(self):
+        state, trial_a, trial_b = self.register_trial()
+
+        # Both configurations are due on the same schedule.
+        dt = datetime.datetime(2000, 1, 1, 0, 0)
+        tasks = self.huey.read_periodic(dt)
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual([t.config for t in tasks], ['group-a', 'group-b'])
+        self.assertEqual([t.kwargs for t in tasks],
+                         [{'params': 'a'}, {'params': 'b'}])
+        self.assertEqual(len(set(t.id for t in tasks)), 2)
+
+        # Nothing is due off-schedule.
+        dt_off = datetime.datetime(2000, 1, 1, 0, 5)
+        self.assertEqual(self.huey.read_periodic(dt_off), [])
+
+        # Both configurations execute with their own parameters.
+        for task in tasks:
+            self.huey.enqueue(task)
+        self.assertEqual(self.execute_next(), 'a')
+        self.assertEqual(self.execute_next(), 'b')
+        self.assertEqual(state, ['a', 'b'])
+
+    def test_revoke_single_config(self):
+        state, trial_a, trial_b = self.register_trial()
+
+        dt = datetime.datetime(2000, 1, 1, 0, 0)
+        tasks = self.huey.read_periodic(dt)
+        for task in tasks:
+            self.huey.enqueue(task)
+
+        # Only group A is stopped; group B is unaffected.
+        trial_a.revoke()
+        self.assertTrue(trial_a.is_revoked())
+        self.assertFalse(trial_b.is_revoked())
+
+        # The dequeued tasks carry their configuration identity, so the
+        # revoked configuration is discarded while the other runs.
+        task_a, task_b = self.huey.dequeue(), self.huey.dequeue()
+        self.assertTrue(self.huey.is_revoked(task_a))
+        self.assertFalse(self.huey.is_revoked(task_b))
+        self.assertTrue(self.huey.execute(task_a) is None)
+        self.assertEqual(self.huey.execute(task_b), 'b')
+        self.assertEqual(state, ['b'])
+
+        # Restoring the configuration allows it to run again.
+        self.assertTrue(trial_a.restore())
+        self.assertFalse(trial_a.is_revoked())
+        self.assertFalse(trial_a.restore())  # Was not revoked.
+
+        tasks = self.huey.read_periodic(dt + datetime.timedelta(minutes=10))
+        task, = [t for t in tasks if t.config == 'group-a']
+        self.assertEqual(self.huey.execute(task), 'a')
+        self.assertEqual(state, ['b', 'a'])
+
+    def test_revoke_all_configs(self):
+        # The legacy revoke/restore APIs operate on the task as a whole and
+        # cover every configuration.
+        state, trial_a, trial_b = self.register_trial()
+
+        self.huey.revoke_all(trial_a)
+        self.assertTrue(trial_a.is_revoked())
+        self.assertTrue(trial_b.is_revoked())
+
+        dt = datetime.datetime(2000, 1, 1, 0, 0)
+        for task in self.huey.read_periodic(dt):
+            self.assertTrue(self.huey.is_revoked(task))
+
+        self.assertTrue(self.huey.restore_all(trial_a))
+        self.assertFalse(trial_a.is_revoked())
+        self.assertFalse(trial_b.is_revoked())
+
+    def test_config_identity_independent_of_schedule(self):
+        state, trial_a, trial_b = self.register_trial()
+
+        trial_a.revoke()
+        self.assertTrue(trial_a.is_revoked())
+
+        # Reloading with a different schedule declaration does not affect
+        # the interpretation of the earlier revocation, since the
+        # configuration identity is independent of the schedule.
+        def run_trial(params):
+            state.append(params)
+            return params
+
+        self.assertTrue(trial_a.unregister(config='group-a'))
+        trial_a2 = self.huey.periodic_task(
+            crontab(minute='0', hour='0'), config='group-a',
+            kwargs={'params': 'a'}, name='run_trial')(run_trial)
+
+        self.assertTrue(trial_a2.is_revoked())
+        self.assertFalse(trial_b.is_revoked())
+
+        # The old revocation can still be restored after the reload.
+        self.assertTrue(trial_a2.restore())
+        self.assertFalse(trial_a2.is_revoked())
+
+    def test_task_id_queries(self):
+        state, trial_a, trial_b = self.register_trial()
+
+        dt = datetime.datetime(2000, 1, 1, 0, 0)
+        tasks = self.huey.read_periodic(dt)
+        for task in tasks:
+            self.huey.enqueue(task)
+
+        # The original task IDs are preserved through enqueue/dequeue and
+        # can be used to query and revoke individual instances.
+        id_a, id_b = [t.id for t in tasks]
+        deq_a, deq_b = self.huey.dequeue(), self.huey.dequeue()
+        self.assertEqual((deq_a.id, deq_b.id), (id_a, id_b))
+
+        self.huey.revoke_by_id(id_a)
+        self.assertTrue(self.huey.is_revoked(id_a))
+        self.assertFalse(self.huey.is_revoked(id_b))
+        self.assertTrue(self.huey.execute(deq_a) is None)
+        self.assertEqual(self.huey.execute(deq_b), 'b')
+        self.assertEqual(state, ['b'])
+
+        self.assertTrue(self.huey.restore_by_id(id_a))
+        self.assertFalse(self.huey.is_revoked(id_a))
+
+    def test_legacy_registration_semantics(self):
+        # Registration without a configuration behaves exactly as before.
+        @self.huey.periodic_task(crontab(minute='*/10'))
+        def task_p():
+            pass
+
+        def task_fn(): pass
+        self.assertRaises(ValueError,
+                          self.huey.periodic_task(crontab(minute='1')),
+                          task_p.func)
+        self.assertRaises(ValueError, self.huey.task(name='task_p'), task_fn)
+
+        dt = datetime.datetime(2000, 1, 1, 0, 0)
+        task, = self.huey.read_periodic(dt)
+        self.assertTrue(task.config is None)
+        self.assertEqual(task.args, ())
+        self.assertEqual(task.kwargs, {})
+
+        task_p.revoke()
+        self.assertTrue(task_p.is_revoked())
+        self.assertTrue(task_p.restore())
+        self.assertFalse(task_p.is_revoked())
+
+
 class TestTaskHooks(BaseTestCase):
     def test_task_hooks(self):
         @self.huey.task()

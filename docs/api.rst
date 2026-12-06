@@ -453,7 +453,7 @@ Huey object
         revocation, etc.), see :py:class:`TaskWrapper`, :py:class:`Task`,
         and :py:class:`Result`.
 
-    .. py:method:: periodic_task(validate_datetime, retries=0, retry_delay=0, retry_backoff=0, priority=None, context=False, name=None, expires=None, timeout=None, **kwargs)
+    .. py:method:: periodic_task(validate_datetime, retries=0, retry_delay=0, retry_backoff=0, priority=None, context=False, name=None, expires=None, timeout=None, config=None, args=None, kwargs=None, **settings)
 
         :param function validate_datetime: function which accepts a
             ``datetime`` instance and returns whether the task should be
@@ -483,7 +483,19 @@ Huey object
             ``gevent.Timeout``. When using with threads it is necessary to use
             cooperative timeout checking. See :ref:`cooperative-timeout` for
             example.
-        :param kwargs: arbitrary key/value arguments that are passed to the
+        :param config: optional identifier giving this periodic registration a
+            distinct configuration identity. The same task may be registered
+            multiple times, each registration carrying a different ``config``
+            (and typically its own ``args``/``kwargs``), allowing it to run
+            with multiple parameter sets. Each configuration can be revoked
+            and restored independently. The identity is independent of the
+            schedule declaration, so revocation records remain valid when the
+            schedule changes.
+        :param tuple args: arguments the task is called with when it is
+            enqueued by the scheduler.
+        :param dict kwargs: keyword arguments the task is called with when it
+            is enqueued by the scheduler.
+        :param settings: arbitrary key/value arguments that are passed to the
             :py:class:`TaskWrapper` instance.
         :returns: a :py:class:`TaskWrapper` that wraps the decorated function
             and exposes a number of APIs for enqueueing the task.
@@ -502,6 +514,30 @@ Huey object
             def update_feeds():
                 for feed in my_list_of_feeds:
                     fetch_feed_data(feed)
+
+        A task may be registered with multiple configurations, for instance to
+        run the same function on the same schedule with different parameter
+        sets. Each configuration is identified by its ``config`` identifier
+        and can be paused independently:
+
+        .. code-block:: python
+
+            def run_trial(params):
+                run_robot_trial(params)
+
+            # Two parameter sets, both run every 10 minutes.
+            trial_a = huey.periodic_task(
+                crontab(minute='*/10'), config='group-a',
+                kwargs={'params': 'a'}, name='run_trial')(run_trial)
+            trial_b = huey.periodic_task(
+                crontab(minute='*/10'), config='group-b',
+                kwargs={'params': 'b'}, name='run_trial')(run_trial)
+
+            # Pause only group A; group B keeps running.
+            trial_a.revoke()
+
+            # Resume group A (equivalent to trial_a.restore()).
+            huey.restore_config(trial_a, 'group-a')
 
         .. note::
             Because functions decorated with ``periodic_task`` are meant to be
@@ -829,7 +865,30 @@ Huey object
 
         .. seealso:: Use :py:meth:`TaskWrapper.restore` instead.
 
-    .. py:method:: is_revoked(task, timestamp=None, peek=True)
+    .. py:method:: revoke_config(task_class, config, revoke_until=None, revoke_once=False)
+
+        :param task_class: task class or :py:class:`TaskWrapper`.
+        :param config: configuration identifier (see the ``config``
+            parameter of :py:meth:`~Huey.periodic_task`).
+        :param datetime revoke_until: optional expiration date for revocation.
+        :param bool revoke_once: revoke once and then re-enable.
+
+        Revoke a single periodic task configuration. Other configurations
+        of the same task are not affected.
+
+        .. seealso:: Use :py:meth:`TaskWrapper.revoke` instead.
+
+    .. py:method:: restore_config(task_class, config)
+
+        :param task_class: task class or :py:class:`TaskWrapper`.
+        :param config: configuration identifier.
+        :returns: boolean indicating whether the configuration was revoked.
+
+        Restore a single periodic task configuration.
+
+        .. seealso:: Use :py:meth:`TaskWrapper.restore` instead.
+
+    .. py:method:: is_revoked(task, timestamp=None, peek=True, config=None)
 
         :param task: either a task instance, a task ID, a Result, or a Task class.
         :param datetime timestamp: check revocation with respect to the given
@@ -837,6 +896,9 @@ Huey object
         :param bool peek: when ``False``, a ``revoke_once`` or expired
             ``revoke_until`` revocation is cleared by the check. The consumer
             uses this before executing a task.
+        :param config: also check the revocation of the given periodic task
+            configuration. When a task instance carries a configuration
+            identity, its configuration is checked automatically.
 
         A task ID only reflects instance-level revocation
         (:py:meth:`Result.revoke` or :py:meth:`~Huey.revoke_by_id`).
@@ -1230,12 +1292,15 @@ Huey object
             # Equivalent, but uses delay rather than eta.
             res = check_feeds.schedule(args=(url1, url2, url3), delay=3600)
 
-    .. py:method:: revoke(revoke_until=None, revoke_once=False)
+    .. py:method:: revoke(revoke_until=None, revoke_once=False, config=None)
 
         :param datetime revoke_until: Automatically restore the task after the
             given datetime.
         :param bool revoke_once: Revoke the next execution of the task and then
             automatically restore.
+        :param config: revoke only the given periodic task configuration.
+            Defaults to the configuration the task was registered with, if
+            any.
 
         Revoking a task will prevent any instance of the given task from
         executing. When no parameters are provided the function will not
@@ -1256,22 +1321,26 @@ Huey object
             tomorrow = datetime.datetime.now() + datetime.timedelta(days=1)
             send_emails.revoke(revoke_until=tomorrow)
 
-    .. py:method:: is_revoked(timestamp=None, peek=True)
+    .. py:method:: is_revoked(timestamp=None, peek=True, config=None)
 
         :param datetime timestamp: If provided, checks whether task is revoked
             with respect to the given timestamp.
         :param bool peek: when ``False``, a ``revoke_once`` or expired
             ``revoke_until`` revocation is cleared by the check.
+        :param config: also check the revocation of the given periodic task
+            configuration.
         :returns: bool indicating whether task is revoked.
 
         Check whether the given task is revoked.
 
-    .. py:method:: restore()
+    .. py:method:: restore(config=None)
 
         :returns: bool indicating whether a previous revocation rule was found
             and removed successfully.
 
         Removes a previous task revocation, if one was configured.
+        When the task was registered with a periodic task configuration,
+        only that configuration is restored unless ``config`` is given.
 
     .. py:method:: call_local(*args, **kwargs)
 
@@ -2543,4 +2612,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

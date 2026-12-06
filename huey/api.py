@@ -188,7 +188,8 @@ class Huey(object):
 
     def periodic_task(self, validate_datetime, retries=0, retry_delay=0,
                       retry_backoff=0, priority=None, context=False, name=None,
-                      expires=None, timeout=None, **kwargs):
+                      expires=None, timeout=None, config=None, args=None,
+                      kwargs=None, **settings):
         TaskWrapper = self.task_wrapper_class
         def decorator(func):
             def method_validate(self, timestamp):
@@ -207,7 +208,10 @@ class Huey(object):
                 default_timeout=timeout,
                 validate_datetime=method_validate,
                 task_base=PeriodicTask,
-                **kwargs)
+                config=config,
+                args=args,
+                kwargs=kwargs,
+                **settings)
 
         return decorator
 
@@ -621,10 +625,16 @@ class Huey(object):
             'task_id': task.id,
         }
 
-    def _task_key(self, task_class, key):
+    def _task_key(self, task_class, key, config=None):
         if isinstance(task_class, TaskWrapper):
             task_class = task_class.task_class
-        return ':'.join((key, self._registry.task_to_string(task_class)))
+        task_str = self._registry.task_to_string(task_class)
+        if config is not None:
+            # Configuration identities are independent of the schedule
+            # declaration, so revocation records remain valid when the
+            # schedule for a periodic task changes.
+            return ':'.join((key, task_str, str(config)))
+        return ':'.join((key, task_str))
 
     def revoke_all(self, task_class, revoke_until=None, revoke_once=False):
         if revoke_until is not None:
@@ -633,6 +643,21 @@ class Huey(object):
 
     def restore_all(self, task_class):
         return self.delete(self._task_key(task_class, 'rt'))
+
+    def revoke_config(self, task_class, config, revoke_until=None,
+                      revoke_once=False):
+        # Revoke a single periodic task configuration, identified by the
+        # config= identifier given to periodic_task(). Other configurations
+        # of the same task are not affected.
+        if revoke_until is not None:
+            revoke_until = normalize_time(revoke_until, utc=self.utc)
+        self.put(self._task_key(task_class, 'rt', config),
+                 (revoke_until, revoke_once))
+
+    def restore_config(self, task_class, config):
+        # Return value indicates whether the configuration was in fact
+        # revoked.
+        return self.delete(self._task_key(task_class, 'rt', config))
 
     def revoke(self, task, revoke_until=None, revoke_once=False):
         if revoke_until is not None:
@@ -674,17 +699,27 @@ class Huey(object):
             # Task is still revoked. Do not restore.
             return True, False
 
-    def _revoke_keys(self, task):
+    def _revoke_keys(self, task, config=None):
         if isinstance(task, TaskWrapper) or inspect.isclass(task):
-            return [self._task_key(task, 'rt')]
+            if config is None:
+                config = getattr(task, 'config', None)
+            keys = [self._task_key(task, 'rt')]
+            if config is not None:
+                keys.append(self._task_key(task, 'rt', config))
+            return keys
         if isinstance(task, Result):
             task = task.task
         if isinstance(task, Task):
-            return [task.revoke_id, self._task_key(type(task), 'rt')]
+            keys = [task.revoke_id, self._task_key(type(task), 'rt')]
+            if config is None:
+                config = task.config
+            if config is not None:
+                keys.append(self._task_key(type(task), 'rt', config))
+            return keys
         return [Task(id=task).revoke_id]
 
-    def is_revoked(self, task, timestamp=None, peek=True):
-        keys = self._revoke_keys(task)
+    def is_revoked(self, task, timestamp=None, peek=True, config=None):
+        keys = self._revoke_keys(task, config)
         data = self.storage.peek_many(keys)
         for key in keys:
             revoked, restore = self._check_revoked(
@@ -803,12 +838,14 @@ class Task(object):
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
                  on_complete=None, on_error=None, expires_resolved=None,
-                 timeout=None, chord_config=None, retry_backoff=None):
+                 timeout=None, chord_config=None, retry_backoff=None,
+                 config=None):
         self.name = type(self).__name__
         self.args = () if args is None else args
         self.kwargs = {} if kwargs is None else kwargs
         self.id = id or self.create_id()
         self.revoke_id = 'r:%s' % self.id
+        self.config = config
         self.eta = eta
         self.retries = retries if retries is not None else self.default_retries
         self.retry_delay = retry_delay if retry_delay is not None else \
@@ -832,6 +869,8 @@ class Task(object):
 
     def __repr__(self):
         rep = '%s.%s: %s' % (self.__module__, self.name, self.id)
+        if self.config is not None:
+            rep += ' [%s]' % self.config
         if self.eta:
             rep += ' @%s' % self.eta
         if self.expires:
@@ -937,19 +976,21 @@ class TaskWrapper(object):
     task_base = Task
 
     def __init__(self, huey, func, context=False, name=None, task_base=None,
-                 **settings):
+                 config=None, args=None, kwargs=None, **settings):
         self.__doc__ = getattr(func, '__doc__', None)
         self.huey = huey
         self.func = func
         self.context = context
         self.name = name
+        self.config = config
         self.settings = settings
         if task_base is not None:
             self.task_base = task_base
 
         # Dynamically create task class and register with Huey instance.
         self.task_class = self.create_task(func, context, name, **settings)
-        self.huey._registry.register(self.task_class)
+        self.huey._registry.register(self.task_class, config=config,
+                                     args=args, kwargs=kwargs)
 
     @property
     def retries(self):
@@ -959,8 +1000,8 @@ class TaskWrapper(object):
     def retry_delay(self):
         return self.task_class.default_retry_delay
 
-    def unregister(self):
-        return self.huey._registry.unregister(self.task_class)
+    def unregister(self, config=None):
+        return self.huey._registry.unregister(self.task_class, config=config)
 
     def create_task(self, func, context=False, name=None, **settings):
         if inspect.iscoroutinefunction(func):
@@ -987,14 +1028,28 @@ class TaskWrapper(object):
 
         return type(name, (self.task_base,), attrs)
 
-    def is_revoked(self, timestamp=None, peek=True):
-        return self.huey.is_revoked(self.task_class, timestamp, peek)
+    def is_revoked(self, timestamp=None, peek=True, config=None):
+        return self.huey.is_revoked(self.task_class, timestamp, peek,
+                                    config=self._get_config(config))
 
-    def revoke(self, revoke_until=None, revoke_once=False):
-        self.huey.revoke_all(self.task_class, revoke_until, revoke_once)
+    def revoke(self, revoke_until=None, revoke_once=False, config=None):
+        config = self._get_config(config)
+        if config is None:
+            self.huey.revoke_all(self.task_class, revoke_until, revoke_once)
+        else:
+            self.huey.revoke_config(self.task_class, config, revoke_until,
+                                    revoke_once)
 
-    def restore(self):
-        return self.huey.restore_all(self.task_class)
+    def restore(self, config=None):
+        config = self._get_config(config)
+        if config is None:
+            return self.huey.restore_all(self.task_class)
+        return self.huey.restore_config(self.task_class, config)
+
+    def _get_config(self, config):
+        # When no configuration is specified, fall back to the configuration
+        # this wrapper was registered with (if any).
+        return self.config if config is None else config
 
     def schedule(self, args=None, kwargs=None, eta=None, delay=None,
                  priority=None, retries=None, retry_delay=None,

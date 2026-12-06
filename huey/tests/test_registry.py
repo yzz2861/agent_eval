@@ -1,4 +1,5 @@
 from huey.exceptions import HueyException
+from huey.registry import Message
 from huey.tests.base import BaseTestCase
 
 
@@ -116,3 +117,57 @@ class TestRegistry(BaseTestCase):
         self.assertTrue(p1.unregister())
         periodic = sorted(t.name for t in self.registry.periodic_tasks)
         self.assertEqual(periodic, ['p2'])
+
+    def test_periodic_task_configs(self):
+        def task_fn(): pass
+
+        # The same task can be registered with multiple configurations.
+        p1 = self.huey.periodic_task(
+            lambda _: False, name='p', config='group-a', args=(1,))(task_fn)
+        p2 = self.huey.periodic_task(
+            lambda _: False, name='p', config='group-b',
+            kwargs={'k': 2})(task_fn)
+
+        periodic = self.registry.periodic_tasks
+        self.assertEqual([t.config for t in periodic], ['group-a', 'group-b'])
+        self.assertEqual([t.args for t in periodic], [(1,), ()])
+        self.assertEqual([t.kwargs for t in periodic], [{}, {'k': 2}])
+
+        # Registering the same configuration twice is an error, as is a
+        # duplicate registration without a configuration.
+        self.assertRaises(ValueError, self.huey.periodic_task(
+            lambda _: False, name='p', config='group-a'), task_fn)
+        self.assertRaises(ValueError, self.huey.periodic_task(
+            lambda _: False, name='p'), task_fn)
+        self.assertRaises(ValueError, self.huey.task(name='p'), task_fn)
+
+        # A single configuration can be unregistered, leaving the task and
+        # the other configuration registered.
+        self.assertTrue(p1.unregister(config='group-a'))
+        periodic = self.registry.periodic_tasks
+        self.assertEqual([t.config for t in periodic], ['group-b'])
+        self.assertFalse(p1.unregister(config='group-a'))
+
+        # Unregistering the task removes any remaining configurations.
+        self.assertTrue(p2.unregister())
+        self.assertEqual(self.registry.periodic_tasks, [])
+
+    def test_message_config(self):
+        def task_fn(): pass
+        self.huey.periodic_task(
+            lambda _: False, name='p', config='group-a')(task_fn)
+
+        task, = self.registry.periodic_tasks
+        message = self.registry.create_message(task)
+        self.assertEqual(message.config, 'group-a')
+
+        task2 = self.registry.create_task(message)
+        self.assertEqual(task2.config, 'group-a')
+        self.assertEqual(task2.id, task.id)
+
+        # Messages enqueued before the config field existed are still
+        # handled, defaulting to no configuration.
+        old_message = Message(*message[:-1])
+        self.assertTrue(old_message.config is None)
+        task3 = self.registry.create_task(old_message)
+        self.assertTrue(task3.config is None)

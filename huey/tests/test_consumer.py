@@ -153,6 +153,43 @@ class TestConsumerIntegration(BaseTestCase):
         self.work_on_tasks(consumer, 1)
         self.assertEqual(state, ['p1', 'p2', 'p1'])  # No change, not executed.
 
+    def test_consumer_periodic_task_configs(self):
+        state = []
+
+        def run_trial(params):
+            state.append(params)
+
+        trial_a = self.huey.periodic_task(
+            crontab(minute='*/10'), config='group-a',
+            kwargs={'params': 'a'}, name='run_trial')(run_trial)
+        trial_b = self.huey.periodic_task(
+            crontab(minute='*/10'), config='group-b',
+            kwargs={'params': 'b'}, name='run_trial')(run_trial)
+
+        consumer = self.consumer(workers=1)
+        dt = datetime.datetime(2000, 1, 1, 0, 0)
+
+        # The same schedule enqueues both configurations.
+        self.schedule_tasks(consumer, dt)
+        self.assertEqual(len(self.huey), 2)
+        self.work_on_tasks(consumer, 2)
+        self.assertEqual(state, ['a', 'b'])
+
+        # Stopping group A does not affect group B.
+        trial_a.revoke()
+        later = dt + datetime.timedelta(minutes=10)
+        self.schedule_tasks(consumer, later)
+        self.assertEqual(len(self.huey), 2)  # Enqueued despite being revoked.
+        self.work_on_tasks(consumer, 2)
+        self.assertEqual(state, ['a', 'b', 'b'])
+
+        # Restoring group A resumes its execution.
+        trial_a.restore()
+        self.schedule_tasks(consumer, later + datetime.timedelta(minutes=10))
+        self.assertEqual(len(self.huey), 2)
+        self.work_on_tasks(consumer, 2)
+        self.assertEqual(state, ['a', 'b', 'b', 'a', 'b'])
+
     def test_scheduler_periodic_catch_up(self):
         @self.huey.periodic_task(crontab(minute='*'))
         def task_p():
