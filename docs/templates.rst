@@ -963,6 +963,53 @@ override a macro in a parent template. The following will output
     {% block body %}{{ foo() }}{% endblock %}
 
 
+Macro Dispatch
+~~~~~~~~~~~~~~
+
+.. versionadded:: 3.2
+
+A macro name may be declared more than once when each definition carries an
+optional declarative contract.  This lets generations of the same macro
+coexist: an older macro that only accepts text and a newer one that accepts
+structured data and a ``caller`` fragment.
+
+Append a dispatch clause after the macro signature:
+
+.. code-block:: jinja
+
+    {% macro format_amount(value) priority=10 contract='legacy-text'
+           when value is string %}
+        ...legacy text formatting...
+    {% endmacro %}
+
+    {% macro format_amount(item, digits=2) priority=20
+           contract='modern-struct'
+           when item is mapping and caller is not none %}
+        ...structured formatting with {{ caller() }}...
+    {% endmacro %}
+
+The compiler compiles each ``when`` expression into a predicate and the
+runtime evaluates candidates in ``priority`` descending order; equal
+priorities keep declaration order.  The first contract that matches the call
+arguments wins, and the matched macro receives the original call, including
+keyword defaults and the ``caller`` fragment.  A macro without a clause
+keeps the historical single-definition behavior.
+
+If no candidate matches, ``MacroDispatchError`` is raised.  Its message names
+the call site and lists every candidate contract with its priority,
+declaration location and match result.
+
+Macros imported from different templates can be composed into one group with
+the ``macro_dispatch`` global::
+
+    {% import 'recon/legacy.html' as legacy %}
+    {% import 'recon/modern.html' as modern %}
+    {% set format_amount = macro_dispatch(
+        legacy.format_amount, modern.format_amount) %}
+
+The same building blocks are available from Python as
+``jinja2.DispatchMacro`` and ``jinja2.MacroContract``.
+
 .. _call:
 
 Call

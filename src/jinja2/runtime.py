@@ -12,6 +12,9 @@ from markupsafe import soft_str
 
 from .async_utils import auto_aiter
 from .async_utils import auto_await  # noqa: F401
+from .dispatch import DispatchMacro  # noqa: F401
+from .dispatch import MacroContract  # noqa: F401
+from .exceptions import MacroDispatchError  # noqa: F401
 from .exceptions import TemplateNotFound  # noqa: F401
 from .exceptions import TemplateRuntimeError  # noqa: F401
 from .exceptions import UndefinedError
@@ -48,8 +51,11 @@ exported = [
     "LoopContext",
     "TemplateReference",
     "Macro",
+    "DispatchMacro",
+    "MacroContract",
     "Markup",
     "TemplateRuntimeError",
+    "MacroDispatchError",
     "missing",
     "escape",
     "markup_join",

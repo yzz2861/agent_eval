@@ -1,0 +1,12 @@
+{# 电子对账编辑器 · 第二代同名宏（新版）。
+   新宏接受结构化对账项（mapping）与 caller 片段；digits 是带默认值的关键字参数，
+   caller 由 {% call %} 块隐式传入。金额格式由 money 过滤器按 digits 渲染。 #}
+{% macro format_amount(item, digits=2, modern_prefix="新版金额")
+      priority=20 contract="modern-struct"
+      when item is mapping and caller is not none %}
+<span class="recon-amount modern" data-format="NEW_AMOUNT_FORMAT"
+      data-contract="modern-struct"
+      data-priority="20">{{ modern_prefix }}：{{ item.currency }}
+  {{ item.amount | money(digits) }}（新账格式，精度 {{ digits }}）</span>
+<span class="recon-caller" data-slot="CALLER_SLOT">{{ caller() }}</span>
+{% endmacro %}

@@ -13,6 +13,12 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add optional declarative dispatch for same-named macros.  A ``macro``
+    tag may carry ``priority``, ``contract`` and ``when`` clauses; the
+    compiler compiles the contracts and the runtime evaluates candidates in
+    priority order, raising ``MacroDispatchError`` with the call location
+    and candidate contracts when nothing matches.  The ``macro_dispatch``
+    global composes macros imported from different templates.
 
 
 Version 3.1.6

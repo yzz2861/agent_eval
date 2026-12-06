@@ -355,6 +355,9 @@ class Macro(Stmt):
     args: list["Name"]
     defaults: list["Expr"]
     body: list[Node]
+    dispatch_contract: "Expr | None" = None
+    dispatch_contract_name: str | None = None
+    dispatch_priority: int | None = None
 
 
 class CallBlock(Stmt):

@@ -164,3 +164,27 @@ class FilterArgumentError(TemplateRuntimeError):
     """This error is raised if a filter was called with inappropriate
     arguments
     """
+
+
+class MacroDispatchError(TemplateRuntimeError):
+    """Raised by a declarative macro dispatch group when none of the
+    candidate contracts matches a call.
+
+    The message lists the call site (when it can be determined) and every
+    candidate contract in priority order.
+
+    .. versionadded:: 3.2
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        macro_name: str | None = None,
+        candidates: t.Sequence[t.Any] | None = None,
+        location: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.macro_name = macro_name
+        self.candidates = list(candidates or ())
+        self.location = location

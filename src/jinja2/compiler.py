@@ -12,6 +12,7 @@ from markupsafe import Markup
 
 from . import nodes
 from .exceptions import TemplateAssertionError
+from .idtracking import FrameSymbolVisitor
 from .idtracking import Symbols
 from .idtracking import VAR_LOAD_ALIAS
 from .idtracking import VAR_LOAD_PARAMETER
@@ -368,6 +369,10 @@ class CodeGenerator(NodeVisitor):
 
         # Tracks the current context.
         self._context_reference_stack = ["context"]
+
+        # Maps (id(symbols frame), macro name) to the generated identifier
+        # of the DispatchMacro group that same-named contracted macros join.
+        self.dispatch_groups: dict[tuple[int, str], str] = {}
 
     @property
     def optimized(self) -> bool:
@@ -1335,12 +1340,138 @@ class CodeGenerator(NodeVisitor):
     def visit_Macro(self, node: nodes.Macro, frame: Frame) -> None:
         macro_frame, macro_ref = self.macro_body(node, frame)
         self.newline()
+        self._visit_macro_dispatch(node, frame, macro_frame, macro_ref)
+
+    def _visit_macro_legacy(
+        self,
+        node: nodes.Macro,
+        frame: Frame,
+        macro_frame: Frame,
+        macro_ref: MacroRef,
+    ) -> None:
         if frame.toplevel:
             if not node.name.startswith("_"):
                 self.write(f"context.exported_vars.add({node.name!r})")
             self.writeline(f"context.vars[{node.name!r}] = ")
         self.write(f"{frame.symbols.ref(node.name)} = ")
         self.macro_def(macro_ref, macro_frame)
+
+    def _compile_macro_contract(
+        self, node: nodes.Macro, macro_ref: MacroRef
+    ) -> tuple[str, tuple[str, ...], tuple[str, ...]] | None:
+        """Compile a macro's ``when`` predicate into a nested function.
+
+        Returns the predicate identifier, the source parameter names and the
+        generated parameter reference names used as keyword arguments.
+        """
+        contract = getattr(node, "dispatch_contract", None)
+        if contract is None:
+            return None
+        # The contract is stored as a Macro attribute rather than a field,
+        # so the normal tree walk does not collect its filters/tests.  Pull
+        # them here, at the enclosing function's code-generation position,
+        # so the predicate closure resolves the generated aliases.
+        self.pull_dependencies([contract])
+
+        param_names = [arg.name for arg in node.args]
+        contract_uses_caller = any(
+            name_node.name == "caller" for name_node in contract.find_all(nodes.Name)
+        )
+        if "caller" not in param_names and (
+            macro_ref.accesses_caller or contract_uses_caller
+        ):
+            param_names.append("caller")
+
+        contract_frame = Frame(EvalContext(self.environment, self.name))
+        for param_name in param_names:
+            contract_frame.symbols.declare_parameter(param_name)
+        FrameSymbolVisitor(contract_frame.symbols).visit(contract)
+
+        param_refs = tuple(
+            contract_frame.symbols.ref(param_name) for param_name in param_names
+        )
+        predicate_name = self.temporary_identifier()
+
+        self.writeline("@internalcode", contract)
+        self.writeline(
+            f"{self.func(predicate_name)}({', '.join(param_refs)}):",
+            contract,
+        )
+        self.indent()
+        self.writeline("resolve = context.resolve_or_missing")
+        self.writeline("undefined = environment.undefined")
+        self.writeline("cond_expr_undefined = Undefined")
+        self.enter_frame(contract_frame)
+        self.writeline("return ", contract)
+        self.visit(contract, contract_frame)
+        self.outdent()
+
+        return predicate_name, tuple(param_names), param_refs
+
+    def _visit_macro_dispatch(
+        self,
+        node: nodes.Macro,
+        frame: Frame,
+        macro_frame: Frame,
+        macro_ref: MacroRef,
+    ) -> None:
+        contract_name = getattr(node, "dispatch_contract_name", None)
+        priority = getattr(node, "dispatch_priority", None)
+        has_clause = (
+            contract_name is not None
+            or priority is not None
+            or getattr(node, "dispatch_contract", None) is not None
+        )
+        group_key = (id(frame.symbols), node.name)
+        group_ref = self.dispatch_groups.get(group_key)
+
+        if not has_clause and group_ref is None:
+            self._visit_macro_legacy(node, frame, macro_frame, macro_ref)
+            return
+
+        # Build the concrete macro as a unique temporary so it can be
+        # registered as a dispatch candidate without overwriting the group.
+        candidate_ref = self.temporary_identifier()
+        self.writeline(f"{candidate_ref} = ")
+        self.macro_def(macro_ref, macro_frame)
+
+        compiled_contract = self._compile_macro_contract(node, macro_ref)
+
+        if group_ref is None:
+            group_ref = self.temporary_identifier()
+            self.dispatch_groups[group_key] = group_ref
+            self.writeline(
+                f"{group_ref} = DispatchMacro("
+                f"environment, {node.name!r}, template={self.name!r}, "
+                f"lineno={node.lineno})"
+            )
+
+        if compiled_contract is None:
+            predicate_ref = "None"
+            param_names_repr = "()"
+            param_refs_repr = "()"
+        else:
+            predicate_ref, param_names, param_refs = compiled_contract
+            param_names_repr = repr(param_names)
+            param_refs_repr = repr(param_refs)
+
+        priority_value = priority if priority is not None else 0
+        contract_label = repr(contract_name) if contract_name is not None else "None"
+
+        self.writeline(
+            f"{group_ref}.add_candidate({candidate_ref}, MacroContract("
+            f"name={contract_label}, priority={priority_value}, "
+            f"predicate={predicate_ref}, param_names={param_names_repr}, "
+            f"param_refs={param_refs_repr}, lineno={node.lineno}, "
+            f"template={self.name!r}))"
+        )
+
+        name_ref = frame.symbols.ref(node.name)
+        if frame.toplevel:
+            if not node.name.startswith("_"):
+                self.writeline(f"context.exported_vars.add({node.name!r})")
+            self.writeline(f"context.vars[{node.name!r}] = {group_ref}")
+        self.writeline(f"{name_ref} = {group_ref}")
 
     def visit_CallBlock(self, node: nodes.CallBlock, frame: Frame) -> None:
         call_frame, macro_ref = self.macro_body(node, frame)

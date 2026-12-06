@@ -10,8 +10,12 @@ import typing as t
 from .bccache import BytecodeCache as BytecodeCache
 from .bccache import FileSystemBytecodeCache as FileSystemBytecodeCache
 from .bccache import MemcachedBytecodeCache as MemcachedBytecodeCache
+from .dispatch import DispatchMacro as DispatchMacro
+from .dispatch import macro_dispatch as macro_dispatch
+from .dispatch import MacroContract as MacroContract
 from .environment import Environment as Environment
 from .environment import Template as Template
+from .exceptions import MacroDispatchError as MacroDispatchError
 from .exceptions import TemplateAssertionError as TemplateAssertionError
 from .exceptions import TemplateError as TemplateError
 from .exceptions import TemplateNotFound as TemplateNotFound

@@ -440,8 +440,74 @@ class Parser:
         node = nodes.Macro(lineno=next(self.stream).lineno)
         node.name = self.parse_assign_target(name_only=True).name
         self.parse_signature(node)
+        self.parse_macro_dispatch_clause(node)
         node.body = self.parse_statements(("name:endmacro",), drop_needle=True)
         return node
+
+    def parse_macro_dispatch_clause(self, node: nodes.Macro) -> None:
+        """Parse the optional declarative dispatch clause of a macro.
+
+        The clause sits between the parameter signature and the tag end::
+
+            {% macro name(args) priority=20 contract="label" when expr %}
+
+        All options are optional and a macro without a clause keeps the
+        historical single-definition behavior.
+        """
+        node.dispatch_contract = None
+        node.dispatch_contract_name = None
+        node.dispatch_priority = None
+
+        while self.stream.current.type != "block_end":
+            token = self.stream.current
+            if token.type != "name":
+                self.fail(
+                    "expected a macro dispatch option (priority, contract or when)",
+                    token.lineno,
+                )
+            keyword = next(self.stream).value
+
+            if keyword == "priority":
+                self.stream.expect("assign")
+                priority_node = self.parse_expression()
+                priority_node.set_environment(self.environment)
+                try:
+                    priority = priority_node.as_const()
+                except nodes.Impossible:
+                    self.fail(
+                        "macro dispatch priority must be a constant integer",
+                        priority_node.lineno,
+                    )
+                if isinstance(priority, bool) or not isinstance(priority, int):
+                    self.fail(
+                        "macro dispatch priority must be an integer",
+                        priority_node.lineno,
+                    )
+                node.dispatch_priority = priority
+
+            elif keyword == "contract":
+                self.stream.expect("assign")
+                label = self.parse_expression()
+                if not isinstance(label, nodes.Const) or not isinstance(
+                    label.value, str
+                ):
+                    self.fail(
+                        "macro dispatch contract name must be a string literal",
+                        label.lineno,
+                    )
+                node.dispatch_contract_name = label.value
+
+            elif keyword == "when":
+                contract = self.parse_expression()
+                contract.set_environment(self.environment)
+                node.dispatch_contract = contract
+
+            else:
+                self.fail(
+                    f"unknown macro dispatch option {keyword!r}; expected one "
+                    "of 'priority', 'contract' or 'when'",
+                    token.lineno,
+                )
 
     def parse_print(self) -> nodes.Output:
         node = nodes.Output(lineno=next(self.stream).lineno)

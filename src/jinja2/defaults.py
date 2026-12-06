@@ -1,5 +1,6 @@
 import typing as t
 
+from .dispatch import macro_dispatch
 from .filters import FILTERS as DEFAULT_FILTERS  # noqa: F401
 from .tests import TESTS as DEFAULT_TESTS  # noqa: F401
 from .utils import Cycler
@@ -33,6 +34,7 @@ DEFAULT_NAMESPACE = {
     "cycler": Cycler,
     "joiner": Joiner,
     "namespace": Namespace,
+    "macro_dispatch": macro_dispatch,
 }
 
 # default policies

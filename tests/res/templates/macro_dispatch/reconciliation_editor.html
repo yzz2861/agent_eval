@@ -1,0 +1,21 @@
+{# 电子对账编辑器主模板：跨两份被导入的宏模板组合同名分派宏。 #}
+{% import 'macro_dispatch/amount_legacy.html' as legacy_amount %}
+{% import 'macro_dispatch/amount_modern.html' as modern_amount %}
+
+{% set format_amount = macro_dispatch(
+    legacy_amount.format_amount,
+    modern_amount.format_amount,
+    name='format_amount'
+) %}
+
+<section class="reconciliation-editor" data-template="reconciliation_editor">
+  <h1>电子对账编辑器</h1>
+  <div class="case case-text" id="text-case">
+    {{ format_amount(legacy_text) }}
+  </div>
+  <div class="case case-struct" id="struct-case">
+    {% call format_amount(recon_item) %}
+      <em class="caller-note" data-note="CALLER_NOTE">{{ caller_note }}</em>
+    {% endcall %}
+  </div>
+</section>

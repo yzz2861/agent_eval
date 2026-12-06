@@ -1,0 +1,8 @@
+{# 电子对账编辑器 · 第一代同名宏（旧版）。
+   旧宏只“吃文字”：调用方已经把金额格式化成文本，这里只做旧账套打。 #}
+{% macro format_amount(amount_text, legacy_prefix="旧版金额")
+      priority=10 contract="legacy-text" when amount_text is string %}
+<span class="recon-amount legacy" data-format="LEGACY_AMOUNT_FORMAT"
+      data-contract="legacy-text"
+      data-priority="10">{{ legacy_prefix }}：{{ amount_text }}元（旧账格式）</span>
+{% endmacro %}
