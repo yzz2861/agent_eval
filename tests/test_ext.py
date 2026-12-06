@@ -2,7 +2,6 @@ import re
 from io import BytesIO
 
 import pytest
-
 from jinja2 import DictLoader
 from jinja2 import Environment
 from jinja2 import nodes
@@ -621,6 +620,196 @@ class TestNewstyleInternationalization:
         tmpl = newstyle_i18n_env.get_template("npgettext_block")
         assert tmpl.render(LANGUAGE="de", apples=1) == "1 Apple"
         assert tmpl.render(LANGUAGE="de", apples=5) == "5 Apples"
+
+
+class _DomainCatalog:
+    def __init__(self, messages, is_singular):
+        self.messages = messages
+        self.is_singular = is_singular
+
+    def gettext(self, message):
+        return self.messages.get(message, message)
+
+    def ngettext(self, singular, plural, num):
+        key = singular if self.is_singular(num) else plural
+        return self.messages.get(key, key)
+
+    def pgettext(self, context, message):
+        return self.messages.get((context, message), message)
+
+    def npgettext(self, context, singular, plural, num):
+        key = (context, singular if self.is_singular(num) else plural)
+        return self.messages.get(key, key[1])
+
+
+class TestInternationalizationDomains:
+    french = _DomainCatalog(
+        {
+            "Bonjour": "Salut",
+            "%(num)s note": "%(num)s note (fr)",
+            "%(num)s notes": "%(num)s notes (fr)",
+        },
+        lambda num: num <= 1,
+    )
+    english = _DomainCatalog(
+        {
+            "Bonjour": "Hello",
+            "%(num)s note": "%(num)s note",
+            "%(num)s notes": "%(num)s notes",
+        },
+        lambda num: num == 1,
+    )
+
+    def make_env(self, templates, **kwargs):
+        env = Environment(
+            loader=DictLoader(templates),
+            extensions=["jinja2.ext.i18n"],
+            **kwargs,
+        )
+        env.install_gettext_translations(  # type: ignore[attr-defined]
+            {"front": self.french, "standard": self.english}, newstyle=True
+        )
+        return env
+
+    def test_trans_domain_and_plural_rule(self):
+        env = self.make_env(
+            {
+                "domains.html": (
+                    '{% trans domain="front" %}Bonjour{% endtrans %}|'
+                    '{% trans domain="standard" %}Bonjour{% endtrans %}'
+                ),
+                "plural.html": (
+                    '{% trans domain="front", num=num %}'
+                    "{{ num }} note{% pluralize %}{{ num }} notes{% endtrans %}|"
+                    '{% trans domain="standard", num=num %}'
+                    "{{ num }} note{% pluralize %}{{ num }} notes{% endtrans %}"
+                ),
+            }
+        )
+        assert env.get_template("domains.html").render() == "Salut|Hello"
+        assert env.get_template("plural.html").render(num=0) == ("0 note (fr)|0 notes")
+        assert env.get_template("plural.html").render(num=2) == ("2 notes (fr)|2 notes")
+
+    def test_domain_scope_nests_and_restores(self):
+        env = self.make_env({})
+        tmpl = env.from_string(
+            '{% trans_domain "front" %}{{ gettext("Bonjour") }}'
+            '{% trans_domain "standard" %}{{ gettext("Bonjour") }}'
+            '{% endtrans_domain %}{{ gettext("Bonjour") }}{% endtrans_domain %}'
+            '|{{ gettext("Bonjour") }}'
+        )
+        assert tmpl.render() == "SalutHelloSalut|Salut"
+
+    def test_macro_definition_and_caller_domain(self):
+        env = self.make_env(
+            {
+                "macros.html": (
+                    '{% trans_domain "front" %}'
+                    '{% macro greeting() %}{{ gettext("Bonjour") }}{% endmacro %}'
+                    "{% endtrans_domain %}"
+                    '{% macro default_domain(domain="standard") %}'
+                    '{{ gettext("Bonjour") }}{% endmacro %}'
+                ),
+                "main.html": (
+                    '{% import "macros.html" as m %}'
+                    "{{ m.greeting() }}|{{ m.greeting(domain='standard') }}|"
+                    "{{ m.default_domain() }}|{{ m.default_domain(domain='front') }}"
+                ),
+            }
+        )
+        assert env.get_template("main.html").render() == ("Salut|Hello|Hello|Salut")
+
+    def test_super_keeps_block_domain(self):
+        env = self.make_env(
+            {
+                "base.html": (
+                    '{% trans_domain "standard" %}{% block body %}'
+                    '{{ gettext("Bonjour") }}{% endblock %}{% endtrans_domain %}'
+                ),
+                "child.html": (
+                    '{% extends "base.html" %}{% block body %}'
+                    '{% trans_domain "front" %}{{ gettext("Bonjour") }}'
+                    "{% endtrans_domain %}|{{ super() }}{% endblock %}"
+                ),
+            }
+        )
+        assert env.get_template("child.html").render() == "Salut|Hello"
+
+    def test_macro_error_does_not_leak_domain(self):
+        env = self.make_env(
+            {"macros.html": ("{% macro fail() %}{{ explode() }}{% endmacro %}")}
+        )
+
+        def explode():
+            raise RuntimeError("boom")
+
+        tmpl = env.from_string(
+            '{% trans_domain "front" %}{% import "macros.html" as m with context %}'
+            '{{ m.fail(domain="standard") }}{% endtrans_domain %}'
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            tmpl.render(explode=explode)
+
+        assert (
+            env.from_string(
+                '{% trans_domain "front" %}{{ gettext("Bonjour") }}'
+                '{% endtrans_domain %}|{{ gettext("Bonjour") }}'
+            ).render()
+            == "Salut|Salut"
+        )
+
+    def test_async_documents_can_interleave_domains(self, run_async_fn):
+        env = self.make_env(
+            {
+                "front.html": (
+                    '{% trans_domain "front" %}{{ gettext("Bonjour") }} '
+                    "{% for num in range(3) %}"
+                    "{% trans num=num %}{{ num }} note{% pluralize %}"
+                    "{{ num }} notes{% endtrans %} {% endfor %}"
+                    "{% endtrans_domain %}"
+                ),
+                "standard.html": (
+                    '{% trans_domain "standard" %}{{ gettext("Bonjour") }} '
+                    "{% for num in range(3) %}"
+                    "{% trans num=num %}{{ num }} note{% pluralize %}"
+                    "{{ num }} notes{% endtrans %} {% endfor %}"
+                    "{% endtrans_domain %}"
+                ),
+            },
+            enable_async=True,
+        )
+
+        async def run():
+            front = env.get_template("front.html").generate_async()
+            standard = env.get_template("standard.html").generate_async()
+            front_out = []
+            standard_out = []
+            front_done = standard_done = False
+
+            while not (front_done and standard_done):
+                for gen, out, name in (
+                    (front, front_out, "front"),
+                    (standard, standard_out, "standard"),
+                ):
+                    if (name == "front" and front_done) or (
+                        name == "standard" and standard_done
+                    ):
+                        continue
+
+                    try:
+                        out.append(await gen.__anext__())
+                    except StopAsyncIteration:
+                        if name == "front":
+                            front_done = True
+                        else:
+                            standard_done = True
+
+            return "".join(front_out), "".join(standard_out)
+
+        front, standard = run_async_fn(run)
+        assert front == "Salut 0 note (fr) 1 note (fr) 2 notes (fr) "
+        assert standard == "Hello 0 notes 1 note 2 notes "
 
 
 class TestAutoEscape:

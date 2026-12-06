@@ -50,7 +50,7 @@ Environment Methods
 After enabling the extension, the environment provides the following
 additional methods:
 
-.. method:: jinja2.Environment.install_gettext_translations(translations, newstyle=False)
+.. method:: jinja2.Environment.install_gettext_translations(translations, newstyle=False, domain=None)
 
     Installs a translation globally for the environment. The
     ``translations`` object must implement ``gettext``, ``ngettext``,
@@ -58,11 +58,25 @@ additional methods:
     :class:`gettext.NullTranslations`, :class:`gettext.GNUTranslations`,
     and `Babel`_\s ``Translations`` are supported.
 
+    If ``domain`` is given, the translation is installed under that
+    message domain. Multiple domains can be installed by calling this
+    method repeatedly, or by passing a mapping of domain names to
+    translation objects. Passing a mapping installs all of them at once.
+
     .. versionchanged:: 3.0
         Added ``pgettext`` and ``npgettext``.
 
     .. versionchanged:: 2.5
         Added new-style gettext support.
+
+.. method:: jinja2.Environment.install_gettext_domains(domains, newstyle=False)
+
+    Install a mapping of domain names to translation objects at once.
+    This is equivalent to passing a mapping to
+    :meth:`install_gettext_translations`. A ``None`` or ``"default"``
+    key installs the fallback translation used when no domain is active.
+
+    .. versionadded:: 3.2
 
 .. method:: jinja2.Environment.install_null_translations(newstyle=False)
 
@@ -72,7 +86,7 @@ additional methods:
 
     .. versionchanged:: 2.5 Added new-style gettext support.
 
-.. method:: jinja2.Environment.install_gettext_callables(gettext, ngettext, newstyle=False, pgettext=None, npgettext=None)
+.. method:: jinja2.Environment.install_gettext_callables(gettext, ngettext, newstyle=False, pgettext=None, npgettext=None, domain=None)
 
     Install the given ``gettext``, ``ngettext``, ``pgettext``, and
     ``npgettext`` callables into the environment. They should behave
@@ -81,12 +95,32 @@ additional methods:
 
     If ``newstyle`` is activated, the callables are wrapped to work like
     newstyle callables.  See :ref:`newstyle-gettext` for more information.
+    If ``domain`` is given, the callables are registered for that message
+    domain instead of the fallback domain.
 
     .. versionchanged:: 3.0
         Added ``pgettext`` and ``npgettext``.
 
     .. versionadded:: 2.5
         Added new-style gettext support.
+
+Translation domains can be selected explicitly in templates. A domain can
+be passed to a ``trans`` block, a gettext call, or used as a scope::
+
+    {% trans domain="front" %}Bonjour{% endtrans %}
+    {{ gettext("Bonjour", domain="front") }}
+    {% trans_domain "front" %}{{ gettext("Bonjour") }}{% endtrans_domain %}
+
+``trans_domain`` (also spelled ``translation_domain`` and ``i18n_domain``)
+enters the domain for the whole block and restores the previous domain when
+the block ends, including when an exception is raised. Nested domains keep
+their own catalog and plural rule. Imported macros declared inside a domain
+keep that domain by default; pass ``domain=`` when calling a macro to select
+the caller's domain explicitly. The same propagation applies to blocks and
+``super()`` output.
+
+The explicit-domain functions ``dgettext``, ``dngettext``, ``dpgettext``, and
+``dnpgettext`` are also available in templates.
 
 .. method:: jinja2.Environment.uninstall_gettext_translations()
 

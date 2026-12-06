@@ -1,5 +1,6 @@
 """The runtime functions and state used by compiled templates."""
 
+import contextvars
 import functools
 import sys
 import typing as t
@@ -22,7 +23,7 @@ from .utils import internalcode
 from .utils import missing
 from .utils import Namespace  # noqa: F401
 from .utils import object_type_repr
-from .utils import pass_eval_context
+from .utils import pass_context
 
 V = t.TypeVar("V")
 F = t.TypeVar("F", bound=t.Callable[..., t.Any])
@@ -65,6 +66,15 @@ async_exported = [
     "auto_aiter",
     "auto_await",
 ]
+
+# Translation domains are tracked on the render context so that templates can
+# enter and leave a domain without leaking it into concurrent renders.  The
+# context variable is a fallback for imported macros, which use a separate
+# context from the caller.
+I18N_DOMAIN_KEY = "_jinja2_i18n_domain"
+_i18n_domain_var: contextvars.ContextVar[t.Any] = contextvars.ContextVar(
+    "jinja2_i18n_domain", default=None
+)
 
 
 def identity(x: V) -> V:
@@ -208,6 +218,44 @@ class Context:
             return self[key]
         except KeyError:
             return default
+
+    def get_i18n_domain(self) -> t.Any:
+        """Return the translation domain active for this render."""
+        for key in (
+            I18N_DOMAIN_KEY,
+            "_i18n_domain",
+            "i18n_domain",
+            "translation_domain",
+            "domain",
+        ):
+            rv = self.resolve_or_missing(key)
+
+            if rv is not missing:
+                return rv
+
+        return _i18n_domain_var.get()
+
+    def push_i18n_domain(self, domain: t.Any) -> t.Any:
+        """Enter a translation domain and return a token to restore it."""
+        previous = self.vars.get(I18N_DOMAIN_KEY, missing)
+        self.vars[I18N_DOMAIN_KEY] = domain
+        return previous, _i18n_domain_var.set(domain)
+
+    def set_i18n_domain(self, domain: t.Any) -> None:
+        """Select a translation domain for the rest of this render."""
+        self.vars[I18N_DOMAIN_KEY] = domain
+        _i18n_domain_var.set(domain)
+
+    def pop_i18n_domain(self, token: t.Any) -> None:
+        """Leave a translation domain previously entered with a token."""
+        previous, var_token = token
+
+        if previous is missing:
+            self.vars.pop(I18N_DOMAIN_KEY, None)
+        else:
+            self.vars[I18N_DOMAIN_KEY] = previous
+
+        _i18n_domain_var.reset(var_token)
 
     def resolve(self, key: str) -> t.Union[t.Any, "Undefined"]:
         """Look up a variable by name, or return an :class:`Undefined`
@@ -672,6 +720,8 @@ class Macro:
         catch_varargs: bool,
         caller: bool,
         default_autoescape: bool | None = None,
+        i18n_domain: t.Any = None,
+        created_i18n_domain: t.Any = None,
     ):
         self._environment = environment
         self._func = func
@@ -682,6 +732,8 @@ class Macro:
         self.catch_varargs = catch_varargs
         self.caller = caller
         self.explicit_caller = "caller" in arguments
+        self.i18n_domain = i18n_domain
+        self.created_i18n_domain = created_i18n_domain
 
         if default_autoescape is None:
             if callable(environment.autoescape):
@@ -692,7 +744,7 @@ class Macro:
         self._default_autoescape = default_autoescape
 
     @internalcode
-    @pass_eval_context
+    @pass_context
     def __call__(self, *args: t.Any, **kwargs: t.Any) -> str:
         # This requires a bit of explanation,  In the past we used to
         # decide largely based on compile-time information if a macro is
@@ -710,11 +762,28 @@ class Macro:
         # argument to callables otherwise anyway.  Worst case here is
         # that if no eval context is passed we fall back to the compile
         # time autoescape flag.
-        if args and isinstance(args[0], EvalContext):
+        context = None
+
+        if args and isinstance(args[0], Context):
+            context = args[0]
+            args = args[1:]
+
+        if context is not None:
+            autoescape = context.eval_ctx.autoescape
+        elif args and isinstance(args[0], EvalContext):
             autoescape = args[0].autoescape
             args = args[1:]
         else:
             autoescape = self._default_autoescape
+
+        domain = kwargs.pop("_i18n_domain", missing)
+
+        for key in ("domain", "i18n_domain", "translation_domain"):
+            if key not in self.arguments:
+                value = kwargs.pop(key, missing)
+
+                if value is not missing:
+                    domain = value
 
         # try to consume the positional arguments
         arguments = list(args[: self._argument_count])
@@ -738,6 +807,13 @@ class Macro:
                 arguments.append(value)
         else:
             found_caller = self.explicit_caller
+
+        for name in ("domain", "i18n_domain", "translation_domain"):
+            if name in self.arguments:
+                value = arguments[self.arguments.index(name)]
+
+                if not isinstance(value, Undefined):
+                    domain = value
 
         # it's important that the order of these arguments does not change
         # if not also changed in the compiler's `function_scoping` method.
@@ -767,21 +843,60 @@ class Macro:
                 f" {len(self.arguments)} argument(s)"
             )
 
-        return self._invoke(arguments, autoescape)
+        if domain is missing:
+            if self.i18n_domain is not None and not isinstance(
+                self.i18n_domain, Undefined
+            ):
+                domain = self.i18n_domain
+            elif context is not None:
+                caller_domain = context.get_i18n_domain()
 
-    async def _async_invoke(self, arguments: list[t.Any], autoescape: bool) -> str:
-        rv = await self._func(*arguments)  # type: ignore
+                if caller_domain is not None and not isinstance(
+                    caller_domain, Undefined
+                ):
+                    domain = caller_domain
+                else:
+                    created_domain = self.created_i18n_domain
+                    domain = (
+                        None
+                        if isinstance(created_domain, Undefined)
+                        else created_domain
+                    )
+            else:
+                created_domain = self.created_i18n_domain
+                domain = (
+                    None if isinstance(created_domain, Undefined) else created_domain
+                )
+
+        return self._invoke(arguments, autoescape, domain)
+
+    async def _async_invoke(
+        self, arguments: list[t.Any], autoescape: bool, domain: t.Any
+    ) -> str:
+        token = _i18n_domain_var.set(domain) if domain is not None else None
+
+        try:
+            rv = await self._func(*arguments)  # type: ignore
+        finally:
+            if token is not None:
+                _i18n_domain_var.reset(token)
 
         if autoescape:
             return Markup(rv)
 
         return rv  # type: ignore
 
-    def _invoke(self, arguments: list[t.Any], autoescape: bool) -> str:
+    def _invoke(self, arguments: list[t.Any], autoescape: bool, domain: t.Any) -> str:
         if self._environment.is_async:
-            return self._async_invoke(arguments, autoescape)  # type: ignore
+            return self._async_invoke(arguments, autoescape, domain)  # type: ignore
 
-        rv = self._func(*arguments)
+        token = _i18n_domain_var.set(domain) if domain is not None else None
+
+        try:
+            rv = self._func(*arguments)
+        finally:
+            if token is not None:
+                _i18n_domain_var.reset(token)
 
         if autoescape:
             rv = Markup(rv)

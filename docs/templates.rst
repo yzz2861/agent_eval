@@ -1787,6 +1787,19 @@ a string as the first token after ``trans``.
     A context can be passed to the ``trans`` tag to use ``pgettext`` and
     ``npgettext``.
 
+To select a message domain, pass ``domain`` to a ``trans`` block or use a
+``trans_domain`` block. Domains installed on the environment are kept
+separate, including their plural rules, and the previous domain is restored
+when the block ends.
+
+.. code-block:: jinja
+
+    {% trans domain="front" %}Bonjour{% endtrans %}
+    {% trans_domain "front" %}{{ gettext("Bonjour") }}{% endtrans_domain %}
+
+.. versionadded:: 3.2
+    Translation domains can be selected in templates.
+
 It's possible to translate strings in expressions with these functions:
 
 -   ``_(message)``: Alias for ``gettext``.

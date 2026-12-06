@@ -683,7 +683,32 @@ class CodeGenerator(NodeVisitor):
             self.outdent()
         self.pop_parameter_definitions()
 
+        i18n_domain_arg = next(
+            (
+                arg
+                for arg in node.args
+                if arg.name in ("domain", "i18n_domain", "translation_domain")
+            ),
+            None,
+        )
+        domain_token = None
+
+        if i18n_domain_arg is not None:
+            domain_token = self.temporary_identifier()
+            domain_ref = frame.symbols.ref(i18n_domain_arg.name)
+            self.writeline(f"{domain_token} = context.push_i18n_domain({domain_ref})")
+            self.writeline("try:")
+            self.indent()
+
         self.blockvisit(node.body, frame)
+
+        if domain_token is not None:
+            self.outdent()
+            self.writeline("finally:")
+            self.indent()
+            self.writeline(f"context.pop_i18n_domain({domain_token})")
+            self.outdent()
+
         self.return_buffer_contents(frame, force_unescaped=True)
         self.leave_frame(frame, with_python_scope=True)
         self.outdent()
@@ -696,10 +721,22 @@ class CodeGenerator(NodeVisitor):
         name = getattr(macro_ref.node, "name", None)
         if len(macro_ref.node.args) == 1:
             arg_tuple += ","
+
+        domain_expr = getattr(macro_ref.node, "_i18n_domain_expr", None)
+
+        if domain_expr is not None:
+            try:
+                domain = repr(domain_expr.as_const())
+            except nodes.Impossible:
+                domain = "context.get_i18n_domain()"
+        else:
+            domain = "None"
+
         self.write(
             f"Macro(environment, macro, {name!r}, ({arg_tuple}),"
             f" {macro_ref.accesses_kwargs!r}, {macro_ref.accesses_varargs!r},"
-            f" {macro_ref.accesses_caller!r}, context.eval_ctx.autoescape)"
+            f" {macro_ref.accesses_caller!r}, context.eval_ctx.autoescape,"
+            f" {domain}, context.get_i18n_domain())"
         )
 
     def position(self, node: nodes.Node) -> str:
@@ -850,6 +887,10 @@ class CodeGenerator(NodeVisitor):
                 self.fail(f"block {block.name!r} defined twice", block.lineno)
             self.blocks[block.name] = block
 
+        # A domain scope around a block definition also applies when the
+        # block is rendered later, for example through ``super()``.
+        self._annotate_block_i18n_domains(node)
+
         # find all imports and import them
         for import_ in node.find_all(nodes.ImportedName):
             if import_.importname not in self.import_aliases:
@@ -933,7 +974,25 @@ class CodeGenerator(NodeVisitor):
             self.writeline("_block_vars = {}")
             self.enter_frame(block_frame)
             self.pull_dependencies(block.body)
+            block_domain = getattr(block, "_i18n_domain", None)
+
+            if block_domain is not None:
+                token = self.temporary_identifier()
+                self.writeline(f"{token} = context.push_i18n_domain(")
+                self._write_block_domain_expr(block_domain)
+                self.writeline(")")
+                self.writeline("try:")
+                self.indent()
+
             self.blockvisit(block.body, block_frame)
+
+            if block_domain is not None:
+                self.outdent()
+                self.writeline("finally:")
+                self.indent()
+                self.writeline(f"context.pop_i18n_domain({token})")
+                self.outdent()
+
             self.leave_frame(block_frame, with_python_scope=True)
             self.outdent()
 
@@ -990,6 +1049,48 @@ class CodeGenerator(NodeVisitor):
             )
 
         self.outdent(level)
+
+    def visit_DomainScope(self, node: nodes.DomainScope, frame: Frame) -> None:
+        token = self.temporary_identifier()
+        self.writeline(f"{token} = context.push_i18n_domain(")
+        self.visit(node.domain, frame)
+        self.writeline(")")
+        self.writeline("try:")
+        self.indent()
+        self.blockvisit(node.body, frame)
+        self.outdent()
+        self.writeline("finally:")
+        self.indent()
+        self.writeline(f"context.pop_i18n_domain({token})")
+        self.outdent()
+
+    def _annotate_block_i18n_domains(
+        self, node: nodes.Node, domain: nodes.Expr | None = None
+    ) -> None:
+        if isinstance(node, nodes.DomainScope):
+            for child in node.body:
+                self._annotate_block_i18n_domains(child, node.domain)
+
+            return
+
+        if domain is not None:
+            if isinstance(node, nodes.Block):
+                node._i18n_domain = domain  # type: ignore[attr-defined]
+            elif isinstance(node, nodes.Macro) and not hasattr(
+                node, "_i18n_domain_expr"
+            ):
+                node._i18n_domain_expr = domain  # type: ignore[attr-defined]
+
+        for child in node.iter_child_nodes():
+            self._annotate_block_i18n_domains(child, domain)
+
+    def _write_block_domain_expr(self, node: nodes.Expr) -> None:
+        if isinstance(node, nodes.Const):
+            self.write(repr(node.value))
+        elif isinstance(node, nodes.Name):
+            self.write(f"context.resolve({node.name!r})")
+        else:
+            self.write("context.get_i18n_domain()")
 
     def visit_Extends(self, node: nodes.Extends, frame: Frame) -> None:
         """Calls the extender."""

@@ -440,6 +440,16 @@ class Parser:
         node = nodes.Macro(lineno=next(self.stream).lineno)
         node.name = self.parse_assign_target(name_only=True).name
         self.parse_signature(node)
+
+        if self.stream.current.type != "block_end":
+            token = next(self.stream)
+
+            if token.value not in ("domain", "i18n_domain", "translation_domain"):
+                self.fail("expected end of macro signature", token.lineno)
+
+            self.stream.expect("assign")
+            node._i18n_domain_expr = self.parse_expression()  # type: ignore[attr-defined]
+
         node.body = self.parse_statements(("name:endmacro",), drop_needle=True)
         return node
 

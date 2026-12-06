@@ -404,6 +404,18 @@ class Block(Stmt):
     required: bool
 
 
+class DomainScope(Stmt):
+    """A translation domain scope.  ``body`` is rendered with ``domain``
+    selected as the active message catalog.
+
+    .. versionadded:: 3.2
+    """
+
+    fields = ("domain", "body")
+    domain: "Expr"
+    body: list[Node]
+
+
 class Include(Stmt):
     """A node that represents the include tag."""
 

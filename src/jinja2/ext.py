@@ -3,6 +3,7 @@
 import pprint
 import re
 import typing as t
+from collections import abc as collections_abc
 
 from markupsafe import Markup
 
@@ -16,6 +17,14 @@ from .runtime import Context
 from .runtime import Undefined
 from .utils import import_string
 from .utils import pass_context
+
+
+class _DomainCallables(t.NamedTuple):
+    gettext: t.Callable[[str], str]
+    ngettext: t.Callable[[str, str, int], str]
+    pgettext: t.Callable[[str, str], str] | None
+    npgettext: t.Callable[[str, str, str, int], str] | None
+
 
 if t.TYPE_CHECKING:
     import typing_extensions as te
@@ -168,8 +177,16 @@ def _gettext_alias(
 
 def _make_new_gettext(func: t.Callable[[str], str]) -> t.Callable[..., str]:
     @pass_context
-    def gettext(__context: Context, __string: str, **variables: t.Any) -> str:
-        rv = __context.call(func, __string)
+    def gettext(
+        __context: Context, __string: str, __domain: t.Any = None, **variables: t.Any
+    ) -> str:
+        domain = __domain if __domain is not None else variables.pop("domain", None)
+
+        if domain is None:
+            rv = __context.call(func, __string)
+        else:
+            rv = __context.call(func, __string, domain=domain)
+
         if __context.eval_ctx.autoescape:
             rv = Markup(rv)
         # Always treat as a format string, even if there are no
@@ -187,10 +204,17 @@ def _make_new_ngettext(func: t.Callable[[str, str, int], str]) -> t.Callable[...
         __singular: str,
         __plural: str,
         __num: int,
+        __domain: t.Any = None,
         **variables: t.Any,
     ) -> str:
         variables.setdefault("num", __num)
-        rv = __context.call(func, __singular, __plural, __num)
+        domain = __domain if __domain is not None else variables.pop("domain", None)
+
+        if domain is None:
+            rv = __context.call(func, __singular, __plural, __num)
+        else:
+            rv = __context.call(func, __singular, __plural, __num, domain=domain)
+
         if __context.eval_ctx.autoescape:
             rv = Markup(rv)
         # Always treat as a format string, see gettext comment above.
@@ -202,10 +226,19 @@ def _make_new_ngettext(func: t.Callable[[str, str, int], str]) -> t.Callable[...
 def _make_new_pgettext(func: t.Callable[[str, str], str]) -> t.Callable[..., str]:
     @pass_context
     def pgettext(
-        __context: Context, __string_ctx: str, __string: str, **variables: t.Any
+        __context: Context,
+        __string_ctx: str,
+        __string: str,
+        __domain: t.Any = None,
+        **variables: t.Any,
     ) -> str:
         variables.setdefault("context", __string_ctx)
-        rv = __context.call(func, __string_ctx, __string)
+        domain = __domain if __domain is not None else variables.pop("domain", None)
+
+        if domain is None:
+            rv = __context.call(func, __string_ctx, __string)
+        else:
+            rv = __context.call(func, __string_ctx, __string, domain=domain)
 
         if __context.eval_ctx.autoescape:
             rv = Markup(rv)
@@ -226,11 +259,24 @@ def _make_new_npgettext(
         __singular: str,
         __plural: str,
         __num: int,
+        __domain: t.Any = None,
         **variables: t.Any,
     ) -> str:
         variables.setdefault("context", __string_ctx)
         variables.setdefault("num", __num)
-        rv = __context.call(func, __string_ctx, __singular, __plural, __num)
+        domain = __domain if __domain is not None else variables.pop("domain", None)
+
+        if domain is None:
+            rv = __context.call(func, __string_ctx, __singular, __plural, __num)
+        else:
+            rv = __context.call(
+                func,
+                __string_ctx,
+                __singular,
+                __plural,
+                __num,
+                domain=domain,
+            )
 
         if __context.eval_ctx.autoescape:
             rv = Markup(rv)
@@ -244,7 +290,14 @@ def _make_new_npgettext(
 class InternationalizationExtension(Extension):
     """This extension adds gettext support to Jinja."""
 
-    tags = {"trans"}
+    tags = {
+        "trans",
+        "trans_domain",
+        "translation_domain",
+        "i18n_domain",
+        "translate_domain",
+        "domain",
+    }
 
     # TODO: the i18n extension is currently reevaluating values in a few
     # situations.  Take this example:
@@ -260,14 +313,42 @@ class InternationalizationExtension(Extension):
             install_gettext_translations=self._install,
             install_null_translations=self._install_null,
             install_gettext_callables=self._install_callables,
+            install_gettext_domains=self._install_domains,
             uninstall_gettext_translations=self._uninstall,
             extract_translations=self._extract,
             newstyle_gettext=False,
+            i18n_domains={},
         )
 
     def _install(
-        self, translations: "_SupportedTranslations", newstyle: bool | None = None
+        self,
+        translations: t.Any = None,
+        newstyle: bool | None = None,
+        domain: str | None = None,
+        domains: t.Mapping[t.Any, t.Any] | None = None,
     ) -> None:
+        if domains is not None:
+            translations = domains
+
+        if domain is None and isinstance(newstyle, str):
+            domain = newstyle
+            newstyle = None
+
+        if domain is None and isinstance(translations, collections_abc.Mapping):
+            self._install_domains(translations, newstyle=newstyle)
+            return
+
+        callables = self._callables_from_translations(translations)
+        self._install_callables(
+            callables.gettext,
+            callables.ngettext,
+            newstyle=newstyle,
+            pgettext=callables.pgettext,
+            npgettext=callables.npgettext,
+            domain=domain,
+        )
+
+    def _callables_from_translations(self, translations: t.Any) -> _DomainCallables:
         # ugettext and ungettext are preferred in case the I18N library
         # is providing compatibility with older Python versions.
         gettext = getattr(translations, "ugettext", None)
@@ -279,11 +360,67 @@ class InternationalizationExtension(Extension):
 
         pgettext = getattr(translations, "pgettext", None)
         npgettext = getattr(translations, "npgettext", None)
-        self._install_callables(
-            gettext, ngettext, newstyle=newstyle, pgettext=pgettext, npgettext=npgettext
-        )
+        return _DomainCallables(gettext, ngettext, pgettext, npgettext)
 
-    def _install_null(self, newstyle: bool | None = None) -> None:
+    def _callables_from_messages(
+        self, messages: collections_abc.Mapping[t.Any, t.Any]
+    ) -> _DomainCallables:
+        def gettext(message: str) -> str:
+            return messages.get(message, message)
+
+        def ngettext(singular: str, plural: str, num: int) -> str:
+            message = singular if num == 1 else plural
+            return messages.get(message, message)
+
+        def pgettext(context: str, message: str) -> str:
+            return messages.get((context, message), message)
+
+        def npgettext(context: str, singular: str, plural: str, num: int) -> str:
+            message = singular if num == 1 else plural
+            return messages.get((context, message), message)
+
+        return _DomainCallables(gettext, ngettext, pgettext, npgettext)
+
+    def _install_domains(
+        self, translations: t.Mapping[t.Any, t.Any], newstyle: bool | None = None
+    ) -> None:
+        """Install multiple named message catalogs at once."""
+        if newstyle is not None:
+            self.environment.newstyle_gettext = newstyle  # type: ignore
+
+        registry = self.environment.i18n_domains  # type: ignore[attr-defined]
+
+        for domain, catalog in translations.items():
+            key = None if domain in (None, "default") else domain
+
+            if isinstance(catalog, _DomainCallables):
+                callables = catalog
+            elif isinstance(catalog, (tuple, list)):
+                gettext, ngettext = catalog[:2]
+                pgettext = catalog[2] if len(catalog) > 2 else None
+                npgettext = catalog[3] if len(catalog) > 3 else None
+                callables = _DomainCallables(gettext, ngettext, pgettext, npgettext)
+            elif isinstance(catalog, collections_abc.Mapping):
+                callables = self._callables_from_messages(catalog)
+            elif callable(catalog) and not hasattr(catalog, "gettext"):
+                callables = _DomainCallables(
+                    catalog,
+                    lambda singular, plural, num: singular if num == 1 else plural,
+                    None,
+                    None,
+                )
+            else:
+                callables = self._callables_from_translations(catalog)
+
+            registry[key] = callables
+
+        self._install_globals()
+
+    def _install_null(
+        self, newstyle: bool | None = None, domain: str | None = None
+    ) -> None:
+        # ugettext and ungettext are preferred in case the I18N library
+        # is providing compatibility with older Python versions.
         import gettext
 
         translations = gettext.NullTranslations()
@@ -293,6 +430,7 @@ class InternationalizationExtension(Extension):
             newstyle=newstyle,
             pgettext=translations.pgettext,
             npgettext=translations.npgettext,
+            domain=domain,
         )
 
     def _install_callables(
@@ -302,26 +440,231 @@ class InternationalizationExtension(Extension):
         newstyle: bool | None = None,
         pgettext: t.Callable[[str, str], str] | None = None,
         npgettext: t.Callable[[str, str, str, int], str] | None = None,
+        domain: str | None = None,
     ) -> None:
         if newstyle is not None:
             self.environment.newstyle_gettext = newstyle  # type: ignore
+
+        key = None if domain in (None, "default") else domain
+        self.environment.i18n_domains[key] = _DomainCallables(  # type: ignore[attr-defined]
+            gettext, ngettext, pgettext, npgettext
+        )
+        self._install_globals()
+
+    def _install_globals(self) -> None:
         if self.environment.newstyle_gettext:  # type: ignore
-            gettext = _make_new_gettext(gettext)
-            ngettext = _make_new_ngettext(ngettext)
-
-            if pgettext is not None:
-                pgettext = _make_new_pgettext(pgettext)
-
-            if npgettext is not None:
-                npgettext = _make_new_npgettext(npgettext)
+            gettext = _make_new_gettext(self._dispatch_gettext)
+            ngettext = _make_new_ngettext(self._dispatch_ngettext)
+            pgettext = _make_new_pgettext(self._dispatch_pgettext)
+            npgettext = _make_new_npgettext(self._dispatch_npgettext)
+        else:
+            gettext = self._dispatch_gettext
+            ngettext = self._dispatch_ngettext
+            pgettext = self._dispatch_pgettext
+            npgettext = self._dispatch_npgettext
 
         self.environment.globals.update(
-            gettext=gettext, ngettext=ngettext, pgettext=pgettext, npgettext=npgettext
+            gettext=gettext,
+            ngettext=ngettext,
+            pgettext=pgettext,
+            npgettext=npgettext,
+            dgettext=self._dgettext,
+            dngettext=self._dngettext,
+            dpgettext=self._dpgettext,
+            dnpgettext=self._dnpgettext,
+            set_i18n_domain=self._set_i18n_domain,
+            set_translation_domain=self._set_i18n_domain,
+            switch_translation_domain=self._set_i18n_domain,
+            use_translation_domain=self._set_i18n_domain,
         )
 
-    def _uninstall(self, translations: "_SupportedTranslations") -> None:
-        for key in ("gettext", "ngettext", "pgettext", "npgettext"):
+    def _lookup_domain(self, domain: t.Any) -> _DomainCallables | None:
+        registry: dict[t.Any, _DomainCallables] = self.environment.i18n_domains  # type: ignore[attr-defined]
+
+        if domain in registry:
+            return registry[domain]
+
+        if None in registry:
+            return registry[None]
+
+        if registry:
+            return next(iter(registry.values()))
+
+        return None
+
+    def _translate(
+        self, context: Context, function: str, args: tuple[t.Any, ...], domain: t.Any
+    ) -> str:
+        callables = self._lookup_domain(domain)
+
+        if callables is None:
+            if function == "ngettext":
+                return args[1] if args[2] != 1 else args[0]
+            if function == "npgettext":
+                return args[2] if args[3] != 1 else args[1]
+            return args[-1]
+
+        func = getattr(callables, function)
+
+        if func is None:
+            if function == "pgettext":
+                return context.call(callables.gettext, args[1])
+            if function == "npgettext":
+                return context.call(callables.ngettext, args[1], args[2], args[3])
+            if function == "ngettext":
+                return args[1] if args[2] != 1 else args[0]
+
+            return args[-1]
+
+        return context.call(func, *args)
+
+    @pass_context
+    def _set_i18n_domain(self, context: Context, domain: t.Any) -> str:
+        context.set_i18n_domain(domain)
+        return ""
+
+    @pass_context
+    def _dispatch_gettext(
+        self, context: Context, string: str, domain: t.Any = None
+    ) -> str:
+        if domain is None:
+            domain = context.get_i18n_domain()
+
+        return self._translate(context, "gettext", (string,), domain)
+
+    @pass_context
+    def _dispatch_ngettext(
+        self,
+        context: Context,
+        singular: str,
+        plural: str,
+        num: int,
+        domain: t.Any = None,
+    ) -> str:
+        if domain is None:
+            domain = context.get_i18n_domain()
+
+        return self._translate(
+            context,
+            "ngettext",
+            (singular, plural, num),
+            domain,
+        )
+
+    @pass_context
+    def _dispatch_pgettext(
+        self, context: Context, msgctxt: str, string: str, domain: t.Any = None
+    ) -> str:
+        if domain is None:
+            domain = context.get_i18n_domain()
+
+        return self._translate(
+            context,
+            "pgettext",
+            (msgctxt, string),
+            domain,
+        )
+
+    @pass_context
+    def _dispatch_npgettext(
+        self,
+        context: Context,
+        msgctxt: str,
+        singular: str,
+        plural: str,
+        num: int,
+        domain: t.Any = None,
+    ) -> str:
+        if domain is None:
+            domain = context.get_i18n_domain()
+
+        return self._translate(
+            context,
+            "npgettext",
+            (msgctxt, singular, plural, num),
+            domain,
+        )
+
+    @staticmethod
+    def _format_dgettext(context: Context, rv: str, variables: dict[str, t.Any]) -> str:
+        if variables or context.environment.newstyle_gettext:  # type: ignore
+            if context.eval_ctx.autoescape:
+                rv = Markup(rv)
+
+            return rv % variables  # type: ignore
+
+        return rv
+
+    @pass_context
+    def _dgettext(
+        self, context: Context, domain: str, string: str, **variables: t.Any
+    ) -> str:
+        rv = self._translate(context, "gettext", (string,), domain)
+        return self._format_dgettext(context, rv, variables)
+
+    @pass_context
+    def _dngettext(
+        self,
+        context: Context,
+        domain: str,
+        singular: str,
+        plural: str,
+        num: int,
+        **variables: t.Any,
+    ) -> str:
+        variables.setdefault("num", num)
+        rv = self._translate(context, "ngettext", (singular, plural, num), domain)
+        return self._format_dgettext(context, rv, variables)
+
+    @pass_context
+    def _dpgettext(
+        self,
+        context: Context,
+        domain: str,
+        msgctxt: str,
+        string: str,
+        **variables: t.Any,
+    ) -> str:
+        variables.setdefault("context", msgctxt)
+        rv = self._translate(context, "pgettext", (msgctxt, string), domain)
+        return self._format_dgettext(context, rv, variables)
+
+    @pass_context
+    def _dnpgettext(
+        self,
+        context: Context,
+        domain: str,
+        msgctxt: str,
+        singular: str,
+        plural: str,
+        num: int,
+        **variables: t.Any,
+    ) -> str:
+        variables.setdefault("context", msgctxt)
+        variables.setdefault("num", num)
+        rv = self._translate(
+            context, "npgettext", (msgctxt, singular, plural, num), domain
+        )
+        return self._format_dgettext(context, rv, variables)
+
+    def _uninstall(self, translations: t.Any = None) -> None:
+        for key in (
+            "gettext",
+            "ngettext",
+            "pgettext",
+            "npgettext",
+            "dgettext",
+            "dngettext",
+            "dpgettext",
+            "dnpgettext",
+            "set_i18n_domain",
+            "set_translation_domain",
+            "switch_translation_domain",
+            "use_translation_domain",
+        ):
             self.environment.globals.pop(key, None)
+
+        self.environment.i18n_domains.clear()  # type: ignore[attr-defined]
 
     def _extract(
         self,
@@ -334,13 +677,32 @@ class InternationalizationExtension(Extension):
 
     def parse(self, parser: "Parser") -> nodes.Node | list[nodes.Node]:
         """Parse a translatable tag."""
-        lineno = next(parser.stream).lineno
+        tag = next(parser.stream)
+
+        if tag.value != "trans":
+            return self._parse_domain(parser, tag)
+
+        lineno = tag.lineno
 
         context = None
         context_token = parser.stream.next_if("string")
 
         if context_token is not None:
             context = context_token.value
+
+        domain_expr: nodes.Expr | None = None
+
+        if context_token is not None and parser.stream.current.type == "string":
+            domain_expr = nodes.Const(next(parser.stream).value)
+
+        seen_item = False
+
+        if context_token is not None and parser.stream.current.type == "comma":
+            next(parser.stream)
+            seen_item = True
+
+            if parser.stream.current.type == "string":
+                domain_expr = nodes.Const(next(parser.stream).value)
 
         # find all the variables referenced.  Additionally a variable can be
         # defined in the body of the trans block too, but this is checked at
@@ -351,14 +713,34 @@ class InternationalizationExtension(Extension):
         variables: dict[str, nodes.Expr] = {}
         trimmed = None
         while parser.stream.current.type != "block_end":
-            if variables:
-                parser.stream.expect("comma")
+            if seen_item:
+                parser.stream.skip_if("comma")
 
             # skip colon for python compatibility
             if parser.stream.skip_if("colon"):
                 break
 
             token = parser.stream.expect("name")
+
+            if token.value == "domain":
+                if domain_expr is not None:
+                    parser.fail(
+                        "translation domain defined twice.",
+                        token.lineno,
+                        exc=TemplateAssertionError,
+                    )
+
+                if parser.stream.current.type == "assign":
+                    next(parser.stream)
+                    domain_expr = parser.parse_expression()
+                elif parser.stream.current.type == "string":
+                    domain_expr = nodes.Const(next(parser.stream).value)
+                else:
+                    domain_expr = nodes.Name("domain", "load")
+
+                seen_item = True
+                continue
+
             if token.value in variables:
                 parser.fail(
                     f"translatable variable {token.value!r} defined twice.",
@@ -372,9 +754,12 @@ class InternationalizationExtension(Extension):
                 variables[token.value] = var = parser.parse_expression()
             elif trimmed is None and token.value in ("trimmed", "notrimmed"):
                 trimmed = token.value == "trimmed"
+                seen_item = True
                 continue
             else:
                 variables[token.value] = var = nodes.Name(token.value, "load")
+
+            seen_item = True
 
             if plural_expr is None:
                 if isinstance(var, nodes.Call):
@@ -447,12 +832,31 @@ class InternationalizationExtension(Extension):
             plural_expr,
             bool(referenced),
             num_called_num and have_plural,
+            domain_expr,
         )
         node.set_lineno(lineno)
         if plural_expr_assignment is not None:
             return [plural_expr_assignment, node]
         else:
             return node
+
+    def _parse_domain(self, parser: "Parser", tag: "Token") -> nodes.DomainScope:
+        domain = parser.parse_expression()
+        body = list(
+            parser.parse_statements(
+                (
+                    "name:endtrans_domain",
+                    "name:endtranslation_domain",
+                    "name:endi18n_domain",
+                    "name:endtranslate_domain",
+                    "name:enddomain",
+                ),
+                drop_needle=True,
+            )
+        )
+        node = nodes.DomainScope(domain, body)
+        node.set_lineno(tag.lineno)
+        return node
 
     def _trim_whitespace(self, string: str, _ws_re: t.Pattern[str] = _ws_re) -> str:
         return _ws_re.sub(" ", string.strip())
@@ -513,6 +917,7 @@ class InternationalizationExtension(Extension):
         plural_expr: nodes.Expr | None,
         vars_referenced: bool,
         num_called_num: bool,
+        domain: nodes.Expr | None = None,
     ) -> nodes.Output:
         """Generates a useful node from the data provided."""
         newstyle = self.environment.newstyle_gettext  # type: ignore
@@ -535,6 +940,10 @@ class InternationalizationExtension(Extension):
         if plural_expr is not None:
             func_name = f"n{func_name}"
             func_args.extend((nodes.Const(plural), plural_expr))
+
+        if domain is not None:
+            func_name = f"d{func_name}"
+            func_args.insert(0, domain)
 
         node = nodes.Call(nodes.Name(func_name, "load"), func_args, [], None, None)
 

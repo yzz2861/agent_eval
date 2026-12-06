@@ -13,6 +13,10 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add translation domains to the i18n extension. Multiple message catalogs
+    can be installed, and a template can select one with ``domain`` on a
+    ``trans`` block or a ``trans_domain`` block. Domains are preserved through
+    macros, blocks, ``super()``, includes, and async rendering.
 
 
 Version 3.1.6
