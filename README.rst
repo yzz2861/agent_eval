@@ -41,6 +41,16 @@ It can also be used in the traditional, procedural manner:
     await cursor.close()
     await db.close()
 
+Long-running reads can use a cooperative query handle to yield control after
+each declared number of rows while continuing to use the same SQLite cursor:
+
+.. code-block:: python
+
+    async with db.query("SELECT * FROM some_table", step_size=100) as query:
+        async for batch in query.batches():
+            for row in batch:
+                ...
+
 aiosqlite also replicates most of the advanced features of ``sqlite3``:
 
 .. code-block:: python

@@ -5,6 +5,8 @@ import sqlite3
 from collections.abc import AsyncIterator, Iterable
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
+from .query import QueryHandle
+
 if TYPE_CHECKING:
     from .core import Connection
 
@@ -70,6 +72,12 @@ class Cursor:
     async def close(self) -> None:
         """Close the cursor."""
         await self._execute(self._cursor.close)
+
+    def query(self, step_size: Optional[int] = None) -> QueryHandle:
+        """Wrap this cursor in a cooperative, batch-based query handle."""
+        if step_size is None:
+            step_size = self.iter_chunk_size
+        return QueryHandle(self._conn, self._cursor, step_size, owns_cursor=False)
 
     @property
     def rowcount(self) -> int:

@@ -18,6 +18,9 @@ Cursors
 .. autoclass:: aiosqlite.cursor.Cursor
     :special-members: __aiter__, __anext__, __aenter__, __aexit__
 
+.. autoclass:: aiosqlite.query.QueryHandle
+    :special-members: __aiter__, __aenter__, __aexit__
+
 Errors
 ------
 

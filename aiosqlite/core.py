@@ -8,7 +8,7 @@ Core implementation of aiosqlite proxies
 import asyncio
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Generator, Iterable
+from collections.abc import AsyncIterator, Generator, Iterable, Set
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
@@ -18,8 +18,9 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .query import QueryHandle
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = ["connect", "Connection", "Cursor", "QueryHandle"]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -87,6 +88,7 @@ class Connection:
         self._connector = connector
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
+        self._query_handles: Set[QueryHandle] = set()
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
 
         if loop is not None:
@@ -121,12 +123,15 @@ class Connection:
             if self._connection is not None:
                 self._connection.close()
                 self._connection = None
+                self._running = False
             return _STOP_RUNNING_SENTINEL
 
         try:
-            future = asyncio.get_event_loop().create_future()
-        except Exception:
+            asyncio.get_running_loop()
+        except RuntimeError:
             future = None
+        else:
+            future = asyncio.get_event_loop().create_future()
 
         self._tx.put_nowait((future, close_and_stop))
         return future
@@ -147,17 +152,34 @@ class Connection:
         cursor = self._conn.execute(sql, parameters)
         return cursor.fetchall()
 
-    async def _execute(self, fn, *args, **kwargs):
-        """Queue a function with the given arguments for execution."""
+    def _register_query_handle(self, handle: QueryHandle) -> None:
+        self._query_handles.add(handle)
+
+    def _unregister_query_handle(self, handle: QueryHandle) -> None:
+        self._query_handles.discard(handle)
+
+    def _signal_query_handles(self, exception: BaseException) -> None:
+        for handle in tuple(self._query_handles):
+            handle.signal(exception)
+
+    def _interrupt(self) -> None:
+        if self._connection is not None:
+            self._connection.interrupt()
+
+    def _submit(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> asyncio.Future:
         if not self._running or not self._connection:
             raise ValueError("Connection closed")
 
         function = partial(fn, *args, **kwargs)
         future = asyncio.get_event_loop().create_future()
-
         self._tx.put_nowait((future, function))
+        return future
 
-        return await future
+    async def _execute(self, fn, *args, **kwargs):
+        """Queue a function with the given arguments for execution."""
+        return await self._submit(fn, *args, **kwargs)
 
     async def _connect(self) -> "Connection":
         """Connect to the actual sqlite database."""
@@ -202,12 +224,16 @@ class Connection:
         if self._connection is None:
             return
 
+        self._signal_query_handles(ValueError("Connection closed"))
+        self._interrupt()
+
         try:
             await self._execute(self._conn.close)
         except Exception:
             LOG.info("exception occurred while closing connection")
             raise
         finally:
+            self._running = False
             self._connection = None
             future = self.stop()
             if future:
@@ -257,7 +283,25 @@ class Connection:
 
     async def interrupt(self) -> None:
         """Interrupt pending queries."""
-        return self._conn.interrupt()
+        self._signal_query_handles(sqlite3.OperationalError("interrupted"))
+        self._interrupt()
+
+    @contextmanager
+    async def query(
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        step_size: Optional[int] = None,
+    ) -> QueryHandle:
+        """Execute a query and return a cooperative, batch-based query handle."""
+        if parameters is None:
+            parameters = []
+        if step_size is None:
+            step_size = self._iter_chunk_size
+
+        cursor = await self._execute(self._conn.execute, sql, parameters)
+        return QueryHandle(self, cursor, step_size)
 
     async def create_function(
         self, name: str, num_params: int, func: Callable, deterministic: bool = False

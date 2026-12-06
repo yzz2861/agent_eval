@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
+from threading import Event
 from threading import Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
@@ -125,6 +126,200 @@ class SmokeTest(IsolatedAsyncioTestCase):
                 rows.append(row)
 
         assert len(rows) == 10
+
+    async def test_query_handle_batches(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute(
+                "create table query_handle (id integer primary key, value integer)"
+            )
+            await db.executemany(
+                "insert into query_handle (value) values (?)",
+                [(i,) for i in range(6)],
+            )
+            await db.commit()
+
+            async with db.query(
+                "select id, value from query_handle order by id", step_size=2
+            ) as query:
+                batches = []
+                async for batch in query.batches():
+                    batches.append(list(batch))
+
+        self.assertEqual(
+            batches,
+            [
+                [(1, 0), (2, 1)],
+                [(3, 2), (4, 3)],
+                [(5, 4), (6, 5)],
+            ],
+        )
+
+    async def test_query_handle_rejects_invalid_step_size(self):
+        async with aiosqlite.connect(":memory:") as db:
+            cursor = await db.execute("select 1")
+            with self.assertRaisesRegex(
+                ValueError, "step_size must be greater than zero"
+            ):
+                cursor.query(0)
+
+    async def test_query_handle_yields_at_step_boundary(self):
+        scheduled = []
+
+        async def other_coroutine():
+            scheduled.append(True)
+
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("create table cooperative (id integer)")
+            await db.executemany(
+                "insert into cooperative values (?)", [(i,) for i in range(5)]
+            )
+
+            async with db.query("select id from cooperative", step_size=2) as query:
+                first = await query.fetch_batch()
+                self.assertEqual(len(first), 2)
+                task = asyncio.ensure_future(other_coroutine())
+                second = await query.fetch_batch()
+                await task
+
+        self.assertEqual(len(second), 2)
+        self.assertEqual(scheduled, [True])
+
+    async def test_query_handle_drop_table_boundaries(self):
+        for step_size in (2, 3):
+            with self.subTest(step_size=step_size):
+                async with aiosqlite.connect(":memory:") as db:
+                    await db.execute("create table boundary (id integer)")
+                    await db.executemany(
+                        "insert into boundary values (?)",
+                        [(i,) for i in range(6)],
+                    )
+                    await db.commit()
+
+                    async with db.query(
+                        "select id from boundary order by id", step_size=step_size
+                    ) as query:
+                        first = await query.fetch_batch()
+                        self.assertEqual(len(first), step_size)
+
+                        drop = asyncio.ensure_future(db.execute("drop table boundary"))
+                        second = await query.fetch_batch()
+                        if step_size == 2:
+                            with self.assertRaisesRegex(
+                                OperationalError, "database table is locked"
+                            ):
+                                await drop
+                            remaining = [
+                                row async for batch in query.batches() for row in batch
+                            ]
+                            self.assertEqual(len(remaining), 2)
+                        else:
+                            await drop
+                            self.assertEqual(len(second), step_size)
+
+                    if step_size == 2:
+                        await db.execute("drop table boundary")
+                    with self.assertRaisesRegex(
+                        OperationalError, "no such table: boundary"
+                    ):
+                        await db.execute("select * from boundary")
+
+    async def test_query_handle_uses_same_cursor_in_transaction(self):
+        seen = []
+
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("begin")
+            await db.execute("create table transaction_cursor (id integer)")
+            await db.executemany(
+                "insert into transaction_cursor values (?)",
+                [(i,) for i in range(5)],
+            )
+
+            async with db.query(
+                "select id from transaction_cursor order by id", step_size=2
+            ) as query:
+                cursor_id = id(query.cursor)
+                async for batch in query.batches():
+                    self.assertEqual(id(query.cursor), cursor_id)
+                    seen.extend(batch)
+
+            self.assertTrue(db.in_transaction)
+            await db.commit()
+
+        self.assertEqual(seen, [(0,), (1,), (2,), (3,), (4,)])
+
+    async def test_cursor_query_keeps_cursor_ownership(self):
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("create table cursor_query (id integer)")
+            await db.execute("insert into cursor_query values (1)")
+
+            async with db.execute("select id from cursor_query") as cursor:
+                query = cursor.query(step_size=1)
+                async with query:
+                    self.assertEqual(await query.fetch_batch(), [(1,)])
+                self.assertEqual(await cursor.fetchall(), [])
+
+    async def test_query_handle_interrupt_wakes_consumer(self):
+        entered = Event()
+        release = Event()
+
+        def block():
+            entered.set()
+            release.wait(1)
+            return 1
+
+        db = await aiosqlite.connect(":memory:")
+        await db.create_function("block", 0, block)
+        query_cm = db.query("select block()", step_size=1)
+        query = await query_cm.__aenter__()
+        fetch = asyncio.ensure_future(query.fetch_batch())
+
+        self.assertTrue(entered.wait(1))
+        await db.interrupt()
+        release.set()
+
+        with self.assertRaises(OperationalError):
+            await fetch
+
+        await query_cm.__aexit__(None, None, None)
+        await db.close()
+
+    async def test_query_handle_interrupt_before_next_batch(self):
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("create table delayed_interrupt (id integer)")
+            await db.executemany(
+                "insert into delayed_interrupt values (?)", [(i,) for i in range(4)]
+            )
+
+            async with db.query(
+                "select id from delayed_interrupt", step_size=2
+            ) as query:
+                self.assertEqual(len(await query.fetch_batch()), 2)
+                await db.interrupt()
+                with self.assertRaises(OperationalError):
+                    await query.fetch_batch()
+
+    async def test_query_handle_close_wakes_consumer(self):
+        entered = Event()
+        release = Event()
+
+        def block():
+            entered.set()
+            release.wait(1)
+            return 1
+
+        db = await aiosqlite.connect(":memory:")
+        await db.create_function("block", 0, block)
+        query_cm = db.query("select block()", step_size=1)
+        query = await query_cm.__aenter__()
+        fetch = asyncio.ensure_future(query.fetch_batch())
+
+        self.assertTrue(entered.wait(1))
+        release.set()
+        close = asyncio.ensure_future(db.close())
+
+        with self.assertRaisesRegex(ValueError, "Connection closed"):
+            await fetch
+        await close
 
     async def test_multi_loop_usage(self):
         results = {}
