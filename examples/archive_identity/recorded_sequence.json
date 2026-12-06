@@ -1,0 +1,2126 @@
+{
+  "format": "ijson.deferred_identity.sequence/v1",
+  "stats": {
+    "events_processed": 172,
+    "target_objects": 2,
+    "bound": 2,
+    "missing": 0,
+    "budget_rejections": 0,
+    "position_violations": 0,
+    "active_slots": 0,
+    "budget": 64,
+    "identity_key": "archive_no"
+  },
+  "objects": [
+    {
+      "object_seq": 1,
+      "prefix": "item",
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001",
+      "status": "bound",
+      "position": {
+        "prefix": "item",
+        "path": [
+          "item"
+        ],
+        "key": "archive_no",
+        "member_index": 7,
+        "event_index": 83,
+        "value_event_index": 84,
+        "member_count": 8,
+        "is_last_member": true,
+        "verified": true
+      },
+      "degraded": false,
+      "observed_identity": null
+    },
+    {
+      "object_seq": 2,
+      "prefix": "item",
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002",
+      "status": "bound",
+      "position": {
+        "prefix": "item",
+        "path": [
+          "item"
+        ],
+        "key": "archive_no",
+        "member_index": 7,
+        "event_index": 168,
+        "value_event_index": 169,
+        "member_count": 8,
+        "is_last_member": true,
+        "verified": true
+      },
+      "degraded": false,
+      "observed_identity": null
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "prefix": "",
+      "event": "start_array",
+      "value": null,
+      "object_seq": null,
+      "ref": null,
+      "identity": null
+    },
+    {
+      "seq": 2,
+      "prefix": "item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 3,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "transfer_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 4,
+      "prefix": "item.transfer_no",
+      "event": "string",
+      "value": "TR-DA-20261207-0001",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 5,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "source_system",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 6,
+      "prefix": "item.source_system",
+      "event": "string",
+      "value": "档案传输平台",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 7,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "department",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 8,
+      "prefix": "item.department",
+      "event": "string",
+      "value": "综合档案处",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 9,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "submitted_at",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 10,
+      "prefix": "item.submitted_at",
+      "event": "string",
+      "value": "2026-12-01T09:30:00+08:00",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 11,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "payload",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 12,
+      "prefix": "item.payload",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 13,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "volume",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 14,
+      "prefix": "item.payload.volume",
+      "event": "number",
+      "value": 128,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 15,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "page_count",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 16,
+      "prefix": "item.payload.page_count",
+      "event": "number",
+      "value": 128,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 17,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "size_bytes",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 18,
+      "prefix": "item.payload.size_bytes",
+      "event": "number",
+      "value": 184320,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 19,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "sha256",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 20,
+      "prefix": "item.payload.sha256",
+      "event": "string",
+      "value": "9f2c7a41b8d34e6f0c1a5b9d2e7f4081a6c3d5e7f902b4d6a8c1e3f5790bd214",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 21,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "pages",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 22,
+      "prefix": "item.payload.pages",
+      "event": "start_array",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 23,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 24,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 25,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 1,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 26,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 27,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "卷宗封面",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 28,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 29,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "封面载明全宗号、年度、保管期限与卷内件数，扫描分辨率 300dpi，字迹清晰可辨。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 30,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 31,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 32,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 33,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 2,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 34,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 35,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "归档审批单",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 36,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 37,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "审批单含经办人、复核人与档案接收人签字，日期为 2026 年 11 月 28 日。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 38,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 39,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 40,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 41,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 3,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 42,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 43,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "合同正文第一页",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 44,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 45,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "合同编号 HT-2026-1107，甲方为市档案馆，乙方为恒信数字化服务有限公司。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 46,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 47,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 48,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 49,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 4,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 50,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 51,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "验收记录",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 52,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 53,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "数字化成果逐页验收，缺页、黑边、歪斜均已返工，最终合格率 100%。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 54,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 55,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 56,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 57,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 5,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 58,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 59,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "移交清册",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 60,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 61,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "清册列出本卷全部 128 页与附件清单，双方加盖移交专用章后生效。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 62,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 63,
+      "prefix": "item.payload.pages",
+      "event": "end_array",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 64,
+      "prefix": "item.payload",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 65,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "manifest",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 66,
+      "prefix": "item.manifest",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 67,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "format",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 68,
+      "prefix": "item.manifest.format",
+      "event": "string",
+      "value": "application/pdf",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 69,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "encoder",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 70,
+      "prefix": "item.manifest.encoder",
+      "event": "string",
+      "value": "scan-desk-3000",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 71,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "dpi",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 72,
+      "prefix": "item.manifest.dpi",
+      "event": "number",
+      "value": 300,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 73,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "tags",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 74,
+      "prefix": "item.manifest.tags",
+      "event": "start_array",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 75,
+      "prefix": "item.manifest.tags.item",
+      "event": "string",
+      "value": "合同",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 76,
+      "prefix": "item.manifest.tags.item",
+      "event": "string",
+      "value": "验收",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 77,
+      "prefix": "item.manifest.tags.item",
+      "event": "string",
+      "value": "2026",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 78,
+      "prefix": "item.manifest.tags",
+      "event": "end_array",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 79,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "retention_years",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 80,
+      "prefix": "item.manifest.retention_years",
+      "event": "number",
+      "value": 30,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 81,
+      "prefix": "item.manifest",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 82,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "summary",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 83,
+      "prefix": "item.summary",
+      "event": "string",
+      "value": "本批档案为 2026 年度数字化移交卷宗，包含合同、审批与验收材料；正文与扫描页体积较大，业务编号按传输约定统一写在对象最后一个字段，供读取工具在流转末尾核验其结构位置。填充段落一：档案传输过程中，前段事件只携带传输单号与大对象正文，必须保留与来源对象的关联线索；当末尾的业务编号到场后，先前流过的全部事件仍需能够回溯到同一对象。填充段落二：两个同形对象采用完全一致的字段顺序与嵌套结构，仅取值不同，用以验证延后附着不会在同形对象之间发生串号。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 84,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "archive_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 85,
+      "prefix": "item.archive_no",
+      "event": "string",
+      "value": "DA-2026-0001",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 86,
+      "prefix": "item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-2026-0001"
+    },
+    {
+      "seq": 87,
+      "prefix": "item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 88,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "transfer_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 89,
+      "prefix": "item.transfer_no",
+      "event": "string",
+      "value": "TR-DA-20261207-0002",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 90,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "source_system",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 91,
+      "prefix": "item.source_system",
+      "event": "string",
+      "value": "档案传输平台",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 92,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "department",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 93,
+      "prefix": "item.department",
+      "event": "string",
+      "value": "综合档案处",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 94,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "submitted_at",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 95,
+      "prefix": "item.submitted_at",
+      "event": "string",
+      "value": "2026-12-02T14:05:00+08:00",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 96,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "payload",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 97,
+      "prefix": "item.payload",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 98,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "volume",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 99,
+      "prefix": "item.payload.volume",
+      "event": "number",
+      "value": 96,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 100,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "page_count",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 101,
+      "prefix": "item.payload.page_count",
+      "event": "number",
+      "value": 96,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 102,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "size_bytes",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 103,
+      "prefix": "item.payload.size_bytes",
+      "event": "number",
+      "value": 152064,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 104,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "sha256",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 105,
+      "prefix": "item.payload.sha256",
+      "event": "string",
+      "value": "3b8e1d9c0a6f427e5b8d1a3f6c0e9247d5a8b1c3e6f0492ad7c5e8b13f609a4d",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 106,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "pages",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 107,
+      "prefix": "item.payload.pages",
+      "event": "start_array",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 108,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 109,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 110,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 1,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 111,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 112,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "卷宗封面",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 113,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 114,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "封面载明全宗号、年度、保管期限与卷内件数，扫描分辨率 300dpi，字迹清晰可辨。",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 115,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 116,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 117,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 118,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 2,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 119,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 120,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "归档审批单",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 121,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 122,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "审批单含经办人、复核人与档案接收人签字，日期为 2026 年 11 月 30 日。",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 123,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 124,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 125,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 126,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 3,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 127,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 128,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "合同正文第一页",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 129,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 130,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "合同编号 HT-2026-1112，甲方为市档案馆，乙方为蓝盾影像技术有限公司。",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 131,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 132,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 133,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 134,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 4,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 135,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 136,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "验收记录",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 137,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 138,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "数字化成果逐页验收，缺页、黑边、歪斜均已返工，最终合格率 100%。",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 139,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 140,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 141,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 142,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 5,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 143,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 144,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "移交清册",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 145,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 146,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "清册列出本卷全部 96 页与附件清单，双方加盖移交专用章后生效。",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 147,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 148,
+      "prefix": "item.payload.pages",
+      "event": "end_array",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 149,
+      "prefix": "item.payload",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 150,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "manifest",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 151,
+      "prefix": "item.manifest",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 152,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "format",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 153,
+      "prefix": "item.manifest.format",
+      "event": "string",
+      "value": "application/pdf",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 154,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "encoder",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 155,
+      "prefix": "item.manifest.encoder",
+      "event": "string",
+      "value": "scan-desk-3000",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 156,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "dpi",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 157,
+      "prefix": "item.manifest.dpi",
+      "event": "number",
+      "value": 300,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 158,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "tags",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 159,
+      "prefix": "item.manifest.tags",
+      "event": "start_array",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 160,
+      "prefix": "item.manifest.tags.item",
+      "event": "string",
+      "value": "合同",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 161,
+      "prefix": "item.manifest.tags.item",
+      "event": "string",
+      "value": "验收",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 162,
+      "prefix": "item.manifest.tags.item",
+      "event": "string",
+      "value": "2026",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 163,
+      "prefix": "item.manifest.tags",
+      "event": "end_array",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 164,
+      "prefix": "item.manifest",
+      "event": "map_key",
+      "value": "retention_years",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 165,
+      "prefix": "item.manifest.retention_years",
+      "event": "number",
+      "value": 30,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 166,
+      "prefix": "item.manifest",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 167,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "summary",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 168,
+      "prefix": "item.summary",
+      "event": "string",
+      "value": "本批档案为 2026 年度数字化移交卷宗，包含合同、审批与验收材料；正文与扫描页体积较大，业务编号按传输约定统一写在对象最后一个字段，供读取工具在流转末尾核验其结构位置。填充段落一：档案传输过程中，前段事件只携带传输单号与大对象正文，必须保留与来源对象的关联线索；当末尾的业务编号到场后，先前流过的全部事件仍需能够回溯到同一对象。填充段落二：两个同形对象采用完全一致的字段顺序与嵌套结构，仅取值不同，用以验证延后附着不会在同形对象之间发生串号。",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 169,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "archive_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 170,
+      "prefix": "item.archive_no",
+      "event": "string",
+      "value": "DA-2026-0002",
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 171,
+      "prefix": "item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 2
+      },
+      "identity": "DA-2026-0002"
+    },
+    {
+      "seq": 172,
+      "prefix": "",
+      "event": "end_array",
+      "value": null,
+      "object_seq": null,
+      "ref": null,
+      "identity": null
+    }
+  ]
+}

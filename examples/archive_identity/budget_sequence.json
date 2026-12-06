@@ -1,0 +1,1565 @@
+{
+  "format": "ijson.deferred_identity.sequence/v1",
+  "stats": {
+    "events_processed": 105,
+    "target_objects": 3,
+    "bound": 2,
+    "missing": 1,
+    "budget_rejections": 1,
+    "position_violations": 0,
+    "active_slots": 0,
+    "budget": 1,
+    "identity_key": "archive_no"
+  },
+  "objects": [
+    {
+      "object_seq": 1,
+      "prefix": "item",
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1",
+      "status": "bound",
+      "position": {
+        "prefix": "item",
+        "path": [
+          "item"
+        ],
+        "key": "archive_no",
+        "member_index": 4,
+        "event_index": 69,
+        "value_event_index": 70,
+        "member_count": 5,
+        "is_last_member": true,
+        "verified": true
+      },
+      "degraded": false,
+      "observed_identity": null
+    },
+    {
+      "object_seq": 2,
+      "prefix": "item.child",
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "status": "budget_exceeded",
+      "position": {
+        "prefix": "item.child",
+        "path": [
+          "item",
+          "child"
+        ],
+        "key": "archive_no",
+        "member_index": 2,
+        "event_index": 66,
+        "value_event_index": 67,
+        "member_count": 3,
+        "is_last_member": true,
+        "verified": true
+      },
+      "degraded": true,
+      "observed_identity": "DA-CHILD-1"
+    },
+    {
+      "object_seq": 3,
+      "prefix": "item",
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2",
+      "status": "bound",
+      "position": {
+        "prefix": "item",
+        "path": [
+          "item"
+        ],
+        "key": "archive_no",
+        "member_index": 3,
+        "event_index": 101,
+        "value_event_index": 102,
+        "member_count": 4,
+        "is_last_member": true,
+        "verified": true
+      },
+      "degraded": false,
+      "observed_identity": null
+    }
+  ],
+  "events": [
+    {
+      "seq": 1,
+      "prefix": "",
+      "event": "start_array",
+      "value": null,
+      "object_seq": null,
+      "ref": null,
+      "identity": null
+    },
+    {
+      "seq": 2,
+      "prefix": "item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 3,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "transfer_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 4,
+      "prefix": "item.transfer_no",
+      "event": "string",
+      "value": "TR-BUDGET-1",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 5,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "department",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 6,
+      "prefix": "item.department",
+      "event": "string",
+      "value": "档案传输平台",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 7,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "payload",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 8,
+      "prefix": "item.payload",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 9,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "page_count",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 10,
+      "prefix": "item.payload.page_count",
+      "event": "number",
+      "value": 3,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 11,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "pages",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 12,
+      "prefix": "item.payload.pages",
+      "event": "start_array",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 13,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 14,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 15,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 1,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 16,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 17,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "父卷宗封面",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 18,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 19,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "父对象正文填充：外层档案对象在子对象尚未闭合时仍处于关联槽位占用状态。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 20,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 21,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 22,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 23,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 2,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 24,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 25,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "父卷审批",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 26,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 27,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "用于制造两个目标对象同时打开的预算压力。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 28,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 29,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 30,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 31,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 3,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 32,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 33,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "父卷清册",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 34,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 35,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "子对象的迟到编号到场时，预算已无空闲槽位。",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 36,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 37,
+      "prefix": "item.payload.pages",
+      "event": "end_array",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 38,
+      "prefix": "item.payload",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 39,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "child",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 40,
+      "prefix": "item.child",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 41,
+      "prefix": "item.child",
+      "event": "map_key",
+      "value": "transfer_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 42,
+      "prefix": "item.child.transfer_no",
+      "event": "string",
+      "value": "TR-BUDGET-CHILD-1",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 43,
+      "prefix": "item.child",
+      "event": "map_key",
+      "value": "payload",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 44,
+      "prefix": "item.child.payload",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 45,
+      "prefix": "item.child.payload",
+      "event": "map_key",
+      "value": "page_count",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 46,
+      "prefix": "item.child.payload.page_count",
+      "event": "number",
+      "value": 2,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 47,
+      "prefix": "item.child.payload",
+      "event": "map_key",
+      "value": "pages",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 48,
+      "prefix": "item.child.payload.pages",
+      "event": "start_array",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 49,
+      "prefix": "item.child.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 50,
+      "prefix": "item.child.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 51,
+      "prefix": "item.child.payload.pages.item.page_no",
+      "event": "number",
+      "value": 1,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 52,
+      "prefix": "item.child.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 53,
+      "prefix": "item.child.payload.pages.item.title",
+      "event": "string",
+      "value": "子卷宗封面",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 54,
+      "prefix": "item.child.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 55,
+      "prefix": "item.child.payload.pages.item.note",
+      "event": "string",
+      "value": "嵌套子对象与父对象同属一次传输，但关联预算只有 1 个槽位。",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 56,
+      "prefix": "item.child.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 57,
+      "prefix": "item.child.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 58,
+      "prefix": "item.child.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 59,
+      "prefix": "item.child.payload.pages.item.page_no",
+      "event": "number",
+      "value": 2,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 60,
+      "prefix": "item.child.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 61,
+      "prefix": "item.child.payload.pages.item.title",
+      "event": "string",
+      "value": "子卷附件",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 62,
+      "prefix": "item.child.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 63,
+      "prefix": "item.child.payload.pages.item.note",
+      "event": "string",
+      "value": "其业务编号同样压在末尾。",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 64,
+      "prefix": "item.child.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 65,
+      "prefix": "item.child.payload.pages",
+      "event": "end_array",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 66,
+      "prefix": "item.child.payload",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 67,
+      "prefix": "item.child",
+      "event": "map_key",
+      "value": "archive_no",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 68,
+      "prefix": "item.child.archive_no",
+      "event": "string",
+      "value": "DA-CHILD-1",
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 69,
+      "prefix": "item.child",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 2,
+      "ref": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      },
+      "identity": {
+        "type": "identity_missing",
+        "reason": "budget_exceeded",
+        "object_seq": 2,
+        "budget": 1
+      }
+    },
+    {
+      "seq": 70,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "archive_no",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 71,
+      "prefix": "item.archive_no",
+      "event": "string",
+      "value": "DA-PARENT-1",
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 72,
+      "prefix": "item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 1,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 1
+      },
+      "identity": "DA-PARENT-1"
+    },
+    {
+      "seq": 73,
+      "prefix": "item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 74,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "transfer_no",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 75,
+      "prefix": "item.transfer_no",
+      "event": "string",
+      "value": "TR-BUDGET-2",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 76,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "department",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 77,
+      "prefix": "item.department",
+      "event": "string",
+      "value": "档案传输平台",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 78,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "payload",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 79,
+      "prefix": "item.payload",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 80,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "page_count",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 81,
+      "prefix": "item.payload.page_count",
+      "event": "number",
+      "value": 2,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 82,
+      "prefix": "item.payload",
+      "event": "map_key",
+      "value": "pages",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 83,
+      "prefix": "item.payload.pages",
+      "event": "start_array",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 84,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 85,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 86,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 1,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 87,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 88,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "第二个父卷宗封面",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 89,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 90,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "前一父对象闭合后槽位释放，预算恢复，本对象应正常附着。",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 91,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 92,
+      "prefix": "item.payload.pages.item",
+      "event": "start_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 93,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "page_no",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 94,
+      "prefix": "item.payload.pages.item.page_no",
+      "event": "number",
+      "value": 2,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 95,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "title",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 96,
+      "prefix": "item.payload.pages.item.title",
+      "event": "string",
+      "value": "第二卷清册",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 97,
+      "prefix": "item.payload.pages.item",
+      "event": "map_key",
+      "value": "note",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 98,
+      "prefix": "item.payload.pages.item.note",
+      "event": "string",
+      "value": "验证预算压力过后的顺序恢复。",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 99,
+      "prefix": "item.payload.pages.item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 100,
+      "prefix": "item.payload.pages",
+      "event": "end_array",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 101,
+      "prefix": "item.payload",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 102,
+      "prefix": "item",
+      "event": "map_key",
+      "value": "archive_no",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 103,
+      "prefix": "item.archive_no",
+      "event": "string",
+      "value": "DA-PARENT-2",
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 104,
+      "prefix": "item",
+      "event": "end_map",
+      "value": null,
+      "object_seq": 3,
+      "ref": {
+        "type": "correlation_ref",
+        "object_seq": 3
+      },
+      "identity": "DA-PARENT-2"
+    },
+    {
+      "seq": 105,
+      "prefix": "",
+      "event": "end_array",
+      "value": null,
+      "object_seq": null,
+      "ref": null,
+      "identity": null
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+[
+  {
+    "transfer_no": "TR-BUDGET-1",
+    "department": "档案传输平台",
+    "payload": {
+      "page_count": 3,
+      "pages": [
+        {"page_no": 1, "title": "父卷宗封面", "note": "父对象正文填充：外层档案对象在子对象尚未闭合时仍处于关联槽位占用状态。"},
+        {"page_no": 2, "title": "父卷审批", "note": "用于制造两个目标对象同时打开的预算压力。"},
+        {"page_no": 3, "title": "父卷清册", "note": "子对象的迟到编号到场时，预算已无空闲槽位。"}
+      ]
+    },
+    "child": {
+      "transfer_no": "TR-BUDGET-CHILD-1",
+      "payload": {
+        "page_count": 2,
+        "pages": [
+          {"page_no": 1, "title": "子卷宗封面", "note": "嵌套子对象与父对象同属一次传输，但关联预算只有 1 个槽位。"},
+          {"page_no": 2, "title": "子卷附件", "note": "其业务编号同样压在末尾。"}
+        ]
+      },
+      "archive_no": "DA-CHILD-1"
+    },
+    "archive_no": "DA-PARENT-1"
+  },
+  {
+    "transfer_no": "TR-BUDGET-2",
+    "department": "档案传输平台",
+    "payload": {
+      "page_count": 2,
+      "pages": [
+        {"page_no": 1, "title": "第二个父卷宗封面", "note": "前一父对象闭合后槽位释放，预算恢复，本对象应正常附着。"},
+        {"page_no": 2, "title": "第二卷清册", "note": "验证预算压力过后的顺序恢复。"}
+      ]
+    },
+    "archive_no": "DA-PARENT-2"
+  }
+]
