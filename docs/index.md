@@ -159,6 +159,27 @@ True
 'baz'
 ```
 
+For deterministic expiration tests, freeze the shared server clock. Advancing the clock does not remove keys by
+itself: call `expire_due_keys()` for active expiration, or let a command read the key to preserve Redis' lazy
+expiration behavior. The two paths are recorded separately on `active_expirations` and `read_expirations`.
+
+```pycon
+>>> server = fakeredis.FakeServer()
+>>> server.freeze_time(1000.0)
+>>> r1 = fakeredis.FakeStrictRedis(server=server)
+>>> r2 = fakeredis.FakeStrictRedis(server=server)
+>>> r1.set("foo", "bar", ex=60)
+True
+>>> server.advance_time(61)
+1061.0
+>>> r2.get("foo") is None
+True
+>>> server.read_expirations[0].key
+b'foo'
+>>> server.active_expirations
+[]
+```
+
 It is also possible to mock connection errors, so you can effectively test your error handling.
 Set the connected attribute of the server to `False` after initialization.
 

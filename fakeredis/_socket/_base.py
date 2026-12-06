@@ -248,9 +248,7 @@ class BaseFakeSocket(NotificationsMixin):
                         sock = weak_sock()
                         if sock:
                             sock._cleanup(self._server)
-                now = time.time()
-                for db in self._server.dbs.values():
-                    db.time = now
+                self._server.sync_clock()
                 sig.check_arity(cmd_arguments, self.version)
                 if self._queueing and self._transaction is not None and msgs.FLAG_TRANSACTION not in sig.flags:
                     if self.server_type == "dragonfly" and cmd in DRAGONFLY_NO_TRANSACTION_COMMANDS:

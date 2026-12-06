@@ -8,7 +8,7 @@ from ._clients import (
     FakeStrictRedis,
     TcpFakeServer,
 )
-from ._core import FakeServer
+from ._core import ACTIVE_EXPIRATION, READ_EXPIRATION, ExpirationRecord, FakeServer
 from .aioredis import FakeConnection as FakeAsyncConnection
 
 __version__ = _typing.lib_version
@@ -20,6 +20,7 @@ __url__ = "https://github.com/cunla/fakeredis-py"
 __bugtrack_url__ = "https://github.com/cunla/fakeredis-py/issues"
 
 __all__ = [
+    "ACTIVE_EXPIRATION",
     "FakeAsyncConnection",
     "FakeAsyncRedis",
     "FakeAsyncRedisConnection",
@@ -28,6 +29,8 @@ __all__ = [
     "FakeRedisConnection",
     "FakeServer",
     "FakeStrictRedis",
+    "ExpirationRecord",
+    "READ_EXPIRATION",
     "TcpFakeServer",
 ]
 

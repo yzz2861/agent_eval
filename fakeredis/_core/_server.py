@@ -9,10 +9,11 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-from fakeredis._core._database import Database
+from fakeredis._core._database import READ_EXPIRATION, Database
 from fakeredis._typing import ServerType, VersionType
 from fakeredis.model import AccessControlList, Hash
 
@@ -115,6 +116,26 @@ class DbDetails:
         return res
 
 
+@dataclass(frozen=True)
+class ExpirationRecord:
+    db: int
+    key: bytes
+    expireat: float
+    when: float
+    cause: str
+
+
+class _Databases(dict[int, Database]):
+    def __init__(self, factory: Callable[[int], Database]) -> None:
+        super().__init__()
+        self._factory = factory
+
+    def __missing__(self, index: int) -> Database:
+        database = self._factory(index)
+        self[index] = database
+        return database
+
+
 class FakeServer:
     _servers_map: ClassVar[dict[str, FakeServer]] = {}
 
@@ -133,8 +154,18 @@ class FakeServer:
         - `requirepass`: The password required to authenticate to the server.
         - `aclfile`: The path to the ACL file.
         """
-        self.lock = threading.Lock()
-        self.dbs: dict[int, Database] = defaultdict(lambda: Database(self.lock))
+        self.lock = threading.RLock()
+        self._clock_time: float | None = None
+        self._database_indexes: dict[Database, int] = {}
+
+        def create_database(index: int) -> Database:
+            database = Database(self.lock, self.now, self._record_expiration)
+            self._database_indexes[database] = index
+            return database
+
+        self.dbs: dict[int, Database] = _Databases(create_database)
+        self.active_expirations: list[ExpirationRecord] = []
+        self.read_expirations: list[ExpirationRecord] = []
         # Maps channel/pattern to a weak set of sockets
         self.script_cache: dict[bytes, bytes] = {}  # Maps SHA1 to the script source
         self.subscribers: dict[bytes, weakref.WeakSet[Any]] = defaultdict(weakref.WeakSet)
@@ -166,12 +197,75 @@ class FakeServer:
 
     SCAN_CURSORS_LIMIT: ClassVar[int] = 1024
 
+    @property
+    def time(self) -> float:
+        """Current server time in seconds, from either the wall clock or the frozen test clock."""
+        return self.now()
+
+    def now(self) -> float:
+        """Return the current server time without forcing existing databases to refresh their cached time."""
+        if self._clock_time is not None:
+            return self._clock_time
+        return time.time()
+
+    def freeze_time(self, when: float | None = None) -> float:
+        """Freeze the server clock at `when`, or the current server time when `when` is omitted."""
+        with self.lock:
+            frozen_time = self.now() if when is None else when
+            self._clock_time = frozen_time
+            return frozen_time
+
+    def advance_time(self, seconds: float) -> float:
+        """Move the frozen server clock forward without running active expiration; sweep explicitly afterward."""
+        if seconds < 0:
+            raise ValueError("Cannot advance the clock backwards")
+        with self.lock:
+            current_time = self._clock_time
+            if current_time is None:
+                current_time = next(iter(self.dbs.values())).time if self.dbs else time.time()
+            new_time = current_time + seconds
+            self._clock_time = new_time
+            return new_time
+
+    def sync_clock(self) -> float:
+        """Return the active service clock used by every database before a command reads or writes data."""
+        with self.lock:
+            return self.now()
+
+    def expire_due_keys(self, db_index: int | None = None) -> list[bytes]:
+        """Actively remove due keys, or every due key when `db_index` is omitted."""
+        with self.lock:
+            if db_index is None:
+                expired_keys: list[bytes] = []
+                for index in sorted(self.dbs):
+                    expired_keys.extend(self.dbs[index].expire_due_keys())
+                return expired_keys
+            return self.dbs[db_index].expire_due_keys()
+
+    def _record_expiration(self, database: Database, key: bytes, expireat: float, cause: str) -> None:
+        record = ExpirationRecord(
+            db=self._database_indexes[database],
+            key=key,
+            expireat=expireat,
+            when=database.time,
+            cause=cause,
+        )
+        if cause == READ_EXPIRATION:
+            self.read_expirations.append(record)
+        else:
+            self.active_expirations.append(record)
+
+    def swap_databases(self, index1: int, index2: int) -> None:
+        database1 = self.dbs[index1]
+        database2 = self.dbs[index2]
+        database1.swap(database2)
+
     def info_server_fields(self) -> dict[str, Any]:
         """
         `version` is Valkey's own version for Valkey, and the Redis version emulated for every other server type.
         The fields of INFO SERVER, in the order they are printed.
         """
-        now = time.time()
+        now = self.now()
         details = ServerDetails(
             server_type=self.server_type,
             redis_version=_VALKEY_REDIS_VERSION if self.server_type == "valkey" else self.version,

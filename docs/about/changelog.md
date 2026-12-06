@@ -12,6 +12,7 @@ toc_depth: 2
 ### 🚀 Features
 
 - feat: `INFO` command (server, clients, persistence, replication, cluster and keyspace sections) #654
+- feat: `FakeServer` adds a controllable service clock, explicit key-expiration step, and separate active/read expiration records
 
 ### 🐛 Bug Fixes
 

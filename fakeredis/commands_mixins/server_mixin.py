@@ -53,7 +53,7 @@ class ServerCommandsMixin(CommandsMixinBase):
 
     @command(())
     def time(self) -> list[bytes]:
-        now_us = round(time.time() * 1_000_000)
+        now_us = round(self._server.now() * 1_000_000)
         now_s = now_us // 1_000_000
         now_us %= 1_000_000
         return [str(now_s).encode(), str(now_us).encode()]
@@ -61,9 +61,7 @@ class ServerCommandsMixin(CommandsMixinBase):
     @command((DbIndex, DbIndex))
     def swapdb(self, index1: int, index2: int) -> SimpleString:
         if index1 != index2:
-            db1 = self._server.dbs[index1]
-            db2 = self._server.dbs[index2]
-            db1.swap(db2)
+            self._server.swap_databases(index1, index2)
         return OK
 
     @command(name="COMMAND INFO", fixed=(), repeat=(bytes,))
