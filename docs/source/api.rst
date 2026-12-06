@@ -402,6 +402,8 @@ The Connection object
 
    .. automethod:: start_next_cycle
 
+   .. automethod:: handoff
+
    .. attribute:: our_role
 
       :data:`CLIENT` if this is a client; :data:`SERVER` if this is a server.
@@ -444,6 +446,15 @@ The Connection object
       :attr:`client_is_waiting_for_100_continue`.
 
    .. autoattribute:: trailing_data
+   .. autoattribute:: cycle_generation
+   .. autoattribute:: owned_data
+   .. autoattribute:: pending_data
+   .. autoattribute:: last_handoff
+
+.. autoclass:: ReceiveHandoff
+
+   .. autoattribute:: boundary
+   .. autoattribute:: has_pending
 
 
 .. _error-handling:
@@ -672,6 +683,32 @@ pipelined requests, then we handle the first request until we reach the
 pause and refuse to parse any more events until the response is
 completed and :meth:`~Connection.start_next_cycle` is called. See the
 next section for more details.
+
+.. _receive-handoff:
+
+Receive-side handoff
+--------------------
+
+Bytes for the next request can arrive while the current response is
+still being read. h11 therefore keeps two portions of unprocessed input
+for each cycle. :attr:`Connection.owned_data` is the part that still
+belongs to the message being parsed. :attr:`Connection.pending_data` is
+read-ahead which belongs to the following cycle.
+
+:meth:`Connection.handoff` returns both portions together with the
+cycle generation that owns them. Passing an explicit ``boundary``
+detaches everything from that offset onwards as pending data. This is
+useful before a close-delimited body reaches its EOF: the current
+reader can finish the owned prefix, but it cannot consume a suffix
+which already belongs to the next exchange.
+
+Pending data never appears in :meth:`~Connection.next_event` output
+until :meth:`~Connection.start_next_cycle` actually changes the cycle.
+That method promotes the pending bytes and returns the handoff snapshot.
+Any owned bytes which were left unconsumed are returned in the snapshot
+instead of being replayed as events for the next cycle. When a logical
+serial connection continues on a new transport, pass ``reopen=True`` to
+discard the old EOF marker as part of the handoff.
 
 
 .. _flow-control:

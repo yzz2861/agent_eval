@@ -1,5 +1,6 @@
 # This contains the main Connection class. Everything in h11 revolves around
 # this.
+from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
@@ -29,11 +30,14 @@ from ._state import (
     _SWITCH_CONNECT,
     _SWITCH_UPGRADE,
     CLIENT,
+    CLOSED,
     ConnectionState,
     DONE,
     ERROR,
     MIGHT_SWITCH_PROTOCOL,
+    MUST_CLOSE,
     SEND_BODY,
+    SEND_RESPONSE,
     SERVER,
     SWITCHED_PROTOCOL,
 )
@@ -45,7 +49,7 @@ from ._util import (  # Import the internal things we need
 from ._writers import WRITERS, WritersType
 
 # Everything in __all__ gets re-exported as part of the h11 public API.
-__all__ = ["Connection", "NEED_DATA", "PAUSED"]
+__all__ = ["Connection", "NEED_DATA", "PAUSED", "ReceiveHandoff"]
 
 
 class NEED_DATA(Sentinel, metaclass=Sentinel):
@@ -54,6 +58,39 @@ class NEED_DATA(Sentinel, metaclass=Sentinel):
 
 class PAUSED(Sentinel, metaclass=Sentinel):
     pass
+
+
+@dataclass(frozen=True)
+class ReceiveHandoff:
+    """The boundary between data owned by one HTTP cycle and data read ahead
+    for the next cycle.
+
+    ``owned`` contains bytes which have been received for the cycle that is
+    ending. ``pending`` contains bytes which arrived early for the cycle that
+    has not started yet. Pending bytes are not parsed into events until
+    :meth:`Connection.start_next_cycle` is called.
+
+    ``generation`` is the cycle number that owned the receive buffer at the
+    boundary, and ``next_generation`` is the cycle that will receive the
+    pending bytes. ``closed`` records whether EOF had been observed when the
+    snapshot was taken.
+    """
+
+    generation: int
+    next_generation: int
+    owned: bytes
+    pending: bytes
+    closed: bool
+
+    @property
+    def boundary(self) -> int:
+        """The number of owned bytes in the handoff snapshot."""
+        return len(self.owned)
+
+    @property
+    def has_pending(self) -> bool:
+        """True if the snapshot contains bytes for the next cycle."""
+        return bool(self.pending)
 
 
 # If we ever have this much buffered without it making a complete parseable
@@ -188,9 +225,22 @@ class Connection:
 
         # Holds any unprocessed received data
         self._receive_buffer = ReceiveBuffer()
+        # Data read ahead for the next cycle. It is kept separate from the
+        # current cycle's buffer so readers cannot accidentally consume it as
+        # part of the current message.
+        self._pending_receive_buffer = ReceiveBuffer()
         # If this is true, then it indicates that the incoming connection was
-        # closed *after* the end of whatever's in self._receive_buffer:
+        # closed *after* the end of whatever's in the receive buffers:
         self._receive_buffer_closed = False
+
+        # A monotonically increasing identity for request/response cycles.
+        # Buffered bytes are handed over only when this changes.
+        self._cycle_generation = 0
+        self._last_handoff: Optional[ReceiveHandoff] = None
+        # True once the caller has explicitly left owned bytes in the current
+        # cycle's buffer. Those bytes must not become next-cycle input merely
+        # because the current reader reached DONE.
+        self._explicit_handoff = False
 
         # Extra bits of state that don't fit into the state machine.
         #
@@ -232,7 +282,96 @@ class Connection:
     def they_are_waiting_for_100_continue(self) -> bool:
         return self.their_role is CLIENT and self.client_is_waiting_for_100_continue
 
-    def start_next_cycle(self) -> None:
+    @property
+    def cycle_generation(self) -> int:
+        """The identity of the request/response cycle currently being parsed.
+
+        The value starts at 0 and increases by one for each successful call to
+        :meth:`start_next_cycle`. ``receive_data(..., next_cycle=True)``
+        attaches bytes to the following generation.
+        """
+        return self._cycle_generation
+
+    @property
+    def owned_data(self) -> bytes:
+        """Unprocessed bytes still owned by the current cycle."""
+        return bytes(self._receive_buffer)
+
+    @property
+    def pending_data(self) -> bytes:
+        """Bytes read ahead and waiting for the next cycle."""
+        return bytes(self._pending_receive_buffer)
+
+    @property
+    def last_handoff(self) -> Optional[ReceiveHandoff]:
+        """The most recent :class:`ReceiveHandoff` snapshot, if any."""
+        return self._last_handoff
+
+    def _make_handoff(self) -> ReceiveHandoff:
+        return ReceiveHandoff(
+            generation=self._cycle_generation,
+            next_generation=self._cycle_generation + 1,
+            owned=bytes(self._receive_buffer),
+            pending=bytes(self._pending_receive_buffer),
+            closed=self._receive_buffer_closed,
+        )
+
+    def handoff(self, boundary: Optional[int] = None) -> ReceiveHandoff:
+        """Split the receive buffer at an explicit cycle boundary and return
+        the owned and pending portions.
+
+        *boundary* is an offset into :attr:`owned_data`. Bytes before it stay
+        owned by the current cycle. Bytes from it onwards are detached and
+        held for the next cycle. They remain visible through
+        :attr:`pending_data` and :attr:`trailing_data`, but readers for the
+        current message cannot consume them.
+
+        If *boundary* is omitted, all currently buffered data is treated as
+        owned by the current cycle. The exception is a peer which has already
+        reached :data:`DONE`: in that case the current message is complete, so
+        all buffered bytes are pending for the next cycle.
+
+        Calling this method is optional for ordinary keep-alive parsing. When
+        a cycle reaches :data:`DONE` with data still buffered, h11 parks that
+        data as pending automatically. An explicit boundary is useful when an
+        already-received suffix must be protected before the current reader
+        reaches the end of its message (for example, a close-delimited body
+        whose EOF has not arrived yet).
+
+        The returned snapshot is also recorded in :attr:`last_handoff`.
+        """
+        if boundary is None:
+            boundary = 0 if self.their_state is DONE else len(self._receive_buffer)
+        if boundary < 0 or boundary > len(self._receive_buffer):
+            raise ValueError("handoff boundary out of range")
+
+        detached = self._receive_buffer.detach_tail(boundary)
+        if detached:
+            # Anything detached from the current prefix is still earlier in
+            # the stream than bytes which were read ahead previously.
+            already_pending = bytes(self._pending_receive_buffer)
+            self._pending_receive_buffer = ReceiveBuffer()
+            self._pending_receive_buffer += detached + already_pending
+        if boundary:
+            self._explicit_handoff = True
+
+        handoff = self._make_handoff()
+        self._last_handoff = handoff
+        return handoff
+
+    def _park_owned_data(self) -> None:
+        """Move all remaining owned data to the next-cycle buffer."""
+        if self._receive_buffer:
+            # The owned prefix arrived before any bytes already waiting for
+            # the next cycle, so keep it at the front of the stream.
+            already_pending = bytes(self._pending_receive_buffer)
+            self._pending_receive_buffer = ReceiveBuffer()
+            self._pending_receive_buffer += (
+                bytes(self._receive_buffer) + already_pending
+            )
+            self._receive_buffer = ReceiveBuffer()
+
+    def start_next_cycle(self, *, reopen: bool = False) -> ReceiveHandoff:
         """Attempt to reset our connection state for a new request/response
         cycle.
 
@@ -241,16 +380,70 @@ class Connection:
         cycle on this same connection. Otherwise, raises a
         :exc:`LocalProtocolError`.
 
+        Bytes previously marked as pending are promoted into the new cycle
+        before this method returns. Bytes still left in the old cycle's owned
+        buffer are not replayed as events; they are returned in the handoff
+        snapshot as residual data.
+
+        If *reopen* is true, an old transport which has reached EOF (or a
+        close-delimited response which never got its final EOF) can be
+        abandoned explicitly. The state machines are reset to :data:`IDLE`
+        and the EOF marker is cleared, which lets a proxy continue a logical
+        serial connection on a fresh transport. The old cycle must already
+        have finished writing; it is not legal to reopen while a body is
+        still being sent.
+
         See :ref:`keepalive-and-pipelining`.
 
         """
         old_states = dict(self._cstate.states)
-        self._cstate.start_next_cycle()
+        if reopen:
+            if self.our_state is ERROR or self.their_state is ERROR:
+                raise LocalProtocolError("cannot reopen an errored connection")
+            if self.our_state in (
+                SEND_BODY,
+                SEND_RESPONSE,
+                MIGHT_SWITCH_PROTOCOL,
+                SWITCHED_PROTOCOL,
+            ) or self.their_state in (MIGHT_SWITCH_PROTOCOL, SWITCHED_PROTOCOL):
+                raise LocalProtocolError(
+                    "cannot reopen a connection while sending or switching"
+                )
+            self._cstate.force_next_cycle()
+        else:
+            self._cstate.start_next_cycle()
+
+        residual = bytes(self._receive_buffer)
+        pending = bytes(self._pending_receive_buffer)
+        closed = self._receive_buffer_closed
+
+        # Bytes which were not consumed before the cycle change belong to
+        # the old generation. They are handed back to the caller rather than
+        # replayed as events for the new one.
+        self._receive_buffer = ReceiveBuffer()
+        self._pending_receive_buffer = ReceiveBuffer()
+        if pending:
+            self._receive_buffer += pending
+
+        handoff = ReceiveHandoff(
+            generation=self._cycle_generation,
+            next_generation=self._cycle_generation + 1,
+            owned=residual,
+            pending=pending,
+            closed=closed,
+        )
+        self._last_handoff = handoff
+        self._cycle_generation += 1
+        self._explicit_handoff = False
+        if reopen:
+            self._receive_buffer_closed = False
+            self.client_is_waiting_for_100_continue = False
         self._request_method = None
         # self.their_http_version gets left alone, since it presumably lasts
         # beyond a single request/response cycle
         assert not self.client_is_waiting_for_100_continue
         self._respond_to_state_changes(old_states)
+        return handoff
 
     def _process_error(self, role: Type[Sentinel]) -> None:
         old_states = dict(self._cstate.states)
@@ -357,11 +550,18 @@ class Connection:
         the unprocessed data itself, and the second is a bool that is True if
         the receive connection was closed.
 
+        Both bytes still owned by the current cycle and bytes read ahead for
+        the next cycle are included. Use :attr:`owned_data` and
+        :attr:`pending_data` when the two portions need to be distinguished.
+
         See :ref:`switching-protocols` for discussion of why you'd want this.
         """
-        return (bytes(self._receive_buffer), self._receive_buffer_closed)
+        return (
+            bytes(self._receive_buffer) + bytes(self._pending_receive_buffer),
+            self._receive_buffer_closed,
+        )
 
-    def receive_data(self, data: bytes) -> None:
+    def receive_data(self, data: bytes, *, next_cycle: bool = False) -> None:
         """Add data to our internal receive buffer.
 
         This does not actually do any processing on the data, just stores
@@ -386,6 +586,13 @@ class Connection:
                 make sure to check for such strings and avoid passing them to
                 :meth:`receive_data`.
 
+            next_cycle (bool):
+                If true, *data* is read ahead for the next request/response
+                cycle. It is stored as pending data and is not visible to the
+                current message's reader. This is an explicit way to declare
+                the handoff boundary when the caller already knows that a
+                read spans two cycles.
+
         Returns:
             Nothing, but after calling this you should call :meth:`next_event`
             to parse the newly received data.
@@ -403,7 +610,10 @@ class Connection:
         if data:
             if self._receive_buffer_closed:
                 raise RuntimeError("received close, then received more data?")
-            self._receive_buffer += data
+            if next_cycle or self._pending_receive_buffer:
+                self._pending_receive_buffer += data
+            else:
+                self._receive_buffer += data
         else:
             self._receive_buffer_closed = True
 
@@ -416,6 +626,16 @@ class Connection:
         # if we have data in our buffer, then we definitely aren't getting
         # a ConnectionClosed() immediately and we need to pause.
         if state is DONE and self._receive_buffer:
+            if not self._explicit_handoff:
+                self._park_owned_data()
+                self._last_handoff = self._make_handoff()
+            return PAUSED
+        if state is DONE and self._pending_receive_buffer:
+            return PAUSED
+        # A closed cycle may still have a buffered message for the next
+        # generation. Do not turn that into ConnectionClosed before the
+        # caller has had a chance to take the handoff.
+        if state in (MUST_CLOSE, CLOSED) and self._pending_receive_buffer:
             return PAUSED
         if state is MIGHT_SWITCH_PROTOCOL or state is SWITCHED_PROTOCOL:
             return PAUSED

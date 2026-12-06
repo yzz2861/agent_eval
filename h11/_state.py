@@ -363,3 +363,14 @@ class ConnectionState:
         assert self.keep_alive
         assert not self.pending_switch_proposals
         self.states = {CLIENT: IDLE, SERVER: IDLE}
+
+    def force_next_cycle(self) -> None:
+        """Reset both roles to IDLE even after a transport-level close.
+
+        This is used by the explicit ``Connection.start_next_cycle(reopen=True)``
+        handoff, where a proxy abandons the old transport and continues the
+        logical serial connection on a new one.
+        """
+        self.keep_alive = True
+        self.pending_switch_proposals = set()
+        self.states = {CLIENT: IDLE, SERVER: IDLE}

@@ -84,6 +84,23 @@ class ReceiveBuffer:
 
         return self._extract(count)
 
+    def detach_tail(self, offset: int) -> bytes:
+        """Remove and return everything from *offset* to the end of the buffer.
+
+        The bytes before *offset* stay in place, which lets a caller keep a
+        prefix that belongs to one message while handing the suffix to a
+        different owner.
+        """
+        if offset < 0 or offset > len(self._data):
+            raise ValueError("offset out of range")
+        out = bytes(self._data[offset:])
+        del self._data[offset:]
+
+        self._next_line_search = 0
+        self._multiple_lines_search = 0
+
+        return out
+
     def maybe_extract_next_line(self) -> Optional[bytearray]:
         """
         Extract the first line, if it is completed in the buffer.
