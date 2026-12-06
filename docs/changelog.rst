@@ -54,6 +54,8 @@ Release 0.14 (in development)
 .. rubric:: New features
 
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
+* ``async def`` route callbacks and async generator responses are now supported by the built-in :class:`AsyncPlugin`. Awaitables are executed on an asyncio event loop owned by the plugin and are bridged back to the synchronous WSGI response. Timeouts, async-generator cleanup and header delivery follow the normal WSGI ordering rules.
+* :data:`request`, :data:`response` and the :data:`local` namespace are now context-local (backed by ``contextvars``) instead of thread-local. Concurrent requests on the same thread or event loop can no longer see each other's request state.
 
 
 Release 0.13
@@ -272,4 +274,3 @@ This is an incomplete list of new features and improved functionality.
 * New :func:`get`, :func:`post`, :func:`put` and :func:`delete` decorators.
 * The :class:`SimpleTemplate` engine got full unicode support.
 * Lots of non-critical bugfixes.
-

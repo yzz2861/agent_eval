@@ -3,6 +3,39 @@ Asynchronous Applications
 
 Asynchronous design patterns don't mix well with the synchronous nature of `WSGI <https://www.python.org/dev/peps/pep-3333/>`_. This is why most asynchronous frameworks (tornado, twisted, ...) implement a specialized API to expose their asynchronous features. Bottle is a WSGI framework and shares the synchronous nature of WSGI, but thanks to the awesome `gevent project <https://www.gevent.org/>`_, it is still possible to write asynchronous applications with bottle. This article documents the usage of Bottle with Asynchronous WSGI.
 
+Native asyncio Routes
+----------------------
+
+Bottle ships with :class:`AsyncPlugin`, which bridges ``async def`` route
+callbacks to the synchronous WSGI contract. It is installed by default and
+leaves synchronous callbacks untouched, so existing routes keep their normal
+call path. The plugin starts a private asyncio event loop on first use::
+
+    @route('/status')
+    async def status():
+        first = await load_local_status()
+        second = await load_local_history()
+        return {'first': first, 'second': second}
+
+The default timeout can be configured with ``app.config['async.timeout']`` or
+per route with ``async_timeout=...``. A timed-out coroutine is cancelled and
+reported as ``504 Gateway Timeout`` before response headers are sent.
+
+Async generators are also supported::
+
+    @route('/stream')
+    async def stream():
+        response.headers['X-Stream'] = 'yes'
+        yield 'first'
+        await flush_remote_buffer()
+        yield 'second'
+
+The first chunk is pulled before ``start_response`` is called, exactly like a
+synchronous generator route. Headers set before that first non-empty chunk are
+delivered; headers set later cannot retroactively change an already-started
+response. When the WSGI server closes the body early, the async generator is
+closed with ``aclose()`` and its ``finally`` blocks run.
+
 The Limits of Synchronous WSGI
 -------------------------------
 
@@ -126,4 +159,3 @@ The client-site JavaScript API is really straight forward, too::
       </script>
     </head>
     </html>
-

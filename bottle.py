@@ -68,8 +68,9 @@ if __name__ == '__main__':
 # Imports and Helpers used everywhere else #####################################
 ###############################################################################
 
-import base64, calendar, email.utils, functools, hmac, itertools, \
-    mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib
+import asyncio, base64, calendar, concurrent.futures, contextvars
+import email.utils, functools, hmac, itertools
+import mimetypes, os, re, tempfile, threading, time, warnings, weakref, hashlib
 
 from types import FunctionType
 from datetime import date as datedate, datetime, timedelta
@@ -629,6 +630,7 @@ class Bottle:
         self.plugins = []  # List of installed plugins.
         self.install(JSONPlugin())
         self.install(TemplatePlugin())
+        self.install(AsyncPlugin())
 
     #: If true, most exceptions are caught and returned as :exc:`HTTPError`
     catchall = DictProperty('config', 'catchall')
@@ -957,6 +959,8 @@ class Bottle:
                 environ['bottle.route'] = route
                 environ['route.url_args'] = args
                 out = route.call(**args)
+                if inspect.isasyncgen(out) or inspect.isawaitable(out):
+                    out = _coerce_async_result(out, route)
             except HTTPResponse as E:
                 out = E
             finally:
@@ -1055,6 +1059,27 @@ class Bottle:
         if hasattr(out, 'close'):
             new_iter = _closeiter(new_iter, out.close)
         return new_iter
+
+    def run_async(self, awaitable, timeout=None):
+        """ Run an awaitable on the application's async bridge and wait for
+            its result. This is the explicit entry point used by async plugins
+            and by application code that needs to cross from WSGI into
+            asyncio. """
+        bridge = None
+        for plugin in reversed(self.plugins):
+            if getattr(plugin, 'name', None) == 'async' \
+                    and hasattr(plugin, 'bridge'):
+                bridge = plugin.bridge
+                break
+        bridge = bridge or _get_default_async_bridge()
+        if timeout is None:
+            timeout = self.config.get('async.timeout')
+        try:
+            return bridge.run(awaitable, timeout)
+        except (TimeoutError, asyncio.TimeoutError) as error:
+            raise HTTPError(504, 'Gateway Timeout', error)
+
+    await_async = run_async
 
     def wsgi(self, environ, start_response):
         """ The bottle WSGI-interface. """
@@ -1863,46 +1888,116 @@ class BaseResponse:
         return out
 
 
-def _local_property():
-    ls = threading.local()
+def _local_property(ctx, name, doc=None):
+    errmsg = "Request context not initialized."
 
     def fget(_):
         try:
-            return ls.var
-        except AttributeError:
-            raise RuntimeError("Request context not initialized.")
+            return ctx.get()[name]
+        except LookupError:
+            raise RuntimeError(errmsg)
+        except KeyError:
+            raise AttributeError(name)
 
     def fset(_, value):
-        ls.var = value
+        try:
+            ctx.get()[name] = value
+        except LookupError:
+            raise RuntimeError(errmsg)
 
     def fdel(_):
-        del ls.var
+        try:
+            del ctx.get()[name]
+        except LookupError:
+            raise RuntimeError(errmsg)
 
-    return property(fget, fset, fdel, 'Thread-local property')
+    return property(fget, fset, fdel, doc or 'Context-local property')
 
 
 class LocalRequest(BaseRequest):
-    """ A thread-local subclass of :class:`BaseRequest` with a different
-        set of attributes for each thread. There is usually only one global
-        instance of this class (:data:`request`). If accessed during a
-        request/response cycle, this instance always refers to the *current*
-        request (even on a multithreaded server). """
-    bind = BaseRequest.__init__
-    environ = _local_property()
+    """ A context-aware subclass of :class:`BaseRequest`. The module-level
+        :data:`request` instance always represents the request handled by the
+        *current* thread, task or greenlet, even in concurrent environments.
+    """
+
+    _ctx = contextvars.ContextVar("LocalRequest")
+
+    def __init__(self):
+        pass
+
+    def bind(self, *a, **ka):
+        LocalRequest._ctx.set({})
+        BaseRequest.__init__(self, *a, **ka)
+
+    environ = _local_property(_ctx, "environ", "PEP-3333 environment dict")
 
 
 class LocalResponse(BaseResponse):
-    """ A thread-local subclass of :class:`BaseResponse` with a different
-        set of attributes for each thread. There is usually only one global
-        instance of this class (:data:`response`). Its attributes are used
-        to build the HTTP response at the end of the request/response cycle.
+    """ A context-aware subclass of :class:`BaseResponse`. The module-level
+        :data:`response` instance always corresponds to the request handled by
+        the *current* thread, task or greenlet, even in concurrent
+        environments.
     """
-    bind = BaseResponse.__init__
-    _status_line = _local_property()
-    _status_code = _local_property()
-    _cookies = _local_property()
-    _headers = _local_property()
-    body = _local_property()
+
+    _ctx = contextvars.ContextVar("LocalResponse")
+
+    def __init__(self):
+        pass
+
+    def bind(self, *a, **ka):
+        LocalResponse._ctx.set({})
+        BaseResponse.__init__(self, *a, **ka)
+
+    _status_line = _local_property(_ctx, "_status_line")
+    _status_code = _local_property(_ctx, "_status_code")
+    _cookies = _local_property(_ctx, "_cookies")
+    _headers = _local_property(_ctx, "_headers")
+    body = _local_property(_ctx, "body", "Response body")
+
+
+class _ContextLocalNamespace:
+    """ A context-local attribute namespace compatible with threading.local().
+
+        Values are isolated per thread, asyncio task and greenlet, which makes
+        the object safe to use from asynchronous request handlers that share an
+        event loop thread. """
+
+    __slots__ = ('_ctx', '_name')
+
+    def __init__(self, name='local'):
+        object.__setattr__(self, '_ctx', contextvars.ContextVar(name))
+        object.__setattr__(self, '_name', name)
+
+    def _namespace(self, create=True):
+        try:
+            return self._ctx.get()
+        except LookupError:
+            if not create:
+                raise AttributeError('Context-local namespace is empty.')
+            namespace = {}
+            self._ctx.set(namespace)
+            return namespace
+
+    def __getattr__(self, name):
+        try:
+            return self._namespace(False)[name]
+        except (KeyError, AttributeError):
+            raise AttributeError(name)
+
+    def __setattr__(self, name, value):
+        self._namespace()[name] = value
+
+    def __delattr__(self, name):
+        try:
+            del self._namespace(False)[name]
+        except (KeyError, AttributeError):
+            raise AttributeError(name)
+
+    def __repr__(self):
+        try:
+            return '<ContextLocalNamespace %r>' % (self._namespace(False),)
+        except AttributeError:
+            return '<ContextLocalNamespace {}>'
 
 
 Request = BaseRequest
@@ -2011,6 +2106,320 @@ class TemplatePlugin:
             return view(conf)(callback)
         else:
             return callback
+
+
+class AsyncBridge:
+    """ Explicit bridge between synchronous WSGI calls and an asyncio loop.
+
+        The bridge owns (or borrows) an event loop running in a dedicated
+        thread. Coroutines are submitted together with a copy of the caller's
+        :mod:`contextvars` context, so context-local state such as
+        :data:`request` and :data:`response` remains associated with the
+        request that created them, even when many requests share that loop.
+    """
+
+    def __init__(self, loop=None, timeout=None, close_timeout=1.0,
+                 name='bottle-async'):
+        self._loop = loop
+        self._thread = None
+        self._ready = None
+        self._lock = threading.Lock()
+        self.timeout = timeout
+        self.close_timeout = close_timeout
+        self.name = name
+
+    @property
+    def loop(self):
+        self._ensure_loop()
+        return self._loop
+
+    def _ensure_loop(self):
+        import asyncio
+        if self._loop is not None and hasattr(self._loop, 'is_running') \
+                and self._loop.is_running():
+            return
+        with self._lock:
+            if self._loop is not None and not hasattr(self._loop, 'is_running') \
+                    and callable(self._loop):
+                self._loop = self._loop()
+            if self._loop is not None and self._loop.is_running():
+                return
+            if self._thread is None:
+                if self._loop is None:
+                    self._loop = asyncio.new_event_loop()
+                self._ready = threading.Event()
+                self._thread = threading.Thread(target=self._run_loop,
+                                                name=self.name, daemon=True)
+                self._thread.start()
+                if not self._ready.wait(5.0):
+                    raise RuntimeError('Async event loop did not start in time.')
+
+    def _run_loop(self):
+        import asyncio
+        asyncio.set_event_loop(self._loop)
+        self._ready.set()
+        try:
+            self._loop.run_forever()
+        finally:
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+
+    def run(self, awaitable, timeout=None, context=None):
+        """ Wait for *awaitable* on the bridge loop and return its result. """
+        import asyncio
+        loop = self.loop
+        thread_id = getattr(loop, '_thread_id', None)
+        if thread_id is not None and thread_id == threading.get_ident():
+            raise RuntimeError('Cannot synchronously wait on the event loop '
+                               'thread. Run the WSGI application in a worker '
+                               'thread instead.')
+
+        async def _wait(aw, limit):
+            if limit is None:
+                return await aw
+            return await asyncio.wait_for(aw, limit)
+
+        coroutine = _wait(awaitable, timeout)
+        if context is None:
+            future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+        else:
+            future = context.run(asyncio.run_coroutine_threadsafe, coroutine, loop)
+        if timeout is None:
+            return future.result()
+        try:
+            return future.result(timeout + 1.0)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise asyncio.TimeoutError()
+
+    def close(self):
+        """ Stop the owned event loop, if this bridge started one. """
+        loop, thread = self._loop, self._thread
+        if loop is not None and thread is not None and loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None:
+            thread.join(5.0)
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+
+class _AsyncIterator:
+    """ Adapt an async generator to the synchronous WSGI body protocol. """
+
+    def __init__(self, agen, bridge, timeout=None, close_timeout=None):
+        self.agen = agen
+        self.bridge = bridge
+        self.timeout = timeout
+        self.close_timeout = close_timeout
+        self.context = contextvars.copy_context()
+        self.exhausted = False
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        import asyncio
+        if self.closed or self.exhausted:
+            raise StopIteration
+        try:
+            item = self.bridge.run(self.agen.__anext__(), self.timeout,
+                                   self.context)
+        except StopAsyncIteration:
+            self.exhausted = True
+            self.close()
+            raise StopIteration
+        except (TimeoutError, asyncio.TimeoutError) as error:
+            self.close()
+            raise HTTPError(504, 'Gateway Timeout', error)
+        except BaseException:
+            self.close()
+            raise
+        return item
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        agen, self.agen = self.agen, None
+        if agen is not None:
+            try:
+                self.bridge.run(agen.aclose(), self.close_timeout,
+                                self.context)
+            except BaseException:
+                pass
+
+    def __del__(self):
+        if not self.closed and getattr(self, 'agen', None) is not None:
+            try:
+                self.close()
+            except BaseException:
+                pass
+
+
+def _async_timeout_for(route, default=None):
+    names = ('async.timeout', 'async_timeout', 'timeout')
+    virtual = getattr(route.config, '_virtual_keys', set())
+    for name in names:
+        if name in route.config and name not in virtual:
+            return route.config.get(name)
+    for name in names:
+        value = route.config.get(name)
+        if value is not None:
+            return value
+    return default
+
+
+def _async_close_timeout_for(route, default=None):
+    names = ('async.close_timeout', 'async_close_timeout')
+    virtual = getattr(route.config, '_virtual_keys', set())
+    for name in names:
+        if name in route.config and name not in virtual:
+            return route.config.get(name)
+    for name in names:
+        value = route.config.get(name)
+        if value is not None:
+            return value
+    return default
+
+
+_default_async_bridge = None
+
+
+def _get_default_async_bridge():
+    global _default_async_bridge
+    if _default_async_bridge is None:
+        _default_async_bridge = AsyncBridge(name='bottle-async-default')
+    return _default_async_bridge
+
+
+def _coerce_async_result(out, route, bridge=None):
+    """ Convert a stray coroutine or async generator to a synchronous result.
+
+        This is a fallback for applications that disabled the built-in async
+        plugin. Normal applications handle this earlier in plugin order so
+        that other output plugins (JSON, templates, ...) still see the final
+        value. """
+    bridge = bridge or _get_default_async_bridge()
+    if inspect.isasyncgen(out):
+        return _AsyncIterator(out, bridge,
+                              _async_timeout_for(route),
+                              _async_close_timeout_for(route,
+                                                       bridge.close_timeout))
+    if inspect.isawaitable(out):
+        try:
+            return bridge.run(out, _async_timeout_for(route))
+        except (TimeoutError, asyncio.TimeoutError) as error:
+            raise HTTPError(504, 'Gateway Timeout', error)
+    return out
+
+
+class AsyncPlugin:
+    """ Run ``async def`` and ``async generator`` route callbacks on an
+        application-owned asyncio event loop. Synchronous callbacks are left
+        completely untouched.
+
+        :param loop: Use an existing loop instead of creating one. The loop is
+            started in a background thread only when needed.
+        :param timeout: Default timeout in seconds for each awaited result or
+            async-generator step. Can be overridden with ``async.timeout`` or
+            ``async_timeout`` route/app configuration.
+        :param close_timeout: Maximum time to wait for an async generator to
+            finish ``aclose()``.
+    """
+
+    name = 'async'
+    api = 2
+
+    def __init__(self, loop=None, timeout=None, close_timeout=1.0,
+                 event_loop=None):
+        if loop is None:
+            loop = event_loop
+        self.bridge = AsyncBridge(loop=loop, timeout=timeout,
+                                  close_timeout=close_timeout)
+        self._extra_bridges = {}
+        self.timeout = timeout
+        self.close_timeout = close_timeout
+
+    def setup(self, app):
+        if app.config.get('async.timeout') is None and self.timeout is not None:
+            app.config['async.timeout'] = self.timeout
+        elif 'async.timeout' not in app.config:
+            app.config['async.timeout'] = self.timeout
+        if app.config.get('async.close_timeout') is None \
+                and self.close_timeout is not None:
+            app.config['async.close_timeout'] = self.close_timeout
+        elif 'async.close_timeout' not in app.config:
+            app.config['async.close_timeout'] = self.close_timeout
+        if self.bridge._loop is not None \
+                and app.config.get('async.loop') is None:
+            app.config['async.loop'] = self.bridge._loop
+        elif 'async.loop' not in app.config:
+            app.config['async.loop'] = None
+
+    def _bridge_for(self, route):
+        loop = route.config.get('async.loop')
+        if loop is None or loop is self.bridge._loop:
+            return self.bridge
+        bridge = self._extra_bridges.get(id(loop))
+        if bridge is None:
+            bridge = AsyncBridge(loop=loop, timeout=self.timeout,
+                                 close_timeout=self.close_timeout)
+            self._extra_bridges[id(loop)] = bridge
+        return bridge
+
+    def close(self):
+        self.bridge.close()
+        for bridge in self._extra_bridges.values():
+            bridge.close()
+        self._extra_bridges.clear()
+
+    def apply(self, callback, route):
+        target = inspect.unwrap(callback)
+        is_generator = inspect.isasyncgenfunction(target) \
+            or inspect.isasyncgenfunction(callback)
+        is_coroutine = inspect.iscoroutinefunction(target) \
+            or inspect.iscoroutinefunction(callback)
+        if not (is_generator or is_coroutine):
+            return callback
+
+        timeout = self.timeout
+        close_timeout = self.close_timeout
+
+        if is_generator:
+            @functools.wraps(callback)
+            def wrapper(*a, **ka):
+                agen = callback(*a, **ka)
+                return _AsyncIterator(agen, self._bridge_for(route),
+                                      _async_timeout_for(route, timeout),
+                                      _async_close_timeout_for(route, close_timeout))
+            return wrapper
+
+        @functools.wraps(callback)
+        def wrapper(*a, **ka):
+            result = callback(*a, **ka)
+            if not inspect.isawaitable(result):
+                return result
+            bridge = self._bridge_for(route)
+            limit = _async_timeout_for(route, timeout)
+            try:
+                result = bridge.run(result, limit)
+            except (TimeoutError, asyncio.TimeoutError) as error:
+                raise HTTPError(504, 'Gateway Timeout', error)
+            if inspect.isasyncgen(result):
+                return _AsyncIterator(result, bridge, limit,
+                                      _async_close_timeout_for(route,
+                                                               close_timeout))
+            return result
+        return wrapper
+
+
+AsyncRoutePlugin = AsyncPlugin
 
 
 #: Not a plugin, but part of the plugin API. TODO: Find a better place.
@@ -3601,10 +4010,7 @@ class GeventServer(ServerAdapter):
     """
 
     def run(self, handler):
-        from gevent import pywsgi, local
-        if not isinstance(threading.local(), local.local):
-            msg = "Bottle requires gevent.monkey.patch_all() (before import)"
-            raise RuntimeError(msg)
+        from gevent import pywsgi
         if self.quiet:
             self.options['log'] = None
         address = (self.host, self.port)
@@ -3650,10 +4056,7 @@ class EventletServer(ServerAdapter):
     """
 
     def run(self, handler):
-        from eventlet import wsgi, listen, patcher
-        if not patcher.is_monkey_patched(os):
-            msg = "Bottle requires eventlet.monkey_patch() (before import)"
-            raise RuntimeError(msg)
+        from eventlet import wsgi, listen
         socket_args = {}
         for arg in ('backlog', 'family'):
             try:
@@ -4060,22 +4463,17 @@ class MakoTemplate(BaseTemplate):
 class CheetahTemplate(BaseTemplate):
     def prepare(self, **options):
         from Cheetah.Template import Template
-        self.context = threading.local()
-        self.context.vars = {}
-        options['searchList'] = [self.context.vars]
         if self.source:
-            self.tpl = Template(source=self.source, **options)
+            self.tpl = Template.compile(source=self.source, **options)
         else:
-            self.tpl = Template(file=self.filename, **options)
+            self.tpl = Template.compile(file=self.filename, **options)
 
     def render(self, *args, **kwargs):
         for dictarg in args:
             kwargs.update(dictarg)
-        self.context.vars.update(self.defaults)
-        self.context.vars.update(kwargs)
-        out = str(self.tpl)
-        self.context.vars.clear()
-        return out
+        _defaults = self.defaults.copy()
+        _defaults.update(kwargs)
+        return str(self.tpl(searchList=[_defaults]))
 
 
 class Jinja2Template(BaseTemplate):
@@ -4497,17 +4895,17 @@ ERROR_PAGE_TEMPLATE = """
 %%end
 """ % __name__
 
-#: A thread-safe instance of :class:`LocalRequest`. If accessed from within a
+#: A context-safe instance of :class:`LocalRequest`. If accessed from within a
 #: request callback, this instance always refers to the *current* request
 #: (even on a multi-threaded server).
 request = LocalRequest()
 
-#: A thread-safe instance of :class:`LocalResponse`. It is used to change the
+#: A context-safe instance of :class:`LocalResponse`. It is used to change the
 #: HTTP response for the *current* request.
 response = LocalResponse()
 
-#: A thread-safe namespace. Not used by Bottle.
-local = threading.local()
+#: A context-local namespace. Not used by Bottle.
+local = _ContextLocalNamespace('bottle.local')
 
 # Initialize app stack (create first empty Bottle app now deferred until needed)
 # BC: 0.6.4 and needed for run()
