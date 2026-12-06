@@ -40,6 +40,27 @@ Deque
    :special-members:
    :exclude-members: __weakref__
 
+Tagged Queues
+-------------
+
+.. autoclass:: diskcache.TaggedDeque
+   :members:
+   :special-members:
+   :exclude-members: __weakref__
+
+.. autoclass:: diskcache.TaggedQueue
+   :members:
+   :special-members:
+   :exclude-members: __weakref__
+
+.. autoclass:: diskcache.TaggedIndex
+   :members:
+   :special-members:
+   :exclude-members: __weakref__
+
+.. autoclass:: diskcache.TaggedItem
+   :members:
+
 Index
 -----
 

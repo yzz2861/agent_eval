@@ -18,7 +18,15 @@ from .core import (
     UnknownFileWarning,
 )
 from .fanout import FanoutCache
-from .persistent import Deque, Index
+from .persistent import (
+    Deque,
+    Index,
+    TaggedDeque,
+    TaggedIndex,
+    TaggedItem,
+    TaggedQueue,
+    TagIndex,
+)
 from .recipes import (
     Averager,
     BoundedSemaphore,
@@ -44,6 +52,11 @@ __all__ = [
     'JSONDisk',
     'Lock',
     'RLock',
+    'TagIndex',
+    'TaggedDeque',
+    'TaggedIndex',
+    'TaggedItem',
+    'TaggedQueue',
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',

@@ -2,7 +2,7 @@
 """
 
 import operator as op
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from collections.abc import (
     ItemsView,
     KeysView,
@@ -670,6 +670,410 @@ class Deque(Sequence):
         """
         with self._cache.transact(retry=True):
             yield
+
+
+class TaggedItem(namedtuple('TaggedItem', ('sequence', 'value', 'tag'))):
+    """Immutable queue item paired with its stable sequence and tag."""
+
+    __slots__ = ()
+
+    @property
+    def key(self):
+        """Alias for the stable queue sequence key."""
+        return self.sequence
+
+
+class _TaggedQueueMixin:
+    """Tag-aware reads and removal for cache-backed queues."""
+
+    def iter_tagged(self, tag=None, reverse=False):
+        """Yield TaggedItem values in queue key order.
+
+        Rows deleted concurrently are skipped. Expired rows are filtered by
+        Cache.get; call expire to persist their removal.
+
+        :param tag: optional tag used to filter items
+        :param bool reverse: iterate from back to front (default False)
+        :return: iterator of tagged items
+
+        """
+        for sequence in self._cache.iterkeys(reverse=reverse):
+            value, item_tag = self._cache.get(
+                sequence, default=ENOVAL, tag=True, retry=True
+            )
+            if value is ENOVAL:
+                continue
+            if tag is not None and item_tag != tag:
+                continue
+            yield TaggedItem(sequence, value, item_tag)
+
+    def tagged_items(self, tag=None, reverse=False):
+        """Return tagged items in front-to-back queue order.
+
+        :param tag: optional tag used to filter items
+        :param bool reverse: return items from back to front
+        :return: list of TaggedItem instances
+
+        """
+        return list(self.iter_tagged(tag=tag, reverse=reverse))
+
+    def sequences(self, tag=None, reverse=False):
+        """Return stable sequence keys, optionally filtered by tag."""
+        return [
+            item.sequence
+            for item in self.iter_tagged(tag=tag, reverse=reverse)
+        ]
+
+    def tag_map(self, tag=None):
+        """Return {sequence: tag} for the remaining queue items."""
+        return {
+            item.sequence: item.tag
+            for item in self.iter_tagged(tag=tag)
+        }
+
+    def item_map(self):
+        """Return {sequence: (value, tag)} for the remaining queue."""
+        return {
+            item.sequence: (item.value, item.tag)
+            for item in self.tagged_items()
+        }
+
+    def tags(self):
+        """Return distinct non-null tags still associated with queue items."""
+        return list(dict.fromkeys(self.tag_map().values()))
+
+    def get_tagged_item(self, sequence):
+        """Return the tagged item stored at stable sequence.
+
+        :param sequence: queue key returned by a push operation
+        :return: corresponding TaggedItem
+        :raises KeyError: if the sequence was removed or expired
+
+        """
+        value, tag = self._cache.get(
+            sequence, default=ENOVAL, tag=True, retry=True
+        )
+        if value is ENOVAL:
+            raise KeyError(sequence)
+        return TaggedItem(sequence, value, tag)
+
+    def remove_tag(self, tag, retry=True):
+        """Remove every queue row associated with tag.
+
+        The queue value and tag live in the same Cache row. The batched
+        deletes therefore remove the item and its tag association together.
+        Stable sequence keys are not renumbered.
+
+        :param tag: batch label identifying the items to remove
+        :param bool retry: retry on database lock (default True)
+        :return: number of rows removed
+
+        """
+        return self._cache.evict(tag, retry=retry)
+
+    evict_tag = remove_tag
+    clean_tag = remove_tag
+    delete_tag = remove_tag
+
+    def expire(self, now=None, retry=True):
+        """Persist removal of expired queue rows and tag associations.
+
+        :param float now: expiration reference time (default current time)
+        :param bool retry: retry on database lock (default True)
+        :return: number of rows removed
+
+        """
+        return self._cache.expire(now=now, retry=retry)
+
+    cleanup_expired = expire
+
+    def close(self):
+        """Close the underlying cache connection for this thread."""
+        self._cache.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+
+class TaggedDeque(_TaggedQueueMixin, Deque):
+    """Persistent double-ended queue with durable queue-item tags.
+
+    Sequence keys are allocated by Cache.push and remain stable when tagged
+    items are deleted. The tag is stored on the same Cache row as the value,
+    so each pull, expired-row deletion, and tag-cleanup batch removes the
+    queue value and tag association atomically in SQLite.
+
+    >>> queue = TaggedDeque()
+    >>> first = queue.append('batch-one', tag='batch-1')
+    >>> first
+    500000000000000
+    >>> queue.appendleft('front-item', tag='batch-2')
+    499999999999999
+    >>> queue.pull()
+    TaggedItem(sequence=499999999999999, value='front-item', tag='batch-2')
+    >>> queue.tag_map()
+    {500000000000000: 'batch-1'}
+    >>> queue.remove_tag('batch-1')
+    1
+    >>> queue.close()
+
+    """
+
+    def __init__(
+        self, iterable=(), directory=None, maxlen=None, tag_index=True
+    ):
+        """Initialize a tagged deque in directory.
+
+        :param iterable: initial untagged values appended to the back
+        :param str directory: cache directory (default temporary directory)
+        :param int maxlen: optional maximum queue length
+        :param bool tag_index: create the persistent partial tag index
+
+        """
+        self._tag_index_enabled = bool(tag_index)
+        super().__init__(directory=directory, maxlen=maxlen)
+        if self._tag_index_enabled:
+            self._cache.create_tag_index()
+        else:
+            self._cache.drop_tag_index()
+        self._extend(iterable)
+
+    @classmethod
+    def fromcache(cls, cache, iterable=(), maxlen=None, tag_index=True):
+        """Initialize a tagged deque using an existing Cache.
+
+        :param Cache cache: cache containing the queue rows
+        :param iterable: initial untagged values appended to the back
+        :param int maxlen: optional maximum queue length
+        :param bool tag_index: create the persistent partial tag index
+        :return: initialized tagged deque
+
+        """
+        self = cls.__new__(cls)
+        self._cache = cache
+        self._maxlen = float('inf') if maxlen is None else maxlen
+        self._tag_index_enabled = bool(tag_index)
+        if self._tag_index_enabled:
+            cache.create_tag_index()
+        else:
+            cache.drop_tag_index()
+        self._extend(iterable)
+        return self
+
+    @property
+    def tag_index(self):
+        """Whether the persistent Cache_tag_rowid index is enabled."""
+        return bool(self._cache.tag_index)
+
+    def create_tag_index(self):
+        """Create the persistent tag index on the queue cache."""
+        self._cache.create_tag_index()
+        self._tag_index_enabled = True
+
+    def drop_tag_index(self):
+        """Drop the persistent tag index on the queue cache."""
+        self._cache.drop_tag_index()
+        self._tag_index_enabled = False
+
+    def push(self, value, tag=None, expire=None, side='back'):
+        """Push a tagged item to either end and return its stable sequence.
+
+        The insert and optional max-length trimming run in one transaction.
+
+        :param value: serializable queue value
+        :param tag: batch label persisted with the item
+        :param float expire: seconds until the item expires
+        :param str side: back (default) or front
+        :return: stable integer sequence key
+        :raises ValueError: if side is invalid
+
+        """
+        if side not in ('front', 'back'):
+            raise ValueError("side must be 'front' or 'back'")
+
+        with self._cache.transact(retry=True):
+            sequence = self._cache.push(
+                value,
+                side=side,
+                expire=expire,
+                tag=tag,
+                retry=True,
+            )
+            if len(self._cache) > self._maxlen:
+                if side == 'back':
+                    self._popleft()
+                else:
+                    self._pop()
+
+        return sequence
+
+    def append(self, value, tag=None, expire=None):
+        """Append a tagged item to the back and return its sequence."""
+        return self.push(value, tag=tag, expire=expire, side='back')
+
+    def appendleft(self, value, tag=None, expire=None):
+        """Append a tagged item to the front and return its sequence."""
+        return self.push(value, tag=tag, expire=expire, side='front')
+
+    push_right = append
+    push_left = appendleft
+
+    def pull(self, side='front', default=None):
+        """Pull and remove the tagged item from side.
+
+        :param str side: front (default) or back
+        :param default: value returned when the queue has no live item
+        :return: TaggedItem, or default when empty
+
+        """
+        result = self._cache.pull(
+            default=(None, ENOVAL),
+            side=side,
+            tag=True,
+            retry=True,
+        )
+        (sequence, value), tag = result
+        if sequence is None:
+            return default
+        return TaggedItem(sequence, value, tag)
+
+    pull_tagged = pull
+
+    def pop_tagged(self, side='front'):
+        """Pull a tagged item or raise IndexError when empty."""
+        item = self.pull(side=side)
+        if item is None:
+            raise IndexError('pull from an empty tagged deque')
+        return item
+
+    def popleft_tagged(self):
+        """Pull and return the tagged item at the front."""
+        return self.pop_tagged(side='front')
+
+    def pop_right_tagged(self):
+        """Pull and return the tagged item at the back."""
+        return self.pop_tagged(side='back')
+
+    def items(self, tag=None):
+        """Return tagged items in front-to-back order, optionally filtered."""
+        return self.tagged_items(tag=tag)
+
+
+class TaggedQueue(TaggedDeque):
+    """Queue-oriented public name for TaggedDeque."""
+
+    __slots__ = ()
+
+
+class TaggedIndex(_TaggedQueueMixin):
+    """Persistent ordered index whose queue rows carry durable tags.
+
+    Sequence keys are the mapping keys and can be inspected directly with
+    index[sequence]. Tag operations use the same Cache row transaction as
+    the underlying queue operations.
+
+    >>> index = TaggedIndex()
+    >>> sequence = index.push('value', tag='batch')
+    >>> sequence
+    500000000000000
+    >>> index.pull_tagged()
+    TaggedItem(sequence=500000000000000, value='value', tag='batch')
+    >>> index.close()
+
+    """
+
+    def __init__(self, directory=None, tag_index=True):
+        """Initialize a tagged index in directory.
+
+        :param str directory: cache directory (default temporary directory)
+        :param bool tag_index: create the persistent partial tag index
+
+        """
+        self._tag_index_enabled = bool(tag_index)
+        self._cache = Cache(directory, eviction_policy='none')
+        if self._tag_index_enabled:
+            self._cache.create_tag_index()
+        else:
+            self._cache.drop_tag_index()
+
+    @classmethod
+    def fromcache(cls, cache, tag_index=True):
+        """Initialize a tagged index using an existing Cache."""
+        self = cls.__new__(cls)
+        self._cache = cache
+        self._tag_index_enabled = bool(tag_index)
+        if self._tag_index_enabled:
+            cache.create_tag_index()
+        else:
+            cache.drop_tag_index()
+        return self
+
+    def __len__(self):
+        """Return the number of queue rows in the index."""
+        return len(self._cache)
+
+    def __iter__(self):
+        """Iterate sequence keys in cache order."""
+        return iter(self._cache)
+
+    def __getitem__(self, key):
+        """Return the value stored at sequence key."""
+        return self._cache[key]
+
+    def __contains__(self, key):
+        """Return whether sequence key exists."""
+        return key in self._cache
+
+    @property
+    def tag_index(self):
+        return bool(self._cache.tag_index)
+
+    def create_tag_index(self):
+        self._cache.create_tag_index()
+        self._tag_index_enabled = True
+
+    def drop_tag_index(self):
+        self._cache.drop_tag_index()
+        self._tag_index_enabled = False
+
+    def push(
+        self, value, tag=None, expire=None, prefix=None, side='back'
+    ):
+        """Push a tagged queue value and return its sequence key."""
+        return self._cache.push(
+            value,
+            prefix=prefix,
+            side=side,
+            expire=expire,
+            tag=tag,
+            retry=True,
+        )
+
+    def pull_tagged(self, prefix=None, side='front', default=None):
+        """Pull a tagged sequence/value/tag item from a queue."""
+        result = self._cache.pull(
+            prefix=prefix,
+            default=(None, ENOVAL),
+            side=side,
+            tag=True,
+            retry=True,
+        )
+        (sequence, value), tag = result
+        if sequence is None:
+            return default
+        return TaggedItem(sequence, value, tag)
+
+    def pull(self, prefix=None, side='front', default=None):
+        """Pull a tagged item; use Cache.pull for key/value pairs."""
+        return self.pull_tagged(
+            prefix=prefix, side=side, default=default
+        )
+
+
+TagIndex = TaggedIndex
 
 
 class Index(MutableMapping):
