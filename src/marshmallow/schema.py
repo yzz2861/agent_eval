@@ -20,6 +20,13 @@ from itertools import zip_longest
 
 from marshmallow import class_registry, types
 from marshmallow import fields as ma_fields
+from marshmallow.budget import (
+    ErrorView,
+    ValidationBudget,
+    budget_scope,
+    get_current_budget,
+    path_scope,
+)
 from marshmallow.constants import EXCLUDE, INCLUDE, RAISE, missing
 from marshmallow.decorators import (
     POST_DUMP,
@@ -59,6 +66,9 @@ def _get_fields(attrs) -> list[tuple[str, Field]]:
         if isinstance(field_value, ma_fields.Field):
             ret.append((field_name, field_value))
     return ret
+
+
+_UNSET = object()
 
 
 # This function allows Schemas to inherit from non-Schema classes and ensures
@@ -220,6 +230,9 @@ class SchemaOpts:
         self.unknown = getattr(meta, "unknown", RAISE)
         self.register = getattr(meta, "register", True)
         self.many = getattr(meta, "many", False)
+        self.validation_budget = getattr(meta, "validation_budget", None)
+        if self.validation_budget is None:
+            self.validation_budget = getattr(meta, "budget", None)
 
 
 class Schema(metaclass=SchemaMeta):
@@ -268,6 +281,9 @@ class Schema(metaclass=SchemaMeta):
         will be ignored. Use dot delimiters to specify nested fields.
     :param unknown: Whether to exclude, include, or raise an error for unknown
         fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
+    :param validation_budget: Maximum number of subfield conversions allowed by
+        this call. May be an int or a `ValidationBudget` instance.
+    :param budget: Alias for ``validation_budget``.
 
     .. versionchanged:: 3.0.0
         Remove ``prefix`` parameter.
@@ -398,6 +414,8 @@ class Schema(metaclass=SchemaMeta):
         """Whether to exclude, include, or raise an error for unknown fields in the data.
         Use `EXCLUDE`, `INCLUDE` or `RAISE`.
         """
+        validation_budget: typing.ClassVar[int | ValidationBudget | None]
+        """Default maximum number of subfield conversions allowed per call."""
         register: typing.ClassVar[bool]
         """Whether to register the `Schema <marshmallow.Schema>` with marshmallow's internal
         class registry. Must be `True` if you intend to refer to this `Schema <marshmallow.Schema>`
@@ -415,6 +433,8 @@ class Schema(metaclass=SchemaMeta):
         dump_only: types.StrSequenceOrSet = (),
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        validation_budget: int | ValidationBudget | None = None,
+        budget: int | ValidationBudget | None = None,
     ):
         # Raise error if only or exclude is passed as string, not list of strings
         if only is not None and not is_collection(only):
@@ -434,6 +454,16 @@ class Schema(metaclass=SchemaMeta):
         self.unknown: types.UnknownOption = (
             self.opts.unknown if unknown is None else unknown
         )
+        self.validation_budget = (
+            validation_budget
+            if validation_budget is not None
+            else budget
+            if budget is not None
+            else self.opts.validation_budget
+        )
+        self._active_budget: ValidationBudget | None = None
+        self.last_budget: ValidationBudget | None = None
+        self.last_validation_budget: ValidationBudget | None = None
         self._normalize_nested_options()
         #: Dictionary mapping field_names -> :class:`Field` objects
         self.fields: dict[str, Field] = {}
@@ -521,7 +551,8 @@ class Schema(metaclass=SchemaMeta):
         try:
             value = getter_func(data)
         except ValidationError as error:
-            error_store.store_error(error.messages, field_name, index=index)
+            if len(error.messages):
+                error_store.store_error(error.messages, field_name, index=index)
             # When a Nested field fails validation, the marshalled data is stored
             # on the ValidationError's valid_data attribute
             return error.valid_data or missing
@@ -626,17 +657,19 @@ class Schema(metaclass=SchemaMeta):
                 error_store.store_error([self.error_messages["type"]], index=index)
                 ret_l = []
             else:
-                ret_l = [
-                    self._deserialize(
-                        d,
-                        error_store=error_store,
-                        many=False,
-                        partial=partial,
-                        unknown=unknown,
-                        index=idx,
-                    )
-                    for idx, d in enumerate(data)
-                ]
+                ret_l = []
+                for idx, item in enumerate(data):
+                    with path_scope(idx):
+                        ret_l.append(
+                            self._deserialize(
+                                item,
+                                error_store=error_store,
+                                many=False,
+                                partial=partial,
+                                unknown=unknown,
+                                index=idx,
+                            )
+                        )
             return ret_l
         ret_d = self.dict_class()
         # Check data is a dict
@@ -677,13 +710,14 @@ class Schema(metaclass=SchemaMeta):
                         **d_kwargs,
                     )
 
-                value = self._call_and_store(
-                    getter_func=getter,
-                    data=raw_value,
-                    field_name=field_name,
-                    error_store=error_store,
-                    index=index,
-                )
+                with path_scope(field_name):
+                    value = self._call_and_store(
+                        getter_func=getter,
+                        data=raw_value,
+                        field_name=field_name,
+                        error_store=error_store,
+                        index=index,
+                    )
                 if value is not missing:
                     key = field_obj.attribute or attr_name
                     set_value(ret_d, key, value)
@@ -711,6 +745,10 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        validation_budget: int | ValidationBudget | None | object = _UNSET,
+        budget: int | ValidationBudget | None | object = _UNSET,
+        max_validations: int | None = None,
+        max_conversions: int | None = None,
     ):
         """Deserialize a data structure to an object defined by this Schema's fields.
 
@@ -724,6 +762,9 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param validation_budget: Maximum number of subfield conversions allowed
+            by this call. May be an int or a `ValidationBudget` instance.
+        :param budget: Alias for ``validation_budget``.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -731,8 +772,16 @@ class Schema(metaclass=SchemaMeta):
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if invalid data are passed.
         """
+        budget_obj = self._resolve_budget(
+            validation_budget, budget, max_validations, max_conversions
+        )
         return self._do_load(
-            data, many=many, partial=partial, unknown=unknown, postprocess=True
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            postprocess=True,
+            budget=budget_obj,
         )
 
     def loads(
@@ -743,6 +792,10 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        validation_budget: int | ValidationBudget | None | object = _UNSET,
+        budget: int | ValidationBudget | None | object = _UNSET,
+        max_validations: int | None = None,
+        max_conversions: int | None = None,
         **kwargs,
     ):
         """Same as :meth:`load`, except it uses `marshmallow.Schema.Meta.render_module` to deserialize
@@ -758,6 +811,9 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param validation_budget: Maximum number of subfield conversions allowed
+            by this call. May be an int or a `ValidationBudget` instance.
+        :param budget: Alias for ``validation_budget``.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -768,7 +824,16 @@ class Schema(metaclass=SchemaMeta):
             Rename ``json_module`` parameter to ``s``.
         """
         data = self.opts.render_module.loads(s, **kwargs)
-        return self.load(data, many=many, partial=partial, unknown=unknown)
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            validation_budget=validation_budget,
+            budget=budget,
+            max_validations=max_validations,
+            max_conversions=max_conversions,
+        )
 
     def _run_validator(
         self,
@@ -812,13 +877,47 @@ class Schema(metaclass=SchemaMeta):
                     data_key = field_name
             error_store.store_error(err.messages, data_key, index=index)
 
+    def _resolve_budget(
+        self,
+        validation_budget=_UNSET,
+        budget=_UNSET,
+        max_validations: int | None = None,
+        max_conversions: int | None = None,
+    ) -> ValidationBudget | None:
+        """Resolve the budget passed to this call, falling back to an active
+        (nested) call budget or the schema's configured budget.
+        """
+        selected = _UNSET
+        for value in (validation_budget, budget, max_validations, max_conversions):
+            if value is not _UNSET and value is not None:
+                selected = value
+                break
+
+        if selected is _UNSET:
+            current = get_current_budget()
+            if current is not None:
+                return current
+            selected = self.validation_budget
+
+        if selected is None or selected is _UNSET:
+            return None
+        if isinstance(selected, ValidationBudget):
+            return selected
+        return ValidationBudget(selected)
+
     def validate(
         self,
         data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
         *,
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
-    ) -> dict[str, list[str]]:
+        validation_budget: int | ValidationBudget | None | object = _UNSET,
+        budget: int | ValidationBudget | None | object = _UNSET,
+        max_validations: int | None = None,
+        max_conversions: int | None = None,
+        with_view: bool | None = None,
+        return_view: bool | None = None,
+    ) -> dict[str, typing.Any] | ErrorView:
         """Validate `data` against the schema, returning a dictionary of
         validation errors.
 
@@ -829,12 +928,32 @@ class Schema(metaclass=SchemaMeta):
             any fields declared. Propagates down to ``Nested`` fields as well. If
             its value is an iterable, only missing fields listed in that iterable
             will be ignored. Use dot delimiters to specify nested fields.
+        :param validation_budget: Maximum number of subfield conversions allowed
+            by this call. Partial results include ``UNCHECKED`` sentinels for
+            subfields the budget could not cover.
         :return: A dictionary of validation errors.
         """
+        budget_obj = self._resolve_budget(
+            validation_budget, budget, max_validations, max_conversions
+        )
+        want_view = with_view if with_view is not None else return_view
         try:
-            self._do_load(data, many=many, partial=partial, postprocess=False)
+            self._do_load(
+                data,
+                many=many,
+                partial=partial,
+                postprocess=False,
+                budget=budget_obj,
+            )
         except ValidationError as exc:
+            if exc.unchecked or want_view:
+                return exc.error_view
             return typing.cast("dict[str, list[str]]", exc.messages)
+        if want_view:
+            return ErrorView(
+                budget=budget_obj,
+                unchecked=budget_obj.unchecked if budget_obj is not None else (),
+            )
         return {}
 
     ##### Private Helpers #####
@@ -847,6 +966,7 @@ class Schema(metaclass=SchemaMeta):
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
         postprocess: bool = True,
+        budget: ValidationBudget | None = None,
     ):
         """Deserialize `data`, returning the deserialized result.
         This method is private API.
@@ -864,71 +984,27 @@ class Schema(metaclass=SchemaMeta):
         :param postprocess: Whether to run post_load methods.
         :return: Deserialized data
         """
-        error_store = ErrorStore()
-        errors: dict[str, list[str]] = {}
-        many = self.many if many is None else bool(many)
-        unknown = self.unknown if unknown is None else unknown
-        if partial is None:
-            partial = self.partial
-        # Run preprocessors
-        if self._hooks[PRE_LOAD]:
-            try:
-                processed_data = self._invoke_load_processors(
-                    PRE_LOAD,
-                    data,
-                    many=many,
-                    original_data=data,
-                    partial=partial,
-                    unknown=unknown,
-                )
-            except ValidationError as err:
-                errors = err.normalized_messages()
-                result: list | dict | None = None
-        else:
-            processed_data = data
-        if not errors:
-            # Deserialize data
-            result = self._deserialize(
-                processed_data,
-                error_store=error_store,
-                many=many,
-                partial=partial,
-                unknown=unknown,
-            )
-            # Run field-level validation
-            self._invoke_field_validators(
-                error_store=error_store, data=result, many=many
-            )
-            # Run schema-level validation
-            if self._hooks[VALIDATES_SCHEMA]:
-                field_errors = bool(error_store.errors)
-                self._invoke_schema_validators(
-                    error_store=error_store,
-                    pass_collection=True,
-                    data=result,
-                    original_data=data,
-                    many=many,
-                    partial=partial,
-                    unknown=unknown,
-                    field_errors=field_errors,
-                )
-                self._invoke_schema_validators(
-                    error_store=error_store,
-                    pass_collection=False,
-                    data=result,
-                    original_data=data,
-                    many=many,
-                    partial=partial,
-                    unknown=unknown,
-                    field_errors=field_errors,
-                )
-            errors = error_store.errors
-            # Run post processors
-            if not errors and postprocess and self._hooks[POST_LOAD]:
+        if budget is None:
+            budget = get_current_budget()
+        scope = budget_scope(budget)
+        scope.__enter__()
+        previous_budget = self._active_budget
+        self._active_budget = budget
+        self.last_budget = budget
+        self.last_validation_budget = budget
+        try:
+            error_store = ErrorStore()
+            errors: dict[str, list[str]] = {}
+            many = self.many if many is None else bool(many)
+            unknown = self.unknown if unknown is None else unknown
+            if partial is None:
+                partial = self.partial
+            # Run preprocessors
+            if self._hooks[PRE_LOAD]:
                 try:
-                    result = self._invoke_load_processors(
-                        POST_LOAD,
-                        result,
+                    processed_data = self._invoke_load_processors(
+                        PRE_LOAD,
+                        data,
                         many=many,
                         original_data=data,
                         partial=partial,
@@ -936,12 +1012,84 @@ class Schema(metaclass=SchemaMeta):
                     )
                 except ValidationError as err:
                     errors = err.normalized_messages()
-        if errors:
-            exc = ValidationError(errors, data=data, valid_data=result)
-            self.handle_error(exc, data, many=many, partial=partial)
-            raise exc
+                    result: list | dict | None = None
+            else:
+                processed_data = data
+            if not errors:
+                # Deserialize data
+                result = self._deserialize(
+                    processed_data,
+                    error_store=error_store,
+                    many=many,
+                    partial=partial,
+                    unknown=unknown,
+                )
+                unchecked = budget.unchecked if budget is not None else ()
+                # Run field-level validation
+                self._invoke_field_validators(
+                    error_store=error_store, data=result, many=many
+                )
+                # Run schema-level validation
+                if self._hooks[VALIDATES_SCHEMA] and not unchecked:
+                    field_errors = bool(error_store.errors)
+                    self._invoke_schema_validators(
+                        error_store=error_store,
+                        pass_collection=True,
+                        data=result,
+                        original_data=data,
+                        many=many,
+                        partial=partial,
+                        unknown=unknown,
+                        field_errors=field_errors,
+                    )
+                    self._invoke_schema_validators(
+                        error_store=error_store,
+                        pass_collection=False,
+                        data=result,
+                        original_data=data,
+                        many=many,
+                        partial=partial,
+                        unknown=unknown,
+                        field_errors=field_errors,
+                    )
+                errors = error_store.errors
+                unchecked = budget.unchecked if budget is not None else ()
+                # Run post processors
+                if (
+                    not errors
+                    and not unchecked
+                    and postprocess
+                    and self._hooks[POST_LOAD]
+                ):
+                    try:
+                        result = self._invoke_load_processors(
+                            POST_LOAD,
+                            result,
+                            many=many,
+                            original_data=data,
+                            partial=partial,
+                            unknown=unknown,
+                        )
+                    except ValidationError as err:
+                        errors = err.normalized_messages()
+            else:
+                result = None
+                unchecked = budget.unchecked if budget is not None else ()
+            if errors or unchecked:
+                exc = ValidationError(
+                    errors,
+                    data=data,
+                    valid_data=result,
+                    unchecked=unchecked,
+                    budget=budget,
+                )
+                self.handle_error(exc, data, many=many, partial=partial)
+                raise exc
 
-        return result
+            return result
+        finally:
+            self._active_budget = previous_budget
+            scope.__exit__(None, None, None)
 
     def _normalize_nested_options(self) -> None:
         """Apply then flatten nested schema options.

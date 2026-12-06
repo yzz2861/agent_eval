@@ -20,12 +20,38 @@ You can register schema-level validation functions for a :class:`Schema` using t
                 raise ValidationError("field_a must be greater than field_b")
 
 
-    schema = NumberSchema()
+schema = NumberSchema()
+try:
+    schema.load({"field_a": 1, "field_b": 2})
+except ValidationError as err:
+    err.messages["_schema"]
+# => ["field_a must be greater than field_b"]
+
+Limiting subfield conversions
+-----------------------------
+
+Applications that validate large batches can cap how many subfield
+conversions a single ``load``/``validate`` call performs.  The budget is
+shared by nested schemas and each subfield costs one unit by default.  Fields
+left unchecked because the budget ran out are represented by the
+`marshmallow.UNCHECKED` sentinel and listed on the error object.
+
+.. code-block:: python
+
+    from marshmallow import Schema, ValidationError, fields
+
+    budget_schema = NumberSchema()
     try:
-        schema.load({"field_a": 1, "field_b": 2})
+        budget_schema.load(
+            {"field_a": 1, "field_b": 2}, validation_budget=1
+        )
     except ValidationError as err:
-        err.messages["_schema"]
-    # => ["field_a must be greater than field_b"]
+        err.unchecked.paths
+        # => ["field_b"]
+
+``Schema.validate`` returns an `marshmallow.ErrorView` when unchecked fields
+remain.  The view is dict-compatible and provides ``unchecked``,
+``errors_at``, ``status``, and nested path lookups via ``get``.
 
 Storing errors on specific fields
 ---------------------------------

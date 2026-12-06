@@ -29,6 +29,12 @@ else:
     MonkeyPatch.patch_fromisoformat()
 
 from marshmallow import class_registry, types, utils, validate
+from marshmallow.budget import (
+    UNCHECKED,
+    get_current_budget,
+    get_validation_path,
+    path_scope,
+)
 from marshmallow.constants import missing as missing_
 from marshmallow.exceptions import (
     StringNotCollectionError,
@@ -179,6 +185,12 @@ class Field(typing.Generic[_InternalT]):
     #  to exist as attributes on the objects to serialize. Set this to False
     #  for those fields
     _CHECK_ATTRIBUTE = True
+
+    #: Whether processing this field consumes a unit of validation budget.
+    #: Container fields leave the charge to their child fields.
+    _counts_toward_budget = True
+    #: Default number of budget units charged for one subfield conversion.
+    _budget_cost = 1
 
     #: Default error messages for various kinds of errors. The keys in this dictionary
     #: are passed to `Field.make_error`. The values are error messages passed to
@@ -375,6 +387,32 @@ class Field(typing.Generic[_InternalT]):
         :raise ValidationError: If an invalid value is passed or if a required value
             is missing.
         """
+        budget = get_current_budget()
+        if budget is None and self.root is not None:
+            budget = getattr(self.root, "_active_budget", None)
+        cost = getattr(self, "budget_cost", None)
+        if cost is None and self.metadata:
+            cost = self.metadata.get("budget_cost")
+            if cost is None:
+                cost = self.metadata.get("validation_cost")
+        if cost is None:
+            cost = getattr(self, "validation_cost", self._budget_cost)
+        if callable(cost):
+            cost = cost(value)
+        if cost is None:
+            cost = 0
+        path = get_validation_path()
+        if (
+            budget is not None
+            and self._counts_toward_budget
+            and not budget.can_consume(cost)
+        ):
+            budget.exhausted = True
+            if budget.exhausted_at is None:
+                budget.exhausted_at = path
+            budget.mark_unchecked(path)
+            return UNCHECKED
+
         # Validate required fields, deserialize, then validate
         # deserialized value
         self._validate_missing(value)
@@ -389,14 +427,23 @@ class Field(typing.Generic[_InternalT]):
         if self.allow_none and value is None:
             return None
 
-        output = self._deserialize(value, attr, data, **kwargs)
-        # Apply validators
-        self._validate(output)
+        reserved = False
+        if budget is not None and self._counts_toward_budget:
+            if not budget.begin(path, cost):
+                return UNCHECKED
+            reserved = True
+        try:
+            output = self._deserialize(value, attr, data, **kwargs)
+            # Apply validators
+            self._validate(output)
 
-        # Apply post_load functions
-        for func in self.post_load:
-            output = func(output)
-        return output
+            # Apply post_load functions
+            for func in self.post_load:
+                output = func(output)
+            return output
+        finally:
+            if reserved:
+                budget.end(path)
 
     # Methods for concrete classes to override.
 
@@ -531,6 +578,7 @@ class Nested(Field):
 
     #: Default error messages.
     default_error_messages = {"type": "Invalid type."}
+    _counts_toward_budget = False
 
     def __init__(
         self,
@@ -643,7 +691,10 @@ class Nested(Field):
             valid_data = self.schema.load(value, unknown=self.unknown, partial=partial)
         except ValidationError as error:
             raise ValidationError(
-                error.messages, valid_data=error.valid_data
+                error.messages,
+                valid_data=error.valid_data,
+                unchecked=error.unchecked,
+                budget=error.budget,
             ) from error
         return valid_data
 
@@ -746,6 +797,7 @@ class List(Field[list[_InternalT | None]]):
 
     #: Default error messages.
     default_error_messages = {"invalid": "Not a valid list."}
+    _counts_toward_budget = False
 
     def __init__(
         self,
@@ -784,12 +836,14 @@ class List(Field[list[_InternalT | None]]):
         result = []
         errors = {}
         for idx, each in enumerate(value):
-            try:
-                result.append(self.inner.deserialize(each, **kwargs))
-            except ValidationError as error:
-                if error.valid_data is not None:
-                    result.append(typing.cast("_InternalT", error.valid_data))
-                errors.update({idx: error.messages})
+            with path_scope(idx):
+                try:
+                    result.append(self.inner.deserialize(each, **kwargs))
+                except ValidationError as error:
+                    if error.valid_data is not None:
+                        result.append(typing.cast("_InternalT", error.valid_data))
+                    if len(error.messages):
+                        errors.update({idx: error.messages})
         if errors:
             raise ValidationError(errors, valid_data=result)
         return result
@@ -817,6 +871,7 @@ class Tuple(Field[tuple]):
 
     #: Default error messages.
     default_error_messages = {"invalid": "Not a valid tuple."}
+    _counts_toward_budget = False
 
     def __init__(
         self,
@@ -879,12 +934,14 @@ class Tuple(Field[tuple]):
         errors = {}
 
         for idx, (field, each) in enumerate(zip(self.tuple_fields, value, strict=True)):
-            try:
-                result.append(field.deserialize(each, **kwargs))
-            except ValidationError as error:
-                if error.valid_data is not None:
-                    result.append(error.valid_data)
-                errors.update({idx: error.messages})
+            with path_scope(idx):
+                try:
+                    result.append(field.deserialize(each, **kwargs))
+                except ValidationError as error:
+                    if error.valid_data is not None:
+                        result.append(error.valid_data)
+                    if len(error.messages):
+                        errors.update({idx: error.messages})
         if errors:
             raise ValidationError(errors, valid_data=result)
 
@@ -1615,6 +1672,7 @@ class Mapping(Field[_MappingT], metaclass=abc.ABCMeta):
 
     #: Default error messages.
     default_error_messages = {"invalid": "Not a valid mapping type."}
+    _counts_toward_budget = False
 
     def __init__(
         self,
@@ -1699,10 +1757,12 @@ class Mapping(Field[_MappingT], metaclass=abc.ABCMeta):
         else:
             keys = {}
             for key in value:
-                try:
-                    keys[key] = self.key_field.deserialize(key, **kwargs)
-                except ValidationError as error:
-                    errors[key]["key"] = error.messages
+                with path_scope(key):
+                    try:
+                        keys[key] = self.key_field.deserialize(key, **kwargs)
+                    except ValidationError as error:
+                        if len(error.messages):
+                            errors[key]["key"] = error.messages
 
         # Deserialize values
         result = self.mapping_type()
@@ -1712,15 +1772,17 @@ class Mapping(Field[_MappingT], metaclass=abc.ABCMeta):
                     result[keys[k]] = v
         else:
             for key, val in value.items():
-                try:
-                    deser_val = self.value_field.deserialize(val, **kwargs)
-                except ValidationError as error:
-                    errors[key]["value"] = error.messages
-                    if error.valid_data is not None and key in keys:
-                        result[keys[key]] = error.valid_data
-                else:
-                    if key in keys:
-                        result[keys[key]] = deser_val
+                with path_scope(key):
+                    try:
+                        deser_val = self.value_field.deserialize(val, **kwargs)
+                    except ValidationError as error:
+                        if len(error.messages):
+                            errors[key]["value"] = error.messages
+                        if error.valid_data is not None and key in keys:
+                            result[keys[key]] = error.valid_data
+                    else:
+                        if key in keys:
+                            result[keys[key]] = deser_val
 
         if errors:
             raise ValidationError(errors, valid_data=result)
