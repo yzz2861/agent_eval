@@ -26,6 +26,7 @@ from ._cookie_helpers import (
 )
 from .abc import AbstractStreamWriter
 from .base_protocol import BaseProtocol
+from .body_split import BodySplit
 from .client_exceptions import (
     ClientConnectionError,
     ClientOSError,
@@ -856,6 +857,35 @@ class ClientResponse(HeadersMixin):
             if content._on_chunk_received is not None:
                 content._on_chunk_received = None
         self._released = True
+
+    def split_body(
+        self, *, max_lag: int, validator_name: str = "validator"
+    ) -> BodySplit:
+        """Explicitly split this response body into disk and validation reads.
+
+        The response's existing content stream is the primary/disk reader and
+        keeps its usual readany() and async-iteration EOF behavior. The
+        returned BodySplit.validator reader receives an independent copy of the
+        body chunks. If that reader's unconsumed backlog exceeds max_lag
+        bytes, it alone receives BodySplitLagExceeded and is detached; the
+        primary reader and connection remain usable.
+
+        This is opt-in. Call it before consuming the response body and keep
+        the returned BodySplit alive while both readers are active.
+        """
+        if self.content is None:  # type: ignore[unreachable]
+            raise RuntimeError("Response has not been started")
+        return BodySplit(
+            self.content,
+            max_lag=max_lag,
+            validator_name=validator_name,
+        )
+
+    def enable_body_split(
+        self, *, max_lag: int, validator_name: str = "validator"
+    ) -> BodySplit:
+        """Alias for split_body emphasizing opt-in activation."""
+        return self.split_body(max_lag=max_lag, validator_name=validator_name)
 
     async def wait_for_close(self) -> None:
         if self.__writer is not None:

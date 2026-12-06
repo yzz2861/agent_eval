@@ -253,6 +253,7 @@ into `StreamReader`) is then handed to `web_protocol.RequestHandler` and
 | 1.13 | Vendored llhttp version drift | S / T | An upstream llhttp CVE not picked up by aiohttp's vendoring cadence remains exploitable until `make generate-llhttp` is re-run and released. | Medium |
 | 1.14 | Build/regen of llhttp (`make generate-llhttp`) | S / T | Local tampering or supply-chain compromise of the npm `llhttp` package gets baked into the vendored C. Covered in [§5.19](#519-build--release-supply-chain) but originates here. | Medium |
 | 1.15 | `Content-Encoding` coding chain | D | RFC 9110 §8.4 allows several nested codings; each layer multiplies the decompression amplification available from a small wire body (~1000× per gzip layer), so unbounded chains make zip bombs cheap against servers and clients alike. An inner coding can also consume the outer coding's output while producing nothing, so no output reaches the reader and flow control never pauses the parser. | Medium |
+| 1.16 | Opt-in client body split / validator branch | D | `ClientResponse.split_body(max_lag=...)` adds a second in-memory reader for a validation coroutine. A stalled validator can accumulate forwarded chunks; the byte budget detaches that branch with `BodySplitLagExceeded` once its unconsumed backlog is greater than `max_lag`. A single forwarded chunk can overshoot the budget by its own length because chunk bytes are shared by reference rather than copied. | Low (opt-in; caller-controlled budget) |
 
 **Mitigations.**
 
@@ -273,6 +274,7 @@ into `StreamReader`) is then handed to `web_protocol.RequestHandler` and
 | 1.13 | llhttp version drift | Manual upgrade via `make generate-llhttp`; vendor pinned in `vendor/llhttp/package.json`. | Track upstream releases (e.g. via Dependabot rule for `vendor/llhttp/package.json`), bump on every llhttp release, regenerate in CI. |
 | 1.14 | npm-side compromise of `llhttp` | The vendored output is checked into git, so a compromise during a future regen would be detectable in PR review. See [§5.19](#519-build--release-supply-chain). | **Make the llhttp build reproducible: pin Node.js version, commit the npm lockfile, and on every bump verify the regenerated C against upstream's release tarballs before committing.** |
 | 1.15 | Nested coding amplification | `http_parser.py:parse_content_encoding` decodes at most `MAX_CONTENT_CODINGS = 2` codings and raises `ContentEncodingError` beyond that instead of decoding or silently passing compressed bytes through. Unknown codings anywhere in the chain disable decoding. `DeflateBuffer` drains the stage nearest the output first, keeping each stage's intermediate buffer to a small multiple of `max_length` rather than the full decompressed stream. A coding fed by another coding must pay for its input with output (`_DecompressStage.decompress`): each output byte covers two input bytes, at most `MAX_UNPAID_CODING_INPUT` (256 KiB) may be owed, and `DeflateBuffer.feed_data` asks the outer coding for no more than that per call, whatever the reader's buffer limits; past that the body is refused with `ContentEncodingError`. At EOF every stage must end exactly on a stream/frame/member boundary (`stream_complete` on each decompressor; gzip/zstd keep the spent decompressor observable by deferring its replacement until the next member's data arrives): a gzip stream cut before its 8-byte trailer inflates in full and previously passed through silently. | None. |
+| 1.16 | Slow secondary reader in an explicit body split | The split is disabled by default. When enabled, the original `ClientResponse.content` remains the primary/disk reader and the only socket-driven consumer, so its `readany()`/iteration EOF semantics and existing flow-control path are unchanged. A chunk hook forwards the same bytes to a `BodySplit.validator` `StreamReader` with its own queue. After each delivery, the branch's unread size is compared with `max_lag`; exceeding it clears the queued branch buffer, stores `BodySplitLagExceeded` on that branch, removes the split hooks/watcher, and leaves the primary reader running. Source exceptions are broadcast through `StreamReader` exception callbacks to branches that are still active. `tests/test_body_split.py` verifies a validator stopped after the third block is evicted while disk output is complete, the pooled connection serves a second request, and one underlying error reaches both active readers. | **User**: choose `max_lag` from an explicit memory budget and ensure validator tasks are awaited or cancelled. The budget bounds accumulated queue backlog but not the size of one already-received chunk; ordinary response read limits and chunk sizes still apply. |
 
 **Past advisories / hardening (recap).**
 
@@ -333,6 +335,11 @@ into `StreamReader`) is then handed to `web_protocol.RequestHandler` and
   Now rejected at the point it is seen, matching llhttp (request line,
   headers, chunk-size, trailers). Not a vulnerability because no proxy would
   pipeline requests from multiple clients and forward raw LFs to the backend.
+- **Body-split hardening (unreleased)** — the opt-in `BodySplit` fan-out keeps
+  the original response stream as the disk reader, isolates a lagging
+  validator behind a caller-supplied byte budget, and broadcasts source
+  errors to active branches; the scenario is covered by
+  `tests/test_body_split.py`.
 
 These are all currently in place; this section assumes no regression.
 

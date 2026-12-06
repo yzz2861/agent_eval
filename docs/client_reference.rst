@@ -1639,6 +1639,37 @@ Response object
 
       .. seealso:: :meth:`close`, :meth:`release`.
 
+   .. method:: split_body(*, max_lag, validator_name="validator")
+
+      Explicitly split the response body into the original content stream
+      and an independent validation reader.
+
+      The response's :attr:`content` stream remains the primary/disk reader
+      and preserves its normal ``readany()`` and asynchronous-iteration EOF
+      behavior. The returned :class:`aiohttp.BodySplit` provides a
+      ``validator`` StreamReader that receives forwarded chunks at its own
+      read rate.
+
+      *max_lag* is the maximum number of bytes queued in the validator
+      branch without being consumed. When the validator's backlog exceeds
+      this budget, that branch receives
+      :class:`aiohttp.BodySplitLagExceeded` and is detached; the primary
+      reader and the response connection are not closed.
+
+      Underlying body errors are propagated to every reader that is still
+      active. The split must be enabled before consuming the body and the
+      returned object should be kept alive while both readers run.
+
+      :param int max_lag: Maximum unconsumed validator backlog in bytes.
+      :param str validator_name: Name used in the lag exception.
+      :return aiohttp.BodySplit: The primary reader and validator split.
+
+      .. versionadded:: 4.0
+
+   .. method:: enable_body_split(*, max_lag, validator_name="validator")
+
+      Alias for :meth:`split_body` that makes the opt-in activation explicit.
+
    .. method:: release()
 
       It is not required to call `release` on the response
@@ -2828,6 +2859,22 @@ All exceptions are available as members of *aiohttp* module.
    3. not enough data that satisfy ``Content-Length`` HTTP header.
 
    Derived from :exc:`ClientError`
+
+.. class:: BodySplitError
+   :canonical: aiohttp.client_exceptions.BodySplitError
+
+   Base class for errors raised by an explicitly enabled response body split.
+
+
+.. class:: BodySplitLagExceeded
+   :canonical: aiohttp.client_exceptions.BodySplitLagExceeded
+
+   Raised by the validator branch of aiohttp.BodySplit when its unconsumed
+   byte backlog exceeds the configured max_lag budget. The lagging branch is
+   detached from the split; the primary/disk reader and the underlying
+   connection continue normally.
+
+   Derived from BodySplitError and ClientPayloadError.
 
 .. class:: UploadAbortedError
    :canonical: aiohttp.client_exceptions.UploadAbortedError

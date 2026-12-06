@@ -3,6 +3,7 @@ __version__ = "4.0.0a2.dev0"
 from typing import TYPE_CHECKING
 
 from . import hdrs
+from .body_split import BodySplit
 from .client import (
     BaseConnector,
     ClientConnectionError,
@@ -49,6 +50,7 @@ from .client import (
     WSServerHandshakeError,
     request,
 )
+from .client_exceptions import BodySplitError, BodySplitLagExceeded
 from .client_middleware_digest_auth import DigestAuthMiddleware
 from .client_middlewares import ClientHandlerType, ClientMiddlewareType
 from .compression_utils import set_zlib_backend
@@ -117,6 +119,9 @@ if TYPE_CHECKING:
 
 __all__: tuple[str, ...] = (
     "hdrs",
+    "BodySplit",
+    "BodySplitError",
+    "BodySplitLagExceeded",
     # client
     "AddrInfoType",
     "BaseConnector",

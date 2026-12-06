@@ -179,6 +179,59 @@ size limit and over any available data.
               buffer = b""
 
 
+Splitting a response body
+-------------------------
+
+A StreamReader supports one active consumer. When a download needs two
+readers at different rates--for example, one coroutine writes a micrograph
+tile to disk while another validates it--enable an explicit split with
+ClientResponse.split_body:
+
+.. code-block:: python
+
+    split = response.split_body(max_lag=64 * 1024)
+    disk_reader = response.content
+    validator_reader = split.validator
+
+    async def save_tile() -> None:
+        with tile_path.open("wb") as output:
+            async for chunk in disk_reader.iter_any():
+                output.write(chunk)
+
+    async def validate_tile() -> None:
+        async for chunk in validator_reader.iter_any():
+            checksum.update(chunk)
+
+    disk_task = asyncio.create_task(save_tile())
+    validator_task = asyncio.create_task(validate_tile())
+    await asyncio.gather(disk_task, validator_task)
+
+The original response.content remains the primary/disk reader. Its
+readany() calls and asynchronous iteration keep their usual chunk and EOF
+semantics; the split only observes chunks already consumed by that reader and
+queues them for split.validator.
+
+max_lag is the maximum number of bytes queued for the validator but not yet
+consumed. If the validator falls behind by more than this budget, it alone
+receives BodySplitLagExceeded and is detached. The disk reader continues until
+EOF and the underlying connection can still be reused. A lagging validator
+that has already exited does not block the primary reader.
+
+The split object is iterable as disk_reader, validator_reader = split and
+also exposes BodySplit.disk, BodySplit.validator, BodySplit.lag_bytes,
+BodySplit.lag_exceeded, and BodySplit.wait_for_lag_exceeded. Call
+BodySplit.aclose to remove the forwarding hooks early; normal EOF and
+lag-based detachment remove the hooks automatically.
+
+If the underlying response stream fails while both readers are active, the
+same exception is delivered to the primary reader's read call and to the
+validator reader. A validator that has already been detached for lag is not
+considered active.
+
+The lower-level StreamReader.split_body method provides the same behavior for
+any StreamReader.
+
+
 Helpers
 -------
 

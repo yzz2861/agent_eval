@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import asyncio
 import collections
 import sys
 import warnings
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import Final, Generic, TypeVar
+from typing import TYPE_CHECKING, Final, Generic, TypeVar
 
 from .base_protocol import BaseProtocol
 from .helpers import (
@@ -16,6 +18,9 @@ from .helpers import (
 )
 from .http_exceptions import LineTooLong
 from .log import internal_logger
+
+if TYPE_CHECKING:
+    from .body_split import BodySplit
 
 __all__ = (
     "EMPTY_PAYLOAD",
@@ -102,6 +107,7 @@ class StreamReader:
         "_eof_callbacks",
         "_eof_counter",
         "_on_chunk_received",
+        "_exception_callbacks",
         "total_bytes",
         "total_compressed_bytes",
     )
@@ -138,6 +144,7 @@ class StreamReader:
         self._on_chunk_received: (
             Callable[[bytes], Coroutine[None, None, None]] | None
         ) = None
+        self._exception_callbacks: list[Callable[[BaseException], None]] = []
         self.total_bytes = 0
         self.total_compressed_bytes: int | None = None
 
@@ -166,6 +173,25 @@ class StreamReader:
     def iter_any(self) -> AsyncStreamIterator[bytes]:
         """Yield all available data as soon as it is received."""
         return AsyncStreamIterator(self.readany)
+
+    def split_body(self, *, max_lag: int, reader_name: str = "validator") -> BodySplit:
+        """Create a lag-bounded secondary reader for this stream.
+
+        The stream itself remains the primary reader. The returned BodySplit
+        owns the independent secondary reader and the hook that forwards
+        chunks consumed by this stream.
+        """
+        from .body_split import BodySplit
+
+        return BodySplit(
+            self,
+            max_lag=max_lag,
+            validator_name=reader_name,
+        )
+
+    def tee(self, *, max_lag: int) -> BodySplit:
+        """Alias for split_body with a byte lag budget."""
+        return self.split_body(max_lag=max_lag)
 
     def iter_chunks(self) -> ChunkTupleAsyncStreamIterator:
         """Yield chunks of data as they are received by the server.
@@ -204,6 +230,16 @@ class StreamReader:
         if waiter is not None:
             self._eof_waiter = None
             set_exception(waiter, exc, exc_cause)
+
+        for callback in list(self._exception_callbacks):
+            try:
+                callback(exc if isinstance(exc, BaseException) else exc())
+            except Exception:
+                internal_logger.exception("Exception in stream exception callback")
+
+    def on_exception(self, callback: Callable[[BaseException], None]) -> None:
+        """Register a callback invoked when the stream receives an exception."""
+        self._exception_callbacks.append(callback)
 
     def on_eof(self, callback: Callable[[], None]) -> None:
         if self._eof:

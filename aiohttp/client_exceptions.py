@@ -41,6 +41,8 @@ __all__ = (
     "WSServerHandshakeError",
     "ContentTypeError",
     "ClientPayloadError",
+    "BodySplitError",
+    "BodySplitLagExceeded",
     "UploadAbortedError",
     "InvalidURL",
     "InvalidUrlClientError",
@@ -260,6 +262,27 @@ class ServerFingerprintMismatch(ServerConnectionError):
 
 class ClientPayloadError(ClientError):
     """Response payload error."""
+
+
+class BodySplitError(ClientError):
+    """Base class for explicitly enabled response body splitting."""
+
+
+class BodySplitLagExceeded(BodySplitError, ClientPayloadError):
+    """A split reader fell behind the configured byte budget.
+
+    The lagging reader is removed from the split while the other reader
+    continues to receive the original response body.
+    """
+
+    def __init__(self, reader_name: str, lag_bytes: int, budget_bytes: int) -> None:
+        self.reader_name = reader_name
+        self.lag_bytes = lag_bytes
+        self.budget_bytes = budget_bytes
+        super().__init__(
+            f"Body split reader {reader_name!r} is {lag_bytes} bytes behind; "
+            f"budget is {budget_bytes} bytes"
+        )
 
 
 class UploadAbortedError(ClientError):

@@ -1,0 +1,8 @@
+Added ``ClientResponse.split_body()`` and ``StreamReader.split_body()`` for
+explicitly splitting a response body into the original primary reader and a
+lag-bounded validator reader. A validator whose unconsumed backlog exceeds
+the configured byte budget is detached with
+``BodySplitLagExceeded`` while the disk reader keeps its usual ``readany()``
+and iteration EOF semantics and the connection remains reusable; underlying
+errors are propagated to the readers that remain active.
+-- by :user:`yzz2861`
