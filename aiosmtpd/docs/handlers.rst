@@ -453,3 +453,72 @@ Cleanup when we're done.
 
 
 .. _`the PROXY Protocol`: https://www.haproxy.com/blog/haproxy/proxy-protocol/
+
+
+Tail-note validation stage
+==========================
+
+Instrument notifications are often delivered by SMTP to a duty machine where
+the last line of the body is a handle that routes the message to a particular
+experiment.  The body may also quote earlier messages that contain
+look-alike handles; a receiver must therefore validate only the genuine
+final note.
+
+The aiosmtpd.tailnote module adds a configurable check stage in front of an
+existing handler.  The main entry point is the TailNoteGuard handler
+wrapper: it validates the last non-empty line of the bounded message tail
+against the handle format selected by the SMTP envelope, and only then calls
+the wrapped handler with the original, untouched Envelope.  When validation
+fails the guard returns a 5xx status; aiosmtpd resets the transaction state
+and keeps the connection open, so the same session can deliver the next
+message.
+
+Two formats are built in and selected per envelope through a route table (or
+a custom selector callable):
+
+* experiment: a flat code such as EXP-2026-008, matched by
+  EXP-[0-9]{4}-[0-9]{3,6};
+* trial: a hierarchical path such as TRIAL/SH01/20261207-008.
+
+Route keys match a recipient domain suffix (for example @example.com), an
+exact address (duty@example.com), or an exact local part (duty-exp);
+recipients are checked first and the envelope sender is used as a fallback.
+
+Reading is bounded by max_tail_bytes (default 4096 octets) and
+max_tail_lines (default 4): only the final tail window is sliced and
+inspected, so a very large body or a note far from the end cannot drive
+unbounded scanning.  The note line itself is also length-capped.
+
+.. code-block:: python
+
+    from aiosmtpd.controller import Controller
+    from aiosmtpd.tailnote import TailNoteGuard
+
+    class ExperimentInbox:
+        # The pre-existing handler that stores/routes notifications.
+        def __init__(self):
+            self.messages = []
+
+        async def handle_DATA(self, server, session, envelope):
+            self.messages.append(envelope)
+            return "250 OK"
+
+    inbox = ExperimentInbox()
+    guard = TailNoteGuard(
+        inbox,
+        routes={
+            "@instrument.example": "experiment",
+            "@trial.example": "trial",
+        },
+        max_tail_bytes=4096,
+        max_tail_lines=4,
+    )
+    controller = Controller(guard, hostname="127.0.0.1", port=8025)
+    controller.start()
+
+Custom grammars are supplied as TailNoteFormat instances in the formats
+mapping, and a selector callable receives the Envelope and returns the
+applicable format.  The end-to-end loopback behaviour (dot-stuffed lines,
+quoted fake tail notes, rejection with 550, and acceptance of the following
+message on the same connection) is covered by aiosmtpd/tests/test_tailnote.py;
+a runnable receiver and client live in examples/instrument_duty/.
