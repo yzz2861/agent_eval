@@ -173,6 +173,18 @@ class Cache(collections.abc.MutableMapping):
         """The maximum size of the cache."""
         return self.__maxsize
 
+    @maxsize.setter
+    def maxsize(self, maxsize):
+        if maxsize < 0:
+            raise ValueError("maxsize must be non-negative")
+        self.__maxsize = maxsize
+        while self.currsize > maxsize:
+            self.popitem()
+
+    def resize(self, maxsize):
+        """Set the maximum size and evict items if necessary."""
+        self.maxsize = maxsize
+
     @property
     def currsize(self):
         """The current size of the cache."""

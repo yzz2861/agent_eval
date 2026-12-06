@@ -144,6 +144,126 @@ class ThreadingTest(unittest.TestCase):
                 func = Cached().method
                 self.run_cond_wait_test(func, cond, started, release, calls)
 
+    def test_cached_resize_condition(self):
+        cache = LRUCache(4)
+        cond = Condition()
+        self.run_resize_backfill_test(
+            cache, lambda func: cached(cache, condition=cond)(func)
+        )
+
+    def test_cached_resize_lock(self):
+        cache = LRUCache(4)
+        lock = Lock()
+        self.run_resize_backfill_test(
+            cache, lambda func: cached(cache, lock=lock)(func)
+        )
+
+    def test_cachedmethod_resize_condition(self):
+        cache = LRUCache(4)
+        cond = Condition()
+
+        def make(func):
+            class Cached:
+                @cachedmethod(lambda _: cache, condition=lambda _: cond)
+                def method(self, key):
+                    return func(key)
+
+            return Cached().method
+
+        self.run_resize_backfill_test(cache, make)
+
+    def run_resize_backfill_test(self, cache, make_wrapper):
+        calls = []
+        blocking = True
+        start = Barrier(3, timeout=self.TIMEOUT)
+        finish = Barrier(3, timeout=self.TIMEOUT)
+
+        def func(key):
+            calls.append(key)
+            if blocking:
+                start.wait()
+                finish.wait()
+            return key
+
+        wrapper = make_wrapper(func)
+        results = [None, None]
+
+        def run(index, key):
+            results[index] = wrapper(key)
+
+        threads = [
+            Thread(target=run, args=(index, key)) for index, key in enumerate((1, 2))
+        ]
+        for thread in threads:
+            thread.start()
+
+        # wait until both backfills are running, then shrink the cache
+        start.wait()
+        cache.maxsize = 1
+        # the barrier guarantees that both backfills finish after the shrink
+        finish.wait()
+
+        for thread in threads:
+            thread.join(timeout=self.TIMEOUT)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual([1, 2], results)
+        self.assertEqual(1, len(cache))
+
+        retained_key = next(iter(cache))
+        retained = retained_key[0]
+        evicted = 3 - retained
+        self.assertEqual({retained_key}, set(cache))
+
+        # growing makes room again, but only the retained key is a hit
+        blocking = False
+        cache.maxsize = 4
+        before = len(calls)
+        self.assertEqual(wrapper(1), 1)
+        self.assertEqual(wrapper(2), 2)
+        self.assertEqual(before + 1, len(calls))
+        self.assertEqual(evicted, calls[-1])
+        self.assertEqual({(1,), (2,)}, set(cache))
+
+    def test_cached_cond_resize_to_zero(self):
+        for info in (False, True):
+            with self.subTest(info=info):
+                cache = LRUCache(1)
+                cond = WaitCondition()
+                started = Event()
+                release = Event()
+                calls = []
+
+                @cached(cache, condition=cond, info=info)
+                def func(calls=calls, started=started, release=release):
+                    calls.append(None)
+                    started.set()
+                    release.wait(self.TIMEOUT)
+                    return object()
+
+                results = [None] * 2
+
+                def run(index):
+                    results[index] = func()
+
+                first = Thread(target=run, args=[0])
+                first.start()
+                self.assertTrue(started.wait(self.TIMEOUT))
+                second = Thread(target=run, args=[1])
+                second.start()
+                self.assertTrue(cond.waiting.wait(self.TIMEOUT))
+
+                # the computing thread's result no longer fits
+                cache.maxsize = 0
+                release.set()
+                for thread in (first, second):
+                    thread.join(timeout=self.TIMEOUT)
+                    self.assertFalse(thread.is_alive())
+
+                self.assertEqual(0, len(cache))
+                self.assertEqual(2, len(results))
+                self.assertIsNotNone(results[0])
+                self.assertIsNotNone(results[1])
+
     def test_cached_unrelated_lock_cond(self):
         # a condition variable not created with the lock fails on
         # the first cache miss, even without concurrent calls

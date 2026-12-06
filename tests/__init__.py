@@ -110,6 +110,70 @@ class CacheTestMixin(SimplifiedTestCaseProtocol, Generic[C]):
         self.assertEqual(100, len(cache))
         self.assertEqual(100, cache.currsize)
 
+    def test_maxsize_set(self):
+        cache = self.cache(maxsize=3)
+        cache.update({1: 1, 2: 2, 3: 3})
+        self.assertEqual(3, cache.maxsize)
+
+        cache.maxsize = 1
+        self.assertEqual(1, cache.maxsize)
+        self.assertEqual(1, len(cache))
+        self.assertEqual(1, cache.currsize)
+        self.assertIn(next(iter(cache)), {1, 2, 3})
+
+        # inserts still obey the reduced capacity
+        cache[4] = 4
+        self.assertEqual(1, len(cache))
+        self.assertEqual(1, cache.currsize)
+        self.assertIn(4, cache)
+
+        # growing does not restore evicted items
+        cache.maxsize = 3
+        self.assertEqual(3, cache.maxsize)
+        self.assertEqual(1, len(cache))
+        cache[5] = 5
+        self.assertEqual(2, len(cache))
+
+    def test_maxsize_set_getsizeof(self):
+        cache = self.cache(maxsize=10, getsizeof=lambda x: x)
+        cache[3] = 3
+        cache[4] = 4
+        self.assertEqual(7, cache.currsize)
+
+        cache.maxsize = 5
+        self.assertEqual(5, cache.maxsize)
+        self.assertLessEqual(cache.currsize, 5)
+        self.assertEqual(1, len(cache))
+        self.assertIn(next(iter(cache)), {3, 4})
+
+        cache.maxsize = 3
+        self.assertLessEqual(cache.currsize, 3)
+        cache[5] = 2
+        self.assertLessEqual(cache.currsize, 3)
+        self.assertIn(5, cache)
+
+    def test_maxsize_set_negative(self):
+        cache = self.cache(maxsize=2)
+        cache[1] = 1
+
+        with self.assertRaises(ValueError):
+            cache.maxsize = -1
+
+        self.assertEqual(2, cache.maxsize)
+        self.assertEqual(1, len(cache))
+        self.assertEqual(1, cache[1])
+
+    def test_resize(self):
+        cache = self.cache(maxsize=2)
+        cache.update({1: 1, 2: 2})
+
+        cache.resize(1)
+        self.assertEqual(1, cache.maxsize)
+        self.assertEqual(1, len(cache))
+
+        cache.resize(3)
+        self.assertEqual(3, cache.maxsize)
+
     def test_insert(self):
         cache = self.cache(maxsize=2)
 
@@ -737,6 +801,20 @@ class TimedCacheTestMixin(CacheTestMixin[T]):
 
         self.assertEqual(0, len(cache))
         self.assertEqual(set(), set(cache))
+
+    def test_timed_maxsize_set(self):
+        cache = self.cache(maxsize=2, ttl=2)
+        cache[1] = 1
+        cache.timer.tick()
+        cache[2] = 2
+        cache.timer.tick()  # 1 has expired, but is still stored
+
+        cache.maxsize = 1
+        self.assertEqual(1, cache.maxsize)
+        self.assertEqual(1, len(cache))
+        self.assertEqual(1, cache.currsize)
+        self.assertNotIn(1, cache)
+        self.assertEqual(2, cache[2])
 
     def test_timed_timer(self):
         cache = self.cache(maxsize=2, ttl=2)

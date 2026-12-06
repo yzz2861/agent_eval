@@ -54,6 +54,14 @@ named constructor parameter `getsizeof`, which may specify a callable
 item's value.  An item whose size exceeds :attr:`~Cache.maxsize`
 cannot be stored, and trying to do so raises :exc:`ValueError`.
 
+The maximum size may be changed at runtime by assigning to
+:attr:`~Cache.maxsize` or calling :meth:`~Cache.resize`.  Reducing it
+evicts items via :meth:`Cache.popitem` until the cache fits the new
+limit, so subclasses and eviction hooks observe the same admission
+contract as a regular insert.  Values computed concurrently with such
+a reduction are still returned to their caller, but are retained only
+if they fit the new limit.
+
 The values of a :class:`Cache` are mutable by default, as are e.g. the
 values of a :class:`dict`.  It is the user's responsibility to take
 care that cached values are not accidentally modified.  This is
@@ -69,7 +77,7 @@ inserted into the cache.
    suitable `lock` object.
 
 .. autoclass:: Cache(maxsize, getsizeof=None)
-   :members: currsize, getsizeof, maxsize
+   :members: currsize, getsizeof, maxsize, resize
 
    This class discards arbitrary items using :meth:`popitem` to make
    space when necessary.  Derived classes may override :meth:`popitem`
@@ -401,7 +409,10 @@ often called with the same arguments:
    again.  If the computing thread calls the wrapper recursively with
    the same key, the recursive call runs uncached and counts as a
    miss when `info=True`.  Only the outermost call can store a result
-   for that key.
+   for that key.  If a result cannot be stored because the cache's
+   :attr:`~Cache.maxsize` was reduced while it was being computed,
+   the computing caller still receives it, while waiting callers find
+   no cached value and compute their own result.
 
    .. note::
 
