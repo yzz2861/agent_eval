@@ -20,6 +20,20 @@ Fixed
 .. _#895: https://github.com/Bogdanp/dramatiq/pull/895
 .. _@HardMax71: https://github.com/HardMax71
 
+Added
+^^^^^
+
+* Added ``dramatiq.middleware.SettlementMiddleware`` and
+  ``SettlementLedger``, a readable job-settlement (case-closing) aspect for
+  graceful shutdown.  The ledger tracks each material/job from execution
+  through result settlement and an optional late cleanup phase, exposes
+  counts and per-material queries plus a renderable report while workers are
+  still draining, and can wait for a pluggable ``ResultQuerier`` (with a
+  ``BackendResultQuerier`` that reads results back from a result backend) to
+  confirm the books are closed.  The middleware drives the close from
+  ``before_worker_shutdown`` using its own observation timeout; callers may
+  also close the ledger on their own deadline.
+
 
 `2.2.1`_ -- 2026-09-01
 ----------------------

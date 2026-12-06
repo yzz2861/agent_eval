@@ -25,6 +25,19 @@ from .group_callbacks import GroupCallbacks
 from .middleware import Middleware, MiddlewareError, SkipMessage
 from .pipelines import Pipelines
 from .retries import Retries
+from .settlement import (
+    BackendResultQuerier,
+    CleanupState,
+    Confirmation,
+    ResultQuerier,
+    SettlementAspect,
+    SettlementLedger,
+    SettlementMiddleware,
+    SettlementOutcome,
+    SettlementRecord,
+    SettlementReport,
+    default_material_id,
+)
 from .shutdown import Shutdown, ShutdownNotifications
 from .threading import Interrupt, raise_thread_exception
 from .time_limit import TimeLimit, TimeLimitExceeded
@@ -45,6 +58,17 @@ __all__ = [
     "GroupCallbacks",
     "Pipelines",
     "Retries",
+    "BackendResultQuerier",
+    "CleanupState",
+    "Confirmation",
+    "ResultQuerier",
+    "SettlementAspect",
+    "SettlementLedger",
+    "SettlementMiddleware",
+    "SettlementOutcome",
+    "SettlementRecord",
+    "SettlementReport",
+    "default_material_id",
     "Shutdown",
     "ShutdownNotifications",
     "TimeLimit",

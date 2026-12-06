@@ -39,7 +39,19 @@ from .errors import (
 from .generic import GenericActor
 from .logging import get_logger
 from .message import Message, get_encoder, set_encoder
-from .middleware import Middleware
+from .middleware import (
+    BackendResultQuerier,
+    CleanupState,
+    Confirmation,
+    Middleware,
+    ResultQuerier,
+    SettlementLedger,
+    SettlementMiddleware,
+    SettlementOutcome,
+    SettlementRecord,
+    SettlementReport,
+    default_material_id,
+)
 from .worker import ConsumerThread, Worker, WorkerThread
 
 __all__ = [
@@ -80,6 +92,17 @@ __all__ = [
     "set_encoder",
     # Middlware
     "Middleware",
+    # Job settlement / graceful shutdown closing aspect
+    "BackendResultQuerier",
+    "CleanupState",
+    "Confirmation",
+    "ResultQuerier",
+    "SettlementLedger",
+    "SettlementMiddleware",
+    "SettlementOutcome",
+    "SettlementRecord",
+    "SettlementReport",
+    "default_material_id",
     # Workers
     "Worker",
     "ConsumerThread",

@@ -112,6 +112,9 @@ The following middleware classes are available, but not enabled by default.
    :member-order: bysource
 .. autoclass:: dramatiq.middleware.GroupCallbacks
 .. autoclass:: dramatiq.middleware.prometheus.Prometheus
+.. autoclass:: dramatiq.middleware.SettlementMiddleware
+.. autoclass:: dramatiq.middleware.SettlementLedger
+.. autoclass:: dramatiq.middleware.BackendResultQuerier
 
 .. py:class:: dramatiq.results.Results
    :no-index:
