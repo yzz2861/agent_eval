@@ -1,0 +1,2061 @@
+{
+  "title": "Ledger natural-key to surrogate-key migration verification",
+  "started_at": "2026-12-06T16:36:06+00:00",
+  "database": "/Users/bill/.local/share/domain-feedback/codex/workers/W13/tmp/ledger-surrogate-verification-9ij1vp1b/ledger-verification.sqlite",
+  "package_root": "/Users/bill/领域专项项目/state/agent-eval-queue-20261207.ZKEpJ9C1/workspaces/ds20261206-agent-eval-pybackend130-013/ledger_surrogate_migration",
+  "repository_root": "/Users/bill/领域专项项目/state/agent-eval-queue-20261207.ZKEpJ9C1/workspaces/ds20261206-agent-eval-pybackend130-013",
+  "status": "passed",
+  "assertions": [
+    {
+      "name": "state 0 Alembic revision is natural baseline",
+      "passed": true,
+      "details": {
+        "alembic_revision": "0001_natural_ledger",
+        "migration_records": [
+          {
+            "compatible_writes": false,
+            "recorded_at": "2026-12-06 16:36:06",
+            "revision": "0001_natural_ledger",
+            "rollback_allowed": true,
+            "stage": "baseline-natural-key",
+            "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+          }
+        ],
+        "natural_table_columns": [
+          {
+            "default": null,
+            "name": "ledger_no",
+            "not_null": true,
+            "primary_key_position": 1,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "title",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "amount_cents",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": "'OPEN'",
+            "name": "status",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": "CURRENT_TIMESTAMP",
+            "name": "updated_at",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          }
+        ],
+        "state": "state_0_natural_baseline",
+        "surrogate_table_columns": [],
+        "synchronization_triggers": [],
+        "tables": [
+          "alembic_version",
+          "ledger_entries",
+          "ledger_migration_records"
+        ]
+      }
+    },
+    {
+      "name": "state 0 records baseline policy with rollback allowed",
+      "passed": true,
+      "details": [
+        {
+          "compatible_writes": false,
+          "recorded_at": "2026-12-06 16:36:06",
+          "revision": "0001_natural_ledger",
+          "rollback_allowed": true,
+          "stage": "baseline-natural-key",
+          "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+        }
+      ]
+    },
+    {
+      "name": "state 0 old natural write is visible to old query script",
+      "passed": true,
+      "details": {
+        "entry": "natural_key_process",
+        "linked_surrogate_id": null,
+        "native_view": {
+          "amount_cents": 12500,
+          "ledger_no": "LEDGER-2026-001",
+          "status": "OPEN",
+          "title": "年度台账首笔",
+          "updated_at": "2026-12-07T00:00:00Z"
+        },
+        "ok": true,
+        "physical_table": "ledger_entries",
+        "requested_key": {
+          "ledger_no": "LEDGER-2026-001"
+        },
+        "state": "state_0_natural_baseline"
+      }
+    },
+    {
+      "name": "state 0 surrogate entry is explicitly unavailable",
+      "passed": true,
+      "details": {
+        "error": {
+          "code": "surrogate_schema_absent",
+          "message": "Surrogate table is not present before 0002_compatible_surrogate"
+        },
+        "ok": false
+      }
+    },
+    {
+      "name": "state 1 compatible revision records compatible writes",
+      "passed": true,
+      "details": {
+        "compatible_writes": true,
+        "recorded_at": "2026-12-06 16:36:07",
+        "revision": "0002_compatible_surrogate",
+        "rollback_allowed": true,
+        "stage": "expand-dual-write",
+        "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+      }
+    },
+    {
+      "name": "state 1 compatible revision records rollback allowed",
+      "passed": true,
+      "details": {
+        "compatible_writes": true,
+        "recorded_at": "2026-12-06 16:36:07",
+        "revision": "0002_compatible_surrogate",
+        "rollback_allowed": true,
+        "stage": "expand-dual-write",
+        "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+      }
+    },
+    {
+      "name": "state 1 six bidirectional synchronization triggers exist",
+      "passed": true,
+      "details": [
+        "trg_ledger_natural_to_surrogate_delete",
+        "trg_ledger_natural_to_surrogate_insert",
+        "trg_ledger_natural_to_surrogate_update",
+        "trg_ledger_surrogate_to_natural_delete",
+        "trg_ledger_surrogate_to_natural_insert",
+        "trg_ledger_surrogate_to_natural_update"
+      ]
+    },
+    {
+      "name": "01-backfill-same-record: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "01-backfill-same-record",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "年度台账首笔",
+          "amount_cents": 12500,
+          "status": "OPEN",
+          "updated_at": "2026-12-07T00:00:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "年度台账首笔",
+          "amount_cents": 12500,
+          "status": "OPEN",
+          "updated_at": "2026-12-07T00:00:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "backfilled surrogate id is stable at 1",
+      "passed": true,
+      "details": {
+        "natural": {
+          "entry": "natural_key_process",
+          "linked_surrogate_id": 1,
+          "native_view": {
+            "amount_cents": 12500,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "OPEN",
+            "title": "年度台账首笔",
+            "updated_at": "2026-12-07T00:00:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-001"
+          },
+          "state": "state_1_compatible_dual_write"
+        },
+        "surrogate": {
+          "entry": "surrogate_key_process",
+          "native_view": {
+            "amount_cents": 12500,
+            "id": 1,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "OPEN",
+            "title": "年度台账首笔",
+            "updated_at": "2026-12-07T00:00:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_surrogate_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-001"
+          },
+          "state": "state_1_compatible_dual_write"
+        }
+      }
+    },
+    {
+      "name": "02-old-write: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "02-old-write",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "旧入口更新金额",
+          "amount_cents": 12800,
+          "status": "POSTED",
+          "updated_at": "2026-12-07T00:01:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "旧入口更新金额",
+          "amount_cents": 12800,
+          "status": "POSTED",
+          "updated_at": "2026-12-07T00:01:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "03-new-write: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "03-new-write",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "新入口更新金额",
+          "amount_cents": 13250,
+          "status": "POSTED",
+          "updated_at": "2026-12-07T00:02:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "新入口更新金额",
+          "amount_cents": 13250,
+          "status": "POSTED",
+          "updated_at": "2026-12-07T00:02:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "04-old-write-again: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "04-old-write-again",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "旧入口再次改状态",
+          "amount_cents": 13999,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:03:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "旧入口再次改状态",
+          "amount_cents": 13999,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:03:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "05-new-write-again: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "05-new-write-again",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "新入口最终兼容值",
+          "amount_cents": 14000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:04:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "新入口最终兼容值",
+          "amount_cents": 14000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:04:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "06-old-insert-propagates: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "06-old-insert-propagates",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-002",
+          "title": "旧进程新增台账",
+          "amount_cents": 500,
+          "status": "OPEN",
+          "updated_at": "2026-12-07T00:05:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-002",
+          "title": "旧进程新增台账",
+          "amount_cents": 500,
+          "status": "OPEN",
+          "updated_at": "2026-12-07T00:05:00Z"
+        },
+        "surrogate_id": 2,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "old-insert receives surrogate id 2",
+      "passed": true,
+      "details": {
+        "write": {
+          "entry": "natural_key_process",
+          "linked_surrogate_id": 2,
+          "native_view": {
+            "amount_cents": 500,
+            "ledger_no": "LEDGER-2026-002",
+            "status": "OPEN",
+            "title": "旧进程新增台账",
+            "updated_at": "2026-12-07T00:05:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-002"
+          },
+          "state": "state_1_compatible_dual_write"
+        },
+        "natural": {
+          "entry": "natural_key_process",
+          "linked_surrogate_id": 2,
+          "native_view": {
+            "amount_cents": 500,
+            "ledger_no": "LEDGER-2026-002",
+            "status": "OPEN",
+            "title": "旧进程新增台账",
+            "updated_at": "2026-12-07T00:05:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-002"
+          },
+          "state": "state_1_compatible_dual_write"
+        }
+      }
+    },
+    {
+      "name": "07-new-insert-propagates: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "07-new-insert-propagates",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-003",
+          "title": "新进程新增台账",
+          "amount_cents": 750,
+          "status": "OPEN",
+          "updated_at": "2026-12-07T00:06:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-003",
+          "title": "新进程新增台账",
+          "amount_cents": 750,
+          "status": "OPEN",
+          "updated_at": "2026-12-07T00:06:00Z"
+        },
+        "surrogate_id": 3,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "new-insert receives surrogate id 3 and appears in old table",
+      "passed": true,
+      "details": {
+        "write": {
+          "entry": "surrogate_key_process",
+          "native_view": {
+            "amount_cents": 750,
+            "id": 3,
+            "ledger_no": "LEDGER-2026-003",
+            "status": "OPEN",
+            "title": "新进程新增台账",
+            "updated_at": "2026-12-07T00:06:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_surrogate_entries",
+          "requested_key": {
+            "id": 3
+          },
+          "state": "state_1_compatible_dual_write"
+        },
+        "natural": {
+          "entry": "natural_key_process",
+          "linked_surrogate_id": 3,
+          "native_view": {
+            "amount_cents": 750,
+            "ledger_no": "LEDGER-2026-003",
+            "status": "OPEN",
+            "title": "新进程新增台账",
+            "updated_at": "2026-12-07T00:06:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-003"
+          },
+          "state": "state_1_compatible_dual_write"
+        }
+      }
+    },
+    {
+      "name": "finalization script refuses without --confirm",
+      "passed": true,
+      "details": {
+        "ok": false,
+        "error": {
+          "code": "confirmation_required",
+          "message": "Refusing to apply the contract-breaking finalization without --confirm. First deploy the compatible revision and stop all natural-key writers."
+        }
+      }
+    },
+    {
+      "name": "state 2 Alembic revision is surrogate final",
+      "passed": true,
+      "details": {
+        "alembic_revision": "0003_finalize_surrogate",
+        "migration_records": [
+          {
+            "compatible_writes": false,
+            "recorded_at": "2026-12-06 16:36:06",
+            "revision": "0001_natural_ledger",
+            "rollback_allowed": true,
+            "stage": "baseline-natural-key",
+            "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+          },
+          {
+            "compatible_writes": true,
+            "recorded_at": "2026-12-06 16:36:07",
+            "revision": "0002_compatible_surrogate",
+            "rollback_allowed": true,
+            "stage": "expand-dual-write",
+            "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+          },
+          {
+            "compatible_writes": false,
+            "recorded_at": "2026-12-06 16:36:08",
+            "revision": "0003_finalize_surrogate",
+            "rollback_allowed": true,
+            "stage": "contract-finalization",
+            "summary": "Replace the natural-primary table with the surrogate-primary canonical table and remove dual-write triggers."
+          }
+        ],
+        "natural_table_columns": [
+          {
+            "default": null,
+            "name": "id",
+            "not_null": true,
+            "primary_key_position": 1,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "ledger_no",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "title",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "amount_cents",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": "'OPEN'",
+            "name": "status",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": "CURRENT_TIMESTAMP",
+            "name": "updated_at",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          }
+        ],
+        "state": "state_2_surrogate_final",
+        "surrogate_table_columns": [],
+        "synchronization_triggers": [],
+        "tables": [
+          "alembic_version",
+          "ledger_entries",
+          "ledger_migration_records"
+        ]
+      }
+    },
+    {
+      "name": "state 2 record marks finalization as non-compatible-write",
+      "passed": true,
+      "details": {
+        "compatible_writes": false,
+        "recorded_at": "2026-12-06 16:36:08",
+        "revision": "0003_finalize_surrogate",
+        "rollback_allowed": true,
+        "stage": "contract-finalization",
+        "summary": "Replace the natural-primary table with the surrogate-primary canonical table and remove dual-write triggers."
+      }
+    },
+    {
+      "name": "state 2 removes shadow surrogate table and sync triggers",
+      "passed": true,
+      "details": {
+        "alembic_revision": "0003_finalize_surrogate",
+        "migration_records": [
+          {
+            "compatible_writes": false,
+            "recorded_at": "2026-12-06 16:36:06",
+            "revision": "0001_natural_ledger",
+            "rollback_allowed": true,
+            "stage": "baseline-natural-key",
+            "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+          },
+          {
+            "compatible_writes": true,
+            "recorded_at": "2026-12-06 16:36:07",
+            "revision": "0002_compatible_surrogate",
+            "rollback_allowed": true,
+            "stage": "expand-dual-write",
+            "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+          },
+          {
+            "compatible_writes": false,
+            "recorded_at": "2026-12-06 16:36:08",
+            "revision": "0003_finalize_surrogate",
+            "rollback_allowed": true,
+            "stage": "contract-finalization",
+            "summary": "Replace the natural-primary table with the surrogate-primary canonical table and remove dual-write triggers."
+          }
+        ],
+        "natural_table_columns": [
+          {
+            "default": null,
+            "name": "id",
+            "not_null": true,
+            "primary_key_position": 1,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "ledger_no",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "title",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "amount_cents",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": "'OPEN'",
+            "name": "status",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": "CURRENT_TIMESTAMP",
+            "name": "updated_at",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          }
+        ],
+        "state": "state_2_surrogate_final",
+        "surrogate_table_columns": [],
+        "synchronization_triggers": [],
+        "tables": [
+          "alembic_version",
+          "ledger_entries",
+          "ledger_migration_records"
+        ]
+      }
+    },
+    {
+      "name": "08-final-preserves-converged-record: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "08-final-preserves-converged-record",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "新入口最终兼容值",
+          "amount_cents": 14000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:04:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "新入口最终兼容值",
+          "amount_cents": 14000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:04:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "finalization preserves surrogate id 1",
+      "passed": true,
+      "details": {
+        "natural": {
+          "canonical_surrogate_id": 1,
+          "entry": "natural_key_process",
+          "native_view": {
+            "amount_cents": 14000,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "CLOSED",
+            "title": "新入口最终兼容值",
+            "updated_at": "2026-12-07T00:04:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-001"
+          },
+          "state": "state_2_surrogate_final"
+        },
+        "surrogate": {
+          "entry": "surrogate_key_process",
+          "native_view": {
+            "amount_cents": 14000,
+            "id": 1,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "CLOSED",
+            "title": "新入口最终兼容值",
+            "updated_at": "2026-12-07T00:04:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "id": 1
+          },
+          "state": "state_2_surrogate_final"
+        }
+      }
+    },
+    {
+      "name": "09-final-new-write-visible-to-natural-query: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "09-final-new-write-visible-to-natural-query",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "代理键收尾后的 canonical 记录",
+          "amount_cents": 15000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:07:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "代理键收尾后的 canonical 记录",
+          "amount_cents": 15000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:07:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "old primary-key contract is rejected after explicit finalization",
+      "passed": true,
+      "details": {
+        "error": {
+          "code": "legacy_primary_key_contract_retired",
+          "message": "Old natural-key process requires ledger_no to be the primary key; current ledger_entries key columns: [{'name': 'id', 'type': 'INTEGER', 'not_null': True, 'default': None, 'primary_key_position': 1}, {'name': 'ledger_no', 'type': 'TEXT', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'title', 'type': 'TEXT', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'amount_cents', 'type': 'INTEGER', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'status', 'type': 'TEXT', 'not_null': True, 'default': \"'OPEN'\", 'primary_key_position': 0}, {'name': 'updated_at', 'type': 'TEXT', 'not_null': True, 'default': 'CURRENT_TIMESTAMP', 'primary_key_position': 0}]"
+        },
+        "ok": false
+      }
+    },
+    {
+      "name": "rejected legacy write does not change canonical record",
+      "passed": true,
+      "details": {
+        "natural": {
+          "canonical_surrogate_id": 1,
+          "entry": "natural_key_process",
+          "native_view": {
+            "amount_cents": 15000,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "CLOSED",
+            "title": "代理键收尾后的 canonical 记录",
+            "updated_at": "2026-12-07T00:07:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-001"
+          },
+          "state": "state_2_surrogate_final"
+        },
+        "surrogate": {
+          "entry": "surrogate_key_process",
+          "native_view": {
+            "amount_cents": 15000,
+            "id": 1,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "CLOSED",
+            "title": "代理键收尾后的 canonical 记录",
+            "updated_at": "2026-12-07T00:07:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "id": 1
+          },
+          "state": "state_2_surrogate_final"
+        }
+      }
+    },
+    {
+      "name": "rollback gate requires confirmation",
+      "passed": true,
+      "details": {
+        "ok": false,
+        "error": {
+          "code": "confirmation_required",
+          "message": "Refusing to roll back without --confirm."
+        }
+      }
+    },
+    {
+      "name": "downgrade restores compatible revision and triggers",
+      "passed": true,
+      "details": {
+        "alembic_revision": "0002_compatible_surrogate",
+        "migration_records": [
+          {
+            "compatible_writes": false,
+            "recorded_at": "2026-12-06 16:36:06",
+            "revision": "0001_natural_ledger",
+            "rollback_allowed": true,
+            "stage": "baseline-natural-key",
+            "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+          },
+          {
+            "compatible_writes": true,
+            "recorded_at": "2026-12-06 16:36:09",
+            "revision": "0002_compatible_surrogate",
+            "rollback_allowed": true,
+            "stage": "expand-dual-write",
+            "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+          }
+        ],
+        "natural_table_columns": [
+          {
+            "default": null,
+            "name": "ledger_no",
+            "not_null": true,
+            "primary_key_position": 1,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "title",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "amount_cents",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": "'OPEN'",
+            "name": "status",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": "CURRENT_TIMESTAMP",
+            "name": "updated_at",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          }
+        ],
+        "state": "state_1_compatible_dual_write",
+        "surrogate_table_columns": [
+          {
+            "default": null,
+            "name": "id",
+            "not_null": true,
+            "primary_key_position": 1,
+            "type": "INTEGER"
+          },
+          {
+            "default": null,
+            "name": "ledger_no",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "title",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": null,
+            "name": "amount_cents",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "INTEGER"
+          },
+          {
+            "default": "'OPEN'",
+            "name": "status",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          },
+          {
+            "default": "CURRENT_TIMESTAMP",
+            "name": "updated_at",
+            "not_null": true,
+            "primary_key_position": 0,
+            "type": "TEXT"
+          }
+        ],
+        "synchronization_triggers": [
+          "trg_ledger_natural_to_surrogate_delete",
+          "trg_ledger_natural_to_surrogate_insert",
+          "trg_ledger_natural_to_surrogate_update",
+          "trg_ledger_surrogate_to_natural_delete",
+          "trg_ledger_surrogate_to_natural_insert",
+          "trg_ledger_surrogate_to_natural_update"
+        ],
+        "tables": [
+          "alembic_version",
+          "ledger_entries",
+          "ledger_migration_records",
+          "ledger_surrogate_entries"
+        ]
+      }
+    },
+    {
+      "name": "10-rollback-old-write-restored: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "10-rollback-old-write-restored",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后旧入口恢复",
+          "amount_cents": 16000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:09:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后旧入口恢复",
+          "amount_cents": 16000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:09:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "11-rollback-new-write-restored: natural and surrogate entries agree",
+      "passed": true,
+      "details": {
+        "step": "11-rollback-new-write-restored",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后新入口恢复",
+          "amount_cents": 16100,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:10:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后新入口恢复",
+          "amount_cents": 16100,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:10:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    },
+    {
+      "name": "finalization can be reapplied after rollback without data loss",
+      "passed": true,
+      "details": {
+        "records": {
+          "alembic_revision": "0003_finalize_surrogate",
+          "migration_records": [
+            {
+              "compatible_writes": false,
+              "recorded_at": "2026-12-06 16:36:06",
+              "revision": "0001_natural_ledger",
+              "rollback_allowed": true,
+              "stage": "baseline-natural-key",
+              "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+            },
+            {
+              "compatible_writes": true,
+              "recorded_at": "2026-12-06 16:36:09",
+              "revision": "0002_compatible_surrogate",
+              "rollback_allowed": true,
+              "stage": "expand-dual-write",
+              "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+            },
+            {
+              "compatible_writes": false,
+              "recorded_at": "2026-12-06 16:36:10",
+              "revision": "0003_finalize_surrogate",
+              "rollback_allowed": true,
+              "stage": "contract-finalization",
+              "summary": "Replace the natural-primary table with the surrogate-primary canonical table and remove dual-write triggers."
+            }
+          ],
+          "natural_table_columns": [
+            {
+              "default": null,
+              "name": "id",
+              "not_null": true,
+              "primary_key_position": 1,
+              "type": "INTEGER"
+            },
+            {
+              "default": null,
+              "name": "ledger_no",
+              "not_null": true,
+              "primary_key_position": 0,
+              "type": "TEXT"
+            },
+            {
+              "default": null,
+              "name": "title",
+              "not_null": true,
+              "primary_key_position": 0,
+              "type": "TEXT"
+            },
+            {
+              "default": null,
+              "name": "amount_cents",
+              "not_null": true,
+              "primary_key_position": 0,
+              "type": "INTEGER"
+            },
+            {
+              "default": "'OPEN'",
+              "name": "status",
+              "not_null": true,
+              "primary_key_position": 0,
+              "type": "TEXT"
+            },
+            {
+              "default": "CURRENT_TIMESTAMP",
+              "name": "updated_at",
+              "not_null": true,
+              "primary_key_position": 0,
+              "type": "TEXT"
+            }
+          ],
+          "state": "state_2_surrogate_final",
+          "surrogate_table_columns": [],
+          "synchronization_triggers": [],
+          "tables": [
+            "alembic_version",
+            "ledger_entries",
+            "ledger_migration_records"
+          ]
+        },
+        "natural": {
+          "canonical_surrogate_id": 1,
+          "entry": "natural_key_process",
+          "native_view": {
+            "amount_cents": 16100,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "CLOSED",
+            "title": "回滚后新入口恢复",
+            "updated_at": "2026-12-07T00:10:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "ledger_no": "LEDGER-2026-001"
+          },
+          "state": "state_2_surrogate_final"
+        },
+        "surrogate": {
+          "entry": "surrogate_key_process",
+          "native_view": {
+            "amount_cents": 16100,
+            "id": 1,
+            "ledger_no": "LEDGER-2026-001",
+            "status": "CLOSED",
+            "title": "回滚后新入口恢复",
+            "updated_at": "2026-12-07T00:10:00Z"
+          },
+          "ok": true,
+          "physical_table": "ledger_entries",
+          "requested_key": {
+            "id": 1
+          },
+          "state": "state_2_surrogate_final"
+        }
+      }
+    },
+    {
+      "name": "all revisions can downgrade to empty migration baseline",
+      "passed": true,
+      "details": {
+        "alembic_revision": null,
+        "migration_records": [],
+        "natural_table_columns": [],
+        "state": "unmigrated",
+        "surrogate_table_columns": [],
+        "synchronization_triggers": [],
+        "tables": [
+          "alembic_version"
+        ]
+      }
+    },
+    {
+      "name": "every side-by-side comparison matched",
+      "passed": true,
+      "details": [
+        {
+          "step": "01-backfill-same-record",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "年度台账首笔",
+            "amount_cents": 12500,
+            "status": "OPEN",
+            "updated_at": "2026-12-07T00:00:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "年度台账首笔",
+            "amount_cents": 12500,
+            "status": "OPEN",
+            "updated_at": "2026-12-07T00:00:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "02-old-write",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "旧入口更新金额",
+            "amount_cents": 12800,
+            "status": "POSTED",
+            "updated_at": "2026-12-07T00:01:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "旧入口更新金额",
+            "amount_cents": 12800,
+            "status": "POSTED",
+            "updated_at": "2026-12-07T00:01:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "03-new-write",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "新入口更新金额",
+            "amount_cents": 13250,
+            "status": "POSTED",
+            "updated_at": "2026-12-07T00:02:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "新入口更新金额",
+            "amount_cents": 13250,
+            "status": "POSTED",
+            "updated_at": "2026-12-07T00:02:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "04-old-write-again",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "旧入口再次改状态",
+            "amount_cents": 13999,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:03:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "旧入口再次改状态",
+            "amount_cents": 13999,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:03:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "05-new-write-again",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "新入口最终兼容值",
+            "amount_cents": 14000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:04:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "新入口最终兼容值",
+            "amount_cents": 14000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:04:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "06-old-insert-propagates",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-002",
+            "title": "旧进程新增台账",
+            "amount_cents": 500,
+            "status": "OPEN",
+            "updated_at": "2026-12-07T00:05:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-002",
+            "title": "旧进程新增台账",
+            "amount_cents": 500,
+            "status": "OPEN",
+            "updated_at": "2026-12-07T00:05:00Z"
+          },
+          "surrogate_id": 2,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "07-new-insert-propagates",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-003",
+            "title": "新进程新增台账",
+            "amount_cents": 750,
+            "status": "OPEN",
+            "updated_at": "2026-12-07T00:06:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-003",
+            "title": "新进程新增台账",
+            "amount_cents": 750,
+            "status": "OPEN",
+            "updated_at": "2026-12-07T00:06:00Z"
+          },
+          "surrogate_id": 3,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "08-final-preserves-converged-record",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "新入口最终兼容值",
+            "amount_cents": 14000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:04:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "新入口最终兼容值",
+            "amount_cents": 14000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:04:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "09-final-new-write-visible-to-natural-query",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "代理键收尾后的 canonical 记录",
+            "amount_cents": 15000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:07:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "代理键收尾后的 canonical 记录",
+            "amount_cents": 15000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:07:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "10-rollback-old-write-restored",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "回滚后旧入口恢复",
+            "amount_cents": 16000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:09:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "回滚后旧入口恢复",
+            "amount_cents": 16000,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:09:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        },
+        {
+          "step": "11-rollback-new-write-restored",
+          "natural_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "回滚后新入口恢复",
+            "amount_cents": 16100,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:10:00Z"
+          },
+          "surrogate_entry": {
+            "ledger_no": "LEDGER-2026-001",
+            "title": "回滚后新入口恢复",
+            "amount_cents": 16100,
+            "status": "CLOSED",
+            "updated_at": "2026-12-07T00:10:00Z"
+          },
+          "surrogate_id": 1,
+          "values_match": true,
+          "expected_match": true,
+          "matched": true
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "state": "state_0_natural_baseline",
+      "revision": "0001_natural_ledger",
+      "records": [
+        {
+          "compatible_writes": false,
+          "recorded_at": "2026-12-06 16:36:06",
+          "revision": "0001_natural_ledger",
+          "rollback_allowed": true,
+          "stage": "baseline-natural-key",
+          "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+        }
+      ],
+      "natural_read": {
+        "entry": "natural_key_process",
+        "linked_surrogate_id": null,
+        "native_view": {
+          "amount_cents": 12500,
+          "ledger_no": "LEDGER-2026-001",
+          "status": "OPEN",
+          "title": "年度台账首笔",
+          "updated_at": "2026-12-07T00:00:00Z"
+        },
+        "ok": true,
+        "physical_table": "ledger_entries",
+        "requested_key": {
+          "ledger_no": "LEDGER-2026-001"
+        },
+        "state": "state_0_natural_baseline"
+      },
+      "surrogate_probe_error": {
+        "error": {
+          "code": "surrogate_schema_absent",
+          "message": "Surrogate table is not present before 0002_compatible_surrogate"
+        },
+        "ok": false
+      }
+    },
+    {
+      "state": "state_1_compatible_dual_write",
+      "revision": "0002_compatible_surrogate",
+      "records": [
+        {
+          "compatible_writes": false,
+          "recorded_at": "2026-12-06 16:36:06",
+          "revision": "0001_natural_ledger",
+          "rollback_allowed": true,
+          "stage": "baseline-natural-key",
+          "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+        },
+        {
+          "compatible_writes": true,
+          "recorded_at": "2026-12-06 16:36:07",
+          "revision": "0002_compatible_surrogate",
+          "rollback_allowed": true,
+          "stage": "expand-dual-write",
+          "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+        }
+      ],
+      "trigger_count": 6,
+      "primary_record_surrogate_id": 1
+    },
+    {
+      "state": "state_2_surrogate_final",
+      "revision": "0003_finalize_surrogate",
+      "records": [
+        {
+          "compatible_writes": false,
+          "recorded_at": "2026-12-06 16:36:06",
+          "revision": "0001_natural_ledger",
+          "rollback_allowed": true,
+          "stage": "baseline-natural-key",
+          "summary": "Legacy entry owns ledger_no as the SQLite primary key."
+        },
+        {
+          "compatible_writes": true,
+          "recorded_at": "2026-12-06 16:36:07",
+          "revision": "0002_compatible_surrogate",
+          "rollback_allowed": true,
+          "stage": "expand-dual-write",
+          "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable."
+        },
+        {
+          "compatible_writes": false,
+          "recorded_at": "2026-12-06 16:36:08",
+          "revision": "0003_finalize_surrogate",
+          "rollback_allowed": true,
+          "stage": "contract-finalization",
+          "summary": "Replace the natural-primary table with the surrogate-primary canonical table and remove dual-write triggers."
+        }
+      ],
+      "finalize_response": {
+        "ok": true,
+        "action": "upgrade",
+        "schema": {
+          "alembic_revision": "0003_finalize_surrogate",
+          "state": "state_2_surrogate_final",
+          "tables": [
+            "alembic_version",
+            "ledger_entries",
+            "ledger_migration_records"
+          ],
+          "natural_table_columns": [
+            {
+              "name": "id",
+              "type": "INTEGER",
+              "not_null": true,
+              "default": null,
+              "primary_key_position": 1
+            },
+            {
+              "name": "ledger_no",
+              "type": "TEXT",
+              "not_null": true,
+              "default": null,
+              "primary_key_position": 0
+            },
+            {
+              "name": "title",
+              "type": "TEXT",
+              "not_null": true,
+              "default": null,
+              "primary_key_position": 0
+            },
+            {
+              "name": "amount_cents",
+              "type": "INTEGER",
+              "not_null": true,
+              "default": null,
+              "primary_key_position": 0
+            },
+            {
+              "name": "status",
+              "type": "TEXT",
+              "not_null": true,
+              "default": "'OPEN'",
+              "primary_key_position": 0
+            },
+            {
+              "name": "updated_at",
+              "type": "TEXT",
+              "not_null": true,
+              "default": "CURRENT_TIMESTAMP",
+              "primary_key_position": 0
+            }
+          ],
+          "surrogate_table_columns": [],
+          "synchronization_triggers": [],
+          "migration_records": [
+            {
+              "revision": "0001_natural_ledger",
+              "stage": "baseline-natural-key",
+              "compatible_writes": false,
+              "rollback_allowed": true,
+              "summary": "Legacy entry owns ledger_no as the SQLite primary key.",
+              "recorded_at": "2026-12-06 16:36:06"
+            },
+            {
+              "revision": "0002_compatible_surrogate",
+              "stage": "expand-dual-write",
+              "compatible_writes": true,
+              "rollback_allowed": true,
+              "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable.",
+              "recorded_at": "2026-12-06 16:36:07"
+            },
+            {
+              "revision": "0003_finalize_surrogate",
+              "stage": "contract-finalization",
+              "compatible_writes": false,
+              "rollback_allowed": true,
+              "summary": "Replace the natural-primary table with the surrogate-primary canonical table and remove dual-write triggers.",
+              "recorded_at": "2026-12-06 16:36:08"
+            }
+          ]
+        }
+      },
+      "legacy_write_blocked": {
+        "error": {
+          "code": "legacy_primary_key_contract_retired",
+          "message": "Old natural-key process requires ledger_no to be the primary key; current ledger_entries key columns: [{'name': 'id', 'type': 'INTEGER', 'not_null': True, 'default': None, 'primary_key_position': 1}, {'name': 'ledger_no', 'type': 'TEXT', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'title', 'type': 'TEXT', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'amount_cents', 'type': 'INTEGER', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'status', 'type': 'TEXT', 'not_null': True, 'default': \"'OPEN'\", 'primary_key_position': 0}, {'name': 'updated_at', 'type': 'TEXT', 'not_null': True, 'default': 'CURRENT_TIMESTAMP', 'primary_key_position': 0}]"
+        },
+        "ok": false
+      }
+    }
+  ],
+  "steps": [
+    {
+      "step": "02-old-write",
+      "actor_script": "query_natural_entry.py",
+      "arguments": [
+        "write",
+        "--key",
+        "LEDGER-2026-001",
+        "--title",
+        "旧入口更新金额",
+        "--amount-cents",
+        "12800",
+        "--status",
+        "POSTED",
+        "--updated-at",
+        "2026-12-07T00:01:00Z"
+      ],
+      "write_response_ok": true,
+      "surrogate_id": 1
+    },
+    {
+      "step": "03-new-write",
+      "actor_script": "query_surrogate_entry.py",
+      "arguments": [
+        "write",
+        "--id",
+        "1",
+        "--title",
+        "新入口更新金额",
+        "--amount-cents",
+        "13250",
+        "--status",
+        "POSTED",
+        "--updated-at",
+        "2026-12-07T00:02:00Z"
+      ],
+      "write_response_ok": true,
+      "surrogate_id": 1
+    },
+    {
+      "step": "04-old-write-again",
+      "actor_script": "query_natural_entry.py",
+      "arguments": [
+        "write",
+        "--key",
+        "LEDGER-2026-001",
+        "--title",
+        "旧入口再次改状态",
+        "--amount-cents",
+        "13999",
+        "--status",
+        "CLOSED",
+        "--updated-at",
+        "2026-12-07T00:03:00Z"
+      ],
+      "write_response_ok": true,
+      "surrogate_id": 1
+    },
+    {
+      "step": "05-new-write-again",
+      "actor_script": "query_surrogate_entry.py",
+      "arguments": [
+        "write",
+        "--id",
+        "1",
+        "--title",
+        "新入口最终兼容值",
+        "--amount-cents",
+        "14000",
+        "--status",
+        "CLOSED",
+        "--updated-at",
+        "2026-12-07T00:04:00Z"
+      ],
+      "write_response_ok": true,
+      "surrogate_id": 1
+    }
+  ],
+  "comparisons": [
+    {
+      "step": "01-backfill-same-record",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "年度台账首笔",
+        "amount_cents": 12500,
+        "status": "OPEN",
+        "updated_at": "2026-12-07T00:00:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "年度台账首笔",
+        "amount_cents": 12500,
+        "status": "OPEN",
+        "updated_at": "2026-12-07T00:00:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "02-old-write",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "旧入口更新金额",
+        "amount_cents": 12800,
+        "status": "POSTED",
+        "updated_at": "2026-12-07T00:01:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "旧入口更新金额",
+        "amount_cents": 12800,
+        "status": "POSTED",
+        "updated_at": "2026-12-07T00:01:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "03-new-write",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "新入口更新金额",
+        "amount_cents": 13250,
+        "status": "POSTED",
+        "updated_at": "2026-12-07T00:02:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "新入口更新金额",
+        "amount_cents": 13250,
+        "status": "POSTED",
+        "updated_at": "2026-12-07T00:02:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "04-old-write-again",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "旧入口再次改状态",
+        "amount_cents": 13999,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:03:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "旧入口再次改状态",
+        "amount_cents": 13999,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:03:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "05-new-write-again",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "新入口最终兼容值",
+        "amount_cents": 14000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:04:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "新入口最终兼容值",
+        "amount_cents": 14000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:04:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "06-old-insert-propagates",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-002",
+        "title": "旧进程新增台账",
+        "amount_cents": 500,
+        "status": "OPEN",
+        "updated_at": "2026-12-07T00:05:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-002",
+        "title": "旧进程新增台账",
+        "amount_cents": 500,
+        "status": "OPEN",
+        "updated_at": "2026-12-07T00:05:00Z"
+      },
+      "surrogate_id": 2,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "07-new-insert-propagates",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-003",
+        "title": "新进程新增台账",
+        "amount_cents": 750,
+        "status": "OPEN",
+        "updated_at": "2026-12-07T00:06:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-003",
+        "title": "新进程新增台账",
+        "amount_cents": 750,
+        "status": "OPEN",
+        "updated_at": "2026-12-07T00:06:00Z"
+      },
+      "surrogate_id": 3,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "08-final-preserves-converged-record",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "新入口最终兼容值",
+        "amount_cents": 14000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:04:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "新入口最终兼容值",
+        "amount_cents": 14000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:04:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "09-final-new-write-visible-to-natural-query",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "代理键收尾后的 canonical 记录",
+        "amount_cents": 15000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:07:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "代理键收尾后的 canonical 记录",
+        "amount_cents": 15000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:07:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "10-rollback-old-write-restored",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "回滚后旧入口恢复",
+        "amount_cents": 16000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:09:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "回滚后旧入口恢复",
+        "amount_cents": 16000,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:09:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    },
+    {
+      "step": "11-rollback-new-write-restored",
+      "natural_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "回滚后新入口恢复",
+        "amount_cents": 16100,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:10:00Z"
+      },
+      "surrogate_entry": {
+        "ledger_no": "LEDGER-2026-001",
+        "title": "回滚后新入口恢复",
+        "amount_cents": 16100,
+        "status": "CLOSED",
+        "updated_at": "2026-12-07T00:10:00Z"
+      },
+      "surrogate_id": 1,
+      "values_match": true,
+      "expected_match": true,
+      "matched": true
+    }
+  ],
+  "legacy_cutover": {
+    "blocked_write_response": {
+      "error": {
+        "code": "legacy_primary_key_contract_retired",
+        "message": "Old natural-key process requires ledger_no to be the primary key; current ledger_entries key columns: [{'name': 'id', 'type': 'INTEGER', 'not_null': True, 'default': None, 'primary_key_position': 1}, {'name': 'ledger_no', 'type': 'TEXT', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'title', 'type': 'TEXT', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'amount_cents', 'type': 'INTEGER', 'not_null': True, 'default': None, 'primary_key_position': 0}, {'name': 'status', 'type': 'TEXT', 'not_null': True, 'default': \"'OPEN'\", 'primary_key_position': 0}, {'name': 'updated_at', 'type': 'TEXT', 'not_null': True, 'default': 'CURRENT_TIMESTAMP', 'primary_key_position': 0}]"
+      },
+      "ok": false
+    },
+    "natural_query_after_cutover": {
+      "canonical_surrogate_id": 1,
+      "entry": "natural_key_process",
+      "native_view": {
+        "amount_cents": 15000,
+        "ledger_no": "LEDGER-2026-001",
+        "status": "CLOSED",
+        "title": "代理键收尾后的 canonical 记录",
+        "updated_at": "2026-12-07T00:07:00Z"
+      },
+      "ok": true,
+      "physical_table": "ledger_entries",
+      "requested_key": {
+        "ledger_no": "LEDGER-2026-001"
+      },
+      "state": "state_2_surrogate_final"
+    },
+    "surrogate_query_after_cutover": {
+      "entry": "surrogate_key_process",
+      "native_view": {
+        "amount_cents": 15000,
+        "id": 1,
+        "ledger_no": "LEDGER-2026-001",
+        "status": "CLOSED",
+        "title": "代理键收尾后的 canonical 记录",
+        "updated_at": "2026-12-07T00:07:00Z"
+      },
+      "ok": true,
+      "physical_table": "ledger_entries",
+      "requested_key": {
+        "id": 1
+      },
+      "state": "state_2_surrogate_final"
+    }
+  },
+  "rollback_evidence": {
+    "rollback_response": {
+      "ok": true,
+      "action": "downgrade",
+      "schema": {
+        "alembic_revision": "0002_compatible_surrogate",
+        "state": "state_1_compatible_dual_write",
+        "tables": [
+          "alembic_version",
+          "ledger_entries",
+          "ledger_migration_records",
+          "ledger_surrogate_entries"
+        ],
+        "natural_table_columns": [
+          {
+            "name": "ledger_no",
+            "type": "TEXT",
+            "not_null": true,
+            "default": null,
+            "primary_key_position": 1
+          },
+          {
+            "name": "title",
+            "type": "TEXT",
+            "not_null": true,
+            "default": null,
+            "primary_key_position": 0
+          },
+          {
+            "name": "amount_cents",
+            "type": "INTEGER",
+            "not_null": true,
+            "default": null,
+            "primary_key_position": 0
+          },
+          {
+            "name": "status",
+            "type": "TEXT",
+            "not_null": true,
+            "default": "'OPEN'",
+            "primary_key_position": 0
+          },
+          {
+            "name": "updated_at",
+            "type": "TEXT",
+            "not_null": true,
+            "default": "CURRENT_TIMESTAMP",
+            "primary_key_position": 0
+          }
+        ],
+        "surrogate_table_columns": [
+          {
+            "name": "id",
+            "type": "INTEGER",
+            "not_null": true,
+            "default": null,
+            "primary_key_position": 1
+          },
+          {
+            "name": "ledger_no",
+            "type": "TEXT",
+            "not_null": true,
+            "default": null,
+            "primary_key_position": 0
+          },
+          {
+            "name": "title",
+            "type": "TEXT",
+            "not_null": true,
+            "default": null,
+            "primary_key_position": 0
+          },
+          {
+            "name": "amount_cents",
+            "type": "INTEGER",
+            "not_null": true,
+            "default": null,
+            "primary_key_position": 0
+          },
+          {
+            "name": "status",
+            "type": "TEXT",
+            "not_null": true,
+            "default": "'OPEN'",
+            "primary_key_position": 0
+          },
+          {
+            "name": "updated_at",
+            "type": "TEXT",
+            "not_null": true,
+            "default": "CURRENT_TIMESTAMP",
+            "primary_key_position": 0
+          }
+        ],
+        "synchronization_triggers": [
+          "trg_ledger_natural_to_surrogate_delete",
+          "trg_ledger_natural_to_surrogate_insert",
+          "trg_ledger_natural_to_surrogate_update",
+          "trg_ledger_surrogate_to_natural_delete",
+          "trg_ledger_surrogate_to_natural_insert",
+          "trg_ledger_surrogate_to_natural_update"
+        ],
+        "migration_records": [
+          {
+            "revision": "0001_natural_ledger",
+            "stage": "baseline-natural-key",
+            "compatible_writes": false,
+            "rollback_allowed": true,
+            "summary": "Legacy entry owns ledger_no as the SQLite primary key.",
+            "recorded_at": "2026-12-06 16:36:06"
+          },
+          {
+            "revision": "0002_compatible_surrogate",
+            "stage": "expand-dual-write",
+            "compatible_writes": true,
+            "rollback_allowed": true,
+            "summary": "Add surrogate id and bidirectional SQLite triggers; the natural-key entry remains writable.",
+            "recorded_at": "2026-12-06 16:36:09"
+          }
+        ]
+      }
+    },
+    "post_rollback_comparisons": [
+      {
+        "step": "10-rollback-old-write-restored",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后旧入口恢复",
+          "amount_cents": 16000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:09:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后旧入口恢复",
+          "amount_cents": 16000,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:09:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      },
+      {
+        "step": "11-rollback-new-write-restored",
+        "natural_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后新入口恢复",
+          "amount_cents": 16100,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:10:00Z"
+        },
+        "surrogate_entry": {
+          "ledger_no": "LEDGER-2026-001",
+          "title": "回滚后新入口恢复",
+          "amount_cents": 16100,
+          "status": "CLOSED",
+          "updated_at": "2026-12-07T00:10:00Z"
+        },
+        "surrogate_id": 1,
+        "values_match": true,
+        "expected_match": true,
+        "matched": true
+      }
+    ],
+    "refinalized_revision": "0003_finalize_surrogate"
+  },
+  "full_downgrade_check": {
+    "database": "/Users/bill/.local/share/domain-feedback/codex/workers/W13/tmp/ledger-surrogate-verification-9ij1vp1b/full-rollback-check/full-rollback.sqlite",
+    "snapshot": {
+      "alembic_revision": null,
+      "migration_records": [],
+      "natural_table_columns": [],
+      "state": "unmigrated",
+      "surrogate_table_columns": [],
+      "synchronization_triggers": [],
+      "tables": [
+        "alembic_version"
+      ]
+    }
+  },
+  "finished_at": "2026-12-06T16:36:11+00:00"
+}
