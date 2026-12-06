@@ -49,6 +49,13 @@ Backends
     :members:
     :show-inheritance:
 
+Read Budgets
+============
+
+.. automodule:: dogpile.cache.budget
+    :members:
+    :show-inheritance:
+
 .. automodule:: dogpile.cache.backends.null
     :members:
     :show-inheritance:
@@ -94,4 +101,3 @@ dogpile Core
 
 .. autoclass:: dogpile.util.NameRegistry
     :members:
-

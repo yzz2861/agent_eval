@@ -22,6 +22,9 @@ from .api import CacheBackend
 from .api import CacheMutex
 from .api import KeyType
 from .api import SerializedReturnType
+from .budget import backend_multi_call
+from .budget import current_read_budget  # noqa: F401  re-export
+from .budget import ReadBudget  # noqa: F401  re-export
 from ..util.typing import Self
 
 
@@ -102,8 +105,12 @@ class ProxyBackend(CacheBackend):
     def delete(self, key: KeyType) -> None:
         self.proxied.delete(key)
 
-    def get_multi(self, keys: Iterable[KeyType]) -> Sequence[BackendFormatted]:
-        return self.proxied.get_multi(keys)
+    def get_multi(
+        self,
+        keys: Iterable[KeyType],
+        read_budget: ReadBudget | None = None,
+    ) -> Sequence[BackendFormatted]:
+        return backend_multi_call(self.proxied, "get_multi", keys, read_budget)
 
     def set_multi(self, mapping: Mapping[KeyType, BackendSetType]) -> None:
         self.proxied.set_multi(mapping)
@@ -118,9 +125,13 @@ class ProxyBackend(CacheBackend):
         return self.proxied.get_serialized(key)
 
     def get_serialized_multi(
-        self, keys: Iterable[KeyType]
+        self,
+        keys: Iterable[KeyType],
+        read_budget: ReadBudget | None = None,
     ) -> Sequence[SerializedReturnType]:
-        return self.proxied.get_serialized_multi(keys)
+        return backend_multi_call(
+            self.proxied, "get_serialized_multi", keys, read_budget
+        )
 
     def set_serialized(self, key: KeyType, value: bytes) -> None:
         self.proxied.set_serialized(key, value)

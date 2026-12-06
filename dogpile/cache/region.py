@@ -37,6 +37,10 @@ from .api import Serializer
 from .api import ValuePayload
 from .backends import _backend_loader
 from .backends import register_backend  # noqa
+from .budget import BatchReadResult
+from .budget import ReadBudget
+from .budget import active_read_budget
+from .budget import backend_multi_call
 from .proxy import ProxyBackend
 from .util import function_key_generator
 from .util import function_multi_key_generator
@@ -852,7 +856,14 @@ class CacheRegion:
 
             return value_fn
 
-    def get_multi(self, keys, expiration_time=None, ignore_expiration=False):
+    def get_multi(
+        self,
+        keys,
+        expiration_time=None,
+        ignore_expiration=False,
+        read_budget: ReadBudget | None = None,
+        budget: ReadBudget | None = None,
+    ):
         """Return multiple values from the cache, based on the given keys.
 
         Returns values as a list matching the keys given.
@@ -883,24 +894,114 @@ class CacheRegion:
 
         .. versionadded:: 0.5.0
 
+        :param read_budget: Optional :class:`.ReadBudget` that caps the
+            number of backend reads this batch probe may perform.  The
+            budget is propagated through the proxy chain as the
+            ``read_budget`` keyword (and via
+            :func:`dogpile.cache.budget.current_read_budget`).  A grouping
+            proxy charges one unit per group it actually reads and, when
+            the budget is exhausted, records the unprobed keys on
+            ``budget.remaining_keys``; the values already produced are
+            preserved and unprobed positions come back as ``NO_VALUE``.
+            When a budget is supplied the return value is a
+            :class:`.BatchReadResult` (a list subclass) carrying
+            ``remaining_keys`` and ``budget``.  Without a budget the method
+            returns a plain list exactly as before.
+
+        .. versionadded:: 1.5.1 Added the ``read_budget`` parameter and
+            :class:`.BatchReadResult` result.
+
         """
         if not keys:
             return []
 
-        if self.key_mangler is not None:
-            keys = [self.key_mangler(key) for key in keys]
+        if read_budget is None:
+            read_budget = budget
 
-        backend_values = self._get_multi_from_backend(keys)
+        original_keys = list(keys)
+        if self.key_mangler is not None:
+            mangled_keys = [self.key_mangler(key) for key in original_keys]
+        else:
+            mangled_keys = list(original_keys)
+
+        backend_values = self._get_multi_from_backend(
+            mangled_keys, read_budget=read_budget
+        )
 
         _unexpired_value_fn = self._unexpired_value_fn(
             expiration_time, ignore_expiration
         )
-        return [
+        values = [
             value.payload if value is not NO_VALUE else value
             for value in (
                 _unexpired_value_fn(value) for value in backend_values
             )
         ]
+
+        if read_budget is None:
+            return values
+
+        return self._budgeted_multi_result(
+            original_keys, mangled_keys, values, read_budget
+        )
+
+    def get_multi_budgeted(
+        self,
+        keys: Iterable[KeyType],
+        read_budget: ReadBudget,
+        expiration_time: float | None = None,
+        ignore_expiration: bool = False,
+    ) -> BatchReadResult:
+        """Budget-aware variant of :meth:`get_multi`.
+
+        Returns a :class:`.BatchReadResult` aligned to ``keys``.  Its
+        :attr:`~.BatchReadResult.remaining_keys` lists the keys that were
+        not probed because ``read_budget`` was exhausted; the hits produced
+        for the probed groups are preserved in the list and in
+        :attr:`~.BatchReadResult.hits`.
+
+        .. versionadded:: 1.5.1
+        """
+        result = self.get_multi(
+            keys,
+            expiration_time=expiration_time,
+            ignore_expiration=ignore_expiration,
+            read_budget=read_budget,
+        )
+        assert isinstance(result, BatchReadResult)
+        return result
+
+    def _budgeted_multi_result(
+        self,
+        original_keys: list[KeyType],
+        mangled_keys: list[KeyType],
+        values: list[ValuePayload],
+        read_budget: ReadBudget,
+    ) -> BatchReadResult:
+        mangled_to_original: dict[KeyType, KeyType] = {}
+        for original, mangled in zip(original_keys, mangled_keys):
+            mangled_to_original.setdefault(mangled, original)
+
+        remaining_mangled = list(
+            getattr(read_budget, "remaining_keys", ()) or ()
+        )
+        remaining_original = [
+            mangled_to_original.get(key, key) for key in remaining_mangled
+        ]
+        remaining_set = set(remaining_mangled)
+        probed_original = [
+            mangled_to_original.get(key, key)
+            for key in mangled_keys
+            if key not in remaining_set
+        ]
+
+        return BatchReadResult(
+            values,
+            requested_keys=original_keys,
+            probed_keys=probed_original,
+            remaining_keys=remaining_original,
+            budget=read_budget,
+        )
 
     @contextlib.contextmanager
     def _log_time(self, keys: Iterable[str]) -> Generator[None, None, None]:
@@ -1327,17 +1428,83 @@ class CacheRegion:
             return cast(CacheReturnType, self.backend.get(key))
 
     def _get_multi_from_backend(
-        self, keys: Iterable[KeyType]
+        self,
+        keys: Iterable[KeyType],
+        read_budget: ReadBudget | None = None,
     ) -> Sequence[CacheReturnType]:
-        if self.deserializer:
+        if read_budget is None:
+            if self.deserializer:
+                return [
+                    self._parse_serialized_from_backend(v)
+                    for v in self.backend.get_serialized_multi(keys)
+                ]
+            else:
+                return cast(
+                    Sequence[CacheReturnType], self.backend.get_multi(keys)
+                )
+
+        with active_read_budget(read_budget):
+            if self.deserializer:
+                raw_values = backend_multi_call(
+                    self.backend,
+                    "get_serialized_multi",
+                    keys,
+                    read_budget,
+                )
+                parsed_values = [
+                    self._parse_serialized_from_backend(value)
+                    for value in raw_values
+                ]
+            else:
+                parsed_values = cast(
+                    Sequence[CacheReturnType],
+                    backend_multi_call(
+                        self.backend, "get_multi", keys, read_budget
+                    ),
+                )
+            return self._align_budgeted_multi(keys, parsed_values, read_budget)
+
+    def _align_budgeted_multi(
+        self,
+        keys: Iterable[KeyType],
+        values: Sequence[CacheReturnType],
+        read_budget: ReadBudget,
+    ) -> Sequence[CacheReturnType]:
+        """Align a partial budgeted response to the requested key order.
+
+        Budget-aware proxies either return one entry per requested key
+        (using :data:`NO_VALUE` for unprobed keys) or return only the
+        entries for the probed keys in order.  Both shapes are normalized
+        here; proxies that do not report ``remaining_keys`` pass through
+        unchanged.
+        """
+        remaining = list(getattr(read_budget, "remaining_keys", ()) or ())
+        if not remaining:
+            return values
+
+        keys_list = list(keys)
+        values_list = list(values)
+        remaining_set = set(remaining)
+
+        if len(values_list) == len(keys_list):
             return [
-                self._parse_serialized_from_backend(v)
-                for v in self.backend.get_serialized_multi(keys)
+                NO_VALUE if key in remaining_set else value
+                for key, value in zip(keys_list, values_list)
             ]
-        else:
-            return cast(
-                Sequence[CacheReturnType], self.backend.get_multi(keys)
-            )
+
+        probed_keys = [key for key in keys_list if key not in remaining_set]
+        if len(values_list) == len(probed_keys):
+            aligned: list[CacheReturnType] = []
+            value_index = 0
+            for key in keys_list:
+                if key in remaining_set:
+                    aligned.append(NO_VALUE)
+                else:
+                    aligned.append(values_list[value_index])
+                    value_index += 1
+            return aligned
+
+        return values
 
     def _set_cached_value_to_backend(
         self, key: KeyType, value: CachedValue

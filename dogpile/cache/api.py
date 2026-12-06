@@ -296,7 +296,9 @@ class CacheBackend:
         raise NotImplementedError()
 
     def get_multi(
-        self, keys: Iterable[KeyType]
+        self,
+        keys: Iterable[KeyType],
+        read_budget: Any | None = None,
     ) -> Sequence[BackendFormatted]:  # pragma NO COVERAGE
         """Retrieve multiple optionally serialized values from the cache.
 
@@ -339,7 +341,9 @@ class CacheBackend:
         return cast(SerializedReturnType, self.get(key))
 
     def get_serialized_multi(
-        self, keys: Iterable[KeyType]
+        self,
+        keys: Iterable[KeyType],
+        read_budget: Any | None = None,
     ) -> Sequence[SerializedReturnType]:  # pragma NO COVERAGE
         """Retrieve multiple serialized values from the cache.
 

@@ -55,7 +55,9 @@ class MemoryBackend(CacheBackend):
     def get(self, key):
         return self._cache.get(key, NO_VALUE)
 
-    def get_multi(self, keys):
+    def get_multi(self, keys, read_budget=None):
+        # The budget is enforced by grouping proxies around this backend;
+        # the memory backend itself performs one read per multi call.
         return [self._cache.get(key, NO_VALUE) for key in keys]
 
     def set(self, key, value):
