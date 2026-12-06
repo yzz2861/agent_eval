@@ -256,6 +256,76 @@ Example using python built in module::
     >>> local_date = datetime(2017, 3, 26, tzinfo=timezone.utc)
     >>> val = croniter('0 0 * * *', local_date).get_next(datetime)
 
+Program-day anchors
+===================
+
+A broadcaster often needs to compare an old rule, the first entry in a local
+program day, with a new rule, the first entry in absolute time. Pass an explicit
+timezone on every input datetime; the zone attached to that input is retained in
+the returned schedule and in the program-day anchor. A naive datetime is rejected
+rather than being interpreted in the host process timezone.
+
+The optional anchor policy mediates DST boundaries:
+
+- ``AnchorPolicy.EARLIEST`` chooses the earlier UTC instant for a repeated wall
+  clock and the earlier valid interpretation around a missing wall clock.
+- ``AnchorPolicy.LATEST`` chooses the later UTC instant for a repeated wall clock
+  and the later valid interpretation around a missing wall clock.
+
+::
+
+    >>> from datetime import datetime, time, timedelta, timezone
+    >>> from zoneinfo import ZoneInfo
+    >>> from croniter import AnchorPolicy, compare_program_day_firsts
+    >>> new_york = ZoneInfo("America/New_York")
+    >>> result = compare_program_day_firsts(
+    ...     "0 23 2 * *",
+    ...     datetime(2024, 1, 2).date(),
+    ...     new_york,
+    ...     start_time=time(5, 0),
+    ... )
+    >>> result.anchor.start.isoformat()
+    '2024-01-02T05:00:00-05:00'
+    >>> result.anchor.end.isoformat()
+    '2024-01-03T05:00:00-05:00'
+    >>> result.local_first.isoformat()
+    '2024-01-02T23:00:00-05:00'
+
+In a fall-back zone, one wall-clock spelling can represent two UTC instants.
+``AnchorPolicy`` selects the anchor used by both forward and reverse croniter
+lookups::
+
+    >>> warsaw = ZoneInfo("Europe/Warsaw")
+    >>> fold = compare_program_day_firsts(
+    ...     "0 2 * * *",
+    ...     datetime(2024, 10, 27).date(),
+    ...     warsaw,
+    ...     start_time=time(2, 0),
+    ...     policy=AnchorPolicy.EARLIEST,
+    ... )
+    >>> fold.anchor.kind
+    'fold'
+    >>> [event.isoformat() for event in fold.events]
+    ['2024-10-27T02:00:00+02:00', '2024-10-27T02:00:00+01:00']
+
+A fixed-offset control shows why identical local text can post to two program-day
+ledgers. On 2024-11-03, New York is at ``-04:00``; a fixed ``-05:00`` clock is one
+hour later in UTC even though both render as 01:30 locally::
+
+    >>> from croniter import first_program_day_event
+    >>> fixed = timezone(timedelta(hours=-5))
+    >>> day = datetime(2024, 11, 3).date()
+    >>> dst_event = first_program_day_event("30 1 * * *", day, new_york).absolute_first
+    >>> fixed_event = first_program_day_event("30 1 * * *", day, fixed).absolute_first
+    >>> dst_event.isoformat()
+    '2024-11-03T01:30:00-04:00'
+    >>> fixed_event.isoformat()
+    '2024-11-03T01:30:00-05:00'
+    >>> dst_event.astimezone(timezone.utc).isoformat()
+    '2024-11-03T05:30:00+00:00'
+    >>> fixed_event.astimezone(timezone.utc).isoformat()
+    '2024-11-03T06:30:00+00:00'
+
 About second repeats
 =====================
 Croniter is able to do second repetition crontabs form and by default seconds are the 6th field::

@@ -18,6 +18,16 @@ from .croniter import (
     croniter_range,
     datetime_to_timestamp,
 )
+from .program import (
+    AnchorPolicy,
+    ProgramDayAnchor,
+    ProgramDayComparison,
+    ProgramDayError,
+    ProgramDayFirst,
+    compare_program_day_firsts,
+    first_program_day_event,
+    program_day_anchor,
+)
 
 __all__ = [
     "DAY_FIELD",
@@ -38,4 +48,12 @@ __all__ = [
     "croniter",
     "croniter_range",
     "datetime_to_timestamp",
+    "AnchorPolicy",
+    "ProgramDayAnchor",
+    "ProgramDayComparison",
+    "ProgramDayError",
+    "ProgramDayFirst",
+    "compare_program_day_firsts",
+    "first_program_day_event",
+    "program_day_anchor",
 ]

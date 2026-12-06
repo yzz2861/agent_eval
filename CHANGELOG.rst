@@ -4,6 +4,14 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+Features
+~~~~~~~~
+- Add program-day anchor helpers for comparing the first cron event in local
+  program-day order with the first event in absolute UTC order. The helpers
+  retain the input timezone, support custom business-day start times, and
+  mediate DST fold and gap boundaries with an explicit earliest/latest anchor
+  policy for both ``zoneinfo`` and ``pytz``.
+
 
 7.0.0 (2026-11-08)
 ------------------
@@ -994,4 +1002,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-
