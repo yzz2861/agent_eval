@@ -61,6 +61,7 @@ if t.TYPE_CHECKING:
     from .bccache import BytecodeCache
     from .ext import Extension
     from .loaders import BaseLoader
+    from .loaders import VersionedLoader
 
 _env_bound = t.TypeVar("_env_bound", bound="Environment")
 
@@ -262,6 +263,10 @@ class Environment:
         `enable_async`
             If set to true this enables async template execution which
             allows using async functions and generators.
+
+        `version`
+            Bind the loader to an explicit version of the template
+            collection. See :class:`VersionedLoader`.
     """
 
     #: if this environment is sandboxed.  Modifying this variable won't make
@@ -316,6 +321,7 @@ class Environment:
         auto_reload: bool = True,
         bytecode_cache: t.Optional["BytecodeCache"] = None,
         enable_async: bool = False,
+        version: t.Any = None,
     ):
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
@@ -355,6 +361,9 @@ class Environment:
 
         # set the loader provided
         self.loader = loader
+
+        if version is not None:
+            self.loader = self._resolve_loader(loader, version)
         self.cache = create_cache(cache_size)
         self.bytecode_cache = bytecode_cache
         self.auto_reload = auto_reload
@@ -408,6 +417,7 @@ class Environment:
         auto_reload: bool = missing,
         bytecode_cache: t.Optional["BytecodeCache"] = missing,
         enable_async: bool = missing,
+        version: t.Any = missing,
     ) -> "te.Self":
         """Create a new overlay environment that shares all the data with the
         current environment except for cache and the overridden attributes.
@@ -428,7 +438,8 @@ class Environment:
             and ``enable_async`` parameters to match ``__init__``.
         """
         args = dict(locals())
-        del args["self"], args["cache_size"], args["extensions"], args["enable_async"]
+        del args["self"], args["cache_size"], args["extensions"]
+        del args["enable_async"], args["version"]
 
         rv = object.__new__(self.__class__)
         rv.__dict__.update(self.__dict__)
@@ -452,6 +463,9 @@ class Environment:
 
         if enable_async is not missing:
             rv.is_async = enable_async
+
+        if version is not missing:
+            rv.loader = rv._resolve_loader(rv.loader, version)
 
         return _environment_config_check(rv)
 
@@ -952,18 +966,83 @@ class Environment:
         """
         return template
 
-    @internalcode
-    def _load_template(
-        self, name: str, globals: t.MutableMapping[str, t.Any] | None
-    ) -> "Template":
+    def _resolve_loader(
+        self,
+        loader: "BaseLoader | Environment | None" = None,
+        version: t.Any = None,
+    ) -> "BaseLoader | None":
+        """Resolve an explicit loader or version to the loader to use."""
+        from .loaders import VersionedLoader
+
+        if version is not None:
+            version_value = version
+
+            if isinstance(version, Environment):
+                version = version.loader
+
+            if isinstance(version, VersionedLoader):
+                return version
+
+            if hasattr(version, "load") and hasattr(version, "get_source"):
+                base = version
+            else:
+                if loader is None:
+                    loader = self.loader
+
+                base = loader
+
+                if base is None:
+                    return None
+
+            return VersionedLoader(base, version_value)
+
+        if isinstance(loader, Environment):
+            loader = loader.loader
+
+        if loader is None:
+            loader = self.loader
+
+        return loader
+
+    def get_template_version(self, version: t.Any = None) -> "VersionedLoader":
+        """Return a loader bound to a snapshot of the current templates.
+
+        Pass the result as the ``loader`` or ``version`` argument to
+        :meth:`get_template`, or use it as :attr:`loader`, to keep a
+        render using the template collection as it is now.
+
+        .. versionadded:: 3.2
+        """
+        from .loaders import VersionedLoader
+
         if self.loader is None:
             raise TypeError("no loader for this environment specified")
-        cache_key = (weakref.ref(self.loader), name)
+
+        return VersionedLoader(self.loader, version, self)
+
+    @internalcode
+    def _load_template(
+        self,
+        name: str,
+        globals: t.MutableMapping[str, t.Any] | None,
+        loader: "BaseLoader | None" = None,
+    ) -> "Template":
+        if isinstance(loader, Environment):
+            loader = loader.loader
+
+        if loader is None:
+            loader = self.loader
+
+        if loader is None:
+            raise TypeError("no loader for this environment specified")
+        cache_key = (weakref.ref(loader), name)
         if self.cache is not None:
             template = self.cache.get(cache_key)
-            if template is not None and (
-                not self.auto_reload or template.is_up_to_date
-            ):
+            check_uptodate = self.auto_reload or getattr(
+                loader, "validate_cache", False
+            )
+
+            if template is not None and (not check_uptodate or template.is_up_to_date):
                 # template.globals is a ChainMap, modifying it will only
                 # affect the template, not the environment globals.
                 if globals:
@@ -971,7 +1050,8 @@ class Environment:
 
                 return template
 
-        template = self.loader.load(self, name, self.make_globals(globals))
+        template = loader.load(self, name, self.make_globals(globals))
+        template._loader = loader
 
         if self.cache is not None:
             self.cache[cache_key] = template
@@ -983,6 +1063,9 @@ class Environment:
         name: t.Union[str, "Template"],
         parent: str | None = None,
         globals: t.MutableMapping[str, t.Any] | None = None,
+        *,
+        loader: "BaseLoader | None" = None,
+        version: t.Any = None,
     ) -> "Template":
         """Load a template by name with :attr:`loader` and return a
         :class:`Template`. If the template does not exist a
@@ -998,6 +1081,15 @@ class Environment:
             these extra variables available for all renders of this
             template. If the template has already been loaded and
             cached, its globals are updated with any new items.
+        :param loader: Use this loader instead of the environment's
+            current :attr:`loader` for this template and for templates
+            it extends or includes. This explicitly binds a render to a
+            particular version of the template collection.
+        :param version: A loader, environment, or version token to bind
+            the template to. A loader-like value is captured as a
+            version. Any other value wraps the given or current loader,
+            giving the template a separate cache and binding for that
+            version.
 
         .. versionchanged:: 3.0
             If a template is loaded from cache, ``globals`` will update
@@ -1008,11 +1100,13 @@ class Environment:
             unchanged.
         """
         if isinstance(name, Template):
+            if loader is not None or version is not None:
+                return name.bind(loader, version=version)
             return name
         if parent is not None:
             name = self.join_path(name, parent)
 
-        return self._load_template(name, globals)
+        return self._load_template(name, globals, self._resolve_loader(loader, version))
 
     @internalcode
     def select_template(
@@ -1020,6 +1114,9 @@ class Environment:
         names: t.Iterable[t.Union[str, "Template"]],
         parent: str | None = None,
         globals: t.MutableMapping[str, t.Any] | None = None,
+        *,
+        loader: "BaseLoader | None" = None,
+        version: t.Any = None,
     ) -> "Template":
         """Like :meth:`get_template`, but tries loading multiple names.
         If none of the names can be loaded a :exc:`TemplatesNotFound`
@@ -1033,6 +1130,11 @@ class Environment:
             these extra variables available for all renders of this
             template. If the template has already been loaded and
             cached, its globals are updated with any new items.
+        :param loader: Use this loader instead of the environment's
+            current :attr:`loader` for this template and for templates
+            it extends or includes.
+        :param version: A loader, environment, or version token to bind
+            the template to.
 
         .. versionchanged:: 3.0
             If a template is loaded from cache, ``globals`` will update
@@ -1059,11 +1161,15 @@ class Environment:
 
         for name in names:
             if isinstance(name, Template):
+                if loader is not None or version is not None:
+                    return name.bind(loader, version=version)
                 return name
             if parent is not None:
                 name = self.join_path(name, parent)
             try:
-                return self._load_template(name, globals)
+                return self._load_template(
+                    name, globals, self._resolve_loader(loader, version)
+                )
             except (TemplateNotFound, UndefinedError):
                 pass
         raise TemplatesNotFound(names)  # type: ignore
@@ -1074,6 +1180,9 @@ class Environment:
         template_name_or_list: t.Union[str, "Template", list[t.Union[str, "Template"]]],
         parent: str | None = None,
         globals: t.MutableMapping[str, t.Any] | None = None,
+        *,
+        loader: "BaseLoader | None" = None,
+        version: t.Any = None,
     ) -> "Template":
         """Use :meth:`select_template` if an iterable of template names
         is given, or :meth:`get_template` if one name is given.
@@ -1081,16 +1190,25 @@ class Environment:
         .. versionadded:: 2.3
         """
         if isinstance(template_name_or_list, (str, Undefined)):
-            return self.get_template(template_name_or_list, parent, globals)
+            return self.get_template(
+                template_name_or_list, parent, globals, loader=loader, version=version
+            )
         elif isinstance(template_name_or_list, Template):
+            if loader is not None or version is not None:
+                return template_name_or_list.bind(loader, version=version)
             return template_name_or_list
-        return self.select_template(template_name_or_list, parent, globals)
+        return self.select_template(
+            template_name_or_list, parent, globals, loader=loader, version=version
+        )
 
     def from_string(
         self,
         source: str | nodes.Template,
         globals: t.MutableMapping[str, t.Any] | None = None,
         template_class: type["Template"] | None = None,
+        *,
+        loader: "BaseLoader | None" = None,
+        version: t.Any = None,
     ) -> "Template":
         """Load a template from a source string without using
         :attr:`loader`.
@@ -1102,10 +1220,19 @@ class Environment:
             cached, its globals are updated with any new items.
         :param template_class: Return an instance of this
             :class:`Template` class.
+        :param loader: Bind the template to this loader for templates it
+            extends or includes.
+        :param version: A loader, environment, or version token to bind
+            the template to.
         """
         gs = self.make_globals(globals)
         cls = template_class or self.template_class
-        return cls.from_code(self, self.compile(source), gs, None)
+        rv = cls.from_code(self, self.compile(source), gs, None)
+
+        if loader is not None or version is not None:
+            rv._loader = self._resolve_loader(loader, version)
+
+        return rv
 
     def make_globals(
         self, d: t.MutableMapping[str, t.Any] | None
@@ -1160,6 +1287,7 @@ class Template:
     _module: t.Optional["TemplateModule"]
     _debug_info: str
     _uptodate: t.Callable[[], bool] | None
+    _loader: "BaseLoader | None"
 
     def __new__(
         cls,
@@ -1259,6 +1387,11 @@ class Template:
         t.root_render_func = namespace["root"]
         t._module = None
 
+        # The loader this template was loaded from. Extends, includes, and
+        # imports use this loader rather than the environment's current
+        # loader, so a render can be bound to a specific collection version.
+        t._loader = environment.loader
+
         # debug and loader helpers
         t._debug_info = namespace["debug_info"]
         t._uptodate = None
@@ -1268,6 +1401,53 @@ class Template:
         namespace["__jinja_template__"] = t
 
         return t
+
+    @property
+    def loader(self) -> "BaseLoader | None":
+        """The loader this template is bound to. Extends, includes, and
+        imports in this template use this loader.
+
+        .. versionadded:: 3.2
+        """
+        return self._loader
+
+    @property
+    def version(self) -> t.Any:
+        """The explicit version this template is bound to, if any.
+
+        .. versionadded:: 3.2
+        """
+        return getattr(self._loader, "version", None)
+
+    def bind(
+        self,
+        loader: "BaseLoader | Environment | None" = None,
+        *,
+        version: t.Any = None,
+    ) -> "te.Self":
+        """Return a copy of this template bound to another loader, which
+        can be a particular version of the template collection. The
+        compiled template code is reused, but extends, includes, and
+        imports will resolve through the given loader.
+
+        .. versionadded:: 3.2
+        """
+        if loader is None and version is None:
+            raise TypeError("no loader for this environment specified")
+
+        if loader is None:
+            loader = self._loader
+
+        resolved = self.environment._resolve_loader(loader, version)
+
+        if resolved is None:
+            raise TypeError("no loader for this environment specified")
+
+        rv: Template = object.__new__(type(self))
+        rv.__dict__.update(self.__dict__)
+        rv._loader = resolved
+        rv._module = None
+        return rv
 
     def render(self, *args: t.Any, **kwargs: t.Any) -> str:
         """This method accepts the same arguments as the `dict` constructor:
@@ -1379,9 +1559,11 @@ class Template:
 
         `locals` can be a dict of local variables for internal usage.
         """
-        return new_context(
+        ctx = new_context(
             self.environment, self.name, self.blocks, vars, shared, self.globals, locals
         )
+        ctx._loader = self._loader
+        return ctx
 
     def make_module(
         self,

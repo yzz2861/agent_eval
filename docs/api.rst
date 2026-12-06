@@ -82,7 +82,8 @@ useful if you want to dig deeper into Jinja or :ref:`develop extensions
 .. autoclass:: Environment([options])
     :members: from_string, get_template, select_template,
               get_or_select_template, join_path, extend, compile_expression,
-              compile_templates, list_templates, add_extension
+              compile_templates, list_templates, add_extension,
+              get_template_version
 
     .. attribute:: shared
 
@@ -176,7 +177,7 @@ useful if you want to dig deeper into Jinja or :ref:`develop extensions
         possibility to enhance the error message.
 
 .. autoclass:: Template
-    :members: module, make_module
+    :members: module, make_module, bind, loader, version
 
     .. attribute:: globals
 
@@ -455,6 +456,8 @@ Here a list of the builtin loaders Jinja provides:
 .. autoclass:: jinja2.ChoiceLoader
 
 .. autoclass:: jinja2.ModuleLoader
+
+.. autoclass:: jinja2.VersionedLoader
 
 
 .. _bytecode-cache:

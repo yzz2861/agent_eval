@@ -173,6 +173,7 @@ class Context:
         self.parent = parent
         self.vars: dict[str, t.Any] = {}
         self.environment: Environment = environment
+        self._loader = environment.loader
         self.eval_ctx = EvalContext(self.environment, name)
         self.exported_vars: set[str] = set()
         self.name = name

@@ -13,6 +13,13 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   A template is bound to the loader it was loaded from. ``extends``,
+    ``include``, and ``import`` continue to use that loader even if
+    :attr:`Environment.loader` changes, so a render can keep using a
+    particular version of the template collection. Use the new ``loader``
+    or ``version`` parameter to bind explicitly, or ``Template.bind`` to
+    rebind a template. :class:`VersionedLoader` wraps a loader with an
+    explicit version.
 
 
 Version 3.1.6

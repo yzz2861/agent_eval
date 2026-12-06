@@ -110,6 +110,55 @@ class TestLoaders:
         mapping["foo"] = "two"
         assert env.get_template("foo").render() == "two"
 
+    def test_template_keeps_its_loader_version(self):
+        host = '{% extends "layout" %}{% block body %}{{ msg }}{% endblock %}'
+        old = "OLD HEADER\n{% block body %}{% endblock %}\nOLD FOOTER"
+        new = "NEW HEADER\n{% block body %}{% endblock %}\nNEW FOOTER"
+        old_loader = loaders.DictLoader({"host": host, "layout": old})
+        new_loader = loaders.DictLoader({"host": host, "layout": new})
+        env = Environment(loader=old_loader)
+        preview = env.get_template("host")
+        env.loader = new_loader
+        assert preview.render(msg="one") == "OLD HEADER\none\nOLD FOOTER"
+        assert env.get_template("host").render(msg="two") == (
+            "NEW HEADER\ntwo\nNEW FOOTER"
+        )
+
+    def test_template_can_be_bound_to_a_version(self):
+        host = '{% extends "layout" %}{% block body %}{% endblock %}'
+        old = "OLD HEADER\n{% block body %}{% endblock %}"
+        new = "NEW HEADER\n{% block body %}{% endblock %}"
+        env = Environment(loader=loaders.DictLoader({"host": host, "layout": old}))
+        version = loaders.VersionedLoader(
+            loaders.DictLoader({"host": host, "layout": new}), "v2"
+        )
+        template = env.get_template("host", version=version)
+        assert template.loader is version
+        assert template.render() == "NEW HEADER\n"
+        assert template.bind(version=version).render() == "NEW HEADER\n"
+
+    def test_deleted_bound_template_fails_clearly(self):
+        host = '{% extends "layout" %}{% block body %}{% endblock %}'
+        mapping = {"host": host, "layout": "OLD"}
+        env = Environment(loader=loaders.DictLoader(mapping))
+        preview = env.get_template("host")
+        assert preview.render() == "OLD"
+        del mapping["layout"]
+        pytest.raises(TemplateNotFound, preview.render)
+
+    def test_version_snapshot_keeps_source(self):
+        host = '{% extends "layout" %}{% block body %}{% endblock %}'
+        mapping = {"host": host, "layout": "OLD HEADER\\n{% block body %}{% endblock %}"}
+        base_loader = loaders.DictLoader(mapping)
+        env = Environment(loader=base_loader)
+        version = loaders.VersionedLoader(base_loader, "v1")
+        preview = env.get_template("host", version=version)
+        mapping["layout"] = "NEW HEADER\\n{% block body %}{% endblock %}"
+        assert preview.render() == "OLD HEADER\\n"
+        assert env.get_template("host").render() == "NEW HEADER\\n"
+        del mapping["layout"]
+        pytest.raises(TemplateNotFound, preview.render)
+
     def test_split_template_path(self):
         assert split_template_path("foo/bar") == ["foo", "bar"]
         assert split_template_path("./foo/bar") == ["foo", "bar"]

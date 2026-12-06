@@ -149,6 +149,128 @@ class BaseLoader:
         )
 
 
+class VersionedLoader(BaseLoader):
+    """Bind a loader to an explicit version of the template collection.
+
+    The wrapped loader's templates are captured the first time this
+    loader is used. Templates cached for one version are not reused for
+    another, and templates bound to this loader continue to use the
+    captured sources after the wrapped loader changes. A template that
+    was deleted from the wrapped loader still raises
+    :exc:`~jinja2.TemplateNotFound` rather than rendering stale output.
+
+    >>> loader = VersionedLoader(DictLoader({"page.html": "..."}), "v1")
+
+    .. versionadded:: 3.2
+    """
+
+    #: Validate cached templates even if ``auto_reload`` is disabled, so
+    #: deleted resources fail instead of rendering stale output.
+    validate_cache = True
+
+    def __init__(
+        self,
+        loader: BaseLoader,
+        version: t.Any = None,
+        environment: "Environment | None" = None,
+    ) -> None:
+        if hasattr(loader, "load") and hasattr(loader, "get_source"):
+            self.loader = loader
+        else:
+            self.loader = getattr(loader, "loader", loader)
+
+        if self.loader is None:
+            raise TypeError("no loader for this environment specified")
+
+        self.version = version
+        self._sources: dict[str, tuple[str, str | None]] | None = None
+
+        if environment is not None:
+            self._snapshot(environment)
+
+    @property
+    def has_source_access(self) -> bool:  # type: ignore[override]
+        return self.loader.has_source_access
+
+    def get_source(
+        self, environment: "Environment", template: str
+    ) -> tuple[str, str | None, t.Callable[[], bool] | None]:
+        self._snapshot(environment)
+
+        # A version keeps the source it captured, but the resource must
+        # still exist in the wrapped loader. Deleting a historical
+        # template is a clear TemplateNotFound instead of stale output.
+        if not self._exists(environment, template):
+            raise TemplateNotFound(template)
+
+        source = self._sources.get(template) if self._sources is not None else None
+
+        if source is not None:
+            return source[0], source[1], lambda: self._exists(environment, template)
+
+        source, filename, _ = self.loader.get_source(environment, template)
+
+        if self._sources is not None:
+            self._sources[template] = (source, filename)
+
+        return source, filename, lambda: self._exists(environment, template)
+
+    def _snapshot(self, environment: "Environment") -> None:
+        """Capture the wrapped loader's templates for this version."""
+        if self._sources is not None:
+            return
+
+        if not self.loader.has_source_access:
+            return
+
+        try:
+            names = self.loader.list_templates()
+        except TypeError:
+            return
+
+        sources: dict[str, tuple[str, str | None]] = {}
+
+        for name in names:
+            try:
+                source, filename, _ = self.loader.get_source(environment, name)
+            except TemplateNotFound:
+                continue
+
+            sources[name] = (source, filename)
+
+        self._sources = sources
+
+    def _exists(self, environment: "Environment", template: str) -> bool:
+        try:
+            self.loader.get_source(environment, template)
+        except TemplateNotFound:
+            return False
+
+        return True
+
+    def list_templates(self) -> list[str]:
+        return self.loader.list_templates()
+
+    @internalcode
+    def load(
+        self,
+        environment: "Environment",
+        name: str,
+        globals: t.MutableMapping[str, t.Any] | None = None,
+    ) -> "Template":
+        if not self.loader.has_source_access:
+            template = self.loader.load(environment, name, globals)
+            template._loader = self
+            return template
+
+        template = super().load(environment, name, globals)
+        template._loader = self
+        return template
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.loader!r} version={self.version!r}>"
+
+
 class FileSystemLoader(BaseLoader):
     """Load templates from a directory in the file system.
 
