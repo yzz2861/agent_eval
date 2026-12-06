@@ -30,6 +30,7 @@ from .api import CacheReturnType
 from .api import CantDeserializeException
 from .api import KeyType
 from .api import MetaDataType
+from .api import NegativeResult
 from .api import NO_VALUE
 from .api import NoValueType
 from .api import SerializedReturnType
@@ -832,15 +833,21 @@ class CacheRegion:
         else:
             if expiration_time is None:
                 expiration_time = self.expiration_time
+            elif expiration_time == -1:
+                expiration_time = None
 
             current_time = time.time()
 
             def value_fn(value):
                 if value is NO_VALUE:
                     return value
-                elif (
-                    expiration_time is not None
-                    and current_time - value.metadata["ct"] > expiration_time
+                value_expiration_time = self._payload_expiration_time(
+                    value.payload, expiration_time
+                )
+                if (
+                    value_expiration_time is not None
+                    and current_time - value.metadata["ct"]
+                    > value_expiration_time
                 ):
                     return NO_VALUE
                 elif self.region_invalidator.is_invalidated(
@@ -851,6 +858,44 @@ class CacheRegion:
                     return value
 
             return value_fn
+
+    def _payload_expiration_time(
+        self, payload: ValuePayload, expiration_time: float | None
+    ) -> float | None:
+        if isinstance(payload, NegativeResult):
+            return payload.ttl_seconds
+        return expiration_time
+
+    def _cached_value_expiration_time(
+        self, value: CacheReturnType, expiration_time: float | None
+    ) -> float | None:
+        if value is NO_VALUE:
+            return expiration_time
+        return self._payload_expiration_time(value.payload, expiration_time)
+
+    def _is_cached_value_expired(
+        self, value: CachedValue, expiration_time: float | None
+    ) -> bool:
+        value_expiration_time = self._payload_expiration_time(
+            value.payload, expiration_time
+        )
+        return (
+            value_expiration_time is not None
+            and time.time() - value.metadata["ct"] > value_expiration_time
+        )
+
+    def _should_create_cached_value(
+        self,
+        value: CacheReturnType,
+        orig_key: KeyType,
+        expiration_time: float | None,
+    ) -> bool:
+        if value is NO_VALUE or self._is_cache_miss(value, orig_key):
+            return True
+        return (
+            self.region_invalidator.is_invalidated(value.metadata["ct"])
+            or self._is_cached_value_expired(value, expiration_time)
+        )
 
     def get_multi(self, keys, expiration_time=None, ignore_expiration=False):
         """Return multiple values from the cache, based on the given keys.
@@ -1025,9 +1070,20 @@ class CacheRegion:
             version
 
         """
+        if expiration_time is None:
+            expiration_time = self.expiration_time
+
+        if expiration_time == -1:
+            expiration_time = None
+
         orig_key = key
         if self.key_mangler:
             key = self.key_mangler(key)
+
+        existing_value = self._get_from_backend(key)
+        lock_expiration_time = self._cached_value_expiration_time(
+            existing_value, expiration_time
+        )
 
         def get_value():
             value = self._get_from_backend(key)
@@ -1036,12 +1092,15 @@ class CacheRegion:
 
             ct = cast(CachedValue, value).metadata["ct"]
             if self.region_invalidator.is_soft_invalidated(ct):
-                if expiration_time is None:
+                value_expiration_time = self._payload_expiration_time(
+                    value.payload, expiration_time
+                )
+                if value_expiration_time is None:
                     raise exception.DogpileCacheException(
                         "Non-None expiration time required "
                         "for soft invalidation"
                     )
-                ct = time.time() - expiration_time - 0.0001
+                ct = time.time() - value_expiration_time - 0.0001
 
             return value.payload, ct
 
@@ -1069,12 +1128,6 @@ class CacheRegion:
 
             return value.payload, value.metadata["ct"]
 
-        if expiration_time is None:
-            expiration_time = self.expiration_time
-
-        if expiration_time == -1:
-            expiration_time = None
-
         async_creator: Callable[[CacheMutex], AsyncCreator] | None
         if self.async_creation_runner:
             acr = self.async_creation_runner
@@ -1098,7 +1151,7 @@ class CacheRegion:
             self._mutex(key),
             gen_value,
             get_value,
-            expiration_time,
+            lock_expiration_time,
             async_creator,
         ) as value:
             return value
@@ -1155,10 +1208,12 @@ class CacheRegion:
 
         """
 
-        def get_value(key):
+        def get_value(key, orig_key):
             value = values.get(key, NO_VALUE)
 
-            if self._is_cache_miss(value, orig_key):
+            if self._should_create_cached_value(
+                value, orig_key, expiration_time
+            ):
                 # dogpile.core understands a 0 here as
                 # "the value is not available", e.g.
                 # _has_value() will return False.
@@ -1166,12 +1221,15 @@ class CacheRegion:
             else:
                 ct = cast(CachedValue, value).metadata["ct"]
                 if self.region_invalidator.is_soft_invalidated(ct):
-                    if expiration_time is None:
+                    value_expiration_time = self._payload_expiration_time(
+                        value.payload, expiration_time
+                    )
+                    if value_expiration_time is None:
                         raise exception.DogpileCacheException(
                             "Non-None expiration time required "
                             "for soft invalidation"
                         )
-                    ct = time.time() - expiration_time - 0.0001
+                    ct = time.time() - value_expiration_time - 0.0001
 
                 return value.payload, ct
 
@@ -1203,12 +1261,17 @@ class CacheRegion:
         mutexes: Mapping[KeyType, Any] = {}
 
         for orig_key, mangled_key in orig_to_mangled.items():
+            current_value = values.get(mangled_key, NO_VALUE)
             with Lock(
                 self._mutex(mangled_key),
                 gen_value,
-                lambda: get_value(mangled_key),
-                expiration_time,
-                async_creator=lambda mutex: async_creator(
+                lambda mangled_key=mangled_key, orig_key=orig_key: get_value(
+                    mangled_key, orig_key
+                ),
+                self._cached_value_expiration_time(
+                    current_value, expiration_time
+                ),
+                async_creator=lambda mutex, orig_key=orig_key: async_creator(
                     mutexes, orig_key, mutex
                 ),
             ):

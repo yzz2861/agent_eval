@@ -46,6 +46,36 @@ NO_VALUE = NoValue.NO_VALUE
 """Value returned from :meth:`.CacheRegion.get` that describes
 a  key not present."""
 
+
+class NegativeResult(enum.Enum):
+    """Describe a successful lookup that did not produce a value."""
+
+    NOT_COLLECTED = ("not_collected", 300)
+    EXCLUDED = ("excluded", 86400)
+    TEMPORARILY_UNREADABLE = ("temporarily_unreadable", 60)
+
+    def __init__(self, label: str, ttl_seconds: float):
+        self.label = label
+        self.ttl_seconds = ttl_seconds
+
+    def __bool__(self) -> Literal[True]:
+        return True
+
+    def merge(self, other: NegativeResult) -> NegativeResult:
+        """Return the negative result that should represent both results."""
+
+        if not isinstance(other, NegativeResult):
+            raise TypeError("Can only merge NegativeResult values")
+        return other
+
+    def __str__(self) -> str:
+        return self.label
+
+
+NOT_COLLECTED = NegativeResult.NOT_COLLECTED
+EXCLUDED = NegativeResult.EXCLUDED
+TEMPORARILY_UNREADABLE = NegativeResult.TEMPORARILY_UNREADABLE
+
 MetaDataType = Mapping[str, Any]
 
 

@@ -13,7 +13,11 @@ from dogpile.cache import util
 from dogpile.cache.api import CacheBackend
 from dogpile.cache.api import CachedValue
 from dogpile.cache.api import CacheMutex
+from dogpile.cache.api import EXCLUDED
+from dogpile.cache.api import NegativeResult
 from dogpile.cache.api import NO_VALUE
+from dogpile.cache.api import NOT_COLLECTED
+from dogpile.cache.api import TEMPORARILY_UNREADABLE
 from dogpile.cache.proxy import ProxyBackend
 from dogpile.cache.region import _backend_loader
 from dogpile.cache.region import RegionInvalidationStrategy
@@ -31,6 +35,15 @@ def key_mangler(key):
 class APITest:
     def test_no_value_str(self):
         eq_(str(NO_VALUE), "NoValue.NO_VALUE")
+
+    def test_negative_result_ttls(self):
+        eq_(NOT_COLLECTED.ttl_seconds, 300)
+        eq_(EXCLUDED.ttl_seconds, 86400)
+        eq_(TEMPORARILY_UNREADABLE.ttl_seconds, 60)
+        eq_(str(NOT_COLLECTED), "not_collected")
+        assert NOT_COLLECTED
+        is_(NOT_COLLECTED.merge(EXCLUDED), EXCLUDED)
+        is_(EXCLUDED.merge(EXCLUDED), EXCLUDED)
 
 
 class RegionTest:
@@ -566,6 +579,133 @@ class RegionTest:
             eq_(value_metadata.payload, "some value")
             eq_(value_metadata.cached_time, 100)
             eq_(value_metadata.age, 5)
+
+    def test_negative_result_uses_own_expiration(self):
+        reg = self._region(config_args={"expiration_time": 1})
+
+        with mock.patch("time.time", return_value=100):
+            reg.set("negative", NOT_COLLECTED)
+            reg.set("empty", None)
+
+        with mock.patch("time.time", return_value=102):
+            is_(reg.get("negative"), NOT_COLLECTED)
+            is_(reg.get("empty"), NO_VALUE)
+
+        with mock.patch("time.time", return_value=401):
+            is_(reg.get("negative"), NO_VALUE)
+
+    def test_get_or_create_multi_refreshes_only_expired_items(
+        self,
+    ):
+        reg = self._region(config_args={"expiration_time": 1})
+        created = []
+        versions = itertools.count(1)
+
+        def creator(*keys):
+            created.append(keys)
+            values = {
+                "receipt": NOT_COLLECTED,
+                "number-one": f"number-one-value-{next(versions)}",
+                "number-two": f"number-two-value-{next(versions)}",
+            }
+            return [values[key] for key in keys]
+
+        with mock.patch("time.time", return_value=100):
+            eq_(
+                reg.get_or_create_multi(
+                    ["receipt", "number-one", "number-two"], creator
+                ),
+                [
+                    NOT_COLLECTED,
+                    "number-one-value-1",
+                    "number-two-value-2",
+                ],
+            )
+            eq_(
+                created,
+                [
+                    (
+                        "number-one",
+                        "number-two",
+                        "receipt",
+                    )
+                ],
+            )
+
+        with mock.patch("time.time", return_value=102):
+            eq_(
+                reg.get_or_create_multi(
+                    ["receipt", "number-one", "number-two"], creator
+                ),
+                [
+                    NOT_COLLECTED,
+                    "number-one-value-3",
+                    "number-two-value-4",
+                ],
+            )
+            eq_(created[1], ("number-one", "number-two"))
+
+        def excluded_creator(*keys):
+            created.append(keys)
+            values = {
+                "receipt": EXCLUDED,
+                "number-one": "number-one-value-5",
+                "number-two": "number-two-value-6",
+            }
+            return [values[key] for key in keys]
+
+        with mock.patch("time.time", return_value=401):
+            eq_(
+                reg.get_or_create_multi(
+                    ["receipt", "number-one", "number-two"],
+                    excluded_creator,
+                ),
+                [
+                    EXCLUDED,
+                    "number-one-value-5",
+                    "number-two-value-6",
+                ],
+            )
+            eq_(
+                created[2],
+                ("number-one", "number-two", "receipt"),
+            )
+
+        with mock.patch("time.time", return_value=402):
+            eq_(
+                reg.get_or_create_multi(
+                    ["receipt", "number-one", "number-two"], creator
+                ),
+                [
+                    EXCLUDED,
+                    "number-one-value-5",
+                    "number-two-value-6",
+                ],
+            )
+            eq_(len(created), 3)
+
+    def test_negative_results_remain_distinct_through_proxy(self):
+        reg = self._region(config_args={"wrap": [ProxyBackend()]})
+        reg.set("negative", TEMPORARILY_UNREADABLE)
+        reg.set("empty", None)
+        is_(reg.get("negative"), TEMPORARILY_UNREADABLE)
+        assert reg.get("empty") is None
+        is_(reg.get("missing"), NO_VALUE)
+        eq_(
+            reg.get_multi(["negative", "empty", "missing"]),
+            [TEMPORARILY_UNREADABLE, None, NO_VALUE],
+        )
+
+    def test_negative_result_expiration_overrides_no_expiration(self):
+        reg = self._region()
+
+        with mock.patch("time.time", return_value=100):
+            reg.set("negative", TEMPORARILY_UNREADABLE)
+            reg.set("ordinary", "value")
+
+        with mock.patch("time.time", return_value=161):
+            is_(reg.get("negative", expiration_time=-1), NO_VALUE)
+            eq_(reg.get("ordinary", expiration_time=-1), "value")
 
 
 class ProxyRegionTest(RegionTest):
