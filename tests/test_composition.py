@@ -8,7 +8,19 @@ import pytest
 import dramatiq
 from dramatiq import group, middleware, pipeline
 from dramatiq.middleware import GroupCallbacks
-from dramatiq.results import Results, ResultTimeout
+from dramatiq.results import ResultFailure, Results, ResultTimeout
+from dramatiq.results.backends import StubBackend
+
+
+class CountingResultBackend(StubBackend):
+    def __init__(self):
+        super().__init__()
+        self.results = {}
+        self.get_calls = []
+
+    def _get(self, message_key):
+        self.get_calls.append(message_key)
+        return super()._get(message_key)
 
 
 def test_messages_can_be_piped(stub_broker):
@@ -188,6 +200,130 @@ def test_groups_execute_jobs_in_parallel(stub_broker, stub_worker, result_backen
 
     # And the group should be completed
     assert g.completed
+
+
+def test_group_result_page_continues_only_unresolved_positions(stub_broker):
+    # Given a local result backend that records every underlying read
+    backend = CountingResultBackend()
+    stub_broker.add_middleware(Results(backend=backend))
+
+    @dramatiq.actor
+    def identity(value):
+        return value
+
+    # And a group whose middle position is late while the last position
+    # has already finished first
+    first = identity.message("first")
+    middle = identity.message("middle-late")
+    last = identity.message("last-first")
+    g = group([first, middle, last], broker=stub_broker)
+
+    backend.store_result(last, "last-first", 600000)
+    backend.store_result(first, "first", 600000)
+
+    # When the caller asks for one quota-bounded ordered page
+    page = g.get_results(read_quota=3)
+
+    # Then already available results remain in their stable positions and
+    # the late middle position is reported as pending
+    assert isinstance(page, dramatiq.GroupResultPage)
+    assert [item.index for item in page.items] == [0, 1, 2]
+    assert page.items[0].status == "ready"
+    assert page.items[0].value == "first"
+    assert page.items[1].is_pending
+    assert page.items[2].status == "ready"
+    assert page.items[2].value == "last-first"
+    assert page.next_position == 1
+    assert page.cursor.resolved == (0, 2)
+    assert not page.completed
+    assert backend.get_calls == [
+        backend.build_message_key(first),
+        backend.build_message_key(middle),
+        backend.build_message_key(last),
+    ]
+
+    # When the late middle result arrives and reading resumes from the cursor
+    backend.store_result(middle, "middle", 600000)
+    call_count = len(backend.get_calls)
+    next_page = g.get_results(cursor=page.cursor)
+
+    # Then the complete ordered result is returned and only the unresolved
+    # middle item is accessed in the backend
+    assert next_page.results == ("first", "middle", "last-first")
+    assert next_page.completed
+    assert backend.get_calls[call_count:] == [backend.build_message_key(middle)]
+
+
+def test_group_result_page_respects_read_quota(stub_broker):
+    # Given three completed group results
+    backend = CountingResultBackend()
+    stub_broker.add_middleware(Results(backend=backend))
+
+    @dramatiq.actor
+    def identity(value):
+        return value
+
+    messages = [identity.message(index) for index in range(3)]
+    g = group(messages, broker=stub_broker)
+    for index, message in enumerate(messages):
+        backend.store_result(message, index, 600000)
+
+    # When a page reads with a quota of two
+    page = g.get_results_page(read_quota=2)
+
+    # Then only the first two positions are queried and the cursor points
+    # at the remaining last position
+    assert page.reads == 2
+    assert page.read_quota == 2
+    assert [item.status for item in page.items] == ["ready", "ready", "pending"]
+    assert page.next_position == 2
+    assert page.cursor.resolved == (0, 1)
+    expected_calls = [backend.build_message_key(message) for message in messages[:2]]
+    assert backend.get_calls == expected_calls
+
+    # When the page is continued
+    next_page = g.get_results_page(read_quota=2, cursor=page.cursor)
+
+    # Then only the unresolved last position is read and the group closes
+    assert next_page.reads == 1
+    assert next_page.results == (0, 1, 2)
+    assert next_page.completed
+    assert backend.get_calls[2:] == [backend.build_message_key(messages[2])]
+
+
+def test_group_result_page_preserves_task_failure_exception(stub_broker):
+    # Given one successful and one failed task in a group
+    backend = CountingResultBackend()
+    stub_broker.add_middleware(Results(backend=backend))
+
+    @dramatiq.actor
+    def identity(value):
+        return value
+
+    successful = identity.message("ok")
+    failed = identity.message("failed")
+    g = group([successful, failed], broker=stub_broker)
+
+    backend.store_result(successful, "ok", 600000)
+    backend.store_exception(failed, ValueError("original failure"), 600000)
+
+    # Then the default page query preserves Dramatiq's failure exception
+    # and its original exception type and message
+    with pytest.raises(ResultFailure) as exc_info:
+        g.get_results_page()
+    assert exc_info.value.orig_exc_type == "ValueError"
+    assert exc_info.value.orig_exc_msg == "original failure"
+
+    # A non-raising page can retain the same failure on its ordered item
+    page = g.get_results_page(raise_on_failure=False)
+    assert page.items[0].is_ready
+    assert page.items[1].is_failed
+    assert isinstance(page.items[1].error, ResultFailure)
+    assert page.items[1].error.orig_exc_type == "ValueError"
+    assert page.items[1].error.orig_exc_msg == "original failure"
+
+    with pytest.raises(ResultFailure):
+        page.raise_for_failures()
 
 
 def test_groups_execute_inner_groups(stub_broker, stub_worker, result_backend):

@@ -35,6 +35,12 @@ Message Composition
 
 .. autoclass:: group
    :members:
+.. autoclass:: GroupResultPage
+   :members:
+.. autoclass:: GroupResultCursor
+   :members:
+.. autoclass:: GroupResultItem
+   :members:
 .. autoclass:: pipeline
    :members:
 
