@@ -639,12 +639,24 @@ class Nested(Field):
         value: typing.Any,
         partial: bool | types.StrSequenceOrSet | None = None,  # noqa: FBT001
     ):
+        from marshmallow.receipts import _RECEIPT_CAPTURE  # noqa: PLC0415
+
+        capture = _RECEIPT_CAPTURE.get(None)
+        load_kwargs: dict[str, typing.Any] = {}
+        if capture is not None:
+            load_kwargs["receipt"] = capture.take()
+            load_kwargs["return_receipt"] = True
         try:
-            valid_data = self.schema.load(value, unknown=self.unknown, partial=partial)
+            valid_data = self.schema.load(
+                value, unknown=self.unknown, partial=partial, **load_kwargs
+            )
         except ValidationError as error:
             raise ValidationError(
                 error.messages, valid_data=error.valid_data
             ) from error
+        if capture is not None:
+            valid_data, child_receipt = valid_data
+            capture.add(child_receipt)
         return valid_data
 
     def _deserialize(

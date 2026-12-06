@@ -20,6 +20,7 @@ from itertools import zip_longest
 
 from marshmallow import class_registry, types
 from marshmallow import fields as ma_fields
+from marshmallow import receipts as ma_receipts
 from marshmallow.constants import EXCLUDE, INCLUDE, RAISE, missing
 from marshmallow.decorators import (
     POST_DUMP,
@@ -704,6 +705,255 @@ class Schema(metaclass=SchemaMeta):
                         )
         return ret_d
 
+    def _nested_receipts_match(
+        self,
+        nested: typing.Any,
+        schema: typing.Any,
+        old_context: typing.Any,
+        context_snapshot: typing.Any,
+    ) -> bool:
+        if nested is None:
+            return False
+        if ma_receipts.context_changed(old_context, context_snapshot):
+            return False
+        current_key = ma_receipts.make_schema_key(schema)
+        if isinstance(nested, list):
+            return all(item.schema_key == current_key for item in nested)
+        return (
+            isinstance(nested, ma_receipts.ValidationReceipt)
+            and nested.schema_key == current_key
+        )
+
+    def _deserialize_with_receipt(  # noqa: PLR0912
+        self,
+        data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
+        *,
+        error_store: ErrorStore,
+        many: bool = False,
+        partial=None,
+        unknown: types.UnknownOption = RAISE,
+        index=None,
+        receipts: Sequence[ma_receipts.RecordReceipt] | None = None,
+        receipt_out: list[ma_receipts.RecordReceipt] | None = None,
+        invalidations: list[ma_receipts.Invalidation] | None = None,
+        context_snapshot: typing.Any = missing,
+        old_context: typing.Any = missing,
+    ) -> typing.Any | list[typing.Any]:
+        index = index if self.opts.index_errors else None
+        if many:
+            if not is_sequence_but_not_string(data):
+                error_store.store_error([self.error_messages["type"]], index=index)
+                return []
+            result = []
+            for idx, item in enumerate(data):
+                item_receipts = (
+                    [receipts[idx]]
+                    if receipts is not None and idx < len(receipts)
+                    else None
+                )
+                result.append(
+                    self._deserialize_with_receipt(
+                        item,
+                        error_store=error_store,
+                        many=False,
+                        partial=partial,
+                        unknown=unknown,
+                        index=idx,
+                        receipts=item_receipts,
+                        receipt_out=receipt_out,
+                        invalidations=invalidations,
+                        context_snapshot=context_snapshot,
+                        old_context=old_context,
+                    )
+                )
+            return result
+        ret_d = self.dict_class()
+        old_record = receipts[0] if receipts else None
+        new_fields: dict[str, ma_receipts.FieldReceipt] = {}
+        changed_fields: set[str] = set()
+        if not isinstance(data, Mapping):
+            error_store.store_error([self.error_messages["type"]], index=index)
+            return ret_d
+        partial_is_collection = is_collection(partial)
+        for attr_name, field_obj in self.load_fields.items():
+            field_name = (
+                field_obj.data_key if field_obj.data_key is not None else attr_name
+            )
+            raw_value = data.get(field_name, missing)
+            skip_allowed = bool(
+                raw_value is missing
+                and (partial is True or (partial_is_collection and attr_name in partial))
+            )
+            field_config = ma_receipts.field_fingerprint(field_obj)
+            child_partial = ma_receipts.sub_partial(partial, attr_name)
+            metadata = getattr(field_obj, "metadata", {})
+            context_keys = (
+                tuple(metadata.get("receipt_context_keys", ()))
+                if isinstance(metadata, Mapping)
+                else ()
+            )
+            old_field = (
+                old_record.fields.get(attr_name) if old_record is not None else None
+            )
+            reuse = False
+            if (
+                old_field is not None
+                and old_field.valid
+                and old_field.config == field_config
+                and ma_receipts.values_equal(old_field.raw, raw_value)
+            ):
+                if old_field.skipped:
+                    reuse = skip_allowed
+                    if not reuse and invalidations is not None:
+                        invalidations.append(
+                            ma_receipts.Invalidation(
+                                "partial",
+                                "field is no longer allowed to be missing",
+                                fields=(attr_name,),
+                            )
+                        )
+                elif ma_receipts.nested_schema_for(field_obj) is not None:
+                    nested_schema = ma_receipts.nested_schema_for(field_obj)
+                    if old_field.partial != child_partial:
+                        if invalidations is not None:
+                            invalidations.append(
+                                ma_receipts.Invalidation(
+                                    "partial",
+                                    "nested partial scope changed",
+                                    fields=(attr_name,),
+                                )
+                            )
+                    elif self._nested_receipts_match(
+                        old_field.nested, nested_schema, old_context, context_snapshot
+                    ):
+                        reuse = True
+                    elif invalidations is not None:
+                        invalidations.append(
+                            ma_receipts.Invalidation(
+                                "nested",
+                                "nested schema or context changed",
+                                fields=(attr_name,),
+                            )
+                        )
+                else:
+                    reuse = not ma_receipts.context_changed(
+                        old_context, context_snapshot, context_keys
+                    )
+            if reuse:
+                value = old_field.value
+                if value is not missing:
+                    set_value(ret_d, field_obj.attribute or attr_name, value)
+                new_fields[attr_name] = ma_receipts.FieldReceipt(
+                    name=attr_name,
+                    data_key=field_obj.data_key,
+                    attribute=field_obj.attribute,
+                    raw=ma_receipts.snapshot(raw_value),
+                    value=value,
+                    config=field_config,
+                    partial=child_partial,
+                    dependencies=frozenset({attr_name}),
+                    nested=old_field.nested,
+                    valid=old_field.valid,
+                    reused=True,
+                    skipped=old_field.skipped,
+                    context_keys=context_keys,
+                )
+                continue
+            if skip_allowed:
+                new_fields[attr_name] = ma_receipts.FieldReceipt(
+                    name=attr_name,
+                    data_key=field_obj.data_key,
+                    attribute=field_obj.attribute,
+                    raw=missing,
+                    value=missing,
+                    config=field_config,
+                    partial=child_partial,
+                    dependencies=frozenset({attr_name}),
+                    skipped=True,
+                    context_keys=context_keys,
+                )
+                continue
+            changed_fields.add(attr_name)
+            d_kwargs = {}
+            if partial_is_collection:
+                prefix = attr_name + "."
+                d_kwargs["partial"] = [
+                    item[len(prefix) :] for item in partial if item.startswith(prefix)
+                ]
+            elif partial is not None:
+                d_kwargs["partial"] = partial
+
+            def getter(
+                val, field_obj=field_obj, field_name=field_name, d_kwargs=d_kwargs
+            ):
+                return field_obj.deserialize(val, field_name, data, **d_kwargs)
+
+            capture: ma_receipts.ReceiptCapture | None = None
+            token = None
+            if old_field is not None and ma_receipts.takes_nested_receipts(field_obj):
+                if isinstance(old_field.nested, list):
+                    priors = old_field.nested
+                elif old_field.nested is not None:
+                    priors = [old_field.nested]
+                else:
+                    priors = []
+                capture = ma_receipts.ReceiptCapture(priors)
+                token = ma_receipts._RECEIPT_CAPTURE.set(capture)
+            value = self._call_and_store(
+                getter_func=getter,
+                data=raw_value,
+                field_name=field_name,
+                error_store=error_store,
+                index=index,
+            )
+            if token is not None:
+                ma_receipts._RECEIPT_CAPTURE.reset(token)
+            nested = None
+            if capture is not None:
+                if isinstance(field_obj, ma_fields.List):
+                    nested = capture.receipts
+                elif capture.receipts:
+                    nested = capture.receipts[0]
+            if value is not missing:
+                set_value(ret_d, field_obj.attribute or attr_name, value)
+            new_fields[attr_name] = ma_receipts.FieldReceipt(
+                name=attr_name,
+                data_key=field_obj.data_key,
+                attribute=field_obj.attribute,
+                raw=ma_receipts.snapshot(raw_value),
+                value=value,
+                config=field_config,
+                partial=child_partial,
+                dependencies=frozenset({attr_name}),
+                nested=nested,
+                valid=value is not missing,
+                context_keys=context_keys,
+            )
+        known_data_keys = {
+            field_obj.data_key if field_obj.data_key is not None else field_name
+            for field_name, field_obj in self.load_fields.items()
+        }
+        extras: dict[str, typing.Any] = {}
+        for key in set(data) - known_data_keys:
+            value = data[key]
+            if unknown == INCLUDE:
+                ret_d[key] = value
+                extras[key] = value
+            elif unknown == RAISE:
+                error_store.store_error([self.error_messages["unknown"]], key, index)
+        if receipt_out is not None:
+            receipt_out.append(
+                ma_receipts.RecordReceipt(
+                    fields=new_fields,
+                    extras=extras,
+                    value=ret_d,
+                    original=ma_receipts.snapshot(data),
+                    unknown=unknown,
+                    changed_fields=frozenset(changed_fields),
+                )
+            )
+        return ret_d
+
     def load(
         self,
         data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
@@ -711,6 +961,9 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        receipt: ma_receipts.ValidationReceipt | None = None,
+        return_receipt: bool = False,
+        on_invalid_receipt: str = "reuse",
     ):
         """Deserialize a data structure to an object defined by this Schema's fields.
 
@@ -724,6 +977,15 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param receipt: A previous :class:`ValidationReceipt` whose unchanged field
+            conversions and unaffected schema hooks may be reused.  Reuse is
+            explicit; a normal ``load`` call remains unchanged.
+        :param return_receipt: Return ``(deserialized_data, receipt)`` instead of
+            just the data.  The receipt describes field dependencies, hook
+            scopes, and any parts invalidated by the new context.
+        :param on_invalid_receipt: ``"reuse"`` (default) recomputes stale parts
+            and reports them on the new receipt.  ``"raise"`` raises
+            :class:`StaleReceiptError` instead.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -732,7 +994,14 @@ class Schema(metaclass=SchemaMeta):
             if invalid data are passed.
         """
         return self._do_load(
-            data, many=many, partial=partial, unknown=unknown, postprocess=True
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            postprocess=True,
+            receipt=receipt,
+            return_receipt=return_receipt,
+            on_invalid_receipt=on_invalid_receipt,
         )
 
     def loads(
@@ -743,6 +1012,9 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        receipt: ma_receipts.ValidationReceipt | None = None,
+        return_receipt: bool = False,
+        on_invalid_receipt: str = "reuse",
         **kwargs,
     ):
         """Same as :meth:`load`, except it uses `marshmallow.Schema.Meta.render_module` to deserialize
@@ -768,7 +1040,39 @@ class Schema(metaclass=SchemaMeta):
             Rename ``json_module`` parameter to ``s``.
         """
         data = self.opts.render_module.loads(s, **kwargs)
-        return self.load(data, many=many, partial=partial, unknown=unknown)
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            receipt=receipt,
+            return_receipt=return_receipt,
+            on_invalid_receipt=on_invalid_receipt,
+        )
+
+    def load_with_receipt(
+        self,
+        data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
+        *,
+        many: bool | None = None,
+        partial: bool | types.StrSequenceOrSet | None = None,
+        unknown: types.UnknownOption | None = None,
+        receipt: ma_receipts.ValidationReceipt | None = None,
+        on_invalid_receipt: str = "reuse",
+    ) -> tuple[typing.Any, ma_receipts.ValidationReceipt]:
+        """Load data and return ``(value, receipt)``.
+
+        This is a convenience spelling for ``load(..., return_receipt=True)``.
+        """
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            receipt=receipt,
+            return_receipt=True,
+            on_invalid_receipt=on_invalid_receipt,
+        )
 
     def _run_validator(
         self,
@@ -818,6 +1122,9 @@ class Schema(metaclass=SchemaMeta):
         *,
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
+        receipt: ma_receipts.ValidationReceipt | None = None,
+        return_receipt: bool = False,
+        on_invalid_receipt: str = "reuse",
     ) -> dict[str, list[str]]:
         """Validate `data` against the schema, returning a dictionary of
         validation errors.
@@ -832,10 +1139,42 @@ class Schema(metaclass=SchemaMeta):
         :return: A dictionary of validation errors.
         """
         try:
-            self._do_load(data, many=many, partial=partial, postprocess=False)
+            loaded = self._do_load(
+                data,
+                many=many,
+                partial=partial,
+                postprocess=False,
+                receipt=receipt,
+                return_receipt=return_receipt,
+                on_invalid_receipt=on_invalid_receipt,
+            )
         except ValidationError as exc:
-            return typing.cast("dict[str, list[str]]", exc.messages)
+            errors = typing.cast("dict[str, list[str]]", exc.messages)
+            if return_receipt:
+                return errors, getattr(exc, "receipt", None)
+            return errors
+        if return_receipt:
+            return {}, loaded[1]
         return {}
+
+    def validate_with_receipt(
+        self,
+        data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
+        *,
+        many: bool | None = None,
+        partial: bool | types.StrSequenceOrSet | None = None,
+        receipt: ma_receipts.ValidationReceipt | None = None,
+        on_invalid_receipt: str = "reuse",
+    ) -> tuple[dict[str, typing.Any], ma_receipts.ValidationReceipt | None]:
+        """Validate data and return ``(errors, receipt)``."""
+        return self.validate(
+            data,
+            many=many,
+            partial=partial,
+            receipt=receipt,
+            return_receipt=True,
+            on_invalid_receipt=on_invalid_receipt,
+        )
 
     ##### Private Helpers #####
 
@@ -847,6 +1186,9 @@ class Schema(metaclass=SchemaMeta):
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
         postprocess: bool = True,
+        receipt: ma_receipts.ValidationReceipt | None = None,
+        return_receipt: bool = False,
+        on_invalid_receipt: str = "reuse",
     ):
         """Deserialize `data`, returning the deserialized result.
         This method is private API.
@@ -864,12 +1206,88 @@ class Schema(metaclass=SchemaMeta):
         :param postprocess: Whether to run post_load methods.
         :return: Deserialized data
         """
+        if on_invalid_receipt not in {"reuse", "raise"}:
+            raise ValueError(
+                "on_invalid_receipt must be either 'reuse' or 'raise'"
+            )
         error_store = ErrorStore()
         errors: dict[str, list[str]] = {}
         many = self.many if many is None else bool(many)
         unknown = self.unknown if unknown is None else unknown
         if partial is None:
             partial = self.partial
+        track_receipts = receipt is not None or return_receipt
+        context_snapshot = (
+            ma_receipts.current_context_snapshot() if track_receipts else missing
+        )
+        old_context = receipt.context if receipt is not None else missing
+        invalidations: list[ma_receipts.Invalidation] = []
+        old_records: Sequence[ma_receipts.RecordReceipt] | None = None
+        old_hooks: dict[
+            tuple[str, str, str], ma_receipts.HookReceipt
+        ] = {}
+        partial_changed = False
+        unknown_changed = False
+        if receipt is not None:
+            partial_changed = ma_receipts.normalize_partial(
+                receipt.partial
+            ) != ma_receipts.normalize_partial(partial)
+            unknown_changed = receipt.unknown != unknown
+            current_schema_key = ma_receipts.make_schema_key(self)
+            if receipt.many != many:
+                invalidations.append(
+                    ma_receipts.Invalidation(
+                        "many", "collection shape changed"
+                    )
+                )
+            elif receipt.schema_key[:2] != current_schema_key[:2]:
+                invalidations.append(
+                    ma_receipts.Invalidation(
+                        "schema", "receipt belongs to a different Schema"
+                    )
+                )
+            else:
+                old_records = receipt.records
+            if partial_changed:
+                invalidations.append(
+                    ma_receipts.Invalidation(
+                        "partial", "partial scope changed"
+                    )
+                )
+            if unknown_changed:
+                invalidations.append(
+                    ma_receipts.Invalidation(
+                        "unknown", "unknown-field policy changed"
+                    )
+                )
+            if ma_receipts.context_changed(old_context, context_snapshot):
+                invalidations.append(
+                    ma_receipts.Invalidation(
+                        "context", "load context changed"
+                    )
+                )
+            old_hooks = {
+                (hook.tag, hook.name, hook.scope): hook for hook in receipt.hooks
+            }
+            current_hook_keys = {
+                (tag, attr_name, ma_receipts.hook_scope(tag, hook_many)): ma_receipts.hook_fingerprint(
+                    attr_name, getattr(self, attr_name), kwargs
+                )
+                for tag, entries in self._hooks.items()
+                for attr_name, hook_many, kwargs in entries
+            }
+            for identity, old_hook in old_hooks.items():
+                current_code = current_hook_keys.get(identity)
+                if current_code is None or current_code != old_hook.code:
+                    invalidations.append(
+                        ma_receipts.Invalidation(
+                            "hook",
+                            "schema hook changed or was removed",
+                            hooks=(old_hook.name,),
+                        )
+                    )
+        result: list | dict | None = None
+        record_receipts: list[ma_receipts.RecordReceipt] = []
         # Run preprocessors
         if self._hooks[PRE_LOAD]:
             try:
@@ -883,26 +1301,61 @@ class Schema(metaclass=SchemaMeta):
                 )
             except ValidationError as err:
                 errors = err.normalized_messages()
-                result: list | dict | None = None
         else:
             processed_data = data
         if not errors:
             # Deserialize data
-            result = self._deserialize(
-                processed_data,
-                error_store=error_store,
-                many=many,
-                partial=partial,
-                unknown=unknown,
-            )
+            if track_receipts:
+                result = self._deserialize_with_receipt(
+                    processed_data,
+                    error_store=error_store,
+                    many=many,
+                    partial=partial,
+                    unknown=unknown,
+                    receipts=old_records,
+                    receipt_out=record_receipts,
+                    invalidations=invalidations,
+                    context_snapshot=context_snapshot,
+                    old_context=old_context,
+                )
+            else:
+                result = self._deserialize(
+                    processed_data,
+                    error_store=error_store,
+                    many=many,
+                    partial=partial,
+                    unknown=unknown,
+                )
+            skip_fields: dict[int | None, set[str]] = {}
+            changed_fields: dict[int | None, frozenset[str]] = {}
+            if track_receipts:
+                for idx, record in enumerate(record_receipts):
+                    key = idx if many else None
+                    skip_fields[key] = {
+                        name for name, field in record.fields.items() if field.reused
+                    }
+                    changed_fields[key] = record.changed_fields
+                changed_all = frozenset(
+                    field
+                    for record in changed_fields.values()
+                    for field in record
+                )
+            else:
+                changed_all = frozenset()
             # Run field-level validation
-            self._invoke_field_validators(
-                error_store=error_store, data=result, many=many
+            field_hook_receipts = self._invoke_field_validators(
+                error_store=error_store,
+                data=result,
+                many=many,
+                skip_fields=skip_fields if track_receipts else None,
+                receipt_mode=track_receipts,
             )
             # Run schema-level validation
+            schema_hook_receipts: list[ma_receipts.HookReceipt] = []
             if self._hooks[VALIDATES_SCHEMA]:
                 field_errors = bool(error_store.errors)
-                self._invoke_schema_validators(
+                schema_hook_receipts.extend(
+                    self._invoke_schema_validators(
                     error_store=error_store,
                     pass_collection=True,
                     data=result,
@@ -911,8 +1364,18 @@ class Schema(metaclass=SchemaMeta):
                     partial=partial,
                     unknown=unknown,
                     field_errors=field_errors,
+                    old_hooks=old_hooks if track_receipts else None,
+                    changed_fields=changed_fields if track_receipts else None,
+                    changed_all=changed_all,
+                    partial_changed=partial_changed,
+                    unknown_changed=unknown_changed,
+                    old_context=old_context,
+                    context_snapshot=context_snapshot,
+                    receipt_mode=track_receipts,
                 )
-                self._invoke_schema_validators(
+                )
+                schema_hook_receipts.extend(
+                    self._invoke_schema_validators(
                     error_store=error_store,
                     pass_collection=False,
                     data=result,
@@ -921,6 +1384,15 @@ class Schema(metaclass=SchemaMeta):
                     partial=partial,
                     unknown=unknown,
                     field_errors=field_errors,
+                    old_hooks=old_hooks if track_receipts else None,
+                    changed_fields=changed_fields if track_receipts else None,
+                    changed_all=changed_all,
+                    partial_changed=partial_changed,
+                    unknown_changed=unknown_changed,
+                    old_context=old_context,
+                    context_snapshot=context_snapshot,
+                    receipt_mode=track_receipts,
+                )
                 )
             errors = error_store.errors
             # Run post processors
@@ -936,11 +1408,78 @@ class Schema(metaclass=SchemaMeta):
                     )
                 except ValidationError as err:
                     errors = err.normalized_messages()
+        else:
+            field_hook_receipts = []
+            schema_hook_receipts = []
+        new_receipt: ma_receipts.ValidationReceipt | None = None
+        if track_receipts:
+            hook_receipts = [
+                *self._make_hook_receipts(PRE_LOAD),
+                *field_hook_receipts,
+                *schema_hook_receipts,
+            ]
+            if postprocess and not errors:
+                hook_receipts.extend(self._make_hook_receipts(POST_LOAD))
+            new_receipt = ma_receipts.ValidationReceipt(
+                schema_key=ma_receipts.make_schema_key(self),
+                many=many,
+                partial=ma_receipts.normalize_partial(partial),
+                unknown=unknown,
+                context=context_snapshot,
+                records=tuple(record_receipts),
+                hooks=tuple(hook_receipts),
+                loaded=result,
+                postprocessed=bool(
+                    postprocess and not errors and self._hooks[POST_LOAD]
+                ),
+                invalidations=list(invalidations),
+            )
+            if receipt is not None:
+                for invalidation in invalidations:
+                    receipt.invalidate(
+                        invalidation.reason,
+                        detail=invalidation.detail,
+                        fields=invalidation.fields,
+                        hooks=invalidation.hooks,
+                    )
         if errors:
             exc = ValidationError(errors, data=data, valid_data=result)
+            if new_receipt is not None:
+                exc.receipt = new_receipt
             self.handle_error(exc, data, many=many, partial=partial)
             raise exc
+        if (
+            on_invalid_receipt == "raise"
+            and new_receipt is not None
+            and new_receipt.invalidations
+        ):
+            raise ma_receipts.StaleReceiptError(new_receipt)
 
+        if return_receipt:
+            return result, new_receipt
+        return result
+
+    def _make_hook_receipts(
+        self, tag: str, *, reused: bool = False
+    ) -> list[ma_receipts.HookReceipt]:
+        result = []
+        for attr_name, hook_many, kwargs in self._hooks[tag]:
+            hook = getattr(self, attr_name)
+            declared = kwargs.get("depends_on")
+            dependencies = (
+                tuple(self.load_fields) if declared is None else tuple(declared)
+            )
+            result.append(
+                ma_receipts.HookReceipt(
+                    tag=tag,
+                    name=attr_name,
+                    scope=ma_receipts.hook_scope(tag, hook_many),
+                    code=ma_receipts.hook_fingerprint(attr_name, hook, kwargs),
+                    depends_on=frozenset(dependencies),
+                    context_keys=tuple(kwargs.get("context_keys", ())),
+                    reused=reused,
+                )
+            )
         return result
 
     def _normalize_nested_options(self) -> None:
@@ -1121,7 +1660,16 @@ class Schema(metaclass=SchemaMeta):
             unknown=unknown,
         )
 
-    def _invoke_field_validators(self, *, error_store: ErrorStore, data, many: bool):
+    def _invoke_field_validators(
+        self,
+        *,
+        error_store: ErrorStore,
+        data,
+        many: bool,
+        skip_fields: Mapping[int | None, set[str]] | None = None,
+        receipt_mode: bool = False,
+    ) -> list[ma_receipts.HookReceipt]:
+        hook_receipts: list[ma_receipts.HookReceipt] = []
         for attr_name, _, validator_kwargs in self._hooks[VALIDATES]:
             validator = getattr(self, attr_name)
 
@@ -1139,9 +1687,29 @@ class Schema(metaclass=SchemaMeta):
                     field_obj.data_key if field_obj.data_key is not None else field_name
                 )
                 do_validate = functools.partial(validator, data_key=data_key)
+                hook_code = ma_receipts.hook_fingerprint(
+                    attr_name, validator, validator_kwargs
+                )
 
                 if many:
                     for idx, item in enumerate(data):
+                        item_key = idx if many else None
+                        if (
+                            receipt_mode
+                            and skip_fields is not None
+                            and field_name in skip_fields.get(item_key, set())
+                        ):
+                            hook_receipts.append(
+                                ma_receipts.HookReceipt(
+                                    tag=VALIDATES,
+                                    name=attr_name,
+                                    scope="field",
+                                    code=hook_code,
+                                    depends_on=frozenset({field_name}),
+                                    reused=True,
+                                )
+                            )
+                            continue
                         try:
                             value = item[field_obj.attribute or field_name]
                         except KeyError:
@@ -1156,7 +1724,34 @@ class Schema(metaclass=SchemaMeta):
                             )
                             if validated_value is missing:
                                 item.pop(field_name, None)
+                            if receipt_mode:
+                                hook_receipts.append(
+                                    ma_receipts.HookReceipt(
+                                        tag=VALIDATES,
+                                        name=attr_name,
+                                        scope="field",
+                                        code=hook_code,
+                                        depends_on=frozenset({field_name}),
+                                        succeeded=validated_value is not missing,
+                                    )
+                                )
                 else:
+                    if (
+                        receipt_mode
+                        and skip_fields is not None
+                        and field_name in skip_fields.get(None, set())
+                    ):
+                        hook_receipts.append(
+                            ma_receipts.HookReceipt(
+                                tag=VALIDATES,
+                                name=attr_name,
+                                scope="field",
+                                code=hook_code,
+                                depends_on=frozenset({field_name}),
+                                reused=True,
+                            )
+                        )
+                        continue
                     try:
                         value = data[field_obj.attribute or field_name]
                     except KeyError:
@@ -1170,6 +1765,18 @@ class Schema(metaclass=SchemaMeta):
                         )
                         if validated_value is missing:
                             data.pop(field_name, None)
+                        if receipt_mode:
+                            hook_receipts.append(
+                                ma_receipts.HookReceipt(
+                                    tag=VALIDATES,
+                                    name=attr_name,
+                                    scope="field",
+                                    code=hook_code,
+                                    depends_on=frozenset({field_name}),
+                                    succeeded=validated_value is not missing,
+                                )
+                            )
+        return hook_receipts
 
     def _invoke_schema_validators(
         self,

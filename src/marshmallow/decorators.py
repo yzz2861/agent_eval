@@ -91,7 +91,7 @@ def validates(*field_names: str) -> typing.Callable[..., typing.Any]:
     .. versionchanged:: 4.0.0 Accepts multiple field names as positional arguments.
     .. versionchanged:: 4.0.0 Decorated methods receive ``data_key`` as a keyword argument.
     """
-    return set_hook(None, VALIDATES, field_names=field_names)
+    return set_hook(None, VALIDATES, field_names=field_names, depends_on=field_names)
 
 
 def validates_schema(
@@ -100,6 +100,8 @@ def validates_schema(
     pass_collection: bool = False,
     pass_original: bool = False,
     skip_on_field_errors: bool = True,
+    depends_on: typing.Iterable[str] | None = None,
+    context_keys: typing.Iterable[str] = (),
 ) -> typing.Callable[..., typing.Any]:
     """Register a schema-level validator.
 
@@ -113,6 +115,13 @@ def validates_schema(
     If ``skip_on_field_errors=True``, this validation method will be skipped whenever
     validation errors have been detected when validating fields.
 
+    ``depends_on`` explicitly declares the deserialized field names that affect
+    this validator.  Receipts use it to decide whether a previously successful
+    schema validation must run again.  When omitted, the validator is treated as
+    depending on every field (the conservative default).  ``context_keys``
+    narrows the context values that invalidate the hook; when omitted, any
+    changed load context invalidates it.
+
     .. versionchanged:: 3.0.0b1 ``skip_on_field_errors`` defaults to `True`.
     .. versionchanged:: 3.0.0 ``partial`` and ``many`` are always passed as keyword arguments to
         the decorated method.
@@ -120,6 +129,7 @@ def validates_schema(
     .. versionchanged:: 4.0.0 ``pass_many`` is renamed to ``pass_collection``.
     .. versionchanged:: 4.0.0 ``pass_collection``, ``pass_original``, and ``skip_on_field_errors``
         are keyword-only arguments.
+    .. versionadded:: 4.4.0 ``depends_on`` and ``context_keys``.
     """
     return set_hook(
         fn,
@@ -127,6 +137,8 @@ def validates_schema(
         many=pass_collection,
         pass_original=pass_original,
         skip_on_field_errors=skip_on_field_errors,
+        depends_on=None if depends_on is None else tuple(depends_on),
+        context_keys=tuple(context_keys),
     )
 
 
@@ -176,6 +188,8 @@ def pre_load(
     fn: typing.Callable[..., typing.Any] | None = None,
     *,
     pass_collection: bool = False,
+    depends_on: typing.Iterable[str] | None = None,
+    context_keys: typing.Iterable[str] = (),
 ) -> typing.Callable[..., typing.Any]:
     """Register a method to invoke before deserializing an object. The method
     receives the data to be deserialized and returns the processed data.
@@ -189,8 +203,15 @@ def pre_load(
     .. versionchanged:: 4.0.0 ``pass_many`` is renamed to ``pass_collection``.
     .. versionchanged:: 4.0.0 ``pass_collection`` is a keyword-only argument.
     .. versionchanged:: 4.0.0 ``unknown`` is passed as a keyword argument to the decorated method.
+    .. versionadded:: 4.4.0 ``depends_on`` and ``context_keys``.
     """
-    return set_hook(fn, PRE_LOAD, many=pass_collection)
+    return set_hook(
+        fn,
+        PRE_LOAD,
+        many=pass_collection,
+        depends_on=None if depends_on is None else tuple(depends_on),
+        context_keys=tuple(context_keys),
+    )
 
 
 def post_load(
@@ -198,6 +219,8 @@ def post_load(
     *,
     pass_collection: bool = False,
     pass_original: bool = False,
+    depends_on: typing.Iterable[str] | None = None,
+    context_keys: typing.Iterable[str] = (),
 ) -> typing.Callable[..., typing.Any]:
     """Register a method to invoke after deserializing an object. The method
     receives the deserialized data and returns the processed data.
@@ -214,8 +237,18 @@ def post_load(
     .. versionchanged:: 4.0.0 ``pass_many`` is renamed to ``pass_collection``.
     .. versionchanged:: 4.0.0 ``pass_collection`` and ``pass_original`` are keyword-only arguments.
     .. versionchanged:: 4.0.0 ``unknown`` is passed as a keyword argument to the decorated method.
+    .. versionadded:: 4.4.0 ``depends_on`` and ``context_keys``.  Schema ``post_load``
+        hooks are always invoked by receipt-aware loads because they may have side
+        effects; the metadata is exposed on receipts for scope inspection.
     """
-    return set_hook(fn, POST_LOAD, many=pass_collection, pass_original=pass_original)
+    return set_hook(
+        fn,
+        POST_LOAD,
+        many=pass_collection,
+        pass_original=pass_original,
+        depends_on=None if depends_on is None else tuple(depends_on),
+        context_keys=tuple(context_keys),
+    )
 
 
 def set_hook(
