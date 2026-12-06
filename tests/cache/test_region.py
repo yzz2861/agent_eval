@@ -3,6 +3,8 @@ import configparser
 import datetime
 import io
 import itertools
+import pickle
+import threading
 import time
 from unittest import mock
 
@@ -16,6 +18,7 @@ from dogpile.cache.api import CacheMutex
 from dogpile.cache.api import NO_VALUE
 from dogpile.cache.proxy import ProxyBackend
 from dogpile.cache.region import _backend_loader
+from dogpile.cache.region import GenerationStatus
 from dogpile.cache.region import RegionInvalidationStrategy
 from dogpile.cache.region import value_version
 from dogpile.testing import assert_raises_message
@@ -566,6 +569,208 @@ class RegionTest:
             eq_(value_metadata.payload, "some value")
             eq_(value_metadata.cached_time, 100)
             eq_(value_metadata.age, 5)
+
+
+class CreatorVersionMultiTest:
+    """Tests for explicit creator version binding on the multi-key
+    generation path.
+
+    A book-scanning service refreshes OCR dictionaries one language at a
+    time, while callers keep fetching batches of languages; the creator
+    version binding records which definition generated each dictionary.
+    """
+
+    def _region(self, init_args={}, config_args={}, backend="mock"):
+        reg = CacheRegion(**init_args)
+        reg.configure(backend, **config_args)
+        return reg
+
+    def _ocr_dicts(self, version):
+        def creator(*languages):
+            return [
+                "%s dictionary %s" % (lang, version) for lang in languages
+            ]
+
+        return creator
+
+    def test_creator_version_bound_to_created_values(self):
+        reg = self._region()
+
+        reg.get_or_create_multi(["k1"], lambda *keys: ["v1"])
+        reg.get_or_create_multi(
+            ["k2"], lambda *keys: ["v2"], creator_version="v2"
+        )
+
+        k1_value = reg.get_value_metadata("k1")
+        k2_value = reg.get_value_metadata("k2")
+        assert k1_value is not None
+        assert k2_value is not None
+        assert "cv" not in k1_value.metadata
+        eq_(k2_value.metadata["cv"], "v2")
+
+    def test_creator_version_with_serializer(self):
+        reg = self._region(
+            init_args={
+                "serializer": pickle.dumps,
+                "deserializer": pickle.loads,
+            }
+        )
+
+        reg.get_or_create_multi(
+            ["k1"], lambda *keys: [{"a": 1}], creator_version="v2"
+        )
+
+        sources = reg.get_multi_generation_source(
+            ["k1"], creator_version="v2"
+        )
+        eq_(sources["k1"].status, GenerationStatus.CURRENT)
+        eq_(sources["k1"].creator_version, "v2")
+
+    def test_overlapping_requests_replace_definition(self):
+        reg = self._region()
+
+        eq_(
+            reg.get_or_create_multi(
+                ["en", "fr", "de", "es"],
+                self._ocr_dicts("v1"),
+                creator_version="v1",
+            ),
+            [
+                "en dictionary v1",
+                "fr dictionary v1",
+                "de dictionary v1",
+                "es dictionary v1",
+            ],
+        )
+
+        # the "de" dictionary is refreshed; the next request intersects
+        # the previous one on half of its keys and replaces the definition
+        reg.delete("de")
+
+        eq_(
+            reg.get_or_create_multi(
+                ["de", "es", "ja", "ko"],
+                self._ocr_dicts("v2"),
+                creator_version="v2",
+            ),
+            [
+                "de dictionary v2",
+                "es dictionary v1",
+                "ja dictionary v2",
+                "ko dictionary v2",
+            ],
+        )
+
+        sources = reg.get_multi_generation_source(
+            ["en", "fr", "de", "es", "ja", "ko", "nl"],
+            creator_version="v2",
+        )
+        eq_(
+            {key: source.status for key, source in sources.items()},
+            {
+                "en": GenerationStatus.REUSED,
+                "fr": GenerationStatus.REUSED,
+                "de": GenerationStatus.CURRENT,
+                "es": GenerationStatus.REUSED,
+                "ja": GenerationStatus.CURRENT,
+                "ko": GenerationStatus.CURRENT,
+                "nl": GenerationStatus.MISSING,
+            },
+        )
+        eq_(
+            {key: source.creator_version for key, source in sources.items()},
+            {
+                "en": "v1",
+                "fr": "v1",
+                "de": "v2",
+                "es": "v1",
+                "ja": "v2",
+                "ko": "v2",
+                "nl": None,
+            },
+        )
+
+    def test_old_generator_writing_vs_new_definition_taken_over(self):
+        # the mock backend uses a no-op mutex, so use the memory backend
+        # which provides a real lock for the GENERATING state to be
+        # observable
+        reg = self._region(backend="dogpile.cache.memory")
+        old_creator_started = threading.Event()
+        old_creator_release = threading.Event()
+
+        def blocking_ocr_dicts_v1(*languages):
+            old_creator_started.set()
+            assert old_creator_release.wait(10)
+            return ["%s dictionary v1" % lang for lang in languages]
+
+        def old_request():
+            reg.get_or_create_multi(
+                ["de", "es"],
+                blocking_ocr_dicts_v1,
+                creator_version="v1",
+            )
+
+        thread = threading.Thread(target=old_request)
+        thread.start()
+        assert old_creator_started.wait(10)
+        try:
+            # while the old generator is writing, both keys report
+            # GENERATING rather than a cached source
+            sources = reg.get_multi_generation_source(
+                ["de", "es"], creator_version="v2"
+            )
+            eq_(
+                {key: source.status for key, source in sources.items()},
+                {
+                    "de": GenerationStatus.GENERATING,
+                    "es": GenerationStatus.GENERATING,
+                },
+            )
+        finally:
+            old_creator_release.set()
+        thread.join(10)
+
+        # the old generator finished writing; the values are bound to the
+        # old definition and normal reads keep reusing them
+        sources = reg.get_multi_generation_source(
+            ["de", "es"], creator_version="v2"
+        )
+        eq_(
+            {
+                key: (source.status, source.creator_version)
+                for key, source in sources.items()
+            },
+            {
+                "de": (GenerationStatus.REUSED, "v1"),
+                "es": (GenerationStatus.REUSED, "v1"),
+            },
+        )
+
+        # once "de" is refreshed, the new definition takes it over while
+        # the unaffected "es" dictionary is still reused from the old one
+        reg.delete("de")
+        eq_(
+            reg.get_or_create_multi(
+                ["de", "es"],
+                self._ocr_dicts("v2"),
+                creator_version="v2",
+            ),
+            ["de dictionary v2", "es dictionary v1"],
+        )
+
+        sources = reg.get_multi_generation_source(
+            ["de", "es"], creator_version="v2"
+        )
+        eq_(
+            {
+                key: (source.status, source.creator_version)
+                for key, source in sources.items()
+            },
+            {
+                "de": (GenerationStatus.CURRENT, "v2"),
+                "es": (GenerationStatus.REUSED, "v1"),
+            },
+        )
 
 
 class ProxyRegionTest(RegionTest):
