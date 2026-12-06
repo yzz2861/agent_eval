@@ -37,6 +37,8 @@ from .api import Serializer
 from .api import ValuePayload
 from .backends import _backend_loader
 from .backends import register_backend  # noqa
+from .dependencies import DependencyCapture
+from .dependencies import DependencyResult
 from .proxy import ProxyBackend
 from .util import function_key_generator
 from .util import function_multi_key_generator
@@ -935,6 +937,79 @@ class CacheRegion:
         mutex = self._mutex(key)
         locked: bool = mutex.locked()
         return locked
+
+    def capture_dependencies(
+        self, *, name: str | None = None
+    ) -> DependencyCapture:
+        """Create an explicit DependencyCapture entry for this region.
+
+        The capture is not bound to this region alone: the outer metric
+        region and every dependency region read inside the creator, such
+        as a conversion-table region, can be recorded on the same capture
+        via DependencyCapture.borrow.
+
+        Typical usage wraps the outer get_or_create call with the capture
+        as a context manager.  The capture only observes the public region
+        API; it does not change the dogpile lock or regeneration flow.
+
+        .. versionadded:: 1.6.0
+
+        :param name: Optional label for the captured view used in reports.
+
+        """
+        return DependencyCapture(
+            name=name or f"region:{self.name or id(self)}"
+        )
+
+    def get_or_create_with_dependencies(
+        self,
+        key: KeyType,
+        creator: Callable[..., ValuePayload],
+        *,
+        capture: DependencyCapture | None = None,
+        name: str | None = None,
+        expiration_time: float | None = None,
+        should_cache_fn: Callable[[ValuePayload], bool] | None = None,
+        creator_args: tuple[Any, Mapping[str, Any]] | None = None,
+    ) -> DependencyResult:
+        """Run get_or_create and return the value with a dependency view.
+
+        When capture is omitted a new DependencyCapture is created and
+        activated for the duration of the call; the creator can then
+        record nested reads with current_capture.  When a capture is
+        supplied, for example one opened with capture_dependencies(), it
+        is used as-is and the creator records through it directly.
+
+        The returned DependencyResult exposes value, view and explanation,
+        and also unpacks as a (value, view) tuple.  Locking and caching
+        behavior is identical to get_or_create.
+
+        .. versionadded:: 1.6.0
+
+        """
+        own_capture = capture is None
+        if capture is None:
+            capture = DependencyCapture(name=name)
+
+        if own_capture:
+            with capture:
+                value = self.get_or_create(
+                    key,
+                    creator,
+                    expiration_time=expiration_time,
+                    should_cache_fn=should_cache_fn,
+                    creator_args=creator_args,
+                )
+        else:
+            value = self.get_or_create(
+                key,
+                creator,
+                expiration_time=expiration_time,
+                should_cache_fn=should_cache_fn,
+                creator_args=creator_args,
+            )
+
+        return DependencyResult(value, capture)
 
     def get_or_create(
         self,

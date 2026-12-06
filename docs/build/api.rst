@@ -10,6 +10,13 @@ Region
     :members:
     :show-inheritance:
 
+Dependency Views
+================
+
+.. automodule:: dogpile.cache.dependencies
+    :members:
+    :show-inheritance:
+
 Backend API
 =============
 
@@ -94,4 +101,3 @@ dogpile Core
 
 .. autoclass:: dogpile.util.NameRegistry
     :members:
-
