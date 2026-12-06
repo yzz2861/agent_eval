@@ -23,6 +23,7 @@ from ._events import (
     Response,
 )
 from ._headers import get_comma_header, has_expect_100_continue, set_comma_header
+from ._offsets import OffsetTrace
 from ._readers import READERS, ReadersType
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
@@ -162,12 +163,21 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        record_offsets (bool):
+            If True, record the absolute source byte interval of every parsed
+            event and every semantic framing segment on
+            :attr:`offset_trace`.  Offsets index the concatenation of all
+            bytes passed to :meth:`receive_data` and are independent of how
+            the stream was chunked.  Defaults to False, leaving parsing and
+            its performance unchanged.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        record_offsets: bool = False,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
         # State and role tracking
@@ -187,7 +197,10 @@ class Connection:
         self._reader = self._get_io_object(self.their_role, None, READERS)
 
         # Holds any unprocessed received data
-        self._receive_buffer = ReceiveBuffer()
+        self._offset_trace: Optional[OffsetTrace] = (
+            OffsetTrace() if record_offsets else None
+        )
+        self._receive_buffer = ReceiveBuffer(recorder=self._offset_trace)
         # If this is true, then it indicates that the incoming connection was
         # closed *after* the end of whatever's in self._receive_buffer:
         self._receive_buffer_closed = False
@@ -361,6 +374,18 @@ class Connection:
         """
         return (bytes(self._receive_buffer), self._receive_buffer_closed)
 
+    @property
+    def offset_trace(self) -> Optional[OffsetTrace]:
+        """The live :class:`h11.OffsetTrace` when ``record_offsets=True``.
+
+        The trace accumulates one :class:`~h11.EventOffset` per emitted event
+        and a flat list of semantic :class:`~h11.OffsetSegment` intervals
+        covering every consumed byte.  It also tracks
+        ``last_success_offset`` -- the furthest offset validated before a
+        parse error -- for error localization.
+        """
+        return self._offset_trace
+
     def receive_data(self, data: bytes) -> None:
         """Add data to our internal receive buffer.
 
@@ -478,9 +503,14 @@ class Connection:
         if self.their_state is ERROR:
             raise RemoteProtocolError("Can't receive data when peer state is ERROR")
         try:
+            trace = self._offset_trace
+            if trace is not None:
+                trace.begin_attempt()
             event = self._extract_next_receive_event()
             if event not in [NEED_DATA, PAUSED]:
                 self._process_event(self.their_role, cast(Event, event))
+                if trace is not None:
+                    trace.record_event(cast(Event, event), self._receive_buffer)
             if event is NEED_DATA:
                 if len(self._receive_buffer) > self._max_incomplete_event_size:
                     # 431 is "Request header fields too large" which is pretty
@@ -494,6 +524,8 @@ class Connection:
                     raise RemoteProtocolError("peer unexpectedly closed connection")
             return event
         except BaseException as exc:
+            if self._offset_trace is not None:
+                self._offset_trace.note_error(exc)
             self._process_error(self.their_role)
             if isinstance(exc, LocalProtocolError):
                 exc._reraise_as_remote_protocol_error()

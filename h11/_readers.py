@@ -21,6 +21,15 @@ from typing import Any, Callable, Dict, Iterable, NoReturn, Optional, Tuple, Typ
 
 from ._abnf import chunk_header, header_field, request_line, status_line
 from ._events import Data, EndOfMessage, InformationalResponse, Request, Response
+from ._offsets import (
+    SEG_BODY,
+    SEG_CHUNK_DATA,
+    SEG_CHUNK_FOOTER,
+    SEG_CHUNK_HEADER,
+    SEG_REQUEST_HEAD,
+    SEG_RESPONSE_HEAD,
+    SEG_TRAILER,
+)
 from ._receivebuffer import ReceiveBuffer
 from ._state import (
     CLIENT,
@@ -73,7 +82,7 @@ request_line_re = re.compile(request_line.encode("ascii"))
 
 
 def maybe_read_from_IDLE_client(buf: ReceiveBuffer) -> Optional[Request]:
-    lines = buf.maybe_extract_lines()
+    lines = buf.maybe_extract_lines(kind=SEG_REQUEST_HEAD)
     if lines is None:
         if buf.is_next_line_obviously_invalid_request_line():
             raise LocalProtocolError("illegal request line")
@@ -94,7 +103,7 @@ status_line_re = re.compile(status_line.encode("ascii"))
 def maybe_read_from_SEND_RESPONSE_server(
     buf: ReceiveBuffer,
 ) -> Union[InformationalResponse, Response, None]:
-    lines = buf.maybe_extract_lines()
+    lines = buf.maybe_extract_lines(kind=SEG_RESPONSE_HEAD)
     if lines is None:
         if buf.is_next_line_obviously_invalid_request_line():
             raise LocalProtocolError("illegal request line")
@@ -102,6 +111,7 @@ def maybe_read_from_SEND_RESPONSE_server(
     if not lines:
         raise LocalProtocolError("no response line received")
     matches = validate(status_line_re, lines[0], "illegal status line: {!r}", lines[0])
+    buf.commit_last_segment()
     http_version = (
         b"1.1" if matches["http_version"] is None else matches["http_version"]
     )
@@ -127,7 +137,9 @@ class ContentLengthReader:
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._remaining == 0:
             return EndOfMessage()
-        data = buf.maybe_extract_at_most(self._remaining)
+        data = buf.maybe_extract_at_most(
+            self._remaining, kind=SEG_BODY, framing="content-length"
+        )
         if data is None:
             return None
         self._remaining -= len(data)
@@ -152,29 +164,41 @@ class ChunkedReader:
         # This tracks the bytes that we need to match and throw away.
         self._bytes_to_discard = b""
         self._reading_trailer = False
+        # Monotonic index of the current non-zero chunk, used to attribute
+        # header/data/footer segments to one chunk across packet boundaries.
+        self._chunk_index = -1
+        self._discard_chunk_index: Optional[int] = None
 
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._reading_trailer:
-            lines = buf.maybe_extract_lines()
+            lines = buf.maybe_extract_lines(kind=SEG_TRAILER)
             if lines is None:
                 return None
             return EndOfMessage(headers=list(_decode_header_lines(lines)))
         if self._bytes_to_discard:
-            data = buf.maybe_extract_at_most(len(self._bytes_to_discard))
+            data = buf.maybe_extract_at_most(
+                len(self._bytes_to_discard),
+                kind=SEG_CHUNK_FOOTER,
+                chunk_index=self._discard_chunk_index,
+            )
             if data is None:
                 return None
             if data != self._bytes_to_discard[: len(data)]:
                 raise LocalProtocolError(
                     f"malformed chunk footer: {data!r} (expected {self._bytes_to_discard!r})"
                 )
+            # Every extracted footer byte has matched the expected CRLF, so
+            # this offset is a determinable good boundary.
+            buf.commit_last_segment()
             self._bytes_to_discard = self._bytes_to_discard[len(data) :]
             if self._bytes_to_discard:
                 return None
+            self._discard_chunk_index = None
             # else, fall through and read some more
         assert self._bytes_to_discard == b""
         if self._bytes_in_chunk == 0:
             # We need to refill our chunk count
-            chunk_header = buf.maybe_extract_next_line()
+            chunk_header = buf.maybe_extract_next_line(kind=SEG_CHUNK_HEADER)
             if chunk_header is None:
                 return None
             matches = validate(
@@ -184,20 +208,30 @@ class ChunkedReader:
                 chunk_header,
             )
             # XX FIXME: we discard chunk extensions. Does anyone care?
-            self._bytes_in_chunk = int(matches["chunk_size"], base=16)
+            chunk_size = int(matches["chunk_size"], base=16)
+            buf.annotate_last_segment(chunk_size=chunk_size)
+            buf.commit_last_segment()
+            self._bytes_in_chunk = chunk_size
             if self._bytes_in_chunk == 0:
                 self._reading_trailer = True
                 return self(buf)
+            self._chunk_index += 1
+            buf.annotate_last_segment(chunk_index=self._chunk_index)
             chunk_start = True
         else:
             chunk_start = False
         assert self._bytes_in_chunk > 0
-        data = buf.maybe_extract_at_most(self._bytes_in_chunk)
+        data = buf.maybe_extract_at_most(
+            self._bytes_in_chunk,
+            kind=SEG_CHUNK_DATA,
+            chunk_index=self._chunk_index,
+        )
         if data is None:
             return None
         self._bytes_in_chunk -= len(data)
         if self._bytes_in_chunk == 0:
             self._bytes_to_discard = b"\r\n"
+            self._discard_chunk_index = self._chunk_index
             chunk_end = True
         else:
             chunk_end = False
@@ -212,7 +246,7 @@ class ChunkedReader:
 
 class Http10Reader:
     def __call__(self, buf: ReceiveBuffer) -> Optional[Data]:
-        data = buf.maybe_extract_at_most(999999999)
+        data = buf.maybe_extract_at_most(999999999, kind=SEG_BODY, framing="http/1.0")
         if data is None:
             return None
         return Data(data=data)

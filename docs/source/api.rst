@@ -178,6 +178,76 @@ Here's the complete set of events supported by h11:
 .. autoclass:: ConnectionClosed
 
 
+.. _offset-recording:
+
+Source byte offsets
+-------------------
+
+For protocol-testing or sampling tools that retain a raw response and want to
+highlight which source bytes produced each event, :class:`Connection` can
+optionally record source intervals.  Construct it with
+``Connection(..., record_offsets=True)`` and read the live
+:class:`OffsetTrace` from :attr:`Connection.offset_trace`::
+
+    conn = h11.Connection(h11.CLIENT, record_offsets=True)
+    conn.receive_data(raw_chunk)
+    event = conn.next_event()
+    record = conn.offset_trace.events[-1]  # aligned with the returned event
+    record.range                          # ByteRange([start, end)) into raw
+
+Offsets are absolute positions in the concatenation of all bytes passed to
+:meth:`Connection.receive_data`, starting at zero, so they are identical no
+matter how the stream was split into reads.  The trace also keeps a flat,
+ordered list of :class:`OffsetSegment` intervals for every consumed byte,
+including chunk headers (with chunk extensions), chunk payloads, the trailing
+CRLF after each chunk, the zero-chunk terminator, and trailer blocks.  The
+:class:`ChunkFrame` grouping reassembles each chunk's header/data/footer.
+
+If parsing raises, ``OffsetTrace.last_success_offset`` (and the
+``offset_boundary`` attribute attached to the raised
+:exc:`~h11.RemoteProtocolError`) gives the furthest offset that was fully
+validated -- the last determinable successful boundary.
+
+For the common case of parsing one complete raw response, :class:`OffsetParser`
+drives a recording connection and keeps the emitted events aligned with the
+trace records; :func:`parse_response_offsets` is a one-call wrapper.  Use
+:func:`compare_packetizations` to feed the same bytes through two chunking
+plans and confirm the coalesced framing map agrees, and :func:`merge_intervals`
+/ :func:`merge_offset_traces` to union intervals collected from different
+packetizations.  :func:`verify_attribution` cross-checks the trace against the
+retained raw bytes and the emitted events.
+
+.. autoclass:: OffsetTrace
+   :members:
+
+.. autoclass:: EventOffset
+   :members:
+
+.. autoclass:: OffsetSegment
+   :members:
+
+.. autoclass:: ByteRange
+   :members:
+
+.. autoclass:: ChunkFrame
+   :members:
+
+.. autoclass:: OffsetParser
+   :members:
+
+.. autoclass:: AttributionReport
+   :members:
+
+.. autoclass:: PacketizationReport
+   :members:
+
+.. autofunction:: parse_response_offsets
+.. autofunction:: merge_intervals
+.. autofunction:: merge_offset_traces
+.. autofunction:: compare_packetizations
+.. autofunction:: verify_attribution
+
+
 .. _state-machine:
 
 The state machine

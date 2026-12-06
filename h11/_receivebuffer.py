@@ -1,6 +1,6 @@
 import re
 import sys
-from typing import List, Optional, Union
+from typing import Any, List, Optional, Union
 
 __all__ = ["ReceiveBuffer"]
 
@@ -45,13 +45,20 @@ blank_line_regex = re.compile(b"\n\r?\n", re.MULTILINE)
 
 
 class ReceiveBuffer:
-    def __init__(self) -> None:
+    def __init__(self, recorder: Optional[Any] = None) -> None:
         self._data = bytearray()
         self._next_line_search = 0
         self._multiple_lines_search = 0
+        # Total number of bytes ever appended via __iadd__, including bytes
+        # that have since been extracted.  Together with len(self._data) this
+        # gives the absolute stream offset of the first buffered byte.
+        self._total_fed = 0
+        # Optional OffsetTrace sink; None keeps the default fast path.
+        self._recorder = recorder
 
     def __iadd__(self, byteslike: Union[bytes, bytearray]) -> "ReceiveBuffer":
         self._data += byteslike
+        self._total_fed += len(byteslike)
         return self
 
     def __bool__(self) -> bool:
@@ -64,17 +71,40 @@ class ReceiveBuffer:
     def __bytes__(self) -> bytes:
         return bytes(self._data)
 
-    def _extract(self, count: int) -> bytearray:
+    def head_offset(self) -> int:
+        """Absolute stream offset of ``self._data[0]``."""
+        return self._total_fed - len(self._data)
+
+    def commit_last_segment(self) -> None:
+        """Tell the optional recorder that the latest extraction validated."""
+        if self._recorder is not None and self._recorder.segments:
+            self._recorder.commit(self._recorder.segments[-1].range.end)
+
+    def annotate_last_segment(self, **meta: Any) -> None:
+        """Attach parsed metadata to the recorder's latest segment."""
+        if self._recorder is not None:
+            self._recorder.annotate_last_segment(**meta)
+
+    def _extract(
+        self, count: int, kind: Optional[str] = None, **meta: Any
+    ) -> bytearray:
         # extracting an initial slice of the data buffer and return it
+        start = self.head_offset()
         out = self._data[:count]
+        end = start + len(out)
         del self._data[:count]
 
         self._next_line_search = 0
         self._multiple_lines_search = 0
 
+        if self._recorder is not None and kind is not None:
+            self._recorder.record_segment(kind, start, end, **meta)
+
         return out
 
-    def maybe_extract_at_most(self, count: int) -> Optional[bytearray]:
+    def maybe_extract_at_most(
+        self, count: int, kind: Optional[str] = None, **meta: Any
+    ) -> Optional[bytearray]:
         """
         Extract a fixed number of bytes from the buffer.
         """
@@ -82,9 +112,11 @@ class ReceiveBuffer:
         if not out:
             return None
 
-        return self._extract(count)
+        return self._extract(count, kind=kind, **meta)
 
-    def maybe_extract_next_line(self) -> Optional[bytearray]:
+    def maybe_extract_next_line(
+        self, kind: Optional[str] = None, **meta: Any
+    ) -> Optional[bytearray]:
         """
         Extract the first line, if it is completed in the buffer.
         """
@@ -99,19 +131,21 @@ class ReceiveBuffer:
         # + 2 is to compensate len(b"\r\n")
         idx = partial_idx + 2
 
-        return self._extract(idx)
+        return self._extract(idx, kind=kind, **meta)
 
-    def maybe_extract_lines(self) -> Optional[List[bytearray]]:
+    def maybe_extract_lines(
+        self, kind: Optional[str] = None, **meta: Any
+    ) -> Optional[List[bytearray]]:
         """
         Extract everything up to the first blank line, and return a list of lines.
         """
         # Handle the case where we have an immediate empty line.
         if self._data[:1] == b"\n":
-            self._extract(1)
+            self._extract(1, kind=kind, **meta)
             return []
 
         if self._data[:2] == b"\r\n":
-            self._extract(2)
+            self._extract(2, kind=kind, **meta)
             return []
 
         # Only search in buffer space that we've not already looked at.
@@ -122,7 +156,7 @@ class ReceiveBuffer:
 
         # Truncate the buffer and return it.
         idx = match.span(0)[-1]
-        out = self._extract(idx)
+        out = self._extract(idx, kind=kind, **meta)
         lines = out.split(b"\n")
 
         for line in lines:
