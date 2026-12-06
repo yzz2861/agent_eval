@@ -153,6 +153,46 @@ using the ``basic_parse`` function:
                     if event == 'map_key' and value == 'name')
 
 
+Resolving scoped references
+---------------------------
+
+Some exports place a lookup table before a large series of records and later
+store only a short identifier in each record.  Nested groups may reuse the
+table from their parent or install a replacement table.  The
+``ijson.references`` module resolves these references while streaming parse
+events, without building the whole document.  By default it recognises a
+``units`` map, a ``records`` array and a ``unit_id`` field (all configurable):
+
+.. code-block:: python
+
+    from ijson.references import (
+        BudgetExceeded, ResolvedRecord, UndefinedReference,
+        resolve_references,
+    )
+
+    for result in resolve_references(open('export.json', 'rb')):
+        if isinstance(result, ResolvedRecord):
+            print(result.record['sample'], result.unit)
+        elif isinstance(result, UndefinedReference):
+            print('undefined at', result.reference_location.path)
+        elif isinstance(result, BudgetExceeded):
+            print('table full at', result.location.path)
+
+Each object is a scope.  A group without its own ``units`` map reuses the
+table of its enclosing object; a group with one replaces it for itself and its
+descendants (pass ``inherit=True`` to layer instead).  Consequently two
+sibling groups can assign different meanings to the same short identifier and
+each delivered record carries the definition from its own scope.
+
+``max_entries`` explicitly bounds the number of definitions retained by each
+table.  Definitions beyond that bound produce a ``BudgetExceeded`` result with
+the table, identifier, limit, occupancy and exact value location.  Unknown
+identifiers produce ``UndefinedReference`` results with both the record and
+reference locations.  Locations use a concrete indexed path (for example
+``$.groups[1].records[0].unit_id``), the corresponding ijson prefix, and the
+zero-based parse-event ordinal.
+
+
 Command line
 ------------
 

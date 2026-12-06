@@ -2,6 +2,10 @@
 
 ## Development
 
+* Added `ijson.references`, a streaming event-based resolver for short
+  references against scoped lookup tables.  It tracks nested `units` tables,
+  resolves each record against the table active in its own scope, and reports
+  undefined references and table-entry budget overflows as locatable results.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).
