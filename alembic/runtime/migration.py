@@ -48,8 +48,11 @@ log = logging.getLogger(__name__)
 
 
 class _ProxyTransaction:
-    def __init__(self, migration_context: MigrationContext) -> None:
+    def __init__(
+        self, migration_context: MigrationContext, per_migration: bool = False
+    ) -> None:
         self.migration_context = migration_context
+        self.per_migration = per_migration
 
     @property
     def _proxied_transaction(self) -> Transaction | None:
@@ -60,12 +63,14 @@ class _ProxyTransaction:
         assert t is not None
         t.rollback()
         self.migration_context._transaction = None
+        self.migration_context._notify_transaction_rollback(self.per_migration)
 
     def commit(self) -> None:
         t = self._proxied_transaction
         assert t is not None
         t.commit()
         self.migration_context._transaction = None
+        self.migration_context._notify_transaction_commit(self.per_migration)
 
     def __enter__(self) -> _ProxyTransaction:
         return self
@@ -74,6 +79,14 @@ class _ProxyTransaction:
         if self._proxied_transaction is not None:
             self._proxied_transaction.__exit__(type_, value, traceback)
             self.migration_context._transaction = None
+            if type_ is None:
+                self.migration_context._notify_transaction_commit(
+                    self.per_migration
+                )
+            else:
+                self.migration_context._notify_transaction_rollback(
+                    self.per_migration
+                )
 
 
 class MigrationContext:
@@ -141,7 +154,20 @@ class MigrationContext:
             "transaction_per_migration", False
         )
         self.on_version_apply_callbacks = opts.get("on_version_apply", ())
+        self.on_transaction_begin_callbacks = opts.get(
+            "on_transaction_begin", ()
+        )
+        self.on_transaction_commit_callbacks = opts.get(
+            "on_transaction_commit", ()
+        )
+        self.on_transaction_rollback_callbacks = opts.get(
+            "on_transaction_rollback", ()
+        )
         self._transaction: Transaction | None = None
+        self._transaction_per_migration_scope = False
+        self._uncommitted_steps: list[MigrationInfo] = []
+        self._committed_steps: list[MigrationInfo] = []
+        self._last_rolled_back_steps: list[MigrationInfo] = []
 
         if as_sql:
             self.connection = cast(
@@ -325,6 +351,9 @@ class MigrationContext:
 
             self._transaction.commit()
             self._transaction = None
+            self._notify_transaction_commit(
+                self._transaction_per_migration_scope
+            )
 
         if not self.as_sql:
             assert self.connection is not None
@@ -358,6 +387,27 @@ class MigrationContext:
             elif _in_connection_transaction:
                 assert self.connection is not None
                 self._transaction = self.connection.begin()
+                self._notify_transaction_begin(
+                    self._transaction_per_migration_scope
+                )
+
+    def _notify_transaction_begin(self, per_migration: bool) -> None:
+        for callback in self.on_transaction_begin_callbacks:
+            callback(ctx=self, per_migration=per_migration)
+
+    def _notify_transaction_commit(self, per_migration: bool) -> None:
+        steps = tuple(self._uncommitted_steps)
+        self._committed_steps.extend(self._uncommitted_steps)
+        del self._uncommitted_steps[:]
+        for callback in self.on_transaction_commit_callbacks:
+            callback(ctx=self, per_migration=per_migration, steps=steps)
+
+    def _notify_transaction_rollback(self, per_migration: bool) -> None:
+        steps = tuple(self._uncommitted_steps)
+        self._last_rolled_back_steps = list(self._uncommitted_steps)
+        del self._uncommitted_steps[:]
+        for callback in self.on_transaction_rollback_callbacks:
+            callback(ctx=self, per_migration=per_migration, steps=steps)
 
     def begin_transaction(
         self, _per_migration: bool = False
@@ -442,14 +492,23 @@ class MigrationContext:
                             self.connection
                         )
                     )
-                    return _ProxyTransaction(self)
+                    self._transaction_per_migration_scope = True
+                    self._notify_transaction_begin(per_migration=True)
+                    return _ProxyTransaction(self, per_migration=True)
         elif self.as_sql:
 
             @contextmanager
             def begin_commit():
                 self.impl.emit_begin()
-                yield
-                self.impl.emit_commit()
+                self._notify_transaction_begin(_per_migration)
+                try:
+                    yield
+                except BaseException:
+                    self._notify_transaction_rollback(_per_migration)
+                    raise
+                else:
+                    self.impl.emit_commit()
+                    self._notify_transaction_commit(_per_migration)
 
             return begin_commit()
         else:
@@ -457,7 +516,9 @@ class MigrationContext:
             self._transaction = sqla_compat._safe_begin_connection_transaction(
                 self.connection
             )
-            return _ProxyTransaction(self)
+            self._transaction_per_migration_scope = _per_migration
+            self._notify_transaction_begin(_per_migration)
+            return _ProxyTransaction(self, per_migration=_per_migration)
 
     def get_current_revision(self) -> str | None:
         """Return the current revision, usually that which is present
@@ -601,39 +662,79 @@ class MigrationContext:
         head_maintainer = HeadMaintainer(self, heads)
 
         assert self._migrations_fn is not None
-        for step in self._migrations_fn(heads, self):
-            with self.begin_transaction(_per_migration=True):
-                if self.as_sql and not head_maintainer.heads:
-                    # for offline mode, include a CREATE TABLE from
-                    # the base
-                    assert self.connection is not None
-                    self._version.create(self.connection)
-                log.info("Running %s", step)
-                if self.as_sql:
-                    self.impl.static_output(
-                        "-- Running %s" % (step.short_log,)
-                    )
-                step.migration_fn(**kw)
+        try:
+            for step in self._migrations_fn(heads, self):
+                with self.begin_transaction(_per_migration=True):
+                    if self.as_sql and not head_maintainer.heads:
+                        # for offline mode, include a CREATE TABLE from
+                        # the base
+                        assert self.connection is not None
+                        self._version.create(self.connection)
+                    log.info("Running %s", step)
+                    if self.as_sql:
+                        self.impl.static_output(
+                            "-- Running %s" % (step.short_log,)
+                        )
+                    self._uncommitted_steps.append(step.info)
+                    step.migration_fn(**kw)
 
-                # previously, we wouldn't stamp per migration
-                # if we were in a transaction, however given the more
-                # complex model that involves any number of inserts
-                # and row-targeted updates and deletes, it's simpler for now
-                # just to run the operations on every version
-                head_maintainer.update_to_step(step)
-                for callback in self.on_version_apply_callbacks:
-                    callback(
-                        ctx=self,
-                        step=step.info,
-                        heads=set(head_maintainer.heads),
-                        run_args=kw,
-                    )
+                    # previously, we wouldn't stamp per migration
+                    # if we were in a transaction, however given the more
+                    # complex model that involves any number of inserts
+                    # and row-targeted updates and deletes, it's simpler for
+                    # now just to run the operations on every version
+                    head_maintainer.update_to_step(step)
+                    for callback in self.on_version_apply_callbacks:
+                        callback(
+                            ctx=self,
+                            step=step.info,
+                            heads=set(head_maintainer.heads),
+                            run_args=kw,
+                        )
+        except BaseException:
+            self._log_failed_run_observations()
+            raise
 
         # NOTE: offline ("--sql") mode intentionally does not emit a DROP
         # of the version table when ending at base.  Online mode never drops
         # the version table (e.g. ``downgrade base`` only deletes its row),
         # so dropping it in offline mode only was an inconsistency present
         # since the version table was first introduced.  See #1822.
+
+    def _log_failed_run_observations(self) -> None:
+        if self.as_sql:
+            return
+
+        def _revisions(steps: list[MigrationInfo]) -> str:
+            return ", ".join(", ".join(info.up_revision_ids) for info in steps)
+
+        committed = _revisions(self._committed_steps)
+        uncommitted = _revisions(
+            self._uncommitted_steps + self._last_rolled_back_steps
+        )
+        if self.impl.transactional_ddl:
+            log.error(
+                "Migration run failed; the current transaction is rolled "
+                "back. Revisions committed by previously completed "
+                "transactions, which remain in effect: %s. Revisions "
+                "applied within the current transaction, which do not "
+                "take effect: %s.",
+                committed if committed else "(none)",
+                uncommitted if uncommitted else "(none)",
+            )
+        else:
+            log.error(
+                "Migration run failed on a backend that does not use "
+                "transactional DDL; statements applied within the failed "
+                "revision may partially remain in the database, even "
+                "though the revision itself is not recorded. Revisions "
+                "committed by previously completed transactions, which "
+                "remain in effect: %s. Revisions applied within the "
+                "failed transaction, which are not recorded in the "
+                "version table: %s.",
+                committed if committed else "(none)",
+                uncommitted if uncommitted else "(none)",
+            )
 
     def _in_connection_transaction(self) -> bool:
         try:

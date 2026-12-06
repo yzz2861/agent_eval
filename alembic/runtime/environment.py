@@ -96,6 +96,40 @@ class OnVersionApplyFn(Protocol):
     ) -> None: ...
 
 
+class OnTransactionBeginFn(Protocol):
+    """Signature of a callable passed to
+    :paramref:`.EnvironmentContext.configure.on_transaction_begin`.
+
+    The callable is invoked with keyword arguments only.
+
+    """
+
+    def __call__(
+        self,
+        *,
+        ctx: MigrationContext,
+        per_migration: bool,
+    ) -> None: ...
+
+
+class OnTransactionEndFn(Protocol):
+    """Signature of callables passed to
+    :paramref:`.EnvironmentContext.configure.on_transaction_commit`
+    and :paramref:`.EnvironmentContext.configure.on_transaction_rollback`.
+
+    The callable is invoked with keyword arguments only.
+
+    """
+
+    def __call__(
+        self,
+        *,
+        ctx: MigrationContext,
+        per_migration: bool,
+        steps: tuple[MigrationInfo, ...],
+    ) -> None: ...
+
+
 CompareServerDefault = Callable[
     [
         MigrationContext,
@@ -456,6 +490,15 @@ class EnvironmentContext(util.ModuleClsProxy):
         on_version_apply: (
             OnVersionApplyFn | Sequence[OnVersionApplyFn] | None
         ) = None,
+        on_transaction_begin: (
+            OnTransactionBeginFn | Sequence[OnTransactionBeginFn] | None
+        ) = None,
+        on_transaction_commit: (
+            OnTransactionEndFn | Sequence[OnTransactionEndFn] | None
+        ) = None,
+        on_transaction_rollback: (
+            OnTransactionEndFn | Sequence[OnTransactionEndFn] | None
+        ) = None,
         autogenerate_plugins: Sequence[str] | None = None,
         **kw: Any,
     ) -> None:
@@ -574,6 +617,66 @@ class EnvironmentContext(util.ModuleClsProxy):
 
             The expected signature is described by the
             :class:`.OnVersionApplyFn` protocol.
+
+        :param on_transaction_begin: a callable or collection of callables
+            to be run whenever a real transaction begins.
+            The callables will be run in the order they are given, each
+            time :meth:`.MigrationContext.begin_transaction` opens an
+            actual transaction, whether that is the single outer
+            transaction for the whole run or a per-migration transaction.
+            Logical transaction blocks that do not correspond to a real
+            transaction (e.g. the outer block when
+            :paramref:`.EnvironmentContext.configure.transaction_per_migration`
+            is in effect, or any block on a backend without transactional
+            DDL that is not per-migration) do not trigger this hook.
+            Each callable accepts no positional arguments and the
+            following keyword arguments:
+
+            * ``ctx``: the :class:`.MigrationContext` running the migration,
+            * ``per_migration``: True if the transaction is a
+              per-migration transaction, False if it spans the whole
+              migration run.
+
+            The expected signature is described by the
+            :class:`.OnTransactionBeginFn` protocol.
+
+            .. versionadded:: 1.21
+
+        :param on_transaction_commit: a callable or collection of
+            callables to be run whenever a real transaction is committed.
+            The callables accept the same keyword arguments as
+            :paramref:`.EnvironmentContext.configure.on_transaction_begin`,
+            plus:
+
+            * ``steps``: a tuple of :class:`.MigrationInfo`
+              representing the revision steps that were applied within
+              the transaction being committed, including batch table
+              rebuilds and other operations those steps performed.  These
+              are the revisions whose effects are now durable.
+
+            The expected signature is described by the
+            :class:`.OnTransactionEndFn` protocol.
+
+            .. versionadded:: 1.21
+
+        :param on_transaction_rollback: a callable or collection of
+            callables to be run whenever a real transaction is rolled
+            back, e.g. when a migration script raises an exception.
+            The callables accept the same keyword arguments as
+            :paramref:`.EnvironmentContext.configure.on_transaction_commit`;
+            the ``steps`` argument lists the revision steps whose
+            effects are discarded by the rollback and therefore do
+            **not** hold in the database.
+
+            The expected signature is described by the
+            :class:`.OnTransactionEndFn` protocol.
+
+            .. versionadded:: 1.21
+
+        In offline (``--sql``) mode, the transaction hooks fire
+        against the ``BEGIN`` / ``COMMIT`` statements emitted to
+        the output stream rather than against a real database
+        transaction.
 
         Parameters specific to the autogenerate feature, when
         ``alembic revision`` is run with the ``--autogenerate`` feature:
@@ -943,6 +1046,15 @@ class EnvironmentContext(util.ModuleClsProxy):
         opts["literal_binds"] = literal_binds
         opts["process_revision_directives"] = process_revision_directives
         opts["on_version_apply"] = util.to_tuple(on_version_apply, default=())
+        opts["on_transaction_begin"] = util.to_tuple(
+            on_transaction_begin, default=()
+        )
+        opts["on_transaction_commit"] = util.to_tuple(
+            on_transaction_commit, default=()
+        )
+        opts["on_transaction_rollback"] = util.to_tuple(
+            on_transaction_rollback, default=()
+        )
 
         if autogenerate_plugins is not None:
             opts["autogenerate_plugins"] = autogenerate_plugins
