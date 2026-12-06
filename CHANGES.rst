@@ -30,7 +30,16 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
-
+-   Add the new flask.error_presentation module with explicit business error
+    presentation negotiation. BusinessError carries a stable business code and
+    instrument model; ErrorPresentation selects a JSON, HTML or text
+    ErrorReportProvider from the hosting blueprint profile, the mounting
+    application override, the error hints and request preferences. It mints a
+    per-request report ticket shared via g, exposes the code and ticket in
+    response headers, and can attach the raw exception and traceback. One
+    shared blueprint and exception can be mounted by multiple apps binding
+    different providers, with the error code and ticket staying attributed to
+    the same request.
 
 Version 3.1.3
 -------------

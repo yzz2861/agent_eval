@@ -509,6 +509,128 @@ some extra payload can be provided as a dictionary through the `payload`
 parameter.
 
 
+Negotiating Business Error Reports
+----------------------------------
+
+Large repair-style applications often share one blueprint and one business
+exception class across several deployments (for example two workshops).
+Each workshop needs slightly different fault reports for its instrument
+models, while the error code and the report ticket must stay attributed to
+the same request. The flask.error_presentation module adds an explicit
+presentation-negotiation layer on top of Flask's normal error-handler
+lookup.
+
+A single negotiation transaction combines four inputs:
+
+- the hosting blueprint's provider catalog and policy, registered with
+  install_error_presentation on the Blueprint;
+- the business model carried by BusinessError subclasses: a stable
+  error_code that is independent of the HTTP status, an instrument/device
+  key that selects report variation, structured details and an optional
+  ticket;
+- the mounting application's provider overrides, bound with
+  install_error_presentation on the Flask app after registering the shared
+  blueprint; mount providers win media selection and blueprint providers
+  remain as fallbacks;
+- the request preferences: the Accept header, the format or media query
+  parameter (or the X-Error-Format header) and the raw-exception flags
+  (raw, attach_exception, include_raw or the X-Attach-Exception header).
+
+The negotiator mints one ticket per request, stores it on g and returns it
+both in the rendered body and in the X-Error-Report-Ticket response header;
+the X-Error-Code header carries the stable business code. When raw exception
+attachment is negotiated, the original exception type, message and
+optionally its traceback are included in the JSON report or the HTML
+attachment section.
+
+.. code-block:: python
+
+    from flask import Blueprint, Flask
+    from flask.error_presentation import (
+        BusinessError,
+        ErrorPresentation,
+        HtmlErrorReportProvider,
+        JsonErrorReportProvider,
+        SequenceTicketIssuer,
+        install_error_presentation,
+    )
+
+
+    class InstrumentFault(BusinessError):
+        def __init__(self, instrument):
+            super().__init__(
+                instrument + " repair fault",
+                error_code="INSTRUMENT_FAULT",
+                http_status=422,
+                instrument=instrument,
+            )
+
+
+    repair_bp = Blueprint("repair", __name__, url_prefix="/repair")
+
+
+    @repair_bp.route("/fault/<instrument>")
+    def repair_fault(instrument):
+        raise InstrumentFault(instrument)
+
+
+    ticket_issuer = SequenceTicketIssuer(prefix="RPT")
+    install_error_presentation(
+        repair_bp,
+        ErrorPresentation(
+            providers=[
+                HtmlErrorReportProvider(
+                    instrument_guides={
+                        "spectrometer": "Check the optical path and calibration.",
+                    }
+                ),
+                JsonErrorReportProvider(include_traceback=True),
+            ],
+            ticket_issuer=ticket_issuer,
+        ),
+    )
+
+
+    def make_workshop(name, provider, media_type, workshop):
+        app = Flask(name)
+        app.register_blueprint(repair_bp)
+        install_error_presentation(
+            app,
+            ErrorPresentation(
+                providers=[provider],
+                default_media_type=media_type,
+                ticket_issuer=ticket_issuer,
+                workshop=workshop,
+            ),
+        )
+        return app
+
+
+    east = make_workshop(
+        "workshop_east",
+        HtmlErrorReportProvider(instrument_guides={"spectrometer": "East guide."}),
+        "text/html",
+        "East Workshop",
+    )
+    west = make_workshop(
+        "workshop_west",
+        JsonErrorReportProvider(include_traceback=True),
+        "application/json",
+        "West Workshop",
+    )
+
+The East client receives the HTML report by default while the West client
+receives JSON from the same shared exception and blueprint. A request with
+Accept: application/json against the East mount falls back to the shared
+blueprint JSON provider; appending raw=1 attaches the original exception
+when the profile allows request-side attachment. The tests in
+tests/test_error_presentation.py exercise the two-mount scenario, concurrent
+requests and ticket attribution.
+
+.. automodule:: flask.error_presentation
+   :members:
+
+
 Logging
 -------
 
