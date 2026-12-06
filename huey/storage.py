@@ -3,7 +3,9 @@ import contextlib
 import hashlib
 import heapq
 import itertools
+import json
 import os
+import pickle
 import re
 import shutil
 try:
@@ -34,6 +36,7 @@ except ImportError:
 
 from huey.constants import EmptyData
 from huey.exceptions import ConfigurationError
+from huey.timeline import build_task_timeline
 from huey.utils import FileLock
 
 
@@ -870,18 +873,47 @@ class SqliteStorage(BaseSqlStorage):
                      'queue text not null, key text not null, '
                      'value integer not null default 0, '
                      'primary key(queue, key))')
+    table_timeline_event = (
+        'create table if not exists task_timeline_event ('
+        'id integer not null primary key autoincrement, '
+        'queue text not null, task_id text not null, '
+        'phase text not null, kind text, ts real not null, '
+        'priority real, attempt integer not null default 0, '
+        'detail text)')
+    index_timeline_task = (
+        'create index if not exists task_timeline_event_task '
+        'on task_timeline_event (queue, task_id, id)')
+    index_timeline_phase = (
+        'create index if not exists task_timeline_event_phase '
+        'on task_timeline_event (queue, phase, ts)')
+    table_task_track = (
+        "create table if not exists task_track ("
+        'queue text not null, task_id text not null, '
+        'original_enqueued_at real, original_dispatch_at real, '
+        'current_enqueued_at real, current_dispatch_at real, '
+        'original_priority real not null default 0.0, '
+        'current_priority real not null default 0.0, '
+        'attempt integer not null default 0, '
+        "status text not null default 'unknown', "
+        'updated_at real not null, primary key (queue, task_id))')
     ddl = [table_kv, table_sched, index_sched, table_task, index_task,
-           table_counter, drop_index_task]
+           table_counter, drop_index_task, table_timeline_event,
+           index_timeline_task, index_timeline_phase, table_task_track]
 
     def __init__(self, name='huey', filename='huey.db', cache_mb=8,
                  fsync=None, journal_mode='wal', timeout=5, strict_fifo=False,
-                 create_tables=True, **kwargs):
+                 create_tables=True, track_timeline=True, clock=None, **kwargs):
         self.filename = filename
         self._cache_mb = cache_mb
         self._fsync = fsync
         self._journal_mode = journal_mode
         self._timeout = timeout  # Busy timeout in seconds, default is 5.
         self._conn_kwargs = kwargs
+        # Persistent task timeline / wait-time ledger.  The ledger lives in
+        # the same database file so it survives consumer restarts and can be
+        # queried by the original task id.
+        self.track_timeline = track_timeline
+        self._clock = clock or time.time
 
         # By default Sqlite may reuse rowids when rows are removed. This means
         # that SqliteHuey may not strictly be a FIFO. If strict FIFO ordering
@@ -929,9 +961,190 @@ class SqliteStorage(BaseSqlStorage):
                     raise
                 time.sleep(0.01)
 
+    # -- Task timeline / wait-time ledger ---------------------------------
+
+    def _now(self):
+        return self._clock()
+
+    @staticmethod
+    def _ts_epoch(ts):
+        if ts is None:
+            return None
+        timestamp = getattr(ts, 'timestamp', None)
+        if callable(timestamp):
+            try:
+                return float(timestamp())
+            except Exception:
+                return time.time()
+        try:
+            return float(ts)
+        except (TypeError, ValueError):
+            return time.time()
+
+    def _decode_message(self, data):
+        # Huey's default serializer is pickle; queue blobs are serialized
+        # Message namedtuples carrying the stable task id and retry state.
+        if data is None:
+            return None
+        try:
+            return pickle.loads(bytes(data))
+        except Exception:
+            return None
+
+    def _record_event(self, curs, task_id, phase, ts, kind=None,
+                      priority=None, attempt=0, detail=None):
+        if not self.track_timeline or not task_id:
+            return
+        if detail is not None and not isinstance(detail, str):
+            detail = json.dumps(detail, default=str, sort_keys=True)
+        try:
+            curs.execute(
+                'insert into task_timeline_event '
+                '(queue, task_id, phase, kind, ts, priority, attempt, '
+                'detail) values (?, ?, ?, ?, ?, ?, ?, ?)',
+                (self.name, str(task_id), phase, kind, float(ts),
+                 None if priority is None else float(priority),
+                 int(attempt or 0), detail))
+        except Exception:
+            # Observability must never break the queue itself.
+            pass
+
+    def _track_row(self, curs, task_id):
+        try:
+            curs.execute(
+                'select original_enqueued_at, original_dispatch_at, '
+                'original_priority, current_priority, attempt, status '
+                'from task_track where queue = ? and task_id = ?',
+                (self.name, str(task_id)))
+            return curs.fetchone()
+        except Exception:
+            return None
+
+    def _upsert_track(self, curs, task_id, ts, priority=None, status=None,
+                      enqueued=False, dispatched=False):
+        if not self.track_timeline or not task_id:
+            return
+        task_id = str(task_id)
+        try:
+            row = self._track_row(curs, task_id)
+            if row is None:
+                priority_value = float(priority if priority is not None
+                                        else 0.0)
+                curs.execute(
+                    'insert into task_track (queue, task_id, '
+                    'original_enqueued_at, original_dispatch_at, '
+                    'current_enqueued_at, current_dispatch_at, '
+                    'original_priority, current_priority, attempt, status, '
+                    'updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    (self.name, task_id,
+                     float(ts) if enqueued else None,
+                     float(ts) if dispatched else None,
+                     float(ts) if enqueued else None,
+                     float(ts) if dispatched else None,
+                     priority_value, priority_value,
+                     1 if dispatched else 0, status or 'unknown',
+                     float(ts)))
+                return
+
+            (_orig_enqueued, _orig_dispatch, _orig_priority, _cur_priority,
+             attempt, _old_status) = row
+            sets = ['updated_at = ?']
+            params = [float(ts)]
+            if enqueued:
+                sets.append('current_enqueued_at = ?')
+                params.append(float(ts))
+                if _orig_enqueued is None:
+                    sets.append('original_enqueued_at = ?')
+                    params.append(float(ts))
+            if dispatched:
+                sets.append('current_dispatch_at = ?')
+                params.append(float(ts))
+                if _orig_dispatch is None:
+                    sets.append('original_dispatch_at = ?')
+                    params.append(float(ts))
+                sets.append('attempt = ?')
+                params.append(int(attempt or 0) + 1)
+            if priority is not None:
+                sets.append('current_priority = ?')
+                params.append(float(priority))
+            if status is not None:
+                sets.append('status = ?')
+                params.append(status)
+            params.extend((self.name, task_id))
+            curs.execute('update task_track set %s where queue = ? and '
+                         'task_id = ?' % ', '.join(sets), params)
+        except Exception:
+            pass
+
+    def _classify_enqueue(self, curs, task_id, message):
+        # lane='staging' marks the initial insert of a task carrying an ETA;
+        # a worker dequeues it and parks it in the schedule table.  A live
+        # enqueue after a real dispatch is a retry, not ordinary queueing.
+        track = self._track_row(curs, task_id)
+        if track is not None and int(track[4] or 0) > 0:
+            return 'live', 'retry'
+        try:
+            curs.execute(
+                'select phase from task_timeline_event where queue = ? '
+                'and task_id = ? order by id desc limit 1',
+                (self.name, str(task_id)))
+            last = curs.fetchone()
+        except Exception:
+            last = None
+        if last is not None and last[0] == 'schedule_recovered':
+            return 'live', 'recovery'
+        if getattr(message, 'eta', None) is not None:
+            return 'staging', 'scheduled'
+        return 'live', 'initial'
+
+    def _dispatch_context(self, curs, data):
+        # Returns (task_id, parked).  A parked dispatch is the pickup of a
+        # not-yet-due task that gets moved into the schedule; it is not an
+        # actual execution run.
+        message = self._decode_message(data)
+        task_id = getattr(message, 'id', None) if message is not None else None
+        if task_id is None:
+            return None, False
+        try:
+            curs.execute(
+                "select detail from task_timeline_event where queue = ? "
+                "and task_id = ? and phase = 'enqueued' order by id desc "
+                'limit 1', (self.name, str(task_id)))
+            row = curs.fetchone()
+        except Exception:
+            row = None
+        if row is not None and row[0]:
+            try:
+                lane = json.loads(row[0]).get('lane')
+            except (TypeError, ValueError):
+                lane = None
+            return task_id, lane == 'staging'
+        return task_id, getattr(message, 'eta', None) is not None
+
     def enqueue(self, data, priority=None):
-        self.sql('insert into task (queue, data, priority) values (?, ?, ?)',
-                 (self.name, self.to_blob(data), priority or 0), commit=True)
+        message = self._decode_message(data)
+        task_id = getattr(message, 'id', None) if message is not None else None
+        message_priority = (getattr(message, 'priority', None)
+                            if message is not None else None)
+        if priority is None:
+            priority = message_priority if message_priority is not None else 0
+        priority = priority or 0
+        ts = self._now()
+        with self.db(commit=True) as curs:
+            curs.execute('insert into task (queue, data, priority) '
+                         'values (?, ?, ?)',
+                         (self.name, self.to_blob(data), priority))
+            if task_id is not None:
+                lane, reason = self._classify_enqueue(curs, task_id, message)
+                self._record_event(
+                    curs, task_id, 'enqueued', ts, priority=priority,
+                    detail={'lane': lane, 'reason': reason,
+                            'eta': self._ts_epoch(getattr(message, 'eta',
+                                                           None))})
+                self._upsert_track(
+                    curs, task_id, ts, priority=priority,
+                    status='waiting' if lane == 'live' else 'scheduled',
+                    enqueued=True)
 
     def dequeue(self):
         # Quick check without the full exclusive lock.
@@ -940,13 +1153,29 @@ class SqliteStorage(BaseSqlStorage):
             return
 
         with self.db(commit=True) as curs:
-            curs.execute('select id, data from task where queue = ? '
-                         'order by priority desc, id limit 1', (self.name,))
+            curs.execute('select id, data, priority from task where queue = '
+                         '? order by priority desc, id limit 1',
+                         (self.name,))
             result = curs.fetchone()
             if result is not None:
-                tid, data = result
+                tid, data, priority = result
                 curs.execute('delete from task where id = ?', (tid,))
                 if curs.rowcount == 1:
+                    task_id, parked = self._dispatch_context(curs, data)
+                    if task_id is not None:
+                        ts = self._now()
+                        if parked:
+                            self._record_event(
+                                curs, task_id, 'dispatched', ts, kind='park',
+                                priority=priority, detail={'parked': True})
+                        else:
+                            self._record_event(
+                                curs, task_id, 'dispatched', ts,
+                                kind='dispatch', priority=priority,
+                                detail={'parked': False})
+                            self._upsert_track(
+                                curs, task_id, ts, priority=priority,
+                                status='running', dispatched=True)
                     return data
 
     def queue_size(self):
@@ -966,20 +1195,53 @@ class SqliteStorage(BaseSqlStorage):
         self.sql('delete from task where queue=?', (self.name,), commit=True)
 
     def add_to_schedule(self, data, ts):
-        params = (self.name, self.to_blob(data), ts.timestamp())
-        self.sql('insert into schedule (queue, data, timestamp) '
-                 'values (?, ?, ?)', params, commit=True)
+        epoch = self._ts_epoch(ts)
+        message = self._decode_message(data)
+        task_id = getattr(message, 'id', None) if message is not None else None
+        now = self._now()
+        with self.db(commit=True) as curs:
+            curs.execute('insert into schedule (queue, data, timestamp) '
+                         'values (?, ?, ?)',
+                         (self.name, self.to_blob(data), epoch))
+            if task_id is not None:
+                track = self._track_row(curs, task_id)
+                is_retry = track is not None and int(track[4] or 0) > 0
+                self._record_event(
+                    curs, task_id, 'scheduled', now,
+                    kind='retry' if is_retry else 'schedule',
+                    priority=getattr(message, 'priority', None),
+                    detail={'eta': epoch})
+                self._upsert_track(
+                    curs, task_id, now,
+                    priority=getattr(message, 'priority', None),
+                    status='retry_waiting' if is_retry else 'scheduled')
 
     def read_schedule(self, ts):
         with self.db(commit=True) as curs:
-            params = (self.name, ts.timestamp())
-            curs.execute('select id, data from schedule where '
+            cutoff = self._ts_epoch(ts)
+            curs.execute('select id, data, timestamp from schedule where '
                          'queue = ? and timestamp <= ? order by timestamp, id',
-                         params)
+                         (self.name, cutoff))
+            rows = curs.fetchall()
             id_list, data = [], []
-            for task_id, task_data in curs.fetchall():
-                id_list.append(task_id)
+            recovered_at = self._now()
+            for schedule_id, task_data, scheduled_ts in rows:
+                id_list.append(schedule_id)
                 data.append(task_data)
+                message = self._decode_message(task_data)
+                task_id = (getattr(message, 'id', None)
+                           if message is not None else None)
+                if task_id is not None:
+                    track = self._track_row(curs, task_id)
+                    is_retry = (track is not None
+                                and int(track[4] or 0) > 0)
+                    self._record_event(
+                        curs, task_id, 'schedule_recovered', recovered_at,
+                        kind='retry' if is_retry else 'schedule',
+                        detail={'eta': scheduled_ts,
+                                'schedule_id': schedule_id})
+                    self._upsert_track(curs, task_id, recovered_at,
+                                        status='schedule_recovered')
             for i in range(0, len(id_list), 500):
                 chunk = id_list[i:i + 500]
                 curs.execute('delete from schedule where id in (%s)' %
@@ -1003,9 +1265,23 @@ class SqliteStorage(BaseSqlStorage):
         self.sql('delete from schedule where queue = ?', (self.name,), True)
 
     def put_data(self, key, value, is_result=False):
-        self.sql('insert or replace into kv (queue, key, value) '
-                 'values (?, ?, ?)',
-                 (self.name, key, self.to_blob(value)), True)
+        now = self._now()
+        with self.db(commit=True) as curs:
+            curs.execute('insert or replace into kv (queue, key, value) '
+                         'values (?, ?, ?)',
+                         (self.name, key, self.to_blob(value)))
+            if is_result and key is not None:
+                task_id = str(key)
+                self._record_event(curs, task_id, 'result_recorded', now,
+                                   detail={'key': task_id})
+                self._upsert_track(curs, task_id, now, status='completed')
+
+    def delete_data(self, key):
+        deleted = self.pop_data(key) is not EmptyData
+        if deleted and key is not None and self.track_timeline:
+            self.record_timeline_event(
+                str(key), 'deleted', detail={'key': str(key)})
+        return deleted
 
     def peek_data(self, key):
         res = self.sql('select value from kv where queue = ? and key = ?',
@@ -1076,6 +1352,224 @@ class SqliteStorage(BaseSqlStorage):
     def flush_counters(self):
         self.sql('delete from counter where queue=?', (self.name,), True)
 
+
+    # -- Timeline query entry points --------------------------------------
+
+    def flush_timeline(self):
+        """Remove all task timeline events and dispatch summaries."""
+        self.sql('delete from task_timeline_event where queue=?',
+                 (self.name,), commit=True)
+        self.sql('delete from task_track where queue=?',
+                 (self.name,), commit=True)
+
+    def flush_all(self):
+        super(SqliteStorage, self).flush_all()
+        self.flush_timeline()
+
+    def record_timeline_event(self, task_id, phase, ts=None, kind=None,
+                              priority=None, attempt=0, detail=None):
+        """Append a manual lifecycle event to a task's timeline ledger.
+
+        This is the public write entry point for domain code that observes
+        transitions outside of Huey's storage hooks (for example an external
+        recording-slice scheduler adjusting state).  Storage hooks record
+        the queue/schedule/dispatch/result transitions automatically.
+        """
+        ts = self._now() if ts is None else ts
+        with self.db(commit=True) as curs:
+            self._record_event(curs, task_id, phase, ts, kind=kind,
+                               priority=priority, attempt=attempt,
+                               detail=detail)
+        return True
+
+    def _timeline_event_rows(self, task_id, limit=None):
+        sql = ('select id, queue, task_id, phase, kind, ts, priority, '
+               'attempt, detail from task_timeline_event '
+               'where queue = ? and task_id = ? order by id')
+        params = [self.name, str(task_id)]
+        if limit is not None:
+            sql = ('select * from (%s order by id desc limit ?) '
+                   'as recent order by id' % sql)
+            params.append(int(limit))
+        with self.db() as curs:
+            curs.execute(sql, params)
+            columns = [column[0] for column in curs.description]
+            return [dict(zip(columns, row)) for row in curs.fetchall()]
+
+    def _task_track_row_dict(self, task_id):
+        with self.db() as curs:
+            curs.execute(
+                'select queue, task_id, original_enqueued_at, '
+                'original_dispatch_at, current_enqueued_at, '
+                'current_dispatch_at, original_priority, '
+                'current_priority, attempt, status, updated_at '
+                'from task_track where queue = ? and task_id = ?',
+                (self.name, str(task_id)))
+            row = curs.fetchone()
+            if row is None:
+                return None
+            columns = [column[0] for column in curs.description]
+            return dict(zip(columns, row))
+
+    def task_timeline(self, task_id, limit=None):
+        """Return the comparable timeline for ``task_id``.
+
+        The returned :class:`~huey.timeline.TaskTimeline` mapping contains
+        the ordered ``events``, the derived ``waits`` (ordinary queue,
+        schedule and post-run retry) and ``runs`` segments, plus the
+        comparable ``original_dispatch_time`` and ``current_dispatch_time``
+        epoch values and aggregate wait durations.  The ledger is persisted
+        in the SQLite file, so the same task id can be queried after a
+        consumer restart.
+        """
+        rows = self._timeline_event_rows(task_id, limit=limit)
+        track = self._task_track_row_dict(task_id)
+        return build_task_timeline(task_id, rows, track=track)
+
+    def get_task_timeline(self, task_id, limit=None):
+        return self.task_timeline(task_id, limit=limit)
+
+    def timeline_for_task(self, task_id, limit=None):
+        return self.task_timeline(task_id, limit=limit)
+
+    def timeline(self, task_id, limit=None):
+        return self.task_timeline(task_id, limit=limit)
+
+    def get_timeline(self, task_id, limit=None):
+        return self.task_timeline(task_id, limit=limit)
+
+    def query_timeline(self, task_id, limit=None):
+        return self.task_timeline(task_id, limit=limit)
+
+    def task_timeline_for(self, task_id, limit=None):
+        return self.task_timeline(task_id, limit=limit)
+
+    def task_history(self, task_id):
+        return self.task_timeline(task_id)
+
+    def get_task_history(self, task_id):
+        return self.task_timeline(task_id)
+
+    def wait_timeline(self, task_id):
+        return self.task_wait_segments(task_id)
+
+    def task_wait_timeline(self, task_id):
+        return self.task_wait_segments(task_id)
+
+    def get_wait_timeline(self, task_id):
+        return self.task_wait_segments(task_id)
+
+    def dispatch_timeline(self, task_id):
+        return self.dispatch_times(task_id)
+
+    def get_dispatch_times(self, task_id):
+        return self.dispatch_times(task_id)
+
+    def task_timeline_events(self, task_id, limit=None):
+        """Return the raw ordered ledger rows for ``task_id``."""
+        return self._timeline_event_rows(task_id, limit=limit)
+
+    def task_wait_segments(self, task_id):
+        """Return the derived wait segments for ``task_id``."""
+        return self.task_timeline(task_id)['waits']
+
+    def task_run_segments(self, task_id):
+        """Return the derived actual-run segments for ``task_id``."""
+        return self.task_timeline(task_id)['runs']
+
+    def dispatch_times(self, task_id):
+        """Return the comparable original/current dispatch times."""
+        report = self.task_timeline(task_id)
+        return {
+            'task_id': str(task_id),
+            'original_enqueue_time': report['original_enqueue_time'],
+            'original_dispatch_time': report['original_dispatch_time'],
+            'current_enqueue_time': report['current_enqueue_time'],
+            'current_dispatch_time': report['current_dispatch_time'],
+            'original_priority': report['original_priority'],
+            'current_priority': report['current_priority'],
+            'status': report['status'],
+        }
+
+    def task_track_summary(self, task_id):
+        """Return the per-task dispatch summary row, if tracked."""
+        return self._task_track_row_dict(task_id)
+
+    def task_track_items(self, limit=100):
+        """Return dispatch summaries for tracked tasks, newest update first."""
+        sql = ('select queue, task_id, original_enqueued_at, '
+               'original_dispatch_at, current_enqueued_at, '
+               'current_dispatch_at, original_priority, '
+               'current_priority, attempt, status, updated_at '
+               'from task_track where queue = ? '
+               'order by updated_at desc, task_id')
+        params = [self.name]
+        if limit is not None:
+            sql += ' limit ?'
+            params.append(int(limit))
+        with self.db() as curs:
+            curs.execute(sql, params)
+            columns = [column[0] for column in curs.description]
+            return [dict(zip(columns, row)) for row in curs.fetchall()]
+
+    def update_task_priority(self, task_id, priority):
+        """Raise or lower the priority of a task before it executes.
+
+        Updates the priority ordering column of the queued ``task`` row and,
+        for tasks still waiting in the schedule table, rewrites the
+        serialized Message so the new priority takes effect when the
+        scheduler recovers the task.  A ``priority_changed`` timeline event
+        is recorded.  Returns the number of storage rows updated.
+        """
+        task_id = str(task_id)
+        priority = float(priority if priority is not None else 0.0)
+        ts = self._now()
+        updated = 0
+        old_priority = None
+        with self.db(commit=True) as curs:
+            curs.execute('select id, data, priority from task where queue=?',
+                         (self.name,))
+            for row_id, data, column_priority in curs.fetchall():
+                message = self._decode_message(data)
+                if (message is not None
+                        and getattr(message, 'id', None) == task_id):
+                    old_priority = column_priority
+                    curs.execute('update task set priority=? where id=?',
+                                 (priority, row_id))
+                    updated += 1
+
+            curs.execute('select id, data from schedule where queue=?',
+                         (self.name,))
+            for schedule_id, data in curs.fetchall():
+                message = self._decode_message(data)
+                if (message is not None
+                        and getattr(message, 'id', None) == task_id):
+                    if old_priority is None:
+                        old_priority = getattr(message, 'priority', None)
+                    try:
+                        new_message = message._replace(priority=priority)
+                        blob = pickle.dumps(new_message,
+                                            pickle.HIGHEST_PROTOCOL)
+                        curs.execute(
+                            'update schedule set data=? where id=?',
+                            (self.to_blob(blob), schedule_id))
+                        updated += 1
+                    except Exception:
+                        pass
+
+            if updated and self.track_timeline:
+                self._record_event(
+                    curs, task_id, 'priority_changed', ts, priority=priority,
+                    detail={'old_priority': old_priority,
+                            'new_priority': priority,
+                            'rows_updated': updated})
+                self._upsert_track(curs, task_id, ts, priority=priority,
+                                   status='priority_updated')
+        return updated
+
+    set_task_priority = update_task_priority
+    change_task_priority = update_task_priority
+    update_priority = update_task_priority
 
 class CySqliteStorage(SqliteStorage):
     def __init__(self, name='huey', filename='huey.db', pragmas=None,

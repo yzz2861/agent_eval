@@ -1675,6 +1675,67 @@ Storage Options
     All storage methods are no-ops.
 
 
+SQLite task timeline and wait times
+-----------------------------------
+
+:py:class:`SqliteHuey` (and :py:class:`CySqliteHuey`) maintains a durable
+per-task timeline ledger in the same SQLite database.  It records the
+transitions that matter for operations -- enqueue, parking into the schedule
+for an ETA, schedule recovery, dispatch (the queue row deletion that hands a
+task to a worker), priority changes and result recording.  Because the ledger
+lives in the database file, the timeline can be reconstructed with the original
+task id after a consumer restart.
+
+Query the report with ``huey.task_timeline(task_id)`` (or
+``huey.storage.task_timeline(task_id)``).  The report exposes comparable
+epoch timestamps ``original_dispatch_time`` and ``current_dispatch_time``
+(plus ``original_enqueue_time`` / ``current_enqueue_time``), the ordered raw
+``events``, and derived ``waits`` and ``runs`` segments:
+
+.. code-block:: python
+
+    timeline = huey.task_timeline(task.id)
+
+    timeline['original_dispatch_time']  # first real dispatch (epoch seconds)
+    timeline['current_dispatch_time']   # latest dispatch, e.g. after a retry
+    timeline['wait_count']              # number of waiting segments
+    timeline['run_count']               # number of actual executions
+
+    for wait in timeline['waits']:
+        # wait['kind'] is one of:
+        #   'queue'    - ordinary priority-queue waiting before first run
+        #   'schedule' - waiting in the schedule table for an ETA
+        #   'retry'    - waiting again after the task had started running
+        print(wait['kind'], wait['duration'], wait['is_retry'])
+
+    for run in timeline['runs']:
+        print(run['attempt'], run['status'], run['duration'])
+
+A delayed task therefore produces two waiting segments -- ``schedule`` (time
+spent waiting for its ETA) followed by ``queue`` (time spent in the priority
+queue after schedule recovery) -- and one ``run`` segment.  When a task starts
+executing and is then retried, the subsequent wait is classified as
+``retry`` (``is_retry=True``) rather than ordinary ``queue`` time, so queueing
+metrics are not distorted by post-start retries.
+
+The other query entry points are ``huey.task_wait_segments(task_id)``,
+``huey.task_run_segments(task_id)``, ``huey.task_timeline_events(task_id)``,
+``huey.dispatch_times(task_id)`` and ``huey.task_track_items()``.  The
+``timeline``, ``get_timeline``, ``query_timeline`` and ``task_history``
+methods are aliases for ``task_timeline``.
+
+Priority can be raised or lowered before a task executes with
+``huey.update_task_priority(task_id, priority)`` (aliases
+``set_task_priority`` / ``change_task_priority``).  Queued rows are re-ordered
+by the new priority immediately; tasks still in the schedule table are
+rewritten so the new priority is used when the scheduler recovers them.  A
+``priority_changed`` event is appended to the timeline.
+
+The ledger is enabled by default; pass ``track_timeline=False`` to
+:py:class:`SqliteHuey` to disable it.  ``huey.flush()`` also clears the
+timeline tables.
+
+
 Tips and tricks
 ---------------
 

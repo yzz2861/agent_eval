@@ -1461,10 +1461,83 @@ class BlackHoleHuey(Huey):
 class MemoryHuey(Huey):
     storage_class = MemoryStorage
 
-class SqliteHuey(Huey):
+class _SqliteTimelineHueyMixin(object):
+    # Query entry points for the persistent task timeline / wait-time ledger
+    # maintained by SqliteStorage (and CySqliteStorage).
+
+    def task_timeline(self, task_id, limit=None):
+        return self.storage.task_timeline(task_id, limit=limit)
+
+    def get_task_timeline(self, task_id, limit=None):
+        return self.storage.get_task_timeline(task_id, limit=limit)
+
+    def timeline_for_task(self, task_id, limit=None):
+        return self.storage.timeline_for_task(task_id, limit=limit)
+
+    def timeline(self, task_id, limit=None):
+        return self.storage.timeline(task_id, limit=limit)
+
+    def get_timeline(self, task_id, limit=None):
+        return self.storage.get_timeline(task_id, limit=limit)
+
+    def query_timeline(self, task_id, limit=None):
+        return self.storage.query_timeline(task_id, limit=limit)
+
+    def task_history(self, task_id):
+        return self.storage.task_history(task_id)
+
+    def get_task_history(self, task_id):
+        return self.storage.get_task_history(task_id)
+
+    def task_timeline_for(self, task_id, limit=None):
+        return self.storage.task_timeline_for(task_id, limit=limit)
+
+    def wait_timeline(self, task_id):
+        return self.storage.wait_timeline(task_id)
+
+    def task_wait_timeline(self, task_id):
+        return self.storage.task_wait_timeline(task_id)
+
+    def get_wait_timeline(self, task_id):
+        return self.storage.get_wait_timeline(task_id)
+
+    def dispatch_timeline(self, task_id):
+        return self.storage.dispatch_timeline(task_id)
+
+    def task_timeline_events(self, task_id, limit=None):
+        return self.storage.task_timeline_events(task_id, limit=limit)
+
+    def task_wait_segments(self, task_id):
+        return self.storage.task_wait_segments(task_id)
+
+    def task_run_segments(self, task_id):
+        return self.storage.task_run_segments(task_id)
+
+    def dispatch_times(self, task_id):
+        return self.storage.dispatch_times(task_id)
+
+    def get_dispatch_times(self, task_id):
+        return self.storage.get_dispatch_times(task_id)
+
+    def task_track_summary(self, task_id):
+        return self.storage.task_track_summary(task_id)
+
+    def task_track_items(self, limit=100):
+        return self.storage.task_track_items(limit=limit)
+
+    def update_task_priority(self, task_id, priority):
+        return self.storage.update_task_priority(task_id, priority)
+
+    def set_task_priority(self, task_id, priority):
+        return self.storage.set_task_priority(task_id, priority)
+
+    def change_task_priority(self, task_id, priority):
+        return self.storage.change_task_priority(task_id, priority)
+
+class SqliteHuey(_SqliteTimelineHueyMixin, Huey):
     storage_class = SqliteStorage
 
-class CySqliteHuey(Huey):
+class CySqliteHuey(_SqliteTimelineHueyMixin, Huey):
     storage_class = CySqliteStorage
 
 class PostgresHuey(Huey):
