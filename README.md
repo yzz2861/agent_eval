@@ -33,6 +33,35 @@ See the [tutorial](https://python-json-patch.readthedocs.io/en/latest/tutorial.h
 for examples.
 Both sender and receiver must support the extension.
 
+Queryable application reports
+-----------------------------
+
+Pass an `ApplicationReport` to `JsonPatch.apply()` or use
+`apply_application_report()` when approval needs the value and provenance of
+selected nodes at every operation boundary:
+
+    import jsonpatch
+
+    doc = {'parts': {'engine': {'serial': 'SN-1'},
+                     'staging': [{'serial': 'SN-1'}]}}
+    patch = [
+        {'op': 'remove', 'path': '/parts/engine'},
+        {'op': 'move', 'from': '/parts/staging/0', 'path': '/parts/engine'},
+    ]
+    report = jsonpatch.apply_application_report(
+        doc, patch, watch=['/parts/engine/serial'])
+
+    report.query('/parts/engine/serial', stage=0).value  # 'SN-1'
+    report.query('/parts/engine/serial', stage=1).exists  # False
+    report.query('/parts/engine/serial', stage=2).provenance.source_path
+    # '/parts/staging/0/serial'
+
+Stage 0 is the input document; stage n + 1 follows operation n. The report
+records only deep copies of watched values at boundaries, so it does not keep
+full intermediate documents. It handles moves, replaced ancestors, and paths
+that did not exist earlier; `to_dict()` and `to_json()` provide the complete
+queryable history. Omitting `report` keeps the ordinary apply path unchanged.
+
 Type hints
 ----------
 jsonpatch ships type stubs (in the `jsonpatch-stubs` directory, as

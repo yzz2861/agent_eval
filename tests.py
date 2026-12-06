@@ -4100,6 +4100,236 @@ class PathNotFoundTests(unittest.TestCase):
             IdempotentJsonPatch([{'op': 'remove', 'path': ''}]).apply(doc)
 
 
+class ApplicationReportTests(unittest.TestCase):
+    def parts_document(self):
+        return {
+            'parts_library': {
+                'engine': {'part_id': 'P-001', 'serial': 'SN-001'},
+                'staging': [{'part_id': 'P-001', 'serial': 'SN-001'}],
+            }
+        }
+
+    def return_to_engine_patch(self):
+        return [
+            {'op': 'remove', 'path': '/parts_library/engine'},
+            {'op': 'move', 'from': '/parts_library/staging/0',
+             'path': '/parts_library/engine'},
+        ]
+
+    def test_three_queries_show_three_real_stages(self):
+        doc = self.parts_document()
+        path = '/parts_library/engine/serial'
+        report = jsonpatch.apply_application_report(
+            doc, self.return_to_engine_patch(), watch=[path])
+
+        initial, deleted, restored = [report.query(path, stage=stage)
+                                      for stage in range(3)]
+
+        self.assertEqual(initial.stage, 0)
+        self.assertTrue(initial.exists)
+        self.assertEqual(initial.value, 'SN-001')
+        self.assertEqual(initial.provenance.kind, 'initial')
+
+        self.assertEqual(deleted.stage, 1)
+        self.assertFalse(deleted.exists)
+        self.assertEqual(deleted.status, jsonpatch.REPORT_UNRESOLVED)
+        self.assertIsNone(deleted.value)
+        self.assertEqual(deleted.reason, 'ancestor_missing')
+        self.assertEqual(deleted.provenance.kind, 'removed')
+        self.assertEqual(deleted.provenance.operation_index, 0)
+        self.assertEqual(deleted.provenance.path, '/parts_library/engine')
+
+        self.assertEqual(restored.stage, 2)
+        self.assertTrue(restored.exists)
+        self.assertEqual(restored.value, 'SN-001')
+        self.assertEqual(restored.provenance.kind, 'moved')
+        self.assertEqual(restored.provenance.operation_index, 1)
+        self.assertEqual(restored.provenance.source_path,
+                         '/parts_library/staging/0/serial')
+
+        self.assertIs(report[path, 0], initial)
+        self.assertEqual(report.query(path, stage='initial').value, 'SN-001')
+        self.assertEqual(report.query(path, stage='final').stage, 2)
+
+        engine_history = report.history('/parts_library/engine')
+        self.assertEqual([item.status for item in engine_history], [
+            jsonpatch.REPORT_PRESENT, jsonpatch.REPORT_ABSENT,
+            jsonpatch.REPORT_PRESENT])
+        self.assertEqual([item.provenance.kind for item in engine_history],
+                         ['initial', 'removed', 'moved'])
+        self.assertEqual(report.document['parts_library']['engine']['serial'],
+                         'SN-001')
+        self.assertEqual(doc, self.parts_document())
+
+    def test_named_locations_and_source_provenance(self):
+        doc = self.parts_document()
+        report = jsonpatch.ApplicationReport(watch={
+            'serial': '/parts_library/engine/serial',
+            'staged_serial': '/parts_library/staging/0/serial',
+        })
+        patch = jsonpatch.JsonPatch(self.return_to_engine_patch())
+
+        result = patch.apply(doc, report=report)
+
+        self.assertIs(result, report.document)
+        self.assertEqual(report.query(label='serial', stage=0).value, 'SN-001')
+        self.assertEqual(
+            report.query(label='serial', stage=2).provenance.source_path,
+            '/parts_library/staging/0/serial')
+
+        staged_after_move = report.query(label='staged_serial', stage=2)
+        self.assertFalse(staged_after_move.exists)
+        self.assertEqual(staged_after_move.provenance.kind, 'moved_from')
+        self.assertEqual(staged_after_move.provenance.source_path,
+                         '/parts_library/staging/0')
+        self.assertEqual(report.query('/parts_library/engine', stage=2).value,
+                         {'part_id': 'P-001', 'serial': 'SN-001'})
+
+    def test_ancestor_replacement_attributes_new_value(self):
+        report = jsonpatch.apply_application_report(
+            {'a': {'b': {'c': 1}}},
+            [{'op': 'replace', 'path': '/a',
+              'value': {'b': {'c': 2}}}],
+            watch=['/a/b/c'])
+
+        before, after = report.history('/a/b/c')
+        self.assertEqual(before.value, 1)
+        self.assertEqual(after.value, 2)
+        self.assertEqual(after.provenance.kind, 'replaced')
+        self.assertEqual(after.provenance.operation_index, 0)
+        self.assertEqual(after.provenance.detail['patch_value'], 2)
+
+    def test_previously_nonexistent_location_has_real_absence_stage(self):
+        report = jsonpatch.apply_application_report(
+            {},
+            [{'op': 'add', 'path': '/missing', 'value': {'node': 7}}],
+            watch=['/missing/node', '/absent'])
+
+        missing_before = report.query('/missing/node', stage=0)
+        self.assertFalse(missing_before.exists)
+        self.assertEqual(missing_before.status, jsonpatch.REPORT_UNRESOLVED)
+        self.assertEqual(missing_before.reason, 'ancestor_missing')
+
+        missing_after = report.query('/missing/node', stage=1)
+        self.assertEqual(missing_after.value, 7)
+        self.assertEqual(missing_after.provenance.kind, 'added')
+        self.assertEqual(missing_after.provenance.detail['patch_value'], 7)
+
+        absent = report.query('/absent', stage=1)
+        self.assertFalse(absent.exists)
+        self.assertEqual(absent.status, jsonpatch.REPORT_ABSENT)
+        self.assertEqual(absent.reason, 'missing_member')
+
+    def test_move_reports_source_and_destination(self):
+        doc = {'items': [{'id': 'x', 'value': 1}], 'archive': []}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'move', 'from': '/items/0', 'path': '/archive/0'},
+        ])
+        report = patch.apply_report(
+            doc, watch=['/items/0/value', '/archive/0/value'])
+
+        source = report.query('/items/0/value', stage=1)
+        destination = report.query('/archive/0/value', stage=1)
+
+        self.assertFalse(source.exists)
+        self.assertEqual(source.provenance.kind, 'moved_from')
+        self.assertEqual(source.provenance.source_path, '/items/0')
+        self.assertTrue(destination.exists)
+        self.assertEqual(destination.value, 1)
+        self.assertEqual(destination.provenance.kind, 'moved')
+        self.assertEqual(destination.provenance.source_path,
+                         '/items/0/value')
+        self.assertEqual(report.document,
+                         {'items': [], 'archive': [{'id': 'x', 'value': 1}]})
+        self.assertEqual(doc, {'items': [{'id': 'x', 'value': 1}],
+                               'archive': []})
+
+    def test_observed_values_are_detached_and_report_is_jsonable(self):
+        path = '/parts_library/engine/serial'
+        report = jsonpatch.apply_application_report(
+            self.parts_document(), self.return_to_engine_patch(), watch=[path])
+
+        report.document['parts_library']['engine']['serial'] = 'changed'
+        self.assertEqual(report.query(path, stage=0).value, 'SN-001')
+        self.assertEqual(report.query(path, stage=2).value, 'SN-001')
+
+        data = report.to_dict()
+        encoded = json.loads(report.to_json())
+        self.assertTrue(encoded['complete'])
+        self.assertEqual(set(data['stages'][0]),
+                         {'stage', 'operation_index', 'operation',
+                          'observations'})
+        self.assertNotIn('document', data['stages'][0])
+        self.assertIn(path, {node['path'] for node in data['nodes']})
+
+    def test_plain_apply_and_module_entry_remain_compatible(self):
+        doc = {'a': 1}
+        operations = [{'op': 'add', 'path': '/b', 'value': 2}]
+
+        self.assertEqual(jsonpatch.apply_patch(doc, operations),
+                         {'a': 1, 'b': 2})
+        self.assertEqual(doc, {'a': 1})
+
+        patch = jsonpatch.JsonPatch(operations)
+        self.assertEqual(patch.apply(doc), {'a': 1, 'b': 2})
+
+        report = jsonpatch.ApplicationReport(watch=['/b'])
+        result = patch.apply(doc, report=report)
+        self.assertEqual(result, {'a': 1, 'b': 2})
+        self.assertEqual(report.query('/b', stage=1).value, 2)
+        self.assertEqual(report.query('/b', stage=1).provenance.kind, 'added')
+
+        module_report = jsonpatch.ApplicationReport(watch=['/b'])
+        module_result = jsonpatch.apply_patch(
+            {'a': 1}, operations, report=module_report)
+        self.assertEqual(module_result, {'a': 1, 'b': 2})
+        self.assertEqual(module_report.query('/b', stage=1).value, 2)
+
+    def test_failed_application_records_available_stage_and_error(self):
+        doc = {'a': 1}
+        report = jsonpatch.ApplicationReport(watch=['/a'])
+        patch = jsonpatch.JsonPatch([
+            {'op': 'add', 'path': '/b', 'value': 2},
+            {'op': 'remove', 'path': '/missing'},
+        ])
+
+        with self.assertRaises(jsonpatch.JsonPatchPathNotFound):
+            patch.apply(doc, report=report)
+
+        self.assertEqual(doc, {'a': 1})
+        self.assertEqual(report.query('/a', stage=1).value, 1)
+        self.assertEqual(len(report.errors), 1)
+        self.assertEqual(report.errors[0]['operation_index'], 1)
+        self.assertEqual(report.errors[0]['error_type'],
+                         'JsonPatchPathNotFound')
+
+    def test_atomic_report_failure_restores_document(self):
+        doc = {'a': 1}
+        report = jsonpatch.ApplicationReport(watch=['/a'])
+        patch = jsonpatch.JsonPatch([
+            {'op': 'add', 'path': '/b', 'value': 2},
+            {'op': 'remove', 'path': '/missing'},
+        ])
+
+        with self.assertRaises(jsonpatch.JsonPatchPathNotFound):
+            patch.apply(doc, in_place=True, atomic=True, report=report)
+
+        self.assertEqual(doc, {'a': 1})
+        self.assertEqual(report.query('/a', stage=1).value, 1)
+        self.assertEqual(len(report.errors), 1)
+
+    def test_apply_report_method_returns_report_with_document(self):
+        patch = jsonpatch.JsonPatch([
+            {'op': 'add', 'path': '/y', 'value': 2},
+        ])
+        report = patch.apply_report({'x': 1}, watch=['/x', '/y'])
+
+        self.assertIsInstance(report, jsonpatch.ApplicationReport)
+        self.assertEqual(report.document, {'x': 1, 'y': 2})
+        self.assertEqual(report.query('/x', stage=0).value, 1)
+        self.assertEqual(report.query('/y', stage=1).value, 2)
+
+
 class DocumentationTests(ScriptRunner, unittest.TestCase):
     """ The code examples in the documentation run and give the shown output """
 

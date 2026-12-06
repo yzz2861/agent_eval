@@ -39,6 +39,131 @@ class JsonPatchConflict(JsonPatchException): ...
 class JsonPatchPathNotFound(JsonPatchConflict): ...
 class JsonPatchTestFailed(JsonPatchException, AssertionError): ...
 
+REPORT_PRESENT: str
+REPORT_ABSENT: str
+REPORT_UNRESOLVED: str
+
+class ReportProvenance:
+    kind: str
+    operation_index: int | None
+    op: str | None
+    path: str | None
+    source_path: str | None
+    detail: dict[str, Any]
+    def __init__(
+        self,
+        kind: str,
+        *,
+        operation_index: int | None = ...,
+        op: str | None = ...,
+        path: str | None = ...,
+        source_path: str | None = ...,
+        detail: Mapping[str, Any] | None = ...,
+    ) -> None: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class NodeObservation:
+    stage: int
+    operation_index: int | None
+    path: str
+    label: str | None
+    node_id: str
+    location: str
+    exists: bool
+    status: str
+    value: Any
+    reason: str | None
+    provenance: ReportProvenance | None
+    def __init__(
+        self,
+        *,
+        stage: int,
+        operation_index: int | None,
+        path: str,
+        label: str | None,
+        node_id: str,
+        location: str,
+        exists: bool,
+        status: str,
+        value: Any,
+        reason: str | None,
+        provenance: ReportProvenance | None,
+    ) -> None: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class ReportStage:
+    number: int
+    operation_index: int | None
+    operation: dict[str, Any] | None
+    observations: tuple[NodeObservation, ...]
+    def __init__(
+        self,
+        number: int,
+        operation_index: int | None,
+        operation: dict[str, Any] | None,
+        observations: Iterable[NodeObservation],
+    ) -> None: ...
+    @property
+    def stage(self) -> int: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class NodeHistory:
+    path: str
+    label: str | None
+    observations: list[NodeObservation]
+    def __init__(self, path: str, label: str | None = ...) -> None: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+_ReportWatch = (
+    str
+    | JsonPointer
+    | tuple[str, str]
+    | Mapping[str, Any]
+    | Iterable[Any]
+)
+
+class ApplicationReport:
+    pointer_cls: type[JsonPointer]
+    name: str | None
+    record_operation_locations: bool
+    stages: list[ReportStage]
+    errors: list[dict[str, Any]]
+    def __init__(
+        self,
+        watch: _ReportWatch | Mapping[str, str] | None = ...,
+        *,
+        pointer_cls: type[JsonPointer] = ...,
+        name: str | None = ...,
+        record_operation_locations: bool = ...,
+    ) -> None: ...
+    def watch(self, path: Any, label: str | None = ...) -> NodeHistory: ...
+    def add_watch(self, path: Any, label: str | None = ...) -> NodeHistory: ...
+    @property
+    def nodes(self) -> tuple[NodeHistory, ...]: ...
+    @property
+    def document(self) -> Any: ...
+    def history(
+        self, path: Any, *, label: str | None = ...
+    ) -> tuple[NodeObservation, ...]: ...
+    def query(
+        self,
+        path: Any = ...,
+        stage: int | str | None = ...,
+        *,
+        label: str | None = ...,
+    ) -> NodeObservation: ...
+    def get(
+        self,
+        path: Any = ...,
+        stage: int | str | None = ...,
+        *,
+        label: str | None = ...,
+    ) -> NodeObservation: ...
+    def stage_at(self, stage: int | str) -> ReportStage: ...
+    def to_dict(self) -> dict[str, Any]: ...
+    def to_json(self, indent: int | None = ...) -> str: ...
+    def __getitem__(self, key: str | tuple[Any, int | str]) -> NodeObservation: ...
+
 def multidict(ordered_pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]: ...
 def apply_patch(
     doc: Any,
@@ -46,7 +171,19 @@ def apply_patch(
     in_place: bool = False,
     pointer_cls: type[JsonPointer] = ...,
     atomic: bool = False,
+    report: ApplicationReport | Mapping[str, Any] | Iterable[Any] | bool | None = ...,
 ) -> Any: ...
+def apply_application_report(
+    doc: Any,
+    patch: str | bytes | Iterable[_Operation],
+    watch: _ReportWatch | Mapping[str, str] | None = ...,
+    *,
+    report: ApplicationReport | None = ...,
+    in_place: bool = False,
+    pointer_cls: type[JsonPointer] = ...,
+    atomic: bool = False,
+    record_operation_locations: bool = True,
+) -> ApplicationReport: ...
 def make_patch(
     src: Any,
     dst: Any,
@@ -121,7 +258,24 @@ class JsonPatch:
         generate_test_ops: bool = False,
     ) -> Self: ...
     def to_string(self, dumps: Callable[[Any], str] | None = None) -> str: ...
-    def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
+    def apply(
+        self,
+        obj: Any,
+        in_place: bool = False,
+        atomic: bool = False,
+        report: ApplicationReport | Mapping[str, Any] | Iterable[Any] | bool | None = ...,
+    ) -> Any: ...
+
+    def apply_report(
+        self,
+        obj: Any,
+        watch: _ReportWatch | Mapping[str, str] | None = ...,
+        *,
+        in_place: bool = False,
+        atomic: bool = False,
+        report: ApplicationReport | None = ...,
+        **report_kwargs: Any,
+    ) -> ApplicationReport: ...
 
 class JsonPatchWithAppend(JsonPatch): ...
 

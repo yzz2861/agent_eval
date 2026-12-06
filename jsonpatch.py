@@ -37,6 +37,7 @@ import collections
 import copy
 import functools
 import json
+import re
 from collections.abc import (Mapping, MutableMapping, MutableSequence,
                              Sequence)
 from difflib import SequenceMatcher
@@ -136,7 +137,7 @@ _jsonloads = functools.partial(json.loads, object_pairs_hook=multidict)
 
 
 def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
-                atomic=False):
+                atomic=False, report=None):
     """Apply patch operations to the specified JSON document.
 
     :param doc: JSON document, including arrays and scalar values.
@@ -157,6 +158,9 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
                    either fully patched or left unchanged. See
                    :meth:`JsonPatch.apply`.
     :type atomic: bool
+
+    :param report: Optional ApplicationReport populated at operation boundaries.
+    :type report: ApplicationReport, mapping, list, or None
 
     :return: Resulting document, which may have a different type from ``doc``.
     :rtype: object
@@ -179,7 +183,7 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
         patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
     else:
         patch = JsonPatch(patch, pointer_cls=pointer_cls)
-    return patch.apply(doc, in_place, atomic=atomic)
+    return patch.apply(doc, in_place, atomic=atomic, report=report)
 
 
 def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
@@ -296,6 +300,548 @@ def path_join(parts, pointer_cls=JsonPointer):
 
     return from_parts(parts).path
 
+
+_REPORT_MISSING = object()
+
+_REPORT_INITIAL = 'initial'
+
+REPORT_PRESENT = 'present'
+REPORT_ABSENT = 'absent'
+REPORT_UNRESOLVED = 'unresolved'
+
+
+class ReportProvenance:
+    """The source and operation that produced one reported observation."""
+
+    __slots__ = ('kind', 'operation_index', 'op', 'path',
+                 'source_path', 'detail')
+
+    def __init__(self, kind, *, operation_index=None, op=None, path=None,
+                 source_path=None, detail=None):
+        self.kind = kind
+        self.operation_index = operation_index
+        self.op = op
+        self.path = path
+        self.source_path = source_path
+        self.detail = dict(detail or {})
+
+    def to_dict(self):
+        return {
+            'kind': self.kind,
+            'operation_index': self.operation_index,
+            'op': self.op,
+            'path': self.path,
+            'source_path': self.source_path,
+            'detail': copy.deepcopy(self.detail),
+        }
+
+    def __repr__(self):
+        return ('ReportProvenance(kind={0.kind!r}, operation_index={0.operation_index!r}, '
+                'path={0.path!r}, source_path={0.source_path!r})').format(self)
+
+
+class NodeObservation:
+    """One value, presence state, and provenance at one application stage."""
+
+    __slots__ = ('stage', 'operation_index', 'path', 'label', 'node_id',
+                 'location', 'exists', 'status', 'value', 'reason',
+                 'provenance')
+
+    def __init__(self, *, stage, operation_index, path, label, node_id,
+                 location, exists, status, value, reason, provenance):
+        self.stage = stage
+        self.operation_index = operation_index
+        self.path = path
+        self.label = label
+        self.node_id = node_id
+        self.location = location
+        self.exists = exists
+        self.status = status
+        self.value = value
+        self.reason = reason
+        self.provenance = provenance
+
+    def to_dict(self):
+        return {
+            'stage': self.stage,
+            'operation_index': self.operation_index,
+            'path': self.path,
+            'label': self.label,
+            'node_id': self.node_id,
+            'location': self.location,
+            'exists': self.exists,
+            'status': self.status,
+            'value': copy.deepcopy(self.value) if self.exists else None,
+            'reason': self.reason,
+            'provenance': self.provenance.to_dict() if self.provenance else None,
+        }
+
+    def __repr__(self):
+        return ('NodeObservation(stage={0.stage!r}, path={0.path!r}, '
+                'status={0.status!r})').format(self)
+
+
+class ReportStage:
+    """All requested observations immediately after one operation boundary."""
+
+    __slots__ = ('number', 'operation_index', 'operation', 'observations')
+
+    def __init__(self, number, operation_index, operation, observations):
+        self.number = number
+        self.operation_index = operation_index
+        self.operation = operation
+        self.observations = tuple(observations)
+
+    @property
+    def stage(self):
+        return self.number
+
+    def to_dict(self):
+        return {
+            'stage': self.number,
+            'operation_index': self.operation_index,
+            'operation': copy.deepcopy(self.operation),
+            'observations': [observation.to_dict() for observation in self.observations],
+        }
+
+
+class NodeHistory:
+    """The ordered observations of one explicitly requested location."""
+
+    __slots__ = ('path', 'label', 'observations')
+
+    def __init__(self, path, label=None):
+        self.path = path
+        self.label = label
+        self.observations = []
+
+    def to_dict(self):
+        return {
+            'path': self.path,
+            'label': self.label,
+            'observations': [observation.to_dict() for observation in self.observations],
+        }
+
+
+def _report_parts(path, pointer_cls):
+    return tuple(pointer_cls(path).parts)
+
+
+def _parts_prefix(prefix, parts):
+    return len(prefix) <= len(parts) and prefix == parts[:len(prefix)]
+
+
+def _value_at_report_parts(value, parts):
+    current = value
+    for part in parts:
+        if isinstance(current, Mapping):
+            if part not in current:
+                return _REPORT_MISSING
+            current = current[part]
+        elif isinstance(current, Sequence) and not isinstance(current, (str, bytes, bytearray)):
+            if not re.fullmatch(r'0|[1-9][0-9]*', str(part)):
+                return _REPORT_MISSING
+            index = int(part)
+            if index < 0 or index >= len(current):
+                return _REPORT_MISSING
+            current = current[index]
+        else:
+            return _REPORT_MISSING
+    return current
+
+
+class ApplicationReport:
+    """Queryable, stage-by-stage report for selected JSON Pointer locations.
+
+    The report records only deep copies of the requested node values at
+    operation boundaries. It never stores a copy of the complete document at
+    every intermediate stage.
+    """
+
+    def __init__(self, watch=None, *, pointer_cls=JsonPointer, name=None,
+                 record_operation_locations=True):
+        self.pointer_cls = pointer_cls
+        self.name = name
+        self.record_operation_locations = record_operation_locations
+        self._histories = {}
+        self._labels = {}
+        self.stages = []
+        self.errors = []
+        self._operations = []
+        self._result = None
+        self._completed = False
+
+        if watch is not None:
+            for label, path in self._watch_specs(watch):
+                self.watch(path, label=label)
+
+    @staticmethod
+    def _watch_specs(watch):
+        if isinstance(watch, Mapping):
+            return list(watch.items())
+        if isinstance(watch, (str, bytes)):
+            return [(None, watch)]
+
+        specs = []
+        for item in watch:
+            if isinstance(item, Mapping):
+                path = item.get('path')
+                if path is None:
+                    raise InvalidJsonPatch('A watched location must contain a "path" member')
+                specs.append((item.get('label') or item.get('name'), path))
+            elif (isinstance(item, (tuple, list)) and len(item) == 2 and
+                  isinstance(item[0], str) and
+                  isinstance(item[1], (str, bytes, JsonPointer))):
+                specs.append((item[0], item[1]))
+            else:
+                specs.append((None, item))
+        return specs
+
+    def _pointer(self, path):
+        if isinstance(path, self.pointer_cls):
+            pointer = path
+        elif isinstance(path, JsonPointer):
+            pointer = self.pointer_cls(path.path)
+        elif isinstance(path, (str, bytes)):
+            if isinstance(path, bytes):
+                path = path.decode('utf-8')
+            pointer = self.pointer_cls(path)
+        else:
+            canonical = path_join(tuple(path), self.pointer_cls)
+            pointer = self.pointer_cls(canonical)
+        return path_join(pointer.parts, self.pointer_cls), pointer
+
+    def watch(self, path, label=None):
+        """Add an explicit location to observe at every application stage."""
+        canonical, _ = self._pointer(path)
+        history = self._histories.get(canonical)
+        if history is None:
+            history = NodeHistory(canonical, label)
+            self._histories[canonical] = history
+        elif label is not None:
+            history.label = label
+        if label is not None:
+            self._labels[label] = canonical
+        return history
+
+    add_watch = watch
+
+    def _watch_automatic(self, path, label):
+        canonical, _ = self._pointer(path)
+        if canonical not in self._histories:
+            self._histories[canonical] = NodeHistory(canonical, label)
+            self._labels[label] = canonical
+        return self._histories[canonical]
+
+    @property
+    def nodes(self):
+        return tuple(self._histories.values())
+
+    @property
+    def document(self):
+        """The final document produced by the reported application."""
+        return self._result
+
+    def _start(self, operations, document):
+        self._operations = [
+            _plain_operation(getattr(operation, 'operation', operation),
+                            self.pointer_cls)
+            for operation in operations
+        ]
+        for history in self._histories.values():
+            history.observations = []
+        self.stages = []
+        self.errors = []
+        self._result = None
+        self._completed = False
+
+        if self.record_operation_locations:
+            for index, operation in enumerate(self._operations):
+                for member in ('path', 'from'):
+                    location = operation.get(member)
+                    if location is not None:
+                        self._watch_automatic(
+                            location, 'operation-{0}-{1}'.format(index, member))
+
+        self._record_stage(document, stage=0, operation_index=None, operation=None)
+
+    @staticmethod
+    def _resolve_pointer(parts, document):
+        current = document
+        last_depth = len(parts) - 1
+        for depth, part in enumerate(parts):
+            try:
+                if isinstance(current, Mapping):
+                    if part not in current:
+                        reason = ('missing_member' if depth == last_depth
+                                  else 'ancestor_missing')
+                        return False, None, reason
+                    current = current[part]
+                elif isinstance(current, Sequence) and not isinstance(
+                        current, (str, bytes, bytearray)):
+                    if part == '-':
+                        return False, None, 'end_of_list'
+                    if not re.fullmatch(r'0|[1-9][0-9]*', str(part)):
+                        return False, None, 'invalid_array_index'
+                    index = int(part)
+                    if index >= len(current):
+                        reason = ('missing_index' if depth == last_depth
+                                  else 'ancestor_missing')
+                        return False, None, reason
+                    current = current[index]
+                elif hasattr(current, '__getitem__'):
+                    current = current[part]
+                else:
+                    return False, None, 'ancestor_not_container'
+            except (KeyError, IndexError, TypeError, JsonPointerException):
+                return False, None, ('missing_member' if depth == last_depth
+                                     else 'ancestor_missing')
+        return True, current, None
+
+    def _provenance(self, history_path, query_parts, exists, reason,
+                    previous, stage, operation_index, operation):
+        if stage == 0 or operation_index is None or not operation:
+            return ReportProvenance(_REPORT_INITIAL, path=history_path)
+
+        op_name = operation.get('op')
+        if op_name == 'test' and previous is not None and previous.provenance:
+            return previous.provenance
+
+        target_path = operation.get('path')
+        target_parts = _report_parts(target_path, self.pointer_cls) if target_path else ()
+        source_path = operation.get('from')
+        source_parts = _report_parts(source_path, self.pointer_cls) if source_path else None
+
+        if op_name == 'remove' and _parts_prefix(target_parts, query_parts):
+            return ReportProvenance('removed', operation_index=operation_index,
+                                    op=op_name, path=target_path)
+
+        if op_name in ('add', 'replace') and _parts_prefix(target_parts, query_parts):
+            relative = query_parts[len(target_parts):]
+            patch_value = _value_at_report_parts(operation.get('value'), relative)
+            detail = {'value_source': 'patch'}
+            if patch_value is not _REPORT_MISSING:
+                detail['patch_value'] = copy.deepcopy(patch_value)
+            return ReportProvenance('added' if op_name == 'add' else 'replaced',
+                                    operation_index=operation_index, op=op_name,
+                                    path=target_path, detail=detail)
+
+        if op_name == 'move':
+            if _parts_prefix(target_parts, query_parts):
+                relative = query_parts[len(target_parts):]
+                source_query = (source_parts + relative) if source_parts is not None else None
+                resolved_source = (path_join(source_query, self.pointer_cls)
+                                   if source_query is not None else source_path)
+                return ReportProvenance('moved', operation_index=operation_index,
+                                        op=op_name, path=target_path,
+                                        source_path=resolved_source)
+            if source_parts is not None and _parts_prefix(source_parts, query_parts):
+                return ReportProvenance('moved_from', operation_index=operation_index,
+                                        op=op_name, path=target_path,
+                                        source_path=source_path)
+
+        if op_name == 'copy':
+            if _parts_prefix(target_parts, query_parts):
+                relative = query_parts[len(target_parts):]
+                source_query = (source_parts + relative) if source_parts is not None else None
+                resolved_source = (path_join(source_query, self.pointer_cls)
+                                   if source_query is not None else source_path)
+                return ReportProvenance('copied', operation_index=operation_index,
+                                        op=op_name, path=target_path,
+                                        source_path=resolved_source)
+            if (source_parts is not None and _parts_prefix(source_parts, query_parts) and
+                    previous is not None and previous.provenance):
+                return previous.provenance
+
+        if op_name == 'append' and query_parts == target_parts:
+            return ReportProvenance('appended', operation_index=operation_index,
+                                    op=op_name, path=target_path)
+
+        if previous is not None and previous.provenance:
+            return previous.provenance
+        return ReportProvenance(_REPORT_INITIAL, path=history_path)
+
+    def _record_stage(self, document, *, stage, operation_index, operation):
+        operation_dict = None
+        if operation_index is not None and operation_index < len(self._operations):
+            operation_dict = self._operations[operation_index]
+
+        stage_observations = []
+        for history in self._histories.values():
+            query_parts = _report_parts(history.path, self.pointer_cls)
+            exists, value, reason = self._resolve_pointer(query_parts, document)
+            previous = history.observations[-1] if history.observations else None
+            provenance = self._provenance(
+                history.path, query_parts, exists, reason, previous,
+                stage, operation_index, operation_dict)
+            if exists:
+                status = REPORT_PRESENT
+            elif reason in ('missing_member', 'missing_index', 'end_of_list'):
+                status = REPORT_ABSENT
+            else:
+                status = REPORT_UNRESOLVED
+
+            observation = NodeObservation(
+                stage=stage,
+                operation_index=operation_index,
+                path=history.path,
+                label=history.label,
+                node_id=history.path,
+                location=history.path,
+                exists=exists,
+                status=status,
+                value=copy.deepcopy(value) if exists else None,
+                reason=reason,
+                provenance=provenance,
+            )
+            history.observations.append(observation)
+            stage_observations.append(observation)
+
+        stage_record = ReportStage(stage, operation_index, operation_dict,
+                                  stage_observations)
+        self.stages.append(stage_record)
+        return stage_record
+
+    def _record_error(self, operation_index, operation, error):
+        operation_dict = None
+        if operation_index is not None and operation_index < len(self._operations):
+            operation_dict = self._operations[operation_index]
+        self.errors.append({
+            'stage': operation_index + 1 if operation_index is not None else None,
+            'operation_index': operation_index,
+            'operation': copy.deepcopy(operation_dict),
+            'error_type': type(error).__name__,
+            'message': str(error),
+        })
+
+    def _finish(self, result):
+        self._result = result
+        self._completed = True
+
+    @staticmethod
+    def _stage_index(stage, count):
+        if isinstance(stage, str):
+            token = stage.strip().lower()
+            if token in ('initial', 'before', 'start'):
+                return 0
+            if token in ('final', 'latest', 'last', 'after'):
+                return count - 1
+            try:
+                stage = int(token)
+            except ValueError as exc:
+                raise ValueError('unknown report stage {0!r}'.format(stage)) from exc
+        if isinstance(stage, bool):
+            raise TypeError('stage must be an integer or stage name')
+        stage = int(stage)
+        if stage < 0:
+            stage += count
+        if not 0 <= stage < count:
+            raise IndexError('report stage {0} is outside 0..{1}'.format(stage, count - 1))
+        return stage
+
+    def history(self, path, *, label=None):
+        """Return all observations for an explicit location in stage order."""
+        if path is None and label is not None:
+            path = self._labels.get(label)
+        canonical, _ = self._pointer(path)
+        history = self._histories.get(canonical)
+        if history is None:
+            raise KeyError('no report history for {0!r}'.format(canonical))
+        return tuple(history.observations)
+
+    def query(self, path=None, stage=None, *, label=None):
+        """Return one observation for ``path`` at ``stage``.
+
+        Stage ``0`` is the input document; stage ``n + 1`` follows operation
+        ``n``. With ``stage=None`` the latest observation is returned.
+        """
+        if path is None:
+            if label is None:
+                raise TypeError('query() requires a path or label')
+            path = self._labels.get(label)
+            if path is None:
+                raise KeyError('unknown watched label {0!r}'.format(label))
+
+        canonical, _ = self._pointer(path)
+        history = self._histories.get(canonical)
+        if history is None:
+            raise KeyError('no recorded observation for {0!r}; add it to watch'.format(canonical))
+        if stage is None:
+            return history.observations[-1]
+        index = self._stage_index(stage, len(history.observations))
+        return history.observations[index]
+
+    get = query
+
+    def stage_at(self, stage):
+        """Return the complete stage record for a stage number or name."""
+        index = self._stage_index(stage, len(self.stages))
+        return self.stages[index]
+
+    def to_dict(self):
+        return {
+            'name': self.name,
+            'pointer_cls': self.pointer_cls.__name__,
+            'complete': self._completed,
+            'stages': [stage.to_dict() for stage in self.stages],
+            'nodes': [history.to_dict() for history in self._histories.values()],
+            'errors': copy.deepcopy(self.errors),
+        }
+
+    def to_json(self, indent=None):
+        return json.dumps(self.to_dict(), ensure_ascii=False, indent=indent)
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            if len(key) != 2:
+                raise KeyError('report key must be (path, stage)')
+            return self.query(key[0], key[1])
+        return self.query(key)
+
+    def __repr__(self):
+        return ('ApplicationReport(watch={0}, stages={1})'
+                .format(len(self._histories), len(self.stages)))
+
+
+def _coerce_application_report(report, pointer_cls):
+    if report is None:
+        return None
+    if isinstance(report, ApplicationReport):
+        return report
+    if isinstance(report, Mapping):
+        return ApplicationReport(pointer_cls=pointer_cls, **report)
+    if isinstance(report, (list, tuple)):
+        return ApplicationReport(watch=report, pointer_cls=pointer_cls)
+    if report is True:
+        return ApplicationReport(pointer_cls=pointer_cls)
+    raise TypeError('report must be an ApplicationReport, mapping, watch list, or None')
+
+
+def apply_application_report(doc, patch, watch=None, *, report=None,
+                             in_place=False, pointer_cls=JsonPointer,
+                             atomic=False, record_operation_locations=True):
+    """Apply a patch and return its :class:`ApplicationReport`.
+
+    The returned report also exposes the resulting document as
+    :attr:`ApplicationReport.document`. The ordinary :func:`apply_patch`
+    entry point remains unchanged when no report is supplied.
+    """
+    if report is None:
+        report = ApplicationReport(
+            watch=watch, pointer_cls=pointer_cls,
+            record_operation_locations=record_operation_locations)
+    elif watch is not None:
+        for label, path in ApplicationReport._watch_specs(watch):
+            report.watch(path, label=label)
+
+    if isinstance(patch, (str, bytes)):
+        patch = JsonPatch.from_string(patch, pointer_cls=pointer_cls)
+    elif not isinstance(patch, JsonPatch):
+        patch = JsonPatch(patch, pointer_cls=pointer_cls)
+
+    result = patch.apply(doc, in_place=in_place, atomic=atomic, report=report)
+    report._finish(result)
+    return report
 
 class _NullJournal:
     """Performs the changes of patch operations without recording them."""
@@ -1097,7 +1643,7 @@ class JsonPatch:
     def _ops(self):
         return tuple(map(self._get_operation, self.patch))
 
-    def apply(self, obj, in_place=False, atomic=False):
+    def apply(self, obj, in_place=False, atomic=False, report=None):
         """Applies the patch to a given object.
 
         :param obj: JSON document, including arrays and scalar values.
@@ -1127,15 +1673,31 @@ class JsonPatch:
                  value rather than modifying the original container.
         """
 
+        report = _coerce_application_report(report, self.pointer_cls)
+
         if not in_place:
             obj = copy.deepcopy(obj)
             atomic = False
 
         ops = self._ops
 
+        if report is not None:
+            report._start(ops, obj)
+
         if not atomic:
-            for operation in ops:
-                obj = operation.apply(obj)
+            for index, operation in enumerate(ops):
+                try:
+                    obj = operation.apply(obj)
+                except BaseException as exc:
+                    if report is not None:
+                        report._record_error(index, operation, exc)
+                    raise
+                if report is not None:
+                    report._record_stage(obj, stage=index + 1,
+                                         operation_index=index,
+                                         operation=operation)
+            if report is not None:
+                report._finish(obj)
             return obj
 
         if not all(map(_supports_journal, ops)):
@@ -1144,22 +1706,56 @@ class JsonPatch:
             saved = copy.deepcopy(obj)
             original = obj
             try:
-                for operation in ops:
+                for index, operation in enumerate(ops):
                     obj = operation.apply(obj)
-            except BaseException:
+                    if report is not None:
+                        report._record_stage(obj, stage=index + 1,
+                                             operation_index=index,
+                                             operation=operation)
+            except BaseException as exc:
+                if report is not None:
+                    report._record_error(index, operation, exc)
                 _restore(original, saved)
                 raise
+            if report is not None:
+                report._finish(obj)
             return obj
 
         journal = _Journal()
         try:
-            for operation in ops:
+            for index, operation in enumerate(ops):
                 obj = operation._apply(obj, journal)
-        except BaseException:
+                if report is not None:
+                    report._record_stage(obj, stage=index + 1,
+                                         operation_index=index,
+                                         operation=operation)
+        except BaseException as exc:
+            if report is not None:
+                report._record_error(index, operation, exc)
             journal.rollback()
             raise
 
+        if report is not None:
+            report._finish(obj)
         return obj
+
+    def apply_report(self, obj, watch=None, *, in_place=False, atomic=False,
+                      report=None, **report_kwargs):
+        """Apply this patch and return an ApplicationReport.
+
+        The watch argument may contain JSON Pointer strings, pointer objects,
+        (label, path) pairs, or mappings with path and label.
+        """
+        if report is None:
+            report = ApplicationReport(watch=watch, pointer_cls=self.pointer_cls,
+                                       **report_kwargs)
+        elif watch is not None:
+            for label, path in ApplicationReport._watch_specs(watch):
+                report.watch(path, label=label)
+
+        result = self.apply(obj, in_place=in_place, atomic=atomic, report=report)
+        report._finish(result)
+        return report
 
     def _get_operation(self, operation):
         if not isinstance(operation, Mapping):

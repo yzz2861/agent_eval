@@ -48,6 +48,19 @@ patch = JsonPatch(ops)
 JsonPatch(op for op in ops)
 assert_type(patch.apply(doc), Any)
 assert_type(patch.apply(doc, in_place=True, atomic=True), Any)
+
+report = jsonpatch.ApplicationReport(watch={'serial': '/foo'})
+assert_type(report, jsonpatch.ApplicationReport)
+assert_type(report.query('/foo', 0), jsonpatch.NodeObservation)
+assert_type(report.query(label='serial'), jsonpatch.NodeObservation)
+assert_type(report.to_dict(), dict[str, Any])
+assert_type(patch.apply(doc, report=report), Any)
+assert_type(patch.apply_report(doc, watch=['/foo']), jsonpatch.ApplicationReport)
+assert_type(jsonpatch.apply_patch(doc, ops, report=report), Any)
+assert_type(
+    jsonpatch.apply_application_report(doc, ops, watch=['/foo']),
+    jsonpatch.ApplicationReport,
+)
 assert_type(patch.to_string(), str)
 assert_type(patch.to_string(dumps=json.dumps), str)
 assert_type(bool(patch), bool)
