@@ -21,6 +21,7 @@ if t.TYPE_CHECKING:
     from .app import Flask
     from .sessions import SessionMixin
     from .wrappers import Request
+    from .wrappers import Response
 
 
 # a singleton sentinel value for parameter defaults
@@ -366,6 +367,20 @@ class AppContext:
             request=self._request,
             session=self._session,
         )
+
+    def forward_request(self, endpoint: str, **view_args: t.Any) -> Response:
+        """Dispatch to another registered endpoint using this request context.
+
+        This is equivalent to :meth:`.Flask.forward_request`. The request and
+        session are shared, while a temporary :data:`.g` is used for the
+        forwarded endpoint.
+
+        .. versionadded:: 3.2
+        """
+        return self.app.forward_request(endpoint, **view_args)
+
+    dispatch_to_endpoint = forward_request
+    handoff_request = forward_request
 
     @property
     def request(self) -> Request:

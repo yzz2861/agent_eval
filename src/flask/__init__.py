@@ -11,9 +11,12 @@ from .globals import g as g
 from .globals import request as request
 from .globals import session as session
 from .helpers import abort as abort
+from .helpers import dispatch_to_endpoint as dispatch_to_endpoint
 from .helpers import flash as flash
+from .helpers import forward_request as forward_request
 from .helpers import get_flashed_messages as get_flashed_messages
 from .helpers import get_template_attribute as get_template_attribute
+from .helpers import handoff_request as handoff_request
 from .helpers import make_response as make_response
 from .helpers import redirect as redirect
 from .helpers import send_file as send_file

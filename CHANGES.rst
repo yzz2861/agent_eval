@@ -30,6 +30,9 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add ``Flask.forward_request`` to explicitly dispatch to another registered
+    endpoint using the current request and session, with an isolated ``g`` and
+    endpoint-specific request teardown.
 
 
 Version 3.1.3

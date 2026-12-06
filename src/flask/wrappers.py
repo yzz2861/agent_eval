@@ -209,6 +209,20 @@ class Request(RequestBase):
 
             attach_enctype_error_multidict(self)
 
+    def forward(self, endpoint: str, **view_args: t.Any) -> Response:
+        """Dispatch to another registered endpoint using this request.
+
+        This is equivalent to :meth:`.Flask.forward_request`. The request and
+        session are shared, while a temporary :data:`.g` is used for the
+        forwarded endpoint.
+
+        .. versionadded:: 3.2
+        """
+        return current_app.forward_request(endpoint, **view_args)
+
+    dispatch_to_endpoint = forward
+    handoff_request = forward
+
     def on_json_loading_failed(self, e: ValueError | None) -> t.Any:
         try:
             return super().on_json_loading_failed(e)

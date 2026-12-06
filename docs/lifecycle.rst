@@ -161,6 +161,37 @@ parts that you can use to customize its behavior.
 When executing a CLI command or plain app context without request data, the same
 order of steps is followed, omitting the steps that refer to the request.
 
+Forwarding to Another Endpoint
+------------------------------
+
+A view can use :meth:`.Flask.forward_request` to explicitly dispatch to another
+registered endpoint without making a new HTTP request. For example, an upload
+endpoint can do some initial validation and then forward to the endpoint that
+does the expensive image conversion.
+
+.. code-block:: python
+
+    @app.post("/upload")
+    def upload():
+        image = request.files["image"]
+        # Validation that should not be repeated during the handoff.
+        return app.forward_request("convert", image_id=123)
+
+The forwarded endpoint uses the same :class:`.Request` object. If the body and
+uploads were already parsed, they are reused rather than read again. The
+:data:`.session` is also shared, so changes made by the forwarded endpoint are
+available to the outer endpoint and are saved with the outer response. A new
+temporary :data:`.g` is active while the forwarded endpoint runs; the outer
+``g`` is restored before control returns.
+
+The forwarded endpoint's before request handlers, view, error handling, after
+request handlers, and response processing run when it is forwarded. Its request
+teardown callbacks run at the end of that forwarded dispatch. If it returns a
+streamed response, its teardown waits until the stream is exhausted or closed.
+The outer endpoint's teardown callbacks run after the forwarded endpoint's and
+after the outer response is finished. App context teardown still runs only once,
+when the actual request context is popped.
+
 A :class:`Blueprint` can add handlers for these events that are specific to the
 blueprint. The handlers for a blueprint will run if the blueprint
 owns the route that matches the request.

@@ -204,6 +204,8 @@ Useful Functions and Classes
 
 .. autofunction:: after_this_request
 
+.. autofunction:: forward_request
+
 .. autofunction:: send_file
 
 .. autofunction:: send_from_directory

@@ -40,6 +40,7 @@ from .helpers import get_debug_flag
 from .helpers import get_flashed_messages
 from .helpers import get_load_dotenv
 from .helpers import send_from_directory
+from .helpers import stream_with_context
 from .sansio.app import App
 from .sessions import SecureCookieSessionInterface
 from .sessions import SessionInterface
@@ -77,6 +78,44 @@ def _make_timedelta(value: timedelta | int | None) -> timedelta | None:
 
 
 F = t.TypeVar("F", bound=t.Callable[..., t.Any])
+
+
+class _ForwardedStream(cabc.Iterator[t.Any]):
+    """Keep forwarded endpoint teardown ordered before outer teardown, even
+    when the response is closed before any body item is read.
+    """
+
+    def __init__(
+        self, iterator: cabc.Iterator[t.Any], teardown: t.Callable[[], None]
+    ) -> None:
+        self.iterator = iterator
+        self.teardown = teardown
+        self.started = False
+
+    def __iter__(self) -> _ForwardedStream:
+        return self
+
+    def __next__(self) -> t.Any:
+        self.started = True
+        return next(self.iterator)
+
+    def _close_iterator(self) -> None:
+        close = getattr(self.iterator, "close", None)
+
+        if close is not None:
+            close()
+
+    def close(self) -> None:
+        if self.started:
+            try:
+                self._close_iterator()
+            finally:
+                self.teardown()
+        else:
+            try:
+                self.teardown()
+            finally:
+                self._close_iterator()
 
 
 # Other methods may call the overridden method with the new ctx arg. Remove it
@@ -1019,6 +1058,151 @@ class Flask(App):
         # otherwise dispatch to the handler for that endpoint
         view_args: dict[str, t.Any] = req.view_args  # type: ignore[assignment]
         return self.ensure_sync(self.view_functions[rule.endpoint])(**view_args)  # type: ignore[no-any-return]
+
+    def forward_request(self, endpoint: str, **view_args: t.Any) -> Response:
+        """Dispatch to another registered endpoint using the active request.
+
+        This is an in-process handoff. It does not create a new WSGI request,
+        so the same :class:`.Request` and its already parsed body, including
+        uploaded files, are reused. The current :data:`.session` is also
+        shared, so changes made by the forwarded endpoint are returned to
+        the caller. A new temporary :data:`.g` is installed for the forwarded
+        endpoint and restored when it ends.
+
+        The forwarded endpoint's ``before_request``, view, error handling,
+        ``after_request``, and main response processing run immediately. Its
+        request teardown callbacks run when its response is finished. For a
+        streamed response, that happens when the stream is exhausted or closed,
+        not when :meth:`forward_request` returns. The outer endpoint's teardown
+        runs after the forwarded endpoint's teardown, once the outer response
+        is finished. The app context teardown still runs only once for the
+        actual request.
+
+        The session must be modified before returning a streamed response.
+        As with :func:`stream_with_context`, headers, including the session
+        cookie, have already been sent by the time the stream is consumed.
+
+        :param endpoint: The registered endpoint name to dispatch to.
+        :param view_args: Values for the endpoint's URL variables. Rule defaults
+            are included automatically.
+        :return: The forwarded endpoint's finalized response.
+        :raises LookupError: If the endpoint is not registered.
+        :raises RuntimeError: If there is no active request context.
+
+        .. versionadded:: 3.2
+        """
+        ctx = app_ctx._get_current_object()
+
+        if not ctx.has_request:
+            raise RuntimeError(
+                "'forward_request' can only be used when a request context is active."
+            )
+
+        if endpoint not in self.view_functions:
+            raise LookupError(f"Endpoint {endpoint!r} is not registered.")
+
+        rule: Rule | None = None
+
+        for candidate in self.url_map.iter_rules():
+            if candidate.endpoint == endpoint:
+                rule = candidate
+                break
+
+        if rule is None:
+            raise LookupError(f"Endpoint {endpoint!r} has no URL rule.")
+
+        req = ctx.request
+        outer_rule = req.url_rule
+        outer_view_args = req.view_args
+        outer_routing_exception = req.routing_exception
+        outer_g = ctx.g
+        outer_after_request_functions = ctx._after_request_functions
+
+        target_view_args = dict(rule.defaults or {})
+        target_view_args.update(view_args)
+        target_g = self.app_ctx_globals_class()
+        target_after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
+        target_teardown_done = False
+
+        def activate_target() -> None:
+            req.url_rule = rule
+            req.view_args = target_view_args
+            req.routing_exception = None
+            ctx.g = target_g
+            ctx._after_request_functions = target_after_request_functions
+
+        def restore_outer() -> None:
+            req.url_rule = outer_rule
+            req.view_args = outer_view_args
+            req.routing_exception = outer_routing_exception
+            ctx.g = outer_g
+            ctx._after_request_functions = outer_after_request_functions
+
+        def teardown_target(exc: BaseException | None) -> None:
+            nonlocal target_teardown_done
+
+            if target_teardown_done:
+                return
+
+            target_teardown_done = True
+            activate_target()
+
+            try:
+                self.do_teardown_request(ctx, exc)
+            finally:
+                restore_outer()
+
+        activate_target()
+
+        try:
+            try:
+                rv = self.preprocess_request(ctx)
+
+                if rv is None:
+                    rv = self.dispatch_request(ctx)
+            except Exception as e:
+                rv = self.handle_user_exception(ctx, e)
+
+            response = self.make_response(rv)
+            response = self.process_response(ctx, response)
+        except BaseException as e:
+            try:
+                teardown_target(e)
+            finally:
+                restore_outer()
+
+            raise
+
+        if not response.is_streamed:
+            teardown_target(None)
+            return response
+
+        body = response.response
+        restore_outer()
+
+        def stream_body() -> t.Iterator[t.Any]:
+            stream_exc: BaseException | None = None
+            activate_target()
+
+            try:
+                yield from body
+            except BaseException as e:
+                stream_exc = e
+                raise
+            finally:
+                teardown_target(stream_exc)
+
+                if hasattr(body, "close"):
+                    body.close()
+
+        response.response = _ForwardedStream(
+            stream_with_context(stream_body()), lambda: teardown_target(None)
+        )
+        response.call_on_close(lambda: teardown_target(None))
+        return response
+
+    dispatch_to_endpoint = forward_request
+    handoff_request = forward_request
 
     def full_dispatch_request(self, ctx: AppContext) -> Response:
         """Dispatches the request and on top of that performs request

@@ -148,6 +148,28 @@ def stream_with_context(
     return wrapped_g
 
 
+def forward_request(endpoint: str, **view_args: t.Any) -> Response:
+    """Dispatch to another registered endpoint using the active request.
+
+    This is equivalent to :meth:`.Flask.forward_request`. The request and
+    session are shared, while a temporary :data:`.g` is used for the
+    forwarded endpoint.
+
+    .. versionadded:: 3.2
+    """
+    return current_app.forward_request(endpoint, **view_args)
+
+
+def dispatch_to_endpoint(endpoint: str, **view_args: t.Any) -> Response:
+    """Alias for :func:`forward_request`."""
+    return forward_request(endpoint, **view_args)
+
+
+def handoff_request(endpoint: str, **view_args: t.Any) -> Response:
+    """Alias for :func:`forward_request`."""
+    return forward_request(endpoint, **view_args)
+
+
 def make_response(*args: t.Any) -> Response:
     """Sometimes it is necessary to set additional headers in a view.  Because
     views do not have to return response objects but can return a value that
