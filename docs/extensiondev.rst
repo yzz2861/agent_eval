@@ -157,6 +157,79 @@ complete and the server begins handling requests. Configuration is
 global, any changes to it are not guaranteed to be visible to other
 workers.
 
+Configuration Dependency Views and Rehearsals
+----------------------------------------------
+
+.. versionadded:: 3.2.0
+
+A release or deployment tool often needs to know which configuration values an
+extension actually read in each application factory, and to rehearse changing
+one value without mutating the real configuration. Extensions can declare their
+dependencies with the :func:`~flask.config_dependency` decorator or the
+``config_dependencies`` class attribute:
+
+.. code-block:: python
+
+    from flask import config_dependency
+
+    @config_dependency("PUBLISH_MODE")
+    @config_dependency("PUBLISH_TEMPLATE")
+    class PublishExtension:
+        def init_app(self, app):
+            app.extensions["publish"] = self
+            app.config.usage.register_extension(self, name="publish")
+            # Recorded as an initialization read for owner "publish".
+            self.mode = app.config["PUBLISH_MODE"]
+
+        def render(self, app):
+            # Recorded as a request read when called from a view.
+            template = app.config["PUBLISH_TEMPLATE"]
+            return template
+
+Every successful ``app.config[key]`` and ``app.config.get(key)`` read creates a
+:class:`~flask.ConfigRead`. The record includes the application name and id,
+extension owner, key, effective value, stage (``init``, ``request``,
+``template``, ``app_context``, or ``manual``), template name, request context,
+source location, and trial id. Template rendering marks direct ``config``
+access as the ``template`` stage and records the template name.
+
+After initialization and representative requests, save the grouped views for
+all factories:
+
+.. code-block:: python
+
+    from flask import collect_config_views
+
+    views = collect_config_views([app_a, app_b])
+    # Or one extension's view:
+    publish_view = app_a.config.usage.view_for("publish").to_dict(json_safe=True)
+
+The view keeps the observed values by stage as well as the individual read
+records. This distinguishes a value read while ``init_app`` ran from the value
+read on the first request or while a template was rendered.
+
+Use :meth:`~flask.Config.trial` for a local rehearsal. The overlay is visible
+only inside the ``with`` block and does not modify the underlying
+:class:`~flask.Config`. Reads in the block are attached to the trial and kept
+out of the canonical ``config.usage.reads`` log; they remain available in
+``trial.records`` and ``config.usage.all_reads``.
+
+.. code-block:: python
+
+    with app_a.config.trial(
+        {"PUBLISH_MODE": "rehearsal"}, name="release-drill"
+    ) as trial:
+        response = app_a.test_client().get("/publish")
+
+    # The overlay is revoked here; app_a.config["PUBLISH_MODE"] is the
+    # original value again. Other apps and earlier canonical records are
+    # unaffected.
+
+Existing extensions do not need to be rewritten. Ordinary configuration reads
+are still tracked, and the call stack is used to attribute reads inside
+``init_app`` and extension methods to the registered extension or
+``app.extensions`` entry.
+
 
 Data During a Request
 ---------------------

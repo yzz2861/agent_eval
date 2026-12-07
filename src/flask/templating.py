@@ -126,7 +126,9 @@ def _render(ctx: AppContext, template: Template, context: dict[str, t.Any]) -> s
     before_render_template.send(
         app, _async_wrapper=app.ensure_sync, template=template, context=context
     )
-    rv = template.render(context)
+    template_name = getattr(template, "name", None) or "<template string>"
+    with app.config.usage.template_scope(template_name):
+        rv = template.render(context)
     template_rendered.send(
         app, _async_wrapper=app.ensure_sync, template=template, context=context
     )
@@ -170,7 +172,9 @@ def _stream(
     )
 
     def generate() -> t.Iterator[str]:
-        yield from template.generate(context)
+        template_name = getattr(template, "name", None) or "<template string>"
+        with app.config.usage.template_scope(template_name):
+            yield from template.generate(context)
         template_rendered.send(
             app, _async_wrapper=app.ensure_sync, template=template, context=context
         )

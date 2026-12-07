@@ -281,6 +281,28 @@ Configuration
 .. autoclass:: Config
    :members:
 
+Configuration Usage Tracking
+----------------------------
+
+.. autoclass:: flask.config_tracking.ConfigUsageTracker
+   :members:
+
+.. autoclass:: flask.config_tracking.ConfigDependency
+   :members:
+
+.. autoclass:: flask.config_tracking.ConfigRead
+   :members:
+
+.. autoclass:: flask.config_tracking.ConfigView
+   :members:
+
+.. autoclass:: flask.config_tracking.ConfigTrial
+   :members:
+
+.. autofunction:: flask.config_tracking.config_dependency
+
+.. autofunction:: flask.config_tracking.collect_config_views
+
 
 Stream Helpers
 --------------

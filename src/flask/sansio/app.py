@@ -21,6 +21,10 @@ from werkzeug.utils import redirect as _wz_redirect
 from .. import typing as ft
 from ..config import Config
 from ..config import ConfigAttribute
+from ..config_tracking import ConfigDependency
+from ..config_tracking import ConfigTrial
+from ..config_tracking import ConfigUsageTracker
+from ..config_tracking import ConfigView
 from ..ctx import _AppCtxGlobals
 from ..helpers import _split_blueprint_path
 from ..helpers import get_debug_flag
@@ -491,7 +495,51 @@ class App(Scaffold):
             root_path = self.instance_path
         defaults = dict(self.default_config)
         defaults["DEBUG"] = get_debug_flag()
-        return self.config_class(root_path, defaults)
+        config = self.config_class(root_path, defaults)
+        config.usage.bind_app(self)
+        return config
+
+    @property
+    def config_usage(self) -> ConfigUsageTracker:
+        """The dependency registry and read ledger for :attr:`config`."""
+
+        return self.config.usage
+
+    def declare_config_dependency(
+        self,
+        dependency: str | ConfigDependency | t.Mapping[str, t.Any],
+        *,
+        extension: t.Any = None,
+        name: str | None = None,
+    ) -> ConfigDependency:
+        """Declare a configuration key used by an extension or named owner."""
+
+        return self.config.usage.declare_dependency(
+            dependency, owner=extension, name=name
+        )
+
+    def config_trial(
+        self,
+        changes: t.Mapping[str, t.Any] | None = None,
+        /,
+        *,
+        name: str | None = None,
+        trial_id: str | None = None,
+        **keyword_changes: t.Any,
+    ) -> ConfigTrial:
+        """Create a scoped temporary replacement for configuration values."""
+
+        return self.config.usage.trial(
+            changes,
+            name=name,
+            trial_id=trial_id,
+            **keyword_changes,
+        )
+
+    def config_views(self, *, owner: t.Any = None) -> list[ConfigView]:
+        """Return the observed configuration views grouped by extension."""
+
+        return self.config.usage.views(owner=owner)
 
     def make_aborter(self) -> Aborter:
         """Create the object to assign to :attr:`aborter`. That object

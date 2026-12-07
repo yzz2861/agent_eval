@@ -8,9 +8,13 @@ import typing as t
 
 from werkzeug.utils import import_string
 
+from .config_tracking import ConfigUsageTracker
+
 if t.TYPE_CHECKING:
     import typing_extensions as te
 
+    from .config_tracking import ConfigDependency
+    from .config_tracking import ConfigTrial
     from .sansio.app import App
 
 
@@ -91,6 +95,8 @@ class Config(dict):  # type: ignore[type-arg]
     :param defaults: an optional dictionary of default values
     """
 
+    usage: ConfigUsageTracker
+
     def __init__(
         self,
         root_path: str | os.PathLike[str],
@@ -98,6 +104,77 @@ class Config(dict):  # type: ignore[type-arg]
     ) -> None:
         super().__init__(defaults or {})
         self.root_path = root_path
+        self.usage = ConfigUsageTracker(self)
+
+    def _overlay_mapping(self) -> dict[str, t.Any]:
+        """Return the base config plus the active trial overlays."""
+
+        merged = dict(dict.items(self))
+        for trial in self.usage.trial_stack_for(self):
+            merged.update(trial.changes)
+        return merged
+
+    def __getitem__(self, key: str) -> t.Any:
+        value, trial = self.usage.resolve_read(key, self)
+        self.usage.record_read(
+            key,
+            value,
+            trial=trial,
+        )
+        return value
+
+    def get(self, key: str, default: t.Any = None) -> t.Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key: object) -> bool:
+        return self.usage.has_override(str(key), self) or dict.__contains__(self, key)
+
+    def keys(self) -> t.KeysView[str]:
+        return self._overlay_mapping().keys()
+
+    def items(self) -> t.ItemsView[str, t.Any]:
+        return self._overlay_mapping().items()
+
+    def values(self) -> t.ValuesView[t.Any]:
+        return self._overlay_mapping().values()
+
+    def __iter__(self) -> t.Iterator[str]:
+        return iter(self._overlay_mapping())
+
+    def __len__(self) -> int:
+        return len(self._overlay_mapping())
+
+    def trial(
+        self,
+        changes: dict[str, t.Any] | t.Mapping[str, t.Any] | None = None,
+        /,
+        *,
+        name: str | None = None,
+        trial_id: str | None = None,
+        **keyword_changes: t.Any,
+    ) -> ConfigTrial:
+        """Create a scoped temporary configuration replacement."""
+
+        return self.usage.trial(
+            changes,
+            name=name,
+            trial_id=trial_id,
+            **keyword_changes,
+        )
+
+    def declare_dependency(
+        self,
+        dependency: str | ConfigDependency | t.Mapping[str, t.Any],
+        *,
+        owner: t.Any = None,
+        name: str | None = None,
+    ) -> ConfigDependency:
+        """Declare a configuration dependency on this config's tracker."""
+
+        return self.usage.declare_dependency(dependency, owner=owner, name=name)
 
     def from_envvar(self, variable_name: str, silent: bool = False) -> bool:
         """Loads a configuration from an environment variable pointing to

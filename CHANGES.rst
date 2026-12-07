@@ -31,6 +31,12 @@ Unreleased
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
 
+-   Add explicit extension configuration dependency declarations, per-extension
+    used-configuration views and read records, and scoped reversible configuration
+    trials. Existing extensions can continue using ``app.config[...]`` and
+    ``app.config.get(...)`` without changes; reads are attributed to their
+    initialization, request, or template context when possible.
+
 
 Version 3.1.3
 -------------
