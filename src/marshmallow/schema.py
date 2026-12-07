@@ -20,6 +20,7 @@ from itertools import zip_longest
 
 from marshmallow import class_registry, types
 from marshmallow import fields as ma_fields
+from marshmallow.batch_context import BatchContext, bind_batch_context
 from marshmallow.constants import EXCLUDE, INCLUDE, RAISE, missing
 from marshmallow.decorators import (
     POST_DUMP,
@@ -545,7 +546,13 @@ class Schema(metaclass=SchemaMeta):
             ret[key] = value
         return ret
 
-    def dump(self, obj: typing.Any, *, many: bool | None = None):
+    def dump(
+        self,
+        obj: typing.Any,
+        *,
+        many: bool | None = None,
+        batch_context: BatchContext | None = None,
+    ):
         """Serialize an object to native Python data types according to this
         Schema's fields.
 
@@ -560,25 +567,34 @@ class Schema(metaclass=SchemaMeta):
             if ``obj`` is invalid.
         .. versionchanged:: 3.0.0rc9
             Validation no longer occurs upon serialization.
+        :param batch_context: Optional batch context used by fields and hooks.
         """
-        many = self.many if many is None else bool(many)
-        if self._hooks[PRE_DUMP]:
-            processed_obj = self._invoke_dump_processors(
-                PRE_DUMP, obj, many=many, original_data=obj
-            )
-        else:
-            processed_obj = obj
+        with bind_batch_context(batch_context):
+            many = self.many if many is None else bool(many)
+            if self._hooks[PRE_DUMP]:
+                processed_obj = self._invoke_dump_processors(
+                    PRE_DUMP, obj, many=many, original_data=obj
+                )
+            else:
+                processed_obj = obj
 
-        result = self._serialize(processed_obj, many=many)
+            result = self._serialize(processed_obj, many=many)
 
-        if self._hooks[POST_DUMP]:
-            result = self._invoke_dump_processors(
-                POST_DUMP, result, many=many, original_data=obj
-            )
+            if self._hooks[POST_DUMP]:
+                result = self._invoke_dump_processors(
+                    POST_DUMP, result, many=many, original_data=obj
+                )
 
-        return result
+            return result
 
-    def dumps(self, obj: typing.Any, *args, many: bool | None = None, **kwargs):
+    def dumps(
+        self,
+        obj: typing.Any,
+        *args,
+        many: bool | None = None,
+        batch_context: BatchContext | None = None,
+        **kwargs,
+    ):
         """Same as :meth:`dump`, except return a JSON-encoded string.
 
         :param obj: The object to serialize.
@@ -591,7 +607,7 @@ class Schema(metaclass=SchemaMeta):
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if ``obj`` is invalid.
         """
-        serialized = self.dump(obj, many=many)
+        serialized = self.dump(obj, many=many, batch_context=batch_context)
         return self.opts.render_module.dumps(serialized, *args, **kwargs)
 
     def _deserialize(
@@ -711,6 +727,7 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        batch_context: BatchContext | None = None,
     ):
         """Deserialize a data structure to an object defined by this Schema's fields.
 
@@ -724,6 +741,9 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param batch_context: Optional explicit batch context. The same context
+            is available to nested schemas, field validators, and load hooks
+            for the duration of this call.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -731,9 +751,14 @@ class Schema(metaclass=SchemaMeta):
             A :exc:`ValidationError <marshmallow.exceptions.ValidationError>` is raised
             if invalid data are passed.
         """
-        return self._do_load(
-            data, many=many, partial=partial, unknown=unknown, postprocess=True
-        )
+        with bind_batch_context(batch_context):
+            return self._do_load(
+                data,
+                many=many,
+                partial=partial,
+                unknown=unknown,
+                postprocess=True,
+            )
 
     def loads(
         self,
@@ -743,6 +768,7 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        batch_context: BatchContext | None = None,
         **kwargs,
     ):
         """Same as :meth:`load`, except it uses `marshmallow.Schema.Meta.render_module` to deserialize
@@ -768,7 +794,13 @@ class Schema(metaclass=SchemaMeta):
             Rename ``json_module`` parameter to ``s``.
         """
         data = self.opts.render_module.loads(s, **kwargs)
-        return self.load(data, many=many, partial=partial, unknown=unknown)
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            batch_context=batch_context,
+        )
 
     def _run_validator(
         self,
@@ -818,6 +850,7 @@ class Schema(metaclass=SchemaMeta):
         *,
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
+        batch_context: BatchContext | None = None,
     ) -> dict[str, list[str]]:
         """Validate `data` against the schema, returning a dictionary of
         validation errors.
@@ -829,10 +862,12 @@ class Schema(metaclass=SchemaMeta):
             any fields declared. Propagates down to ``Nested`` fields as well. If
             its value is an iterable, only missing fields listed in that iterable
             will be ignored. Use dot delimiters to specify nested fields.
+        :param batch_context: Optional explicit batch context for this validation.
         :return: A dictionary of validation errors.
         """
         try:
-            self._do_load(data, many=many, partial=partial, postprocess=False)
+            with bind_batch_context(batch_context):
+                self._do_load(data, many=many, partial=partial, postprocess=False)
         except ValidationError as exc:
             return typing.cast("dict[str, list[str]]", exc.messages)
         return {}

@@ -163,6 +163,53 @@ When (de)serializing, set the context by using `Context <marshmallow.experimenta
         print(result["likes_bikes"])  # => True
 
 
+Using a batch snapshot
+----------------------
+
+Use `BatchContext <marshmallow.BatchContext>` when a batch contains multiple
+records or nested schemas that must all observe the same version of an external
+lookup table, such as a device-code dictionary.
+
+Pass the context explicitly to `Schema.load <marshmallow.Schema.load>` (or use
+it as a context manager). Fields, validators, and hooks retrieve named snapshots
+through `BatchContext.snapshot <marshmallow.BatchContext.snapshot>` or
+`BatchContext.resolve <marshmallow.BatchContext.resolve>`.
+
+.. code-block:: python
+
+    from marshmallow import BatchContext, Schema, fields
+
+
+    class DeviceCodeField(fields.String):
+        def _deserialize(self, value, attr, data, **kwargs):
+            code = super()._deserialize(value, attr, data, **kwargs)
+            batch = BatchContext.require_current()
+            device = batch.resolve("device_codes", f"devices.{code}")
+            return device["label"]
+
+
+    class DeviceSchema(Schema):
+        device_name = DeviceCodeField(data_key="device_code")
+
+
+    schema = DeviceSchema()
+    with BatchContext(
+        name="device-batch-1",
+        sources={"device_codes": device_directory.snapshot},
+    ) as batch:
+        schema.load(first_record, batch_context=batch)
+        # Replacing device_directory here does not change the cached v1
+        # snapshot used by the remainder of this batch.
+        schema.load(second_record, batch_context=batch)
+
+Each snapshot name is loaded at most once per context, including a failed
+attempt. Diagnostics retain the batch identifier, snapshot name, requested key,
+and source error. A new `BatchContext <marshmallow.BatchContext>` has an
+independent cache and can query the updated dictionary again. After
+`BatchContext.close <marshmallow.BatchContext.close>` (or exiting its context
+manager), the old context cannot be reused.
+
+
 Customizing error messages
 --------------------------
 

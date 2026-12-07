@@ -7,6 +7,10 @@ Changelog
 Features:
 
 - Simplify `get_value` to match actual usage (:pr:`3024`).
+- Add `marshmallow.BatchContext` for explicit per-batch external snapshot
+  caching and diagnostics. `Schema.load`, `Schema.loads`, `Schema.validate`,
+  `Schema.dump`, and `Schema.dumps` accept ``batch_context``; nested schemas
+  and hooks share the same batch cache for one call.
 
 Bug fixes:
 

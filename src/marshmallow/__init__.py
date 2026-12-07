@@ -1,3 +1,10 @@
+from marshmallow.batch_context import (
+    BatchContext,
+    BatchContextClosedError,
+    BatchContextError,
+    SnapshotDiagnostic,
+    SnapshotUnavailableError,
+)
 from marshmallow.constants import EXCLUDE, INCLUDE, RAISE, missing
 from marshmallow.decorators import (
     post_dump,
@@ -16,8 +23,13 @@ __all__ = [
     "EXCLUDE",
     "INCLUDE",
     "RAISE",
+    "BatchContext",
+    "BatchContextClosedError",
+    "BatchContextError",
     "Schema",
     "SchemaOpts",
+    "SnapshotDiagnostic",
+    "SnapshotUnavailableError",
     "ValidationError",
     "fields",
     "missing",

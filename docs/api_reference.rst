@@ -9,6 +9,7 @@
     marshmallow.decorators
     marshmallow.validate
     marshmallow.utils
+    marshmallow.batch_context
     marshmallow.experimental.context
     marshmallow.exceptions
 
