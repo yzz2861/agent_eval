@@ -443,7 +443,58 @@ The Connection object
       True if :attr:`their_role` is :data:`CLIENT` and
       :attr:`client_is_waiting_for_100_continue`.
 
+   .. attribute:: transaction_archive
+
+      The :class:`TransactionArchive` passed to the constructor, or
+      ``None`` if this connection isn't being archived.
+
    .. autoattribute:: trailing_data
+
+
+.. _transaction-archives:
+
+Transaction archives
+--------------------
+
+Sometimes it's useful to observe the events flowing through a
+connection without interfering with them -- for example, when a proxy
+or sampler wants to account for everything that happened during one
+complete request/response cycle. A :class:`TransactionArchive`
+provides exactly this: an optional, read-only view that groups the
+events passing through a :class:`Connection` into per-transaction
+receipts::
+
+   archive = h11.TransactionArchive()
+   conn = h11.Connection(h11.SERVER, transaction_archive=archive)
+   # ... use conn as usual ...
+   for receipt in archive.receipts:
+       print(receipt.finish_order, receipt.events)
+
+A new transaction starts with the first event of a request/response
+cycle, and its receipt is sealed only once *both* sides have
+individually finished -- by completing their message with
+:class:`EndOfMessage`, or by definitively closing or erroring out.
+This means an early final response (say, a 202 sent while the request
+body is still streaming) does not end the transaction: the remaining
+request events keep being added to the same receipt. Conversely, a
+protocol error seals the current receipt immediately, so events from a
+following transaction can never leak into the previous one's account.
+
+.. autoclass:: TransactionArchive
+
+   .. autoattribute:: receipts
+   .. autoattribute:: current
+
+.. autoclass:: TransactionReceipt
+
+   .. autoattribute:: events
+   .. autoattribute:: sealed
+   .. autoattribute:: errored
+   .. autoattribute:: error_roles
+   .. autoattribute:: complete
+   .. autoattribute:: finish_order
+
+.. autoclass:: ObservedEvent
 
 
 .. _error-handling:

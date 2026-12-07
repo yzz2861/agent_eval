@@ -13,6 +13,7 @@ from typing import (
     Union,
 )
 
+from ._archive import TransactionArchive
 from ._events import (
     ConnectionClosed,
     Data,
@@ -162,14 +163,22 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        transaction_archive (:class:`TransactionArchive`):
+            An optional transaction archive view. If given, every event that
+            successfully passes through this connection -- in either
+            direction -- is recorded into it, grouped into per-transaction
+            receipts. See :class:`TransactionArchive` for details.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        transaction_archive: Optional[TransactionArchive] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        self.transaction_archive = transaction_archive
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -251,11 +260,15 @@ class Connection:
         # beyond a single request/response cycle
         assert not self.client_is_waiting_for_100_continue
         self._respond_to_state_changes(old_states)
+        if self.transaction_archive is not None:
+            self.transaction_archive._observe_cycle_reset(self)
 
     def _process_error(self, role: Type[Sentinel]) -> None:
         old_states = dict(self._cstate.states)
         self._cstate.process_error(role)
         self._respond_to_state_changes(old_states)
+        if self.transaction_archive is not None:
+            self.transaction_archive._observe_error(self, role)
 
     def _server_switch_event(self, event: Event) -> Optional[Type[Sentinel]]:
         if type(event) is InformationalResponse and event.status_code == 101:
@@ -316,6 +329,8 @@ class Connection:
             self.client_is_waiting_for_100_continue = False
 
         self._respond_to_state_changes(old_states, event)
+        if self.transaction_archive is not None:
+            self.transaction_archive._observe(self, role, event)
 
     def _get_io_object(
         self,
