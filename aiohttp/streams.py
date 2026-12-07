@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from typing import Final, Generic, TypeVar
 
 from .base_protocol import BaseProtocol
+from ._decode_receipt import DecodeReceipt, DecodeState, classify_final_state
 from .helpers import (
     _EXC_SENTINEL,
     DEFAULT_CHUNK_SIZE,
@@ -104,6 +105,12 @@ class StreamReader:
         "_on_chunk_received",
         "total_bytes",
         "total_compressed_bytes",
+        "_decode_receipt",
+        "_decode_terminal_state",
+        "_decode_error",
+        "_decode_declared_length",
+        "_decode_members",
+        "_decode_last_member_start",
     )
 
     def __init__(
@@ -140,6 +147,12 @@ class StreamReader:
         ) = None
         self.total_bytes = 0
         self.total_compressed_bytes: int | None = None
+        self._decode_receipt: DecodeReceipt | None = None
+        self._decode_terminal_state: DecodeState | None = None
+        self._decode_error: BaseException | None = None
+        self._decode_declared_length: int | None = None
+        self._decode_members: tuple[tuple[int, int, int, int], ...] = ()
+        self._decode_last_member_start: int | None = None
 
     def __repr__(self) -> str:
         info = [self.__class__.__name__]
@@ -187,11 +200,53 @@ class StreamReader:
     def exception(self) -> type[BaseException] | BaseException | None:
         return self._exception
 
+    def enable_decode_receipt(self) -> DecodeReceipt:
+        """Enable and return live decoding accounting for this body."""
+        receipt = self._decode_receipt
+        if receipt is None:
+            receipt = DecodeReceipt(self)
+            self._decode_receipt = receipt
+        return receipt
+
+    @property
+    def decode_receipt(self) -> DecodeReceipt:
+        return self.enable_decode_receipt()
+
+    def finalize_decode_receipt(
+        self,
+        state: DecodeState | str | None = None,
+        error: BaseException | None = None,
+    ) -> bool:
+        """Record the body's one terminal state; later calls are ignored."""
+        if self._decode_terminal_state is not None:
+            return False
+        if state is None:
+            state = classify_final_state(error)
+        terminal = DecodeState(state)
+        self._decode_terminal_state = terminal
+        self._decode_error = error
+        if self._decode_receipt is not None:
+            self._decode_receipt._mark_terminal(terminal, error)
+        return True
+
+    def set_decode_declared_length(self, length: int | None) -> None:
+        self._decode_declared_length = length
+
+    def set_decode_member_info(
+        self,
+        members: tuple[tuple[int, int, int, int], ...],
+        last_member_start: int | None,
+    ) -> None:
+        self._decode_members = members
+        self._decode_last_member_start = last_member_start
+
     def set_exception(
         self,
         exc: type[BaseException] | BaseException,
         exc_cause: BaseException = _EXC_SENTINEL,
     ) -> None:
+        if isinstance(exc, BaseException):
+            self.finalize_decode_receipt(error=exc)
         self._exception = exc
         self._eof_callbacks.clear()
 
@@ -216,6 +271,7 @@ class StreamReader:
 
     def feed_eof(self) -> None:
         self._eof = True
+        self.finalize_decode_receipt(DecodeState.COMPLETE)
 
         waiter = self._waiter
         if waiter is not None:
@@ -613,6 +669,14 @@ class EmptyStreamReader(StreamReader):  # lgtm [py/missing-call-to-init]
     def __init__(self) -> None:
         self._read_eof_chunk = False
         self.total_bytes = 0
+        self.total_compressed_bytes = None
+        self._decode_receipt = None
+        self._decode_terminal_state = DecodeState.COMPLETE
+        self._decode_error = None
+        self._decode_declared_length = 0
+        self._decode_members = ()
+        self._decode_last_member_start = None
+        self._cursor = 0
 
     # Shadow the inherited slot with a property so the EMPTY_PAYLOAD singleton
     # can't be polluted with a per-response hook that would leak across
@@ -629,6 +693,11 @@ class EmptyStreamReader(StreamReader):  # lgtm [py/missing-call-to-init]
 
     def __repr__(self) -> str:
         return "<%s>" % self.__class__.__name__
+
+    def enable_decode_receipt(self) -> DecodeReceipt:
+        # EMPTY_PAYLOAD is a process-wide singleton. Returning a fresh receipt
+        # keeps one response's enablement from observing another's counters.
+        return DecodeReceipt(self, state=DecodeState.COMPLETE)
 
     def exception(self) -> BaseException | None:
         return None

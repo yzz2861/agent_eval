@@ -24,6 +24,7 @@ from ._cookie_helpers import (
     parse_set_cookie_headers,
     preserve_morsel_with_coded_value,
 )
+from ._decode_receipt import DecodeReceipt, DecodeState
 from .abc import AbstractStreamWriter
 from .base_protocol import BaseProtocol
 from .client_exceptions import (
@@ -441,6 +442,7 @@ class ClientResponse(HeadersMixin):
     _closed = True  # to allow __del__ for non-initialized properly response
     _released = False
     _in_context = False
+    _decode_receipt: DecodeReceipt | None = None
 
     _resolve_charset: Callable[["ClientResponse", bytes], str] = lambda *_: "utf-8"
 
@@ -743,6 +745,12 @@ class ClientResponse(HeadersMixin):
 
         # payload
         self.content = payload
+        if self._decode_receipt is not None:
+            if payload is EMPTY_PAYLOAD:
+                self._decode_receipt._mark_terminal(DecodeState.COMPLETE, None)
+            else:
+                self._decode_receipt._stream = payload
+                self._decode_receipt._sync()
 
         if self._traces and payload is not EMPTY_PAYLOAD:
             payload._on_chunk_received = self._on_chunk_response_received
@@ -771,6 +779,7 @@ class ClientResponse(HeadersMixin):
         return self._closed
 
     def close(self) -> None:
+        self._finalize_decode_receipt_on_release()
         if not self._released:
             self._notify_content()
 
@@ -784,6 +793,7 @@ class ClientResponse(HeadersMixin):
             self._connection = None
 
     def release(self) -> None:
+        self._finalize_decode_receipt_on_release()
         if not self._released:
             self._notify_content()
 
@@ -800,6 +810,41 @@ class ClientResponse(HeadersMixin):
         status is under 400.
         """
         return 400 > self.status
+
+    def _finalize_decode_receipt_on_release(self) -> None:
+        content = self.content
+        if content is None:
+            return
+        if content.at_eof():
+            content.finalize_decode_receipt(DecodeState.COMPLETE)
+        else:
+            content.finalize_decode_receipt(
+                DecodeState.ABORTED, _CONNECTION_CLOSED_EXCEPTION
+            )
+
+    def enable_decode_receipt(self) -> DecodeReceipt:
+        """Enable live receive/decode/delivery accounting for this body."""
+        content = self.content
+        if content is None:
+            if self._decode_receipt is None:
+                self._decode_receipt = DecodeReceipt()
+            return self._decode_receipt
+        return content.enable_decode_receipt()
+
+    def enable_decoding_receipt(self) -> DecodeReceipt:
+        return self.enable_decode_receipt()
+
+    @property
+    def decode_receipt(self) -> DecodeReceipt:
+        return self.enable_decode_receipt()
+
+    @property
+    def decoding_receipt(self) -> DecodeReceipt:
+        return self.enable_decode_receipt()
+
+    @property
+    def body_receipt(self) -> DecodeReceipt:
+        return self.enable_decode_receipt()
 
     def raise_for_status(self) -> None:
         if not self.ok:

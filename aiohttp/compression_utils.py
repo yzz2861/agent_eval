@@ -405,6 +405,10 @@ class ZLibDecompressor(ConcatDecompressionHandler[ZLibDecompressObjProtocol]):
         self._zlib_backend: Final = ZLibBackendWrapper(ZLibBackend._zlib_backend)
         self._decompressor = self._new_decompressor()
         self._last_empty = False
+        self._wire_received = 0
+        self._decoded_total = 0
+        self._member_start = 0
+        self._member_boundaries: list[tuple[int, int, int, int]] = []
         # Credit each call brings on top of its input: enough for one member
         # when a call is a unit that may end one legitimately, however short.
         self._call_credit = MEMBER_COST if member_per_call else 0
@@ -415,6 +419,10 @@ class ZLibDecompressor(ConcatDecompressionHandler[ZLibDecompressObjProtocol]):
     def decompress_sync(
         self, data: Buffer, max_length: int = ZLIB_MAX_LENGTH_UNLIMITED
     ) -> bytes:
+        new_input = (
+            len(data) if type(data) is bytes else memoryview(data).nbytes
+        )
+        self._wire_received += new_input
         tail = self._decompressor.unconsumed_tail
         if self._pending_unused_data is not None:
             tail += self._pending_unused_data
@@ -434,14 +442,95 @@ class ZLibDecompressor(ConcatDecompressionHandler[ZLibDecompressObjProtocol]):
             self._start_member(len(combined))
         result = self._decompressor.decompress(combined, max_length)
 
+        if self._decompressor.eof:
+            member_end = self._wire_received - len(self._decompressor.unused_data)
+            self._record_member(member_end, self._decoded_total + len(result))
+
         # Concatenated gzip/deflate stream: decode the members after this one.
         if self._decompressor.eof and self._decompressor.unused_data:
-            result = self._decompress_members(result, max_length)
+            result = self._decompress_members(
+                result,
+                max_length,
+                member_end,
+                self._decoded_total + len(result),
+            )
 
         # Only way to know that isal has no further data is checking we get no output
         self._last_empty = result == b""
+        self._decoded_total += len(result)
 
         return result
+
+    def _record_member(self, wire_end: int, decoded_end: int) -> None:
+        if self._member_boundaries:
+            last_wire_end, last_decoded_end = self._member_boundaries[-1][1::2]
+            if wire_end == last_wire_end and decoded_end == last_decoded_end:
+                return
+            decoded_start = last_decoded_end
+        else:
+            decoded_start = 0
+        self._member_boundaries.append(
+            (self._member_start, wire_end, decoded_start, decoded_end)
+        )
+        self._member_start = wire_end
+
+    def _decompress_members(
+        self,
+        first: bytes,
+        max_length: int,
+        remaining_start: int,
+        decoded_so_far: int,
+    ) -> bytes:
+        """Decode the members following the one ``first`` came from."""
+        remaining = memoryview(self._decompressor.unused_data)
+        parts = [first]
+        produced = len(first)
+        pos = 0
+        window = MEMBER_WINDOW_MIN
+        budget = max_length
+
+        while pos < len(remaining):
+            if self._decompressor.eof:
+                # Replace the spent decompressor before the budget check below
+                # can break out of the loop: it still lists these bytes in its
+                # unused_data and would hand them back on the next call.
+                self._start_member(len(remaining) - pos)
+                window = MEMBER_WINDOW_MIN
+            if max_length != self._unlimited:
+                budget = max_length - produced
+                if budget <= 0:
+                    self._pending_unused_data = bytes(remaining[pos:])
+                    break
+
+            end = min(pos + window, len(remaining))
+            chunk = self._decompressor.decompress(remaining[pos:end], budget)
+            if chunk:
+                parts.append(chunk)
+                produced += len(chunk)
+                decoded_so_far += len(chunk)
+
+            if self._decompressor.eof:
+                next_pos = end - len(self._decompressor.unused_data)
+                self._record_member(remaining_start + next_pos, decoded_so_far)
+                pos = next_pos
+            else:
+                pos = end
+                # Doubling the window on each iteration avoids too many calls
+                # when a large member is present, while protecting us from
+                # quadratic usage when members are of window+1 length.
+                window = min(window * 2, MEMBER_WINDOW_MAX)
+
+        return b"".join(parts)
+
+    @property
+    def member_boundaries(self) -> tuple[tuple[int, int, int, int], ...]:
+        """Completed members as ``(wire_start, wire_end, decoded_start, decoded_end)``."""
+        return tuple(self._member_boundaries)
+
+    @property
+    def incomplete_member_start(self) -> int | None:
+        """Wire offset where the currently incomplete member started."""
+        return None if self.stream_complete else self._member_start
 
     def flush(self, length: int = 0) -> bytes:
         return (

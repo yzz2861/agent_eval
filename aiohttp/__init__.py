@@ -3,6 +3,16 @@ __version__ = "4.0.0a2.dev0"
 from typing import TYPE_CHECKING
 
 from . import hdrs
+from ._decode_receipt import (
+    BodyDecodeReceipt,
+    ContentDecodeReceipt,
+    DecodeProgress,
+    DecodeReceipt,
+    DecodeReceiptState,
+    DecodeState,
+    DecodingReceipt,
+    MemberReceipt,
+)
 from .client import (
     BaseConnector,
     ClientConnectionError,
@@ -117,6 +127,15 @@ if TYPE_CHECKING:
 
 __all__: tuple[str, ...] = (
     "hdrs",
+    # body decoding receipt
+    "BodyDecodeReceipt",
+    "ContentDecodeReceipt",
+    "DecodeProgress",
+    "DecodeReceipt",
+    "DecodeReceiptState",
+    "DecodeState",
+    "DecodingReceipt",
+    "MemberReceipt",
     # client
     "AddrInfoType",
     "BaseConnector",

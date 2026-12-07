@@ -21,6 +21,7 @@ from multidict import CIMultiDict, istr
 from yarl import URL
 
 from . import hdrs
+from ._decode_receipt import DecodeState, classify_final_state
 from .base_protocol import BaseProtocol
 from .compression_utils import (
     HAS_BROTLI,
@@ -972,6 +973,11 @@ class HttpPayloadParser:
             )
         else:
             real_payload = payload
+        receipt_out = (
+            real_payload.out if isinstance(real_payload, DeflateBuffer) else real_payload
+        )
+        self._receipt_out = receipt_out
+        receipt_out.set_decode_declared_length(length)
 
         # payload parser
         if not response_with_body:
@@ -1008,10 +1014,14 @@ class HttpPayloadParser:
         elif self._type == ParseState.PARSE_LENGTH:
             if self._length:
                 received = self._length_expected - self._length
-                raise ContentLengthError(
+                exc = ContentLengthError(
                     f"Not enough data to satisfy content length header "
                     f"(received {received} of {self._length_expected} bytes)."
                 )
+                self._receipt_out.finalize_decode_receipt(
+                    DecodeState.INCOMPLETE_LENGTH, exc
+                )
+                raise exc
             # Body has already been received, but parser paused.
             while self._more_data_available:
                 if self._paused:
@@ -1021,9 +1031,13 @@ class HttpPayloadParser:
             self.payload.feed_eof()
             self.done = True
         elif self._type == ParseState.PARSE_CHUNKED:
-            raise TransferEncodingError(
+            exc = TransferEncodingError(
                 "Not enough data to satisfy transfer length header."
             )
+            self._receipt_out.finalize_decode_receipt(
+                classify_final_state(exc), exc
+            )
+            raise exc
 
     def feed_data(
         self, chunk: bytes, SEP: _SEP = b"\r\n", CHUNK_EXT: bytes = b";"
@@ -1333,18 +1347,36 @@ class DeflateBuffer:
             for i in range(start, len(stages)):
                 limit = max_length if i == last else delivery
                 chunk = stages[i].decompress(chunk, limit)
-        except Exception:
+        except Exception as exc:
+            self._update_member_info()
+            self.out.finalize_decode_receipt(error=exc)
             raise ContentEncodingError(
                 "Can not decode content-encoding: %s" % self.encoding
-            )
+            ) from exc
 
         if chunk:
             self.out.feed_data(chunk)
+        self._update_member_info()
         return any(stage.decompressor.data_available for stage in stages)
+
+    def _update_member_info(self) -> None:
+        if len(self._stages) != 1:
+            return
+        decompressor = self._stages[0].decompressor
+        boundaries = getattr(decompressor, "member_boundaries", None)
+        if boundaries is None:
+            return
+        self.out.set_decode_member_info(
+            boundaries, getattr(decompressor, "incomplete_member_start", None)
+        )
 
     def feed_eof(self) -> None:
         for stage in self._stages:
-            chunk = stage.decompressor.flush()
+            try:
+                chunk = stage.decompressor.flush()
+            except Exception as exc:
+                self.out.finalize_decode_receipt(error=exc)
+                raise
             # This should never contain data as we defer the call until
             # exhausting the decompression. If .flush() is returning data, this
             # may indicate a zip bomb vulnerability as it will decompress all
@@ -1354,10 +1386,15 @@ class DeflateBuffer:
             if self.size > 0 and not stage.decompressor.stream_complete:
                 # Every stage must end exactly on a stream/member boundary,
                 # or bytes were lost in transit.
-                raise ContentEncodingError(
+                exc = ContentEncodingError(
                     "Truncated stream for content-encoding: %s" % stage.coding
                 )
+                self.out.finalize_decode_receipt(
+                    DecodeState.TRUNCATED, exc
+                )
+                raise exc
 
+        self._update_member_info()
         self.out.feed_eof()
 
     def begin_http_chunk_receiving(self) -> None:
