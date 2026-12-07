@@ -15,6 +15,7 @@ from base64 import b64decode, b64encode
 from email._header_value_parser import get_addr_spec, get_angle_addr
 from email.errors import HeaderParseError
 from typing import (
+    AbstractSet,
     Any,
     AnyStr,
     Awaitable,
@@ -199,11 +200,61 @@ class Envelope:
     def __init__(self) -> None:
         self.mail_from: Optional[str] = None
         self.mail_options: List[str] = []
+        self.mail_extensions: Dict[str, Any] = {}
+        """Structured values of registered extension parameters from MAIL"""
         self.smtp_utf8 = False
         self.content: Union[None, bytes, str] = None
         self.original_content: Optional[bytes] = None
         self.rcpt_tos: List[str] = []
         self.rcpt_options: List[str] = []
+        self.rcpt_extensions: List[Dict[str, Any]] = []
+        """Structured values of registered extension parameters, one per RCPT"""
+
+
+@public
+class ExtensionParameter:
+    """
+    Definition of a custom ESMTP extension parameter.
+
+    Register instances on the server, either via the *extension_params*
+    argument of the SMTP constructor, or by calling
+    SMTP.register_extension_param() before the server starts serving.
+    The EHLO response will advertise exactly the registered parameters, and
+    the MAIL/RCPT parsers will accept exactly those, and only on the
+    commands listed in *commands*.
+    """
+
+    #: SMTP commands that extension parameters can be registered for
+    VALID_COMMANDS = ("MAIL", "RCPT")
+
+    def __init__(
+            self,
+            name: str,
+            *,
+            commands: Iterable[str] = ("MAIL",),
+            value_required: bool = False,
+            decoder: Optional[Callable[[str], Any]] = None,
+            requires: Iterable[str] = (),
+            conflicts: Iterable[str] = (),
+            ehlo_keyword: Optional[str] = None,
+    ) -> None:
+        name = name.upper()
+        if not name.isalnum():
+            raise ValueError(f"Invalid extension parameter name: {name!r}")
+        self.name = name
+        self.commands = tuple(command.upper() for command in commands)
+        if not self.commands or any(
+                command not in self.VALID_COMMANDS for command in self.commands
+        ):
+            raise ValueError(
+                f"Invalid commands for {name}: "
+                f"must be a non-empty subset of {self.VALID_COMMANDS}"
+            )
+        self.value_required = value_required
+        self.decoder = decoder
+        self.requires = frozenset(param.upper() for param in requires)
+        self.conflicts = frozenset(param.upper() for param in conflicts)
+        self.ehlo_keyword = (ehlo_keyword or name).upper()
 
 
 # This is here to enable debugging output when the -E option is given to the
@@ -338,6 +389,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             command_call_limit: Union[int, Dict[str, int], None] = None,
             authenticator: Optional[AuthenticatorType] = None,
             proxy_protocol_timeout: Optional[Union[int, float]] = None,
+            extension_params: Optional[Iterable[ExtensionParameter]] = None,
             loop: Optional[asyncio.AbstractEventLoop] = None
     ):
         self.__ident__ = ident or __ident__
@@ -388,6 +440,12 @@ class SMTP(asyncio.StreamReaderProtocol):
             elif proxy_protocol_timeout < 3.0:
                 log.warning("proxy_protocol_timeout < 3.0")
         self._proxy_timeout = proxy_protocol_timeout
+
+        self._ext_params: Dict[str, Dict[str, ExtensionParameter]] = {
+            command: {} for command in ExtensionParameter.VALID_COMMANDS
+        }
+        for param in extension_params or ():
+            self.register_extension_param(param)
 
         self._authenticator: Optional[AuthenticatorType]
         self._auth_callback: Optional[AuthCallbackType]
@@ -473,6 +531,38 @@ class SMTP(asyncio.StreamReaderProtocol):
 
     def _create_envelope(self) -> Envelope:
         return Envelope()
+
+    def register_extension_param(self, param: ExtensionParameter) -> None:
+        """
+        Register a custom ESMTP extension parameter definition.
+
+        Must be called before the server starts serving connections, so that
+        the EHLO response and the MAIL/RCPT parsers stay consistent.
+        """
+        for command in param.commands:
+            registry = self._ext_params[command]
+            if param.name in registry:
+                raise ValueError(
+                    f"Duplicate extension parameter {param.name} for {command}"
+                )
+            registry[param.name] = param
+
+    def _ehlo_extension_lines(self) -> List[str]:
+        """EHLO keywords advertising the registered extension parameters."""
+        grouped: Dict[str, List[str]] = {}
+        for registry in self._ext_params.values():
+            for param in registry.values():
+                names = grouped.setdefault(param.ehlo_keyword, [])
+                if param.name not in names:
+                    names.append(param.name)
+        lines = []
+        for keyword in sorted(grouped):
+            names = sorted(grouped[keyword])
+            if names == [keyword]:
+                lines.append(keyword)
+            else:
+                lines.append("{} {}".format(keyword, " ".join(names)))
+        return lines
 
     async def _call_handler_hook(self, command: str, *args) -> Any:
         hook = self._handle_hooks.get(command)
@@ -866,6 +956,8 @@ class SMTP(asyncio.StreamReaderProtocol):
             response.append(
                 "250-AUTH " + " ".join(sorted(self._auth_methods.keys()))
             )
+        for extension in self._ehlo_extension_lines():
+            response.append('250-' + extension)
 
         if hasattr(self, 'ehlo_hook'):
             warn('Use handler.handle_EHLO() instead of .ehlo_hook()',
@@ -1214,15 +1306,70 @@ class SMTP(asyncio.StreamReaderProtocol):
     def _getparams(
             self, params: Sequence[str]
     ) -> Optional[Dict[str, Union[str, bool]]]:
-        # Return params as dictionary. Return None if not all parameters
-        # appear to be syntactically valid according to RFC 1869.
+        # Return params as dictionary, with keys uppercased but values
+        # preserving their original case (registered extension parameters
+        # may carry case-sensitive encoded values). Return None if not all
+        # parameters appear to be syntactically valid according to RFC 1869.
         result: Dict[str, Union[str, bool]] = {}
         for param in params:
-            param, eq, value = param.partition('=')
-            if not param.isalnum() or eq and not value:
+            key, eq, value = param.partition('=')
+            key = key.upper()
+            if not key.isalnum() or eq and not value:
                 return None
-            result[param] = value if eq else True
+            result[key] = value if eq else True
         return result
+
+    def _parse_ext_params(
+            self,
+            command: str,
+            params: Dict[str, Union[str, bool]],
+            present: AbstractSet[str],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """
+        Validate leftover MAIL/RCPT parameters against the registered
+        extension parameter definitions.
+
+        Returns (structured, error): structured maps parameter names to
+        their (possibly decoded) values; error is the SMTP status to return
+        if validation failed, in which case nothing may be committed to the
+        envelope.
+        """
+        keyword = {"MAIL": "MAIL FROM", "RCPT": "RCPT TO"}[command]
+        registry = self._ext_params[command]
+        structured: Dict[str, Any] = {}
+        for name, value in params.items():
+            param = registry.get(name)
+            if param is None:
+                return None, (
+                    f"555 {keyword} parameters not recognized"
+                    " or not implemented"
+                )
+            if value is True:
+                if param.value_required:
+                    return None, f"501 Syntax: {name}=<value>"
+                structured[name] = True
+            elif param.decoder is not None:
+                try:
+                    structured[name] = param.decoder(value)
+                except Exception:
+                    return None, f"501 Error: cannot decode {name} parameter"
+            else:
+                structured[name] = value
+        for name in structured:
+            param = registry[name]
+            missing = param.requires - present
+            if missing:
+                return None, (
+                    f"555 {keyword} parameter {name} requires "
+                    + ", ".join(sorted(missing))
+                )
+            clashing = param.conflicts & present
+            if clashing:
+                return None, (
+                    f"555 {keyword} parameter {name} conflicts with "
+                    + ", ".join(sorted(clashing))
+                )
+        return structured, None
 
     # noinspection PyUnresolvedReferences
     def _syntax_available(self, method: Callable) -> bool:
@@ -1306,13 +1453,15 @@ class SMTP(asyncio.StreamReaderProtocol):
             return
         assert addrparams is not None
         mail_options = addrparams.upper().split()
-        params = self._getparams(mail_options)
+        params = self._getparams(addrparams.split())
         if params is None:
             await self.push(syntaxerr)
             return
+        present = set(params)
         if not self._decode_data:
             body = params.pop('BODY', '7BIT')
-            if body not in ['7BIT', '8BITMIME']:
+            if not isinstance(body, str) or body.upper() not in (
+                    '7BIT', '8BITMIME'):
                 await self.push(
                     '501 Error: BODY can only be one of 7BIT, 8BITMIME')
                 return
@@ -1334,14 +1483,16 @@ class SMTP(asyncio.StreamReaderProtocol):
                     '552 Error: message size exceeds fixed maximum message '
                     'size')
                 return
-        if len(params) > 0:
-            await self.push(
-                '555 MAIL FROM parameters not recognized or not implemented')
+        ext_params, error = self._parse_ext_params('MAIL', params, present)
+        if error is not None:
+            await self.push(error)
             return
+        assert ext_params is not None
         status = await self._call_handler_hook('MAIL', address, mail_options)
         if status is MISSING:
             self.envelope.mail_from = address
             self.envelope.mail_options.extend(mail_options)
+            self.envelope.mail_extensions.update(ext_params)
             status = '250 OK'
         log.info('%r sender: %s', self.session.peer, address)
         await self.push(status)
@@ -1380,21 +1531,22 @@ class SMTP(asyncio.StreamReaderProtocol):
             return
         assert params is not None
         rcpt_options = params.upper().split()
-        params_dict = self._getparams(rcpt_options)
+        params_dict = self._getparams(params.split())
         if params_dict is None:
             await self.push(syntaxerr)
             return
-        # XXX currently there are no options we recognize.
-        if len(params_dict) > 0:
-            await self.push(
-                '555 RCPT TO parameters not recognized or not implemented'
-            )
+        ext_params, error = self._parse_ext_params(
+            'RCPT', params_dict, set(params_dict))
+        if error is not None:
+            await self.push(error)
             return
+        assert ext_params is not None
 
         status = await self._call_handler_hook('RCPT', address, rcpt_options)
         if status is MISSING:
             self.envelope.rcpt_tos.append(address)
             self.envelope.rcpt_options.extend(rcpt_options)
+            self.envelope.rcpt_extensions.append(ext_params)
             status = '250 OK'
         log.info('%r recip: %s', self.session.peer, address)
         await self.push(status)

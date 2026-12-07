@@ -134,6 +134,15 @@ completed, or in certain error conditions as mandated by :rfc:`5321`.
       options provided by the client, such as those passed in by
       :meth:`smtplib.SMTP.sendmail`
 
+   .. attribute:: mail_extensions
+      :type: Dict[str, Any]
+
+      Defaulting to the empty dict, this attribute contains the structured
+      values of the registered extension parameters (see
+      :class:`aiosmtpd.smtp.ExtensionParameter`) accepted on the
+      ``MAIL FROM`` command, mapped by parameter name.  Values are
+      decoded by the parameter's ``decoder``, if one was registered.
+
    .. attribute:: content
       :type: AnyStr
 
@@ -162,6 +171,14 @@ completed, or in certain error conditions as mandated by :rfc:`5321`.
       Defaulting to the empty list, this attribute will contain the list of
       any recipient options provided by the client, such as those passed in by
       :meth:`smtplib.SMTP.sendmail`
+
+   .. attribute:: rcpt_extensions
+      :type: List[Dict[str, Any]]
+
+      Defaulting to the empty list, this attribute contains the structured
+      values of the registered extension parameters accepted on each
+      ``RCPT TO`` command, one dict per accepted recipient, in the same
+      order as :attr:`rcpt_tos`.
 
 
 .. _peername: https://docs.python.org/3/library/asyncio-protocol.html?highlight=peername#asyncio.BaseTransport.get_extra_info

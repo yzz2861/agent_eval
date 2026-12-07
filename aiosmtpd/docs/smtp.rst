@@ -158,12 +158,65 @@ aiosmtpd.smtp
 
    For more information, please refer to the :ref:`auth` page.
 
+.. class:: ExtensionParameter(name, *, commands=("MAIL",), \
+   value_required=False, decoder=None, requires=(), conflicts=(), \
+   ehlo_keyword=None)
+
+   Definition of a custom ESMTP extension parameter.
+
+   |
+   | :part:`Parameters`
+
+   .. py:attribute:: name
+
+      The parameter keyword, as sent by the client after the ``MAIL FROM``
+      or ``RCPT TO`` address.  Must be alphanumeric; case-insensitive.
+
+   .. py:attribute:: commands
+      :value: ("MAIL",)
+
+      The SMTP commands the parameter may appear on.
+      Must be a non-empty subset of ``("MAIL", "RCPT")``.
+
+   .. py:attribute:: value_required
+      :value: False
+
+      When ``True``, the parameter must be given as ``NAME=value``;
+      a bare ``NAME`` is rejected with a ``501`` response.
+
+   .. py:attribute:: decoder
+      :value: None
+
+      An optional callable applied to the parameter's value before it is
+      stored on the envelope, e.g. to decode an encoded value (such as one
+      containing spaces) into its structured form.  If the callable raises
+      an exception, the parameter is rejected with a ``501`` response.
+
+   .. py:attribute:: requires
+      :value: ()
+
+      Names of other parameters that must be present on the same command;
+      otherwise the command is rejected with a ``555`` response.
+
+   .. py:attribute:: conflicts
+      :value: ()
+
+      Names of other parameters that must NOT be present on the same
+      command; otherwise the command is rejected with a ``555`` response.
+
+   .. py:attribute:: ehlo_keyword
+      :value: None
+
+      The EHLO keyword used to advertise this parameter.
+      Defaults to the parameter's *name*.  Parameters sharing the same
+      *ehlo_keyword* are advertised together on one EHLO response line.
+
 .. class:: SMTP(handler, *, data_size_limit=33554432, enable_SMTPUTF8=False, \
    decode_data=False, hostname=None, ident=None, tls_context=None, \
    require_starttls=False, timeout=300, auth_required=False, \
    auth_require_tls=True, auth_exclude_mechanism=None, auth_callback=None, \
    authenticator=None, command_call_limit=None, \
-   proxy_protocol_timeout=None, \
+   proxy_protocol_timeout=None, extension_params=None, \
    loop=None)
 
    |
@@ -371,6 +424,22 @@ aiosmtpd.smtp
 
       .. versionadded:: 1.4
 
+   .. py:attribute:: extension_params
+      :type: Optional[Iterable[ExtensionParameter]]
+      :value: None
+
+      Custom ESMTP extension parameter definitions to register at startup.
+      Each :class:`ExtensionParameter` constrains the SMTP commands
+      (``MAIL`` and/or ``RCPT``) it may appear on and the parameter
+      combinations it allows.  The ``EHLO`` response advertises exactly
+      the registered parameters, and only those parameters are accepted by
+      the ``MAIL`` and ``RCPT`` parsers.
+
+      Successfully parsed parameters are stored on the envelope in structured
+      form (see :attr:`Envelope.mail_extensions` and
+      :attr:`Envelope.rcpt_extensions`), in addition to the raw parameter
+      strings kept in ``mail_options`` and ``rcpt_options``.
+
    .. py:attribute:: loop
       :noindex:
 
@@ -508,6 +577,14 @@ aiosmtpd.smtp
       Otherwise, the method will look up the mechanism in the
       ``_auth_methods`` dictionary and call the corresponding
       ``auth_<mechanism>`` hook.
+
+   .. py:method:: register_extension_param(param)
+
+      Register an :class:`ExtensionParameter` definition.
+      Must be called before the server starts serving connections, so that
+      the ``EHLO`` response and the ``MAIL``/``RCPT`` parsers stay
+      consistent.  Registering the same parameter name twice for the same
+      command raises a ``ValueError``.
 
    .. py:method:: challenge_auth(\
       challenge, encode_to_b64=True, log_client_response=False\
