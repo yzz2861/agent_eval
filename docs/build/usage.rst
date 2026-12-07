@@ -266,6 +266,30 @@ In the above example, the ``LoggingProxy`` object would be instantated by the
 the ``retry_proxy`` instance; that proxy in turn wraps
 requests on behalf of the original dogpile.cache.pylibmc backend.
 
+The :class:`.WriteFeedbackProxy` provides confirmed feedback for writes.
+It records one :class:`.WriteReceipt` per key, including whether the value
+was created, overwritten, rejected, invalidated after writing, or could not
+satisfy its precondition.  Because
+:meth:`.WriteFeedbackProxy.set_multi_with_feedback` forwards each key
+separately, a batch may be partially confirmed; it does not represent an
+atomic transaction::
+
+    from dogpile.cache.proxy import WriteFeedbackProxy
+
+    region = make_region().configure(
+        'dogpile.cache.memory',
+        wrap=[WriteFeedbackProxy()]
+    )
+
+    feedback = region.backend.set_multi_with_feedback(
+        {'new': 1, 'existing': 2}
+    )
+
+    if feedback.confirmed:
+        print('all writes were confirmed')
+    elif feedback.partially_confirmed:
+        print('retry failed keys: %s' % (feedback.failed_keys,))
+
 .. versionadded:: 0.4.4  Added support for the :class:`.ProxyBackend` class.
 
 

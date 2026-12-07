@@ -23,3 +23,11 @@ class PluginNotFound(DogpileCacheException):
     .. versionadded:: 0.6.4
 
     """
+
+
+class WriteRejected(DogpileCacheException):
+    """A backend explicitly refused to perform a write."""
+
+
+class PreconditionAbsent(WriteRejected):
+    """A write was rejected because its required prior value was absent."""
