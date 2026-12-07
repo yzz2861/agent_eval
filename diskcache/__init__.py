@@ -28,6 +28,18 @@ from .recipes import (
     memoize_stampede,
     throttle,
 )
+from .retention import (
+    RetentionClosedError,
+    RetentionCollection,
+    RetentionEntry,
+    RetentionError,
+    RetentionPage,
+    RetentionSet,
+    build_file_manifest,
+    create_retention_collection,
+    create_retention_set,
+    reconcile_manifests,
+)
 
 __all__ = [
     'Averager',
@@ -44,10 +56,20 @@ __all__ = [
     'JSONDisk',
     'Lock',
     'RLock',
+    'RetentionClosedError',
+    'RetentionCollection',
+    'RetentionEntry',
+    'RetentionError',
+    'RetentionPage',
+    'RetentionSet',
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',
+    'build_file_manifest',
     'barrier',
+    'create_retention_collection',
+    'create_retention_set',
+    'reconcile_manifests',
     'memoize_stampede',
     'throttle',
 ]

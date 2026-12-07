@@ -13,6 +13,17 @@ Read the :ref:`Cache tutorial <tutorial-cache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+Retention Collections
+---------------------
+
+Retention collections copy selected DiskCache records into an independent,
+read-only directory. Entries carry stable version tokens and content hashes,
+support rowid pagination and manifests, and remain readable after source
+eviction, deletion, or replacement.
+
+.. automodule:: diskcache.retention
+   :members:
+
 FanoutCache
 -----------
 

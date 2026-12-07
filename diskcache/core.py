@@ -2019,6 +2019,32 @@ class Cache:
 
             return warns
 
+    def create_retention_collection(
+        self, tags=None, keys=None, tag=None, key=None, *,
+        ttl=None, directory=None, name=None, page_size=100,
+        include_expired=False, progress=None,
+    ):
+        """Create an independent read-only retention collection.
+
+        See diskcache.retention.create_retention_collection for selection,
+        version, pagination, manifest, and lifecycle semantics.
+        """
+        from .retention import create_retention_collection
+
+        return create_retention_collection(
+            self,
+            tags=tags,
+            keys=keys,
+            tag=tag,
+            key=key,
+            ttl=ttl,
+            directory=directory,
+            name=name,
+            page_size=page_size,
+            include_expired=include_expired,
+            progress=progress,
+        )
+
     def create_tag_index(self):
         """Create tag index on cache database.
 
