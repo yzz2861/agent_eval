@@ -4447,6 +4447,189 @@ class StandardAppendIsolationTests(unittest.TestCase):
                          {'message': 'canonical'})
 
 
+class InvertPatchTests(unittest.TestCase):
+
+    def correction(self):
+        # a correction to an already issued plan, touching every kind of
+        # operation whose inverse needs a captured preimage
+        return jsonpatch.JsonPatch([
+            {'op': 'replace', 'path': '/order/state', 'value': 'corrected'},
+            {'op': 'add', 'path': '/queue/-', 'value': 'q3'},
+            {'op': 'move', 'from': '/queue/0', 'path': '/archive/-'},
+            {'op': 'copy', 'from': '/order/id', 'path': '/order/state'},
+            {'op': 'remove', 'path': '/archive/0'},
+        ])
+
+    def original(self):
+        return {
+            'order': {'id': 7, 'state': 'issued'},
+            'queue': ['q1', 'q2'],
+            'archive': ['old'],
+            'unrelated': 'keep',
+        }
+
+    def test_forward_and_backward_roundtrip(self):
+        original = self.original()
+        correction = self.correction()
+        undo = correction.invert(original)
+        corrected = correction.apply(original)
+        self.assertNotEqual(corrected, original)
+        self.assertEqual(undo.apply(corrected), original)
+        # the issued document was only inspected, not changed
+        self.assertEqual(original, self.original())
+
+    def test_inverse_is_reversed_and_guarded(self):
+        undo = self.correction().invert(self.original())
+        self.assertEqual(undo.patch, [
+            # the removed element is restored where it was, guarded by the
+            # neighbour that took its index
+            {'op': 'test', 'path': '/archive/0', 'value': 'q1'},
+            {'op': 'add', 'path': '/archive/0', 'value': 'old'},
+            # the copy overwrote a member; its preimage is restored
+            {'op': 'test', 'path': '/order/state', 'value': 7},
+            {'op': 'replace', 'path': '/order/state', 'value': 'corrected'},
+            # the cross-array move is moved back
+            {'op': 'test', 'path': '/archive/1', 'value': 'q1'},
+            {'op': 'move', 'from': '/archive/1', 'path': '/queue/0'},
+            # the '-' append is removed at the index the element got
+            {'op': 'test', 'path': '/queue/2', 'value': 'q3'},
+            {'op': 'remove', 'path': '/queue/2'},
+            # the first operation is undone last
+            {'op': 'test', 'path': '/order/state', 'value': 'corrected'},
+            {'op': 'replace', 'path': '/order/state', 'value': 'issued'},
+        ])
+
+    def test_changed_involved_element_blocks_revert(self):
+        correction = self.correction()
+        undo = correction.invert(self.original())
+        corrected = correction.apply(self.original())
+        # another document changes an element the correction appended
+        corrected['queue'][1] = 'tampered'
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            undo.apply(corrected)
+
+    def test_changed_unrelated_field_allows_revert(self):
+        original = self.original()
+        correction = self.correction()
+        undo = correction.invert(original)
+        corrected = correction.apply(original)
+        # another document changes a field the correction did not touch
+        corrected['unrelated'] = 'changed'
+        reverted = undo.apply(corrected)
+        self.assertEqual(reverted, dict(original, unrelated='changed'))
+
+    def test_shifted_array_blocks_stale_index(self):
+        doc = {'items': ['a', 'b', 'c']}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'add', 'path': '/items/-', 'value': 'd'},
+        ])
+        undo = patch.invert(doc)
+        corrected = patch.apply(doc)
+        # another document removes an element before the appended one, so
+        # the index of the inverse remove would refer to a wrong element
+        corrected['items'].pop(0)
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            undo.apply(corrected)
+
+    def test_remove_inverse_guards_array_position(self):
+        doc = {'items': ['a', 'b', 'c']}
+        patch = jsonpatch.JsonPatch([{'op': 'remove', 'path': '/items/1'}])
+        undo = patch.invert(doc)
+        self.assertEqual(undo.patch, [
+            {'op': 'test', 'path': '/items/1', 'value': 'c'},
+            {'op': 'add', 'path': '/items/1', 'value': 'b'},
+        ])
+        corrected = patch.apply(doc)
+        corrected['items'].insert(0, 'z')
+        with self.assertRaises(jsonpatch.JsonPatchTestFailed):
+            undo.apply(corrected)
+
+    def test_move_restores_overwritten_member(self):
+        doc = {'a': 'src', 'b': 'dst'}
+        patch = jsonpatch.JsonPatch([{'op': 'move', 'from': '/a', 'path': '/b'}])
+        undo = patch.invert(doc)
+        self.assertEqual(undo.patch, [
+            {'op': 'test', 'path': '/b', 'value': 'src'},
+            {'op': 'move', 'from': '/b', 'path': '/a'},
+            {'op': 'add', 'path': '/b', 'value': 'dst'},
+        ])
+        self.assertEqual(undo.apply(patch.apply(doc)), doc)
+
+    def test_copy_to_new_member_is_removed(self):
+        doc = {'src': 'v'}
+        patch = jsonpatch.JsonPatch([{'op': 'copy', 'from': '/src', 'path': '/dst'}])
+        undo = patch.invert(doc)
+        self.assertEqual(undo.patch, [
+            {'op': 'test', 'path': '/dst', 'value': 'v'},
+            {'op': 'remove', 'path': '/dst'},
+        ])
+        self.assertEqual(undo.apply(patch.apply(doc)), doc)
+
+    def test_root_replace_is_inverted(self):
+        doc = {'old': [1, 2]}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'replace', 'path': '', 'value': {'new': 1}},
+        ])
+        undo = patch.invert(doc)
+        self.assertEqual(undo.patch, [
+            {'op': 'test', 'path': '', 'value': {'new': 1}},
+            {'op': 'replace', 'path': '', 'value': {'old': [1, 2]}},
+        ])
+        self.assertEqual(undo.apply(patch.apply(doc)), doc)
+
+    def test_invert_does_not_change_document(self):
+        doc = self.original()
+        snapshot = copy.deepcopy(doc)
+        self.correction().invert(doc)
+        self.assertEqual(doc, snapshot)
+
+    def test_inverse_values_are_detached(self):
+        doc = {'items': ['a'], 'obj': {'x': [1]}}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'remove', 'path': '/obj'},
+            {'op': 'add', 'path': '/items/-', 'value': {'y': [2]}},
+        ])
+        undo = patch.invert(doc)
+        corrected = patch.apply(doc)
+        # later changes of the document and of the forward patch must not
+        # rewrite the captured preimages of the inverse patch
+        doc['obj']['x'].append(9)
+        patch.patch[1]['value']['y'].append(3)
+        self.assertEqual(undo.patch[0]['value'], {'y': [2]})
+        reverted = undo.apply(corrected)
+        self.assertEqual(reverted, {'items': ['a'], 'obj': {'x': [1]}})
+
+    def test_append_operation_is_inverted(self):
+        patch = jsonpatch.JsonPatchWithAppend([
+            {'op': 'append', 'path': '/msg', 'value': ' World'},
+        ])
+        doc = {'msg': 'Hello'}
+        undo = patch.invert(doc)
+        self.assertEqual(undo.patch, [
+            {'op': 'test', 'path': '/msg', 'value': 'Hello World'},
+            {'op': 'replace', 'path': '/msg', 'value': 'Hello'},
+        ])
+        self.assertEqual(undo.apply(patch.apply(doc)), doc)
+
+    def test_test_operations_have_no_inverse(self):
+        doc = {'a': 1}
+        patch = jsonpatch.JsonPatch([
+            {'op': 'test', 'path': '/a', 'value': 1},
+            {'op': 'replace', 'path': '/a', 'value': 2},
+        ])
+        undo = patch.invert(doc)
+        self.assertEqual(undo.patch, [
+            {'op': 'test', 'path': '/a', 'value': 2},
+            {'op': 'replace', 'path': '/a', 'value': 1},
+        ])
+
+    def test_unapplicable_patch_raises_like_apply(self):
+        patch = jsonpatch.JsonPatch([{'op': 'remove', 'path': '/missing'}])
+        with self.assertRaises(jsonpatch.JsonPatchPathNotFound):
+            patch.invert({'a': 1})
+
+
+
 def load_tests(loader, tests, pattern):
     """ Adds the doctests of jsonpatch to the tests of this module """
     tests.addTests(doctest.DocTestSuite(jsonpatch))

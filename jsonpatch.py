@@ -892,6 +892,178 @@ def _supports_journal(operation):
     return True
 
 
+def _operation_value(operation):
+    """Returns a detached copy of the 'value' member of an operation."""
+    try:
+        value = operation.operation['value']
+    except KeyError:
+        raise InvalidJsonPatch(
+            "The operation does not contain a 'value' member", op=operation)
+    return _json_copy(value)
+
+
+def _invert_operation(operation, doc, pointer_cls):
+    """Returns the operations that undo 'operation', and the document
+    after it is applied to 'doc'.
+
+    The inverse operations refer to the state right before 'operation',
+    so inverting a whole patch prepends them to the inverse of the rest.
+    Each inverse operation that removes or replaces a value is preceded by
+    a 'test' of that value, to detect changes made after the forward
+    operation was applied.
+    """
+    kind = operation.operation['op']
+    if kind == 'test':
+        return [], doc
+
+    pointer = operation.pointer
+    parts = pointer.parts
+    path = operation.location
+
+    if kind == 'remove':
+        subobj, part = pointer.to_last(doc)
+        if part is None:
+            # applying reports that the root can't be removed
+            return [], operation.apply(doc)
+        try:
+            old = _json_copy(subobj[part])
+        except (KeyError, IndexError, TypeError):
+            # applying reports the missing location
+            return [], operation.apply(doc)
+        new_doc = operation.apply(doc)
+        inverse = []
+        if isinstance(subobj, Sequence) and not isinstance(subobj, (str, bytes)):
+            # Guard the position the element is restored to: its successor
+            # took its index (or, for a removed last element, its
+            # predecessor is the last one), so a test of that neighbour
+            # fails if elements were inserted or removed before it since.
+            if part < len(subobj):
+                inverse.append({'op': 'test',
+                                'path': path_join(parts[:-1] + [part],
+                                                  pointer_cls),
+                                'value': _json_copy(subobj[part])})
+            elif part > 0:
+                inverse.append({'op': 'test',
+                                'path': path_join(parts[:-1] + [part - 1],
+                                                  pointer_cls),
+                                'value': _json_copy(subobj[part - 1])})
+        inverse.append({'op': 'add', 'path': path, 'value': old})
+        return inverse, new_doc
+
+    if kind == 'add':
+        value = _operation_value(operation)
+        subobj, part = pointer.to_last(doc)
+        if part is None:
+            old = _json_copy(doc)
+            new_doc = operation.apply(doc)
+            return ([{'op': 'test', 'path': '', 'value': value},
+                     {'op': 'replace', 'path': '', 'value': old}], new_doc)
+        if isinstance(subobj, MutableSequence):
+            # '-' appends after the last element, at the index that is the
+            # length of the array before the operation
+            index = len(subobj) if part == '-' else part
+            new_doc = operation.apply(doc)
+            target = path_join(parts[:-1] + [index], pointer_cls)
+            return ([{'op': 'test', 'path': target, 'value': value},
+                     {'op': 'remove', 'path': target}], new_doc)
+        existed = part in subobj
+        old = _json_copy(subobj[part]) if existed else None
+        new_doc = operation.apply(doc)
+        inverse = [{'op': 'test', 'path': path, 'value': value}]
+        if existed:
+            inverse.append({'op': 'replace', 'path': path, 'value': old})
+        else:
+            inverse.append({'op': 'remove', 'path': path})
+        return inverse, new_doc
+
+    if kind == 'replace':
+        value = _operation_value(operation)
+        subobj, part = pointer.to_last(doc)
+        try:
+            old = _json_copy(doc if part is None else subobj[part])
+        except (KeyError, IndexError, TypeError):
+            # applying reports the missing location
+            return [], operation.apply(doc)
+        new_doc = operation.apply(doc)
+        return ([{'op': 'test', 'path': path, 'value': value},
+                 {'op': 'replace', 'path': path, 'value': old}], new_doc)
+
+    if kind == 'move':
+        from_ptr = operation._from_pointer()
+        if not from_ptr.parts or from_ptr == pointer:
+            # moving the whole document, or a value onto itself, is a no-op
+            return [], operation.apply(doc)
+        try:
+            moved = _json_copy(from_ptr.resolve(doc))
+        except JsonPointerException:
+            # applying reports the missing 'from' location
+            return [], operation.apply(doc)
+        if not parts:
+            old = _json_copy(doc)
+            new_doc = operation.apply(doc)
+            return ([{'op': 'test', 'path': '', 'value': moved},
+                     {'op': 'replace', 'path': '', 'value': old}], new_doc)
+        subobj, part = pointer.to_last(doc)
+        overwritten = None
+        if isinstance(subobj, MutableMapping) and part in subobj:
+            overwritten = _json_copy(subobj[part])
+        new_doc = operation.apply(doc)
+        if parts[-1] == '-' and isinstance(subobj, MutableSequence):
+            dest = path_join(parts[:-1] + [len(subobj) - 1], pointer_cls)
+        else:
+            dest = path
+        inverse = [{'op': 'test', 'path': dest, 'value': moved},
+                   {'op': 'move', 'from': dest, 'path': from_ptr.path}]
+        if overwritten is not None:
+            inverse.append({'op': 'add', 'path': path, 'value': overwritten})
+        return inverse, new_doc
+
+    if kind == 'copy':
+        try:
+            copied = _json_copy(operation._from_pointer().resolve(doc))
+        except JsonPointerException:
+            # applying reports the missing 'from' location
+            return [], operation.apply(doc)
+        subobj, part = pointer.to_last(doc)
+        if part is None:
+            old = _json_copy(doc)
+            new_doc = operation.apply(doc)
+            return ([{'op': 'test', 'path': '', 'value': copied},
+                     {'op': 'replace', 'path': '', 'value': old}], new_doc)
+        if isinstance(subobj, MutableSequence):
+            index = len(subobj) if part == '-' else part
+            new_doc = operation.apply(doc)
+            target = path_join(parts[:-1] + [index], pointer_cls)
+            return ([{'op': 'test', 'path': target, 'value': copied},
+                     {'op': 'remove', 'path': target}], new_doc)
+        existed = part in subobj
+        old = _json_copy(subobj[part]) if existed else None
+        new_doc = operation.apply(doc)
+        inverse = [{'op': 'test', 'path': path, 'value': copied}]
+        if existed:
+            inverse.append({'op': 'replace', 'path': path, 'value': old})
+        else:
+            inverse.append({'op': 'remove', 'path': path})
+        return inverse, new_doc
+
+    if kind == 'append':
+        # the non-RFC string append operation of JsonPatchWithAppend
+        suffix = _operation_value(operation)
+        subobj, part = pointer.to_last(doc)
+        if part is None:
+            return [], operation.apply(doc)
+        try:
+            old = _json_copy(subobj[part])
+        except (KeyError, IndexError, TypeError):
+            # applying reports the missing location
+            return [], operation.apply(doc)
+        new_doc = operation.apply(doc)
+        return ([{'op': 'test', 'path': path, 'value': old + suffix},
+                 {'op': 'replace', 'path': path, 'value': old}], new_doc)
+
+    raise InvalidJsonPatch("Unknown operation {0!r}".format(kind), op=operation)
+
+
 class JsonPatch:
     """A JSON Patch is an iterable of Patch Operations.
 
@@ -1160,6 +1332,57 @@ class JsonPatch:
             raise
 
         return obj
+
+    def invert(self, obj):
+        """Creates a patch that undoes this one on the given document.
+
+        The document is not changed. It is inspected while the operations
+        are applied to a copy of it, to capture the preimages of the values
+        they remove or replace, so that the inverse patch can restore them.
+        The inverse operations are in reverse order, and each operation
+        that removes or replaces a value is preceded by a 'test' of that
+        value, so applying the inverse patch fails with
+        :exc:`JsonPatchTestFailed` where the document was changed after
+        this patch was applied. For arrays that test is made at the index
+        the inverse operation uses, so an element that shifted away from
+        it is not removed or replaced by a stale index. An 'add' at the
+        end of an array ('-') is inverted at the index the element got,
+        and a 'move' is inverted by moving the value back, restoring a
+        member it overwrote.
+
+        A removed object member is restored without a guard, as a 'test'
+        can't check that a member is absent, and elements appended after
+        the last element of an array can't be detected either; every
+        other change of a value this patch touched is detected.
+
+        :param obj: JSON document the patch applies to, including arrays
+                    and scalar values.
+        :type obj: object
+
+        :return: The inverse patch.
+        :rtype: :class:`JsonPatch`
+
+        >>> patch = JsonPatch([
+        ...     {'op': 'replace', 'path': '/foo', 'value': 'qux'},
+        ...     {'op': 'add', 'path': '/numbers/-', 'value': 16},
+        ... ])
+        >>> doc = {'foo': 'bar', 'numbers': [1, 3, 4, 8]}
+        >>> inverse = patch.invert(doc)
+        >>> inverse.apply(patch.apply(doc)) == doc
+        True
+        >>> inverse.apply(doc)  # the patch was never applied to it
+        ... #doctest: +ELLIPSIS
+        Traceback (most recent call last):
+        ...
+        jsonpatch.JsonPatchTestFailed: ...
+        """
+        doc = copy.deepcopy(obj)
+        inverse = []
+        for operation in self._ops:
+            inverse_ops, doc = _invert_operation(operation, doc,
+                                                 self.pointer_cls)
+            inverse[0:0] = inverse_ops
+        return type(self)(inverse, pointer_cls=self.pointer_cls)
 
     def _get_operation(self, operation):
         if not isinstance(operation, Mapping):
