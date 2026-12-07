@@ -1,12 +1,15 @@
 # Copyright Amethyst Reese
 # Licensed under the MIT license
 
+import logging
 import sqlite3
 from collections.abc import AsyncIterator, Iterable
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .core import Connection
+
+LOG = logging.getLogger("aiosqlite")
 
 
 class Cursor:
@@ -31,6 +34,19 @@ class Cursor:
         """Execute the given function on the shared connection's thread."""
         return await self._conn._execute(fn, *args, **kwargs)
 
+    async def _fetch(self, fn, *args):
+        """Fetch rows, closing the cursor if conversion raises an exception."""
+        try:
+            return await self._execute(fn, *args)
+        except BaseException:
+            # A failing row factory (or other fetch error) leaves the cursor in
+            # an undefined state; close it, but keep the original exception.
+            try:
+                await self._execute(self._cursor.close)
+            except Exception:
+                LOG.exception("exception while closing cursor after fetch failure")
+            raise
+
     async def execute(
         self, sql: str, parameters: Optional[Iterable[Any]] = None
     ) -> "Cursor":
@@ -54,18 +70,18 @@ class Cursor:
 
     async def fetchone(self) -> Optional[sqlite3.Row]:
         """Fetch a single row."""
-        return await self._execute(self._cursor.fetchone)
+        return await self._fetch(self._cursor.fetchone)
 
     async def fetchmany(self, size: Optional[int] = None) -> Iterable[sqlite3.Row]:
         """Fetch up to `cursor.arraysize` number of rows."""
         args: tuple[int, ...] = ()
         if size is not None:
             args = (size,)
-        return await self._execute(self._cursor.fetchmany, *args)
+        return await self._fetch(self._cursor.fetchmany, *args)
 
     async def fetchall(self) -> Iterable[sqlite3.Row]:
         """Fetch all remaining rows."""
-        return await self._execute(self._cursor.fetchall)
+        return await self._fetch(self._cursor.fetchall)
 
     async def close(self) -> None:
         """Close the cursor."""

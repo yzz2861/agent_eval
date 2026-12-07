@@ -147,6 +147,22 @@ class Connection:
         cursor = self._conn.execute(sql, parameters)
         return cursor.fetchall()
 
+    def _execute_query(
+        self,
+        sql: str,
+        parameters: Iterable[Any],
+        row_factory: Optional[Callable[[sqlite3.Cursor, sqlite3.Row], object]],
+    ) -> sqlite3.Cursor:
+        cursor = self._conn.cursor()
+        if row_factory is not None:
+            cursor.row_factory = row_factory
+        try:
+            cursor.execute(sql, parameters)
+        except BaseException:
+            cursor.close()
+            raise
+        return cursor
+
     async def _execute(self, fn, *args, **kwargs):
         """Queue a function with the given arguments for execution."""
         if not self._running or not self._connection:
@@ -215,12 +231,23 @@ class Connection:
 
     @contextmanager
     async def execute(
-        self, sql: str, parameters: Optional[Iterable[Any]] = None
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        row_factory: Optional[Callable[[sqlite3.Cursor, sqlite3.Row], object]] = None,
     ) -> Cursor:
-        """Helper to create a cursor and execute the given query."""
+        """
+        Helper to create a cursor and execute the given query.
+
+        If ``row_factory`` is given, it is applied to the created cursor only,
+        overriding the connection's ``row_factory`` for this single query.
+        Cursors created without it keep the connection's ``row_factory`` as of
+        their creation time.
+        """
         if parameters is None:
             parameters = []
-        cursor = await self._execute(self._conn.execute, sql, parameters)
+        cursor = await self._execute(self._execute_query, sql, parameters, row_factory)
         return Cursor(self, cursor)
 
     @contextmanager

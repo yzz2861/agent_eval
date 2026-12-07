@@ -271,6 +271,153 @@ class SmokeTest(IsolatedAsyncioTestCase):
             rows = await cursor.fetchall()
             self.assertEqual(rows, [(10,), (24,), (16,)])
 
+    async def test_execute_row_factory(self):
+        def dict_factory(cursor, row):
+            return {d[0]: row[i] for i, d in enumerate(cursor.description)}
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table test_row_factory (i integer, k text)")
+            await db.execute("insert into test_row_factory values (1, 'one'), (2, 'two')")
+            await db.commit()
+
+            # per-query factory applies to fetchone and fetchmany
+            async with db.execute(
+                "select * from test_row_factory order by i", row_factory=dict_factory
+            ) as cursor:
+                self.assertEqual(await cursor.fetchone(), {"i": 1, "k": "one"})
+                self.assertEqual(await cursor.fetchmany(5), [{"i": 2, "k": "two"}])
+
+            # default conversion still comes from the connection
+            async with db.execute(
+                "select * from test_row_factory order by i"
+            ) as cursor:
+                row = await cursor.fetchone()
+                self.assertIsInstance(row, tuple)
+                self.assertEqual(row, (1, "one"))
+
+            # per-query factory applies to async iteration
+            async with db.execute(
+                "select * from test_row_factory order by i", row_factory=dict_factory
+            ) as cursor:
+                rows = [row async for row in cursor]
+                self.assertEqual(rows, [{"i": 1, "k": "one"}, {"i": 2, "k": "two"}])
+
+            # per-query factory applies to RETURNING cursors
+            async with db.execute(
+                "insert into test_row_factory values (3, 'three') returning i, k",
+                row_factory=dict_factory,
+            ) as cursor:
+                self.assertEqual(await cursor.fetchone(), {"i": 3, "k": "three"})
+            await db.rollback()
+
+            # existing cursors keep the factory chosen at creation time,
+            # even when the connection's row_factory is changed later
+            cursor = await db.execute(
+                "select * from test_row_factory order by i", row_factory=dict_factory
+            )
+            self.assertEqual(await cursor.fetchone(), {"i": 1, "k": "one"})
+            db.row_factory = aiosqlite.Row
+            self.assertEqual(await cursor.fetchall(), [{"i": 2, "k": "two"}])
+            await cursor.close()
+
+            # the connection's row_factory still applies by default
+            async with db.execute(
+                "select * from test_row_factory where i = 1"
+            ) as cursor:
+                row = await cursor.fetchone()
+                self.assertIsInstance(row, aiosqlite.Row)
+                self.assertEqual(row["k"], "one")
+
+            # and the per-query factory still overrides it
+            async with db.execute(
+                "select * from test_row_factory where i = 1", row_factory=dict_factory
+            ) as cursor:
+                self.assertEqual(await cursor.fetchone(), {"i": 1, "k": "one"})
+            db.row_factory = None
+
+    async def test_execute_row_factory_exception(self):
+        class FactoryError(Exception):
+            pass
+
+        def bad_factory(cursor, row):
+            raise FactoryError("boom")
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table test_row_factory_exc (i integer)")
+            await db.execute("insert into test_row_factory_exc values (1), (2)")
+            await db.commit()
+
+            cursor = await db.execute(
+                "select * from test_row_factory_exc", row_factory=bad_factory
+            )
+            with self.assertRaises(FactoryError):
+                await cursor.fetchone()
+
+            # the failed cursor is closed, and the connection still works
+            async with db.execute(
+                "select * from test_row_factory_exc order by i"
+            ) as cursor:
+                self.assertEqual(await cursor.fetchall(), [(1,), (2,)])
+
+    async def test_execute_row_factory_interleaved(self):
+        class FactoryError(Exception):
+            pass
+
+        def dict_factory(cursor, row):
+            return {d[0]: row[i] for i, d in enumerate(cursor.description)}
+
+        def bad_factory(cursor, row):
+            raise FactoryError("boom")
+
+        expected = [{"i": 1, "k": "one"}, {"i": 2, "k": "two"}]
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table test_row_factory_mix (i integer, k text)")
+            await db.execute(
+                "insert into test_row_factory_mix values (1, 'one'), (2, 'two')"
+            )
+            await db.commit()
+
+            for _ in range(3):
+                # dict rows from a per-query factory
+                async with db.execute(
+                    "select * from test_row_factory_mix order by i",
+                    row_factory=dict_factory,
+                ) as cursor:
+                    self.assertEqual(await cursor.fetchall(), expected)
+
+                # plain tuples from the default conversion
+                async with db.execute(
+                    "select * from test_row_factory_mix order by i"
+                ) as cursor:
+                    self.assertEqual(
+                        await cursor.fetchall(), [(1, "one"), (2, "two")]
+                    )
+
+                # a raising factory preserves its exception and closes the cursor
+                cursor = await db.execute(
+                    "select * from test_row_factory_mix order by i",
+                    row_factory=bad_factory,
+                )
+                with self.assertRaises(FactoryError):
+                    await cursor.fetchone()
+
+                # RETURNING through the same execute entry point
+                async with db.execute(
+                    "insert into test_row_factory_mix values (3, 'three')"
+                    " returning i, k",
+                    row_factory=dict_factory,
+                ) as cursor:
+                    self.assertEqual(await cursor.fetchone(), {"i": 3, "k": "three"})
+                await db.rollback()
+
+                # normal cursors can still be created after the exception
+                async with db.execute(
+                    "select * from test_row_factory_mix order by i"
+                ) as cursor:
+                    self.assertEqual(
+                        await cursor.fetchall(), [(1, "one"), (2, "two")]
+                    )
     async def test_enable_load_extension(self):
         """Assert that after enabling extension loading, they can be loaded"""
         async with aiosqlite.connect(self.db) as db:
