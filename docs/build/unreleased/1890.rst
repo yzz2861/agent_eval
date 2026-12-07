@@ -1,0 +1,13 @@
+.. change::
+    :tags: feature, operations, autogenerate
+
+    Added :meth:`~.Operations.validate_check_constraint` and
+    :class:`~alembic.operations.ops.ValidateCheckConstraintOp` as the
+    second phase of adding a CHECK constraint without validating existing
+    rows.  The operation renders ``ALTER TABLE ... VALIDATE CONSTRAINT``
+    on PostgreSQL and dialect-specific validation forms for Oracle and
+    SQL Server.  SQLite reports guidance to clean violating rows and use
+    batch table recreation.  The opt-in
+    ``alembic.ext.checkconstraint_byname`` autogenerate plugin can emit
+    the new operation when a reflected PostgreSQL ``NOT VALID`` check is
+    represented by an ordinary validated metadata CHECK constraint.

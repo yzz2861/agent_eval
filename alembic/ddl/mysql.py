@@ -7,6 +7,7 @@ import re
 from typing import Any
 from typing import TYPE_CHECKING
 
+from sqlalchemy import exc
 from sqlalchemy import schema
 from sqlalchemy import types as sqltypes
 from sqlalchemy.sql import elements
@@ -21,6 +22,7 @@ from .base import ColumnNullable
 from .base import ColumnType
 from .base import format_column_name
 from .base import format_server_default
+from .base import ValidateConstraint
 from .impl import DefaultImpl
 from .. import util
 from ..util import sqla_compat
@@ -597,3 +599,14 @@ def _mysql_drop_constraint(
             "No generic 'DROP CONSTRAINT' in MySQL - "
             "please specify constraint type"
         )
+
+
+@compiles(ValidateConstraint, "mysql", "mariadb")
+def visit_validate_constraint(
+    element: ValidateConstraint, compiler: MySQLDDLCompiler, **kw: Any
+) -> str:
+    raise exc.CompileError(
+        "MySQL and MariaDB do not support ALTER TABLE ... VALIDATE "
+        "CONSTRAINT. Clean violating rows and add the CHECK constraint, "
+        "or use ALTER TABLE ... ALTER CHECK <name> ENFORCED where supported."
+    )

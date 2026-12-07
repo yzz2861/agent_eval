@@ -604,6 +604,28 @@ def create_check_constraint(
 
     """
 
+def validate_check_constraint(
+    constraint_name: str | conv,
+    table_name: str,
+    *,
+    schema: str | None = None,
+    **kw: Any,
+) -> None:
+    """Validate an existing CHECK constraint.
+
+    Use this as the second step after adding a CHECK constraint with a
+    dialect-specific unvalidated option such as
+    ``postgresql_not_valid=True``.  It emits ``ALTER TABLE ... VALIDATE
+    CONSTRAINT`` where supported; SQLite and other dialects without native
+    validation use a batch recreation or their equivalent enforcement
+    workflow after historical rows are cleaned.
+
+    :param constraint_name: Name of the existing CHECK constraint.
+    :param table_name: String name of the source table.
+    :param schema: Optional schema name to operate within.
+
+    """
+
 def create_exclude_constraint(
     constraint_name: str, table_name: str, *elements: Any, **kw: Any
 ) -> Table | None:

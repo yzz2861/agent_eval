@@ -417,6 +417,23 @@ class DefaultImpl(metaclass=ImplMeta):
     def drop_constraint(self, const: Constraint, **kw: Any) -> None:
         self._exec(schema.DropConstraint(const, **kw))
 
+    def validate_check_constraint(
+        self,
+        constraint_name: str | quoted_name,
+        table_name: str,
+        *,
+        schema: str | quoted_name | None = None,
+        **kw: Any,
+    ) -> None:
+        """Validate an existing CHECK constraint."""
+        self._exec(
+            base.ValidateConstraint(
+                table_name,
+                constraint_name,
+                schema=schema,
+            )
+        )
+
     def rename_table(
         self,
         old_table_name: str,

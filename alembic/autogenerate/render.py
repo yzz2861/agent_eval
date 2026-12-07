@@ -463,6 +463,24 @@ def _add_check_constraint(
     }
 
 
+@renderers.dispatch_for(ops.ValidateCheckConstraintOp)
+def _validate_check_constraint(
+    autogen_context: AutogenContext, op: ops.ValidateCheckConstraintOp
+) -> str:
+    prefix = autogen_context.opts.get("alembic_module_prefix", "op.") or "op."
+    args = [
+        repr(_render_gen_name(autogen_context, op.constraint_name)),
+        repr(_ident(op.table_name)),
+    ]
+    if op.schema:
+        args.append("schema=%r" % _ident(op.schema))
+    args.extend(
+        f"{key}={_render_potential_expr(value, autogen_context)}"
+        for key, value in op.kw.items()
+    )
+    return f"{prefix}validate_check_constraint({', '.join(args)})"
+
+
 @renderers.dispatch_for(ops.DropConstraintOp)
 def _drop_constraint(
     autogen_context: AutogenContext, op: ops.DropConstraintOp

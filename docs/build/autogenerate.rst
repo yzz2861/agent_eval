@@ -277,6 +277,43 @@ CHECK constraints are explicitly named, ideally via a naming convention (see
 :doc:`naming`).   As always, the candidate migrations that autogenerate
 produces must be reviewed by hand.
 
+Deferring CHECK Validation
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+For a large table, a CHECK constraint can first be added without validating
+historical rows and later validated during a maintenance window.  On
+PostgreSQL, the first migration uses the existing dialect keyword::
+
+    op.create_check_constraint(
+        "ck_financial_archive_amount_nonnegative",
+        "financial_archive",
+        "amount_cents >= 0",
+        postgresql_not_valid=True,
+    )
+
+After historical rows have been cleaned, the second migration uses the new
+operation::
+
+    op.validate_check_constraint(
+        "ck_financial_archive_amount_nonnegative",
+        "financial_archive",
+    )
+
+The validation operation renders ``ALTER TABLE ... VALIDATE CONSTRAINT`` on
+PostgreSQL, ``ALTER TABLE ... MODIFY CONSTRAINT ... VALIDATE`` on Oracle,
+and ``ALTER TABLE ... WITH CHECK CHECK CONSTRAINT`` on SQL Server.  SQLite
+does not support either adding a CHECK with ``NOT VALID`` or validating an
+existing named CHECK with ``ALTER TABLE``; the recommended local workflow is
+to enforce new writes with triggers, count and clean historical violations,
+then use :meth:`~.Operations.batch_alter_table` to recreate the table with
+the final CHECK constraint.
+
+When the opt-in CHECK plugin is enabled and autogenerate compares a reflected
+PostgreSQL ``NOT VALID`` constraint with metadata that no longer sets
+``postgresql_not_valid=True``, it emits a
+:class:`~alembic.operations.ops.ValidateCheckConstraintOp` for the validation
+step.
+
 Notable 3rd-party libraries that extend the built-in Alembic autogenerate functionality
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

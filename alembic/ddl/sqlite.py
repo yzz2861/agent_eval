@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import cast
 from sqlalchemy import Computed
+from sqlalchemy import exc
 from sqlalchemy import JSON
 from sqlalchemy import schema
 from sqlalchemy import sql
@@ -16,8 +17,10 @@ from sqlalchemy import sql
 from .base import alter_table
 from .base import ColumnName
 from .base import format_column_name
+from .base import format_constraint_name
 from .base import format_table_name
 from .base import RenameTable
+from .base import ValidateConstraint
 from .impl import DefaultImpl
 from .. import util
 from ..util.sqla_compat import compiles
@@ -213,6 +216,17 @@ def visit_column_name(element: ColumnName, compiler: DDLCompiler, **kw) -> str:
         alter_table(compiler, element.table_name, element.schema),
         format_column_name(compiler, element.column_name),
         format_column_name(compiler, element.newname),
+    )
+
+
+@compiles(ValidateConstraint, "sqlite")
+def visit_validate_constraint(
+    element: ValidateConstraint, compiler: DDLCompiler, **kw: Any
+) -> str:
+    raise exc.CompileError(
+        "SQLite does not support ALTER TABLE ... VALIDATE CONSTRAINT. "
+        "Remove violating rows and use batch_alter_table() to recreate "
+        "the table with the CHECK constraint."
     )
 
 

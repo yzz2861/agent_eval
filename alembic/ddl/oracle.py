@@ -17,11 +17,13 @@ from .base import ColumnName
 from .base import ColumnNullable
 from .base import ColumnType
 from .base import format_column_name
+from .base import format_constraint_name
 from .base import format_server_default
 from .base import format_table_name
 from .base import format_type
 from .base import IdentityColumnDefault
 from .base import RenameTable
+from .base import ValidateConstraint
 from .impl import DefaultImpl
 from ..util.sqla_compat import compiles
 
@@ -173,6 +175,16 @@ def visit_rename_table(
     return "%s RENAME TO %s" % (
         alter_table(compiler, element.table_name, element.schema),
         format_table_name(compiler, element.new_table_name, None),
+    )
+
+
+@compiles(ValidateConstraint, "oracle")
+def visit_validate_constraint(
+    element: ValidateConstraint, compiler: OracleDDLCompiler, **kw: Any
+) -> str:
+    return "%s MODIFY CONSTRAINT %s VALIDATE" % (
+        alter_table(compiler, element.table_name, element.schema),
+        format_constraint_name(compiler, element.constraint_name),
     )
 
 

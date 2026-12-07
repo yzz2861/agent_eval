@@ -43,6 +43,13 @@ def _make_check_constraint(
     return const
 
 
+def _check_constraint_is_not_valid(constraint: CheckConstraint) -> bool:
+    postgresql_options = constraint.dialect_options.get("postgresql")
+    if postgresql_options is not None and postgresql_options.get("not_valid"):
+        return True
+    return bool(constraint.dialect_kwargs.get("postgresql_not_valid"))
+
+
 # Current behaviour is kinda unfortunate
 
 # | Meta     | Conn     | Action       | Note                          |
@@ -145,6 +152,28 @@ def _compare_check_constraints(
     ):
         metadata_obj = metadata_ck_by_name[existing_name]
         conn_obj = conn_ck_by_name[existing_name]
+
+        if (
+            _check_constraint_is_not_valid(conn_obj.const)
+            and not _check_constraint_is_not_valid(metadata_obj.const)
+            and autogen_context.run_object_filters(
+                metadata_obj.const,
+                metadata_obj.name,
+                "check_constraint",
+                False,
+                conn_obj.const,
+            )
+        ):
+            modify_table_ops.ops.append(
+                ops.ValidateCheckConstraintOp.from_constraint(conn_obj.const)
+            )
+            log.info(
+                "Detected validated CHECK constraint %r on table %r; "
+                "emitting validate_check_constraint",
+                existing_name,
+                tname,
+            )
+            continue
 
         comparison = metadata_obj.compare_to_reflected(conn_obj)
 

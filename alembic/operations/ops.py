@@ -875,6 +875,132 @@ class CreateCheckConstraintOp(AddConstraintOp):
         return operations.invoke(op)
 
 
+@Operations.register_operation("validate_check_constraint")
+class ValidateCheckConstraintOp(MigrateOperation):
+    """Represent validation of an existing CHECK constraint.
+
+    This operation renders ``ALTER TABLE ... VALIDATE CONSTRAINT`` on
+    dialects that support validating a constraint which was originally
+    added without checking existing rows (for example PostgreSQL's
+    ``NOT VALID`` mode).  Dialects without the corresponding DDL use
+    their supported migration path, such as SQLite's batch table
+    recreation.
+    """
+
+    constraint_type = "check"
+
+    def __init__(
+        self,
+        constraint_name: sqla_compat._ConstraintNameDefined,
+        table_name: str,
+        *,
+        schema: str | None = None,
+        condition: str | TextClause | ColumnElement[Any] | None = None,
+        **kw: Any,
+    ) -> None:
+        if constraint_name is None:
+            raise ValueError(
+                "A named CHECK constraint is required to validate it"
+            )
+        self.constraint_name = constraint_name
+        self.table_name = table_name
+        self.schema = schema
+        self.condition = condition
+        self.kw = kw
+
+    @classmethod
+    def from_constraint(
+        cls, constraint: CheckConstraint
+    ) -> ValidateCheckConstraintOp:
+        constraint_table = sqla_compat._table_for_constraint(constraint)
+        constraint_name = sqla_compat.constraint_name_or_none(constraint.name)
+        if constraint_name is None:
+            raise ValueError(
+                "A named CHECK constraint is required to validate it"
+            )
+        return cls(
+            constraint_name,
+            constraint_table.name,
+            schema=constraint_table.schema,
+            condition=cast("ColumnElement[Any]", constraint.sqltext),
+        )
+
+    @classmethod
+    def validate_check_constraint(
+        cls,
+        operations: Operations,
+        constraint_name: sqla_compat._ConstraintNameDefined,
+        table_name: str,
+        *,
+        schema: str | None = None,
+        **kw: Any,
+    ) -> None:
+        """Validate an existing CHECK constraint.
+
+        e.g.::
+
+            op.validate_check_constraint(
+                "ck_financial_archive_amount_nonnegative",
+                "financial_archive",
+            )
+
+        On PostgreSQL this emits::
+
+            ALTER TABLE financial_archive
+            VALIDATE CONSTRAINT ck_financial_archive_amount_nonnegative
+
+        The constraint must already exist.  When it was created with
+        ``postgresql_not_valid=True``, new writes were checked immediately
+        while historical rows were deferred until this operation runs.
+
+        :param constraint_name: Name of the existing CHECK constraint.
+        :param table_name: String name of the source table.
+        :param schema: Optional schema name to operate within.
+
+        """
+        op = cls(
+            constraint_name,
+            table_name,
+            schema=schema,
+            **kw,
+        )
+        return operations.invoke(op)
+
+    def to_diff_tuple(self) -> tuple[str, str, str]:
+        return (
+            "validate_check_constraint",
+            self.constraint_name,
+            self.table_name,
+        )
+
+    def reverse(self) -> MigrateOperation:
+        if self.condition is None:
+            raise NotImplementedError(
+                "VALIDATE CONSTRAINT has no single inverse DDL operation; "
+                "construct the operation with the constraint condition to "
+                "generate a drop-and-recreate downgrade"
+            )
+        return ModifyTableOps(
+            self.table_name,
+            [
+                DropConstraintOp(
+                    self.constraint_name,
+                    self.table_name,
+                    type_="check",
+                    schema=self.schema,
+                ),
+                CreateCheckConstraintOp(
+                    self.constraint_name,
+                    self.table_name,
+                    self.condition,
+                    schema=self.schema,
+                    postgresql_not_valid=True,
+                ),
+            ],
+            schema=self.schema,
+        )
+
+
 @Operations.register_operation("create_index")
 @BatchOperations.register_operation("create_index", "batch_create_index")
 class CreateIndexOp(MigrateOperation):

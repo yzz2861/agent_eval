@@ -57,6 +57,19 @@ class AlterTable(DDLElement):
         self.schema = schema
 
 
+class ValidateConstraint(AlterTable):
+    """Represent an ``ALTER TABLE ... VALIDATE CONSTRAINT`` statement."""
+
+    def __init__(
+        self,
+        table_name: str,
+        constraint_name: quoted_name | str,
+        schema: quoted_name | str | None = None,
+    ) -> None:
+        super().__init__(table_name, schema=schema)
+        self.constraint_name = constraint_name
+
+
 class RenameTable(AlterTable):
     def __init__(
         self,
@@ -316,6 +329,12 @@ def format_column_name(
     return compiler.preparer.quote(name)  # type: ignore[arg-type]
 
 
+def format_constraint_name(
+    compiler: DDLCompiler, name: quoted_name | str
+) -> quoted_name | str:
+    return compiler.preparer.quote(name)  # type: ignore[arg-type]
+
+
 def format_server_default(
     compiler: DDLCompiler,
     default: _ServerDefaultType | None,
@@ -339,6 +358,16 @@ def alter_table(
     schema: str | None,
 ) -> str:
     return "ALTER TABLE %s" % format_table_name(compiler, name, schema)
+
+
+@compiles(ValidateConstraint)
+def visit_validate_constraint(
+    element: ValidateConstraint, compiler: DDLCompiler, **kw: Any
+) -> str:
+    return "%s VALIDATE CONSTRAINT %s" % (
+        alter_table(compiler, element.table_name, element.schema),
+        format_constraint_name(compiler, element.constraint_name),
+    )
 
 
 def drop_column(

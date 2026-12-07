@@ -22,10 +22,12 @@ from .base import ColumnName
 from .base import ColumnNullable
 from .base import ColumnType
 from .base import format_column_name
+from .base import format_constraint_name
 from .base import format_server_default
 from .base import format_table_name
 from .base import format_type
 from .base import RenameTable
+from .base import ValidateConstraint
 from .impl import DefaultImpl
 from .. import util
 from ..util import sqla_compat
@@ -354,6 +356,16 @@ exec('alter table %(tname_quoted)s drop constraint ' + @const_name)""" % {
         "tname_quoted": format_table_name(compiler, tname, schema),
         "schema_dot": schema + "." if schema else "",
     }
+
+
+@compiles(ValidateConstraint, "mssql")
+def visit_validate_constraint(
+    element: ValidateConstraint, compiler: MSDDLCompiler, **kw: Any
+) -> str:
+    return "%s WITH CHECK CHECK CONSTRAINT %s" % (
+        alter_table(compiler, element.table_name, element.schema),
+        format_constraint_name(compiler, element.constraint_name),
+    )
 
 
 @compiles(AddColumn, "mssql")

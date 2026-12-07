@@ -440,6 +440,10 @@ class PostgresqlImpl(DefaultImpl):
     ) -> dict[str, Any]:
         options: dict[str, Any]
         options = reflected_object.get("dialect_options", {}).copy()  # type: ignore[attr-defined]  # noqa: E501
+        if kind == "check_constraint" and "not_valid" in options:
+            # The PostgreSQL inspector reports this as the raw option name;
+            # SQLAlchemy constraint constructors require the dialect prefix.
+            options["postgresql_not_valid"] = options.pop("not_valid")
         if not options.get("postgresql_include"):
             options.pop("postgresql_include", None)
         return options

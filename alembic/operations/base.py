@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from .ops import DropTableOp
     from .ops import ExecuteSQLOp
     from .ops import MigrateOperation
+    from .ops import ValidateCheckConstraintOp
     from ..ddl import DefaultImpl
     from ..runtime.migration import MigrationContext
 __all__ = ("Operations", "BatchOperations")
@@ -431,6 +432,7 @@ class AbstractOperations(util.ModuleClsProxy):
             | BulkInsertOp
             | DropTableOp
             | ExecuteSQLOp
+            | ValidateCheckConstraintOp
         ),
     ) -> None: ...
 
@@ -1027,6 +1029,29 @@ class Operations(AbstractOperations):
              :class:`~sqlalchemy.sql.elements.quoted_name`.
 
             """  # noqa: E501
+            ...
+
+        def validate_check_constraint(
+            self,
+            constraint_name: str | conv,
+            table_name: str,
+            *,
+            schema: str | None = None,
+            **kw: Any,
+        ) -> None:
+            """Validate an existing CHECK constraint.
+
+            This is the second step of adding a CHECK constraint without
+            validating existing rows.  On PostgreSQL it emits
+            ``ALTER TABLE ... VALIDATE CONSTRAINT``; dialects without
+            native support should use their equivalent migration strategy,
+            such as SQLite batch recreation after cleaning violating rows.
+
+            :param constraint_name: Name of the existing CHECK constraint.
+            :param table_name: String name of the source table.
+            :param schema: Optional schema name to operate within.
+
+            """
             ...
 
         def create_exclude_constraint(

@@ -240,6 +240,18 @@ def drop_constraint(
     )
 
 
+@Operations.implementation_for(ops.ValidateCheckConstraintOp)
+def validate_check_constraint(
+    operations: "Operations", operation: "ops.ValidateCheckConstraintOp"
+) -> None:
+    operations.impl.validate_check_constraint(
+        operation.constraint_name,
+        operation.table_name,
+        schema=operation.schema,
+        **operation.kw,
+    )
+
+
 @Operations.implementation_for(ops.BulkInsertOp)
 def bulk_insert(
     operations: "Operations", operation: "ops.BulkInsertOp"
