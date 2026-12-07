@@ -480,6 +480,44 @@ Controller API
         cancel all asyncio tasks for you.
 
 
+.. class:: ControllerReady
+
+    Readiness facts shared by :class:`ControllerStartResult` and
+    :class:`ControllerStopResult`.
+
+    .. attribute:: bound
+        :type: concurrent.futures.Future
+
+        Set when the listener has been created and bound.  A binding failure is
+        stored as the future's exception.
+
+    .. attribute:: factory
+        :type: concurrent.futures.Future
+
+        Set when the first protocol object has been constructed.  A factory
+        failure is stored as the future's exception.
+
+    .. attribute:: handoff
+        :type: concurrent.futures.Future
+
+        Set when the listener has been closed and its address can be reused.
+
+    Each signal also provides ``wait(timeout=None)``, ``is_set()`` and
+    ``__bool__``, so it can be used like a :class:`threading.Event` as well.
+
+
+.. class:: ControllerStartResult(ControllerReady)
+
+    Returned by :meth:`Controller.start`.  ``wait()`` waits for ``bound`` and
+    ``factory``; unpacking yields those two signals.
+
+
+.. class:: ControllerStopResult(ControllerReady)
+
+    Returned by :meth:`Controller.stop`.  ``wait()`` waits for ``handoff``;
+    unpacking yields that signal.
+
+
 .. class:: Controller(\
     handler, \
     hostname=None, \
@@ -576,7 +614,7 @@ Controller API
     In addition to those provided by :class:`BaseController`,
     this class provides the following:
 
-    .. method:: start() -> None
+    .. method:: start() -> ControllerStartResult
 
         :raises TimeoutError: if the server takes too long to get ready,
             exceeding the ``ready_timeout`` parameter.
@@ -592,6 +630,12 @@ Controller API
         if the server does not start within :attr:`ready_timeout` seconds,
         or if any other exception occurs in :meth:`~BaseController.factory`
         while creating the server.
+
+        The returned :class:`ControllerStartResult` exposes independent
+        completion signals for the listener binding (``bound``) and the first
+        protocol construction (``factory``).  Both signals can be waited on
+        synchronously (``.wait()``) or observed through the
+        :class:`~concurrent.futures.Future` API.
 
         .. important::
 
@@ -611,7 +655,7 @@ Controller API
                finally:
                    controller.stop()
 
-    .. method:: stop(no_assert=False) -> None
+    .. method:: stop(no_assert=False) -> ControllerStopResult
 
         :param no_assert: If ``True``, skip the assertion step so an ``AssertionError`` will
             not be raised if thread had not been started successfully.
@@ -622,6 +666,12 @@ Controller API
 
         Stop the server and the event loop, and cancel all tasks
         via :meth:`~BaseController.cancel_tasks`.
+
+        The returned :class:`ControllerStopResult` exposes the ``handoff``
+        signal, which is set once the listener has been closed and its address
+        can be bound by another controller.  If :meth:`~BaseController.factory`
+        is still blocked, the listening socket is closed directly so ``stop()``
+        does not prevent reusing the address.
 
 
 .. class:: UnixSocketController(\
