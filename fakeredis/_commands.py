@@ -12,6 +12,7 @@ from . import _msgs as msgs
 from ._command_args_parsing import RedisType
 from ._core import CommandItem, Database
 from ._helpers import SimpleError
+from .model import BaseModel
 from ._typing import ServerType, VersionType
 
 SUPPORTED_COMMANDS: dict[str, Signature] = {}  # Dictionary of supported commands name => Signature
@@ -96,7 +97,9 @@ class Signature:
                     and type_.type_ is not bytes
                 ):
                     default = type_.type_()
-                args_list[i] = CommandItem(arg, db, item, default=default)
+                command_item = args_list[i] = CommandItem(arg, db, item, default=default)
+                if isinstance(command_item.value, BaseModel):
+                    command_item.value.set_now_ms(int(db.time * 1000))
                 command_items.append(args_list[i])
 
         return args_list, command_items

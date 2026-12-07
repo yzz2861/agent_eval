@@ -27,7 +27,7 @@ class ExpiringMembersSet(BaseModel):
     def _expire_members(self) -> None:
         if not self._may_expire:
             return
-        now = current_time()
+        now = self._clock_ms()
         removed = [k for k, when_ms in self._values.items() if when_ms is not None and when_ms < now]
         for k in removed:
             self._values.pop(k)
@@ -35,8 +35,11 @@ class ExpiringMembersSet(BaseModel):
             self._members = None
         self._may_expire = any(v is not None for v in self._values.values())
 
+    def _clock_ms(self) -> int:
+        return self._now_ms if self._now_ms is not None else current_time()
+
     def set_member_expireat(self, key: bytes, when_ms: int) -> int:
-        now = current_time()
+        now = self._clock_ms()
         if when_ms <= now:
             self.discard(key)
             return 2
@@ -71,7 +74,7 @@ class ExpiringMembersSet(BaseModel):
 
     def __iter__(self) -> Iterator[bytes]:
         self._expire_members()
-        now = current_time()
+        now = self._clock_ms()
         return iter({k for k, when_ms in self._values.items() if when_ms is None or when_ms >= now})
 
     def __get__(self, instance: object, owner: None = None) -> set[bytes]:

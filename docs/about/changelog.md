@@ -15,6 +15,9 @@ toc_depth: 2
 
 ### 🐛 Bug Fixes
 
+- fix: hash-field expiry now follows the database's logical clock, so `HGETALL`/`HTTL`/`HPTTL`, key-level `PERSIST` and
+  transactions agree with key expiry, and tests can advance time without sleeping. A hash is removed once its last
+  field expires even when the expiry is only discovered by a read.
 - fix: clients created with `health_check_interval` no longer fail to connect with
   `Bad response from PING health check`, or hang when `retry_on_error` is set. This affected sync clients on redis-py
   8.2, `FakeAsyncRedis` on redis-py 5.0+ and `FakeAsyncValkey` (#658)

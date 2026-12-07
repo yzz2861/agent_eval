@@ -199,13 +199,16 @@ class FakeServer:
             if not items and not (self.server_type == "dragonfly" and index == 0):
                 continue
             now = db.time if db is not None else 0.0
+            now_ms = int(now * 1000)
             ttls_ms = [(item.expireat - now) * 1000 for item in items if item.expireat is not None]
             fields[f"db{index}"] = DbDetails(
                 db_num=index,
                 keys=len(items),
                 expires=len(ttls_ms),
                 avg_ttl=int(sum(ttls_ms) / len(ttls_ms)) if ttls_ms else 0,
-                subexpiry=sum(1 for item in items if isinstance(item.value, Hash) and item.value.has_volatile_fields()),
+                subexpiry=sum(
+                    1 for item in items if isinstance(item.value, Hash) and item.value.has_volatile_fields(now_ms)
+                ),
                 server_type=self.server_type,
                 server_version=self.version,
             )

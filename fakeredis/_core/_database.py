@@ -13,7 +13,10 @@ from typing import Any, Callable
 class Database(MutableMapping):  # type: ignore
     def __init__(self, lock: threading.Lock | None, *args: Any, **kwargs: Any) -> None:
         self._dict: dict[bytes, Any] = dict(*args, **kwargs)
-        self.time = 0.0
+        self._time = 0.0
+        # Set when a test assigns `time` directly. Commands then keep that logical clock instead of replacing it with
+        # the wall clock, so tests can advance either one by assignment without sleeping.
+        self._manual_time = False
         # (expiry, key) for every expiry ever stored, soonest first, so sweeping out expired keys only looks at the
         # ones that are due rather than at every key. Entries are not removed when a key is deleted or its expiry
         # changes: the stored item is the truth, and an entry that no longer matches it is skipped when it surfaces.
@@ -26,7 +29,22 @@ class Database(MutableMapping):  # type: ignore
     def swap(self, other: Database) -> None:
         self._dict, other._dict = other._dict, self._dict
         self._expiry_heap, other._expiry_heap = other._expiry_heap, self._expiry_heap
-        self.time, other.time = other.time, self.time
+        self._time, other._time = other._time, self._time
+        self._manual_time, other._manual_time = other._manual_time, self._manual_time
+
+    @property
+    def time(self) -> float:
+        return self._time
+
+    @time.setter
+    def time(self, value: float) -> None:
+        self._time = value
+        self._manual_time = True
+
+    def set_time_from_wall(self, now: float) -> None:
+        """Advance the logical clock for a command, unless a test has pinned it by assigning `time`."""
+        if not self._manual_time:
+            self._time = now
 
     def notify_watch(self, key: bytes) -> None:
         for sock in self._watches.get(key, set()):
@@ -69,6 +87,10 @@ class Database(MutableMapping):  # type: ignore
 
     def expired(self, item: Any) -> bool:
         return item.expireat is not None and item.expireat < self.time
+
+    @property
+    def time_ms(self) -> int:
+        return int(self.time * 1000)
 
     def schedule_expiry(self, key: bytes, expireat: float | None) -> None:
         """Record that the item stored at `key` now expires at `expireat`, so `_remove_expired` will find it."""
@@ -154,6 +176,9 @@ class CommandItem:
             self._expireat = item.expireat
         self.key = key
         self.db = db
+        # Whether the key was present when the command started. A read can expire the last hash field, which leaves
+        # an empty value that must still be written back (as a deletion) even though the command did not modify it.
+        self._existed = item is not None
         self._modified = False
         self._expireat_modified = False
 
@@ -192,6 +217,13 @@ class CommandItem:
         return self._modified or self._expireat_modified
 
     def writeback(self, remove_empty_val: bool = True) -> None:
+        if (
+            not self._modified
+            and self._existed
+            and getattr(self._value, "_model_type", None) == b"hash"
+            and len(self._value) == 0
+        ):
+            self._modified = True
         if self._modified:
             self.db.notify_watch(self.key)
             if not isinstance(self.value, bytes) and (self.value is None or (not self.value and remove_empty_val)):

@@ -28,7 +28,7 @@ class Hash(BaseModel):
         heap = self._expiry_heap
         if not heap:
             return
-        now = current_time()
+        now = self._clock_ms()
         while heap and heap[0][0] < now:
             _, k = heapq.heappop(heap)
             exp = self._expirations.get(k)
@@ -45,13 +45,17 @@ class Hash(BaseModel):
             heapq.heapify(heap)
         heapq.heappush(heap, (when_ms, key))
 
+    def _clock_ms(self) -> int:
+        """The logical time of the command reading this hash, or the wall clock outside a command."""
+        return self._now_ms if self._now_ms is not None else current_time()
+
     def take_expired_fields(self) -> list[bytes]:
         """Return fields that expired since the last call, clearing the buffer."""
         res, self._expired_fields = self._expired_fields, []
         return res
 
     def set_key_expireat(self, key: AnyStr, when_ms: int) -> int:
-        now = current_time()
+        now = self._clock_ms()
         key_bytes = asbytes(key)
         if when_ms <= now:
             self._values.pop(key_bytes, None)
@@ -61,11 +65,11 @@ class Hash(BaseModel):
         self._schedule_expiry(key_bytes, when_ms)
         return 1
 
-    def has_volatile_fields(self) -> bool:
+    def has_volatile_fields(self, now_ms: int | None = None) -> bool:
         """Whether a field still has a TTL that has not passed. Read-only: expires nothing and queues no notification."""
         if not self._expirations:
             return False
-        now = current_time()
+        now = self._clock_ms() if now_ms is None else now_ms
         return any(exp >= now for exp in self._expirations.values())
 
     def clear_key_expireat(self, key: AnyStr) -> bool:

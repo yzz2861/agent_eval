@@ -9,7 +9,7 @@ from fakeredis import _msgs as msgs
 from fakeredis._command_args_parsing import Float, Int, extract_args, parse_random_count_args
 from fakeredis._commands import Key, command
 from fakeredis._core import CommandItem
-from fakeredis._helpers import OK, SimpleError, SimpleString, casematch, current_time
+from fakeredis._helpers import OK, SimpleError, SimpleString, casematch
 from fakeredis.commands_mixins._mixin_base import CommandsMixinBase
 from fakeredis.model import Hash
 
@@ -215,14 +215,14 @@ class HashCommandsMixin(CommandsMixinBase):
         # and rejects anything past it while decoding.
         if self.server_type == "dragonfly" and seconds > DRAGONFLY_MAX_HASH_EXPIRE_SECONDS:
             raise SimpleError(msgs.INVALID_INT_MSG)
-        when_ms = current_time() + seconds * 1000
+        when_ms = self._db.time_ms + seconds * 1000
         return self._hexpire(key, when_ms, *args, command="hexpire")
 
     @command(name="HPEXPIRE", fixed=(Key(Hash), Int), repeat=(bytes,))
     def hpexpire(self, key: CommandItem, milliseconds: int, *args: bytes) -> list[int]:
         if milliseconds < 0:
             raise SimpleError(msgs.HEXPIRE_INVALID_TIME_MSG)
-        when_ms = current_time() + milliseconds
+        when_ms = self._db.time_ms + milliseconds
         return self._hexpire(key, when_ms, *args, command="hpexpire")
 
     @command(name="HEXPIREAT", fixed=(Key(Hash), Int), repeat=(bytes,))
@@ -271,13 +271,13 @@ class HashCommandsMixin(CommandsMixinBase):
     @command(name="HTTL", fixed=(Key(Hash),), repeat=(bytes,), server_types=("redis", "kividb"))
     def httl(self, key: CommandItem, *args: bytes) -> list[int]:
         curr_expireat_ms = self._get_expireat(b"HTTL", key, *args)
-        curr_time_ms = current_time()
+        curr_time_ms = self._db.time_ms
         return [((i - curr_time_ms) // 1000) if i > 0 else i for i in curr_expireat_ms]
 
     @command(name="HPTTL", fixed=(Key(Hash),), repeat=(bytes,), server_types=("redis", "kividb"))
     def hpttl(self, key: CommandItem, *args: bytes) -> list[int]:
         curr_expireat_ms = self._get_expireat(b"HPTTL", key, *args)
-        curr_time_ms = current_time()
+        curr_time_ms = self._db.time_ms
         return [(i - curr_time_ms) if i > 0 else i for i in curr_expireat_ms]
 
     @command(name="HGETDEL", fixed=(Key(Hash),), repeat=(bytes,), server_types=("redis", "kividb"))
@@ -304,7 +304,7 @@ class HashCommandsMixin(CommandsMixinBase):
         fields = _get_fields(left_args, command="hgetex")
         hash_val: Hash = key.value
 
-        when_ms = _get_when_ms(ex, px, exat, pxat)
+        when_ms = _get_when_ms(ex, px, exat, pxat, self._db.time_ms)
         res = []
         persisted_fields: list[bytes] = []
         expired_fields: list[bytes] = []
@@ -340,7 +340,7 @@ class HashCommandsMixin(CommandsMixinBase):
             raise SimpleError("Only one of FNX or FXX arguments can be specified")
         field_vals = _get_fields(left_args, with_values=True, command="hsetex")
         hash_val: Hash = key.value
-        when_ms = _get_when_ms(ex, px, exat, pxat)
+        when_ms = _get_when_ms(ex, px, exat, pxat, self._db.time_ms)
 
         field_keys = set(field_vals[::2])
         if fxx and len(field_keys - hash_val.getall().keys()) > 0:
@@ -415,13 +415,13 @@ def _get_fields(args: Sequence[bytes], with_values: bool = False, command: str =
     return fields
 
 
-def _get_when_ms(ex: int | None, px: int | None, exat: int | None, pxat: int | None) -> int | None:
+def _get_when_ms(ex: int | None, px: int | None, exat: int | None, pxat: int | None, now_ms: int) -> int | None:
     if any(value is not None and value < 0 for value in (ex, px, exat, pxat)):
         raise SimpleError(msgs.HEXPIRE_INVALID_TIME_MSG)
     if ex is not None:
-        when_ms = current_time() + ex * 1000
+        when_ms = now_ms + ex * 1000
     elif px is not None:
-        when_ms = current_time() + px
+        when_ms = now_ms + px
     elif exat is not None:
         when_ms = exat * 1000
     elif pxat is not None:
