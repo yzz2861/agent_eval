@@ -13,6 +13,9 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add jinja2.savepoint streaming block savepoints with byte-budget
+    commitment, context and namespace rollback, and synchronous/async stable
+    fallback routes.
 
 
 Version 3.1.6

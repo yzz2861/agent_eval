@@ -220,6 +220,20 @@ useful if you want to dig deeper into Jinja or :ref:`develop extensions
     :members: disable_buffering, enable_buffering, dump
 
 
+Block Savepoints
+----------------
+
+The jinja2.savepoint module provides streaming savepoints for explicit
+blocks that may be replaced by a stable fallback route. Output is buffered
+only up to a UTF-8 byte budget. A failure before the budget boundary discards
+the candidate output and restores tracked context and namespace changes; after
+the boundary, released bytes belong to the committed route and no fallback is
+appended.
+
+.. automodule:: jinja2.savepoint
+    :members:
+
+
 Autoescaping
 ------------
 
