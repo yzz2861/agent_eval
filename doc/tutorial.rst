@@ -525,6 +525,40 @@ and a load function to ``from_string``:
     {'foo': 1, 'bar': Decimal('1.10')}
 
 
+Stable identifiers for array elements
+-------------------------------------
+
+By default ``from_diff`` matches array elements by their JSON content and
+turns reordering into move operations for equal values. When the elements
+have a stable business identifier, pass it with ``key`` so that the same
+item is recognized even while its content changes, and reordering is
+expressed with a small number of ``move`` operations instead of removing
+and adding the whole array:
+
+.. code-block:: python
+
+    >>> src = {'tasks': [{'id': 'a', 'v': 1}, {'id': 'b', 'v': 2},
+    ...                  {'id': 'c', 'v': 3}]}
+    >>> dst = {'tasks': [{'id': 'c', 'v': 3}, {'id': 'a', 'v': 10},
+    ...                  {'id': 'b', 'v': 2}]}
+    >>> patch = jsonpatch.JsonPatch.from_diff(src, dst, key='id')
+    >>> patch.patch
+    [{'op': 'move', 'from': '/tasks/2', 'path': '/tasks/0'}, {'op': 'replace', 'path': '/tasks/1/v', 'value': 10}]
+    >>> patch.apply(src) == dst
+    True
+
+``key`` can be the name of a member of mapping elements (``key='id'``), a
+sequence of member names leading to a nested identifier
+(``key=('meta', 'id')``), or a callable called with each element
+(``key=lambda task: task['id']``). Elements without a usable key -- the
+member is missing, its value is ``None``, or the callable raises -- keep
+the usual content and position comparison, and repeated equal items or
+repeated keys are paired in occurrence order. Changes inside a matched
+element are still emitted as standard nested operations, as the
+``/tasks/1/v`` replace above shows. ``key`` is used with the default
+``optimization=True``.
+
+
 String append extension
 -----------------------
 

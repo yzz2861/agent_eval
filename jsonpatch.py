@@ -182,7 +182,8 @@ def apply_patch(doc, patch, in_place=False, pointer_cls=JsonPointer,
     return patch.apply(doc, in_place, atomic=atomic)
 
 
-def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
+def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False,
+               key=None):
     """Generates patch by comparing two document objects. Actually is
     a proxy to :meth:`JsonPatch.from_diff` method. The resulting patch
     transforms `src` into `dst`, so it has to be applied to `src` (or to a
@@ -205,6 +206,10 @@ def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
                               fails on documents that differ from `src` there.
     :type generate_test_ops: bool
 
+    :param key: Stable business identifier of array elements, see
+                :meth:`JsonPatch.from_diff` for the accepted forms.
+    :type key: str, sequence of str, or Callable
+
     :raises TypeError: if the documents differ in an object member whose
                        name is not a string, see :meth:`JsonPatch.from_diff`.
 
@@ -217,7 +222,8 @@ def make_patch(src, dst, pointer_cls=JsonPointer, generate_test_ops=False):
     """
 
     return JsonPatch.from_diff(src, dst, pointer_cls=pointer_cls,
-                               generate_test_ops=generate_test_ops)
+                               generate_test_ops=generate_test_ops,
+                               key=key)
 
 
 def path_split(path, pointer_cls=JsonPointer):
@@ -1029,7 +1035,7 @@ class JsonPatch:
     @classmethod
     def from_diff(
             cls, src, dst, optimization=True, dumps=None,
-            pointer_cls=JsonPointer, generate_test_ops=False,
+            pointer_cls=JsonPointer, generate_test_ops=False, key=None,
     ):
         """Creates JsonPatch instance based on comparison of two document
         objects. Json patch would be created for `src` argument against `dst`
@@ -1064,6 +1070,30 @@ class JsonPatch:
                                   fails on documents that differ from `src` there.
         :type generate_test_ops: bool
 
+        :param key: Stable business identifier for the elements of arrays.
+                    When given, elements that share a key on both sides are
+                    treated as the same item even when their content changed,
+                    and reordering is expressed with a small number of
+                    ``move`` operations instead of removing and adding the
+                    whole array. The accepted forms are:
+
+                    * a ``str`` naming a member of mapping elements, e.g.
+                      ``key='task_id'``;
+                    * a sequence of ``str`` naming a path of members inside
+                      nested mappings, e.g. ``key=('meta', 'id')``;
+                    * a callable called with each element, returning a
+                      hashable or JSON-serializable identifier, e.g.
+                      ``key=lambda task: task['id']``.
+
+                    Elements without a usable key (the member is missing,
+                    its value is ``None``, or the key callable raises) are
+                    matched by their JSON content as usual; repeated equal
+                    items and repeated keys are paired in occurrence order.
+                    Arrays in which no element has a key keep the ordinary
+                    content and position comparison. ``key`` is used with
+                    ``optimization=True`` (the default).
+        :type key: str, sequence of str, or Callable
+
         :return: :class:`JsonPatch` instance.
 
         :raises TypeError: if the documents differ in, or inside of, an
@@ -1083,7 +1113,8 @@ class JsonPatch:
         json_dumper = dumps or cls.json_dumper
         builder = DiffBuilder(src, dst, json_dumper, pointer_cls=pointer_cls,
                               optimization=optimization,
-                              generate_test_ops=generate_test_ops)
+                              generate_test_ops=generate_test_ops,
+                              key=key)
         builder._compare_values((), None, src, dst)
         ops = _json_copy(list(builder.execute()))
         return cls(ops, pointer_cls=pointer_cls)
@@ -1192,18 +1223,22 @@ class JsonPatchWithAppend(JsonPatch):
 
     @classmethod
     def from_diff(cls, src, dst, optimization=True, dumps=None,
-                  pointer_cls=JsonPointer, generate_test_ops=False):
+                  pointer_cls=JsonPointer, generate_test_ops=False,
+                  key=None):
         """Creates a patch, using append for string growth in object members.
 
         Root strings and scalar array elements retain standard diff behavior.
         Options follow JsonPatch.from_diff; optimization=False disables moves,
         while append remains enabled. With generate_test_ops=True, an append
         is preceded by a test of the original string.
+        ``key`` is passed through to :meth:`JsonPatch.from_diff` and enables
+        stable-identifier array matching as documented there.
         """
         json_dumper = dumps or cls.json_dumper
         builder = _AppendDiffBuilder(src, dst, json_dumper, pointer_cls=pointer_cls,
                                      optimization=optimization,
-                                     generate_test_ops=generate_test_ops)
+                                     generate_test_ops=generate_test_ops,
+                                     key=key)
         builder._compare_values((), None, src, dst)
         ops = _json_copy(list(builder.execute()))
         return cls(ops, pointer_cls=pointer_cls)
@@ -1212,7 +1247,7 @@ class JsonPatchWithAppend(JsonPatch):
 class DiffBuilder:
 
     def __init__(self, src_doc, dst_doc, dumps=json.dumps, pointer_cls=JsonPointer,
-                 optimization=True, generate_test_ops=False):
+                 optimization=True, generate_test_ops=False, key=None):
         self.dumps = dumps
         # json.dumps builds a JSONEncoder for every call; the default dumps
         # is called once per added and removed value, so cache its encoder
@@ -1221,6 +1256,7 @@ class DiffBuilder:
         self.pointer_cls = pointer_cls
         self.optimization = optimization
         self.generate_test_ops = generate_test_ops
+        self.key_getter = _key_getter(key) if key is not None else None
         # the index of the test operation preceding a remove operation, by
         # the id of the remove operation
         self.remove_tests = {}
@@ -1533,7 +1569,156 @@ class DiffBuilder:
 
         return runs
 
+    def _compare_keyed_lists(self, path, src, dst):
+        """Compares two arrays by the caller-provided stable identity.
+
+        Keyed elements are paired by their key token even when their content
+        changed; elements without a key fall back to content equality, with
+        repeated items paired in occurrence order. The structural change is
+        emitted as removes for items only in src, a shorter of two
+        directional placement scripts of moves, and adds for items only in
+        dst. Content changes inside paired elements are then diffed
+        recursively at their final dst index, so nested operations remain
+        standard RFC 6902 operations.
+
+        Returns ``False`` when no element on either side has a usable key,
+        so the caller uses the ordinary content and position comparison.
+        """
+        def token_of(item):
+            try:
+                raw_key = self.key_getter(item)
+            except Exception:
+                return None
+            if raw_key is None:
+                return None
+            return self._move_key(raw_key)
+
+        src_tokens = [token_of(item) for item in src]
+        dst_tokens = [token_of(item) for item in dst]
+        if not any(token is not None for token in src_tokens) and \
+                not any(token is not None for token in dst_tokens):
+            return False
+
+        src_to_dst = {}
+        dst_to_src = {}
+
+        def pair(src_index, dst_index):
+            src_to_dst[src_index] = dst_index
+            dst_to_src[dst_index] = src_index
+
+        # Order-preserving alignment first: the match key is the stable
+        # identity token for keyed elements (so a content update still
+        # matches), and the canonical content key for elements without one.
+        # SequenceMatcher keeps long unchanged runs as anchors, which lets a
+        # rotation and repeated equal items be expressed with few moves.
+        src_match_keys = [
+            ('id', token) if token is not None else ('content', self._move_key(item))
+            for item, token in zip(src, src_tokens)
+        ]
+        dst_match_keys = [
+            ('id', token) if token is not None else ('content', self._move_key(item))
+            for item, token in zip(dst, dst_tokens)
+        ]
+        matcher = SequenceMatcher(None, src_match_keys, dst_match_keys,
+                                  autojunk=(len(src_match_keys) *
+                                            len(dst_match_keys) >
+                                            _EXACT_MATCH_LIMIT))
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == 'equal':
+                for offset in range(i2 - i1):
+                    pair(i1 + offset, j1 + offset)
+
+        # Deterministic fallback for pairs the matcher left out: same
+        # identity token (occurrence order for duplicate keys), then equal
+        # content among elements without a key.
+        src_key_groups = {}
+        dst_key_groups = {}
+        for index, token in enumerate(src_tokens):
+            if token is not None and index not in src_to_dst:
+                src_key_groups.setdefault(token, []).append(index)
+        for index, token in enumerate(dst_tokens):
+            if token is not None and index not in dst_to_src:
+                dst_key_groups.setdefault(token, []).append(index)
+        for token, src_group in src_key_groups.items():
+            dst_group = dst_key_groups.get(token)
+            if dst_group is not None:
+                for src_index, dst_index in zip(src_group, dst_group):
+                    pair(src_index, dst_index)
+
+        src_content_groups = {}
+        dst_content_groups = {}
+        for index, token in enumerate(src_tokens):
+            if token is None and index not in src_to_dst:
+                content_key = self._move_key(src[index])
+                src_content_groups.setdefault(content_key, []).append(index)
+        for index, token in enumerate(dst_tokens):
+            if token is None and index not in dst_to_src:
+                content_key = self._move_key(dst[index])
+                dst_content_groups.setdefault(content_key, []).append(index)
+        for content_key, src_group in src_content_groups.items():
+            dst_group = dst_content_groups.get(content_key)
+            if dst_group is not None:
+                for src_index, dst_index in zip(src_group, dst_group):
+                    pair(src_index, dst_index)
+
+        deleted = [index for index in range(len(src))
+                   if index not in src_to_dst]
+        inserted = [index for index in range(len(dst))
+                    if index not in dst_to_src]
+
+        # Items only in src are removed from the end down, so the original
+        # indices stay valid while this phase is applied.
+        current = list(range(len(src)))
+        for src_index in sorted(deleted, reverse=True):
+            from_index = current.index(src_index)
+            location = _path_join(path, from_index)
+            if self.generate_test_ops:
+                self._insert_test(location, src[src_index])
+            self.insert({'op': 'remove', 'path': location})
+            current.pop(from_index)
+
+        # Pair order in dst, as src indices. Plan both placement directions
+        # and keep the shorter script, so a rotation costs the shorter side.
+        target_order = [dst_to_src[dst_index]
+                        for dst_index in range(len(dst))
+                        if dst_index in dst_to_src]
+        for from_index, to_index in _plan_array_moves(current, target_order):
+            self.insert({
+                'op': 'move',
+                'from': _path_join(path, from_index),
+                'path': _path_join(path, to_index),
+            })
+        current = list(target_order)
+
+        # Items only in dst are added from the end of dst down; the index is
+        # the current insertion point just before the placed suffix.
+        for dst_index in sorted(inserted, reverse=True):
+            placed_suffix = len(dst) - 1 - dst_index
+            to_index = len(current) - placed_suffix
+            self.insert({
+                'op': 'add',
+                'path': _path_join(path, to_index),
+                'value': dst[dst_index],
+            })
+            current.insert(to_index, None)
+
+        # Content changes of paired elements are diffed at their final dst
+        # index; the structural phases above have already reached dst order
+        # by the time these operations apply.
+        for dst_index in range(len(dst)):
+            src_index = dst_to_src.get(dst_index)
+            if src_index is None:
+                continue
+            self._compare_values(path, dst_index,
+                                 src[src_index], dst[dst_index])
+
+        return True
+
     def _compare_lists(self, path, src, dst):
+        if self.key_getter is not None and self.optimization and \
+                self._compare_keyed_lists(path, src, dst):
+            return
+
         # The list has become dst[:j1] + src[i1:] when a run is compared, so
         # src[i1] is at index j1
         for i1, i2, j1, j2 in self._differing_runs(src, dst):
@@ -1630,6 +1815,76 @@ class _NonStringKey(str):
 def _member_name(key):
     """ The part of an operation for the object key """
     return key if isinstance(key, str) else _NonStringKey(key)
+
+
+def _key_getter(key):
+    """ Builds the extraction of a stable business identifier from elements.
+
+    ``key`` is a string naming a member of mapping elements, a sequence of
+    strings naming a path of members inside nested mappings, or a callable
+    called with each element and returning its identifier. The returned
+    getter yields ``None`` for elements that have no usable key, which makes
+    the diff fall back to content and position matching.
+    """
+    if callable(key):
+        return key
+    if isinstance(key, str):
+        field = key
+
+        def getter(item):
+            if isinstance(item, MutableMapping) and field in item:
+                return item[field]
+            return None
+
+        return getter
+    if isinstance(key, (tuple, list)) and key and \
+            all(isinstance(part, str) for part in key):
+        fields = tuple(key)
+
+        def getter(item):
+            current = item
+            for field in fields:
+                if isinstance(current, MutableMapping) and field in current:
+                    current = current[field]
+                else:
+                    return None
+            return current
+
+        return getter
+    raise TypeError(
+        "key must be a member name (str), a sequence of member names, "
+        "or a callable, not {0!r}".format(key))
+
+
+def _plan_array_moves(src_order, dst_order):
+    """ Plans move operations turning ``src_order`` into ``dst_order``.
+
+    Both arguments are sequences of the same unique element references, in
+    source and target order. Two placement sweeps are simulated (left to
+    right and right to left) and the shorter script is returned; each pair
+    is ``(from_index, path_index)`` with RFC 6902 move semantics, where the
+    source element is removed first and inserted at the path index in the
+    resulting array. For a rotation the shorter sweep uses the shorter side.
+    """
+    def sweep(forward):
+        current = list(src_order)
+        operations = []
+        positions = (range(len(dst_order)) if forward
+                     else range(len(dst_order) - 1, -1, -1))
+        for position in positions:
+            wanted = dst_order[position]
+            if current[position] == wanted:
+                continue
+            source = current.index(wanted)
+            current.pop(source)
+            current.insert(position, wanted)
+            operations.append((source, position))
+        return operations
+
+    left_to_right = sweep(True)
+    right_to_left = sweep(False)
+    return left_to_right if len(left_to_right) <= len(right_to_left) \
+        else right_to_left
 
 
 def _positional_cost(old, new):

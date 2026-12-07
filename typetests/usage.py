@@ -62,6 +62,12 @@ assert_type(JsonPatch.from_string('[]'), JsonPatch)
 assert_type(JsonPatch.from_string(b'[]', loads=json.loads), JsonPatch)
 assert_type(JsonPatch.from_string(bytearray(b'[]')), JsonPatch)
 assert_type(JsonPatch.from_diff(doc, {}, optimization=False), JsonPatch)
+assert_type(JsonPatch.from_diff(doc, {}, key='id'), JsonPatch)
+assert_type(
+    JsonPatch.from_diff(doc, {}, key=lambda item: item.get('id')),
+    JsonPatch,
+)
+assert_type(jsonpatch.make_patch(doc, {}, key=('meta', 'id')), JsonPatch)
 assert_type(JsonPatch.operations['add'], type[PatchOperation])
 assert_type(JsonPatch.operations, MappingProxyType[str, type[PatchOperation]])
 

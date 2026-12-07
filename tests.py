@@ -2696,6 +2696,212 @@ class CustomPathSyntaxTests(unittest.TestCase):
              ('a', 'l', '1'), ('a', 'l', '2')])
 
 
+class KeyedDiffTests(unittest.TestCase):
+    """ Stable business identifiers let from_diff express reordering with
+    few move operations while keeping nested changes standard. """
+
+    def _rotation_case(self):
+        src = [{'id': i, 'v': i} for i in range(6)]
+        dst = [copy.deepcopy(item) for item in src]
+        # rotate the segment of ids 1..4 left by two: [1, 2, 3, 4] -> [3, 4, 1, 2]
+        segment = dst[1:5]
+        dst[1:5] = segment[2:] + segment[:2]
+        # delete id 5 and update id 2 and id 4, one of them moved
+        dst = [item for item in dst if item['id'] != 5]
+        by_id = {item['id']: item for item in dst}
+        by_id[2]['v'] = 20
+        by_id[4]['v'] = 40
+        return src, dst
+
+    def test_key_field_rotation_with_updates(self):
+        src, dst = self._rotation_case()
+        patch = jsonpatch.JsonPatch.from_diff(src, dst, key='id')
+        self.assertEqual(patch.apply(src), dst)
+        moves = [(op['from'], op['path']) for op in patch.patch
+                 if op['op'] == 'move']
+        # Either placement direction is optimal for this half-turn; the
+        # planner keeps the shorter tie-breaking script below.
+        self.assertIn(moves, [
+            [('/2', '/4'), ('/1', '/3')],
+            [('/3', '/1'), ('/4', '/2')],
+        ])
+        self.assertEqual(sum(op['op'] == 'move' for op in patch.patch), 2)
+        replaces = {op['path']: op['value'] for op in patch.patch
+                    if op['op'] == 'replace'}
+        self.assertEqual(replaces, {'/2/v': 40, '/4/v': 20})
+        # the deleted task is removed once; the updated tasks stay in place
+        # as matched entities and are not removed and re-added
+        self.assertEqual(
+            [op for op in patch.patch if op['op'] == 'remove'],
+            [{'op': 'remove', 'path': '/5'}])
+        self.assertFalse(any(op['op'] == 'add' for op in patch.patch))
+
+    def test_key_callable_and_nested_path(self):
+        src, dst = self._rotation_case()
+        for key in (lambda item: item['id'], ('id',), ['id']):
+            with self.subTest(key=key):
+                patch = jsonpatch.JsonPatch.from_diff(src, dst, key=key)
+                self.assertEqual(patch.apply(src), dst)
+                self.assertEqual(
+                    sum(op['op'] == 'move' for op in patch.patch), 2)
+
+    def test_key_works_with_make_patch_and_append_builder(self):
+        src, dst = self._rotation_case()
+        patch = jsonpatch.make_patch(src, dst, key='id')
+        self.assertEqual(patch.apply(src), dst)
+        append_patch = jsonpatch.JsonPatchWithAppend.from_diff(
+            src, dst, key='id')
+        self.assertEqual(append_patch.apply(src), dst)
+        self.assertEqual(
+            sum(op['op'] == 'move' for op in append_patch.patch), 2)
+
+    def test_key_with_test_ops(self):
+        src, dst = self._rotation_case()
+        patch = jsonpatch.JsonPatch.from_diff(
+            src, dst, key='id', generate_test_ops=True)
+        self.assertEqual(patch.apply(src), dst)
+        self.assertTrue(any(op['op'] == 'test' for op in patch.patch))
+        again = jsonpatch.JsonPatch.from_string(patch.to_string())
+        self.assertEqual(again.apply(copy.deepcopy(src)), dst)
+
+    def test_key_under_nested_document_path(self):
+        src = {'tasks': [{'tid': 'a', 'v': 1}, {'tid': 'b', 'v': 2},
+                         {'tid': 'c', 'v': 3}]}
+        dst = {'tasks': [{'tid': 'c', 'v': 3}, {'tid': 'a', 'v': 10},
+                         {'tid': 'b', 'v': 2}]}
+        patch = jsonpatch.JsonPatch.from_diff(src, dst, key='tid')
+        self.assertEqual(patch.apply(src), dst)
+        self.assertEqual(
+            [(op['from'], op['path']) for op in patch.patch
+             if op['op'] == 'move'],
+            [('/tasks/2', '/tasks/0')])
+        self.assertIn({'op': 'replace', 'path': '/tasks/1/v', 'value': 10},
+                     patch.patch)
+
+    def test_keyless_items_fall_back_to_content(self):
+        src = [{'id': 0}, {'name': 'keyless', 'v': 1}, {'id': 2},
+               {'id': 3}, {'id': 4}]
+        dst = [copy.deepcopy(item) for item in src]
+        dst[0:5] = dst[3:] + dst[:3]  # rotate left by 3
+        patch = jsonpatch.JsonPatch.from_diff(src, dst, key='id')
+        self.assertEqual(patch.apply(src), dst)
+        result = patch.apply(copy.deepcopy(src))
+        self.assertEqual(result[3], {'name': 'keyless', 'v': 1})
+
+        # a keyless item whose content changes has no identity: remove + add
+        src2 = [{'name': 'keyless', 'v': 1}, {'id': 1}]
+        dst2 = [{'name': 'keyless', 'v': 2}, {'id': 1}]
+        patch2 = jsonpatch.JsonPatch.from_diff(src2, dst2, key='id')
+        self.assertEqual(patch2.apply(src2), dst2)
+        # the changed keyless element is not identified: its remove and add
+        # at the same position merge into a standard replace
+        self.assertEqual(patch2.patch, [
+            {'op': 'replace', 'path': '/0',
+             'value': {'name': 'keyless', 'v': 2}}])
+
+        # a key applied to arrays of non-mapping elements falls back
+        src3 = [1, 2, 3, 4]
+        dst3 = [3, 4, 1, 2]
+        patch3 = jsonpatch.JsonPatch.from_diff(src3, dst3, key='id')
+        self.assertEqual(patch3.apply(src3), dst3)
+
+    def test_duplicate_keys_are_paired_in_order(self):
+        src = [{'id': 'DUP', 'v': 1}, {'id': 'a', 'v': 1},
+               {'id': 'DUP', 'v': 1}, {'id': 'b', 'v': 2},
+               {'id': 'DUP', 'v': 1}]
+        dst = [copy.deepcopy(item) for item in src]
+        dst[0:5] = dst[2:] + dst[:2]
+        patch = jsonpatch.JsonPatch.from_diff(src, dst, key='id')
+        self.assertEqual(patch.apply(src), dst)
+        result = patch.apply(copy.deepcopy(src))
+        self.assertEqual(
+            sum(item == {'id': 'DUP', 'v': 1} for item in result), 3)
+
+    def test_missing_key_value_and_raising_callable(self):
+        src = [{'id': 1}, {'other': True}, {'id': None}, {'id': 3}]
+        dst = [{'id': 3}, {'id': 1, 'changed': True},
+               {'other': True}, {'id': None}]
+        patch = jsonpatch.JsonPatch.from_diff(
+            src, dst, key=lambda item: item['id'])
+        self.assertEqual(patch.apply(src), dst)
+        patch2 = jsonpatch.JsonPatch.from_diff(src, dst, key='id')
+        self.assertEqual(patch2.apply(src), dst)
+
+    def test_invalid_key_type(self):
+        with self.assertRaises(TypeError):
+            jsonpatch.JsonPatch.from_diff([{'id': 1}], [{'id': 1}],
+                                          key=123)
+
+    def test_key_ignored_when_optimization_disabled(self):
+        src, dst = self._rotation_case()
+        patch = jsonpatch.JsonPatch.from_diff(
+            src, dst, key='id', optimization=False)
+        self.assertEqual(patch.apply(src), dst)
+        self.assertFalse(any(op['op'] == 'move' for op in patch.patch))
+
+    def test_keyed_diff_20000_tasks_acceptance(self):
+        # Data-service acceptance: 20k tasks per side, a segment rotation,
+        # two deletions and three updates, plus keyless and repeated items.
+        count = 20000
+        segment_a, segment_b, shift = 3000, 8000, 137
+        src = []
+        for i in range(count):
+            if i % 211 == 0:
+                src.append({'kind': 'keyless', 'name': 'keyless-%05d' % i,
+                            'v': i % 13})
+            elif i % 131 == 0:
+                src.append({'tid': 'DUP', 'kind': 'dup',
+                            'name': 'dup-content', 'v': 7})
+            elif i % 173 == 0:
+                src.append({'kind': 'keyless-dup', 'name': 'same-keyless',
+                            'v': 3})
+            else:
+                src.append({'tid': 'T%06d' % i, 'kind': 'task',
+                            'name': 'task-%05d' % i, 'v': i % 100})
+        dst = copy.deepcopy(src)
+        segment = dst[segment_a:segment_b]
+        dst[segment_a:segment_b] = segment[shift:] + segment[:shift]
+
+        def delete_tid(doc, tid):
+            for index, item in enumerate(doc):
+                if (isinstance(item, dict) and item.get('tid') == tid
+                        and tid != 'DUP'):
+                    del doc[index]
+                    return
+            raise KeyError(tid)
+
+        delete_tid(dst, 'T003010')
+        delete_tid(dst, 'T019999')
+
+        def update_tid(doc, tid, changes):
+            for item in doc:
+                if (isinstance(item, dict) and item.get('tid') == tid
+                        and tid != 'DUP'):
+                    item.update(changes)
+                    return
+            raise KeyError(tid)
+
+        update_tid(dst, 'T003500', {'status': 'done', 'score': 99})
+        update_tid(dst, 'T003501', {'name': 'renamed-T003501'})
+        update_tid(dst, 'T000500', {'v': 12345})
+
+        patch = jsonpatch.JsonPatch.from_diff(src, dst, key='tid')
+        self.assertEqual(patch.apply(src), dst)
+        move_count = sum(op['op'] == 'move' for op in patch.patch)
+        # the rotation shorter side is 137; the deleted prefix item and the
+        # aligned duplicates keep the move count at that scale
+        self.assertLessEqual(move_count, shift + 3)
+        self.assertLess(move_count, count // 50)
+        self.assertTrue({op['op'] for op in patch.patch} <=
+                        {'add', 'remove', 'replace', 'move', 'test'})
+        result = patch.apply(copy.deepcopy(src))
+        for index in (0, 211, 9917):
+            marker = src[index]
+            self.assertEqual(
+                [k for k, item in enumerate(result) if item == marker],
+                [k for k, item in enumerate(dst) if item == marker])
+
+
 class CustomJsonPointerTests(unittest.TestCase):
 
     def test_json_patch_from_string(self):
