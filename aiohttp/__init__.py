@@ -52,6 +52,12 @@ from .client import (
 from .client_middleware_digest_auth import DigestAuthMiddleware
 from .client_middlewares import ClientHandlerType, ClientMiddlewareType
 from .compression_utils import set_zlib_backend
+from .connection_lease import (
+    ConnectionLease,
+    ConnectionLeaseBusyError,
+    ConnectionLeaseClosedError,
+    ConnectionLeaseError,
+)
 from .connector import AddrInfoType, SocketFactoryType
 from .cookiejar import CookieJar, DummyCookieJar
 from .formdata import FormData
@@ -129,6 +135,10 @@ __all__: tuple[str, ...] = (
     "ClientError",
     "ClientHttpProxyError",
     "ClientOSError",
+    "ConnectionLease",
+    "ConnectionLeaseBusyError",
+    "ConnectionLeaseClosedError",
+    "ConnectionLeaseError",
     "ClientPayloadError",
     "ClientProxyConnectionError",
     "ClientResponse",

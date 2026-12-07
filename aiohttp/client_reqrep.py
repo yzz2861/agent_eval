@@ -436,6 +436,7 @@ class ClientResponse(HeadersMixin):
     _continue: asyncio.Future[bool] | None = None
     _source_traceback: traceback.StackSummary | None = None
     _session: "ClientSession | None" = None
+    _connection_lease: Any | None = None
     # set up by ClientRequest after ClientResponse object creation
     # post-init stage allows to not change ctor signature
     _closed = True  # to allow __del__ for non-initialized properly response
@@ -782,6 +783,8 @@ class ClientResponse(HeadersMixin):
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+        if self._connection_lease is not None:
+            self._connection_lease._note_response_closed(self)
 
     def release(self) -> None:
         if not self._released:
@@ -791,6 +794,8 @@ class ClientResponse(HeadersMixin):
 
         self._cleanup_writer()
         self._release_connection()
+        if self._connection_lease is not None:
+            self._connection_lease._note_response_released(self)
 
     @property
     def ok(self) -> bool:
@@ -888,6 +893,8 @@ class ClientResponse(HeadersMixin):
         protocol = self._connection and self._connection.protocol
         if protocol is None or not protocol.upgraded:
             await self._wait_released()  # Underlying connection released
+        if self._connection_lease is not None:
+            self._connection_lease._note_response_consumed(self)
         return self._body
 
     def get_encoding(self) -> str:
@@ -988,6 +995,8 @@ class ClientRequestBase:
 
     _upload_tracker: UploadTracker | None = None
     _upload_gen = 0
+
+    _connection_lease: Any | None = None
 
     _skip_auto_headers: "CIMultiDict[None] | None" = None
 

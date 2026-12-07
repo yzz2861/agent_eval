@@ -590,6 +590,33 @@ The client session supports the context manager protocol for self closing.
       :return ClientResponse: a :class:`client response <ClientResponse>`
          object.
 
+   .. method:: connection_lease()
+
+      Create a short-lived :class:`~aiohttp.ConnectionLease` for a sequential
+      group of requests to one endpoint. Use the lease as an asynchronous
+      context manager and make requests through its ``get``, ``post``, or
+      :meth:`~aiohttp.ConnectionLease.request` methods::
+
+          async with session.connection_lease() as lease:
+              async with lease.get("http://device/zero") as response:
+                  zero = await response.json()
+              async with lease.get("http://device/read") as response:
+                  reading = await response.json()
+
+      The first request selects the connection used by the group. Every
+      later request through the lease reuses that same connection, and it is
+      kept out of the ordinary connector pool until the lease exits normally.
+      The previous response must be fully consumed before the next lease
+      request starts; otherwise
+      :class:`~aiohttp.ConnectionLeaseBusyError` is raised. If the server
+      closes the pinned connection, the group fails and the request is not
+      retried on a new connection. A healthy connection is returned to the
+      connector pool when the lease context exits.
+
+      :return ConnectionLease: a connection lease bound to the session.
+
+      .. versionadded:: 4.0
+
    .. method:: get(url, *, allow_redirects=True, **kwargs)
       :async:
 
@@ -887,6 +914,66 @@ The client session supports the context manager protocol for self closing.
 
       Session is switched to closed state anyway.
 
+
+
+Connection Leases
+-----------------
+
+.. class:: ConnectionLease
+   :canonical: aiohttp.connection_lease.ConnectionLease
+
+   A short-lived group of sequential requests pinned to one TCP connection.
+   Instances are created by :meth:`ClientSession.connection_lease` and are
+   asynchronous context managers. A lease is intended for device protocols
+   whose state is bound to a connection, such as separate ``/zero`` and
+   ``/read`` calls.
+
+   .. method:: request(method, url, **kwargs)
+
+      Create a request bound to this lease. The returned object is both
+      awaitable and an asynchronous context manager, matching
+      :meth:`ClientSession.request`. All requests in one lease must be
+      sequential and each response must be consumed before the next request.
+
+   .. method:: get(url, **kwargs)
+   .. method:: post(url, **kwargs)
+   .. method:: put(url, **kwargs)
+   .. method:: patch(url, **kwargs)
+   .. method:: delete(url, **kwargs)
+   .. method:: head(url, **kwargs)
+   .. method:: options(url, **kwargs)
+
+      Convenience wrappers for :meth:`request`.
+
+   .. method:: close()
+      :async:
+
+      Release the lease. A healthy pinned connection is returned to the
+      connector pool; a broken or dirty connection is closed.
+
+   .. attribute:: closed
+
+      ``True`` after the lease has been closed.
+
+   .. attribute:: failed
+
+      ``True`` if the pinned connection or a lease request failed.
+
+   .. exception:: ConnectionLeaseError
+
+      Base class for lease usage and lifecycle errors.
+
+   .. exception:: ConnectionLeaseBusyError
+
+      Raised when a second request starts before the previous leased response
+      has been consumed, or when a lease is used concurrently.
+
+   .. exception:: ConnectionLeaseClosedError
+
+      Raised when a request uses a closed or failed lease. A peer-initiated
+      disconnect during a group normally propagates the underlying
+      :class:`~aiohttp.ServerDisconnectedError`; the failed lease then refuses
+      to continue on another connection.
 
 
 Basic API

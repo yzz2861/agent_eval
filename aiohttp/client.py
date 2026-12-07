@@ -86,6 +86,7 @@ from .client_ws import (
     ClientWebSocketResponse,
     ClientWSTimeout,
 )
+from .connection_lease import ConnectionLease
 from .connector import BaseConnector, NamedPipeConnector, TCPConnector, UnixConnector
 from .cookiejar import CookieJar, _UnlimitedCookieJar
 from .helpers import (
@@ -212,6 +213,7 @@ class _RequestOptions(TypedDict, total=False):
     max_headers: int | None
     middlewares: Sequence[ClientMiddlewareType] | None
     upload_tracker: UploadTracker | None
+    connection_lease: ConnectionLease | None
 
 
 class _WSConnectOptions(TypedDict, total=False):
@@ -282,10 +284,16 @@ class _SessionOptions(TypedDict, total=False):
 async def _connect_and_send_request(req: ClientRequest) -> ClientResponse:
     connector = req._session._connector
     assert connector is not None
+    lease = req._connection_lease
     if (tracker := req._upload_tracker) is not None:
         req._upload_gen = tracker._attempt_started()
     try:
-        conn = await connector.connect(req, traces=req._traces, timeout=req._timeout)
+        if lease is None:
+            conn = await connector.connect(
+                req, traces=req._traces, timeout=req._timeout
+            )
+        else:
+            conn = await lease._connect(req, traces=req._traces, timeout=req._timeout)
     except TimeoutError as exc:
         raise ConnectionTimeoutError(f"Connection timeout to host {req.url}") from exc
 
@@ -298,7 +306,9 @@ async def _connect_and_send_request(req: ClientRequest) -> ClientResponse:
         except BaseException:
             resp.close()
             raise
-    except BaseException:
+    except BaseException as exc:
+        if lease is not None:
+            lease._fail(exc)
         conn.close()
         raise
     return resp
@@ -545,6 +555,7 @@ class ClientSession:
         max_headers: int | None = None,
         middlewares: Sequence[ClientMiddlewareType] | None = None,
         upload_tracker: UploadTracker | None = None,
+        connection_lease: ConnectionLease | None = None,
     ) -> ClientResponse:
         # NOTE: timeout clamps existing connect and read timeouts.  We cannot
         # set the default to None because we need to detect if the user wants
@@ -669,7 +680,9 @@ class ClientSession:
             with timer:
                 # https://www.rfc-editor.org/rfc/rfc9112.html#name-retrying-requests
                 retry_persistent_connection = (
-                    self._retry_connection and method in IDEMPOTENT_METHODS
+                    connection_lease is None
+                    and self._retry_connection
+                    and method in IDEMPOTENT_METHODS
                 )
                 while True:
                     url, auth_from_url = strip_auth_from_url(url)
@@ -775,6 +788,8 @@ class ClientSession:
                     )
                     req._upload_tracker = upload_tracker
 
+                    req._connection_lease = connection_lease
+
                     # Apply middleware (if any) - per-request middleware overrides session middleware
                     effective_middlewares = (
                         self._middlewares if middlewares is None else tuple(middlewares)
@@ -816,6 +831,9 @@ class ClientSession:
                         if exc.errno is None and isinstance(exc, asyncio.TimeoutError):
                             raise
                         raise ClientOSError(*exc.args) from exc
+
+                    if connection_lease is not None:
+                        resp._connection_lease = connection_lease
 
                     # Update cookies from raw headers to preserve duplicates
                     if resp._raw_cookie_headers:
@@ -954,6 +972,9 @@ class ClientSession:
                 )
             if upload_tracker is not None:
                 upload_tracker._finalize()
+
+            if connection_lease is not None:
+                connection_lease._attach_response(resp)
             return resp
 
         except BaseException as e:
@@ -979,6 +1000,20 @@ class ClientSession:
                     method, url.update_query(params), headers, e  # type: ignore[possibly-undefined, arg-type]
                 )
             raise
+
+    def connection_lease(self) -> ConnectionLease:
+        """Borrow one connection for a short, sequential request group.
+
+        Use the returned lease as an asynchronous context manager.  Requests
+        made through the lease use the connection selected by the first request.
+        The previous response must be fully consumed before another lease
+        request starts.  A peer-initiated disconnect fails the whole group
+        instead of retrying on a new connection.  On normal exit the pinned
+        connection is returned to the session's connector pool.
+        """
+        if self.closed:
+            raise RuntimeError("Session is closed")
+        return ConnectionLease(self)
 
     if TYPE_CHECKING:
 

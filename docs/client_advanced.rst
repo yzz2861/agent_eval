@@ -827,6 +827,30 @@ In the end all you have to do is to close all sessions after the `yield` stateme
            session_3.close(),
        )
 
+Pinned connection leases
+------------------------
+
+Some devices bind calibration or session state to a single TCP connection.
+If the ``/zero`` and ``/read`` requests are sent through the ordinary pool,
+they may use different connections when several groups run concurrently.
+Use :meth:`ClientSession.connection_lease` to pin one connection to a
+sequential request group::
+
+    async with session.connection_lease() as lease:
+        async with lease.get("http://spectrometer/zero") as response:
+            await response.read()
+
+        async with lease.get("http://spectrometer/read") as response:
+            reading = await response.json()
+
+Each independent lease borrows its own connection, so two calibration groups
+can run concurrently while ordinary session requests continue to use the
+shared pool. The previous response must be fully read before the next lease
+request; otherwise :class:`aiohttp.ConnectionLeaseBusyError` is raised. If the
+server closes the pinned connection, the current group fails and aiohttp does
+not silently retry the remaining request on a new connection. When the lease
+context exits normally, the pinned connection is returned to the pool.
+
 Graceful Shutdown
 -----------------
 

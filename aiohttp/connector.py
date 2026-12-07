@@ -168,6 +168,7 @@ class Connection:
         "_protocol",
         "_callbacks",
         "_source_traceback",
+        "_lease",
     )
 
     def __init__(
@@ -182,6 +183,7 @@ class Connection:
         self._loop = loop
         self._protocol: ResponseHandler | None = protocol
         self._callbacks: list[Callable[[], None]] = []
+        self._lease: Any | None = None
         self._source_traceback = (
             traceback.extract_stack(sys._getframe(1)) if loop.get_debug() else None
         )
@@ -233,6 +235,8 @@ class Connection:
         self._notify_release()
 
         if self._protocol is not None:
+            if self._lease is not None:
+                self._lease._on_connection_close(self)
             self._connector._release(self._key, self._protocol, should_close=True)
             self._protocol = None
 
@@ -240,6 +244,11 @@ class Connection:
         self._notify_release()
 
         if self._protocol is not None:
+            if self._lease is not None:
+                self._lease._on_connection_release(self)
+                # A leased connection belongs to the request group until the
+                # lease is closed.  Keep it acquired and out of the shared pool.
+                return
             self._connector._release(self._key, self._protocol)
             self._protocol = None
 

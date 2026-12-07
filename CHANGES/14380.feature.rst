@@ -1,0 +1,2 @@
+Added ``ClientSession.connection_lease()`` and :class:`~aiohttp.ConnectionLease` for pinning one connection across a sequential group of requests. Leases reject a second request before the previous response is consumed, fail the whole group without reconnecting when the pinned connection is closed by the server, and return a healthy connection to the ordinary pool on normal exit.
+-- by :user:`yzz2861`
