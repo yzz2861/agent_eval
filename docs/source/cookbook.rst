@@ -87,6 +87,16 @@ Or you can iterate over the results::
 Results are returned in the same order that the messages were added to
 the group.
 
+Groups can be cancelled while they are running::
+
+  g.cancel("review was withdrawn")
+
+Actors that have already started are allowed to finish and store their
+results.  Messages that are still queued, retries and pipeline successors
+are not sent, and the cancellation reason is recorded for them.  Calling
+``cancel`` again is safe.  A later ``g.run()`` creates a new group run and
+does not inherit the previous cancellation.
+
 Pipelines
 ^^^^^^^^^
 

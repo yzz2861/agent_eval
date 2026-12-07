@@ -8,6 +8,15 @@ All notable changes to this project will be documented in this file.
 `Unreleased`_
 -------------
 
+Added
+^^^^^
+
+* Added group cancellation.  Calling ``group.cancel(reason)`` prevents
+  queued messages, retries and pipeline successors from starting while
+  allowing actors that have already started to record their results.
+  Cancellation is idempotent, and each group run gets a fresh identity so
+  re-running a group never inherits a previous cancellation.
+
 Fixed
 ^^^^^
 

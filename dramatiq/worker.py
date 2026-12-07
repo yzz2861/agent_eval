@@ -556,6 +556,16 @@ class WorkerThread(Thread):
 
             res = None
             if not message.failed:
+                if self.broker.is_group_cancelled(message):
+                    reason = self.broker.get_group_cancellation_reason(message)
+                    self.broker.record_group_message_skipped(message, reason=reason)
+                    message.options["group_cancelled"] = True
+                    message.options["group_cancel_reason"] = reason
+                    message.options["cancelled"] = True
+                    message.options["cancel_reason"] = reason
+                    raise SkipMessage(f"Group {message.options.get('group_id')!r} was cancelled: {reason}")
+
+                self.broker.record_group_message_started(message)
                 actor = self.broker.get_actor(message.actor_name)
                 res = actor(*message.args, **message.kwargs)
                 if (
@@ -571,12 +581,17 @@ class WorkerThread(Thread):
                     )
 
             self.broker.emit_after("process_message", message, result=res)
+            self.broker.record_group_message_finished(message, exception=None)
 
         except SkipMessage as e:
             if message.failed:
                 message.stuff_exception(e)
             self.logger.warning("Message %s was skipped.", message)
             self.broker.emit_after("skip_message", message)
+            if self.broker.is_group_cancelled(message):
+                self.broker.record_group_message_skipped(
+                    message, reason=self.broker.get_group_cancellation_reason(message)
+                )
 
         except BaseException as e:
             message.stuff_exception(e)
@@ -598,6 +613,7 @@ class WorkerThread(Thread):
                 )
 
             self.broker.emit_after("process_message", message, exception=e)
+            self.broker.record_group_message_finished(message, exception=e)
 
         finally:
             # NOTE: There is no race here as any message that was

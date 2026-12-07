@@ -21,6 +21,7 @@ import warnings
 from typing import TYPE_CHECKING, Any, Iterable, Optional, Self, cast
 
 from .errors import ActorNotFound
+from .group_cancellation import GroupCancellationStore
 from .logging import get_logger
 from .middleware import Middleware, MiddlewareError, default_middleware
 from .results import ResultBackend, Results
@@ -101,6 +102,7 @@ class Broker:
 
         self.actor_options: set[str] = set()
         self.middleware: list[Middleware] = []
+        self.group_cancellations = GroupCancellationStore()
 
         if middleware is None:
             middleware = [m() for m in default_middleware]
@@ -257,6 +259,89 @@ class Broker:
             return self.actors[actor_name]
         except KeyError:
             raise ActorNotFound(actor_name) from None
+
+    def cancel_group(self, group_or_id: Any, reason: Optional[str] = None) -> Optional[dict[str, Any]]:
+        """Cancel a group run.
+
+        Parameters:
+          group_or_id: A |group| object, a group run id, or a message
+            belonging to a group.
+          reason(str): Why the group is being cancelled.  The same reason
+            is attached to every message whose execution is prevented.
+
+        Returns:
+          dict: A snapshot of the cancellation record, or ``None`` when
+          the group has not been run yet.
+        """
+        group_id = self._get_group_id(group_or_id)
+        if not group_id:
+            return None
+        return self.group_cancellations.cancel(group_id, reason)
+
+    # ``revoke_group`` is an alias for callers that use revocation
+    # terminology.
+    revoke_group = cancel_group
+
+    def register_group_run(self, group_id: str, messages: Iterable[Message]) -> None:
+        """Register the messages that make up a group run."""
+        self.group_cancellations.register_run(group_id, list(messages))
+
+    def get_group_cancellation(self, group_or_id: Any) -> Optional[dict[str, Any]]:
+        """Get the cancellation record for a group run, if it exists."""
+        group_id = self._get_group_id(group_or_id)
+        if not group_id:
+            return None
+        return self.group_cancellations.get(group_id)
+
+    def get_group_cancellation_reason(self, group_or_id: Any) -> Optional[str]:
+        """Get the cancellation reason for a group run."""
+        group_id = self._get_group_id(group_or_id)
+        if not group_id:
+            return None
+        return self.group_cancellations.reason(group_id)
+
+    def is_group_cancelled(self, group_or_id: Any) -> bool:
+        """Return whether a group run has been cancelled."""
+        group_id = self._get_group_id(group_or_id)
+        if not group_id:
+            return False
+        return self.group_cancellations.is_cancelled(group_id)
+
+    def get_actor_calls(self, group_or_id: Any) -> Optional[dict[str, Any]]:
+        """Get the message/actor call table for a group run."""
+        snapshot = self.get_group_cancellation(group_or_id)
+        return snapshot["messages"] if snapshot is not None else None
+
+    get_group_actor_calls = get_actor_calls
+    get_group_calls = get_actor_calls
+
+    def record_group_message_emitted(self, message: Message, *, retry: bool = False) -> None:
+        self.group_cancellations.mark_emitted(message, retry=retry)
+
+    def record_group_message_started(self, message: Message) -> None:
+        self.group_cancellations.mark_started(message)
+
+    def record_group_message_finished(self, message: Message, *, exception: Optional[BaseException] = None) -> None:
+        self.group_cancellations.mark_finished(message, exception=exception)
+
+    def record_group_message_skipped(self, message: Message, *, reason: Optional[str] = None) -> None:
+        self.group_cancellations.mark_skipped(message, reason=reason)
+
+    def record_group_message_not_emitted(self, message: Message, *, kind: str, reason: Optional[str] = None) -> None:
+        self.group_cancellations.mark_not_emitted(message, kind=kind, reason=reason)
+
+    @staticmethod
+    def _get_group_id(group_or_id: Any) -> Optional[str]:
+        if isinstance(group_or_id, str):
+            return group_or_id or None
+
+        options = getattr(group_or_id, "options", None)
+        if options is not None:
+            group_id = options.get("group_id")
+            if group_id:
+                return group_id
+
+        return getattr(group_or_id, "group_id", None)
 
     def get_declared_actors(self) -> set[str]:  # pragma: no cover
         """Get all declared actors.

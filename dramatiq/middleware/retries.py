@@ -98,6 +98,15 @@ class Retries(Middleware):
         if exception is None:
             return
 
+        if broker.is_group_cancelled(message):
+            reason = broker.get_group_cancellation_reason(message)
+            broker.record_group_message_not_emitted(message, kind="retry", reason=reason)
+            message.options["group_cancelled"] = True
+            message.options["group_cancel_reason"] = reason
+            message.options["cancelled"] = True
+            message.options["cancel_reason"] = reason
+            return
+
         actor = broker.get_actor(message.actor_name)
         throws = message.options.get("throws") or actor.options.get("throws")
         if throws and isinstance(exception, throws):
@@ -146,3 +155,4 @@ class Retries(Middleware):
 
         self.logger.info("Retrying message %r in %d milliseconds.", message.message_id, delay)
         broker.enqueue(message, delay=delay)
+        broker.record_group_message_emitted(message, retry=True)

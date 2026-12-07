@@ -55,4 +55,18 @@ class Pipelines(Middleware):
             if not pipe_ignore:
                 next_message = next_message.copy(args=next_message.args + (result,))
 
+            if broker.is_group_cancelled(message):
+                reason = broker.get_group_cancellation_reason(message)
+                next_message.options["group_cancelled"] = True
+                next_message.options["group_cancel_reason"] = reason
+                next_message.options["cancelled"] = True
+                next_message.options["cancel_reason"] = reason
+                broker.record_group_message_not_emitted(
+                    next_message,
+                    kind="successor",
+                    reason=reason,
+                )
+                return
+
             broker.enqueue(next_message, delay=next_message.options.get("delay"))
+            broker.record_group_message_emitted(next_message)

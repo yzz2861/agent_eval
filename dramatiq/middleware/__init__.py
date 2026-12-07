@@ -22,6 +22,7 @@ from .asyncio import AsyncIO
 from .callbacks import Callbacks
 from .current_message import CurrentMessage
 from .group_callbacks import GroupCallbacks
+from .group_cancellation import GroupCancel, GroupCancellation, GroupCancellationMiddleware, GroupCancelMiddleware
 from .middleware import Middleware, MiddlewareError, SkipMessage
 from .pipelines import Pipelines
 from .retries import Retries
@@ -43,6 +44,10 @@ __all__ = [
     "Callbacks",
     "CurrentMessage",
     "GroupCallbacks",
+    "GroupCancel",
+    "GroupCancellation",
+    "GroupCancellationMiddleware",
+    "GroupCancelMiddleware",
     "Pipelines",
     "Retries",
     "Shutdown",
@@ -60,4 +65,5 @@ default_middleware = [
     Callbacks,
     Pipelines,
     Retries,
+    GroupCancellation,
 ]

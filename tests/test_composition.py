@@ -507,3 +507,89 @@ def test_groups_of_pipelines_can_have_completion_callbacks(stub_broker, stub_wor
 
     # And the callback should run after all the messages
     assert sorted(do_nothing_times)[-1] <= finalize_times[0]
+
+
+def test_group_cancel_prevents_pipeline_successor_after_results_middleware(
+    stub_broker, stub_worker, stub_result_backend
+):
+    stub_broker.add_middleware(Results(backend=stub_result_backend))
+
+    calls = []
+    holder = {}
+
+    @dramatiq.actor(store_results=True)
+    def first():
+        calls.append("first")
+        return "first-result"
+
+    @dramatiq.actor(store_results=True)
+    def second(value):
+        calls.append(("second", value))
+
+    class CancelAfterResults(middleware.Middleware):
+        def after_process_message(self, broker, message, *, result=None, exception=None):
+            if message.actor_name == "first":
+                holder["group"].cancel("review withdrawn")
+
+    # Inserting the cancelling middleware before Results means its
+    # after_process_message hook runs after the result has been stored.
+    stub_broker.add_middleware(CancelAfterResults(), before=Results)
+
+    pipe = first.message() | second.message()
+    g = group([pipe])
+    holder["group"] = g
+    g.run()
+
+    stub_broker.join(first.queue_name, fail_fast=False)
+    stub_worker.join()
+
+    assert calls == ["first"]
+    assert g.cancelled
+    assert g.cancel_reason == "review withdrawn"
+
+    successor = g.calls[pipe.messages[1].message_id]
+    assert successor["status"] == "not_emitted"
+    assert successor["started"] is False
+    assert successor["reason"] == "review withdrawn"
+
+    assert pipe.messages[0].get_result(backend=stub_result_backend) == "first-result"
+
+
+def test_group_cancel_is_idempotent_and_new_run_is_independent(stub_broker, stub_worker):
+    calls = []
+    holder = {}
+    should_cancel = {"value": True}
+
+    @dramatiq.actor
+    def first():
+        calls.append("first")
+        if should_cancel["value"]:
+            holder["group"].cancel("review withdrawn")
+        return "payload"
+
+    @dramatiq.actor
+    def second(value):
+        calls.append(("second", value))
+
+    pipe = first.message() | second.message()
+    g = group([pipe])
+    holder["group"] = g
+
+    g.run()
+    stub_broker.join(first.queue_name)
+    stub_worker.join()
+    assert calls == ["first"]
+    assert g.cancelled
+
+    cancellation = g.cancel("review withdrawn")
+    assert cancellation["cancel_count"] == 2
+    assert cancellation["reason"] == "review withdrawn"
+
+    should_cancel["value"] = False
+    g.run()
+    stub_broker.join(first.queue_name)
+    stub_worker.join()
+
+    assert calls == ["first", "first", ("second", "payload")]
+    assert not g.cancelled
+    assert g.cancel_reason is None
