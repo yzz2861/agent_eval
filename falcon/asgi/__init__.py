@@ -29,6 +29,8 @@ that of the module in question.
 from .app import App
 from .request import Request
 from .response import Response
+from .response_plan import ResponsePreparation
+from .response_plan import ResponsePreparationPlan
 from .stream import BoundedStream
 from .structures import SSEvent
 from .ws import WebSocket
@@ -38,6 +40,8 @@ __all__ = (
     'App',
     'BoundedStream',
     'Request',
+    'ResponsePreparation',
+    'ResponsePreparationPlan',
     'Response',
     'SSEvent',
     'WebSocket',

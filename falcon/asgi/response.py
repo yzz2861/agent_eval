@@ -23,6 +23,7 @@ from inspect import iscoroutinefunction
 from typing import (
     Callable,
     Literal,
+    TYPE_CHECKING,
 )
 
 from falcon import response
@@ -32,6 +33,9 @@ from falcon.typing import AsyncReadableIO
 from falcon.typing import SSEEmitter
 from falcon.util.misc import _encode_items_to_latin1
 from falcon.util.misc import is_python_func
+
+if TYPE_CHECKING:
+    from .response_plan import ResponsePreparationPlan
 
 __all__ = ('Response',)
 
@@ -51,6 +55,9 @@ class Response(response.Response):
     #   an additional function call.
     _sse: SSEEmitter | None = None
     _registered_callbacks: list[ResponseCallbacks] | None = None
+
+    preparation_plan: ResponsePreparationPlan | None = None
+    """Optional request-scoped plan for fallback response and cleanup."""
 
     stream: AsyncReadableIO | AsyncIterator[bytes] | None  # type: ignore[assignment]
     """An async iterator or generator that yields a series of

@@ -75,6 +75,7 @@ from ._asgi_helpers import _wrap_asgi_coroutine_func
 from .multipart import MultipartForm
 from .request import Request
 from .response import Response
+from .response_plan import ResponsePreparationPlan
 from .structures import SSEvent
 from .ws import _supports_reason
 from .ws import http_status_to_ws_code
@@ -519,6 +520,23 @@ class App(falcon.app.App[_ReqT, _RespT]):
         )
         resp = self._response_type(options=self.resp_options)
 
+        response_committed = False
+        active_preparation_plan: ResponsePreparationPlan | None = None
+        original_send = send
+
+        async def send_with_commit_tracking(event: AsgiSendMsg) -> None:
+            nonlocal response_committed
+            if event['type'] == EventType.HTTP_RESPONSE_START:
+                response_committed = True
+                preparation_plan = active_preparation_plan
+                if preparation_plan is None:
+                    preparation_plan = getattr(resp, 'preparation_plan', None)
+                if preparation_plan is not None:
+                    preparation_plan.mark_committed()
+            await original_send(event)
+
+        send = send_with_commit_tracking
+
         resource: Resource | None = None
         params: dict[str, Any] = {}
 
@@ -564,6 +582,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
         except Exception as ex:
             if not await self._handle_exception(req, resp, ex, params):
+                await self._close_preparation_plan(
+                    getattr(resp, 'preparation_plan', None)
+                )
                 raise
 
         else:
@@ -589,6 +610,9 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
             except Exception as ex:
                 if not await self._handle_exception(req, resp, ex, params):
+                    await self._close_preparation_plan(
+                        getattr(resp, 'preparation_plan', None)
+                    )
                     raise
 
         # Call process_response middleware methods.
@@ -598,9 +622,19 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
             except Exception as ex:
                 if not await self._handle_exception(req, resp, ex, params):
+                    await self._close_preparation_plan(
+                        getattr(resp, 'preparation_plan', None)
+                    )
                     raise
 
                 req_succeeded = False
+
+        preparation_plan = getattr(resp, 'preparation_plan', None)
+        active_preparation_plan = preparation_plan
+        if preparation_plan is not None and preparation_plan.should_use_fallback():
+            fallback_response = preparation_plan.fallback
+            if fallback_response is not None:
+                resp = fallback_response
 
         data: bytes | None = b''
 
@@ -649,6 +683,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
 
         except Exception as ex:
             if not await self._handle_exception(req, resp, ex, params):
+                await self._close_preparation_plan(preparation_plan)
                 raise
 
             req_succeeded = False
@@ -704,6 +739,7 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 #   off a function call since this is a hot/critical code path.
                 if resp._registered_callbacks:
                     self._schedule_callbacks(resp)
+                await self._close_preparation_plan(preparation_plan)
                 return
 
             # NOTE(vytas): Server-sent events take precedence over data (if any),
@@ -744,9 +780,11 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 #   off a function call since this is a hot/critical code path.
                 if resp._registered_callbacks:
                     self._schedule_callbacks(resp)
+                await self._close_preparation_plan(preparation_plan)
                 return
 
         except Exception as ex:
+            await self._close_preparation_plan(preparation_plan)
             if self._report_error is not None:
                 self._report_error(req, ex, params, False)
             raise
@@ -821,8 +859,34 @@ class App(falcon.app.App[_ReqT, _RespT]):
                 pass
 
             await send({'type': EventType.HTTP_RESPONSE_BODY})
+            await self._close_preparation_plan(preparation_plan)
             return
 
+        try:
+            await self._send_stream_response(
+                resp, send, resp_status, default_media_type
+            )
+        except Exception as ex:
+            await self._handle_stream_response_error(
+                req,
+                resp,
+                ex,
+                params,
+                send,
+                preparation_plan,
+                response_committed,
+            )
+        else:
+            await self._close_preparation_plan(preparation_plan)
+
+    async def _send_stream_response(
+        self,
+        resp: Response,
+        send: AsgiSend,
+        resp_status: int,
+        default_media_type: str | None,
+    ) -> None:
+        """Send an ASGI stream, SSE-independent iterator, or file-like body."""
         stream = resp.stream
         if not stream:
             resp._headers['content-length'] = '0'
@@ -911,6 +975,75 @@ class App(falcon.app.App[_ReqT, _RespT]):
         #   off a function call since this is a hot/critical code path.
         if resp._registered_callbacks:
             self._schedule_callbacks(resp)
+
+    async def _close_preparation_plan(
+        self, plan: ResponsePreparationPlan | None
+    ) -> None:
+        """Close a request preparation plan when its response finalizes."""
+        if plan is not None:
+            await plan.close()
+
+    async def _send_preparation_fallback(
+        self, response: Response, send: AsgiSend
+    ) -> None:
+        """Send a buffered replacement response before commit."""
+        data = await response.render_body()
+        default_media_type = response.options.default_media_type
+
+        if data is None:
+            await send(
+                {
+                    'type': EventType.HTTP_RESPONSE_START,
+                    'status': response.status_code,
+                    'headers': response._asgi_headers(default_media_type),
+                }
+            )
+            await send(_EVT_RESP_EOF)
+        else:
+            response._headers['content-length'] = str(len(data))
+            await send(
+                {
+                    'type': EventType.HTTP_RESPONSE_START,
+                    'status': response.status_code,
+                    'headers': response._asgi_headers(default_media_type),
+                }
+            )
+            await send(
+                {
+                    'type': EventType.HTTP_RESPONSE_BODY,
+                    'body': data,
+                }
+            )
+
+        if response._registered_callbacks:
+            self._schedule_callbacks(response)
+
+    async def _handle_stream_response_error(
+        self,
+        req: _ReqT,
+        resp: _RespT,
+        ex: Exception,
+        params: dict[str, Any],
+        send: AsgiSend,
+        plan: ResponsePreparationPlan | None,
+        committed: bool,
+    ) -> None:
+        """Finalize cleanup and choose a fallback using commit state."""
+        await self._close_preparation_plan(plan)
+
+        handled = await self._handle_exception(req, resp, ex, params)
+        if not handled:
+            raise ex
+
+        # NOTE: Once the start event has been dispatched, ASGI does not permit
+        # replacing the status or headers. Preserve the original failure for
+        # the server/transport while still running registered cleanup.
+        if committed:
+            raise ex
+
+        fallback_response = plan.fallback if plan is not None else None
+        replacement = fallback_response if fallback_response is not None else resp
+        await self._send_preparation_fallback(replacement, send)
 
     def add_middleware(
         self,
@@ -1415,6 +1548,12 @@ class App(falcon.app.App[_ReqT, _RespT]):
             exception, ``False`` otherwise.
         """
         derived_ex: HTTPError | HTTPStatus | None = None
+
+        preparation_plan = (
+            getattr(resp, 'preparation_plan', None) if resp is not None else None
+        )
+        if preparation_plan is not None:
+            preparation_plan.note_exception(ex)
 
         try:
             err_handler = self._find_error_handler(ex)

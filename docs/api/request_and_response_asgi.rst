@@ -43,5 +43,18 @@ Response
     :inherited-members:
     :exclude-members: add_link
 
+Response Preparation Plan
+--------------------------
+
+Use :class:`~falcon.asgi.ResponsePreparationPlan` to attach a legacy-compatible
+fallback response and request-scoped cleanup callbacks to an ASGI response.
+The plan tracks the real ASGI commit point; Falcon only sends the fallback
+when an exception occurs before ``http.response.start`` has been dispatched.
+Middleware can call :meth:`falcon.asgi.ResponsePreparationPlan.mark_ready`
+when response preparation is complete.
+
+.. autoclass:: falcon.asgi.ResponsePreparationPlan
+    :members:
+
 .. autoclass:: falcon.asgi.SSEvent
     :members:
