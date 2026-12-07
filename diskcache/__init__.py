@@ -19,6 +19,14 @@ from .core import (
 )
 from .fanout import FanoutCache
 from .persistent import Deque, Index
+from .queue import (
+    READY,
+    RESERVED,
+    TIMED_OUT,
+    Reservation,
+    ReservationQueue,
+    TimeoutEvidence,
+)
 from .recipes import (
     Averager,
     BoundedSemaphore,
@@ -44,6 +52,12 @@ __all__ = [
     'JSONDisk',
     'Lock',
     'RLock',
+    'READY',
+    'RESERVED',
+    'Reservation',
+    'ReservationQueue',
+    'TIMED_OUT',
+    'TimeoutEvidence',
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',
