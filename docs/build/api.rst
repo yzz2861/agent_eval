@@ -10,6 +10,13 @@ Region
     :members:
     :show-inheritance:
 
+Subdomain Missing Coalescing
+============================
+
+.. automodule:: dogpile.cache.missing
+    :members:
+    :show-inheritance:
+
 Backend API
 =============
 
@@ -94,4 +101,3 @@ dogpile Core
 
 .. autoclass:: dogpile.util.NameRegistry
     :members:
-
