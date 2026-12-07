@@ -4,6 +4,19 @@ Changelog
 7.0.1 (unreleased)
 ------------------
 
+- Fix ``get_next``/``get_prev``/``match``/``croniter_range`` emitting a manufactured
+  date boundary when an offset change skips an entire local date.  For example, Samoa
+  skipped 2011-12-30; a daily ``20 0 * * *`` schedule used to return 2011-12-31 00:00
+  although the expression names minute 20, and ``match`` accepted that boundary.  The
+  iterator now resumes at the next existing matching wall clock (2011-12-31 00:20),
+  and ``match`` rejects non-existent local wall clocks.  Same-day DST gap shifts keep
+  their established behaviour.
+- Add ``TimezoneSchedule`` and ``croniter_range_timezones`` for keeping one cron
+  schedule across explicit UTC timezone jurisdiction changes.  Segments are half-open
+  by UTC instant; repeated wall clocks can produce two ordered UTC fire times, missing
+  wall clocks are skipped, and ``match``/``segment_for`` evaluate against the owning
+  segment's timezone definition.
+
 
 7.0.0 (2026-11-08)
 ------------------
@@ -994,4 +1007,3 @@ Other
 0.3.3 (2012-09-29)
 ------------------
 - proper packaging
-

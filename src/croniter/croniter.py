@@ -181,6 +181,31 @@ def _timezone_delta(date1: datetime.datetime, date2: datetime.datetime) -> datet
     return offset2 - offset1
 
 
+def _local_datetime_exists(date: datetime.datetime, tzinfo: datetime.tzinfo) -> bool:
+    localize = getattr(tzinfo, "localize", None)
+    if localize is not None:
+        # pylint: disable-next=import-outside-toplevel
+        import pytz
+
+        try:
+            localize(date, is_dst=None)
+        except pytz.NonExistentTimeError:
+            return False
+        except pytz.AmbiguousTimeError:
+            return True
+        return True
+    return datetime_exists(date.replace(tzinfo=tzinfo))
+
+
+def _local_date_exists(date: datetime.date, tzinfo: datetime.tzinfo) -> bool:
+    """Whether any wall-clock time exists on the given local date."""
+    for hour in (0, 4, 8, 12, 16, 20):
+        probe = datetime.datetime.combine(date, datetime.time(hour))
+        if _local_datetime_exists(probe, tzinfo):
+            return True
+    return False
+
+
 def _add_tzinfo(
     date: datetime.datetime, previous_date: datetime.datetime, is_prev: bool
 ) -> tuple[datetime.datetime, bool]:
@@ -810,7 +835,16 @@ class croniter:
             aware_time, exists = _add_tzinfo(unaware_time, now, is_prev)
 
             if not exists and (
-                not _is_successor(aware_time, now, is_prev) or "*" in expanded[HOUR_FIELD]
+                not _is_successor(aware_time, now, is_prev)
+                or "*" in expanded[HOUR_FIELD]
+                # A large offset change (for example a date-line move) can skip
+                # an entire local date.  _add_tzinfo then walks to the first
+                # local time that exists, which may be on a later date and is not
+                # the wall clock this expression asked for.  Re-search for the
+                # next (or previous) matching wall clock instead of emitting that
+                # manufactured date boundary.  Shorter spring-forward gaps keep
+                # croniter's established shift-to-the-first-valid-time contract.
+                or not _local_date_exists(unaware_time.date(), now.tzinfo)
             ):
                 # The calculated local date does not exist and moving the time forward
                 # to the next valid time isn't the correct solution. Search for the
@@ -1446,7 +1480,27 @@ class croniter:
         day_or=True,
         second_at_beginning=False,
         precision_in_seconds=None,
+        transitions=None,
+        start_time=None,
     ):
+        if transitions is not None:
+            # Imported lazily because timezones.py builds on this module.
+            from .timezones import TimezoneSchedule
+
+            schedule = TimezoneSchedule(
+                cron_expression,
+                start_time or testdate,
+                transitions,
+                day_or=day_or,
+                second_at_beginning=second_at_beginning,
+            )
+            return schedule.match(testdate, precision_in_seconds=precision_in_seconds)
+        # A wall clock that does not exist in its own timezone has no UTC instant
+        # to match.  Comparing it after the runtime silently renormalizes it would
+        # make an impossible local time look like a fire time on the other side of
+        # a transition.
+        if testdate.tzinfo is not None and not datetime_exists(testdate):
+            return False
         return cls.match_range(
             cron_expression, testdate, testdate, day_or, second_at_beginning, precision_in_seconds
         )
@@ -1492,6 +1546,7 @@ def croniter_range(
     _croniter=None,
     second_at_beginning=False,
     expand_from_start_time=False,
+    transitions=None,
 ):
     """
     Generator that provides all times from start to stop matching the given cron expression.
@@ -1501,6 +1556,21 @@ def croniter_range(
     You can think of this function as sibling to the builtin range function for datetime objects.
     Like range(start,stop,step), except that here 'step' is a cron expression.
     """
+    if transitions is not None:
+        # Imported lazily because timezones.py builds on this module.
+        from .timezones import croniter_range_timezones
+
+        yield from croniter_range_timezones(
+            start,
+            stop,
+            expr_format,
+            transitions,
+            ret_type=ret_type,
+            day_or=day_or,
+            exclude_ends=exclude_ends,
+            second_at_beginning=second_at_beginning,
+        )
+        return
     _croniter = _croniter or croniter
     auto_rt = datetime.datetime
     # type is used in first if branch for perfs reasons

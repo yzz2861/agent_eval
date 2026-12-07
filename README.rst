@@ -256,6 +256,45 @@ Example using python built in module::
     >>> local_date = datetime(2017, 3, 26, tzinfo=timezone.utc)
     >>> val = croniter('0 0 * * *', local_date).get_next(datetime)
 
+About timezone changes
+=======================
+An IANA ``ZoneInfo`` already carries its own historical offset changes.  To model an
+operational move from one timezone definition to another at an explicit UTC instant,
+use ``TimezoneSchedule``.  The cron fields stay the same, but every candidate is
+evaluated in the wall clock of the segment that owns its UTC instant::
+
+    >>> from datetime import datetime, timedelta, timezone
+    >>> from croniter import TimezoneSchedule
+    >>> old = timezone(timedelta(hours=-10), "OLD")
+    >>> new = timezone(timedelta(hours=14), "NEW")
+    >>> change = datetime(2011, 12, 30, 10, 0, tzinfo=timezone.utc)
+    >>> schedule = TimezoneSchedule(
+    ...     "20 0 * * *", datetime(2011, 12, 28, 0, 20, tzinfo=old), [(change, new)]
+    ... )
+    >>> [value.isoformat() for value in (schedule.get_next(datetime) for _ in range(3))]
+    ['2011-12-29T00:20:00-10:00', '2011-12-31T00:20:00+14:00', '2012-01-01T00:20:00+14:00']
+
+The contract is defined on the absolute UTC timeline:
+
+- Segments are half-open, ``[start, end)``.  A fire time exactly at the change
+  belongs to the new segment.
+- A repeated local clock is two UTC instants and both may be emitted, in UTC order.
+  ``match`` uses the input datetime's UTC offset and ``fold`` to choose the instant.
+- A missing local clock is never manufactured.  If an offset change skips a whole
+  local date, as in the date-line example above, evaluation resumes at the next
+  matching wall clock that exists.  Ordinary same-day spring-forward gaps keep
+  croniter's existing shift-to-the-first-valid-time behaviour.
+- ``schedule.segment_for(when)`` returns the ``TimezoneSegment`` that owns the
+  instant, and ``schedule.match(when)`` applies the cron expression in that segment.
+
+``croniter_range_timezones(start, stop, expr, transitions)`` is the corresponding
+range helper.  It accepts a forward or reverse ordered pair of endpoints and yields
+one deduplicated UTC-ordered list across all segments.
+
+For code that already calls the module-level helpers, ``croniter.match(...,
+transitions=...)`` and ``croniter_range(..., transitions=...)`` accept the same
+transition list and delegate to these segment-aware paths.
+
 About second repeats
 =====================
 Croniter is able to do second repetition crontabs form and by default seconds are the 6th field::
