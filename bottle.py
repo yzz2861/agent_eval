@@ -833,8 +833,13 @@ class Bottle:
 
     def get_url(self, routename, **kargs):
         """ Return a string that matches a named route """
-        scriptname = request.environ.get('SCRIPT_NAME', '').strip('/') + '/'
-        location = self.router.build(routename, **kargs).lstrip('/')
+        try:
+            request_environ = request.environ
+        except RuntimeError:
+            request_environ = {}
+        router = request_environ.get('bottle.router', self.router)
+        scriptname = request_environ.get('SCRIPT_NAME', '').strip('/') + '/'
+        location = router.build(routename, **kargs).lstrip('/')
         return urljoin(urljoin('/', scriptname), location)
 
     def add_route(self, route):
@@ -1061,6 +1066,9 @@ class Bottle:
         out = None
         try:
             out = self._cast(self._handle(environ))
+            route_version = environ.get('bottle.route_version')
+            if route_version is not None:
+                response['X-Route-Version'] = str(route_version)
             # rfc2616 section 4.3
             if response._status_code in (100, 101, 204, 304) \
                or environ['REQUEST_METHOD'] == 'HEAD':
@@ -1106,6 +1114,947 @@ class Bottle:
         object.__setattr__(self, name, value)
 
 ###############################################################################
+# Versioned Route Tables ######################################################
+###############################################################################
+
+
+class RouteVersionError(RouteError):
+    """Base class for failures while changing a versioned route table."""
+
+
+class RouteChangeError(RouteVersionError):
+    """A route change set could not be validated or applied atomically."""
+
+
+class RouteAuthorizationError(RouteVersionError):
+    """A version-pinned URL was requested without a matching grant."""
+
+
+_HTTP_METHOD_WORDS = {
+    'GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'TRACE', 'CONNECT'
+}
+
+_ROUTE_CHANGE_KINDS = {
+    'add': 'add', 'create': 'add', 'append': 'add', 'insert': 'add',
+    'replace': 'replace', 'update': 'replace', 'put': 'replace',
+    'set': 'replace', 'upsert': 'replace',
+    'remove': 'remove', 'delete': 'remove', 'withdraw': 'remove',
+    'drop': 'remove', 'revoke': 'remove',
+}
+
+_ROUTE_SPEC_KEYS = {
+    'op', 'action', 'type', 'kind', 'change', 'target', 'selector',
+    'changes', 'operations', 'add', 'replace', 'remove', 'version',
+    'label', 'policy', 'allowed', 'grants', 'resource_routes', 'authorizer',
+    'rule', 'path', 'method', 'callback', 'view', 'name', 'plugins',
+    'apply', 'skiplist', 'skip',
+}
+
+
+def _route_change_kind(word):
+    if not isinstance(word, str):
+        return None
+    return _ROUTE_CHANGE_KINDS.get(word.lower())
+
+
+class RouteChange:
+    """One normalized add, replace or remove operation in a change set."""
+
+    def __init__(self, kind, spec):
+        self.kind = kind
+        self.spec = spec
+
+    def __repr__(self):
+        return '<RouteChange %s %r>' % (self.kind, self.spec)
+
+
+class RouteChangeset:
+    """A mutable, ordered collection of route-table changes."""
+
+    def __init__(self, changes=None):
+        self.operations = []
+        if changes is not None:
+            self.extend(changes)
+
+    def add(self, rule=None, callback=None, method='GET', name=None, **options):
+        if isinstance(rule, (Route, dict)):
+            spec = rule
+        elif callback is not None:
+            spec = {'rule': rule, 'method': method, 'callback': callback, 'name': name}
+            spec.update(options)
+        else:
+            spec = rule
+        self.operations.append(RouteChange('add', spec))
+        return self
+
+    def replace(self, rule=None, callback=None, method='GET', name=None, **options):
+        if isinstance(rule, (Route, dict)):
+            spec = rule
+        elif callback is not None:
+            spec = {'rule': rule, 'method': method, 'callback': callback, 'name': name}
+            spec.update(options)
+        else:
+            spec = rule
+        self.operations.append(RouteChange('replace', spec))
+        return self
+
+    def remove(self, target=None, **selector):
+        spec = target if target is not None else selector
+        if not spec:
+            raise RouteChangeError('A remove operation needs a route name, rule or Route.')
+        self.operations.append(RouteChange('remove', spec))
+        return self
+
+    def extend(self, changes):
+        if isinstance(changes, RouteChangeset):
+            operations = changes.operations
+        elif isinstance(changes, RouteChange):
+            operations = [changes]
+        elif isinstance(changes, dict) and any(
+                key in changes for key in ('add', 'replace', 'remove', 'operations', 'changes')):
+            operations = []
+            for kind in ('add', 'replace', 'remove'):
+                if kind in changes:
+                    for spec in makelist(changes[kind]):
+                        operations.append(RouteChange(kind, spec))
+            for key in ('operations', 'changes'):
+                if key in changes:
+                    operations.extend(coerce_route_changes(changes[key]))
+        else:
+            operations = coerce_route_changes(changes)
+        self.operations.extend(operations)
+        return self
+
+    def __iter__(self):
+        return iter(self.operations)
+
+    def __len__(self):
+        return len(self.operations)
+
+    def __repr__(self):
+        return '<RouteChangeset %d operation(s)>' % len(self.operations)
+
+
+def _selector_from_string(value):
+    if value.startswith('/') or '<' in value or value.startswith(':'):
+        return {'rule': value, 'method': 'GET'}
+    return {'name': value}
+
+
+def _operation_from_args(kind, args):
+    if kind == 'remove':
+        if len(args) == 1:
+            value = args[0]
+            if isinstance(value, str):
+                spec = _selector_from_string(value)
+            else:
+                spec = value
+        else:
+            spec = {}
+            for value in args:
+                if isinstance(value, Route):
+                    spec['route'] = value
+                elif isinstance(value, dict):
+                    spec.update(value)
+                elif isinstance(value, str):
+                    word = value.upper()
+                    if word in _HTTP_METHOD_WORDS and 'method' not in spec:
+                        spec['method'] = word
+                    elif 'rule' not in spec and (value.startswith('/') or '<' in value):
+                        spec['rule'] = value
+                    else:
+                        spec['name'] = value
+        return RouteChange('remove', spec)
+
+    if len(args) == 1 and isinstance(args[0], (Route, dict)):
+        return RouteChange(kind, args[0])
+    if not args or not isinstance(args[0], str):
+        raise RouteChangeError('Route %s operations need a rule and callback.' % kind)
+
+    rule = args[0]
+    rest = list(args[1:])
+    method = 'GET'
+    name = None
+    callback = None
+
+    if rest and callable(rest[0]):
+        callback = rest.pop(0)
+    elif (len(rest) >= 2 and isinstance(rest[0], str)
+          and rest[0].upper() in _HTTP_METHOD_WORDS and callable(rest[1])):
+        method = rest.pop(0).upper()
+        callback = rest.pop(0)
+    elif rest and isinstance(rest[0], str) and rest[0].upper() in _HTTP_METHOD_WORDS:
+        method = rest.pop(0).upper()
+
+    if rest and callable(rest[0]):
+        callback = rest.pop(0)
+
+    for value in rest:
+        if isinstance(value, str):
+            if value.upper() in _HTTP_METHOD_WORDS and method == 'GET':
+                method = value.upper()
+            else:
+                name = value
+
+    if callback is None:
+        raise RouteChangeError('Route %s operation for %r is missing a callback.' % (kind, rule))
+    return RouteChange(kind, {
+        'rule': rule, 'method': method, 'callback': callback, 'name': name
+    })
+
+
+def coerce_route_change(raw):
+    if isinstance(raw, RouteChange):
+        return raw
+    if isinstance(raw, Route):
+        return RouteChange('add', raw)
+    if isinstance(raw, dict):
+        word = (raw.get('op') or raw.get('action') or raw.get('type')
+                or raw.get('kind') or raw.get('change'))
+        kind = _route_change_kind(word) if word is not None else None
+        if kind:
+            return RouteChange(kind, dict(raw))
+        return RouteChange('add', dict(raw))
+    if isinstance(raw, (list, tuple)):
+        if raw and isinstance(raw[0], str) and _route_change_kind(raw[0]):
+            kind = _route_change_kind(raw[0])
+            return _operation_from_args(kind, list(raw[1:]))
+        return _operation_from_args('add', list(raw))
+    raise RouteChangeError('Unsupported route change: %r' % (raw,))
+
+
+def coerce_route_changes(changes):
+    if isinstance(changes, RouteChangeset):
+        return list(changes.operations)
+    if isinstance(changes, RouteChange):
+        return [changes]
+    if isinstance(changes, (list, tuple)):
+        if changes and isinstance(changes[0], str) and _route_change_kind(changes[0]):
+            return [coerce_route_change(changes)]
+        return [coerce_route_change(item) for item in changes]
+    return [coerce_route_change(changes)]
+
+
+def _selector_for_spec(spec):
+    if isinstance(spec, Route):
+        return spec
+    if isinstance(spec, dict):
+        if 'target' in spec:
+            return _selector_for_spec(spec['target'])
+        if 'selector' in spec:
+            return _selector_for_spec(spec['selector'])
+        return spec
+    if isinstance(spec, str):
+        return _selector_from_string(spec)
+    return spec
+
+
+def _replace_selector(spec):
+    if isinstance(spec, dict):
+        if 'target' in spec:
+            return _selector_for_spec(spec['target'])
+        if 'selector' in spec:
+            return _selector_for_spec(spec['selector'])
+        if spec.get('name') is not None:
+            return {'name': spec['name']}
+    return _selector_for_spec(spec)
+
+
+def _route_matches(route, selector):
+    if selector is None:
+        return False
+    if isinstance(selector, Route):
+        return route is selector
+    if isinstance(selector, str):
+        return _route_matches(route, _selector_from_string(selector))
+    if isinstance(selector, dict):
+        if 'route' in selector and selector['route'] is not None:
+            return route is selector['route']
+        matched_identity = False
+        for key, attribute in (('name', 'name'), ('rule', 'rule'), ('path', 'rule'),
+                               ('method', 'method')):
+            if key not in selector or selector[key] is None:
+                continue
+            matched_identity = True
+            expected = selector[key]
+            actual = getattr(route, attribute)
+            if key == 'method':
+                expected = str(expected).upper()
+                actual = str(actual).upper()
+            if actual != expected:
+                return False
+        return matched_identity
+    return route == selector
+
+
+def _expand_route_specs(app, spec):
+    if isinstance(spec, Route):
+        return [spec]
+    if not isinstance(spec, dict):
+        raise RouteChangeError('Route specification must be a Route or mapping, got %r.' % (spec,))
+
+    data = dict(spec)
+    rules_value = data.get('rule', data.get('path'))
+    methods_value = data.get('method', 'GET')
+    rules = makelist(rules_value)
+    methods = makelist(methods_value)
+    if not rules or any(not isinstance(rule, str) for rule in rules):
+        raise RouteChangeError('A route rule is required for %r.' % (spec,))
+
+    callback = data.get('callback') or data.get('view') or data.get('target')
+    if isinstance(callback, str):
+        callback = load(callback)
+    if callback is None or not callable(callback):
+        raise RouteChangeError('A callable route callback is required for %r.' % (spec,))
+
+    name = data.get('name')
+    plugins = data.get('plugins', data.get('apply'))
+    skiplist = data.get('skiplist', data.get('skip'))
+    config = {key: value for key, value in data.items() if key not in _ROUTE_SPEC_KEYS}
+    plugin_list = makelist(plugins) if plugins is not None else None
+    skip_list = makelist(skiplist) if skiplist is not None else None
+
+    routes = []
+    for rule in rules:
+        for method in methods or ['GET']:
+            routes.append(Route(
+                app, rule, str(method).upper(), callback, name=name,
+                plugins=plugin_list, skiplist=skip_list, **config
+            ))
+    return routes
+
+
+def _merge_replace_spec(spec, old_route):
+    if isinstance(spec, Route):
+        return spec
+    merged = {
+        'rule': old_route.rule,
+        'method': old_route.method,
+        'callback': old_route.callback,
+        'name': old_route.name,
+        'plugins': list(old_route.plugins),
+        'skiplist': list(old_route.skiplist),
+    }
+    if isinstance(spec, dict):
+        for key, value in spec.items():
+            if key not in ('op', 'action', 'type', 'kind', 'change', 'target', 'selector'):
+                merged[key] = value
+    return merged
+
+
+class RouteAccessPolicy:
+    """Authorization rules used when a pinned version builds a resource URL."""
+
+    def __init__(self, allowed_names=(), grants=None, resource_routes=None, authorizer=None):
+        self.allowed_names = set(allowed_names or ())
+        self.grants = {principal: set(resources or ()) for principal, resources in (grants or {}).items()}
+        self.resource_routes = dict(resource_routes or {})
+        self.authorizer = authorizer
+
+    def permits(self, name=None, resource=None, principal=None, environ=None):
+        if self.authorizer is not None:
+            return bool(self.authorizer(name, resource, principal, environ))
+        route_name = name
+        if resource is not None:
+            route_name = self.resource_routes.get(resource, route_name or resource)
+        if principal is not None and principal in self.grants:
+            granted = self.grants[principal]
+            return route_name in granted or resource in granted
+        return route_name in self.allowed_names
+
+
+class VersionedUrlResolver:
+    """Builds URLs from one complete router version and checks route grants."""
+
+    def __init__(self, router, policy=None, version=None):
+        self.router = router
+        self.policy = policy or RouteAccessPolicy()
+        self.version = version
+
+    def allows(self, name=None, resource=None, principal=None, environ=None):
+        return self.policy.permits(name, resource, principal, environ)
+
+    def build(self, name, *args, principal=None, **kwargs):
+        if not self.policy.permits(name=name, principal=principal):
+            raise RouteAuthorizationError('Route %r is not allowed for this version context.' % name)
+        return self.router.build(name, *args, **kwargs)
+
+    def build_resource(self, resource, *args, route=None, principal=None, **kwargs):
+        route_name = route or self.policy.resource_routes.get(resource, resource)
+        if not self.policy.permits(name=route_name, resource=resource, principal=principal):
+            raise RouteAuthorizationError('Resource %r is not granted in version %r.' % (resource, self.version))
+        return self.router.build(route_name, *args, **kwargs)
+
+    url_for = build
+    reverse = build
+    build_url = build
+    resource_url = build_resource
+
+
+class RouteVersionContext:
+    """Request-scoped handle pinned to the route revision that matched."""
+
+    def __init__(self, revision, environ=None):
+        self.revision = revision
+        self.version = revision.version
+        self.router = revision.router
+        self.environ = environ
+        self.policy = revision.policy
+        self.resolver = VersionedUrlResolver(self.router, self.policy, self.version)
+
+    def build_url(self, name, *args, **kwargs):
+        return self.router.build(name, *args, **kwargs)
+
+    def url_for(self, name, *args, **kwargs):
+        return self.build_url(name, *args, **kwargs)
+
+    def reverse(self, name, *args, **kwargs):
+        return self.build_url(name, *args, **kwargs)
+
+    def authorized_url(self, name, *args, principal=None, **kwargs):
+        return self.resolver.build(name, *args, principal=principal, **kwargs)
+
+    def resource_url(self, resource, *args, route=None, principal=None, **kwargs):
+        return self.resolver.build_resource(
+            resource, *args, route=route, principal=principal, **kwargs)
+
+
+class RouteVersionRouter(Router):
+    """A Router tagged with the complete route revision it represents."""
+
+    def __init__(self, *args, version=None, **kwargs):
+        self.route_revision = None
+        self.version = version
+        super().__init__(*args, **kwargs)
+
+    def match(self, environ):
+        route, url_args = super().match(environ)
+        environ['bottle.router'] = self
+        revision = self.route_revision
+        if revision is not None:
+            context = RouteVersionContext(revision, environ)
+            environ['bottle.route_version'] = revision.version
+            environ['bottle.route_revision'] = revision
+            environ['bottle.route_context'] = context
+            environ['bottle.version_url_resolver'] = context.resolver
+        else:
+            environ.setdefault('bottle.route_version', self.version)
+        return route, url_args
+
+
+class RouteRevision:
+    """An immutable-in-use complete route table plus its URL builder."""
+
+    def __init__(self, manager, version, routes, router=None, parent=None,
+                 label=None, policy=None, populate=True):
+        self.manager = manager
+        self.version = version
+        self.label = label
+        self.routes = list(routes)
+        self.parent = parent
+        self.policy = policy if policy is not None else (
+            parent.policy if parent is not None else RouteAccessPolicy())
+
+        if router is None:
+            source_router = getattr(manager.app, 'router', None)
+            router = RouteVersionRouter(
+                strict=getattr(source_router, 'strict_order', False), version=version)
+            if source_router is not None:
+                router.filters.update(source_router.filters)
+        self.router = router
+        router.version = version
+        router.route_revision = self
+
+        if populate:
+            for route in self.routes:
+                self.router.add(route.rule, route.method, route, name=route.name)
+
+    def build_url(self, name, *args, **kwargs):
+        return self.router.build(name, *args, **kwargs)
+
+    def __repr__(self):
+        return '<RouteRevision version=%r routes=%d label=%r>' % (
+            self.version, len(self.routes), self.label)
+
+
+class RouteSwitchResult:
+    """Details of one atomic route-table activation."""
+
+    def __init__(self, revision, previous, added, replaced, removed, operations):
+        self.revision = revision
+        self.version = revision.version
+        self.router = revision.router
+        self.previous_revision = previous
+        self.old_router = previous.router if previous is not None else None
+        self.new_router = revision.router
+        self.added = list(added)
+        self.replaced = list(replaced)
+        self.removed = list(removed)
+        self.operations = list(operations)
+
+
+class RouteRollbackResult:
+    """Details of a route-table rollback."""
+
+    def __init__(self, revision, previous, reason):
+        self.revision = revision
+        self.version = revision.version
+        self.router = revision.router
+        self.previous_revision = previous
+        self.reason = reason
+
+
+class TemporaryRouteVersion:
+    """Handle for a time-bounded legacy route/converter attachment."""
+
+    def __init__(self, manager, revision, plugin=None, baseline=None, ttl=None, clock=None):
+        self.manager = manager
+        self.revision = revision
+        self.version = revision.version
+        self.router = revision.router
+        self.plugin = plugin
+        self.baseline = baseline or manager.baseline
+        self.ttl = ttl
+        self.clock = clock or time.monotonic
+        self.started_at = self.clock()
+        self.expires_at = self.started_at + ttl if ttl is not None else None
+        self.uninstalled = False
+        self.failed = False
+        self.error = None
+
+    @property
+    def expired(self):
+        return self.expires_at is not None and self.clock() >= self.expires_at
+
+    def remaining(self):
+        if self.expires_at is None:
+            return None
+        return max(0.0, self.expires_at - self.clock())
+
+    def uninstall(self):
+        return self.manager.uninstall_temporary(self)
+
+    def close(self):
+        return self.uninstall()
+
+
+class RouteVersionBindingPlugin:
+    """Injects the matching version context into callbacks that ask for it."""
+
+    name = 'bottle-route-version-binding'
+
+    _INJECTIONS = {
+        'route_version': lambda context: context.version,
+        'route_context': lambda context: context,
+        'url_for': lambda context: context.url_for,
+        'build_url': lambda context: context.build_url,
+        'reverse': lambda context: context.reverse,
+        'reverse_url': lambda context: context.reverse,
+        'authorized_url': lambda context: context.authorized_url,
+        'allowed_url': lambda context: context.authorized_url,
+        'resource_url': lambda context: context.resource_url,
+        'url_resolver': lambda context: context.resolver,
+    }
+
+    def apply(self, callback, route):
+        try:
+            parameters = inspect.signature(callback).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        wanted = {
+            name: getter for name, getter in self._INJECTIONS.items()
+            if name in parameters and parameters[name].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        if not wanted:
+            return callback
+
+        @functools.wraps(callback)
+        def wrapper(*args, **kwargs):
+            try:
+                environ = request.environ
+            except RuntimeError:
+                environ = {}
+            context = environ.get('bottle.route_context') if isinstance(environ, dict) else None
+            if context is not None:
+                for parameter_name, getter in wanted.items():
+                    kwargs.setdefault(parameter_name, getter(context))
+            return callback(*args, **kwargs)
+
+        return wrapper
+
+
+class RouteTableManager:
+    """Apply multi-route changes as one atomic version switch and roll back."""
+
+    def __init__(self, app, changes=None, version=None, install_binding=True,
+                 guard_uninstall=True):
+        self.app = app
+        self.lock = threading.RLock()
+        self.listeners = []
+        self.history = []
+        self._sequence = 0
+        self._active_temporary = None
+        self.binding_plugin = RouteVersionBindingPlugin()
+        self._original_app_uninstall = getattr(app, 'uninstall', None)
+
+        object.__setattr__(app, 'route_table_manager', self)
+        object.__setattr__(app, 'route_version_manager', self)
+        object.__setattr__(app, 'router_version_manager', self)
+        if guard_uninstall and callable(self._original_app_uninstall):
+            manager = self
+
+            def guarded_uninstall(plugin):
+                try:
+                    return manager._original_app_uninstall(plugin)
+                except Exception as error:
+                    handle = manager._active_temporary
+                    if handle is not None and manager._plugin_argument_matches(
+                            plugin, handle.plugin):
+                        handle.failed = True
+                        handle.error = error
+                        manager.rollback(handle.baseline,
+                                         reason='plugin uninstall failed')
+                    raise
+
+            object.__setattr__(app, 'uninstall', guarded_uninstall)
+        if install_binding and hasattr(app, 'install'):
+            app.install(self.binding_plugin)
+
+        baseline = RouteRevision(self, version if version is not None else 0,
+                                 list(app.routes), label='baseline')
+        object.__setattr__(app, 'router', baseline.router)
+        self.baseline = baseline
+        self._current = baseline
+        self.last_good = baseline
+        object.__setattr__(app, 'route_version', baseline.version)
+        object.__setattr__(app, 'router_version', baseline.version)
+        self.history.append(baseline)
+
+        if changes is not None:
+            self.apply(changes)
+
+    @property
+    def current(self):
+        return self._current
+
+    active = current
+
+    @property
+    def version(self):
+        return self._current.version
+
+    @property
+    def router(self):
+        return self._current.router
+
+    @property
+    def previous(self):
+        return self._current.parent
+
+    @property
+    def old_router(self):
+        return self._current.parent.router if self._current.parent else self.app.router
+
+    @property
+    def new_router(self):
+        return self._current.router
+
+    def add_listener(self, listener):
+        self.listeners.append(listener)
+        return listener
+
+    @staticmethod
+    def _plugin_argument_matches(argument, plugin):
+        if plugin is None:
+            return False
+        if argument is True or argument is plugin:
+            return True
+        if isinstance(argument, type):
+            return isinstance(plugin, argument)
+        if isinstance(argument, str):
+            return getattr(plugin, 'name', None) == argument
+        return argument is type(plugin) or type(argument) is type(plugin)
+
+    def _emit(self, event, result):
+        for listener in list(self.listeners):
+            listener(event, result)
+
+    def _next_version(self, requested):
+        if requested is not None:
+            return requested
+        self._sequence += 1
+        return self._sequence
+
+    def get_revision(self, version):
+        if isinstance(version, RouteRevision):
+            return version if version in self.history else None
+        for revision in reversed(self.history):
+            if revision.version == version or revision.label == version:
+                return revision
+        return None
+
+    def apply(self, changes=None, *, add=None, replace=None, remove=None,
+              version=None, label=None, policy=None, allowed=None, grants=None,
+              resource_routes=None, authorizer=None, activate=True):
+        operations = []
+        if changes is not None:
+            operations.extend(coerce_route_changes(changes))
+        for kind, values in (('add', add), ('replace', replace), ('remove', remove)):
+            if values is not None:
+                if isinstance(values, RouteChange):
+                    operations.append(values)
+                elif isinstance(values, (dict, Route)):
+                    operations.append(RouteChange(kind, values))
+                elif isinstance(values, (list, tuple)) and values and all(
+                        isinstance(item, (dict, Route, RouteChange)) for item in values):
+                    for spec in values:
+                        if isinstance(spec, RouteChange):
+                            operations.append(spec)
+                        else:
+                            operations.append(RouteChange(kind, spec))
+                elif isinstance(values, tuple):
+                    operations.append(coerce_route_change((kind,) + values))
+                else:
+                    for spec in makelist(values):
+                        if isinstance(spec, RouteChange):
+                            operations.append(spec)
+                        else:
+                            operations.append(RouteChange(kind, spec))
+        if not operations:
+            raise RouteChangeError('A route version change requires at least one operation.')
+
+        if policy is None and any(value is not None for value in
+                                  (allowed, grants, resource_routes, authorizer)):
+            policy = RouteAccessPolicy(allowed, grants, resource_routes, authorizer)
+
+        return self._commit(operations, version=version, label=label,
+                           policy=policy, activate=activate)
+
+    switch = apply
+    change = apply
+    commit = apply
+    update_routes = apply
+    apply_changes = apply
+    change_routes = apply
+    reconfigure_routes = apply
+
+    def _commit(self, operations, version=None, label=None, policy=None, activate=True):
+        with self.lock:
+            previous = self._current
+            routes = list(previous.routes)
+            added = []
+            replaced = []
+            removed = []
+
+            for operation in operations:
+                if operation.kind == 'add':
+                    created = _expand_route_specs(self.app, operation.spec)
+                    routes.extend(created)
+                    added.extend(created)
+                    continue
+
+                if operation.kind == 'remove':
+                    selector = _selector_for_spec(operation.spec)
+                    matched = [route for route in routes if _route_matches(route, selector)]
+                    if not matched:
+                        raise RouteChangeError('No route matches remove selector %r.' % (operation.spec,))
+                    routes = [route for route in routes if route not in matched]
+                    removed.extend(matched)
+                    continue
+
+                if operation.kind == 'replace':
+                    selector = _replace_selector(operation.spec)
+                    next_routes = []
+                    matched_any = False
+                    for old_route in routes:
+                        if _route_matches(old_route, selector):
+                            matched_any = True
+                            spec = _merge_replace_spec(operation.spec, old_route)
+                            created = _expand_route_specs(self.app, spec)
+                            next_routes.extend(created)
+                            replaced.extend((old_route, new_route) for new_route in created)
+                        else:
+                            next_routes.append(old_route)
+                    if not matched_any:
+                        raise RouteChangeError('No route matches replace selector %r.' % (operation.spec,))
+                    routes = next_routes
+                    continue
+
+                raise RouteChangeError('Unknown route change kind %r.' % (operation.kind,))
+
+            revision = RouteRevision(
+                self, self._next_version(version), routes, parent=previous,
+                label=label, policy=policy)
+            result = RouteSwitchResult(revision, previous, added, replaced, removed, operations)
+
+            if activate:
+                object.__setattr__(self.app, 'router', revision.router)
+                self.app.routes[:] = revision.routes
+                self._current = revision
+                self.last_good = revision
+                object.__setattr__(self.app, 'route_version', revision.version)
+                object.__setattr__(self.app, 'router_version', revision.version)
+                self.history.append(revision)
+                self._emit('switch', result)
+            return result
+
+    def rollback(self, revision=None, *, reason='manual rollback', reset_routes=True):
+        with self.lock:
+            target = self.get_revision(revision) if revision is not None else self._current.parent
+            if target is None:
+                target = self.baseline
+            previous = self._current
+            object.__setattr__(self.app, 'router', target.router)
+            self.app.routes[:] = target.routes
+            self._current = target
+            self.last_good = target
+            object.__setattr__(self.app, 'route_version', target.version)
+            object.__setattr__(self.app, 'router_version', target.version)
+            if reset_routes and hasattr(self.app, 'reset'):
+                self.app.reset()
+            result = RouteRollbackResult(target, previous, reason)
+            self._emit('rollback', result)
+            return target
+
+    restore = rollback
+    undo = rollback
+    rollback_last = rollback
+
+    def restore_last_complete(self):
+        return self.rollback(self.last_good, reason='last complete version')
+
+    def attach_temporary(self, changes=None, *, converter=None, ttl=1200,
+                         version='legacy', label='legacy route converter', **options):
+        baseline = self._current
+        plugin = converter if converter is not None else LegacyRouteConverter()
+        if hasattr(plugin, 'setup') or hasattr(plugin, 'apply') or callable(plugin):
+            self.app.install(plugin)
+        result = self.apply(changes, version=version, label=label, **options)
+        handle = TemporaryRouteVersion(self, result.revision, plugin, baseline, ttl)
+        self._active_temporary = handle
+        return handle
+
+    attach_legacy = attach_temporary
+    install_legacy_converter = attach_temporary
+
+    def uninstall_temporary(self, handle=None, *, close_plugin=True,
+                            rollback_revision=None, reset_routes=True):
+        handle = handle or self._active_temporary
+        if handle is None:
+            raise RouteChangeError('No temporary route version is active.')
+
+        with self.lock:
+            target = rollback_revision or handle.baseline or self.baseline
+            self.rollback(target, reason='temporary version uninstall', reset_routes=False)
+
+            plugin = handle.plugin
+            if plugin is not None:
+                try:
+                    self.app.plugins.remove(plugin)
+                except ValueError:
+                    for index in range(len(self.app.plugins) - 1, -1, -1):
+                        candidate = self.app.plugins[index]
+                        if (candidate is plugin or type(candidate) is type(plugin)
+                                or getattr(candidate, 'name', True) == getattr(plugin, 'name', None)):
+                            del self.app.plugins[index]
+
+                if reset_routes and hasattr(self.app, 'reset'):
+                    self.app.reset()
+
+                if close_plugin and hasattr(plugin, 'close'):
+                    try:
+                        plugin.close()
+                    except Exception as error:
+                        handle.failed = True
+                        handle.error = error
+                        self.rollback(target, reason='temporary uninstall close failed',
+                                      reset_routes=True)
+                        raise
+
+            handle.uninstalled = True
+            if self._active_temporary is handle:
+                self._active_temporary = None
+            return handle
+
+    uninstall_legacy = uninstall_temporary
+    remove_legacy = uninstall_temporary
+
+
+class LegacyRouteConverter:
+    """A small old-style route filter/plugin used for temporary cutovers."""
+
+    name = 'legacy-route-converter'
+
+    def __init__(self, filter_name='legacy', converter=None, fail_on_close=False,
+                 close_error=None):
+        self.filter_name = filter_name
+        self.converter = converter
+        self.fail_on_close = fail_on_close
+        self.close_error = close_error or RuntimeError('legacy converter uninstall failed')
+        self.close_count = 0
+        self.closed = False
+        self.app = None
+
+    def convert(self, config=None):
+        if self.converter is not None:
+            return self.converter(config)
+        return (
+            r'L-[^/]+',
+            lambda value: value[2:] if isinstance(value, str) and value.startswith('L-') else value,
+            lambda value: 'L-' + str(value),
+        )
+
+    def setup(self, app):
+        self.app = app
+        app.router.add_filter(self.filter_name, self.convert)
+
+    def apply(self, callback, route):
+        return callback
+
+    def close(self):
+        self.close_count += 1
+        if self.fail_on_close:
+            raise self.close_error
+        self.closed = True
+
+
+RouteVersionSwitcher = RouteTableManager
+RouterVersionManager = RouteTableManager
+RouteSwitchManager = RouteTableManager
+RouteVersionManager = RouteTableManager
+RouteTableSwitcher = RouteTableManager
+RouteVersionCoordinator = RouteTableManager
+RouteTableVersionManager = RouteTableManager
+RouteSwitcher = RouteTableManager
+RouterSwitcher = RouteTableManager
+VersionedRouter = RouteVersionRouter
+VersionedRouteTable = RouteRevision
+RouteTableSnapshot = RouteRevision
+RouteVersionSnapshot = RouteRevision
+LegacyConverter = LegacyRouteConverter
+
+Bottle.build_url = Bottle.get_url
+Bottle.url_for = Bottle.get_url
+Bottle.reverse_url = Bottle.get_url
+
+
+def switch_routes(app, changes, **options):
+    """Apply a route changeset through the application's version manager."""
+    manager = getattr(app, 'route_table_manager', None)
+    if manager is None or not isinstance(manager, RouteTableManager):
+        manager = RouteTableManager(app)
+    return manager.apply(changes, **options)
+
+
+def rollback_routes(app, revision=None, **options):
+    """Roll an application's route table back to a saved revision."""
+    manager = getattr(app, 'route_table_manager', None)
+    if manager is None or not isinstance(manager, RouteTableManager):
+        manager = RouteTableManager(app)
+    return manager.rollback(revision, **options)
+
+###############################################################################
 # HTTP and WSGI Tools ##########################################################
 ###############################################################################
 
@@ -1145,6 +2094,46 @@ class BaseRequest:
     def url_args(self):
         """ The arguments extracted from the URL. """
         raise RuntimeError('This request is not connected to a route.')
+
+    @property
+    def route_version(self):
+        """ Version label selected for the current route match. """
+        return self.environ.get('bottle.route_version')
+
+    @property
+    def route_revision(self):
+        """ Complete route revision selected for the current request. """
+        return self.environ.get('bottle.route_revision')
+
+    @property
+    def route_context(self):
+        """ Version-pinned URL and resource context for the current request. """
+        return self.environ.get('bottle.route_context')
+
+    def build_url(self, name, **kwargs):
+        """ Build a URL using the router version selected for this request. """
+        return self.app.get_url(name, **kwargs)
+
+    def url_for(self, name, **kwargs):
+        """ Alias for the request-pinned build_url method. """
+        return self.build_url(name, **kwargs)
+
+    def authorized_url(self, name, **kwargs):
+        """ Build a URL only when the pinned version grants the route. """
+        context = self.route_context
+        if context is None:
+            return self.app.get_url(name, **kwargs)
+        principal = kwargs.pop('principal', None)
+        return context.authorized_url(name, principal=principal, **kwargs)
+
+    def resource_url(self, resource, **kwargs):
+        """ Build a URL for a granted resource in the pinned route version. """
+        context = self.route_context
+        if context is None:
+            return self.app.get_url(resource, **kwargs)
+        principal = kwargs.pop('principal', None)
+        route = kwargs.pop('route', None)
+        return context.resource_url(resource, route=route, principal=principal, **kwargs)
 
     @property
     def path(self):
@@ -3111,6 +4100,8 @@ hook = make_default_app_wrapper('hook')
 install = make_default_app_wrapper('install')
 uninstall = make_default_app_wrapper('uninstall')
 url = make_default_app_wrapper('get_url')
+build_url = make_default_app_wrapper('get_url')
+url_for = url
 
 
 ###############################################################################
