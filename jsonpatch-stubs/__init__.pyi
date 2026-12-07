@@ -37,6 +37,7 @@ class JsonPatchException(Exception):
 class InvalidJsonPatch(JsonPatchException): ...
 class JsonPatchConflict(JsonPatchException): ...
 class JsonPatchPathNotFound(JsonPatchConflict): ...
+class SegmentDependencyConflict(JsonPatchConflict): ...
 class JsonPatchTestFailed(JsonPatchException, AssertionError): ...
 
 def multidict(ordered_pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]: ...
@@ -53,6 +54,11 @@ def make_patch(
     pointer_cls: type[JsonPointer] = ...,
     generate_test_ops: bool = False,
 ) -> JsonPatch: ...
+def apply_segmented_patch(
+    doc: Any,
+    segmented_patch: SegmentedJsonPatch,
+    *segment_ids: Any,
+) -> Any: ...
 def path_split(path: str, pointer_cls: type[JsonPointer] = ...) -> tuple[str, ...]: ...
 def path_join(parts: Iterable[str | int], pointer_cls: type[JsonPointer] = ...) -> str: ...
 
@@ -122,6 +128,81 @@ class JsonPatch:
     ) -> Self: ...
     def to_string(self, dumps: Callable[[Any], str] | None = None) -> str: ...
     def apply(self, obj: Any, in_place: bool = False, atomic: bool = False) -> Any: ...
+
+class PatchSegment:
+    segment_id: Any
+    patch_cls: type[JsonPatch]
+    pointer_cls: type[JsonPointer]
+    operations: list[dict[str, Any]]
+    preconditions: JsonPatch
+    patch: JsonPatch
+    def __init__(
+        self,
+        segment_id: Any,
+        operations: Iterable[_Operation],
+        preconditions: Iterable[_Operation] = ...,
+        patch_cls: type[JsonPatch] = ...,
+        pointer_cls: type[JsonPointer] = ...,
+    ) -> None: ...
+    @classmethod
+    def from_mapping(
+        cls,
+        data: _Operation,
+        patch_cls: type[JsonPatch] = ...,
+        pointer_cls: type[JsonPointer] = ...,
+    ) -> Self: ...
+
+JsonPatchSegment = PatchSegment
+
+class SegmentedJsonPatch:
+    segments: tuple[PatchSegment, ...]
+    segment_by_id: dict[Any, PatchSegment]
+    preconditions: JsonPatch
+    accesses: dict[Any, object]
+    dependencies: dict[Any, set[Any]]
+    dependents: dict[Any, set[Any]]
+    def __init__(
+        self,
+        segments: Iterable[PatchSegment],
+        preconditions: Iterable[_Operation] = ...,
+        patch_cls: type[JsonPatch] = ...,
+        pointer_cls: type[JsonPointer] = ...,
+    ) -> None: ...
+    @classmethod
+    def from_mapping(
+        cls,
+        data: _Operation,
+        patch_cls: type[JsonPatch] = ...,
+        pointer_cls: type[JsonPointer] = ...,
+    ) -> Self: ...
+    def temporary_view(self, document: Any, *segment_ids: Any) -> Any: ...
+    def apply_segment(self, document: Any, *segment_ids: Any) -> Any: ...
+
+class SegmentCommitResult:
+    segment_id: Any
+    status: str
+    document: Any
+    error: Exception | None
+
+class SegmentCommitter:
+    ADOPTED: ClassVar[str]
+    ALREADY_ADOPTED: ClassVar[str]
+    BLOCKED: ClassVar[str]
+    FAILED: ClassVar[str]
+    segmented_patch: SegmentedJsonPatch
+    document: Any
+    adopted_segments: frozenset[Any]
+    def __init__(
+        self,
+        document: Any,
+        segmented_patch: SegmentedJsonPatch,
+        in_place: bool = False,
+        adopted_segments: Iterable[Any] = ...,
+    ) -> None: ...
+    def commit_many(self, *segment_ids: Any) -> dict[Any, SegmentCommitResult]: ...
+    def commit(self, *segment_ids: Any) -> Any: ...
+
+JsonPatchSegmentCommitter = SegmentCommitter
 
 class JsonPatchWithAppend(JsonPatch): ...
 

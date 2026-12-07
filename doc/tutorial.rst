@@ -195,6 +195,41 @@ given:
   document or the ``maps`` of a ``collections.ChainMap``.
 
 
+Segmented Patches
+~~~~~~~~~~~~~~~~~
+
+A correction batch can be split into ``PatchSegment`` objects without
+changing their RFC 6902 operations. ``SegmentedJsonPatch`` builds a static
+dependency graph: array ``move`` operations mark the changed array as a
+structural write, so a later segment that reads an index under that array
+depends on the move. Replacing unrelated object members stays independent.
+
+``temporary_view()`` applies the selected segments to a deep copy, while
+``SegmentCommitter`` applies each segment atomically on a working copy. A
+failed segment is reported with status ``failed`` and the working copy is
+discarded, so the committed document and the accepted segment ids remain
+unchanged. Resubmitting an accepted id returns ``already_adopted``, which
+lets a partner distinguish adopted segments from a new failure.
+
+.. code-block:: python
+
+    doc = {'chart': {'status': 'draft', 'items': [{'id': 'old'}, {'id': 'new'}]}}
+    segmented = jsonpatch.SegmentedJsonPatch([
+        jsonpatch.PatchSegment('move', [
+            {'op': 'move', 'from': '/chart/items/0', 'path': '/chart/items/1'},
+        ]),
+        jsonpatch.PatchSegment('publish', [
+            {'op': 'replace', 'path': '/chart/status', 'value': 'published'},
+        ]),
+        jsonpatch.PatchSegment('read-moved', [
+            {'op': 'test', 'path': '/chart/items/1', 'value': {'id': 'old'}},
+        ]),
+    ])
+    segmented.dependencies['read-moved'] == {'move'}
+    committer = jsonpatch.SegmentCommitter(doc, segmented)
+    committer.commit_many('publish')['publish'].status
+    'adopted'
+
 Ignoring Missing Locations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 

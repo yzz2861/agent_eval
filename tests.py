@@ -1,23 +1,27 @@
 #!/usr/bin/env python
 
 import collections
+import concurrent.futures
 import contextlib
 import copy
-import io
-import json
 import decimal
 import doctest
+import io
+import json
+import os
+import random
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
 import unittest
+
 import jsonpatch
 import jsonpatch_cli
 import jsonpointer
-import random
-import shlex
-import sys
-import os
-import stat
-import subprocess
-import tempfile
+
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from unittest import mock
@@ -4445,6 +4449,245 @@ class StandardAppendIsolationTests(unittest.TestCase):
                        'value': 'canonical', 'v': 'ignored'}]
         self.assertEqual(jsonpatch.JsonPatch(operations).apply({'message': 'Hello'}),
                          {'message': 'canonical'})
+
+
+class SegmentedPatchTests(unittest.TestCase):
+
+    def test_failed_segment_rolls_back_and_independent_segments_commit(self):
+        document = {'status': 'draft', 'revision': 1}
+        segmented = jsonpatch.SegmentedJsonPatch([
+            jsonpatch.PatchSegment('replace-status', [{
+                'op': 'replace',
+                'path': '/status',
+                'value': 'published',
+            }]),
+            jsonpatch.PatchSegment('failing', [
+                {'op': 'test', 'path': '/revision', 'value': 2},
+                {'op': 'replace', 'path': '/revision', 'value': 3},
+            ]),
+        ])
+        committer = jsonpatch.SegmentCommitter(document, segmented)
+
+        failed_results = committer.commit_many(
+            'replace-status', 'failing')
+        self.assertEqual(
+            failed_results['replace-status'].status,
+            jsonpatch.SegmentCommitter.BLOCKED)
+        self.assertEqual(
+            failed_results['failing'].status,
+            jsonpatch.SegmentCommitter.FAILED)
+        self.assertEqual(committer.document, document)
+        self.assertEqual(committer.adopted_segments, frozenset())
+
+        adopted = committer.commit_many('replace-status')
+        self.assertEqual(
+            adopted['replace-status'].status,
+            jsonpatch.SegmentCommitter.ADOPTED)
+        self.assertEqual(committer.document,
+                         {'status': 'published', 'revision': 1})
+
+    def test_dependent_segment_is_blocked_without_accepted_dependency(self):
+        segmented = jsonpatch.SegmentedJsonPatch([
+            jsonpatch.PatchSegment('move', [{
+                'op': 'move',
+                'from': '/items/0',
+                'path': '/items/1',
+            }]),
+            jsonpatch.PatchSegment('read-moved', [{
+                'op': 'test',
+                'path': '/items/1',
+                'value': 'first',
+            }]),
+        ])
+        committer = jsonpatch.SegmentCommitter(
+            {'items': ['first', 'second']}, segmented)
+
+        blocked = committer.commit_many('read-moved')
+        self.assertEqual(blocked['read-moved'].status,
+                         jsonpatch.SegmentCommitter.BLOCKED)
+        self.assertEqual(committer.adopted_segments, frozenset())
+        self.assertEqual(segmented.temporary_view(
+            {'items': ['first', 'second']}, 'read-moved'),
+            {'items': ['second', 'first']})
+
+    def test_move_dependency_unrelated_replaces_failure_and_concurrent_resubmit(self):
+        document = {
+            'chart': {
+                'schema': 'nautical-v1',
+                'revision': 7,
+                'status': 'draft',
+                'items': [
+                    {'id': 'old-dir', 'kind': 'directory'},
+                    {'id': 'target'},
+                ],
+            },
+        }
+        common_precondition = [{
+            'op': 'test',
+            'path': '/chart/schema',
+            'value': 'nautical-v1',
+        }]
+        segments = jsonpatch.SegmentedJsonPatch([
+            jsonpatch.PatchSegment('move-directory', [{
+                'op': 'move',
+                'from': '/chart/items/0',
+                'path': '/chart/items/1',
+            }]),
+            jsonpatch.PatchSegment('update-status', [{
+                'op': 'replace',
+                'path': '/chart/status',
+                'value': 'published',
+            }]),
+            jsonpatch.PatchSegment('bump-revision', [{
+                'op': 'replace',
+                'path': '/chart/revision',
+                'value': 8,
+            }]),
+            jsonpatch.PatchSegment('read-after-move', [
+                {'op': 'test', 'path': '/chart/items/1',
+                 'value': {'id': 'old-dir', 'kind': 'directory'}},
+                {'op': 'replace', 'path': '/chart/items/1/kind',
+                 'value': 'moved-directory'},
+            ]),
+            jsonpatch.PatchSegment('failing-segment', [{
+                'op': 'test',
+                'path': '/chart/status',
+                'value': 'archived',
+            }]),
+        ], preconditions=common_precondition)
+
+        self.assertEqual(segments.dependencies['read-after-move'],
+                         {'move-directory'})
+        self.assertEqual(segments.dependencies['update-status'], set())
+        self.assertEqual(segments.dependencies['bump-revision'], set())
+
+        independent_view = segments.temporary_view(
+            document, 'update-status', 'bump-revision')
+        self.assertEqual(independent_view, {
+            'chart': {
+                'schema': 'nautical-v1',
+                'revision': 8,
+                'status': 'published',
+                'items': [
+                    {'id': 'old-dir', 'kind': 'directory'},
+                    {'id': 'target'},
+                ],
+            },
+        })
+        self.assertEqual(document['chart']['revision'], 7)
+        self.assertEqual(document['chart']['status'], 'draft')
+
+        move_view = segments.temporary_view(document, 'read-after-move')
+        self.assertEqual(move_view['chart']['items'][1],
+                         {'id': 'old-dir', 'kind': 'moved-directory'})
+
+        committer = jsonpatch.SegmentCommitter(document, segments)
+        barrier = threading.Barrier(3)
+        errors = []
+
+        def submit_independent_segments():
+            try:
+                barrier.wait()
+                return committer.commit_many(
+                    'update-status', 'bump-revision')
+            except BaseException as ex:
+                errors.append(ex)
+                return {}
+
+        def submit_move_and_failure():
+            try:
+                barrier.wait()
+                move_result = committer.commit_many('move-directory')
+                failure_result = committer.commit_many('failing-segment')
+                return {**move_result, **failure_result}
+            except BaseException as ex:
+                errors.append(ex)
+                return {}
+
+        def submit_dependent_early():
+            try:
+                barrier.wait()
+                return committer.commit_many('read-after-move')
+            except BaseException as ex:
+                errors.append(ex)
+                return {}
+
+        independent_results, failed_batch, early_dependent = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=3).map(
+                lambda function: function(), [
+                    submit_independent_segments,
+                    submit_move_and_failure,
+                    submit_dependent_early]))
+        self.assertEqual(errors, [])
+
+        self.assertEqual(
+            {result.status for result in independent_results.values()},
+            {jsonpatch.SegmentCommitter.ADOPTED})
+        statuses = {segment_id: result.status
+                    for segment_id, result in failed_batch.items()}
+        self.assertIn(statuses['failing-segment'],
+                      (jsonpatch.SegmentCommitter.FAILED,
+                       jsonpatch.SegmentCommitter.BLOCKED))
+        self.assertIn(statuses['move-directory'],
+                      (jsonpatch.SegmentCommitter.ADOPTED,
+                       jsonpatch.SegmentCommitter.ALREADY_ADOPTED))
+        if statuses['failing-segment'] == jsonpatch.SegmentCommitter.FAILED:
+            self.assertIsInstance(
+                failed_batch['failing-segment'].error,
+                jsonpatch.JsonPatchTestFailed)
+        else:
+            self.assertIsInstance(
+                failed_batch['failing-segment'].error,
+                jsonpatch.SegmentDependencyConflict)
+        self.assertIn(early_dependent['read-after-move'].status,
+                      (jsonpatch.SegmentCommitter.BLOCKED,
+                       jsonpatch.SegmentCommitter.ADOPTED))
+        tree_before_retry = copy.deepcopy(committer.document)
+        committer.commit_many('failing-segment')
+        self.assertEqual(committer.document, tree_before_retry)
+        self.assertNotIn('failing-segment', committer.adopted_segments)
+
+        committer.commit('move-directory')
+        retry_results = committer.commit_many(
+            'move-directory', 'read-after-move')
+        self.assertIn(retry_results['read-after-move'].status,
+                      (jsonpatch.SegmentCommitter.ADOPTED,
+                       jsonpatch.SegmentCommitter.ALREADY_ADOPTED))
+        self.assertEqual(retry_results['move-directory'].status,
+                         jsonpatch.SegmentCommitter.ALREADY_ADOPTED)
+        failed_retry = committer.commit_many('failing-segment')
+        self.assertEqual(failed_retry['failing-segment'].status,
+                         jsonpatch.SegmentCommitter.FAILED)
+        self.assertIsInstance(failed_retry['failing-segment'].error,
+                              jsonpatch.JsonPatchTestFailed)
+        final = committer.document
+        self.assertEqual(final, {
+            'chart': {
+                'schema': 'nautical-v1',
+                'revision': 8,
+                'status': 'published',
+                'items': [
+                    {'id': 'target'},
+                    {'id': 'old-dir', 'kind': 'moved-directory'},
+                ],
+            },
+        })
+        self.assertEqual(committer.document, final)
+        self.assertEqual(committer.adopted_segments, {
+            'move-directory', 'update-status', 'bump-revision',
+            'read-after-move',
+        })
+
+        retry = committer.commit_many(
+            'move-directory', 'update-status',
+            'bump-revision', 'read-after-move')
+        self.assertTrue(all(result.status ==
+                            jsonpatch.SegmentCommitter.ALREADY_ADOPTED
+                            for result in retry.values()))
+        failed_again = committer.commit_many('failing-segment')
+        self.assertEqual(failed_again['failing-segment'].status,
+                         jsonpatch.SegmentCommitter.FAILED)
+        self.assertNotIn('failing-segment', committer.adopted_segments)
 
 
 def load_tests(loader, tests, pattern):

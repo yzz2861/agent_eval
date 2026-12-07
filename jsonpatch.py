@@ -37,6 +37,7 @@ import collections
 import copy
 import functools
 import json
+import threading
 from collections.abc import (Mapping, MutableMapping, MutableSequence,
                              Sequence)
 from difflib import SequenceMatcher
@@ -110,6 +111,10 @@ class JsonPatchPathNotFound(JsonPatchConflict):
     example to implement a ``remove`` that ignores members which are already
     absent (see the tutorial).
     """
+
+
+class SegmentDependencyConflict(JsonPatchConflict):
+    """Raised when a patch segment is used without an accepted dependency."""
 
 
 class JsonPatchTestFailed(JsonPatchException, AssertionError):
@@ -1178,6 +1183,372 @@ class JsonPatch:
 
         cls = self.operations[op]
         return cls(operation, pointer_cls=self.pointer_cls)
+
+
+_SegmentAccess = collections.namedtuple(
+    '_SegmentAccess',
+    ('reads', 'writes', 'array_structure', 'object_structure'))
+
+SegmentCommitResult = collections.namedtuple(
+    'SegmentCommitResult',
+    ('segment_id', 'status', 'document', 'error'))
+
+
+class PatchSegment:
+    """A JSON Patch segment with its own test preconditions."""
+
+    def __init__(self, segment_id, operations, preconditions=(),
+                 patch_cls=JsonPatch, pointer_cls=JsonPointer):
+        self.segment_id = segment_id
+        self.patch_cls = patch_cls
+        self.pointer_cls = pointer_cls
+        self.operations = list(operations)
+        self.preconditions = patch_cls(preconditions,
+                                       pointer_cls=pointer_cls)
+        if any(not isinstance(op, TestOperation)
+               for op in self.preconditions._ops):
+            raise InvalidJsonPatch(
+                'Segment preconditions must be test operations')
+        self.patch = patch_cls(
+            list(self.preconditions) + self.operations,
+            pointer_cls=pointer_cls)
+
+    @classmethod
+    def from_mapping(cls, data, patch_cls=JsonPatch,
+                     pointer_cls=JsonPointer):
+        if not isinstance(data, Mapping):
+            raise InvalidJsonPatch('Patch segment must be an object')
+        try:
+            segment_id = data['id']
+            operations = data['operations']
+        except KeyError as ex:
+            raise InvalidJsonPatch(
+                "Patch segment is missing {0!r}".format(ex.args[0]))
+        return cls(segment_id, operations,
+                   data.get('preconditions', ()),
+                   patch_cls=patch_cls, pointer_cls=pointer_cls)
+
+
+JsonPatchSegment = PatchSegment
+
+
+class SegmentedJsonPatch:
+    """A group of independent JSON Patch segments with dependency analysis."""
+
+    def __init__(self, segments, preconditions=(),
+                 patch_cls=JsonPatch, pointer_cls=JsonPointer):
+        self.segments = tuple(segments)
+        if not self.segments:
+            raise InvalidJsonPatch('A segmented patch needs at least one segment')
+        self.segment_by_id = {}
+        for segment in self.segments:
+            if segment.segment_id in self.segment_by_id:
+                raise InvalidJsonPatch(
+                    'Duplicate patch segment id {0!r}'.format(segment.segment_id))
+            self.segment_by_id[segment.segment_id] = segment
+
+        self.preconditions = patch_cls(preconditions,
+                                       pointer_cls=pointer_cls)
+        if any(not isinstance(op, TestOperation)
+               for op in self.preconditions._ops):
+            raise InvalidJsonPatch(
+                'Common preconditions must be test operations')
+
+        self.accesses = {
+            segment.segment_id: _analyze_segment(segment)
+            for segment in self.segments
+        }
+        self.dependencies = self._build_dependencies()
+        self.dependents = {segment_id: set()
+                           for segment_id in self.segment_by_id}
+        for segment_id, requirements in self.dependencies.items():
+            for requirement in requirements:
+                self.dependents[requirement].add(segment_id)
+
+    @classmethod
+    def from_mapping(cls, data, patch_cls=JsonPatch,
+                     pointer_cls=JsonPointer):
+        if not isinstance(data, Mapping):
+            raise InvalidJsonPatch('Segmented patch must be an object')
+        segments = data.get('segments')
+        if not isinstance(segments, Sequence) or isinstance(segments, (str, bytes)):
+            raise InvalidJsonPatch('Segmented patch needs a segments array')
+        return cls(
+            [PatchSegment.from_mapping(
+                segment, patch_cls=patch_cls, pointer_cls=pointer_cls)
+             for segment in segments],
+            preconditions=data.get('preconditions', ()),
+            patch_cls=patch_cls,
+            pointer_cls=pointer_cls)
+
+    def _build_dependencies(self):
+        dependencies = {segment_id: set()
+                        for segment_id in self.segment_by_id}
+        for index, segment in enumerate(self.segments):
+            later = self.segments[index + 1:]
+            for other in later:
+                if _accesses_conflict(self.accesses[segment.segment_id],
+                                      self.accesses[other.segment_id]):
+                    dependencies[other.segment_id].add(segment.segment_id)
+        return dependencies
+
+    def _selected_segments(self, segment_ids):
+        if not segment_ids:
+            selected = set(self.segment_by_id)
+        else:
+            selected = set(segment_ids)
+            unknown = selected.difference(self.segment_by_id)
+            if unknown:
+                raise InvalidJsonPatch(
+                    'Unknown patch segment id {0!r}'.format(
+                        next(iter(unknown))))
+
+        pending = set(selected)
+        changed = True
+        while changed:
+            changed = False
+            for segment_id in list(pending):
+                requirements = self.dependencies[segment_id].difference(pending)
+                if requirements:
+                    pending.update(requirements)
+                    changed = True
+        return [segment for segment in self.segments
+                if segment.segment_id in pending]
+
+    def temporary_view(self, document, *segment_ids):
+        """Applies selected segments to a copy and returns the view."""
+        view = copy.deepcopy(document)
+        self.preconditions.apply(view, in_place=True, atomic=True)
+        for segment in self._selected_segments(segment_ids):
+            segment.patch.apply(view, in_place=True, atomic=True)
+        return view
+
+    def apply_segment(self, document, *segment_ids):
+        """Returns a temporary view containing the selected segments."""
+        return self.temporary_view(document, *segment_ids)
+
+
+def _segment_pointer_parts(operation, member='path'):
+    if member == 'from':
+        return tuple(operation._from_pointer().parts)
+    return tuple(operation.pointer.parts)
+
+
+def _add_read(access, parts):
+    access.reads.add(tuple(parts))
+
+
+def _add_write(access, parts):
+    access.writes.add(parts)
+
+
+def _add_structure(access, parent, key):
+    if key == '-' or isinstance(key, int):
+        access.array_structure.add(tuple(parent))
+    else:
+        access.object_structure.add(tuple(parent))
+
+
+def _analyze_segment(segment):
+    access = _SegmentAccess(set(), set(), set(), set())
+    for operation in segment.patch_cls(
+            segment.operations, pointer_cls=segment.pointer_cls)._ops:
+        if isinstance(operation, TestOperation):
+            _add_read(access, operation.pointer.parts)
+            continue
+
+        path = _segment_pointer_parts(operation)
+        _add_write(access, path)
+        _add_structure(access, path[:-1], operation.get_part(-1))
+
+        if isinstance(operation, (MoveOperation, CopyOperation)):
+            source = _segment_pointer_parts(operation, 'from')
+            _add_read(access, source)
+            if isinstance(operation, MoveOperation):
+                _add_write(access, source)
+            _add_structure(access, source[:-1],
+                           operation.get_from_part(-1))
+    return access
+
+
+def _scopes_overlap(first, second):
+    return _is_prefix(first, second) or _is_prefix(second, first)
+
+
+def _structure_affects_read(scope, read):
+    return _is_prefix(scope, read)
+
+
+def _accesses_conflict(first, second):
+    if any(_scopes_overlap(write, other_write)
+           for write in first.writes
+           for other_write in second.writes):
+        return True
+
+    for writer, reader in ((first, second), (second, first)):
+        if any(_scopes_overlap(write, read)
+               for write in writer.writes for read in reader.reads):
+            return True
+        if any(_structure_affects_read(scope, read)
+               for scope in writer.array_structure
+               for read in reader.reads):
+            return True
+        if any(scope == read for scope in writer.object_structure
+               for read in reader.reads):
+            return True
+    return False
+
+
+class SegmentCommitter:
+    """Atomically commits segments and remembers accepted segment ids."""
+
+    ADOPTED = 'adopted'
+    ALREADY_ADOPTED = 'already_adopted'
+    BLOCKED = 'blocked'
+    FAILED = 'failed'
+
+    def __init__(self, document, segmented_patch, in_place=False,
+                 adopted_segments=()):
+        if not isinstance(segmented_patch, SegmentedJsonPatch):
+            raise InvalidJsonPatch(
+                'SegmentCommitter requires a SegmentedJsonPatch')
+        unknown = set(adopted_segments).difference(
+            segmented_patch.segment_by_id)
+        if unknown:
+            raise InvalidJsonPatch(
+                'Unknown accepted patch segment id {0!r}'.format(
+                    next(iter(unknown))))
+        self.segmented_patch = segmented_patch
+        self._document = document if in_place else copy.deepcopy(document)
+        self._adopted = set(adopted_segments)
+        self._adopted_fingerprints = {}
+        self._lock = threading.Lock()
+
+    @property
+    def document(self):
+        return self._document
+
+    @property
+    def adopted_segments(self):
+        return frozenset(self._adopted)
+
+    def _segment_fingerprint(self, segment):
+        return self.segmented_patch.segment_by_id[
+            segment.segment_id].patch.to_string()
+
+    def commit_many(self, *segment_ids):
+        """Commits segments and returns one result per requested segment."""
+        requested = segment_ids or tuple(self.segmented_patch.segment_by_id)
+        with self._lock:
+            results = {}
+            pending = []
+            for segment_id in requested:
+                if segment_id not in self.segmented_patch.segment_by_id:
+                    raise InvalidJsonPatch(
+                        'Unknown patch segment id {0!r}'.format(segment_id))
+                if segment_id in self._adopted:
+                    fingerprint = self._segment_fingerprint(
+                        self.segmented_patch.segment_by_id[segment_id])
+                    previous = self._adopted_fingerprints.setdefault(
+                        segment_id, fingerprint)
+                    if previous != fingerprint:
+                        raise SegmentDependencyConflict(
+                            'Segment {0!r} changed after adoption'.format(
+                                segment_id))
+                    results[segment_id] = SegmentCommitResult(
+                        segment_id, self.ALREADY_ADOPTED, self._document, None)
+                elif segment_id not in pending:
+                    pending.append(segment_id)
+
+            ordered = [self.segmented_patch.segment_by_id[segment_id]
+                       for segment_id in pending]
+            pending_ids = set(pending)
+            blocked = {
+                segment.segment_id
+                for segment in ordered
+                if self.segmented_patch.dependencies[segment.segment_id]
+                .difference(self._adopted).difference(pending_ids)}
+            for segment_id in blocked:
+                results[segment_id] = SegmentCommitResult(
+                    segment_id, self.BLOCKED, self._document,
+                    SegmentDependencyConflict(
+                        'Segment {0!r} has unaccepted dependencies'.format(
+                            segment_id)))
+
+            view = copy.deepcopy(self._document)
+            failed = set()
+            staged = []
+            try:
+                if pending:
+                    self.segmented_patch.preconditions.apply(
+                        view, in_place=True, atomic=True)
+                for segment in ordered:
+                    segment_id = segment.segment_id
+                    if segment_id in results:
+                        continue
+                    requirements = self.segmented_patch.dependencies[segment_id]
+                    missing = requirements.difference(
+                        self._adopted).difference(pending_ids)
+                    if requirements.intersection(failed) or missing:
+                        error = SegmentDependencyConflict(
+                            'Segment {0!r} has unaccepted dependencies'.format(
+                                segment_id))
+                        results[segment_id] = SegmentCommitResult(
+                            segment_id, self.BLOCKED,
+                            self._document, error)
+                        failed.add(segment_id)
+                        continue
+                    try:
+                        view = segment.patch.apply(
+                            view, in_place=True, atomic=True)
+                    except BaseException as ex:
+                        failed.add(segment_id)
+                        results[segment_id] = SegmentCommitResult(
+                            segment_id, self.FAILED, self._document, ex)
+                        continue
+                    staged.append(segment_id)
+                    results[segment_id] = SegmentCommitResult(
+                        segment_id, self.ADOPTED, view, None)
+            except BaseException as ex:
+                for segment in ordered:
+                    if segment.segment_id not in results:
+                        results[segment.segment_id] = SegmentCommitResult(
+                            segment.segment_id, self.FAILED,
+                            self._document, ex)
+                        failed.add(segment.segment_id)
+
+            if not failed:
+                self._document = view
+                self._adopted.update(staged)
+                for segment_id in staged:
+                    segment = self.segmented_patch.segment_by_id[segment_id]
+                    self._adopted_fingerprints[segment_id] = (
+                        self._segment_fingerprint(segment))
+            else:
+                for segment_id in staged:
+                    results[segment_id] = SegmentCommitResult(
+                        segment_id, self.BLOCKED, self._document,
+                        SegmentDependencyConflict(
+                            'Segment {0!r} waits for a failed segment'.format(
+                                segment_id)))
+
+        return {segment_id: results[segment_id] for segment_id in requested}
+
+    def commit(self, *segment_ids):
+        """Commits segments or raises the first segment error."""
+        results = self.commit_many(*segment_ids)
+        for result in results.values():
+            if result.error is not None:
+                raise result.error
+        return self._document
+
+
+def apply_segmented_patch(doc, segmented_patch, *segment_ids):
+    """Applies selected segments to a copy and returns the view."""
+    return segmented_patch.temporary_view(doc, *segment_ids)
+
+
+JsonPatchSegmentCommitter = SegmentCommitter
 
 
 class JsonPatchWithAppend(JsonPatch):
