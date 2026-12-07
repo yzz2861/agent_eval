@@ -21,6 +21,8 @@ from . import model_sql
 MODULES.append(model_sql)
 from . import prefetch_tests
 MODULES.append(prefetch_tests)
+from . import snapshot_router_tests
+MODULES.append(snapshot_router_tests)
 from . import results
 MODULES.append(results)
 from . import schema
