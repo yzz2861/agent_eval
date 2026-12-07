@@ -4,6 +4,7 @@ Recipes
 .. toctree::
    :maxdepth: 2
 
+   batch-dispatch
    header-name-case
    msgspec-integration
    multipart-mixed

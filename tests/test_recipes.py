@@ -1,3 +1,4 @@
+import json
 import sys
 import types
 import unittest.mock
@@ -327,3 +328,120 @@ class TestMsgspec:
         resp7 = client.simulate_get('/notes')
         assert resp7.status_code == 200
         assert resp7.json == {}
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 10), reason='this recipe uses PEP 604 annotations'
+)
+class TestBatchDispatch:
+    @pytest.fixture
+    def recipe(self, util):
+        return util.load_module('examples/recipes/batch_dispatch.py')
+
+    def test_order_suffix_params_and_context_isolation(self, recipe):
+        executor = recipe.BatchExecutor(recipe.create_app())
+        results = executor.execute(
+            [
+                recipe.BatchItem('GET', '/supply/plans/P-100'),
+                recipe.BatchItem('GET', '/supply/plans/P-200/schedule'),
+                recipe.BatchItem('GET', '/supply/plans/P-300/audit'),
+            ],
+            parent_trace_id='trace-0001',
+        )
+
+        # NOTE: Results are combined in input order.
+        assert [result.index for result in results] == [0, 1, 2]
+        assert [result.path for result in results] == [
+            '/supply/plans/P-100',
+            '/supply/plans/P-200/schedule',
+            '/supply/plans/P-300/audit',
+        ]
+
+        plan, schedule, audit = results
+
+        # NOTE: Two items share the field name plan_id on different
+        #   paths; the matched params must not leak across items.
+        assert plan.params == {'plan_id': 'P-100'}
+        assert schedule.params == {'plan_id': 'P-200'}
+        assert audit.params == {'plan_id': 'P-300'}
+
+        # NOTE: The real suffix of the responder that handled each item.
+        assert plan.suffix == ''
+        assert schedule.suffix == 'schedule'
+        assert audit.suffix == 'audit'
+        assert plan.uri_template == '/supply/plans/{plan_id}'
+        assert schedule.uri_template == '/supply/plans/{plan_id}/schedule'
+        assert audit.uri_template == '/supply/plans/{plan_id}/audit'
+
+        # NOTE: The business failure returns independently via the
+        #   app's error handler.
+        assert plan.status == '200 OK'
+        assert schedule.status == '200 OK'
+        assert audit.status == '422 Unprocessable Entity'
+        assert json.loads(plan.body) == {
+            'kind': 'plan',
+            'plan_id': 'P-100',
+            'trace_id': 'trace-0001',
+        }
+        assert json.loads(schedule.body)['kind'] == 'schedule'
+        assert json.loads(audit.body) == {
+            'error': 'reconciliation-failed',
+            'plan_id': 'P-300',
+        }
+
+        # NOTE: Each item ran with a fresh business context, while the
+        #   parent trace ID was preserved on every one of them.
+        assert len({id(result.context) for result in results}) == 3
+        assert [result.trace_id for result in results] == ['trace-0001'] * 3
+        for result in results:
+            assert result.context.visited == [result.path]
+            assert result.context.resource_seen is True
+
+        # NOTE: Middleware participation is reported per item.
+        for result in results:
+            assert result.middleware == [
+                'TraceMiddleware.process_request',
+                'TraceMiddleware.process_resource',
+                'TraceMiddleware.process_response',
+            ]
+
+    def test_not_found_is_independent(self, recipe):
+        executor = recipe.BatchExecutor(recipe.create_app())
+        found, missing = executor.execute(
+            [
+                recipe.BatchItem('GET', '/supply/plans/P-100'),
+                recipe.BatchItem('GET', '/supply/unknown'),
+            ]
+        )
+
+        assert found.status == '200 OK'
+        assert missing.status == '404 Not Found'
+        assert missing.uri_template is None
+        assert missing.params == {}
+        assert missing.suffix == ''
+        assert missing.trace_id is None
+
+        # NOTE: Resource middleware did not participate for the 404 item.
+        assert missing.middleware == [
+            'TraceMiddleware.process_request',
+            'TraceMiddleware.process_response',
+        ]
+        assert not hasattr(missing.context, 'resource_seen')
+        assert missing.context.succeeded is False
+
+    def test_streaming_child_is_not_taken_over(self, recipe):
+        executor = recipe.BatchExecutor(recipe.create_app())
+        (result,) = executor.execute(
+            [recipe.BatchItem('GET', '/supply/plans/P-100/export')]
+        )
+
+        assert result.status == '200 OK'
+        assert result.suffix == 'export'
+        assert result.streaming is True
+        assert result.body is None
+
+        # NOTE: The stream was left untouched for the caller to consume.
+        assert list(result.stream) == [
+            b'plan P-100,06:00\n',
+            b'plan P-100,18:00\n',
+        ]
