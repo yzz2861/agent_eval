@@ -1,0 +1,27 @@
+"""Singular alias module for huey.vouchers."""
+from huey.vouchers import *  # noqa: F401,F403
+from huey.vouchers import (  # noqa: F401
+    Admission,
+    Claim,
+    ClaimResult,
+    FreezeConfig,
+    GroupAccount,
+    ReconciliationReport,
+    RULE_CONSUME,
+    RULE_REUSE,
+    RunVoucher,
+    RunVoucherManager,
+    RunVoucherPool,
+    Voucher,
+    VoucherConfigurationError,
+    VoucherError,
+    VoucherExhausted,
+    VoucherHuey,
+    VoucherManager,
+    VoucherPolicy,
+    VoucherPool,
+    VoucherSqliteStorage,
+    VoucherWait,
+    create_voucher_huey,
+    reconcile_vouchers,
+)

@@ -5,6 +5,15 @@ Changelog
 
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
+* Added `huey.vouchers` (and `VoucherHuey` / `VoucherSqliteStorage`):
+  SQLite-backed per-task-group run vouchers for freeze/handover windows.
+  A group configured with `quota=N` releases exactly N not-started candidates
+  via an atomic claim; contending consumers receive a retry-wait result and
+  excess candidates can be parked as schedule records. Retry consumption is
+  explicit (`retry_rule='reuse'` default or `'consume'`), the schedule path
+  keeps writing plan records, and `VoucherPool.reconcile()` audits the durable
+  execution ledger against retained schedules after a restart.
+
 ## 3.5.4
 
 * Fix possible hang if worker holding the stop flag was killed while holding

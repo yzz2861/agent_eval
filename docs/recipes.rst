@@ -793,3 +793,86 @@ Notes:
   tasks can fail.
 * ``huey.result(task_id)`` is destructive by default. ``preserve=True``
   keeps the result so the status endpoint can be polled repeatedly.
+
+Freeze-period run vouchers (per task group)
+-------------------------------------------
+
+When a night-shift handover carries an extra ``only two orders`` authority,
+the periodic scheduler may be paused while already-queued candidates still
+compete for slots.  The :mod:`huey.vouchers` module adds a durable,
+SQLite-backed admission control: configure a *voucher pool* per task group
+with ``quota=N``, and exactly ``N`` not-started candidates can be released.
+The claim and the queue removal happen in one SQLite transaction, so several
+consumer threads or processes racing for the last voucher can never exceed
+the quota; losers receive a retry-wait signal (or are parked as future
+schedule records).
+
+Use :class:`~huey.vouchers.VoucherHuey` with the standard consumer::
+
+    from huey.vouchers import VoucherHuey
+
+    huey = VoucherHuey(
+        'night-shift',
+        filename='/var/lib/huey/night.db',
+        voucher_groups={
+            'instrument': {'quota': 2, 'retry_rule': 'reuse',
+                           'retry_wait': 0.05},
+        },
+    )
+
+    @huey.task(voucher_group='instrument')
+    def complete_instrument_order(order_id):
+        ...
+
+    for order_id in backlog:
+        complete_instrument_order(order_id)
+
+The first two dequeued candidates each claim a voucher and run; further
+candidates stay queued (a ``voucher_wait`` audit row is written) or, with
+``park_deferred=True``, are moved to the schedule table with a short retry
+ETA.  Periodic tasks and schedule writes are unaffected: the scheduler keeps
+writing plan records into the ``schedule`` table while the gate is armed.
+
+Retry consumption is explicit per group via ``retry_rule``:
+
+* ``reuse`` (default) binds the voucher to the stable task id, so a retried
+  order keeps its original voucher and the group still releases exactly the
+  configured number of logical orders;
+* ``consume`` burns one voucher per execution attempt, so a flaky task that
+  retries draws from the same pool as new candidates.
+
+For standalone coordination (or custom storage), use
+:class:`~huey.vouchers.VoucherPool` directly::
+
+    from huey.vouchers import VoucherPool, VoucherWait
+
+    pool = VoucherPool('/var/lib/huey/night.db', name='night-shift')
+    pool.configure('instrument', quota=2)
+
+    outcome = pool.claim('instrument', task_id=order_id)
+    if not outcome.granted:
+        # outcome.waiting is True and outcome.retry_after hints the wait.
+        ...
+    else:
+        ...
+
+    try:
+        voucher = pool.acquire('instrument', task_id=order_id)
+    except VoucherWait as wait:
+        time.sleep(wait.retry_after)
+
+After a process restart the durable tables can be reconciled against the
+real execution ledger and the Huey schedule plans still retained in SQLite::
+
+    report = huey.reconcile_vouchers()          # or pool.reconcile()
+    account = report.groups['instrument']
+    print(account.real_executions, account.used,
+          account.retained_plans, account.pending_candidates)
+
+    # Crash between claim and execution leaves an orphan grant; repair
+    # returns that voucher to the available pool.
+    huey.reconcile_vouchers(repair=True)
+
+The feature is stdlib-only (``sqlite3``) and is also available through the
+``huey.voucher``, ``huey.quota`` and ``huey.contrib.vouchers`` alias
+modules.
