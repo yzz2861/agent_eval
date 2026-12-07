@@ -23,6 +23,8 @@ from falcon.constants import MEDIA_URLENCODED
 from falcon.constants import PYPY
 from falcon.media.base import BaseHandler
 from falcon.media.base import BinaryBaseHandlerWS
+from falcon.media.fallback import DEFAULT_MAX_PRE_READ
+from falcon.media.fallback import FallbackHandler
 from falcon.media.json import JSONHandler
 from falcon.media.multipart import MultipartFormHandler
 from falcon.media.multipart import MultipartParseOptions
@@ -79,10 +81,20 @@ class Handlers(UserDict[str, BaseHandler]):
 
     data: dict[str, BaseHandler]
 
-    def __init__(self, initial: Mapping[str, BaseHandler] | None = None) -> None:
+    def __init__(
+        self,
+        initial: Mapping[str, BaseHandler | Sequence[BaseHandler]] | None = None,
+        *,
+        max_pre_read: int = DEFAULT_MAX_PRE_READ,
+        pre_read_limit: int | None = None,
+    ) -> None:
+        if pre_read_limit is not None:
+            max_pre_read = pre_read_limit
+
+        self.max_pre_read = max_pre_read
         self._resolve: ResolverMethod = self._create_resolver()
 
-        handlers: Mapping[str, BaseHandler] = initial or {
+        handlers: Mapping[str, BaseHandler | Sequence[BaseHandler]] = initial or {
             MEDIA_JSON: JSONHandler(),
             MEDIA_MULTIPART: MultipartFormHandler(),
             MEDIA_URLENCODED: URLEncodedFormHandler(),
@@ -92,7 +104,11 @@ class Handlers(UserDict[str, BaseHandler]):
         # Also, this results in self.update(...) being called.
         UserDict.__init__(self, handlers)
 
-    def __setitem__(self, key: str, value: BaseHandler) -> None:
+    def __setitem__(self, key: str, value: BaseHandler | Sequence[BaseHandler]) -> None:
+        if isinstance(value, Sequence) and not isinstance(value, BaseHandler):
+            value = FallbackHandler(value, max_pre_read=self.max_pre_read)
+
+        value = cast(BaseHandler, value)
         super().__setitem__(key, value)
 
         # NOTE(kgriffs): When the mapping changes, we do not want to use a
@@ -106,6 +122,37 @@ class Handlers(UserDict[str, BaseHandler]):
         # NOTE(kgriffs): Similar to __setitem__(), we need to avoid resolving
         #   to a cached handler that was removed.
         self._resolve.cache_clear()  # type: ignore[attr-defined]
+
+    def add_fallback(
+        self,
+        media_type: str,
+        handler: BaseHandler | Sequence[BaseHandler],
+    ) -> None:
+        """
+        Append one or more handlers to an existing fallback chain.
+
+        Args:
+            media_type: The media type whose handler chain to extend.
+            handler: A handler, or a sequence of handlers, to append.
+        """
+        current = self.data.get(media_type)
+        if current is None:
+            self[media_type] = FallbackHandler(handler, max_pre_read=self.max_pre_read)
+            return
+
+        if isinstance(current, FallbackHandler):
+            selected = current.handlers
+        else:
+            selected = (current,)
+
+        if isinstance(handler, BaseHandler):
+            extra = (handler,)
+        else:
+            extra = tuple(handler)
+
+        self[media_type] = FallbackHandler(
+            selected + extra, max_pre_read=self.max_pre_read
+        )
 
     def _create_resolver(self) -> ResolverMethod:
         # PERF(kgriffs): Under PyPy the LRU is relatively expensive as compared

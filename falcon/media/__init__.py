@@ -1,6 +1,7 @@
 from .base import BaseHandler
 from .base import BinaryBaseHandlerWS
 from .base import TextBaseHandlerWS
+from .fallback import FallbackHandler
 from .handlers import Handlers
 from .handlers import MissingDependencyHandler
 from .json import JSONHandler
@@ -14,6 +15,7 @@ __all__ = (
     'BaseHandler',
     'BinaryBaseHandlerWS',
     'TextBaseHandlerWS',
+    'FallbackHandler',
     'Handlers',
     'JSONHandler',
     'JSONHandlerWS',

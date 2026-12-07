@@ -213,6 +213,9 @@ Predefined Errors
 .. autoclass:: falcon.MediaNotFoundError
     :members:
 
+.. autoclass:: falcon.MediaHandlerRejected
+    :members:
+
 .. autoclass:: falcon.MediaMalformedError
     :members:
 

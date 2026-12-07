@@ -156,6 +156,46 @@ is passed to the ``default_when_empty`` attribute of the current invocation.
 
 External handlers should update their logic to align to the internal Falcon handlers.
 
+
+Fallback Handlers
+-----------------
+
+Some APIs accept bodies that can be represented in more than one way, and the
+representation may only become apparent after inspecting the first bytes of the
+body. A media handler may explicitly decline such a body by raising
+:class:`~falcon.MediaHandlerRejected`.
+
+:class:`~falcon.media.FallbackHandler` can be used to try another handler when
+the first one declines. Handlers are tried in the order they are supplied, and
+the body is replayed from its beginning for the next handler::
+
+    import falcon
+    from falcon import media
+
+
+    handler = media.FallbackHandler(
+        NewContractHandler(),
+        OldContractHandler(),
+        max_pre_read=1024,
+    )
+
+    app.req_options.media_handlers[falcon.MEDIA_JSON] = handler
+
+Request streams are normally non-seekable. In that case, only up to
+``max_pre_read`` bytes can be retained for replaying the body. If the first
+handler reads beyond that limit before declining, the rejection is propagated
+and no fallback handler is attempted. Seekable streams are rewound directly
+and are not subject to this limit.
+
+A :class:`~falcon.MediaHandlerRejected` differs from a genuine parsing error,
+which is normally reported as :class:`~falcon.MediaMalformedError`. Error
+handlers can therefore distinguish a handler rejecting a different body
+representation from a body that the selected handler actually failed to parse.
+
+For convenience, :class:`~falcon.media.Handlers` also accepts a sequence of
+handlers as a mapping value. This is equivalent to constructing a
+:class:`~falcon.media.FallbackHandler` explicitly.
+
 .. _custom_media_handlers:
 
 Replacing the Default Handlers
@@ -245,6 +285,9 @@ Supported Handler Types
     :no-members:
 
 .. autoclass:: falcon.media.URLEncodedFormHandler
+    :no-members:
+
+.. autoclass:: falcon.media.FallbackHandler
     :no-members:
 
 .. _custom-media-handler-type:

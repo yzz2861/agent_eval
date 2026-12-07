@@ -143,6 +143,7 @@ __all__ = (
     'HTTPVersionNotSupported',
     'InvalidMediaRange',
     'InvalidMediaType',
+    'MediaHandlerRejected',
     'MediaMalformedError',
     'MediaNotFoundError',
     'MediaValidationError',
@@ -397,6 +398,7 @@ from falcon.errors import HTTPUriTooLong
 from falcon.errors import HTTPVersionNotSupported
 from falcon.errors import InvalidMediaRange
 from falcon.errors import InvalidMediaType
+from falcon.errors import MediaHandlerRejected
 from falcon.errors import MediaMalformedError
 from falcon.errors import MediaNotFoundError
 from falcon.errors import MediaValidationError

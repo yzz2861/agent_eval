@@ -1,3 +1,4 @@
+import io
 import json
 
 import pytest
@@ -8,6 +9,8 @@ from falcon import media
 from falcon import testing
 from falcon import util
 import falcon.asgi
+from falcon.media.fallback import _AsyncReplayableStream
+from falcon.media.fallback import _ReplayableStream
 
 
 @pytest.fixture(scope='session')
@@ -393,3 +396,229 @@ def test_error_after_first_default(asgi):
 
     res = client.simulate_get('/', body='')
     assert res.status == falcon.HTTP_749
+
+
+class _NonSeekableStream(io.RawIOBase):
+    def __init__(self, data):
+        super().__init__()
+        self._data = data
+        self._pos = 0
+        self.close_calls = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = len(self._data) - self._pos
+
+        chunk = self._data[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self):
+        self.close_calls += 1
+        super().close()
+
+
+class _AsyncNonSeekableStream:
+    def __init__(self, data):
+        self._data = data
+        self._pos = 0
+        self.close_calls = 0
+
+    def seekable(self):
+        return False
+
+    @property
+    def eof(self):
+        return self._pos == len(self._data)
+
+    async def read(self, size=-1):
+        if size is None or size < 0:
+            size = len(self._data) - self._pos
+
+        chunk = self._data[self._pos : self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self):
+        self.close_calls += 1
+
+
+class _VersionProbe(media.BaseHandler):
+    def __init__(self, read_size, expected_version):
+        self.read_size = read_size
+        self.expected_version = expected_version
+        self.calls = 0
+        self.stream = None
+
+    def _accept(self, data):
+        if (f'"version":{self.expected_version}').encode() not in data:
+            raise errors.MediaHandlerRejected(falcon.MEDIA_JSON)
+
+        return json.loads(data)
+
+    def deserialize(self, stream, content_type, content_length):
+        self.calls += 1
+        self.stream = stream
+        return self._accept(stream.read(self.read_size))
+
+    async def deserialize_async(self, stream, content_type, content_length):
+        self.calls += 1
+        self.stream = stream
+        return self._accept(await stream.read(self.read_size))
+
+
+class _TrackingJSONHandler(media.JSONHandler):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def deserialize(self, stream, content_type, content_length):
+        self.calls += 1
+        return super().deserialize(stream, content_type, content_length)
+
+    async def deserialize_async(self, stream, content_type, content_length):
+        self.calls += 1
+        return await super().deserialize_async(stream, content_type, content_length)
+
+
+class _MalformedHandler(media.BaseHandler):
+    def __init__(self):
+        self.calls = 0
+
+    def deserialize(self, stream, content_type, content_length):
+        self.calls += 1
+        raise errors.MediaMalformedError('JSON')
+
+    async def deserialize_async(self, stream, content_type, content_length):
+        self.calls += 1
+        raise errors.MediaMalformedError('JSON')
+
+
+def _fallback_client(asgi, probe, fallback, max_pre_read=8):
+    handler = media.FallbackHandler(probe, fallback, max_pre_read=max_pre_read)
+    return create_client(asgi, handlers={falcon.MEDIA_JSON: handler})
+
+
+@pytest.mark.parametrize('asgi', (True, False))
+def test_fallback_handler_replays_complete_body(asgi):
+    body = b'{"version": 1}'
+    probe = _VersionProbe(read_size=8, expected_version=2)
+    fallback = _TrackingJSONHandler()
+    client = _fallback_client(asgi, probe, fallback, max_pre_read=16)
+
+    stream = None if asgi else _NonSeekableStream(body)
+    extras = {} if stream is None else {'wsgi.input': stream}
+    res = client.simulate_post(
+        '/',
+        body=body,
+        headers={'Content-Type': falcon.MEDIA_JSON},
+        extras=extras,
+    )
+
+    assert res.status_code == 200
+    assert client.resource.captured_req_media == {'version': 1}
+    assert probe.calls == 1
+    assert fallback.calls == 1
+
+
+@pytest.mark.parametrize('asgi', (True, False))
+def test_fallback_handler_respects_pre_read_budget(asgi):
+    body = b'{"version": 1, "attachment": "contract"}'
+    probe = _VersionProbe(read_size=13, expected_version=2)
+    fallback = _TrackingJSONHandler()
+    client = _fallback_client(asgi, probe, fallback, max_pre_read=8)
+
+    stream = None if asgi else _NonSeekableStream(body)
+    extras = {} if stream is None else {'wsgi.input': stream}
+    res = client.simulate_post(
+        '/',
+        body=body,
+        headers={'Content-Type': falcon.MEDIA_JSON},
+        extras=extras,
+    )
+
+    assert res.status_code == 415
+    assert probe.calls == 1
+    assert fallback.calls == 0
+
+
+@pytest.mark.parametrize('asgi', (True, False))
+def test_fallback_handler_distinguishes_rejection_from_parse_error(asgi):
+    body = b'{"version": 1}'
+    probe = _VersionProbe(read_size=8, expected_version=2)
+    malformed = _MalformedHandler()
+    client = _fallback_client(asgi, probe, malformed, max_pre_read=16)
+
+    res = client.simulate_post(
+        '/', body=body, headers={'Content-Type': falcon.MEDIA_JSON}
+    )
+
+    assert res.status_code == 400
+    assert 'Could not parse JSON body' in res.json['description']
+    assert probe.calls == 1
+    assert malformed.calls == 1
+
+
+@pytest.mark.parametrize('asgi', (True, False))
+def test_fallback_handler_does_not_retry_parse_error(asgi):
+    body = b'{"version": 1}'
+    malformed = _MalformedHandler()
+    fallback = _TrackingJSONHandler()
+    client = _fallback_client(asgi, malformed, fallback, max_pre_read=16)
+
+    res = client.simulate_post(
+        '/', body=body, headers={'Content-Type': falcon.MEDIA_JSON}
+    )
+
+    assert res.status_code == 400
+    assert malformed.calls == 1
+    assert fallback.calls == 0
+
+
+def test_handlers_accepts_fallback_sequence():
+    body = b'{"version": 1}'
+    probe = _VersionProbe(read_size=8, expected_version=2)
+    fallback = _TrackingJSONHandler()
+    handlers = media.Handlers(
+        {falcon.MEDIA_JSON: [probe, fallback]},
+        max_pre_read=16,
+    )
+    stream = _NonSeekableStream(body)
+
+    parsed = handlers[falcon.MEDIA_JSON].deserialize(
+        stream, falcon.MEDIA_JSON, len(body)
+    )
+    assert parsed == {'version': 1}
+    assert fallback.calls == 1
+
+    handlers = media.Handlers({}, pre_read_limit=16)
+    assert handlers.max_pre_read == 16
+
+
+def test_fallback_handler_requires_handler():
+    with pytest.raises(ValueError, match='At least one media handler'):
+        media.FallbackHandler()
+
+
+def test_replayable_stream_closes_underlying_once():
+    stream = _NonSeekableStream(b'')
+    replay = _ReplayableStream(stream, max_pre_read=8)
+
+    replay.close()
+    replay.close()
+    assert stream.close_calls == 1
+
+
+def test_async_replayable_stream_closes_underlying_once():
+    stream = _AsyncNonSeekableStream(b'')
+    replay = _AsyncReplayableStream(stream, max_pre_read=8)
+
+    replay.close()
+    replay.close()
+    assert stream.close_calls == 1

@@ -92,6 +92,7 @@ __all__ = (
     'HTTPVersionNotSupported',
     'InvalidMediaRange',
     'InvalidMediaType',
+    'MediaHandlerRejected',
     'MediaMalformedError',
     'MediaNotFoundError',
     'MediaValidationError',
@@ -1178,6 +1179,44 @@ class HTTPUnsupportedMediaType(HTTPError):
             headers=headers,
             **kwargs,  # type: ignore[arg-type]
         )
+
+
+class MediaHandlerRejected(HTTPUnsupportedMediaType):
+    """415 Unsupported Media Type.
+
+    Exception raised by a media handler when it recognizes that the request
+    body belongs to a different representation, such as an older media format,
+    and explicitly declines to handle it.
+
+    When a :class:`~falcon.media.FallbackHandler` is configured, this exception
+    causes the next handler in the chain to be tried. Otherwise, it is
+    propagated to the caller, where an error handler can distinguish it from
+    a genuine parsing failure (which is normally reported as a
+    :class:`~falcon.MediaMalformedError`).
+
+    Args:
+        media_type (str): The media type that was declined.
+
+    Keyword Args:
+        headers (dict or list): A ``dict`` of header names and values
+            to set, or a ``list`` of (*name*, *value*) tuples.
+        href (str): A URL someone can visit to find out more information.
+        code (int): An internal code for support requests.
+    """
+
+    def __init__(
+        self,
+        media_type: str | None = None,
+        **kwargs: HTTPErrorKeywordArguments,
+    ) -> None:
+        if media_type is None:
+            description = None
+        else:
+            description = (
+                'The {0} media handler declined to handle the request body.'
+            ).format(media_type)
+
+        super().__init__(description=description, **kwargs)
 
 
 class HTTPRangeNotSatisfiable(HTTPError):

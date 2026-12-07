@@ -3029,6 +3029,10 @@ class RequestOptions:
 
     By default, handlers are provided for the ``application/json``,
     ``application/x-www-form-urlencoded`` and ``multipart/form-data`` media types.
+
+    A mapping value may also be a sequence of handlers. In that case, the
+    handlers are tried in order, and the body is replayed to the next handler
+    when the current one raises :class:`~falcon.MediaHandlerRejected`.
     """
 
     __slots__ = (
