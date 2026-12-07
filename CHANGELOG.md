@@ -2,6 +2,15 @@
 
 ## Development
 
+* Added caller-framed batch parsing (`ijson.frames` and its `frame_items`,
+  `frame_events`, `frames_gen`, `frames_async` and `frames_coro` variants).
+  Frames are delimited by caller-supplied byte lengths (or a length prefix),
+  never by guessing braces.  Events and objects are committed only when the
+  frame's JSON syntax and declared length both close inside the same frame,
+  so a malformed frame no longer prevents parsing the following valid frame.
+  `FrameError` exposes the common logical frame number plus the underlying
+  backend parser exception, and oversized frames can be validated with
+  `max_buffer_size` while retaining only their event count.
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).

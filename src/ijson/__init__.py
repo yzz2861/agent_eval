@@ -14,7 +14,10 @@ also two other backends using the C library yajl in ``ijson.backends`` that have
 the same API and are faster under CPython.
 '''
 from ijson.adapters import from_iter
-from ijson.common import JSONError, IncompleteJSONError, ObjectBuilder
+from ijson.common import (
+    JSONError, IncompleteJSONError, ObjectBuilder,
+    FrameError, FrameResult, FrameSpec,
+)
 
 from ijson.utils import coroutine, sendable_list
 from .version import __version__
@@ -56,5 +59,13 @@ basic_parse_async = backend.basic_parse_async
 parse_async = backend.parse_async
 items_async = backend.items_async
 kvitems_async = backend.kvitems_async
+frames = backend.frames
+frames_gen = backend.frames_gen
+frames_async = backend.frames_async
+frames_coro = backend.frames_coro
+frame_items = backend.frame_items
+frame_events = backend.frame_events
+batch_parse = backend.batch_parse
+batch_read = backend.batch_read
 backend_name = backend.backend_name
 backend = backend.backend

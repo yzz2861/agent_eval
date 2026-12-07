@@ -256,6 +256,56 @@ this was the only way to access
 the ``asyncio`` support.
 
 
+Caller-framed batches
+---------------------
+
+Some transports send JSON records as frames whose byte lengths are known by
+the outer protocol (for example, a length-prefixed stream).  These frames must
+be parsed independently: a malformed frame must not consume events from, or
+corrupt the parser state of, the following frame.  ijson exposes this through
+``ijson.frames`` and its variants:
+
+.. code-block:: python
+
+   import ijson
+
+   lengths = [len(frame1), len(frame2), len(frame3)]
+   stream = length_prefixed_source  # anything with a read() method
+   for frame in ijson.frames(stream, lengths):
+       if frame.committed:
+           print(frame.frame_number, frame.values)
+       else:
+           print(frame.frame_number, frame.error)
+
+``frames`` takes either a file-like object (sync or async) plus an iterable of
+declared frame lengths, an iterable of byte chunks plus those lengths, or an
+iterable of frame descriptors such as ``(length, payload)``, ``FrameSpec`` or
+``{"length": ..., "payload": ...}``.  When a length-prefixed stream is used,
+pass ``length_prefix=N`` to read the N-byte big-endian length at the start of
+each frame.
+
+Each frame is committed independently.  Business events (``frame.events`` and
+the objects in ``frame.values``) are populated only when the frame's declared
+length has been consumed **and** the JSON syntax has closed inside that same
+frame.  An invalid frame produces a ``FrameError`` instead; it carries the
+logical ``frame_number``, the declared and received lengths, and the original
+parser exception as ``error.underlying`` (also ``exception``/``original``).  No
+``{``/``}`` counting is used to resynchronise; the reader simply moves on to the
+caller's next frame boundary.
+
+``frame.events`` are the prefixed events produced by ``parse``; raw
+``basic_parse`` events are in ``frame.basic_events``.  ``frame_items`` yields
+only the committed objects, optionally as ``(frame_number, object)`` pairs with
+``with_frame_number=True``.  ``frame_events`` similarly yields committed
+events.  ``batch_parse`` and ``batch_read`` are aliases of ``frames``.
+
+Very large frames can be validated without retaining their events by setting
+``max_buffer_size`` (aliases: ``max_frame_size``, ``scan_threshold``).  Such a
+frame has ``valid=True`` and ``scanned=True`` but ``committed=False``, and only
+its ``event_count`` is kept.  The frame is still fully read to its caller-
+defined boundary, so the following frame remains aligned.
+
+
 Intercepting events
 -------------------
 
