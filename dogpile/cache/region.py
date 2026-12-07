@@ -9,6 +9,7 @@ import contextlib
 import datetime
 from functools import partial
 from functools import wraps
+import inspect
 import json
 import logging
 from numbers import Number
@@ -18,6 +19,7 @@ from typing import Any
 from typing import cast
 from typing import Type
 from typing import TYPE_CHECKING
+import uuid
 
 from decorator import decorate
 
@@ -37,7 +39,17 @@ from .api import Serializer
 from .api import ValuePayload
 from .backends import _backend_loader
 from .backends import register_backend  # noqa
+from .exception import RefreshLeaseExpired  # noqa: F401
+from .exception import RefreshLeaseRejected  # noqa: F401
 from .proxy import ProxyBackend
+from .refresh import REFRESH_LEASE_MUTEX_PREFIX
+from .refresh import REFRESH_LEASE_RECORD_PREFIX
+from .refresh import RefreshCredential  # noqa: F401
+from .refresh import RefreshLease
+from .refresh import RefreshLeaseCacheView
+from .refresh import RefreshLeaseStatus
+from .refresh import RefreshToken  # noqa: F401
+from .refresh import RefreshWriteResult
 from .util import function_key_generator
 from .util import function_multi_key_generator
 from .util import repr_obj
@@ -59,9 +71,7 @@ values from a previous, backwards-incompatible version.
 log = logging.getLogger(__name__)
 
 
-AsyncCreator = Callable[
-    ["CacheRegion", KeyType, Callable[[], ValuePayload], CacheMutex], None
-]
+AsyncCreator = Callable[..., Any]
 
 ExpirationTimeCallable = Callable[[], float | None]
 
@@ -405,6 +415,11 @@ class CacheRegion:
         serializer: Callable[[ValuePayload], bytes] | None = None,
         deserializer: Callable[[bytes], ValuePayload] | None = None,
         async_creation_runner: AsyncCreator | None = None,
+        refresh_lease_timeout: float | datetime.timedelta | None = None,
+        refresh_token_timeout: float | datetime.timedelta | None = None,
+        async_refresh_lease_timeout: float | datetime.timedelta | None = None,
+        refresh_lease_ttl: float | datetime.timedelta | None = None,
+        refresh_token_ttl: float | datetime.timedelta | None = None,
     ):
         """Construct a new :class:`.CacheRegion`."""
         self.name = name
@@ -414,6 +429,20 @@ class CacheRegion:
         self.serializer = self._user_defined_serializer = serializer
         self.deserializer = self._user_defined_deserializer = deserializer
         self.async_creation_runner = async_creation_runner
+        lease_timeout = None
+        for value in (
+            refresh_lease_timeout,
+            refresh_token_timeout,
+            async_refresh_lease_timeout,
+            refresh_lease_ttl,
+            refresh_token_ttl,
+        ):
+            if value is not None:
+                lease_timeout = value
+                break
+        self.refresh_lease_timeout = self._coerce_refresh_lease_timeout(
+            lease_timeout
+        )
         self.region_invalidator: RegionInvalidationStrategy = (
             DefaultInvalidationStrategy()
         )
@@ -422,6 +451,11 @@ class CacheRegion:
         self,
         backend: str,
         expiration_time: float | datetime.timedelta | None = None,
+        refresh_lease_timeout: float | datetime.timedelta | None = None,
+        refresh_token_timeout: float | datetime.timedelta | None = None,
+        async_refresh_lease_timeout: float | datetime.timedelta | None = None,
+        refresh_lease_ttl: float | datetime.timedelta | None = None,
+        refresh_token_ttl: float | datetime.timedelta | None = None,
         arguments: BackendArguments | None = None,
         _config_argument_dict: Mapping[str, Any] | None = None,
         _config_prefix: str | None = None,
@@ -451,6 +485,14 @@ class CacheRegion:
          decorator (though note:  **not** the :meth:`.CacheRegion.get`
          method) will call upon the value creation function after this
          time period has passed since the last generation.
+
+        :param refresh_lease_timeout: Optional.  Lifetime, in seconds, of a
+         refresh lease used by :paramref:`.CacheRegion.async_creation_runner`.
+         A worker that stops responding keeps its lease until this deadline;
+         afterwards another worker may take it over.  This is independent of
+         ``expiration_time``: lease expiration never expires a cached value.
+
+         .. versionadded:: 1.5.2
 
         :param arguments: Optional.  The structure here is passed
          directly to the constructor of the :class:`.CacheBackend`
@@ -514,6 +556,22 @@ class CacheRegion:
                 "expiration_time is not a number or timedelta."
             )
 
+        lease_timeout = None
+        for value in (
+            refresh_lease_timeout,
+            refresh_token_timeout,
+            async_refresh_lease_timeout,
+            refresh_lease_ttl,
+            refresh_token_ttl,
+        ):
+            if value is not None:
+                lease_timeout = value
+                break
+        if lease_timeout is not None:
+            self.refresh_lease_timeout = self._coerce_refresh_lease_timeout(
+                lease_timeout
+            )
+
         if not self._user_defined_key_mangler:
             self.key_mangler = self.backend.key_mangler
 
@@ -533,6 +591,20 @@ class CacheRegion:
             self.region_invalidator = region_invalidator
 
         return self
+
+    @staticmethod
+    def _coerce_refresh_lease_timeout(
+        value: float | datetime.timedelta | None,
+    ) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime.timedelta):
+            return value.total_seconds()
+        if isinstance(value, Number):
+            return float(value)
+        raise exception.ValidationError(
+            "refresh_lease_timeout is not a number or timedelta."
+        )
 
     def wrap(self, proxy: ProxyBackend | Type[ProxyBackend]) -> None:
         """Takes a ProxyBackend instance or class and wraps the
@@ -678,6 +750,21 @@ class CacheRegion:
             config_dict["%sbackend" % prefix],
             expiration_time=config_dict.get(
                 "%sexpiration_time" % prefix, None
+            ),
+            refresh_lease_timeout=config_dict.get(
+                "%srefresh_lease_timeout" % prefix, None
+            ),
+            refresh_token_timeout=config_dict.get(
+                "%srefresh_token_timeout" % prefix, None
+            ),
+            async_refresh_lease_timeout=config_dict.get(
+                "%sasync_refresh_lease_timeout" % prefix, None
+            ),
+            refresh_lease_ttl=config_dict.get(
+                "%srefresh_lease_ttl" % prefix, None
+            ),
+            refresh_token_ttl=config_dict.get(
+                "%srefresh_token_ttl" % prefix, None
             ),
             _config_argument_dict=config_dict,
             _config_prefix="%sarguments." % prefix,
@@ -936,6 +1023,705 @@ class CacheRegion:
         locked: bool = mutex.locked()
         return locked
 
+    def _refresh_lease_store_key(self, mangled_key: KeyType) -> KeyType:
+        return REFRESH_LEASE_RECORD_PREFIX + str(mangled_key)
+
+    def _refresh_lease_now(self) -> float:
+        return time.time()
+
+    def _refresh_lease_read(
+        self, mangled_key: KeyType
+    ) -> dict[str, Any] | None:
+        value = self._get_from_backend(
+            self._refresh_lease_store_key(mangled_key)
+        )
+        if value is NO_VALUE:
+            return None
+        if isinstance(value, CachedValue):
+            payload = value.payload
+        else:
+            payload = value
+        if not isinstance(payload, Mapping):
+            return None
+        return dict(payload)
+
+    def _refresh_lease_write(
+        self, mangled_key: KeyType, record: Mapping[str, Any]
+    ) -> None:
+        self._set_cached_value_to_backend(
+            self._refresh_lease_store_key(mangled_key),
+            self._value(dict(record)),
+        )
+
+    @contextlib.contextmanager
+    def _refresh_lease_locked(
+        self, mangled_key: KeyType
+    ) -> Generator[None, None, None]:
+        mutex = self._mutex(
+            REFRESH_LEASE_MUTEX_PREFIX + str(mangled_key)
+        )
+        mutex.acquire()
+        try:
+            yield
+        finally:
+            mutex.release()
+
+    def _refresh_lease_default_timeout(self) -> float:
+        if self.refresh_lease_timeout is not None:
+            return self.refresh_lease_timeout
+        return 60.0
+
+    def _refresh_lease_ttl(
+        self, timeout: float | datetime.timedelta | None
+    ) -> float:
+        if timeout is None:
+            return self._refresh_lease_default_timeout()
+        return cast(float, self._coerce_refresh_lease_timeout(timeout))
+
+    def _refresh_lease_record_reason(
+        self,
+        lease: RefreshLease,
+        record: Mapping[str, Any] | None,
+        now: float,
+    ) -> tuple[str, str, int | None] | None:
+        if record is None:
+            return (
+                "refresh lease expired: lease record for key %r is missing"
+                % lease.key,
+                "lease_expired",
+                None,
+            )
+
+        current_generation = record.get("generation")
+        if current_generation != lease.generation:
+            return (
+                "refresh lease expired: generation %s was superseded by "
+                "generation %s"
+                % (lease.generation, current_generation),
+                "lease_expired",
+                cast(int | None, current_generation),
+            )
+        if record.get("owner") != lease.owner_id:
+            return (
+                "refresh lease expired: ownership moved to another worker",
+                "lease_expired",
+                cast(int | None, current_generation),
+            )
+        if record.get("state") == "released":
+            return (
+                "refresh lease expired: lease was explicitly returned",
+                "lease_expired",
+                cast(int | None, current_generation),
+            )
+        if record.get("state") == "committed":
+            return (
+                "refresh lease expired: lease was already committed",
+                "lease_expired",
+                cast(int | None, current_generation),
+            )
+        if record.get("state") != "active":
+            return (
+                "refresh lease expired: lease state is %r"
+                % record.get("state"),
+                "lease_expired",
+                cast(int | None, current_generation),
+            )
+        expires_at = record.get("expires_at")
+        if expires_at is not None and now > float(expires_at):
+            return (
+                "refresh lease expired: write deadline passed",
+                "lease_expired",
+                cast(int | None, current_generation),
+            )
+        return None
+
+    def _refresh_lease_record_rejection(
+        self,
+        lease: RefreshLease,
+        record: Mapping[str, Any] | None,
+        reason: str,
+        code: str,
+        current_generation: int | None,
+    ) -> None:
+        if record is None:
+            return
+        updated = dict(record)
+        updated["last_rejection"] = {
+            "key": lease.key,
+            "owner": lease.owner_id,
+            "generation": lease.generation,
+            "rejected_generation": lease.generation,
+            "current_generation": current_generation,
+            "reason": reason,
+            "code": code,
+            "at": time.time(),
+        }
+        self._refresh_lease_write(lease.mangled_key, updated)
+
+    def _refresh_lease_commit(
+        self, lease: RefreshLease, value: ValuePayload
+    ) -> RefreshWriteResult:
+        with self._refresh_lease_locked(lease.mangled_key):
+            record = self._refresh_lease_read(lease.mangled_key)
+            now = time.time()
+            rejection = self._refresh_lease_record_reason(
+                lease, record, now
+            )
+            if rejection is None and record is not None:
+                baseline_ct = record.get("baseline_ct")
+                current = self._get_from_backend(lease.mangled_key)
+                if current is not NO_VALUE:
+                    current_ct = cast(CachedValue, current).metadata["ct"]
+                    acquired_at = record.get("acquired_at")
+                    newer_visible = baseline_ct is not None and (
+                        current_ct > float(baseline_ct)
+                    )
+                    if acquired_at is not None:
+                        newer_visible = newer_visible or (
+                            current_ct > float(acquired_at)
+                        )
+                    if newer_visible:
+                        rejection = (
+                            "refresh lease expired: a newer cached value "
+                            "is already visible",
+                            "value_regressed",
+                            record.get("generation"),
+                        )
+            if rejection is not None:
+                reason, code, current_generation = rejection
+                self._refresh_lease_record_rejection(
+                    lease, record, reason, code, current_generation
+                )
+                log.debug(
+                    "Rejected late cache write for key %r from lease %s: %s",
+                    lease.key,
+                    lease.generation,
+                    reason,
+                )
+                return RefreshWriteResult(
+                    accepted=False,
+                    reason=reason,
+                    code=code,
+                    key=lease.key,
+                    generation=lease.generation,
+                    current_generation=current_generation,
+                )
+
+            cached_value = self._value(value)
+            metadata = dict(cached_value.metadata)
+            metadata["refresh_generation"] = lease.generation
+            metadata["refresh_fence"] = lease.generation
+            metadata["refresh_lease_generation"] = lease.generation
+            metadata["lease_generation"] = lease.generation
+            metadata["refresh_lease"] = lease.generation
+            metadata["refresh_owner"] = lease.owner_id
+            cached_value = CachedValue(cached_value.payload, metadata)
+            self._set_cached_value_to_backend(lease.mangled_key, cached_value)
+
+            assert record is not None
+            updated = dict(record)
+            updated["state"] = "committed"
+            updated["committed_at"] = now
+            updated["cached_value"] = {
+                "ct": cached_value.cached_time,
+                "generation": lease.generation,
+            }
+            self._refresh_lease_write(lease.mangled_key, updated)
+            return RefreshWriteResult(
+                accepted=True,
+                key=lease.key,
+                generation=lease.generation,
+                current_generation=lease.generation,
+                cached_value=cached_value,
+            )
+
+    def _refresh_lease_release(
+        self, lease: RefreshLease
+    ) -> RefreshWriteResult:
+        with self._refresh_lease_locked(lease.mangled_key):
+            record = self._refresh_lease_read(lease.mangled_key)
+            now = time.time()
+            current_generation = (
+                cast(int | None, record.get("generation"))
+                if record
+                else None
+            )
+            if (
+                record
+                and record.get("owner") == lease.owner_id
+                and record.get("generation") == lease.generation
+                and record.get("state") in (
+                    "active",
+                    "committed",
+                    "released",
+                )
+            ):
+                if record.get("state") != "released":
+                    updated = dict(record)
+                    updated["state"] = "released"
+                    updated["released_at"] = now
+                    self._refresh_lease_write(lease.mangled_key, updated)
+                log.debug(
+                    "Returned refresh lease for key %r generation %s",
+                    lease.key,
+                    lease.generation,
+                )
+                return RefreshWriteResult(
+                    accepted=True,
+                    key=lease.key,
+                    generation=lease.generation,
+                    current_generation=current_generation,
+                )
+
+            if record is None:
+                reason = (
+                    "refresh lease expired: lease record for key %r is missing"
+                    % lease.key
+                )
+            elif current_generation != lease.generation:
+                reason = (
+                    "refresh lease expired: generation %s was superseded by "
+                    "generation %s"
+                    % (lease.generation, current_generation)
+                )
+            else:
+                reason = (
+                    "refresh lease expired: lease state is %r"
+                    % record.get("state")
+                )
+            return RefreshWriteResult(
+                accepted=False,
+                reason=reason,
+                code="lease_expired",
+                key=lease.key,
+                generation=lease.generation,
+                current_generation=current_generation,
+            )
+
+    def _refresh_lease_renew(
+        self, lease: RefreshLease, timeout: float | None
+    ) -> bool:
+        ttl = self._refresh_lease_ttl(timeout)
+        with self._refresh_lease_locked(lease.mangled_key):
+            record = self._refresh_lease_read(lease.mangled_key)
+            now = time.time()
+            if (
+                record
+                and record.get("owner") == lease.owner_id
+                and record.get("generation") == lease.generation
+                and record.get("state") == "active"
+                and (
+                    record.get("expires_at") is None
+                    or now <= float(record["expires_at"])
+                )
+            ):
+                updated = dict(record)
+                updated["expires_at"] = now + ttl
+                self._refresh_lease_write(lease.mangled_key, updated)
+                lease.expires_at = now + ttl
+                return True
+            return False
+
+    def _refresh_lease_expire(self, lease: RefreshLease) -> bool:
+        with self._refresh_lease_locked(lease.mangled_key):
+            record = self._refresh_lease_read(lease.mangled_key)
+            if (
+                record
+                and record.get("owner") == lease.owner_id
+                and record.get("generation") == lease.generation
+                and record.get("state") == "active"
+            ):
+                updated = dict(record)
+                updated["expires_at"] = time.time() - 0.0001
+                self._refresh_lease_write(lease.mangled_key, updated)
+                return True
+            return False
+
+    def _acquire_refresh_lease(
+        self,
+        key: KeyType,
+        mangled_key: KeyType,
+        timeout: float | datetime.timedelta | None = None,
+        takeover: bool = False,
+        owner: str | None = None,
+        baseline_ct: float | None = None,
+    ) -> RefreshLease | None:
+        ttl = self._refresh_lease_ttl(timeout)
+        with self._refresh_lease_locked(mangled_key):
+            record = self._refresh_lease_read(mangled_key)
+            now = time.time()
+            if record and record.get("state") == "active":
+                expires_at = record.get("expires_at")
+                active = expires_at is None or now <= float(expires_at)
+                if active and not takeover:
+                    if (
+                        owner is not None
+                        and record.get("owner") == owner
+                    ):
+                        return RefreshLease(
+                            self,
+                            key,
+                            mangled_key,
+                            record,
+                            ttl,
+                        )
+                    return None
+
+            generation = (
+                int(record.get("generation", 0)) + 1 if record else 1
+            )
+            new_record: dict[str, Any] = {
+                "key": key,
+                "owner": owner or str(uuid.uuid4()),
+                "generation": generation,
+                "version": generation,
+                "fence": generation,
+                "state": "active",
+                "acquired_at": now,
+                "expires_at": now + ttl,
+            }
+            if baseline_ct is not None:
+                new_record["baseline_ct"] = baseline_ct
+            if record is not None:
+                new_record["taken_over_from"] = {
+                    "owner": record.get("owner"),
+                    "generation": record.get("generation"),
+                    "state": record.get("state"),
+                    "expires_at": record.get("expires_at"),
+                }
+                if record.get("last_rejection") is not None:
+                    new_record["last_rejection"] = record[
+                        "last_rejection"
+                    ]
+            self._refresh_lease_write(mangled_key, new_record)
+            return RefreshLease(
+                self, key, mangled_key, new_record, ttl
+            )
+
+    def acquire_refresh_lease(
+        self,
+        key: KeyType,
+        timeout: float | datetime.timedelta | None = None,
+        takeover: bool = False,
+        *,
+        ttl: float | datetime.timedelta | None = None,
+        lease_timeout: float | datetime.timedelta | None = None,
+        owner: str | None = None,
+    ) -> RefreshLease | None:
+        """Acquire an explicitly releasable refresh lease for ``key``.
+
+        An active, non-expired lease belonging to another worker causes
+        ``None`` to be returned.  Once it has expired, a new worker may
+        automatically take it over.  Pass ``takeover=True`` to replace an
+        active lease immediately, for example when a worker is known to be
+        lost rather than merely slow.
+
+        Lease expiration only affects permission to write back; cached
+        values continue to be read using their own freshness metadata.
+
+        .. versionadded:: 1.5.2
+        """
+        if ttl is not None:
+            timeout = ttl
+        if lease_timeout is not None:
+            timeout = lease_timeout
+        mangled_key = self.key_mangler(key) if self.key_mangler else key
+        return self._acquire_refresh_lease(
+            key, mangled_key, timeout, takeover, owner
+        )
+
+    acquire_refresh_token = acquire_refresh_lease
+    refresh_lease = acquire_refresh_lease
+    refresh_lease_token = acquire_refresh_lease
+    acquire_lease = acquire_refresh_lease
+    refresh_token = acquire_refresh_lease
+    new_refresh_lease = acquire_refresh_lease
+    claim_refresh_lease = acquire_refresh_lease
+
+    def takeover_refresh_lease(
+        self,
+        key: KeyType,
+        timeout: float | datetime.timedelta | None = None,
+    ) -> RefreshLease | None:
+        """Take over a refresh lease, if one exists or can be claimed."""
+        return self.acquire_refresh_lease(key, timeout, takeover=True)
+
+    takeover_refresh_token = takeover_refresh_lease
+
+    def release_refresh_lease(
+        self,
+        lease: RefreshLease,
+        *,
+        token: RefreshLease | None = None,
+    ) -> RefreshWriteResult:
+        """Explicitly return a refresh lease credential."""
+        if token is not None:
+            lease = token
+        return lease.release()
+
+    release_refresh_token = release_refresh_lease
+    return_refresh_lease = release_refresh_lease
+    return_refresh_token = release_refresh_lease
+    release_lease = release_refresh_lease
+
+    def renew_refresh_lease(
+        self,
+        lease: RefreshLease,
+        timeout: float | datetime.timedelta | None = None,
+    ) -> bool:
+        """Extend a refresh lease that is still owned by its worker."""
+        return lease.renew(timeout)
+
+    renew_refresh_token = renew_refresh_lease
+    renew_lease = renew_refresh_lease
+
+    def refresh_lease_status(self, key: KeyType) -> dict[str, Any]:
+        """Return the stored status for a key's refresh lease."""
+        mangled_key = self.key_mangler(key) if self.key_mangler else key
+        record = self._refresh_lease_read(mangled_key)
+        if record is None:
+            return RefreshLeaseStatus(
+                {
+                    "key": key,
+                    "state": None,
+                    "expired": True,
+                    "last_rejection": None,
+                }
+            )
+        expires_at = record.get("expires_at")
+        last_rejection = record.get("last_rejection")
+        if isinstance(last_rejection, Mapping):
+            last_rejection = RefreshLeaseStatus(dict(last_rejection))
+        return RefreshLeaseStatus(
+            {
+                "key": key,
+                "owner": record.get("owner"),
+                "generation": record.get("generation"),
+                "fence": record.get("generation"),
+                "version": record.get("generation"),
+                "epoch": record.get("generation"),
+                "state": record.get("state"),
+                "expires_at": expires_at,
+                "expired": expires_at is not None
+                and time.time() > float(expires_at),
+                "last_rejection": last_rejection,
+                "cached_value": record.get("cached_value"),
+            }
+        )
+
+    get_refresh_lease = refresh_lease_status
+    get_refresh_token = refresh_lease_status
+    get_refresh_lease_status = refresh_lease_status
+    get_refresh_token_status = refresh_lease_status
+    refresh_token_status = refresh_lease_status
+
+    def refresh_lease_rejection(
+        self, key: KeyType
+    ) -> Mapping[str, Any] | None:
+        """Return the most recent rejected-write information for ``key``.
+
+        This is how an old worker's late backfill can be audited after the
+        fact.
+
+        .. versionadded:: 1.5.2
+        """
+        rejection = self.refresh_lease_status(key).get("last_rejection")
+        if isinstance(rejection, Mapping):
+            return RefreshLeaseStatus(dict(rejection))
+        return rejection
+
+    get_refresh_lease_rejection = refresh_lease_rejection
+    get_refresh_token_rejection = refresh_lease_rejection
+    refresh_token_rejection = refresh_lease_rejection
+
+    def refresh_lease_rejection_reason(self, key: KeyType) -> str | None:
+        rejection = self.refresh_lease_rejection(key)
+        if rejection is None:
+            return None
+        reason = rejection.get("reason")
+        return str(reason) if reason is not None else None
+
+    get_refresh_lease_rejection_reason = refresh_lease_rejection_reason
+    refresh_token_rejection_reason = refresh_lease_rejection_reason
+
+    def set_if_current(
+        self,
+        key: KeyType,
+        value: ValuePayload,
+        lease: RefreshLease,
+    ) -> RefreshWriteResult:
+        """Write ``value`` only if ``lease`` is still current."""
+        if lease.key == key:
+            return lease.commit(value)
+        mangled_key = self.key_mangler(key) if self.key_mangler else key
+        if mangled_key == lease.mangled_key:
+            return lease.commit(value)
+        raise exception.DogpileCacheException(
+            "Refresh lease for %r cannot write key %r"
+            % (lease.key, key)
+        )
+
+    refresh_set = set_if_current
+
+    def _stale_value_for_async_refresh(
+        self,
+        key: KeyType,
+        orig_key: KeyType,
+        expiration_time: float | None,
+    ) -> CachedValue | None:
+        value = self._get_from_backend(key)
+        if self._is_cache_miss(value, orig_key):
+            return None
+        cached = cast(CachedValue, value)
+        ct = cached.metadata["ct"]
+        if self.region_invalidator.is_soft_invalidated(ct):
+            if expiration_time is None:
+                raise exception.DogpileCacheException(
+                    "Non-None expiration time required "
+                    "for soft invalidation"
+                )
+            return cached
+        if expiration_time is not None and time.time() - ct > expiration_time:
+            return cached
+        return None
+
+    def _call_async_creation_runner(
+        self,
+        acr: AsyncCreator,
+        cache_view: RefreshLeaseCacheView,
+        orig_key: KeyType,
+        creator: Callable[[], ValuePayload],
+        lease: RefreshLease,
+    ) -> Any:
+        try:
+            signature = inspect.signature(acr)
+        except (TypeError, ValueError):
+            signature = None
+
+        if signature is not None:
+            parameters = signature.parameters
+            positional = [
+                parameter
+                for parameter in parameters.values()
+                if parameter.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            ]
+            for name in (
+                "lease",
+                "refresh_lease",
+                "refresh_token",
+                "credential",
+            ):
+                parameter = parameters.get(name)
+                if parameter is not None and (
+                    parameter.kind == inspect.Parameter.KEYWORD_ONLY
+                ):
+                    if len(positional) >= 4:
+                        return acr(
+                            cache_view,
+                            orig_key,
+                            creator,
+                            lease,
+                            **{name: lease},
+                        )
+                    elif len(positional) >= 3:
+                        return acr(
+                            cache_view,
+                            orig_key,
+                            creator,
+                            **{name: lease},
+                        )
+
+            if len(positional) >= 5:
+                return acr(cache_view, orig_key, creator, lease, lease)
+
+        return acr(cache_view, orig_key, creator, lease)
+
+    def _async_runner_expects_lease(
+        self, acr: AsyncCreator
+    ) -> bool:
+        try:
+            signature = inspect.signature(acr)
+        except (TypeError, ValueError):
+            return bool(
+                getattr(acr, "uses_refresh_lease", False)
+                or getattr(acr, "refresh_lease", False)
+            )
+        parameters = signature.parameters
+        for name in (
+            "lease",
+            "refresh_lease",
+            "refresh_token",
+            "credential",
+        ):
+            parameter = parameters.get(name)
+            if parameter is not None and (
+                parameter.kind == inspect.Parameter.KEYWORD_ONLY
+                or parameter.default is inspect.Parameter.empty
+            ):
+                return True
+        positional = [
+            parameter
+            for parameter in parameters.values()
+            if parameter.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        return len(positional) >= 5
+
+    def _newest_value_after_refresh(
+        self,
+        key: KeyType,
+        orig_key: KeyType,
+        stale: CachedValue,
+    ) -> ValuePayload | None:
+        value = self._get_from_backend(key)
+        if self._is_cache_miss(value, orig_key):
+            return None
+        cached = cast(CachedValue, value)
+        if cached.metadata["ct"] <= stale.metadata["ct"]:
+            return None
+        return cached.payload
+
+    def _async_refresh_with_lease(
+        self,
+        key: KeyType,
+        orig_key: KeyType,
+        creator: Callable[[], ValuePayload],
+        stale: CachedValue,
+        acr: AsyncCreator,
+    ) -> ValuePayload:
+        lease = self._acquire_refresh_lease(
+            orig_key,
+            key,
+            self.refresh_lease_timeout,
+            takeover=False,
+            baseline_ct=stale.metadata["ct"],
+        )
+        if lease is not None:
+            newer = self._newest_value_after_refresh(key, orig_key, stale)
+            if newer is not None:
+                lease.release()
+                return newer
+            cache_view = RefreshLeaseCacheView(self, lease)
+            try:
+                self._call_async_creation_runner(
+                    acr, cache_view, orig_key, creator, lease
+                )
+            except BaseException:
+                lease.release()
+                raise
+
+        newer = self._newest_value_after_refresh(key, orig_key, stale)
+        if newer is not None:
+            return newer
+        return stale.payload
+
     def get_or_create(
         self,
         key: KeyType,
@@ -1075,24 +1861,44 @@ class CacheRegion:
         if expiration_time == -1:
             expiration_time = None
 
+        go: Callable[[], ValuePayload]
         async_creator: Callable[[CacheMutex], AsyncCreator] | None
         if self.async_creation_runner:
             acr = self.async_creation_runner
 
+            if creator_args:
+                ca = creator_args
+
+                @wraps(creator)
+                def go():
+                    return creator(*ca[0], **ca[1])
+
+            else:
+                go = creator  # type: ignore
+
             def async_creator(mutex):
-                if creator_args:
-                    ca = creator_args
-
-                    @wraps(creator)
-                    def go():
-                        return creator(*ca[0], **ca[1])
-
-                else:
-                    go = creator  # type: ignore
                 return acr(self, orig_key, go, mutex)
 
         else:
             async_creator = None
+
+        if self.async_creation_runner is not None and (
+            self.refresh_lease_timeout is not None
+            or self._async_runner_expects_lease(
+                self.async_creation_runner
+            )
+        ):
+            stale = self._stale_value_for_async_refresh(
+                key, orig_key, expiration_time
+            )
+            if stale is not None:
+                return self._async_refresh_with_lease(
+                    key,
+                    orig_key,
+                    go,
+                    stale,
+                    self.async_creation_runner,
+                )
 
         with Lock(
             self._mutex(key),
@@ -1368,8 +2174,28 @@ class CacheRegion:
     def _gen_metadata(self) -> MetaDataType:
         return {"ct": time.time(), "v": value_version}
 
-    def set(self, key: KeyType, value: ValuePayload) -> None:
-        """Place a new value in the cache under the given key."""
+    def set(
+        self,
+        key: KeyType,
+        value: ValuePayload,
+        refresh_lease: RefreshLease | None = None,
+        refresh_token: RefreshLease | None = None,
+        lease: RefreshLease | None = None,
+    ) -> bool | None:
+        """Place a new value in the cache under the given key.
+
+        If a :class:`.RefreshLease` is supplied, the write is fenced: it is
+        rejected if another worker has taken over the lease.
+        """
+
+        active_lease = (
+            refresh_lease
+            if refresh_lease is not None
+            else (refresh_token if refresh_token is not None else lease)
+        )
+        if active_lease is not None:
+            result = self.set_if_current(key, value, active_lease)
+            return result.accepted
 
         if self.key_mangler:
             key = self.key_mangler(key)
@@ -1378,6 +2204,7 @@ class CacheRegion:
             self.backend.set_serialized(key, self._serialized_payload(value))
         else:
             self.backend.set(key, self._value(value))
+        return None
 
     def set_multi(self, mapping: Mapping[KeyType, ValuePayload]) -> None:
         """Place new values in the cache under the given keys."""
@@ -1424,6 +2251,7 @@ class CacheRegion:
             key = self.key_mangler(key)
 
         self.backend.delete(key)
+        self.backend.delete(self._refresh_lease_store_key(key))
 
     def delete_multi(self, keys: Iterable[KeyType]) -> None:
         """Remove multiple values from the cache.
@@ -1439,7 +2267,11 @@ class CacheRegion:
             km = self.key_mangler
             keys = [km(key) for key in keys]
 
-        self.backend.delete_multi(keys)
+        keys = list(keys)
+        lease_keys = [
+            self._refresh_lease_store_key(key) for key in keys
+        ]
+        self.backend.delete_multi(keys + lease_keys)
 
     def cache_on_arguments(
         self,

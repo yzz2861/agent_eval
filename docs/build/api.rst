@@ -21,6 +21,13 @@ how to alter the behavior of existing backends.
     :members:
     :show-inheritance:
 
+Refresh Leases
+==============
+
+.. automodule:: dogpile.cache.refresh
+    :members:
+    :show-inheritance:
+
 
 Backends
 ==========
@@ -94,4 +101,3 @@ dogpile Core
 
 .. autoclass:: dogpile.util.NameRegistry
     :members:
-
