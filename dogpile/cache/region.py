@@ -18,6 +18,7 @@ from typing import Any
 from typing import cast
 from typing import Type
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from decorator import decorate
 
@@ -70,6 +71,50 @@ ToStr = Callable[[Any], str]
 FunctionKeyGenerator = Callable[..., Callable[..., KeyType]]
 
 FunctionMultiKeyGenerator = Callable[..., Callable[..., Sequence[KeyType]]]
+
+
+class CacheKeyGroupPublication:
+    """Track the publication state of a coherent cache key group."""
+
+    def __init__(
+        self,
+        group: str,
+        generation: str,
+        keys: Sequence[KeyType],
+        restore: Callable[[KeyType], None],
+    ):
+        self.group = group
+        self.generation = generation
+        self.keys = keys
+        self.written_keys: list[KeyType] = []
+        self.committed = False
+        self.rolled_back = False
+        self.commit_key: KeyType | None = None
+        self._restore_value = restore
+
+    def rollback(self) -> None:
+        """Roll back an unpublished publication.
+
+        A published group is retained because its values form a complete
+        generation.
+
+        """
+        if self.committed:
+            return
+        for key in reversed(self.written_keys):
+            self._restore(key)
+        self.rolled_back = True
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc is not None:
+            self.rollback()
+        return False
+
+    def _restore(self, key: KeyType) -> None:
+        self._restore_value(key)
 
 
 class RegionInvalidationStrategy:
@@ -417,6 +462,7 @@ class CacheRegion:
         self.region_invalidator: RegionInvalidationStrategy = (
             DefaultInvalidationStrategy()
         )
+        self._key_group_lock = threading.RLock()
 
     def configure(
         self,
@@ -852,7 +898,13 @@ class CacheRegion:
 
             return value_fn
 
-    def get_multi(self, keys, expiration_time=None, ignore_expiration=False):
+    def get_multi(
+        self,
+        keys,
+        expiration_time=None,
+        ignore_expiration=False,
+        group: str | None = None,
+    ):
         """Return multiple values from the cache, based on the given keys.
 
         Returns values as a list matching the keys given.
@@ -892,6 +944,11 @@ class CacheRegion:
 
         backend_values = self._get_multi_from_backend(keys)
 
+        if group is not None:
+            backend_values = self._get_key_group_values(
+                group, keys, backend_values
+            )
+
         _unexpired_value_fn = self._unexpired_value_fn(
             expiration_time, ignore_expiration
         )
@@ -901,6 +958,68 @@ class CacheRegion:
                 _unexpired_value_fn(value) for value in backend_values
             )
         ]
+
+    def get_multi_group(
+        self, keys, group, expiration_time=None, ignore_expiration=False
+    ):
+        """Return values only when all keys form one committed group.
+
+        Ordinary single-key reads are unaffected.  If any requested key is
+        missing, belongs to another group or generation, or that generation
+        was not committed, every requested position is returned as
+        :data:`.NO_VALUE` rather than assembling values from different
+        generations.
+
+        """
+        if not isinstance(group, str) or not group:
+            raise exception.ValidationError(
+                "A cache key group is required."
+            )
+        return self.get_multi(
+            keys,
+            expiration_time=expiration_time,
+            ignore_expiration=ignore_expiration,
+            group=group,
+        )
+
+    def _get_key_group_values(
+        self,
+        group: str,
+        keys: Sequence[KeyType],
+        backend_values: Sequence[CacheReturnType],
+    ) -> Sequence[CacheReturnType]:
+        miss: list[CacheReturnType] = [NO_VALUE for _ in keys]
+        generation: str | None = None
+
+        for value in backend_values:
+            if value is NO_VALUE:
+                return miss
+
+            value_group = value.metadata.get("group")
+            value_generation = value.metadata.get("generation")
+            if value_group != group or not isinstance(value_generation, str):
+                return miss
+
+            if generation is None:
+                generation = value_generation
+            elif generation != value_generation:
+                return miss
+
+        if generation is None:
+            return miss
+
+        commit_value = self._get_from_backend(
+            self._key_group_commit_key(group, generation)
+        )
+        if (
+            commit_value is NO_VALUE
+            or not isinstance(commit_value, CachedValue)
+            or commit_value.payload != generation
+            or commit_value.metadata.get("group") != group
+        ):
+            return miss
+
+        return backend_values
 
     @contextlib.contextmanager
     def _log_time(self, keys: Iterable[str]) -> Generator[None, None, None]:
@@ -1412,6 +1531,117 @@ class CacheRegion:
                     for k, v in mapping.items()
                 }
             self.backend.set_multi(mapping)
+
+    def set_multi_group(
+        self, mapping: Mapping[KeyType, ValuePayload], group: str
+    ) -> CacheKeyGroupPublication:
+        """Publish a coherent group of cache values.
+
+        Each value is written individually so that a backend failure can be
+        attributed to a specific key.  The group is not readable through
+        :meth:`.get_multi_group` until all values and its commit marker have
+        been written successfully.  Intermediate values remain readable via
+        ordinary single-key reads, but are rolled back if publication fails.
+        When the backend has no atomic multi-write operation, restoring the
+        prior values is best-effort and a rollback failure is raised instead
+        of hidden; group reads continue to require a committed generation.
+
+        """
+        if not isinstance(group, str) or not group:
+            raise exception.ValidationError("A cache key group is required.")
+        if not mapping:
+            raise exception.ValidationError(
+                "A cache key group requires at least one key."
+            )
+
+        with self._key_group_lock:
+            metadata = self._gen_metadata()
+            generation = uuid4().hex
+            metadata = {
+                **metadata,
+                "group": group,
+                "generation": generation,
+            }
+
+            if self.key_mangler:
+                mangled_mapping = {
+                    self.key_mangler(key): self._value(
+                        value, metadata=metadata
+                    )
+                    for key, value in mapping.items()
+                }
+            else:
+                mangled_mapping = {
+                    key: self._value(value, metadata=metadata)
+                    for key, value in mapping.items()
+                }
+
+            snapshots = {
+                key: self._get_from_backend(key)
+                for key in mangled_mapping
+            }
+
+            def restore(key: KeyType) -> None:
+                previous = snapshots[key]
+                if previous is NO_VALUE:
+                    self.backend.delete(key)
+                else:
+                    self._set_cached_value_to_backend(key, previous)
+
+            publication = CacheKeyGroupPublication(
+                group=group,
+                generation=generation,
+                keys=tuple(mapping),
+                restore=restore,
+            )
+
+            try:
+                for key, value in mangled_mapping.items():
+                    self._set_cached_value_to_backend(key, value)
+                    publication.written_keys.append(key)
+
+                commit_key = self._key_group_commit_key(group, generation)
+                commit_value = self._value(
+                    generation,
+                    metadata={
+                        **self._gen_metadata(),
+                        "group": group,
+                        "generation": generation,
+                    },
+                )
+                self._set_cached_value_to_backend(commit_key, commit_value)
+                publication.committed = True
+                publication.commit_key = commit_key
+            except Exception as write_error:
+                written_keys = list(publication.written_keys)
+                try:
+                    publication.rollback()
+                except Exception as rollback_error:
+                    rollback_error.__context__ = write_error
+                    raise
+                else:
+                    raise exception.CacheKeyGroupWriteError(
+                        group,
+                        generation,
+                        written_keys,
+                        write_error,
+                    ) from write_error
+
+            return publication
+
+    def _key_group_commit_key(
+        self, group: str, generation: str
+    ) -> KeyType:
+        commit_key = f"__dogpile_cache_group__:{group}:{generation}"
+        if self.key_mangler:
+            return self.key_mangler(commit_key)
+        return commit_key
+
+    def publish_multi(
+        self, mapping: Mapping[KeyType, ValuePayload], group: str
+    ) -> CacheKeyGroupPublication:
+        """Publish all values in ``mapping`` as one cache key group."""
+        return self.set_multi_group(mapping, group)
 
     def delete(self, key: KeyType) -> None:
         """Remove a value from the cache.

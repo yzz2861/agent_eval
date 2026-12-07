@@ -6,6 +6,8 @@ import itertools
 import time
 from unittest import mock
 
+import pytest
+
 from dogpile.cache import CacheRegion
 from dogpile.cache import exception
 from dogpile.cache import make_region
@@ -566,6 +568,209 @@ class RegionTest:
             eq_(value_metadata.payload, "some value")
             eq_(value_metadata.cached_time, 100)
             eq_(value_metadata.age, 5)
+
+
+class CacheKeyGroupTest:
+    def _region(self):
+        reg = CacheRegion()
+        reg.configure("mock")
+        return reg
+
+    def test_publishes_coherent_generation(self):
+        reg = self._region()
+        keys = ["tile-1", "tile-2", "tile-3"]
+
+        publication = reg.set_multi_group(
+            dict(zip(keys, ["old-1", "old-2", "old-3"])), "page"
+        )
+        eq_(
+            reg.get_multi(keys, group="page"),
+            ["old-1", "old-2", "old-3"],
+        )
+
+        reg.set_multi_group(
+            dict(zip(keys, ["new-1", "new-2", "new-3"])), "page"
+        )
+        eq_(
+            reg.get_multi(keys, group="page"),
+            ["new-1", "new-2", "new-3"],
+        )
+        assert publication.committed
+
+    def test_publish_multi_uses_same_group_protocol(self):
+        reg = self._region()
+        keys = ["tile-1", "tile-2"]
+        reg.publish_multi(dict(zip(keys, ["value-1", "value-2"])), "page")
+
+        eq_(reg.get_multi_group(keys, "page"), ["value-1", "value-2"])
+
+    def test_missing_commit_marker_misses_whole_group(self):
+        reg = self._region()
+        keys = ["tile-1", "tile-2"]
+        publication = reg.set_multi_group(
+            dict(zip(keys, ["value-1", "value-2"])), "page"
+        )
+        reg.backend.delete(
+            reg._key_group_commit_key("page", publication.generation)
+        )
+
+        eq_(
+            reg.get_multi_group(keys, "page"), [NO_VALUE, NO_VALUE]
+        )
+
+    def test_rejects_empty_group_or_mapping(self):
+        reg = self._region()
+
+        with pytest.raises(exception.ValidationError):
+            reg.set_multi_group({"tile-1": "value"}, "")
+        with pytest.raises(exception.ValidationError):
+            reg.set_multi_group({}, "page")
+
+    def test_failed_write_rolls_back_and_reports_written_keys(self):
+        reg = self._region()
+        keys = ["tile-1", "tile-2", "tile-3"]
+        reg.set_multi_group(
+            dict(zip(keys, ["old-1", "old-2", "old-3"])), "page"
+        )
+
+        set_calls = []
+
+        def fail_on_second_data_key(key, value):
+            set_calls.append(key)
+            if len(set_calls) == 2:
+                raise RuntimeError("second write failed")
+            original_set(key, value)
+
+        original_set = reg.backend.set
+        reg.backend.set = fail_on_second_data_key
+        try:
+            with pytest.raises(
+                exception.CacheKeyGroupWriteError,
+                match="second write failed",
+            ) as ctx:
+                reg.set_multi_group(
+                    dict(zip(keys, ["new-1", "new-2", "new-3"])),
+                    "page",
+                )
+        finally:
+            reg.backend.set = original_set
+
+        eq_(ctx.value.written_keys, [keys[0]])
+        eq_(reg.get(keys[0]), "old-1")
+        eq_(reg.get_multi(keys), ["old-1", "old-2", "old-3"])
+        eq_(
+            reg.get_multi(keys, group="page"),
+            ["old-1", "old-2", "old-3"],
+        )
+
+        reg.set_multi_group(
+            dict(zip(keys, ["new-1", "new-2", "new-3"])), "page"
+        )
+        eq_(
+            reg.get_multi(keys, group="page"),
+            ["new-1", "new-2", "new-3"],
+        )
+
+    def test_single_key_reads_ignore_coherence(self):
+        reg = self._region()
+        reg.set("tile-1", "external-value")
+        reg.set_multi_group(
+            {"tile-2": "grouped-2", "tile-3": "grouped-3"}, "page"
+        )
+
+        eq_(reg.get("tile-1"), "external-value")
+        eq_(
+            reg.get_multi(["tile-1", "tile-2", "tile-3"], group="page"),
+            [NO_VALUE, NO_VALUE, NO_VALUE],
+        )
+
+    def test_uses_key_mangler_for_data_and_commit_keys(self):
+        reg = CacheRegion(key_mangler=key_mangler)
+        reg.configure("mock")
+        keys = ["tile-1", "tile-2"]
+        publication = reg.set_multi_group(
+            dict(zip(keys, ["value-1", "value-2"])), "page"
+        )
+
+        eq_(reg.get_multi_group(keys, "page"), ["value-1", "value-2"])
+        assert publication.commit_key in reg.backend._cache
+        assert all(
+            key.startswith("HI!") for key in publication.written_keys
+        )
+
+    def test_rollback_failure_is_not_wrapped_as_success(self):
+        reg = self._region()
+        reg.set_multi_group(
+            {"tile-1": "old-1", "tile-2": "old-2"}, "page"
+        )
+        original_set = reg.backend.set
+        calls = []
+        phase = "publish"
+
+        def set_value(key, value):
+            nonlocal phase
+            calls.append((phase, "set", key))
+            publish_count = len(
+                [call for call in calls if call[0] == "publish"]
+            )
+            if phase == "publish" and publish_count == 2:
+                phase = "rollback"
+                raise RuntimeError("second write failed")
+            if phase == "rollback":
+                raise RuntimeError("rollback failed")
+            original_set(key, value)
+
+        reg.backend.set = set_value
+        try:
+            with pytest.raises(RuntimeError, match="rollback failed"):
+                reg.set_multi_group(
+                    {"tile-1": "new-1", "tile-2": "new-2"}, "page"
+                )
+        finally:
+            reg.backend.set = original_set
+
+        eq_(calls[0], ("publish", "set", "tile-1"))
+        eq_(calls[1], ("publish", "set", "tile-2"))
+        eq_(calls[2], ("rollback", "set", "tile-1"))
+
+    def test_does_not_mix_generations(self):
+        reg = self._region()
+        publication = reg.set_multi_group(
+            {"tile-1": "old-1", "tile-2": "old-2"}, "page"
+        )
+        reg.set_multi_group(
+            {"tile-1": "new-1", "tile-2": "new-2"}, "page"
+        )
+
+        reg.backend.set(
+            reg._key_group_commit_key("page", publication.generation),
+            reg._value(
+                publication.generation,
+                metadata={
+                    "v": value_version,
+                    "ct": time.time(),
+                    "group": "page",
+                    "generation": publication.generation,
+                },
+            ),
+        )
+        reg.backend.set(
+            "tile-2",
+            CachedValue(
+                "old-2",
+                {
+                    "v": value_version,
+                    "ct": time.time(),
+                    "group": "page",
+                    "generation": publication.generation,
+                },
+            ),
+        )
+
+        eq_(
+            reg.get_multi(["tile-1", "tile-2"], group="page"),
+            [NO_VALUE, NO_VALUE],
+        )
 
 
 class ProxyRegionTest(RegionTest):
