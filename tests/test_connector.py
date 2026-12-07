@@ -3714,6 +3714,368 @@ async def test_limit_per_host_property_default() -> None:
     await conn.close()
 
 
+async def test_set_limits_prunes_pooled_total_connections(
+    key: ConnectionKey, other_host_key2: ConnectionKey
+) -> None:
+    conn = aiohttp.BaseConnector(limit=4)
+    protocols = [create_mocked_conn(should_close=False) for _ in range(4)]
+    conn._conns[key] = deque(
+        (protocol, asyncio.get_running_loop().time()) for protocol in protocols[:3]
+    )
+    conn._conns[other_host_key2] = deque(
+        [(protocols[3], asyncio.get_running_loop().time())]
+    )
+
+    conn.set_limits(limit=2)
+
+    assert conn.limit == 2
+    assert len(conn._conns[key]) == 1
+    assert len(conn._conns[other_host_key2]) == 1
+    assert [protocol.close.called for protocol in protocols] == [
+        False,
+        True,
+        True,
+        False,
+    ]
+    await conn.close()
+
+
+async def test_set_limits_prunes_pooled_per_host_connections(
+    key: ConnectionKey,
+) -> None:
+    conn = aiohttp.BaseConnector(limit=10, limit_per_host=4)
+    protocols = [create_mocked_conn(should_close=False) for _ in range(4)]
+    conn._conns[key] = deque(
+        (protocol, asyncio.get_running_loop().time()) for protocol in protocols
+    )
+
+    conn.set_limits(limit_per_host=2)
+
+    assert conn.limit_per_host == 2
+    assert [protocol for protocol, _ in conn._conns[key]] == protocols[:2]
+    assert [protocol.close.called for protocol in protocols] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    await conn.close()
+
+
+async def test_set_limits_does_not_close_acquired_connections(
+    key: ConnectionKey,
+) -> None:
+    conn = aiohttp.BaseConnector(limit=3)
+    acquired = create_mocked_conn(should_close=False)
+    pooled = create_mocked_conn(should_close=False)
+    conn._acquired.add(acquired)
+    conn._acquired_per_host[key].add(acquired)
+    conn._conns[key] = deque([(pooled, asyncio.get_running_loop().time())])
+
+    conn.set_limits(limit=1)
+
+    assert acquired in conn._acquired
+    assert not acquired.close.called
+    assert not conn._conns
+    assert pooled.close.called
+    await conn.close()
+
+
+async def test_set_limits_rejects_closed_connector() -> None:
+    conn = aiohttp.BaseConnector()
+    await conn.close()
+
+    with pytest.raises(RuntimeError, match="Connector is closed."):
+        conn.set_limits(limit=1)
+
+
+async def test_set_limits_preserves_unspecified_limit() -> None:
+    conn = aiohttp.BaseConnector(limit=3, limit_per_host=2)
+
+    conn.set_limits(limit_per_host=1)
+
+    assert conn.limit == 3
+    assert conn.limit_per_host == 1
+    await conn.close()
+
+
+async def test_set_limits_zero_keeps_pooled_connections(key: ConnectionKey) -> None:
+    conn = aiohttp.BaseConnector(limit=1)
+    protocol = create_mocked_conn(should_close=False)
+    conn._conns[key] = deque([(protocol, asyncio.get_running_loop().time())])
+
+    conn.set_limits(limit=0)
+
+    assert conn.limit == 0
+    assert len(conn._conns[key]) == 1
+    assert not protocol.close.called
+    await conn.close()
+
+
+async def test_set_limits_zero_per_host_keeps_pooled_connections(
+    key: ConnectionKey,
+) -> None:
+    conn = aiohttp.BaseConnector(limit=10, limit_per_host=1)
+    protocols = [create_mocked_conn(should_close=False) for _ in range(2)]
+    conn._conns[key] = deque(
+        (protocol, asyncio.get_running_loop().time()) for protocol in protocols
+    )
+
+    conn.set_limits(limit_per_host=0)
+
+    assert conn.limit_per_host == 0
+    assert len(conn._conns[key]) == 2
+    assert not any(protocol.close.called for protocol in protocols)
+    await conn.close()
+
+
+async def test_release_applies_updated_limits_to_returned_connection(
+    key: ConnectionKey,
+) -> None:
+    conn = aiohttp.BaseConnector(limit=2)
+    first = create_mocked_conn(should_close=False)
+    second = create_mocked_conn(should_close=False)
+    conn._acquired.add(first)
+    conn._acquired_per_host[key].add(first)
+    conn._release(key, first)
+
+    conn._acquired.add(second)
+    conn._acquired_per_host[key].add(second)
+    conn.set_limits(limit=1)
+    assert not conn._conns
+    assert first.close.called
+    conn._release(key, second)
+
+    assert [protocol for protocol, _ in conn._conns[key]] == [second]
+    assert not second.close.called
+    await conn.close()
+
+
+async def test_set_limits_releases_waiters_without_network_io(
+    make_client_request: _RequestMaker,
+) -> None:
+    loop = asyncio.get_running_loop()
+    req = make_client_request("GET", URL("http://host:80"), loop=loop)
+    key = req.connection_key
+    conn = aiohttp.BaseConnector(limit=1)
+    created = []
+
+    async def create_connection(
+        request: ClientRequest, traces: object, timeout: ClientTimeout
+    ) -> ResponseHandler:
+        protocol = create_mocked_conn(loop, should_close=False)
+        created.append(protocol)
+        return protocol
+
+    with mock.patch.object(conn, "_create_connection", create_connection):
+        long_connection = await conn.connect(req, [], ClientTimeout())
+        queued = [
+            asyncio.create_task(conn.connect(req, [], ClientTimeout()))
+            for _ in range(2)
+        ]
+        await asyncio.sleep(0)
+        assert key in conn._waiters
+
+        conn.set_limits(limit=3)
+        await asyncio.sleep(0)
+
+        assert not conn._waiters
+        assert len(created) == 3
+        assert len(conn._acquired) == 3
+
+        for task in queued:
+            task.result().release()
+        long_connection.close()
+    await conn.close()
+
+
+async def test_set_limits_unlimited_releases_all_waiters(
+    make_client_request: _RequestMaker,
+) -> None:
+    loop = asyncio.get_running_loop()
+    req = make_client_request("GET", URL("http://host:80"), loop=loop)
+    key = req.connection_key
+    conn = aiohttp.BaseConnector(limit=1)
+
+    async def create_connection(
+        request: ClientRequest, traces: object, timeout: ClientTimeout
+    ) -> ResponseHandler:
+        return create_mocked_conn(loop, should_close=False)
+
+    with mock.patch.object(conn, "_create_connection", create_connection):
+        acquired = await conn.connect(req, [], ClientTimeout())
+        queued = [
+            asyncio.create_task(conn.connect(req, [], ClientTimeout()))
+            for _ in range(2)
+        ]
+        await asyncio.sleep(0)
+        assert len(conn._waiters[key]) == 2
+
+        conn.set_limits(limit=0)
+        await asyncio.sleep(0)
+
+        assert not conn._waiters
+        assert len(conn._acquired) == 3
+        for task in queued:
+            task.result().close()
+        acquired.close()
+    await conn.close()
+
+
+async def test_cancelling_queued_connection_does_not_release_slot(
+    make_client_request: _RequestMaker,
+) -> None:
+    loop = asyncio.get_running_loop()
+    req = make_client_request("GET", URL("http://host:80"), loop=loop)
+    key = req.connection_key
+    conn = aiohttp.BaseConnector(limit=1)
+    protocol = create_mocked_conn(loop)
+
+    with mock.patch.object(
+        conn, "_create_connection", autospec=True, spec_set=True, return_value=protocol
+    ):
+        acquired = await conn.connect(req, [], ClientTimeout())
+        first_waiter = asyncio.create_task(conn.connect(req, [], ClientTimeout()))
+        second_waiter = asyncio.create_task(conn.connect(req, [], ClientTimeout()))
+        await asyncio.sleep(0)
+        assert list(conn._waiters[key])[0] is not second_waiter
+
+        first_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_waiter
+        assert list(conn._waiters[key])[0] is not second_waiter
+
+        second_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second_waiter
+        assert not conn._waiters
+        acquired.close()
+    await conn.close()
+
+
+async def test_queued_connections_keep_fifo_position(
+    make_client_request: _RequestMaker,
+) -> None:
+    loop = asyncio.get_running_loop()
+    req = make_client_request("GET", URL("http://host:80"), loop=loop)
+    conn = aiohttp.BaseConnector(limit=1)
+    protocol = create_mocked_conn(loop, should_close=False)
+    created = [protocol]
+
+    async def create_connection(
+        request: ClientRequest, traces: object, timeout: ClientTimeout
+    ) -> ResponseHandler:
+        next_protocol = create_mocked_conn(loop, should_close=False)
+        created.append(next_protocol)
+        return next_protocol
+
+    with mock.patch.object(conn, "_create_connection", create_connection):
+        acquired = await conn.connect(req, [], ClientTimeout())
+        first_waiter = asyncio.create_task(conn.connect(req, [], ClientTimeout()))
+        second_waiter = asyncio.create_task(conn.connect(req, [], ClientTimeout()))
+        await asyncio.sleep(0)
+
+        first_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first_waiter
+
+        acquired.release()
+        connection = await second_waiter
+        assert created == [protocol]
+        assert connection.protocol is protocol
+        connection.close()
+    await conn.close()
+
+
+async def test_set_limits_schedule_matches_6_to_2_to_4_acceptance(
+    make_client_request: _RequestMaker,
+) -> None:
+    loop = asyncio.get_running_loop()
+    first_host = make_client_request("GET", URL("http://127.0.0.1:80"), loop=loop)
+    second_host = make_client_request("GET", URL("http://127.0.0.2:80"), loop=loop)
+    first_key = first_host.connection_key
+    second_key = second_host.connection_key
+    conn = aiohttp.BaseConnector(limit=6, limit_per_host=6)
+    log = []
+
+    async def create_connection(
+        request: ClientRequest, traces: object, timeout: ClientTimeout
+    ) -> ResponseHandler:
+        protocol = create_mocked_conn(loop, should_close=False)
+        log.append(request.connection_key)
+        return protocol
+
+    async def short_request(request: ClientRequest) -> Connection:
+        connection = await conn.connect(request, [], ClientTimeout())
+        return connection
+
+    with (
+        mock.patch.object(conn, "_create_connection", create_connection),
+        mock.patch.object(
+            connector_module.random, "shuffle", side_effect=lambda queues: None
+        ),
+    ):
+        long_connections = []
+        for request in (
+            first_host,
+            first_host,
+            first_host,
+            second_host,
+            second_host,
+            second_host,
+        ):
+            long_connections.append(await conn.connect(request, [], ClientTimeout()))
+
+        first_short = asyncio.create_task(short_request(first_host))
+        first_host_second = asyncio.create_task(short_request(first_host))
+        second_short = asyncio.create_task(short_request(second_host))
+        second_host_second = asyncio.create_task(short_request(second_host))
+        await asyncio.sleep(0)
+        assert len(conn._waiters[first_key]) == 2
+        assert len(conn._waiters[second_key]) == 2
+
+        conn.set_limits(limit=2, limit_per_host=2)
+        await asyncio.sleep(0)
+        assert log == [first_key] * 3 + [second_key] * 3
+        assert len(conn._waiters[first_key]) == 2
+        assert len(conn._waiters[second_key]) == 2
+
+        for connection in (
+            long_connections[0],
+            long_connections[1],
+            long_connections[3],
+            long_connections[4],
+        ):
+            connection.release()
+        await asyncio.sleep(0)
+        assert len(log) == 6
+        assert not conn._conns
+        assert len(conn._waiters[first_key]) == 2
+        assert len(conn._waiters[second_key]) == 2
+
+        conn.set_limits(limit=4, limit_per_host=4)
+        await asyncio.sleep(0)
+        assert len(log) == 8
+        assert log[6:] == [first_key, first_key]
+        assert len(conn._acquired) == 4
+        assert len(conn._acquired_per_host[first_key]) == 3
+        assert len(conn._acquired_per_host[second_key]) == 1
+        assert len(conn._waiters[second_key]) == 2
+
+        long_connections[2].release()
+        await asyncio.sleep(0)
+        long_connections[5].release()
+        await asyncio.sleep(0)
+        assert not conn._waiters
+        await asyncio.gather(
+            first_short,
+            first_host_second,
+            second_short,
+            second_host_second,
+        )
+    await conn.close()
+
+
 async def test_force_close_and_explicit_keep_alive() -> None:
     aiohttp.BaseConnector(force_close=True)
     aiohttp.BaseConnector(force_close=True, keepalive_timeout=None)

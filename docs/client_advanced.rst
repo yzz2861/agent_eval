@@ -513,6 +513,13 @@ The example limits amount of parallel connections to the same to `30`.
 
 The default is `0` (no limit on per host bases).
 
+Limits can also be changed while the connector is running. Acquired
+connections continue until released; idle connections that no longer fit
+are closed, and queued requests are scheduled when raising a limit makes
+capacity available::
+
+    conn.set_limits(limit=20, limit_per_host=4)
+
 Tuning the DNS cache
 ^^^^^^^^^^^^^^^^^^^^
 

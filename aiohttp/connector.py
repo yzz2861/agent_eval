@@ -444,6 +444,73 @@ class BaseConnector:
         """
         return self._limit_per_host
 
+    def set_limits(
+        self, *, limit: int | None = None, limit_per_host: int | None = None
+    ) -> None:
+        """Update connection limits while the connector is running.
+
+        Acquired connections continue to run until they are released.
+        Reusable connections that do not fit under the new limits are
+        closed immediately, and queued connection requests are scheduled
+        again when raising a limit makes capacity available.
+        """
+        if self._closed:
+            raise RuntimeError("Connector is closed.")
+
+        if limit is not None:
+            self._limit = limit
+        if limit_per_host is not None:
+            self._limit_per_host = limit_per_host
+
+        self._prune_pooled_connections()
+        self._release_waiters()
+
+    def _close_pooled_protocol(
+        self, key: "ConnectionKey", protocol: ResponseHandler
+    ) -> None:
+        transport = protocol.transport
+        protocol.close()
+        if key.is_ssl and not self._cleanup_closed_disabled:
+            self._cleanup_closed_transports.append(transport)
+
+    def _prune_pooled_connections(self) -> None:
+        if not self._conns:
+            return
+
+        pooled_total = sum(len(conns) for conns in self._conns.values())
+        total_remain = max(self._limit - len(self._acquired), 0) if self._limit else 0
+
+        for key in list(self._conns):
+            conns = self._conns[key]
+            if self._limit_per_host:
+                host_remain = self._limit_per_host - len(
+                    self._acquired_per_host.get(key, ())
+                )
+                while len(conns) > host_remain:
+                    protocol, _ = conns.pop()
+                    self._close_pooled_protocol(key, protocol)
+                    pooled_total -= 1
+
+            if not conns:
+                del self._conns[key]
+
+        if self._limit:
+            pooled_total = sum(len(conns) for conns in self._conns.values())
+        if self._limit and pooled_total > total_remain:
+            for key in list(self._conns):
+                conns = self._conns.get(key)
+                while conns is not None and pooled_total > total_remain:
+                    protocol, _ = conns.pop()
+                    self._close_pooled_protocol(key, protocol)
+                    pooled_total -= 1
+                    if not conns:
+                        del self._conns[key]
+                        conns = None
+
+        if not self._conns and self._cleanup_handle:
+            self._cleanup_handle.cancel()
+            self._cleanup_handle = None
+
     def _cleanup(self) -> None:
         """Cleanup unused transports."""
         if self._cleanup_handle:
@@ -788,7 +855,7 @@ class BaseConnector:
         del self._conns[key]
         return None
 
-    def _release_waiter(self) -> None:
+    def _release_waiters(self) -> None:
         """
         Iterates over all waiters until one to be released is found.
 
@@ -798,21 +865,24 @@ class BaseConnector:
         if not self._waiters:
             return
 
-        # Having the dict keys ordered this avoids to iterate
-        # at the same order at each call.
         queues = list(self._waiters)
         random.shuffle(queues)
 
         for key in queues:
-            if self._available_connections(key) < 1:
-                continue
-
+            unlimited = not self._limit and not self._limit_per_host
             waiters = self._waiters[key]
             while waiters:
+                if not unlimited and self._available_connections(key) < 1:
+                    break
                 waiter, _ = waiters.popitem(last=False)
                 if not waiter.done():
                     waiter.set_result(None)
-                    return
+
+            if not waiters and key in self._waiters:
+                del self._waiters[key]
+
+    def _release_waiter(self) -> None:
+        self._release_waiters()
 
     def _release_acquired(self, key: "ConnectionKey", proto: ResponseHandler) -> None:
         """Release acquired connection."""
@@ -838,18 +908,17 @@ class BaseConnector:
             # acquired connection is already released on connector closing
             return
 
-        self._release_acquired(key, protocol)
-
         if self._force_close or should_close or protocol.should_close:
-            transport = protocol.transport
-            protocol.close()
-            if key.is_ssl and not self._cleanup_closed_disabled:
-                self._cleanup_closed_transports.append(transport)
+            self._release_acquired(key, protocol)
+            self._close_pooled_protocol(key, protocol)
             return
 
-        self._conns[key].append((protocol, monotonic()))
+        self._release_acquired(key, protocol)
 
-        if self._cleanup_handle is None:
+        self._conns[key].append((protocol, monotonic()))
+        self._prune_pooled_connections()
+
+        if key in self._conns and self._cleanup_handle is None:
             self._cleanup_handle = helpers.weakref_handle(
                 self,
                 "_cleanup",
@@ -857,6 +926,8 @@ class BaseConnector:
                 self._loop,
                 timeout_ceil_threshold=self._timeout_ceil_threshold,
             )
+
+        self._release_waiters()
 
     async def _create_connection(
         self, req: ClientRequest, traces: list["Trace"], timeout: "ClientTimeout"

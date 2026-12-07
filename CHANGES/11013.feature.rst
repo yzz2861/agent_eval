@@ -1,0 +1,1 @@
+Added ``BaseConnector.set_limits()`` for adjusting total and per-host connection limits while a connector is running -- by :user:`bill`.

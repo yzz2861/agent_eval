@@ -1166,6 +1166,14 @@ is controlled by *force_close* constructor's parameter).
 
       Read-only property.
 
+   .. method:: set_limits(*, limit=None, limit_per_host=None)
+
+      Update the total and per-endpoint connection limits while the
+      connector is running. Connections already in use are not closed;
+      reusable connections that exceed the new limits are closed and
+      waiting requests are scheduled when additional capacity becomes
+      available.
+
    .. method:: close()
       :async:
 
