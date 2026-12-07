@@ -26,6 +26,7 @@ from typing import Optional
 
 from ..broker import Broker, Consumer, MessageProxy
 from ..common import current_millis, dq_name, iter_queue, join_queue
+from ..diagnostics import DiagnosticRegistry, MessageDiagnostic
 from ..errors import QueueNotFound
 from ..message import Message
 from ..middleware import Middleware
@@ -45,6 +46,7 @@ class StubBroker(Broker):
 
         self.dead_letters_by_queue: defaultdict[str, list[MessageProxy]] = defaultdict(list)
         self.fail_fast_default: bool = fail_fast_default
+        self.diagnostics = DiagnosticRegistry()
 
     @property
     def dead_letters(self) -> list[MessageProxy]:
@@ -142,6 +144,11 @@ class StubBroker(Broker):
         # NOTE: do not clear the dead_letters_by_queue to avoid orphaning the references in existing consumers.
         for dlq in self.dead_letters_by_queue.values():
             dlq.clear()
+        self.diagnostics.clear()
+
+    def get_message_diagnostic(self, message_id: str) -> MessageDiagnostic:
+        """Return the persisted diagnostic for a message processed by this broker."""
+        return self.diagnostics.get_message_diagnostic(message_id)
 
     def join(self, queue_name: str, *, timeout: Optional[int] = None, fail_fast: Optional[bool] = None) -> None:
         """Wait for all the messages on the given queue to be

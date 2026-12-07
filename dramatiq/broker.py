@@ -27,6 +27,7 @@ from .results import ResultBackend, Results
 
 if TYPE_CHECKING:
     from .actor import Actor
+    from .diagnostics import DiagnosticRegistry
     from .message import Message
 
 #: The global broker instance.
@@ -101,6 +102,7 @@ class Broker:
 
         self.actor_options: set[str] = set()
         self.middleware: list[Middleware] = []
+        self.diagnostics: Optional["DiagnosticRegistry"] = None
 
         if middleware is None:
             middleware = [m() for m in default_middleware]

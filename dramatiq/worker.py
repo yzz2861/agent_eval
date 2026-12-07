@@ -19,15 +19,17 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import sys
 import time
 from collections import defaultdict
 from functools import lru_cache
 from queue import Empty, PriorityQueue
 from threading import Event, Thread
-from typing import TYPE_CHECKING, Iterable, Optional, Union
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Union
 
 from .broker import Broker, Consumer, MessageProxy
 from .common import current_millis, iter_queue, join_all, q_name
+from .diagnostics import MessageDiagnostic, MessageFinalizationError, StageStatus
 from .errors import ActorNotFound, BrokerConnectionError, RateLimitExceeded, Retry
 from .logging import get_logger
 from .middleware import Middleware, SkipMessage
@@ -388,6 +390,11 @@ class ConsumerThread(Thread):
                 self.logger.debug("Pushing message %r onto work queue.", message.message_id)
                 self.work_queue.put(_WorkQueueItem(actor.priority, message))
         except ActorNotFound as e:
+            diagnostic = getattr(self.broker, "diagnostics", None)
+            if diagnostic is not None and diagnostic.get(message.message_id) is None:
+                diagnostic = diagnostic.start(message)
+                diagnostic.middleware_order = [type(middleware).__name__ for middleware in self.broker.middleware]
+                diagnostic.record_stage("actor_result", StageStatus.FAILED, reason=e)
             self.logger.error(
                 "Received message for undefined actor %r. Moving it to the DLQ.",
                 message.actor_name,
@@ -404,19 +411,31 @@ class ConsumerThread(Thread):
         """
         if TYPE_CHECKING:
             assert self.consumer
+        diagnostic = getattr(self.broker, "diagnostics", None)
+        if diagnostic is not None and diagnostic.get(message.message_id) is None:
+            diagnostic.start(message)
+
         while True:
             try:
                 if message.failed:
+                    if diagnostic is not None:
+                        diagnostic.get(message.message_id).record_stage("broker_acknowledgement", StageStatus.RUNNING)
                     self.logger.debug("Rejecting message %r.", message.message_id)
                     self.broker.emit_before("nack", message)
                     self.consumer.nack(message)
                     self.broker.emit_after("nack", message)
+                    if diagnostic is not None:
+                        diagnostic.get(message.message_id).record_stage("broker_acknowledgement", StageStatus.SUCCEEDED)
 
                 else:
+                    if diagnostic is not None:
+                        diagnostic.get(message.message_id).record_stage("broker_acknowledgement", StageStatus.RUNNING)
                     self.logger.debug("Acknowledging message %r.", message.message_id)
                     self.broker.emit_before("ack", message)
                     self.consumer.ack(message)
                     self.broker.emit_after("ack", message)
+                    if diagnostic is not None:
+                        diagnostic.get(message.message_id).record_stage("broker_acknowledgement", StageStatus.SUCCEEDED)
 
                 return
 
@@ -427,6 +446,10 @@ class ConsumerThread(Thread):
             # twice in that case and the behaviour would surprise
             # users who don't deploy frequently.
             except BrokerConnectionError as e:
+                if diagnostic is not None:
+                    diagnostic.get(message.message_id).record_stage(
+                        "broker_acknowledgement", StageStatus.FAILED, reason=e
+                    )
                 self.logger.warning(
                     "Failed to post_process_message(%s) due to a connection error: %s\n"
                     "The operation will be retried in %s seconds until the connection recovers.\n"
@@ -442,14 +465,27 @@ class ConsumerThread(Thread):
             # Not much point retrying here so we bail.  Most likely,
             # the message will be re-run after the worker is stopped
             # or restarted (because its ack lease will have expired).
-            except Exception:  # pragma: no cover
+            except Exception:
+                if diagnostic is not None:
+                    diagnostic.get(message.message_id).record_stage(
+                        "broker_acknowledgement", StageStatus.FAILED, reason=sys.exc_info()[1]
+                    )
                 self.logger.exception(
                     "Unhandled error during post_process_message(%s).  You've found a bug in Dramatiq.  Please report it!\n"
                     "Although your message has been processed, it will be processed again once this worker is restarted.",
                     message,
                 )
-
+                self.consumer.nack(message)
                 return
+
+    def reject_message(self, message: MessageProxy, diagnostic: Optional[MessageDiagnostic]) -> None:
+        if TYPE_CHECKING:
+            assert self.consumer
+        if diagnostic is not None:
+            diagnostic.record_stage("broker_acknowledgement", StageStatus.RUNNING)
+        self.consumer.nack(message)
+        if diagnostic is not None:
+            diagnostic.record_stage("broker_acknowledgement", StageStatus.SUCCEEDED)
 
     def requeue_messages(self, messages: Iterable[MessageProxy]) -> None:
         """Called on worker shutdown and whenever there is a
@@ -550,14 +586,23 @@ class WorkerThread(Thread):
           message(MessageProxy)
         """
         actor = None
+        diagnostic = getattr(self.broker, "diagnostics", None)
+        finalization_error: Optional[MessageFinalizationError] = None
+        if diagnostic is not None:
+            diagnostic = _start_message_diagnostic(self.broker, message)
         try:
             self.logger.debug("Received message %s with id %r.", message, message.message_id)
             self.broker.emit_before("process_message", message)
 
             res = None
             if not message.failed:
+                if diagnostic is not None:
+                    diagnostic.record_stage("actor_result", StageStatus.RUNNING)
                 actor = self.broker.get_actor(message.actor_name)
                 res = actor(*message.args, **message.kwargs)
+                if diagnostic is not None:
+                    diagnostic.result = res
+                    diagnostic.record_stage("actor_result", StageStatus.SUCCEEDED)
                 if (
                     res is not None
                     and message.options.get("pipe_target") is None
@@ -570,16 +615,35 @@ class WorkerThread(Thread):
                         "result into another actor." % actor.actor_name
                     )
 
-            self.broker.emit_after("process_message", message, result=res)
+            finalization_error = _run_after_message_hooks(
+                self,
+                message,
+                signal="after_process_message",
+                result=res,
+                exception=None,
+                diagnostic=diagnostic,
+            )
 
         except SkipMessage as e:
+            if diagnostic is not None:
+                diagnostic.record_stage("actor_result", StageStatus.SKIPPED, reason=e)
             if message.failed:
                 message.stuff_exception(e)
             self.logger.warning("Message %s was skipped.", message)
-            self.broker.emit_after("skip_message", message)
+            finalization_error = _run_after_message_hooks(
+                self,
+                message,
+                signal="after_skip_message",
+                result=None,
+                exception=e,
+                diagnostic=diagnostic,
+            )
 
         except BaseException as e:
             message.stuff_exception(e)
+            if diagnostic is not None:
+                actor_stage = StageStatus.FAILED if not message.failed else StageStatus.SKIPPED
+                diagnostic.record_stage("actor_result", actor_stage, reason=e)
 
             throws = message.options.get("throws") or (actor and actor.options.get("throws"))
             if isinstance(e, RateLimitExceeded):
@@ -597,14 +661,24 @@ class WorkerThread(Thread):
                     exc_info=True,
                 )
 
-            self.broker.emit_after("process_message", message, exception=e)
+            finalization_error = _run_after_message_hooks(
+                self,
+                message,
+                signal="after_process_message",
+                result=None,
+                exception=e,
+                diagnostic=diagnostic,
+            )
 
         finally:
             # NOTE: There is no race here as any message that was
             # processed must have come off of a consumer.  Therefore,
             # there has to be a consumer for that message's queue so
             # this is safe.  Probably.
-            self.consumers[message.queue_name].post_process_message(message)
+            if finalization_error is not None:
+                _reject_after_finalization_failure(message, diagnostic, finalization_error, self.consumers)
+            else:
+                self.consumers[message.queue_name].post_process_message(message)
             self.work_queue.task_done()
 
             # See discussion #351.  Keeping a reference to the
@@ -635,6 +709,175 @@ class WorkerThread(Thread):
 @lru_cache(maxsize=128)
 def has_results_middleware(broker: Broker) -> bool:
     return any(type(m) is Results for m in broker.middleware)
+
+
+def _start_message_diagnostic(broker: Broker, message: MessageProxy) -> MessageDiagnostic:
+    assert broker.diagnostics is not None
+    diagnostic = broker.diagnostics.start(message)
+    if message.failed:
+        diagnostic.finalization_retry = True
+    diagnostic.middleware_order = [type(middleware).__name__ for middleware in broker.middleware]
+    return diagnostic
+
+
+def _reject_after_finalization_failure(
+    message: MessageProxy,
+    diagnostic: Optional[MessageDiagnostic],
+    finalization_error: MessageFinalizationError,
+    consumers: dict[str, ConsumerThread],
+) -> None:
+    if diagnostic is not None:
+        diagnostic.final_exception = finalization_error
+        diagnostic.record_stage("broker_acknowledgement", StageStatus.SKIPPED, reason=finalization_error)
+    message.stuff_exception(finalization_error)
+    consumers[message.queue_name].reject_message(message, None)
+
+
+def _run_after_message_hooks(
+    worker_thread: "WorkerThread",
+    message: MessageProxy,
+    *,
+    signal: str,
+    result: object,
+    exception: Optional[BaseException],
+    diagnostic: Optional[MessageDiagnostic],
+) -> Optional[MessageFinalizationError]:
+    broker = worker_thread.broker
+    hook_failures: list[BaseException] = []
+    finalization_ran = False
+    finalization_failed = False
+    _record_disabled_finalization_stages(diagnostic, exception)
+
+    for middleware in reversed(broker.middleware):
+        hook = getattr(middleware, signal)
+        if not _middleware_implements_hook(middleware, signal):
+            continue
+
+        is_results_hook = isinstance(middleware, Results) and signal in {"after_process_message", "after_skip_message"}
+        should_persist = False
+        if diagnostic is not None and is_results_hook and exception is None:
+            store_results, _ = middleware._lookup_options(broker, message)
+            should_persist = store_results
+            if should_persist:
+                diagnostic.record_stage("result_persistence", StageStatus.RUNNING)
+
+        if not is_results_hook and diagnostic is not None and not _finalization_stage_failed(diagnostic):
+            finalization_ran = True
+            diagnostic.record_stage("middleware_finalization", StageStatus.RUNNING)
+
+        if diagnostic is not None:
+            diagnostic.record_hook(middleware, StageStatus.RUNNING)
+        hook_error = _invoke_after_message_hook(broker, message, signal, hook, result, exception)
+        if hook_error is not None:
+            hook_failures.append(hook_error)
+            finalization_failed = _record_hook_failure(
+                diagnostic,
+                middleware,
+                hook_error,
+                is_results_hook,
+                should_persist,
+                finalization_failed,
+            )
+            worker_thread.logger.error(
+                "Failed to run %s of %r for message %r.", signal, middleware, message.message_id, exc_info=True
+            )
+        else:
+            _record_hook_success(diagnostic, middleware, is_results_hook, should_persist)
+
+    if diagnostic is not None and finalization_ran:
+        if diagnostic.stage_status("middleware_finalization") == StageStatus.RUNNING:
+            diagnostic.record_stage(
+                "middleware_finalization",
+                StageStatus.FAILED if finalization_failed else StageStatus.SUCCEEDED,
+            )
+        elif finalization_failed:
+            diagnostic.record_stage("middleware_finalization", StageStatus.FAILED)
+    elif diagnostic is not None and diagnostic.stage_status("middleware_finalization") == StageStatus.PENDING:
+        diagnostic.record_stage("middleware_finalization", StageStatus.DISABLED)
+
+    if not hook_failures:
+        return None
+
+    finalization_error = MessageFinalizationError(
+        "Message finalization failed after %d middleware hook(s)." % len(hook_failures),
+        hook_failures,
+    )
+    finalization_error.__cause__ = hook_failures[0]
+    return finalization_error
+
+
+def _record_disabled_finalization_stages(
+    diagnostic: Optional[MessageDiagnostic], exception: Optional[BaseException]
+) -> None:
+    if diagnostic is None:
+        return
+
+    for stage in ("result_persistence", "middleware_finalization"):
+        if exception is not None and not diagnostic.finalization_retry:
+            diagnostic.record_stage(stage, StageStatus.DISABLED, reason=exception)
+        elif diagnostic.stage_status(stage) == StageStatus.PENDING:
+            diagnostic.record_stage(stage, StageStatus.DISABLED, reason=exception)
+
+
+def _middleware_implements_hook(middleware: Middleware, signal: str) -> bool:
+    middleware_hook = getattr(type(middleware), signal)
+    base_hook = getattr(Middleware, signal)
+    return middleware_hook != base_hook
+
+
+def _finalization_stage_failed(diagnostic: MessageDiagnostic) -> bool:
+    return diagnostic.stage_status("middleware_finalization") == StageStatus.FAILED
+
+
+def _record_hook_failure(
+    diagnostic: Optional[MessageDiagnostic],
+    middleware: Middleware,
+    hook_error: Exception,
+    is_results_hook: bool,
+    should_persist: bool,
+    finalization_failed: bool,
+) -> bool:
+    if diagnostic is None:
+        return finalization_failed
+
+    diagnostic.record_hook(middleware, StageStatus.FAILED, reason=hook_error)
+    if is_results_hook and should_persist:
+        diagnostic.record_stage("result_persistence", StageStatus.FAILED, reason=hook_error)
+    elif not is_results_hook:
+        diagnostic.record_stage("middleware_finalization", StageStatus.FAILED, reason=hook_error)
+        return True
+    return finalization_failed
+
+
+def _record_hook_success(
+    diagnostic: Optional[MessageDiagnostic], middleware: Middleware, is_results_hook: bool, should_persist: bool
+) -> None:
+    if diagnostic is None:
+        return
+
+    diagnostic.record_hook(middleware, StageStatus.SUCCEEDED)
+    if is_results_hook and should_persist:
+        diagnostic.record_stage_if_active("result_persistence", StageStatus.SUCCEEDED)
+    elif not is_results_hook:
+        diagnostic.record_stage_if_active("middleware_finalization", StageStatus.SUCCEEDED)
+
+
+def _invoke_after_message_hook(
+    broker: Broker,
+    message: MessageProxy,
+    signal: str,
+    hook: Any,
+    result: object,
+    exception: Optional[BaseException],
+) -> Optional[Exception]:
+    try:
+        if signal == "after_process_message":
+            hook(broker, message, result=result, exception=exception)
+        else:
+            hook(broker, message)
+    except Exception as hook_error:
+        return hook_error
+    return None
 
 
 _ConsumerThread = ConsumerThread

@@ -329,7 +329,7 @@ def test_messages_belonging_to_missing_actors_are_rejected(stub_broker, stub_wor
     assert stub_broker.dead_letters == [message]
 
 
-def test_before_and_after_signal_failures_are_ignored(stub_broker, stub_worker):
+def test_before_signal_failures_are_ignored_but_after_signal_failures_fail_messages(stub_broker, stub_worker):
     # Given that I have a middleware that raises exceptions when it
     # tries to process messages.
     class BrokenMiddleware(Middleware):
@@ -354,11 +354,16 @@ def test_before_and_after_signal_failures_are_ignored(stub_broker, stub_worker):
     append.send(1)
 
     # Then join on the queue
-    stub_broker.join(append.queue_name)
+    with pytest.raises(dramatiq.MessageFinalizationError) as exc_info:
+        stub_broker.join(append.queue_name)
+    assert len(exc_info.value.exceptions) == 1
+    assert isinstance(exc_info.value.exceptions[0], RuntimeError)
+    assert str(exc_info.value.exceptions[0]) == "after process message error"
     stub_worker.join()
 
-    # I expect the task to complete successfully
+    # I expect the actor result to be retained while the failed hook prevents acknowledgement.
     assert database == [1]
+    assert len(stub_broker.dead_letters) == 1
 
 
 def test_middleware_can_decide_to_skip_messages(stub_broker, stub_worker):

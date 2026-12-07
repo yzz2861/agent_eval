@@ -36,6 +36,14 @@ from .errors import (
     RateLimitExceeded,
     Retry,
 )
+from .diagnostics import (
+    DiagnosticRegistry,
+    MessageDiagnostic,
+    MessageFinalizationError,
+    MiddlewareHookEvent,
+    StageEvent,
+    StageStatus,
+)
 from .generic import GenericActor
 from .logging import get_logger
 from .message import Message, get_encoder, set_encoder
@@ -80,6 +88,13 @@ __all__ = [
     "set_encoder",
     # Middlware
     "Middleware",
+    # Diagnostics
+    "DiagnosticRegistry",
+    "MessageDiagnostic",
+    "MessageFinalizationError",
+    "MiddlewareHookEvent",
+    "StageEvent",
+    "StageStatus",
     # Workers
     "Worker",
     "ConsumerThread",
