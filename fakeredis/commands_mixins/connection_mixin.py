@@ -52,6 +52,8 @@ class ConnectionCommandsMixin(CommandsMixinBase):
 
     @command(name="SELECT", fixed=(DbIndex,))
     def select(self, index: int) -> SimpleString:
+        if index >= self._server.databases_count:
+            raise SimpleError(msgs.INVALID_DB_MSG)
         self._db = self._server.dbs[index]
         self._db_num = index
         return OK

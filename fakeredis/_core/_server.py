@@ -12,7 +12,9 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
+from fakeredis import _msgs as msgs
 from fakeredis._core._database import Database
+from fakeredis._helpers import SimpleError, compile_pattern
 from fakeredis._typing import ServerType, VersionType
 from fakeredis.model import AccessControlList, Hash
 
@@ -115,6 +117,35 @@ class DbDetails:
         return res
 
 
+# The CONFIG parameters fakeredis models, mapped to their defaults. Every one of them changes real behavior:
+# `requirepass` gates AUTH, `aclfile` enables ACL LOAD/SAVE, `notify-keyspace-events` gates keyspace, keyevent and
+# subkey notifications, `databases` bounds SELECT, and the `stream-node-max-*` pair decides how stream entries are
+# packed (and so how much approximate trimming drops).
+CONFIG_PARAM_DEFAULTS: dict[bytes, bytes] = {
+    b"aclfile": b"",
+    b"databases": b"16",
+    b"notify-keyspace-events": b"",
+    b"requirepass": b"",
+    b"stream-node-max-bytes": b"4096",
+    b"stream-node-max-entries": b"100",
+}
+
+# The subset of CONFIG_PARAM_DEFAULTS that CONFIG SET may change at runtime. `databases` is startup-only, like in
+# real Redis: it can be passed to the constructor (the equivalent of a config file) but CONFIG SET rejects it.
+MUTABLE_CONFIG_PARAMS: frozenset[bytes] = frozenset(CONFIG_PARAM_DEFAULTS) - {b"databases"}
+
+# CONFIG parameters whose value must be a non-negative integer.
+_NON_NEGATIVE_INT_CONFIG_PARAMS: frozenset[bytes] = frozenset({b"stream-node-max-bytes", b"stream-node-max-entries"})
+
+# Flags accepted in the `notify-keyspace-events` value: K/E select the keyspace/keyevent channel families, A aliases
+# every event class, the lowercase letters select individual event classes, and S/T/I/V select the subkey channel
+# families (Redis 8.8).
+NOTIFY_KEYSPACE_EVENTS_VALID_FLAGS: bytes = b"KEAg$lshzxetmndSTIV"
+
+# The event classes the `A` flag of `notify-keyspace-events` aliases (everything except key-miss and new-key).
+NOTIFY_KEYSPACE_EVENTS_ALL_ALIAS: bytes = b"g$lshzxet"
+
+
 class FakeServer:
     _servers_map: ClassVar[dict[str, FakeServer]] = {}
 
@@ -127,11 +158,21 @@ class FakeServer:
         """Initialize a new FakeServer instance.
         :param version: The version of the server (e.g. 6, 7.4, "7.4.1", can also be a tuple)
         :param server_type: The type of server (redis, dragonfly, valkey, kividb)
-        :param config: A dictionary of configuration options.
+        :param config: A dictionary of configuration options, the equivalent of a config file: it may set any of
+            CONFIG_PARAM_DEFAULTS (including the startup-only `databases`), and CONFIG SET can later change the
+            MUTABLE_CONFIG_PARAMS subset.
+
+        Configuration is server-wide and live: a CONFIG SET takes effect for every connection, existing ones
+        included, from the next command they run. Nothing is snapshotted per connection, notifications already
+        published are not recalled, and connections keep their subscriptions and their currently selected logical
+        database across a change.
 
         Configuration options:
         - `requirepass`: The password required to authenticate to the server.
         - `aclfile`: The path to the ACL file.
+        - `notify-keyspace-events`: Which keyspace/keyevent/subkey notifications are published (default off).
+        - `databases`: The number of logical databases; bounds SELECT. Startup-only, like in real Redis.
+        - `stream-node-max-entries` / `stream-node-max-bytes`: How stream entries are packed into nodes.
         """
         self.lock = threading.Lock()
         self.dbs: dict[int, Database] = defaultdict(lambda: Database(self.lock))
@@ -152,7 +193,7 @@ class FakeServer:
         if server_type not in ("redis", "dragonfly", "valkey", "kividb"):
             raise ValueError(f"Unsupported server type: {server_type}")
         self.server_type: ServerType = server_type
-        self.config: dict[bytes, bytes] = config or {}
+        self.config: dict[bytes, bytes] = {key.lower(): value for key, value in (config or {}).items()}
         self.acl: AccessControlList = AccessControlList()
         self.clients: dict[str, dict[str, Any]] = {}
         self._next_client_id = 1
@@ -165,6 +206,55 @@ class FakeServer:
         self.scan_cursors: OrderedDict[tuple[Any, int], tuple[list[Any], int]] = OrderedDict()
 
     SCAN_CURSORS_LIMIT: ClassVar[int] = 1024
+
+    def config_get(self, patterns: tuple[bytes, ...]) -> dict[bytes, bytes]:
+        """The CONFIG GET reply: `{name: value}` for each supported parameter matching any glob pattern."""
+        return {
+            name: self.config.get(name, default)
+            for name, default in CONFIG_PARAM_DEFAULTS.items()
+            if any(compile_pattern(pattern).match(name) for pattern in patterns)
+        }
+
+    def config_set(self, args: tuple[bytes, ...]) -> None:
+        """Validate and apply the name/value pairs of a CONFIG SET.
+
+        Like real Redis, the whole batch is validated before anything is applied: unknown or startup-only
+        parameters are rejected, and each value is checked against its parameter's rules.
+        """
+        pairs: list[tuple[bytes, bytes]] = []
+        for i in range(0, len(args), 2):
+            name = args[i].lower()
+            value = args[i + 1]
+            if name not in MUTABLE_CONFIG_PARAMS:
+                raise SimpleError(msgs.UNSUPPORTED_CONFIG_PARAM_MSG.format(args[i].decode(errors="replace")))
+            if name == b"notify-keyspace-events" and not all(
+                flag in NOTIFY_KEYSPACE_EVENTS_VALID_FLAGS for flag in value
+            ):
+                raise SimpleError(msgs.INVALID_NOTIFY_KEYSPACE_EVENTS_MSG)
+            if name in _NON_NEGATIVE_INT_CONFIG_PARAMS and not (value.isdigit() and int(value) >= 0):
+                raise SimpleError(
+                    msgs.INVALID_CONFIG_ARGUMENT_MSG.format(
+                        value.decode(errors="replace"), name.decode(errors="replace")
+                    )
+                )
+            pairs.append((name, value))
+        self.config.update(pairs)
+
+    @property
+    def databases_count(self) -> int:
+        """The number of logical databases (the startup-only `databases` config), at least 1."""
+        try:
+            return max(1, int(self.config.get(b"databases", CONFIG_PARAM_DEFAULTS[b"databases"])))
+        except ValueError:
+            return int(CONFIG_PARAM_DEFAULTS[b"databases"])
+
+    def notify_keyspace_events_flags(self) -> frozenset[bytes]:
+        """The `notify-keyspace-events` config as a set of single-byte flags, with the `A` alias expanded."""
+        flags = {bytes([flag]) for flag in self.config.get(b"notify-keyspace-events", b"")}
+        if b"A" in flags:
+            flags.discard(b"A")
+            flags.update(bytes([flag]) for flag in NOTIFY_KEYSPACE_EVENTS_ALL_ALIAS)
+        return frozenset(flags)
 
     def info_server_fields(self) -> dict[str, Any]:
         """

@@ -17,6 +17,88 @@ LOGGER = logging.getLogger("fakeredis")
 # Commands whose keyspace event is not named after the command.
 KEYSPACE_EVENT_NAMES = {b"himport set": b"hset"}
 
+# The `notify-keyspace-events` class of each keyspace event fakeredis emits, keyed by event name. Events not listed
+# here are generic (`g`), except module commands (their names contain a dot), which are class `d`.
+EVENT_CLASSES: dict[bytes, bytes] = {
+    # String commands.
+    b"append": b"$",
+    b"decr": b"$",
+    b"decrby": b"$",
+    b"getdel": b"$",
+    b"getex": b"$",
+    b"getset": b"$",
+    b"incr": b"$",
+    b"incrby": b"$",
+    b"incrbyfloat": b"$",
+    b"mset": b"$",
+    b"msetnx": b"$",
+    b"psetex": b"$",
+    b"set": b"$",
+    b"setex": b"$",
+    b"setnx": b"$",
+    b"setrange": b"$",
+    # List commands.
+    b"blmove": b"l",
+    b"blmpop": b"l",
+    b"blpop": b"l",
+    b"brpop": b"l",
+    b"brpoplpush": b"l",
+    b"linsert": b"l",
+    b"lmove": b"l",
+    b"lmpop": b"l",
+    b"lpop": b"l",
+    b"lpush": b"l",
+    b"lpushx": b"l",
+    b"lrem": b"l",
+    b"lset": b"l",
+    b"ltrim": b"l",
+    b"rpop": b"l",
+    b"rpoplpush": b"l",
+    b"rpush": b"l",
+    b"rpushx": b"l",
+    # Set commands.
+    b"sadd": b"s",
+    b"sdiffstore": b"s",
+    b"sinterstore": b"s",
+    b"smove": b"s",
+    b"spop": b"s",
+    b"srem": b"s",
+    b"sunionstore": b"s",
+    # Hash commands.
+    b"hdel": b"h",
+    b"hincrby": b"h",
+    b"hincrbyfloat": b"h",
+    b"hmset": b"h",
+    b"hset": b"h",
+    b"hsetnx": b"h",
+    # Sorted set commands.
+    b"bzmpop": b"z",
+    b"bzpopmax": b"z",
+    b"bzpopmin": b"z",
+    b"zadd": b"z",
+    b"zdiffstore": b"z",
+    b"zincrby": b"z",
+    b"zinterstore": b"z",
+    b"zmpop": b"z",
+    b"zpopmax": b"z",
+    b"zpopmin": b"z",
+    b"zrangestore": b"z",
+    b"zrem": b"z",
+    b"zremrangebylex": b"z",
+    b"zremrangebyrank": b"z",
+    b"zremrangebyscore": b"z",
+    b"zunionstore": b"z",
+    # Stream commands.
+    b"xadd": b"t",
+    b"xdel": b"t",
+    b"xgroup": b"t",
+    b"xsetid": b"t",
+    b"xtrim": b"t",
+    # Expiration and eviction events.
+    b"expired": b"x",
+    b"evicted": b"e",
+}
+
 
 class NotificationsMixin(CommandsMixinBase):
     _db_num: int
@@ -38,15 +120,22 @@ class NotificationsMixin(CommandsMixinBase):
                     sock.put_response(pmsg)
 
     def _keyspace_notifications(self, command_items: list[CommandItem], event: bytes) -> None:
-        """Send keyspace notifications"""
+        """Send keyspace notifications, following the `notify-keyspace-events` config: the `K`/`E` flags select the
+        keyspace/keyevent channel families and the class flags select which events fire at all."""
         # This runs after every command, so leave before building anything when nobody can be listening or nothing was
         # written.
         if not self._server.subscribers and not self._server.psubscribers:
+            return
+        flags = self._server.notify_keyspace_events_flags()
+        if b"K" not in flags and b"E" not in flags:
             return
         command_items = [command_item for command_item in command_items if command_item.is_modified]
         if not command_items:
             return
         event = KEYSPACE_EVENT_NAMES.get(event, event)
+        event_class = EVENT_CLASSES.get(event, b"d" if b"." in event else b"g")
+        if event_class not in flags:
+            return
         pattern_regex: dict[bytes, re.Pattern[bytes]] = {
             pattern: compile_pattern(pattern) for pattern in self._server.psubscribers
         }
@@ -54,9 +143,12 @@ class NotificationsMixin(CommandsMixinBase):
         keyevent_channel: bytes = f"__keyevent@{self._db_num}__:".encode() + event
         for command_item in command_items:
             try:
-                keyspace_channel = keyspace_channel_prefix + command_item.key
-
-                for channel, message in [(keyspace_channel, event), (keyevent_channel, command_item.key)]:
+                channels = []
+                if b"K" in flags:
+                    channels.append((keyspace_channel_prefix + command_item.key, event))
+                if b"E" in flags:
+                    channels.append((keyevent_channel, command_item.key))
+                for channel, message in channels:
                     self._publish_to_channel(channel, message, pattern_regex)
             except Exception as e:
                 LOGGER.error(

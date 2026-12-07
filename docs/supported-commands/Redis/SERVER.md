@@ -60,6 +60,10 @@ Returns a count of commands.
 
 Returns information about one, multiple or all commands.
 
+## [CONFIG GET](https://redis.io/commands/config-get/)
+
+Returns the effective values of configuration parameters.
+
 ## [CONFIG SET](https://redis.io/commands/config-set/)
 
 Sets configuration parameters in-flight.
@@ -163,10 +167,6 @@ Returns a list of command names.
 #### [CONFIG](https://redis.io/commands/config/) <small>(not implemented)</small>
 
 A container for server configuration commands.
-
-#### [CONFIG GET](https://redis.io/commands/config-get/) <small>(not implemented)</small>
-
-Returns the effective values of configuration parameters.
 
 #### [CONFIG RESETSTAT](https://redis.io/commands/config-resetstat/) <small>(not implemented)</small>
 
@@ -343,5 +343,4 @@ An internal command used in replication.
 #### [TRIMSLOTS](https://redis.io/commands/trimslots/) <small>(not implemented)</small>
 
 Trim the keys that belong to specified slots.
-
 

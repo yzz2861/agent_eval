@@ -71,12 +71,21 @@ class AclCommandsMixin(CommandsMixinBase):
             elif prefix == ord("&"):
                 user_acl.add_channel_pattern(arg[1:])
 
+    @command(name="CONFIG GET", fixed=(bytes,), repeat=(bytes,))
+    def config_get(self, *patterns: bytes) -> dict[bytes, bytes]:
+        # Multiple patterns in one call were added in Redis 7.0.
+        if len(patterns) > 1 and self.version < (7,):
+            raise SimpleError(msgs.UNKNOWN_SUBCOMMAND_MSG.format("GET"))
+        return self._server.config_get(patterns)
+
     @command(name="CONFIG SET", fixed=(bytes, bytes), repeat=(bytes, bytes))
     def config_set(self, *args: bytes) -> SimpleString:
         if len(args) % 2 != 0:
             raise SimpleError(msgs.WRONG_ARGS_MSG6.format("CONFIG SET"))
-        for i in range(0, len(args), 2):
-            self._server_config[args[i]] = args[i + 1]
+        # Multiple parameter/value pairs in one call were added in Redis 7.0.
+        if len(args) > 2 and self.version < (7,):
+            raise SimpleError(msgs.UNKNOWN_SUBCOMMAND_MSG.format("SET"))
+        self._server.config_set(args)
         return OK
 
     @command(name="AUTH", fixed=(), repeat=(bytes,))
