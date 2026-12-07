@@ -129,6 +129,9 @@ Test Client
 .. autoclass:: FlaskClient
    :members:
 
+.. autoclass:: FlaskStreamResponse
+   :members:
+
 
 Test CLI Runner
 ---------------

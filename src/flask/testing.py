@@ -5,14 +5,17 @@ import typing as t
 from contextlib import contextmanager
 from contextlib import ExitStack
 from copy import copy
+from itertools import chain
 from types import TracebackType
 from urllib.parse import urlsplit
 
 import werkzeug.test
 from click.testing import CliRunner
 from click.testing import Result
+from werkzeug.datastructures import Headers
 from werkzeug.test import Client
 from werkzeug.wrappers import Request as BaseRequest
+from werkzeug.wsgi import ClosingIterator
 
 from .cli import ScriptInfo
 from .sessions import SessionMixin
@@ -104,6 +107,52 @@ def _get_werkzeug_version() -> str:
         _werkzeug_version = importlib.metadata.version("werkzeug")
 
     return _werkzeug_version
+
+
+class FlaskStreamResponse(werkzeug.test.TestResponse):
+    """A werkzeug.test.TestResponse returned by FlaskClient.stream.
+
+    It represents a real WSGI request whose body iterator is advanced
+    explicitly rather than being buffered. Call next(response) to advance
+    the underlying WSGI iterator by one encoded chunk, and call close
+    (or use the response as a context manager) to end the transaction
+    early, simulating a client disconnect. Closing or fully exhausting
+    the response closes the WSGI iterator and runs the request and app
+    context teardown callbacks once.
+
+    The usual TestResponse attributes and methods such as status_code,
+    headers and iter_encoded remain available.
+
+    .. versionadded:: 3.2
+    """
+
+    # Tell pytest this is not a test class.
+    __test__ = False
+
+    def __init__(self, *args: t.Any, **kwargs: t.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._stream_step_iterator: t.Iterator[bytes] | None = None
+
+    def __iter__(self) -> t.Iterator[bytes]:
+        return self.iter_encoded()
+
+    def __next__(self) -> bytes:
+        iterator = self._stream_step_iterator
+
+        if iterator is None:
+            iterator = iter(self.iter_encoded())
+            self._stream_step_iterator = iterator
+
+        return next(iterator)
+
+    def close(self) -> None:
+        step_iterator = self._stream_step_iterator
+        self._stream_step_iterator = None
+
+        if step_iterator is not None and hasattr(step_iterator, "close"):
+            step_iterator.close()
+
+        super().close()
 
 
 class FlaskClient(Client):
@@ -208,24 +257,7 @@ class FlaskClient(Client):
         follow_redirects: bool = False,
         **kwargs: t.Any,
     ) -> TestResponse:
-        if args and isinstance(
-            args[0], (werkzeug.test.EnvironBuilder, dict, BaseRequest)
-        ):
-            if isinstance(args[0], werkzeug.test.EnvironBuilder):
-                builder = copy(args[0])
-                builder.environ_base = self._copy_environ(builder.environ_base or {})  # type: ignore[arg-type]
-                request = builder.get_request()
-            elif isinstance(args[0], dict):
-                request = EnvironBuilder.from_environ(
-                    args[0], app=self.application, environ_base=self._copy_environ({})
-                ).get_request()
-            else:
-                # isinstance(args[0], BaseRequest)
-                request = copy(args[0])
-                request.environ = self._copy_environ(request.environ)
-        else:
-            # request is None
-            request = self._request_from_builder_args(args, kwargs)
+        request = self._build_request(args, kwargs)
 
         # Pop any previously preserved contexts. This prevents contexts
         # from being preserved across redirects or multiple requests
@@ -244,6 +276,115 @@ class FlaskClient(Client):
             self._context_stack.enter_context(cm)
 
         self._new_contexts.clear()
+        return response
+
+    def _build_request(
+        self, args: tuple[t.Any, ...], kwargs: dict[str, t.Any]
+    ) -> BaseRequest:
+        """Build a request from the arguments accepted by open(), applying
+        the client's default environment and context preservation hook.
+        """
+        if args and isinstance(
+            args[0], (werkzeug.test.EnvironBuilder, dict, BaseRequest)
+        ):
+            if isinstance(args[0], werkzeug.test.EnvironBuilder):
+                builder = copy(args[0])
+                builder.environ_base = self._copy_environ(builder.environ_base or {})  # type: ignore[arg-type]
+                return builder.get_request()
+
+            if isinstance(args[0], dict):
+                return EnvironBuilder.from_environ(
+                    args[0],
+                    app=self.application,
+                    environ_base=self._copy_environ({}),
+                ).get_request()
+
+            # isinstance(args[0], BaseRequest)
+            request = copy(args[0])
+            request.environ = self._copy_environ(request.environ)
+            return request
+
+        return self._request_from_builder_args(args, kwargs)
+
+    def stream(self, *args: t.Any, **kwargs: t.Any) -> FlaskStreamResponse:
+        """Make a request and return a handle for driving a streaming
+        response one event at a time.
+
+        The arguments are the same as for open() (a path or builder
+        arguments). The response body is not read ahead: the returned
+        FlaskStreamResponse has the final status and headers as soon as
+        the request has been dispatched. Call next(response) to advance
+        the underlying WSGI iterator by one chunk. Call
+        FlaskStreamResponse.close() (or use the response as a context
+        manager) to end the transaction early, which closes the WSGI
+        iterator and simulates the client disconnecting.
+
+        The request and app context remain active while the stream is
+        advanced and are popped, running the teardown callbacks, when the
+        body is exhausted or the response is closed. This is the same
+        context preservation semantics as using the client as a context
+        manager, scoped to this response instead of the whole client block.
+
+        Unlike open(), redirects are not followed and the response is not
+        buffered.
+
+        .. versionadded:: 3.2
+        """
+        from .app import MANUAL_STREAM_ENV
+
+        # Drop contexts preserved by earlier requests on this client.
+        self._context_stack.close()
+
+        request = self._build_request(args, kwargs)
+        environ = request.environ
+        self._add_cookies_to_wsgi(environ)
+        environ = dict(environ)
+        environ[MANUAL_STREAM_ENV] = True
+
+        buffered: list[bytes] = []
+        status: str | None = None
+        headers: Headers | None = None
+
+        def start_response(
+            status_value: str,
+            headers_value: list[tuple[str, str]],
+            exc_info: tuple[t.Any, t.Any, t.Any] | None = None,
+        ) -> t.Callable[[bytes], None]:
+            nonlocal status, headers
+
+            if exc_info is not None:
+                try:
+                    raise exc_info[1].with_traceback(exc_info[2])
+                finally:
+                    exc_info = None
+
+            status = status_value
+            headers = Headers(headers_value)
+            return buffered.append
+
+        app_iter = self.application(environ, start_response)
+
+        if headers is not None:
+            url = urlsplit(request.url)
+            self._update_cookies_from_response(
+                url.hostname or "localhost",
+                url.path,
+                headers.getlist("Set-Cookie"),
+            )
+
+        if buffered:
+            app_iter = chain(buffered, app_iter)
+
+        if not hasattr(app_iter, "close"):
+            app_iter = ClosingIterator(app_iter)
+
+        response = FlaskStreamResponse(
+            app_iter,
+            status or "200 OK",
+            headers or Headers(),
+            request=request,
+        )
+        response.json_module = self.application.json  # type: ignore[assignment]
         return response
 
     def __enter__(self) -> FlaskClient:

@@ -240,6 +240,61 @@ session once the block ends.
         assert response.json["username"] == "flask"
 
 
+Streaming Responses
+-------------------
+
+A streaming view returns a generator or other iterable as the response
+body. The regular client methods read the whole response, or use
+``iter_encoded`` to consume chunks; the request context is finalized when
+the WSGI call returns, so a generator that needs the request context
+should use :func:`~flask.stream_with_context`.
+
+To advance a real WSGI request one event at a time, use
+:meth:`~flask.testing.FlaskClient.stream`. It returns a
+:class:`~flask.testing.FlaskStreamResponse` without reading the body
+ahead, so the status and headers are available immediately. Call
+``next(response)`` to pull the next encoded chunk from the WSGI
+iterator, and call ``response.close`` (or use the response as a
+context manager) to finish early, which closes the iterator and
+simulates the client disconnecting. The request and app context stay
+active across the steps and the teardown callbacks run once when the
+body is exhausted or the response is closed. This is the same context
+preservation semantics as using the client as a context manager,
+scoped to the response instead of the whole client block.
+
+.. code-block:: python
+
+    def test_stream_work_order(client, tmp_path):
+        events = []
+
+        @client.application.route("/work")
+        def work():
+            record = tmp_path / "work.txt"
+
+            def generate():
+                try:
+                    yield b"first segment\n"
+                    # The work order is registered after the first segment.
+                    record.write_text("work order\n")
+                    events.append("registered")
+                    yield b"second segment\n"
+                finally:
+                    events.append("cleanup")
+
+            return client.application.response_class(generate())
+
+        with client.stream("/work") as response:
+            assert response.status_code == 200
+            assert next(response) == b"first segment\n"
+            assert events == []
+            assert next(response) == b"second segment\n"
+            assert events == ["registered"]
+
+        # Exiting the context closed the iterator; the generator finally
+        # block ran and the context teardowns completed.
+        assert events == ["registered", "cleanup"]
+
+
 .. _testing-cli:
 
 Running Commands with the CLI Runner

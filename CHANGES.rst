@@ -30,6 +30,14 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add FlaskClient.stream and FlaskStreamResponse to the test client for
+    driving a real WSGI streaming request event by event. Status and
+    headers are available before the body is read; calling ``next`` on the
+    response advances the WSGI iterator by one chunk, and closing the
+    response (or using it as a context manager) closes the iterator and
+    runs the request and app context teardown callbacks once when the
+    stream ends or the client disconnects. The context stays active across
+    the steps, matching the test client preserved app context semantics.
 
 
 Version 3.1.3

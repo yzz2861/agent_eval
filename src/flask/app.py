@@ -105,6 +105,75 @@ def add_ctx(f: F) -> F:
     return update_wrapper(wrapper, f)  # type: ignore[return-value]
 
 
+#: WSGI environ key set by the event-driven test client
+#: (FlaskClient.stream in flask.testing). When present, the request
+#: context stays active while the response iterator is advanced and is
+#: popped, running teardown callbacks, only when the iterator is
+#: exhausted or closed. This matches a response driven by a WSGI server.
+MANUAL_STREAM_ENV = "flask.test.manual_stream"
+
+
+class _ManualStreamIterator:
+    """Wrap a WSGI response iterator and defer context teardown until the
+    body is fully consumed or the iterator is closed.
+
+    The test client uses this so stepping through a streaming response with
+    next and ending it early with close, a simulated client disconnect,
+    produces the same context lifecycle as a real request.
+    """
+
+    def __init__(
+        self,
+        iterable: cabc.Iterable[bytes],
+        ctx: AppContext,
+        app: Flask,
+        error: BaseException | None = None,
+    ) -> None:
+        self._iterator = iter(iterable)
+        self._close = getattr(iterable, "close", None)
+        self._ctx = ctx
+        self._app = app
+        self._error = error
+        self._iteration_error: BaseException | None = None
+        self._cleaned = False
+
+    def __iter__(self) -> _ManualStreamIterator:
+        return self
+
+    def __next__(self) -> bytes:
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            self._cleanup(None)
+            raise
+        except BaseException as e:  # re-raised to the caller
+            self._iteration_error = e
+            raise
+
+    def close(self) -> None:
+        try:
+            if self._close is not None:
+                self._close()
+        finally:
+            self._cleanup(self._iteration_error)
+
+    def _cleanup(self, exc: BaseException | None) -> None:
+        if self._cleaned:
+            return
+
+        self._cleaned = True
+        error = exc if exc is not None else self._error
+
+        if (
+            error is not None
+            and self._app.should_ignore_error is not None
+            and self._app.should_ignore_error(error)
+        ):
+            error = None
+
+        self._ctx.pop(error)
+
+
 class Flask(App):
     """The flask object implements a WSGI application and acts as the central
     object.  It is passed the name of the module or package of the
@@ -1651,6 +1720,10 @@ class Flask(App):
             start the response.
         """
         ctx = self.request_context(environ)
+
+        if MANUAL_STREAM_ENV in environ:
+            return self._wsgi_app_manual_stream(ctx, environ, start_response)
+
         error: BaseException | None = None
         try:
             try:
@@ -1675,6 +1748,52 @@ class Flask(App):
                 error = None
 
             ctx.pop(error)
+
+    def _wsgi_app_manual_stream(
+        self,
+        ctx: AppContext,
+        environ: WSGIEnvironment,
+        start_response: StartResponse,
+    ) -> cabc.Iterable[bytes]:
+        """Run a request for the event-driven test client.
+
+        This mirrors wsgi_app but leaves the context pushed when the response
+        iterator is returned. The returned _ManualStreamIterator pops the
+        context once the body is exhausted or closed. If dispatch or
+        response creation raises before an iterator is returned, the context
+        is popped immediately with the active exception.
+        """
+        error: BaseException | None = None
+
+        try:
+            try:
+                ctx.push()
+                response = self.full_dispatch_request(ctx)
+            except Exception as e:
+                error = e
+                response = self.handle_exception(ctx, e)
+            except:
+                error = sys.exc_info()[1]
+                raise
+
+            app_iter = response(environ, start_response)
+        except BaseException:
+            self._pop_manual_stream_context(ctx, sys.exc_info()[1] or error)
+            raise
+
+        return _ManualStreamIterator(app_iter, ctx, self, error)
+
+    def _pop_manual_stream_context(
+        self, ctx: AppContext, error: BaseException | None
+    ) -> None:
+        if (
+            error is not None
+            and self.should_ignore_error is not None
+            and self.should_ignore_error(error)
+        ):
+            error = None
+
+        ctx.pop(error)
 
     def __call__(
         self, environ: WSGIEnvironment, start_response: StartResponse
