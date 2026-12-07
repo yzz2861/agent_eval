@@ -163,7 +163,7 @@ aiosmtpd.smtp
    require_starttls=False, timeout=300, auth_required=False, \
    auth_require_tls=True, auth_exclude_mechanism=None, auth_callback=None, \
    authenticator=None, command_call_limit=None, \
-   proxy_protocol_timeout=None, \
+   proxy_protocol_timeout=None, enable_SUBID=False, \
    loop=None)
 
    |
@@ -189,6 +189,17 @@ aiosmtpd.smtp
 
       When ``True``, causes the ESMTP ``SMTPUTF8`` option to be returned to the client,
       and allows for UTF-8 content to be accepted, as defined in :rfc:`6531`.
+
+   .. py:attribute:: enable_SUBID
+      :type: bool
+      :value: False
+      :noindex:
+
+      When ``True``, advertise the ``SUBID`` mail parameter and accept a client
+      submission identifier in ``MAIL FROM``.  Successful submissions are keyed by the
+      identifier and the envelope sender, accepted recipient set, and SHA-256 digest of
+      the raw ``DATA`` payload.  An exact retry returns the original accepted response
+      without invoking the handler again; a conflicting retry is rejected.
 
    .. py:attribute:: decode_data
       :type: bool
@@ -427,6 +438,10 @@ aiosmtpd.smtp
    .. attribute:: enable_SMTPUTF8
 
       The value of the *enable_SMTPUTF8* argument passed into the constructor.
+
+   .. attribute:: enable_SUBID
+
+      The value of the *enable_SUBID* argument passed into the constructor.
 
    .. attribute:: hostname
 

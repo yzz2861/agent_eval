@@ -6,6 +6,8 @@ import asyncio.sslproto as sslproto
 import binascii
 import collections
 import enum
+import functools
+import hashlib
 import inspect
 import logging
 import re
@@ -20,6 +22,7 @@ from typing import (
     Awaitable,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     MutableMapping,
@@ -55,6 +58,33 @@ class _DataState(enum.Enum):
     NOMINAL = enum.auto()
     TOO_LONG = enum.auto()
     TOO_MUCH = enum.auto()
+
+
+class _SubmissionState:
+    def __init__(
+        self,
+        mail_from: str,
+        rcpt_tos: FrozenSet[str],
+        data_digest: str,
+        task: Optional[asyncio.Task[Any]],
+        pending_task: bool = False,
+        status: Optional[Union[str, bytes]] = None,
+    ):
+        self.mail_from = mail_from
+        self.rcpt_tos = rcpt_tos
+        self.data_digest = data_digest
+        self.task = task
+        self.pending_task = pending_task
+        self.status = status
+
+    def matches(
+        self, mail_from: Optional[str], rcpt_tos: FrozenSet[str], data_digest: str
+    ) -> bool:
+        return (
+            self.mail_from == mail_from
+            and self.rcpt_tos == rcpt_tos
+            and self.data_digest == data_digest
+        )
 
 
 AuthCallbackType = Callable[[str, bytes, bytes], bool]
@@ -199,6 +229,7 @@ class Envelope:
     def __init__(self) -> None:
         self.mail_from: Optional[str] = None
         self.mail_options: List[str] = []
+        self.submission_id: Optional[str] = None
         self.smtp_utf8 = False
         self.content: Union[None, bytes, str] = None
         self.original_content: Optional[bytes] = None
@@ -338,6 +369,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             command_call_limit: Union[int, Dict[str, int], None] = None,
             authenticator: Optional[AuthenticatorType] = None,
             proxy_protocol_timeout: Optional[Union[int, float]] = None,
+            enable_SUBID: bool = False,
             loop: Optional[asyncio.AbstractEventLoop] = None
     ):
         self.__ident__ = ident or __ident__
@@ -350,6 +382,7 @@ class SMTP(asyncio.StreamReaderProtocol):
         assert data_size_limit is None or isinstance(data_size_limit, int)
         self.data_size_limit = data_size_limit
         self.enable_SMTPUTF8 = enable_SMTPUTF8
+        self.enable_SUBID = enable_SUBID
         self._decode_data = decode_data
         self.command_size_limits.clear()
         if hostname:
@@ -374,6 +407,9 @@ class SMTP(asyncio.StreamReaderProtocol):
         self._original_transport: Optional[asyncio.BaseTransport] = None
         self.session: Optional[Session] = None
         self.envelope: Optional[Envelope] = None
+        self._submissions: Dict[str, _SubmissionState] = {}
+        self._submission_locks: Dict[str, asyncio.Lock] = {}
+        self._submission_tasks: set[asyncio.Task[Any]] = set()
         self.transport: Optional[asyncio.BaseTransport] = None
         self._handler_coroutine: Optional[asyncio.Task[None]] = None
         if not auth_require_tls and auth_required:
@@ -860,6 +896,8 @@ class SMTP(asyncio.StreamReaderProtocol):
         if self.enable_SMTPUTF8:
             response.append('250-SMTPUTF8')
             self.command_size_limits['MAIL'] += 10
+        if self.enable_SUBID:
+            response.append('250-SUBID')
         if self.tls_context and not self._tls_protocol:
             response.append('250-STARTTLS')
         if not self._auth_require_tls or self._tls_protocol:
@@ -1305,6 +1343,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             await self.push('503 Error: nested MAIL command')
             return
         assert addrparams is not None
+        raw_mail_options = addrparams.split()
         mail_options = addrparams.upper().split()
         params = self._getparams(mail_options)
         if params is None:
@@ -1334,10 +1373,26 @@ class SMTP(asyncio.StreamReaderProtocol):
                     '552 Error: message size exceeds fixed maximum message '
                     'size')
                 return
+        submission_id = None
+        for option in raw_mail_options:
+            keyword, equals, value = option.partition('=')
+            if keyword.upper() == 'SUBID':
+                submission_id = value if equals else True
+                break
+        params.pop('SUBID', None)
+        if submission_id is not None:
+            if not self.enable_SUBID:
+                await self.push(
+                    '555 MAIL FROM parameters not recognized or not implemented')
+                return
+            if not isinstance(submission_id, str) or not submission_id:
+                await self.push(syntaxerr)
+                return
         if len(params) > 0:
             await self.push(
                 '555 MAIL FROM parameters not recognized or not implemented')
             return
+        self.envelope.submission_id = submission_id
         status = await self._call_handler_hook('MAIL', address, mail_options)
         if status is MISSING:
             self.envelope.mail_from = address
@@ -1411,6 +1466,120 @@ class SMTP(asyncio.StreamReaderProtocol):
             await self.rset_hook()
         status = await self._call_handler_hook('RSET')
         await self.push('250 OK' if status is MISSING else status)
+
+    def _get_submission_lock(self, submission_id: str) -> asyncio.Lock:
+        lock = self._submission_locks.get(submission_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._submission_locks[submission_id] = lock
+        return lock
+
+    async def _call_data_hook(
+        self,
+        session: Session,
+        envelope: Envelope,
+    ) -> Any:
+        if "DATA" in self._handle_hooks:
+            hook = self._handle_hooks["DATA"]
+            return await hook(self, session, envelope)
+
+        status: Any = MISSING
+        if hasattr(self.event_handler, 'process_message'):
+            warn('Use handler.handle_DATA() instead of .process_message()',
+                 DeprecationWarning)
+            args = (session.peer, envelope.mail_from,
+                    envelope.rcpt_tos, envelope.content)
+            if inspect.iscoroutinefunction(
+                    self.event_handler.process_message):
+                status = await self.event_handler.process_message(*args)
+            else:
+                status = self.event_handler.process_message(*args)
+            if status is None:
+                status = MISSING
+        return status
+
+    def _submission_task_done(
+        self, submission_id: str, state: _SubmissionState, task: asyncio.Task[Any]
+    ) -> None:
+        try:
+            status = task.result()
+        except asyncio.CancelledError:
+            current = self._submissions.get(submission_id)
+            if current is state:
+                self._submissions.pop(submission_id, None)
+            self._submission_tasks.discard(task)
+            return
+        except Exception:
+            current = self._submissions.get(submission_id)
+            if current is state:
+                self._submissions.pop(submission_id, None)
+            self._submission_tasks.discard(task)
+            return
+        if status is MISSING:
+            status = '250 OK'
+        if isinstance(status, (str, bytes)) and status[:3] in ('250', b'250'):
+            state.status = status
+        elif self._submissions.get(submission_id) is state:
+            self._submissions.pop(submission_id, None)
+        self._submission_tasks.discard(task)
+
+    async def _handle_submission_data(
+        self,
+        session: Session,
+        envelope: Envelope,
+        original_content: bytes,
+    ) -> Union[str, bytes]:
+        submission_id = envelope.submission_id
+        if submission_id is None:
+            status = await self._call_data_hook(session, envelope)
+            return '250 OK' if status is MISSING else status
+
+        assert envelope.mail_from is not None
+        mail_from = envelope.mail_from
+        rcpt_tos = frozenset(envelope.rcpt_tos)
+        data_digest = hashlib.sha256(original_content).hexdigest()
+        lock = self._get_submission_lock(submission_id)
+        async with lock:
+            previous = self._submissions.get(submission_id)
+            if previous is not None:
+                if previous.task is not None and not previous.task.done():
+                    await asyncio.shield(previous.task)
+                    previous = self._submissions.get(submission_id)
+                elif previous.pending_task:
+                    return '451 4.3.0 Previous submission is still being accepted'
+                if previous is None:
+                    return '451 4.3.0 Previous submission was not accepted'
+                if previous.status is not None:
+                    if previous.matches(mail_from, rcpt_tos, data_digest):
+                        return previous.status
+                    return (
+                        '550 5.6.0 Submission ID does not match '
+                        'the original message'
+                    )
+
+            state = _SubmissionState(
+                mail_from=mail_from,
+                rcpt_tos=rcpt_tos,
+                data_digest=data_digest,
+                task=None,
+                pending_task=True,
+            )
+            self._submissions[submission_id] = state
+            task = self.loop.create_task(
+                self._call_data_hook(session, envelope)
+            )
+            self._submission_tasks.add(task)
+            state.task = task
+            state.pending_task = False
+            task.add_done_callback(
+                functools.partial(
+                    self._submission_task_done, submission_id, state
+                )
+            )
+            status = await asyncio.shield(task)
+            if status is MISSING:
+                status = '250 OK'
+            return status
 
     @syntax('DATA')
     async def smtp_DATA(self, arg: str) -> None:
@@ -1521,30 +1690,14 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.envelope.content = content
         self.envelope.original_content = original_content
 
-        # Call the new API first if it's implemented.
-        if "DATA" in self._handle_hooks:
-            status = await self._call_handler_hook('DATA')
-        else:
-            # Backward compatibility.
-            status = MISSING
-            if hasattr(self.event_handler, 'process_message'):
-                warn('Use handler.handle_DATA() instead of .process_message()',
-                     DeprecationWarning)
-                assert self.session is not None
-                args = (self.session.peer, self.envelope.mail_from,
-                        self.envelope.rcpt_tos, self.envelope.content)
-                if inspect.iscoroutinefunction(
-                        self.event_handler.process_message):
-                    status = await self.event_handler.process_message(*args)
-                else:
-                    status = self.event_handler.process_message(*args)
-                # The deprecated API can return None which means, return the
-                # default status.  Don't worry about coverage for this case as
-                # it's a deprecated API that will go away after 1.0.
-                if status is None:                  # pragma: nocover
-                    status = MISSING
+        assert self.session is not None
+        session = self.session
+        envelope = self.envelope
+        status = await self._handle_submission_data(
+            session, envelope, original_content
+        )
         self._set_post_data_state()
-        await self.push('250 OK' if status is MISSING else status)
+        await self.push(status)
 
     # Commands that have not been implemented.
     async def smtp_EXPN(self, arg: str):

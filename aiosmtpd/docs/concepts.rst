@@ -134,6 +134,13 @@ completed, or in certain error conditions as mandated by :rfc:`5321`.
       options provided by the client, such as those passed in by
       :meth:`smtplib.SMTP.sendmail`
 
+   .. attribute:: submission_id
+      :type: Optional[str]
+
+      When the ``SUBID`` extension is enabled, this contains the value of the
+      ``SUBID`` mail parameter from the ``MAIL FROM`` command.  It is None when the
+      client does not provide a submission identifier.
+
    .. attribute:: content
       :type: AnyStr
 
