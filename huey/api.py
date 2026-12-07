@@ -18,6 +18,7 @@ from huey.constants import EmptyData
 from huey.consumer import Consumer
 from huey.exceptions import CancelExecution
 from huey.exceptions import ConfigurationError
+from huey.exceptions import HookVersionMismatch
 from huey.exceptions import RateLimitExceeded
 from huey.exceptions import RETRYING_EXCEPTIONS
 from huey.exceptions import ResultTimeout
@@ -40,6 +41,7 @@ from huey.storage import SqliteStorage
 from huey.utils import ChordConfig
 from huey.utils import Error
 from huey.utils import SKIPPED
+from huey.utils import TaskHook
 from huey.utils import noop_context
 from huey.utils import normalize_expire_time
 from huey.utils import normalize_time
@@ -450,7 +452,7 @@ class Huey(object):
             self._tasks_in_flight.add(task)
             try:
                 with self._timeout_context(task):
-                    task_value = task.execute()
+                    task_value = self._execute_task_and_hooks(task)
             finally:
                 # notify_interrupted_tasks() may have already popped it.
                 self._tasks_in_flight.discard(task)
@@ -510,6 +512,7 @@ class Huey(object):
 
         store = self.results and not isinstance(task, PeriodicTask)
         if exception is None:
+            self._clear_hook_state(task)
             if store and (task_value is not None or self.store_none):
                 self.put_result(task.id, task_value)
             self._run_post_execute(task, task_value, exception)
@@ -536,12 +539,62 @@ class Huey(object):
                 handler.extend_data(exception)
                 self.enqueue(handler)
             if final:
+                self._clear_hook_state(task)
                 self._abort_chord_member(task, error)
             else:
                 self._emit(S.SIGNAL_RETRYING, task)
                 self._requeue_task(task, self._get_timestamp(), retry_eta)
 
         return task_value
+
+    def _hook_state_key(self, task):
+        return 'hook:%s' % task.id
+
+    def _execute_task_and_hooks(self, task):
+        hooks = task.post_hooks
+        if not hooks:
+            return task.execute()
+
+        start = 0
+        if task.resume_hooks:
+            state = self.get(self._hook_state_key(task), peek=True)
+            if state is not None:
+                task_value, start, last_error, version = state
+                current = task.hook_version()
+                if version != current:
+                    raise HookVersionMismatch(
+                        'Task %s hook list changed since the checkpoint was'
+                        ' saved (version mismatch): saved=%r, current=%r.'
+                        % (task.id, version, current))
+                logger.info('Resuming %s at hook %d/%d after error: %s',
+                            task, start, len(hooks), last_error)
+                self._run_task_hooks(task, task_value, start)
+                return task_value
+
+        task_value = task.execute()
+        self._run_task_hooks(task, task_value, 0)
+        return task_value
+
+    def _run_task_hooks(self, task, task_value, start):
+        hooks = task.post_hooks
+        for idx in range(start, len(hooks)):
+            hook = hooks[idx]
+            logger.debug('Running hook %s for %s.', hook.name, task)
+            try:
+                hook.fn(task, task_value)
+            except Exception as exc:
+                if not hook.required:
+                    logger.exception('Unhandled exception in optional hook '
+                                     '%s for %s.', hook.name, task)
+                    continue
+                if task.resume_hooks:
+                    self.put(self._hook_state_key(task), (
+                        task_value, idx, repr(exc), task.hook_version()))
+                raise
+
+    def _clear_hook_state(self, task):
+        if task.resume_hooks and task.post_hooks:
+            self.delete(self._hook_state_key(task))
 
     def _abort_chord_member(self, task, value):
         # The rest of the pipeline won't run, so report to its chord here.
@@ -799,6 +852,8 @@ class Task(object):
     default_retry_delay = 0
     default_retry_backoff = 0
     default_timeout = None
+    post_hooks = ()
+    resume_hooks = False
 
     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
                  retry_delay=None, priority=None, expires=None,
@@ -892,6 +947,9 @@ class Task(object):
         else:
             self.args = self.args + (data,)
 
+    def hook_version(self):
+        return tuple(hook.name for hook in self.post_hooks)
+
     def then(self, task, *args, **kwargs):
         if self.on_complete:
             self.on_complete.then(task, *args, **kwargs)
@@ -978,6 +1036,7 @@ class TaskWrapper(object):
         attrs = {
             'context': context,
             'execute': execute,
+            'post_hooks': [],
             '__module__': func.__module__,
             '__doc__': func.__doc__}
         attrs.update(settings)
@@ -986,6 +1045,21 @@ class TaskWrapper(object):
             name = func.__name__
 
         return type(name, (self.task_base,), attrs)
+
+    def hook(self, fn=None, name=None, required=True):
+        # Register a post-execution hook for this task. Hooks run in order
+        # of registration after the task function succeeds, and are called
+        # with (task, task_value). When the task is declared with
+        # resume_hooks=True, a failed required hook checkpoints the task
+        # value and hook index so a retry resumes the hook stage instead
+        # of re-running the task function.
+        def decorator(fn):
+            self.task_class.post_hooks.append(
+                TaskHook(name or fn.__name__, fn, required))
+            return fn
+        if fn is not None:
+            return decorator(fn)
+        return decorator
 
     def is_revoked(self, timestamp=None, peek=True):
         return self.huey.is_revoked(self.task_class, timestamp, peek)

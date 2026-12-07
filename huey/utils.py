@@ -35,6 +35,8 @@ SKIPPED = _Skipped()
 
 ChordConfig = namedtuple('ChordConfig', ('cid', 'size', 'idx', 'callback'))
 
+TaskHook = namedtuple('TaskHook', ('name', 'fn', 'required'))
+
 
 def load_class(s):
     path, klass = s.rsplit('.', 1)

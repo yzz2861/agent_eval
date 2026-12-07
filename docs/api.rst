@@ -1187,6 +1187,37 @@ Huey object
         directly. The :py:meth:`Huey.task` and :py:meth:`Huey.periodic_task`
         decorators will create the appropriate TaskWrapper automatically.
 
+    .. py:method:: hook(fn=None, name=None, required=True)
+
+        :param fn: function to call after the task succeeds (when used as a
+            plain method rather than as a decorator).
+        :param str name: name for the hook, defaults to the function name.
+        :param bool required: when ``False``, an exception raised by the hook
+            is logged and the remaining hooks still run.
+
+        Register a post-execution hook for the task. Hooks run in
+        registration order after the task function succeeds and are called
+        with ``(task, task_value)``. Pipeline callbacks chained with
+        :py:meth:`Task.then` are only enqueued once every required hook has
+        succeeded.
+
+        When the task is declared with ``resume_hooks=True``, a failed
+        required hook checkpoints the task value, the hook index and the
+        last error, so a retry resumes at the failed hook instead of
+        re-running the task function. If the hook list is changed while a
+        checkpoint is pending, the retry fails with
+        :py:class:`HookVersionMismatch`.
+
+        .. code-block:: python
+
+            @huey.task(retries=1, resume_hooks=True)
+            def move_device(device_id, slot):
+                return write_device_mapping(device_id, slot)
+
+            @move_device.hook
+            def sync_audit_log(task, mapping):
+                audit_store.append(mapping)
+
     .. py:method:: schedule(args=None, kwargs=None, eta=None, delay=None, priority=None, retries=None, retry_delay=None, retry_backoff=None, expires=None, timeout=None, id=None)
 
         :param tuple args: arguments for decorated function.
@@ -2280,6 +2311,11 @@ Exceptions
 
     Raised when Huey encounters a configuration problem.
 
+.. py:class:: HookVersionMismatch
+
+    Raised when a task's hook list no longer matches the version saved in a
+    pending hook-stage checkpoint (see ``resume_hooks``).
+
 .. py:class:: TaskLockedException
 
     Raised by the consumer when a task lock cannot be acquired.
@@ -2543,4 +2579,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

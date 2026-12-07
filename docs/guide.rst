@@ -1114,6 +1114,46 @@ For more information, see:
 * :py:meth:`Task.error`
 * :py:class:`TaskException`
 
+Task post-execution hooks
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Post-execution hooks run after the task function succeeds, in the order they
+are registered. A hook is called with ``(task, task_value)`` and is attached
+with the :py:meth:`TaskWrapper.hook` decorator. Hooks may be declared
+``required=False``, in which case an exception is logged and the remaining
+hooks still run. When a *required* hook fails, the pipeline callback
+(:py:meth:`Task.then`) is not enqueued, since downstream tasks only run once
+every required hook has succeeded.
+
+.. code-block:: python
+
+    @huey.task(retries=1, resume_hooks=True)
+    def move_device(device_id, slot):
+        return write_device_mapping(device_id, slot)
+
+    @move_device.hook
+    def sync_audit_log(task, mapping):
+        audit_store.append(mapping)
+
+When a task is declared with ``resume_hooks=True``, a failed required hook
+causes Huey to checkpoint the hook stage before requeueing the task. The
+checkpoint stores the task's return value, the index of the failed hook and
+the last error. The retry then resumes at the failed hook instead of
+re-running the task function -- useful when the function has side-effects
+that must not happen twice (e.g. moving a device). Once every required hook
+succeeds, the checkpoint is discarded and the task completes normally.
+
+Because the checkpoint records the hook list's version (the hook names, in
+order), changing a task's hooks while a checkpoint is pending (adding,
+removing or renaming a hook) causes the retry to fail with
+:py:class:`HookVersionMismatch` rather than silently resuming the wrong
+stage.
+
+.. note::
+    Without ``resume_hooks=True``, a failed required hook is treated like any
+    other task exception: the retry re-runs the task function from the
+    beginning and no checkpoint is saved.
+
 .. _groups-and-chords:
 
 Groups and Chords
