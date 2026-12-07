@@ -127,6 +127,14 @@ Information Classes
 
 Information returned by the inspect functions is represented by these classes.
 
+:attr:`.RouteMethodInfo.read_only` identifies HTTP safe methods, including
+``GET``, ``HEAD``, ``OPTIONS``, ``PROPFIND``, ``QUERY``, and ``REPORT``.
+The value is derived from each registered
+route's actual method map, so suffixed routes and framework-generated
+responders are inspected independently even when their responder methods use
+the same name. This describes safe, read-only HTTP semantics; non-idempotent
+unsafe methods and idempotent unsafe methods both report ``False``.
+
 .. autoclass:: falcon.inspect.AppInfo
     :members:
 

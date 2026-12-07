@@ -32,6 +32,11 @@ from falcon.app import App
 from falcon.routing import CompiledRouter
 from falcon.routing.compiled import CompiledRouterNode
 
+# HTTP safe methods are intended exclusively for read-only access.
+_READ_ONLY_METHODS = frozenset(
+    ['GET', 'HEAD', 'OPTIONS', 'PROPFIND', 'QUERY', 'REPORT']
+)
+
 
 def inspect_app(app: App[_ReqT, _RespT]) -> AppInfo:
     """Inspects an application.
@@ -244,7 +249,11 @@ def inspect_compiled_router(router: CompiledRouter) -> list[RouteInfo]:
                             'info will always be a string'
                         )
                         method_info = RouteMethodInfo(
-                            method, source_info, real_func.__name__, internal
+                            method,
+                            source_info,
+                            real_func.__name__,
+                            internal,
+                            method in _READ_ONLY_METHODS,
                         )
                         methods.append(method_info)
                 source_info, class_name = _get_source_info_and_name(root.resource)
@@ -295,6 +304,8 @@ class RouteMethodInfo(_Traversable):
         function_name (str): Name of the function.
         internal (bool): Whether or not this was a default responder added
             by the framework.
+        read_only (bool, optional): Whether the HTTP method is safe and
+            therefore intended to be read-only. Defaults to ``False``.
 
     """
 
@@ -306,13 +317,22 @@ class RouteMethodInfo(_Traversable):
     This is set to an empty string when the function has no suffix.
     """
 
+    read_only: bool
+    """Whether the HTTP method is safe and therefore read-only."""
+
     def __init__(
-        self, method: str, source_info: str, function_name: str, internal: bool
+        self,
+        method: str,
+        source_info: str,
+        function_name: str,
+        internal: bool,
+        read_only: bool = False,
     ):
         self.method = method
         self.source_info = source_info
         self.function_name = function_name
         self.internal = internal
+        self.read_only = read_only
         # NOTE(CaselIT): internal falcon names do not start with 'on'
         # and do not have suffix
         if function_name.startswith('on'):

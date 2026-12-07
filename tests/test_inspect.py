@@ -2,6 +2,7 @@ from functools import partial
 import os
 import pathlib
 import sys
+from wsgiref.validate import WSGIWarning
 
 import _inspect_fixture as i_f
 import pytest
@@ -268,6 +269,7 @@ class TestInspectApp:
 def test_route_method_info_suffix():
     ri = inspect.RouteMethodInfo('foo', '', 'on_get', False)
     assert ri.suffix == ''
+    assert ri.read_only is False
 
     ri = inspect.RouteMethodInfo('foo', '', 'on_get_suffix', False)
     assert ri.suffix == 'suffix'
@@ -277,6 +279,215 @@ def test_route_method_info_suffix():
 
     ri = inspect.RouteMethodInfo('foo', '', 'some_other_fn_name', False)
     assert ri.suffix == ''
+
+
+def test_route_method_info_read_only_defaults_to_false():
+    method_info = inspect.RouteMethodInfo('POST', 'source.py:1', 'on_post', False)
+
+    assert method_info.read_only is False
+
+
+def test_route_method_info_read_only_safe_methods():
+    method_info = inspect.RouteMethodInfo(
+        'PROPFIND', 'source.py:1', 'on_propfind', False, True
+    )
+
+    assert method_info.read_only is True
+
+
+class WsgiPlainResource:
+    def on_get(self, req, resp):
+        resp.status = falcon.HTTP_204
+
+    def on_head(self, req, resp):
+        resp.status = falcon.HTTP_204
+
+    def on_post(self, req, resp):
+        resp.status = falcon.HTTP_201
+
+
+class AsgiPlainResource:
+    async def on_get(self, req, resp):
+        resp.status = falcon.HTTP_204
+
+    async def on_head(self, req, resp):
+        resp.status = falcon.HTTP_204
+
+    async def on_post(self, req, resp):
+        resp.status = falcon.HTTP_201
+
+
+class WsgiSuffixedResource:
+    def on_get_suffix(self, req, resp):
+        resp.status = falcon.HTTP_204
+
+    def on_post_suffix(self, req, resp):
+        resp.status = falcon.HTTP_201
+
+
+class WsgiSafeMethodResource:
+    def on_propfind(self, req, resp):
+        resp.status = falcon.HTTP_207
+
+    def on_query(self, req, resp):
+        resp.status = falcon.HTTP_200
+
+    def on_report(self, req, resp):
+        resp.status = falcon.HTTP_207
+
+
+class AsgiSuffixedResource:
+    async def on_get_suffix(self, req, resp):
+        resp.status = falcon.HTTP_204
+
+    async def on_post_suffix(self, req, resp):
+        resp.status = falcon.HTTP_201
+
+
+class AsgiSafeMethodResource:
+    async def on_propfind(self, req, resp):
+        resp.status = falcon.HTTP_207
+
+    async def on_query(self, req, resp):
+        resp.status = falcon.HTTP_200
+
+    async def on_report(self, req, resp):
+        resp.status = falcon.HTTP_207
+
+
+class WsgiReplacementResource:
+    def on_get(self, req, resp):
+        resp.status = falcon.HTTP_200
+
+    def on_put(self, req, resp):
+        resp.status = falcon.HTTP_200
+
+
+class AsgiReplacementResource:
+    async def on_get(self, req, resp):
+        resp.status = falcon.HTTP_200
+
+    async def on_put(self, req, resp):
+        resp.status = falcon.HTTP_200
+
+
+def test_route_read_only_safe_methods(asgi):
+    resource = AsgiSafeMethodResource() if asgi else WsgiSafeMethodResource()
+    app = get_app(asgi, False)
+    app.add_route('/safe', resource)
+    client = falcon.testing.TestClient(app)
+
+    capabilities = {
+        method_info.method: method_info.read_only
+        for method_info in inspect.inspect_routes(app)[0].methods
+    }
+
+    expected_status = {'PROPFIND': 207, 'QUERY': 200, 'REPORT': 207}
+    for method in ('PROPFIND', 'QUERY', 'REPORT'):
+        assert capabilities[method] is True
+        if method == 'QUERY' and not asgi:
+            with pytest.warns(WSGIWarning, match="Unknown REQUEST_METHOD: 'QUERY'"):
+                response = client.simulate_request(method, '/safe', body='payload')
+        else:
+            response = client.simulate_request(method, '/safe', body='payload')
+        assert response.status_code == expected_status[method]
+
+
+def test_route_read_only_capabilities_from_real_routes(asgi):
+    plain_resource = AsgiPlainResource() if asgi else WsgiPlainResource()
+    suffixed_resource = AsgiSuffixedResource() if asgi else WsgiSuffixedResource()
+    replacement_resource = (
+        AsgiReplacementResource() if asgi else WsgiReplacementResource()
+    )
+    replacement_class = AsgiReplacementResource if asgi else WsgiReplacementResource
+
+    app = get_app(asgi, False)
+    app.add_route('/plain', plain_resource)
+    app.add_route('/suffixed', suffixed_resource, suffix='suffix')
+    client = falcon.testing.TestClient(app)
+
+    routes = inspect.inspect_routes(app)
+    route_by_path = {route.path: route for route in routes}
+
+    expected = {
+        '/plain': {
+            'GET': (True, 204),
+            'HEAD': (True, 204),
+            'OPTIONS': (True, 200),
+            'POST': (False, 201),
+        },
+        '/suffixed': {
+            'GET': (True, 204),
+            'OPTIONS': (True, 200),
+            'POST': (False, 201),
+        },
+    }
+
+    for path, methods in expected.items():
+        capabilities = {
+            method_info.method: method_info.read_only
+            for method_info in route_by_path[path].methods
+        }
+        internal_methods = {
+            method_info.method: method_info.internal
+            for method_info in route_by_path[path].methods
+        }
+        assert internal_methods['HEAD'] is (path == '/suffixed')
+        for method, (read_only, status_code) in methods.items():
+            response = client.simulate_request(method, path, body='payload')
+            assert response.status_code == status_code
+            assert capabilities[method] is read_only
+
+        assert internal_methods['OPTIONS'] is True
+        assert capabilities['DELETE'] is False
+        assert internal_methods['DELETE'] is True
+        assert client.simulate_request('DELETE', path).status_code == 405
+
+    suffixed_methods = route_by_path['/suffixed'].methods
+    suffixed_head = next(
+        method_info for method_info in suffixed_methods if method_info.method == 'HEAD'
+    )
+    assert suffixed_head.internal is True
+    assert suffixed_head.read_only is True
+    assert client.simulate_head('/suffixed').status_code == 405
+
+    __, original_method_map, __, __ = app._router.find('/suffixed')
+    original_suffixed_get = original_method_map['GET']
+    assert original_suffixed_get is not plain_resource.on_get
+
+    app.add_route('/suffixed', replacement_resource)
+
+    __, replacement_method_map, __, __ = app._router.find('/suffixed')
+    assert replacement_method_map['GET'] is not original_suffixed_get
+    assert replacement_method_map['GET'].__func__ is replacement_class.on_get
+
+    route_by_path = {route.path: route for route in inspect.inspect_routes(app)}
+    replacement_capabilities = {
+        method_info.method: method_info.read_only
+        for method_info in route_by_path['/suffixed'].methods
+    }
+    replacement_methods = {
+        method_info.method
+        for method_info in route_by_path['/suffixed'].methods
+        if not method_info.internal
+    }
+    assert route_by_path['/suffixed'].class_name == replacement_class.__name__
+    assert replacement_capabilities['GET'] is True
+    assert replacement_capabilities['PUT'] is False
+    assert 'POST' not in replacement_methods
+    assert client.simulate_get('/suffixed').status_code == 200
+    assert client.simulate_put('/suffixed').status_code == 200
+    assert client.simulate_post('/suffixed').status_code == 405
+
+    plain_get = next(
+        method_info
+        for method_info in route_by_path['/plain'].methods
+        if method_info.method == 'GET'
+    )
+    replacement_get = replacement_capabilities['GET']
+    assert plain_get.read_only is replacement_get is True
+    assert plain_get.function_name == 'on_get'
+    assert route_by_path['/suffixed'].methods[0].function_name == 'on_get'
 
 
 class TestRouter:
