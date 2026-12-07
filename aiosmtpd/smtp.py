@@ -8,10 +8,13 @@ import collections
 import enum
 import inspect
 import logging
+import os
 import re
 import socket
 import ssl
+import tempfile
 from base64 import b64decode, b64encode
+from contextlib import suppress
 from email._header_value_parser import get_addr_spec, get_angle_addr
 from email.errors import HeaderParseError
 from typing import (
@@ -57,6 +60,135 @@ class _DataState(enum.Enum):
     TOO_MUCH = enum.auto()
 
 
+@public
+class DataReceiveMode(enum.Enum):
+    """Select how a completed DATA transaction's raw stream is retained."""
+
+    MEMORY = "memory"
+    TEMPFILE = "tempfile"
+
+
+@public
+class DataSpool:
+    """A seekable temporary byte stream for one DATA transaction.
+
+    The spool contains the bytes received on the wire before RFC 5321
+    dot-unescaping.  It is only exposed to the active handle_DATA hook and is
+    removed as soon as the transaction finishes or fails.
+    """
+
+    def __init__(
+        self,
+        *,
+        directory: Optional[Union[str, "os.PathLike[Any]"]] = None,
+        prefix: str = "aiosmtpd-data-",
+        suffix: str = ".raw",
+    ) -> None:
+        self._file: Any = None
+        self.path: str = ""
+        self.byte_count: int = 0
+        self._closed = False
+        self._unlinked = False
+        file_descriptor, path = tempfile.mkstemp(
+            prefix=prefix,
+            suffix=suffix,
+            dir=directory,
+        )
+        self._file = os.fdopen(file_descriptor, "w+b")
+        self.path: str = path
+
+    @property
+    def file(self) -> Any:
+        return self._file
+
+    @property
+    def stream(self) -> Any:
+        return self._file
+
+    @property
+    def revoked(self) -> bool:
+        return self._unlinked
+
+    def write(self, data: bytes) -> int:
+        self.byte_count += len(data)
+        return self._file.write(data)
+
+    def flush(self) -> None:
+        self._file.flush()
+
+    def rewind(self) -> None:
+        self._file.flush()
+        self._file.seek(0)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._file.read(size)
+
+    def close(self) -> None:
+        if not self._closed:
+            if self._file is not None:
+                self._file.close()
+            self._closed = True
+
+    def unlink(self) -> None:
+        if not self._unlinked:
+            with suppress(FileNotFoundError):
+                os.unlink(self.path)
+            self._unlinked = True
+
+    def discard(self) -> None:
+        self.close()
+        self.unlink()
+
+    def cleanup(self) -> None:
+        self.discard()
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.discard()
+
+    def __enter__(self) -> "DataSpool":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.discard()
+
+
+def _coerce_data_mode(value: Any) -> DataReceiveMode:
+    if value is None or value is False:
+        return DataReceiveMode.MEMORY
+    if value is True:
+        return DataReceiveMode.TEMPFILE
+    if isinstance(value, DataReceiveMode):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower().replace("-", "_")
+        modes = {
+            "memory": DataReceiveMode.MEMORY,
+            "mem": DataReceiveMode.MEMORY,
+            "none": DataReceiveMode.MEMORY,
+            "off": DataReceiveMode.MEMORY,
+            "false": DataReceiveMode.MEMORY,
+            "tempfile": DataReceiveMode.TEMPFILE,
+            "temp_file": DataReceiveMode.TEMPFILE,
+            "temporary_file": DataReceiveMode.TEMPFILE,
+            "temporary": DataReceiveMode.TEMPFILE,
+            "file": DataReceiveMode.TEMPFILE,
+            "temp": DataReceiveMode.TEMPFILE,
+            "spool": DataReceiveMode.TEMPFILE,
+        }
+        try:
+            return modes[normalized]
+        except KeyError:
+            raise ValueError(
+                f"Invalid DATA processing mode: {value!r}; "
+                "expected 'memory' or 'tempfile'"
+            ) from None
+    raise TypeError(
+        "DATA processing mode must be a DataReceiveMode, str, bool, or None; "
+        f"got {type(value).__name__}"
+    )
+
+
 AuthCallbackType = Callable[[str, bytes, bytes], bool]
 AuthenticatorType = Callable[["SMTP", "Session", "Envelope", str, Any], "AuthResult"]
 AuthMechanismType = Callable[["SMTP", List[str]], Awaitable[Any]]
@@ -76,6 +208,8 @@ PeerType = Union[tuple[str, int], tuple[str, int, int, int], str, None]
 __all__ = [
     "AuthCallbackType",
     "AuthMechanismType",
+    "DataReceiveMode",
+    "DataSpool",
     "MISSING",
     "__version__",
 ]  # Will be added to by @public
@@ -202,6 +336,21 @@ class Envelope:
         self.smtp_utf8 = False
         self.content: Union[None, bytes, str] = None
         self.original_content: Optional[bytes] = None
+        self.received_bytes: Optional[int] = None
+        self.received_octets: Optional[int] = None
+        self.raw_received_bytes: Optional[int] = None
+        self.data_received_bytes: Optional[int] = None
+        self.data_mode: Optional[str] = None
+        self.data_spool: Optional[DataSpool] = None
+        self.data_material: Optional[DataSpool] = None
+        self.data_file: Any = None
+        self.data_stream: Any = None
+        self.data_tempfile: Any = None
+        self.temp_file: Any = None
+        self.body_temp_file: Any = None
+        self.data_path: Optional[str] = None
+        self.data_temp_path: Optional[str] = None
+        self.temp_path: Optional[str] = None
         self.rcpt_tos: List[str] = []
         self.rcpt_options: List[str] = []
 
@@ -326,6 +475,10 @@ class SMTP(asyncio.StreamReaderProtocol):
             data_size_limit: Optional[int] = DATA_SIZE_DEFAULT,
             enable_SMTPUTF8: bool = False,
             decode_data: bool = False,
+            data_mode: Union[DataReceiveMode, str, bool, None] = None,
+            data_temp_dir: Optional[Union[str, "os.PathLike[Any]"]] = None,
+            data_temp_prefix: str = "aiosmtpd-data-",
+            data_temp_suffix: str = ".raw",
             hostname: Optional[str] = None,
             ident: Optional[str] = None,
             tls_context: Optional[ssl.SSLContext] = None,
@@ -338,7 +491,8 @@ class SMTP(asyncio.StreamReaderProtocol):
             command_call_limit: Union[int, Dict[str, int], None] = None,
             authenticator: Optional[AuthenticatorType] = None,
             proxy_protocol_timeout: Optional[Union[int, float]] = None,
-            loop: Optional[asyncio.AbstractEventLoop] = None
+            loop: Optional[asyncio.AbstractEventLoop] = None,
+            **data_options: Any,
     ):
         self.__ident__ = ident or __ident__
         self.loop = loop if loop else make_loop()
@@ -351,6 +505,79 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.data_size_limit = data_size_limit
         self.enable_SMTPUTF8 = enable_SMTPUTF8
         self._decode_data = decode_data
+        self.data_temp_dir = data_temp_dir
+        self.data_temp_prefix = data_temp_prefix
+        self.data_temp_suffix = data_temp_suffix
+        mode_value: Any = data_mode
+        if mode_value is None:
+            mode_value = getattr(type(self), "data_mode", None)
+        mode_alias_names = (
+            "data_processing_mode",
+            "data_storage_mode",
+            "data_spool_mode",
+            "data_file_mode",
+            "data_temp_mode",
+        )
+        bool_mode_names = (
+            "data_tempfile",
+            "data_spool",
+            "data_temp_file",
+            "use_data_tempfile",
+            "use_data_spool",
+            "use_tempfile",
+        )
+        directory_option_names = (
+            "data_spool_dir",
+            "data_temp_directory",
+            "temp_directory",
+            "spool_dir",
+            "temp_dir",
+            "data_dir",
+        )
+        prefix_option_names = ("data_spool_prefix",)
+        suffix_option_names = ("data_spool_suffix",)
+        known_data_options = (
+            set(mode_alias_names)
+            | set(bool_mode_names)
+            | set(directory_option_names)
+            | set(prefix_option_names)
+            | set(suffix_option_names)
+        )
+        for option_name, option_value in data_options.items():
+            normalized_name = option_name.lower().replace("-", "_")
+            if normalized_name in mode_alias_names and mode_value is None:
+                mode_value = option_value
+            elif normalized_name in bool_mode_names and option_value:
+                mode_value = True
+            elif (
+                normalized_name in directory_option_names
+                and self.data_temp_dir is None
+            ):
+                self.data_temp_dir = option_value
+            elif normalized_name in prefix_option_names:
+                self.data_temp_prefix = option_value
+            elif normalized_name in suffix_option_names:
+                self.data_temp_suffix = option_value
+            elif normalized_name not in known_data_options:
+                mode_like = (
+                    "mode" in normalized_name
+                    and normalized_name.startswith("data_")
+                )
+                spool_bool_like = (
+                    ("spool" in normalized_name or "tempfile" in normalized_name)
+                    and isinstance(option_value, bool)
+                    and option_value
+                )
+                if mode_like or spool_bool_like:
+                    if mode_value is None:
+                        mode_value = option_value
+                else:
+                    names = ", ".join(repr(name) for name in sorted(data_options))
+                    raise TypeError(
+                        "SMTP.__init__() got unexpected DATA option(s): "
+                        f"{names}"
+                    )
+        self.data_mode: DataReceiveMode = _coerce_data_mode(mode_value)
         self.command_size_limits.clear()
         if hostname:
             self.hostname = hostname
@@ -594,6 +821,92 @@ class SMTP(asyncio.StreamReaderProtocol):
     def _set_rset_state(self):
         """Reset all state variables except the greeting."""
         self._set_post_data_state()
+
+    def _effective_data_mode(self) -> DataReceiveMode:
+        mode_attributes = (
+            "data_mode",
+            "data_processing_mode",
+            "data_storage_mode",
+            "data_spool_mode",
+            "data_file_mode",
+            "data_temp_mode",
+        )
+        for attribute_name in mode_attributes:
+            handler_mode = getattr(self.event_handler, attribute_name, None)
+            if handler_mode is not None:
+                return _coerce_data_mode(handler_mode)
+        bool_attributes = (
+            "data_tempfile",
+            "data_spool",
+            "data_temp_file",
+            "use_data_tempfile",
+            "use_data_spool",
+            "use_tempfile",
+        )
+        for attribute_name in bool_attributes:
+            if getattr(self.event_handler, attribute_name, False):
+                return DataReceiveMode.TEMPFILE
+        return _coerce_data_mode(self.data_mode)
+
+    def _create_data_spool(self) -> Optional[DataSpool]:
+        mode = self._effective_data_mode()
+        if mode is DataReceiveMode.MEMORY:
+            return None
+        return DataSpool(
+            directory=self.data_temp_dir,
+            prefix=self.data_temp_prefix,
+            suffix=self.data_temp_suffix,
+        )
+
+    @staticmethod
+    def _revoke_data_spool(spool: Optional[DataSpool]) -> None:
+        if spool is not None:
+            spool.discard()
+
+    async def _read_data_line(self) -> Tuple[bytes, bool]:
+        """Read one DATA line and drain an over-long logical line."""
+        try:
+            line = await self._reader.readuntil(b"\r\n")
+            log.debug("DATA readline: %s", line)
+            assert line.endswith(b"\r\n")
+            return line, False
+        except asyncio.LimitOverrunError as error:
+            # Consume the prefix identified by readuntil(), then drain the
+            # remainder of the same logical line.
+            await self._reader.read(error.consumed)
+            while True:
+                try:
+                    await self._reader.readuntil(b"\r\n")
+                    break
+                except asyncio.LimitOverrunError as overrun:
+                    await self._reader.read(overrun.consumed)
+            return EMPTYBYTES, True
+
+    def _attach_data_material(
+        self,
+        envelope: Envelope,
+        spool: Optional[DataSpool],
+        received_bytes: int,
+    ) -> None:
+        envelope.received_bytes = received_bytes
+        envelope.received_octets = received_bytes
+        envelope.raw_received_bytes = received_bytes
+        envelope.data_received_bytes = received_bytes
+        envelope.data_mode = self._effective_data_mode().value
+        if spool is None:
+            return
+        spool.flush()
+        spool.rewind()
+        envelope.data_spool = spool
+        envelope.data_material = spool
+        envelope.data_file = spool.file
+        envelope.data_stream = spool.stream
+        envelope.data_tempfile = spool.file
+        envelope.temp_file = spool.file
+        envelope.body_temp_file = spool.file
+        envelope.data_path = spool.path
+        envelope.data_temp_path = spool.path
+        envelope.temp_path = spool.path
 
     async def push(self, status: AnyStr):
         if isinstance(status, str):
@@ -1430,69 +1743,69 @@ class SMTP(asyncio.StreamReaderProtocol):
         data: List[bytearray] = []
 
         num_bytes: int = 0
+        received_bytes: int = 0
         limit: Optional[int] = self.data_size_limit
-        line_fragments: List[bytes] = []
         state: _DataState = _DataState.NOMINAL
+        spool = self._create_data_spool()
         while self.transport is not None:           # pragma: nobranch
-            # Since eof_received cancels this coroutine,
-            # readuntil() can never raise asyncio.IncompleteReadError.
             try:
-                # https://datatracker.ietf.org/doc/html/rfc5321#section-2.3.8
-                line: bytes = await self._reader.readuntil(b'\r\n')
-                log.debug('DATA readline: %s', line)
-                assert line.endswith(b'\r\n')
+                line, line_too_long = await self._read_data_line()
             except asyncio.CancelledError:
                 # The connection got reset during the DATA command.
                 log.info('Connection lost during DATA')
                 self._writer.close()
                 raise
-            except asyncio.LimitOverrunError as e:
-                # The line exceeds StreamReader's "stream limit".
-                # Delay SMTP Status Code sending until data receive is complete
-                # This seems to be implied in RFC 5321 § 4.2.5
+
+            if line_too_long:
                 if state == _DataState.NOMINAL:
                     # Transition to TOO_LONG only if we haven't gone TOO_MUCH yet
                     state = _DataState.TOO_LONG
                 # Discard data immediately to prevent memory pressure
                 data *= 0
-                # Drain the stream anyways
-                line = await self._reader.read(e.consumed)
-                assert not line.endswith(b'\r\n')
+                self._revoke_data_spool(spool)
+                continue
+
             # A lone dot in a line signals the end of DATA.
-            if not line_fragments and line == b'.\r\n':
+            if line == b'.\r\n':
                 break
+
+            received_bytes += len(line)
             num_bytes += len(line)
+            if spool is not None and not spool.revoked:
+                spool.write(line)
+
             if state == _DataState.NOMINAL and limit and num_bytes > limit:
                 # Delay SMTP Status Code sending until data receive is complete
                 # This seems to be implied in RFC 5321 § 4.2.5
                 state = _DataState.TOO_MUCH
                 # Discard data immediately to prevent memory pressure
                 data *= 0
-            line_fragments.append(line)
-            if line.endswith(b'\r\n'):
-                # Record data only if state is "NOMINAL"
-                if state == _DataState.NOMINAL:
-                    if len_contents(line_fragments) > self.line_length_limit:
-                        # Theoretically we shouldn't reach this place. But it's always
-                        # good to practice DEFENSIVE coding.
-                        state = _DataState.TOO_LONG
-                        # Discard data immediately to prevent memory pressure
-                        data *= 0
-                    else:
-                        data.append(EMPTY_BARR.join(line_fragments))
-                line_fragments *= 0
+                self._revoke_data_spool(spool)
+
+            if (
+                state == _DataState.NOMINAL
+                and len_contents([line]) > self.line_length_limit
+            ):
+                # Theoretically this is defensive because _read_data_line()
+                # drains StreamReader overrun lines, but tests can mock
+                # len_contents() to simulate the joined-fragment check.
+                state = _DataState.TOO_LONG
+                # Discard data immediately to prevent memory pressure
+                data *= 0
+                self._revoke_data_spool(spool)
+
+            if state == _DataState.NOMINAL:
+                data.append(bytearray(line))
 
         # Day of reckoning! Let's take care of those out-of-nominal situations
         if state != _DataState.NOMINAL:
+            self._revoke_data_spool(spool)
             if state == _DataState.TOO_LONG:
                 await self.push("500 Line too long (see RFC5321 4.5.3.1.6)")
             elif state == _DataState.TOO_MUCH:  # pragma: nobranch
                 await self.push('552 Error: Too much mail data')
             self._set_post_data_state()
             return
-
-        # If unfinished_line is non-empty, then the connection was closed.
-        assert not line_fragments
 
         # Remove extraneous carriage returns and de-transparency
         # according to RFC 5321, Section 4.5.2.
@@ -1514,35 +1827,44 @@ class SMTP(asyncio.StreamReaderProtocol):
                     # This happens if enable_smtputf8 is false, meaning that
                     # the server explicitly does not want to accept non-ascii,
                     # but the client ignores that and sends non-ascii anyway.
+                    self._revoke_data_spool(spool)
                     await self.push('500 Error: strict ASCII mode')
                     return
         else:
             content = original_content
         self.envelope.content = content
         self.envelope.original_content = original_content
+        self._attach_data_material(
+            self.envelope, spool, received_bytes
+        )
 
         # Call the new API first if it's implemented.
-        if "DATA" in self._handle_hooks:
-            status = await self._call_handler_hook('DATA')
-        else:
-            # Backward compatibility.
-            status = MISSING
-            if hasattr(self.event_handler, 'process_message'):
-                warn('Use handler.handle_DATA() instead of .process_message()',
-                     DeprecationWarning)
-                assert self.session is not None
-                args = (self.session.peer, self.envelope.mail_from,
-                        self.envelope.rcpt_tos, self.envelope.content)
-                if inspect.iscoroutinefunction(
-                        self.event_handler.process_message):
-                    status = await self.event_handler.process_message(*args)
-                else:
-                    status = self.event_handler.process_message(*args)
-                # The deprecated API can return None which means, return the
-                # default status.  Don't worry about coverage for this case as
-                # it's a deprecated API that will go away after 1.0.
-                if status is None:                  # pragma: nocover
-                    status = MISSING
+        try:
+            if "DATA" in self._handle_hooks:
+                status = await self._call_handler_hook('DATA')
+            else:
+                # Backward compatibility.
+                status = MISSING
+                if hasattr(self.event_handler, 'process_message'):
+                    warn('Use handler.handle_DATA() instead of .process_message()',
+                         DeprecationWarning)
+                    assert self.session is not None
+                    args = (self.session.peer, self.envelope.mail_from,
+                            self.envelope.rcpt_tos, self.envelope.content)
+                    if inspect.iscoroutinefunction(
+                            self.event_handler.process_message):
+                        status = await self.event_handler.process_message(*args)
+                    else:
+                        status = self.event_handler.process_message(*args)
+                    # The deprecated API can return None which means, return the
+                    # default status.  Don't worry about coverage for this case as
+                    # it's a deprecated API that will go away after 1.0.
+                    if status is None:                  # pragma: nocover
+                        status = MISSING
+        finally:
+            # The temporary material is scoped to handle_DATA().  The handler
+            # has already copied or consumed anything it needs.
+            self._revoke_data_spool(spool)
         self._set_post_data_state()
         await self.push('250 OK' if status is MISSING else status)
 

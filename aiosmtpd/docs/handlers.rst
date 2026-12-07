@@ -98,6 +98,17 @@ The following hooks are currently supported (in alphabetical order):
    ``decode_data=False`` or ``decode_data=True``.
    See :attr:`Envelope.content` for more info.
 
+   Optional raw DATA material
+
+   When the server is created with data_mode set to tempfile, or the handler
+   declares data_mode = tempfile, the DATA envelope also provides
+   received_bytes for the pre-dot-unescaping receive count and data_spool,
+   data_file, and data_path for a readable temporary copy of the raw DATA
+   stream.  That material is scoped to handle_DATA: it is deleted after the
+   hook completes and is revoked while an over-long or over-size DATA
+   transaction is still being drained.  A following RSET or new transaction
+   receives a fresh Envelope and cannot access the previous spool.
+
 .. py:method:: handle_EHLO(server, session, envelope, hostname, responses) -> List[str]
    :async:
    :noindex:

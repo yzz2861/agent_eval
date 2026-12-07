@@ -17,6 +17,13 @@ Fixed/Improved
   ``salt`` column, so re-run ``make_user_db.py`` if you already have one.
   (Closes #475)
 
+* Added an optional tempfile DATA processing mode.  When enabled with
+  data_mode set to tempfile, handle_DATA receives envelope.received_bytes
+  for the pre-dot-unescaping stream count and envelope.data_spool,
+  data_file, and data_path for a readable raw temporary copy.  Temporary
+  material is revoked on over-long or over-size DATA failures and is not
+  visible to later RSET or new transactions.
+
 
 1.4.6 (2024-05-18)
 ==================

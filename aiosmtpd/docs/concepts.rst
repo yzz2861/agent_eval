@@ -150,6 +150,23 @@ completed, or in certain error conditions as mandated by :rfc:`5321`.
       message as provided by the ``DATA`` command.  Unlike the :attr:`content`
       attribute, this attribute will always contain the raw bytes.
 
+   .. attribute:: received_bytes
+      :type: Optional[int]
+
+      Number of bytes received in the DATA stream before RFC 5321 dot
+      unescaping and excluding the final dot-CRLF terminator.  This value is
+      populated for every completed DATA transaction.
+
+   .. attribute:: data_spool
+      :type: Optional[DataSpool]
+
+      Present only when the SMTP data_mode selects temporary-file handling.
+      It is a seekable DataSpool containing the raw wire bytes before dot
+      unescaping.  The binary stream is also exposed as data_file and the
+      temporary path as data_path.  The spool is closed and removed after
+      handle_DATA returns, and it is revoked immediately when a DATA line or
+      message exceeds a limit.
+
    .. attribute:: rcpt_tos
       :type: List[str]
 

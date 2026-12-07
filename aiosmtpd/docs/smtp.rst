@@ -159,7 +159,7 @@ aiosmtpd.smtp
    For more information, please refer to the :ref:`auth` page.
 
 .. class:: SMTP(handler, *, data_size_limit=33554432, enable_SMTPUTF8=False, \
-   decode_data=False, hostname=None, ident=None, tls_context=None, \
+   decode_data=False, data_mode=None, data_temp_dir=None, hostname=None, \
    require_starttls=False, timeout=300, auth_required=False, \
    auth_require_tls=True, auth_exclude_mechanism=None, auth_callback=None, \
    authenticator=None, command_call_limit=None, \
@@ -197,6 +197,24 @@ aiosmtpd.smtp
       When ``True``, attempts to decode byte content in the ``DATA`` command,
       assigning the string value to the :ref:`envelope's <sessions_and_envelopes>`
       ``content`` attribute.
+
+   .. py:attribute:: data_mode
+      :type: Optional[Union[str, DataReceiveMode]]
+      :value: None
+
+      Selects optional per-transaction DATA material handling.  The default
+      memory mode preserves the historical in-memory behavior.  Set this to
+      tempfile (or the boolean True) to spool the wire bytes of each DATA
+      transaction to a private temporary file.  The same mode can be selected
+      with the compatibility keyword data_processing_mode or by setting
+      data_mode to tempfile on the handler.
+
+   .. py:attribute:: data_temp_dir
+      :type: Optional[os.PathLike]
+      :value: None
+
+      Directory used for DATA temporary files.  When omitted, the system
+      temporary directory is used.
 
    .. py:attribute:: hostname
       :type: Optional[str]
