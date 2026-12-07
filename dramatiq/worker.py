@@ -21,9 +21,10 @@ import dataclasses
 import os
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import lru_cache
-from queue import Empty, PriorityQueue
-from threading import Event, Thread
+from queue import PriorityQueue
+from threading import Condition, Event, RLock, Thread
 from typing import TYPE_CHECKING, Iterable, Optional, Union
 
 from .broker import Broker, Consumer, MessageProxy
@@ -31,6 +32,7 @@ from .common import current_millis, iter_queue, join_all, q_name
 from .errors import ActorNotFound, BrokerConnectionError, RateLimitExceeded, Retry
 from .logging import get_logger
 from .middleware import Middleware, SkipMessage
+from .middleware.resources import ResourceLimits
 from .results.middleware import Results
 
 #: The number of milliseconds to wait before restarting consumers
@@ -58,6 +60,161 @@ DELAY_QUEUE_PREFETCH = int(os.getenv("dramatiq_delay_queue_prefetch", 0))
 WORKER_TIMEOUT = int(os.getenv("dramatiq_worker_timeout", 1000))
 
 
+class ResourceManager:
+    def __init__(self, resources: Optional[dict[str, int]] = None) -> None:
+        self.resources = dict(resources or {})
+        for name, amount in self.resources.items():
+            if not isinstance(amount, int) or amount <= 0:
+                raise ValueError(f"Worker resource {name!r} must have a positive integer capacity.")
+        self.allocated: dict[str, int] = {name: 0 for name in self.resources}
+        self.lock = RLock()
+
+    def acquire(self, requirements: Optional[dict[str, int]]) -> bool:
+        with self.lock:
+            if not self.can_acquire(requirements):
+                return False
+
+            assert requirements is not None
+            for name, amount in requirements.items():
+                self.allocated[name] += amount
+            return True
+
+    def can_acquire(self, requirements: Optional[dict[str, int]]) -> bool:
+        with self.lock:
+            if not requirements:
+                return True
+            for name, amount in requirements.items():
+                if name not in self.resources:
+                    raise ValueError(f"Unknown worker resource {name!r}.")
+                if not isinstance(amount, int) or amount <= 0:
+                    raise ValueError(f"Resource {name!r} must require a positive integer amount.")
+                if self.allocated[name] + amount > self.resources[name]:
+                    return False
+
+            return True
+
+    def release(self, requirements: dict[str, int]) -> None:
+        with self.lock:
+            for name, amount in requirements.items():
+                self.allocated[name] -= amount
+
+
+class ResourceScheduler:
+    def __init__(self, broker: Broker, resource_manager: ResourceManager, *, timeout: float) -> None:
+        self.broker = broker
+        self.resource_manager = resource_manager
+        self.timeout = timeout
+        self.condition = Condition()
+        self.queue: list[_WorkQueueItem] = []
+        self.blocked_items: dict[str, _WorkQueueItem] = {}
+        self._unfinished_tasks = 0
+
+    def put(self, item: _WorkQueueItem) -> None:
+        with self.condition:
+            self.queue.append(item)
+            self._unfinished_tasks += 1
+            self.condition.notify_all()
+
+    def get(self) -> Optional[_WorkQueueItem]:
+        with self.condition:
+            deadline = time.monotonic() + self.timeout
+            while True:
+                item = self._get_locked()
+                if item is not None:
+                    return item
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.condition.wait(remaining)
+
+    def _get_locked(self) -> Optional[_WorkQueueItem]:
+        available_blocked_queues: list[str] = []
+        drain = any(item.message.resource_deferrals > 0 for item in self.blocked_items.values())
+
+        for queue_name in self.blocked_items:
+            item = self.blocked_items[queue_name]
+            requirements = item.message.resource_requirements
+            if requirements is None:
+                requirements = self._requirements(item.message)
+            if self.resource_manager.can_acquire(requirements):
+                available_blocked_queues.append(queue_name)
+
+        if available_blocked_queues:
+            queue_name = next(queue_name for queue_name in self.blocked_items if queue_name in available_blocked_queues)
+            item = self.blocked_items.pop(queue_name)
+            item.message.resource_deferrals = 0
+            requirements = item.message.resource_requirements
+            if requirements is None:
+                requirements = self._requirements(item.message)
+            self.resource_manager.acquire(requirements)
+            return item
+
+        ordered_indexes = sorted(range(len(self.queue)), key=lambda index: self.queue[index])
+        for index in ordered_indexes:
+            item = self.queue[index]
+            if item.message.queue_name in self.blocked_items:
+                continue
+
+            self.queue.pop(index)
+            requirements = self._requirements(item.message)
+            if not requirements or (not drain and self.resource_manager.acquire(requirements)):
+                return item
+
+            self.blocked_items[item.message.queue_name] = item
+            item.message.resource_deferrals = 1
+            drain = True
+
+        return None
+
+    def _requirements(self, message: MessageProxy) -> Optional[dict[str, int]]:
+        message_resources = message.options.get("resources")
+        if message_resources is None:
+            actor = self.broker.get_actor(message.actor_name)
+            message_resources = actor.options.get("resources", {})
+        message.resource_requirements = dict(message_resources) if message_resources else None
+        return message.resource_requirements
+
+    def task_done(self) -> None:
+        with self.condition:
+            self._unfinished_tasks -= 1
+            self.condition.notify_all()
+
+    @property
+    def unfinished_tasks(self) -> int:
+        return self._unfinished_tasks
+
+    def qsize(self) -> int:
+        return len(self.queue) + len(self.blocked_items)
+
+    def join(self) -> None:
+        with self.condition:
+            while self.unfinished_tasks:
+                self.condition.wait()
+
+    def drain(self) -> list[_WorkQueueItem]:
+        with self.condition:
+            items = list(self.queue)
+            self.queue.clear()
+            items.extend(self.blocked_items.values())
+            self.blocked_items.clear()
+            self._unfinished_tasks = 0
+            self.condition.notify_all()
+            return items
+
+    @contextmanager
+    def release_after_processing(self, message: MessageProxy):
+        try:
+            yield
+        finally:
+            requirements = message.resource_requirements
+            if requirements:
+                self.resource_manager.release(requirements)
+                message.resource_requirements = None
+            with self.condition:
+                self.condition.notify_all()
+
+
 class Worker:
     """Workers consume messages off of all declared queues and
     distribute those messages to individual worker threads for
@@ -71,6 +228,8 @@ class Worker:
       queues(set[str]): An optional subset of queues to listen on.  By
         default, if this is not provided, the worker will listen on
         all declared queues.
+      resources(dict[str, int]): The amount of each named resource available
+        to this worker. Actors reserve their configured resources before execution.
       worker_timeout(int): The number of milliseconds workers should
         wake up after if the queue is idle.
       worker_threads(int): The number of worker threads to spawn.
@@ -81,6 +240,7 @@ class Worker:
         broker: Broker,
         *,
         queues: Optional[set[str]] = None,
+        resources: Optional[dict[str, int]] = None,
         worker_timeout: int = WORKER_TIMEOUT,
         worker_threads: int = 8,
     ) -> None:
@@ -98,9 +258,18 @@ class Worker:
         self.delay_prefetch = DELAY_QUEUE_PREFETCH or min(worker_threads * 1000, 65535)
 
         self.workers: list[WorkerThread] = []
-        self.work_queue: PriorityQueue[_WorkQueueItem] = PriorityQueue()
+        self.resource_manager = ResourceManager(resources)
+        self.work_queue: ResourceScheduler = ResourceScheduler(
+            broker,
+            self.resource_manager,
+            timeout=worker_timeout / 1000,
+        )
         self.worker_timeout = worker_timeout
         self.worker_threads = worker_threads
+        if resources is not None and not any(
+            isinstance(middleware, ResourceLimits) for middleware in broker.middleware
+        ):
+            broker.add_middleware(ResourceLimits())
 
     def start(self) -> None:
         """Initialize the worker boot sequence and start up all the
@@ -169,7 +338,7 @@ class Worker:
 
         self.logger.debug("Requeueing in-memory messages...")
         messages_by_queue = defaultdict(list)
-        for item in iter_queue(self.work_queue):
+        for item in self.work_queue.drain():
             messages_by_queue[item.message.queue_name].append(item.message)
 
         for queue_name, messages in messages_by_queue.items():
@@ -276,7 +445,7 @@ class ConsumerThread(Thread):
         broker: Broker,
         queue_name: str,
         prefetch: int,
-        work_queue: PriorityQueue[_WorkQueueItem],
+        work_queue: ResourceScheduler,
         worker_timeout: int,
     ) -> None:
         super().__init__(daemon=True)
@@ -496,7 +665,7 @@ class WorkerThread(Thread):
     Parameters:
       broker(Broker)
       consumers(dict[str, ConsumerThread])
-      work_queue(PriorityQueue[_WorkQueueItem])
+      work_queue(ResourceScheduler)
       worker_timeout(int)
     """
 
@@ -505,7 +674,7 @@ class WorkerThread(Thread):
         *,
         broker: Broker,
         consumers: dict[str, ConsumerThread],
-        work_queue: PriorityQueue[_WorkQueueItem],
+        work_queue: ResourceScheduler,
         worker_timeout: int,
     ) -> None:
         super().__init__(daemon=True)
@@ -530,11 +699,11 @@ class WorkerThread(Thread):
                 time.sleep(self.timeout)
                 continue
 
-            try:
-                item = self.work_queue.get(timeout=self.timeout)
-                self.process_message(item.message)
-            except Empty:
+            item = self.work_queue.get()
+            if item is None:
                 continue
+            with self.work_queue.release_after_processing(item.message):
+                self.process_message(item.message)
 
         self.broker.emit_before("worker_thread_shutdown", self)
         self.logger.debug("Worker thread stopped.")

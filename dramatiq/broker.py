@@ -401,6 +401,8 @@ class MessageProxy:
         self.failed = False
         self._message = message
         self._exception: Optional[BaseException] = None
+        self.resource_requirements: Optional[dict[str, int]] = None
+        self.resource_deferrals = 0
 
     def stuff_exception(self, exception: BaseException) -> None:
         """Stuff an exception into this message."""
