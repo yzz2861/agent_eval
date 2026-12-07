@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import collections.abc as cabc
 import contextvars
+import inspect
+import threading
 import typing as t
 from functools import update_wrapper
 from types import TracebackType
@@ -257,6 +260,305 @@ def has_app_context() -> bool:
     return _cv_app.get(None) is not None
 
 
+def _call_release(release: t.Callable[..., t.Any], resource: t.Any) -> t.Any:
+    """Call a release callback with the resource only if it accepts an
+    argument. This lets callers pass either ``resource.close`` or
+    ``lambda resource: resource.close()``.
+    """
+    try:
+        parameters = inspect.signature(release).parameters.values()
+    except (TypeError, ValueError):
+        return release(resource)
+
+    positional = [
+        p
+        for p in parameters
+        if p.kind
+        in {
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        }
+    ]
+
+    if not positional and not any(
+        p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters
+    ):
+        return release()
+
+    return release(resource)
+
+
+class _ResourceEntry:
+    """A resource owned by an app context or transferred to a lease."""
+
+    __slots__ = ("key", "resource", "release")
+
+    def __init__(
+        self,
+        key: str,
+        resource: t.Any,
+        release: t.Callable[..., t.Any] | None,
+    ) -> None:
+        self.key = key
+        self.resource = resource
+        self.release = release
+
+
+def _default_release(resource: t.Any) -> t.Callable[..., t.Any] | None:
+    """Use an object's own close or release method if it has one."""
+    close = getattr(resource, "close", None)
+
+    if callable(close):
+        return close
+
+    release = getattr(resource, "release", None)
+
+    if callable(release):
+        return release
+
+    return None
+
+
+class ContextLease:
+    """An explicit lease for selected resources owned by an :class:`AppContext`.
+
+    Extensions use :meth:`AppContext.lease` to hand a resource, or a group of
+    resources, to a stream or background task without transferring ownership
+    of the whole app context. While a lease is active, the matching resources
+    are not released when the owning context is popped. Releasing the lease
+    runs its release callbacks exactly once, in reverse acquisition order.
+
+    A lease can outlive its app context. This is useful when the response body
+    is still being iterated after the request handler has returned. The lease
+    keeps only the selected resources alive; other resources still follow the
+    normal request and app context teardown order.
+
+    Leases are created with :meth:`AppContext.lease`. A lease is also a context
+    manager::
+
+        with current_app_ctx.lease("database") as lease:
+            connection = lease["database"]
+            ...
+
+    :param context: The app context the resources were taken from.
+    :param entries: The selected resource entries.
+    :param name: An optional name used in diagnostics.
+
+    .. versionadded:: 3.2
+    """
+
+    def __init__(
+        self,
+        context: AppContext,
+        entries: list[_ResourceEntry],
+        *,
+        name: str | None = None,
+    ) -> None:
+        self.context = context
+        """The app context that owned the resources before the lease."""
+
+        self.name = name
+        """An optional name used in diagnostics and ``repr``."""
+
+        self._entries = entries
+        self._callbacks: list[t.Callable[..., t.Any]] = []
+        self._lock = threading.Lock()
+        self._releasing = False
+        self._released = False
+        context._active_leases.append(self)
+
+    @property
+    def resources(self) -> dict[str, t.Any]:
+        """The selected resources, keyed by the name used when leasing."""
+        return {entry.key: entry.resource for entry in self._entries}
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        """The names of the selected resources."""
+        return tuple(entry.key for entry in self._entries)
+
+    @property
+    def released(self) -> bool:
+        """Whether :meth:`release` has been called."""
+        return self._released
+
+    @property
+    def closed(self) -> bool:
+        """Alias for :attr:`released`."""
+        return self._released
+
+    @property
+    def active(self) -> bool:
+        """Whether the lease still owns its selected resources."""
+        return not self._released
+
+    def __bool__(self) -> bool:
+        return self.active
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, item: object) -> bool:
+        return any(
+            entry.key == item or entry.resource is item for entry in self._entries
+        )
+
+    def __getitem__(self, key: str) -> t.Any:
+        for entry in self._entries:
+            if entry.key == key:
+                return entry.resource
+
+        raise KeyError(key)
+
+    def get_resource(self, key: str) -> t.Any:
+        """Get a selected resource by name."""
+        return self[key]
+
+    def contains(self, item: object) -> bool:
+        """Test whether a key or resource object is owned by this lease."""
+        return item in self
+
+    def add_resource(
+        self,
+        resource: t.Any,
+        *,
+        key: str | None = None,
+        release: t.Callable[..., t.Any] | None = None,
+    ) -> t.Any:
+        """Add another selected resource to this active lease.
+
+        This is useful when a stream opens a resource after creating the
+        lease. The resource is released by this lease, not by the context.
+        """
+        if self._released or self._releasing:
+            raise RuntimeError(f"Cannot add resources to released lease {self!r}.")
+
+        if release is None:
+            release = _default_release(resource)
+
+        if key is None:
+            key = self.context._next_resource_key(resource)
+
+        self._entries.append(_ResourceEntry(key, resource, release))
+        return resource
+
+    def defer(self, callback: t.Callable[..., t.Any]) -> t.Callable[..., t.Any]:
+        """Register a callback to run after the resource release callbacks.
+
+        Deferred callbacks run in reverse registration order. They are useful
+        for cleanup that needs to read resources from the still-active context
+        after the selected resource has been closed.
+        """
+        if self._released or self._releasing:
+            raise RuntimeError(f"Cannot defer work on released lease {self!r}.")
+
+        self._callbacks.append(callback)
+        return callback
+
+    def release(self) -> None:
+        """Release all resources owned by this lease exactly once.
+
+        Release callbacks run in reverse acquisition order, followed by any
+        callbacks registered with :meth:`defer`, also in reverse order. All
+        callbacks run even if an earlier callback raises. Errors are combined
+        into an :class:`ExceptionGroup` after cleanup finishes.
+        """
+        with self._lock:
+            if self._released or self._releasing:
+                return
+
+            self._releasing = True
+            entries = list(reversed(self._entries))
+            callbacks = list(reversed(self._callbacks))
+
+        errors = _CollectErrors()
+
+        try:
+            for entry in entries:
+                if entry.release is not None:
+                    with errors:
+                        _call_release(entry.release, entry.resource)
+
+            for callback in callbacks:
+                with errors:
+                    _call_release(callback, self.context)
+        finally:
+            with self._lock:
+                self._entries.clear()
+                self._callbacks.clear()
+                self._releasing = False
+                self._released = True
+
+                if self in self.context._active_leases:
+                    self.context._active_leases.remove(self)
+
+        errors.raise_any("Errors during resource lease release")
+
+    def close(self) -> None:
+        """Alias for :meth:`release`."""
+        self.release()
+
+    def bind(self, generator: t.Iterator[t.Any]) -> t.Iterator[t.Any]:
+        """Wrap an iterator so this lease is released when it finishes.
+
+        The lease is released after the wrapped iterator's own ``close`` has
+        run, so cleanup inside the iterator can still read the leased
+        resources from the active context.
+        """
+        return _LeaseBoundIterator(iter(generator), self)
+
+    wrap = bind
+    attach = bind
+
+    def __enter__(self) -> ContextLease:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.release()
+
+    def __repr__(self) -> str:
+        return (
+            f"<{type(self).__name__} {self.name!r} keys={self.keys!r}"
+            f" released={self._released}>"
+        )
+
+
+class _LeaseBoundIterator:
+    """Release a lease when an iterator is exhausted, closed, or raises."""
+
+    def __init__(self, iterator: t.Iterator[t.Any], lease: ContextLease) -> None:
+        self._iterator = iterator
+        self._lease = lease
+
+    def __iter__(self) -> _LeaseBoundIterator:
+        return self
+
+    def __next__(self) -> t.Any:
+        try:
+            return next(self._iterator)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        errors = _CollectErrors()
+        close = getattr(self._iterator, "close", None)
+
+        if callable(close):
+            with errors:
+                close()
+
+        with errors:
+            self._lease.release()
+
+        errors.raise_any("Errors during leased iterator cleanup")
+
+
 class AppContext:
     """An app context contains information about an app, and about the request
     when handling a request. A context is pushed at the beginning of each
@@ -321,6 +623,13 @@ class AppContext:
         self._session: SessionMixin | None = session
         self._flashes: list[tuple[str, str]] | None = None
         self._after_request_functions: list[ft.AfterRequestCallable[t.Any]] = []
+        self._resources: dict[str, _ResourceEntry] = {}
+        """Resources registered for cleanup when the context is popped."""
+
+        self._active_leases: list[ContextLease] = []
+        """Leases that moved selected resources out of this context."""
+
+        self._next_resource_id = 0
 
         try:
             self.url_adapter = app.create_url_adapter(self._request)
@@ -366,6 +675,319 @@ class AppContext:
             request=self._request,
             session=self._session,
         )
+
+    def _next_resource_key(self, resource: t.Any) -> str:
+        """Get a unique key for a resource that wasn't given a name."""
+        name = getattr(resource, "name", None)
+
+        if isinstance(name, str) and name:
+            base = name
+        else:
+            base = f"resource-{self._next_resource_id}"
+            self._next_resource_id += 1
+
+        key = base
+        suffix = 1
+
+        while key in self._resources or any(
+            key in lease.keys for lease in self._active_leases
+        ):
+            key = f"{base}-{suffix}"
+            suffix += 1
+
+        return key
+
+    def add_resource(
+        self,
+        resource: t.Any,
+        *,
+        key: str | None = None,
+        release: t.Callable[..., t.Any] | None = None,
+    ) -> t.Any:
+        """Register a resource that belongs to this app context.
+
+        The resource is released when the context is popped, unless it is
+        transferred to a :class:`ContextLease` with :meth:`lease`. Release
+        callbacks are called in reverse registration order. If ``release`` is
+        not given, the resource's ``close`` or ``release`` method is used.
+
+        This gives extensions an explicit, loosely coupled way to declare a
+        context-owned resource without adding another teardown callback that
+        has to guess whether another task still owns the resource::
+
+            connection = app_ctx.add_resource(open_connection())
+            lease = app_ctx.lease(connection)
+
+        :param resource: The object to own until the context or a lease ends.
+        :param key: The name used to select the resource later. Defaults to
+            ``resource.name`` or a generated name.
+        :param release: A callable that releases the resource. It may accept
+            the resource as an argument, or no arguments.
+
+        .. versionadded:: 3.2
+        """
+        if release is None:
+            release = _default_release(resource)
+
+        if key is None:
+            key = self._next_resource_key(resource)
+        elif key in self._resources:
+            raise ValueError(f"A resource named {key!r} is already registered.")
+
+        self._resources[key] = _ResourceEntry(key, resource, release)
+        return resource
+
+    register = add_resource
+    track = add_resource
+
+    def register_resource(
+        self,
+        resource: t.Any,
+        *,
+        key: str | None = None,
+        release: t.Callable[..., t.Any] | None = None,
+    ) -> t.Any:
+        """Alias for :meth:`add_resource`."""
+        return self.add_resource(resource, key=key, release=release)
+
+    def get_resource(self, key: str) -> t.Any:
+        """Get a resource registered on this context by name."""
+        return self._resources[key].resource
+
+    def is_leased(self, resource_or_key: object) -> bool:
+        """Check whether a resource has been handed to an active lease.
+
+        Extensions that keep a resource in ``g`` can use this from a teardown
+        callback to avoid closing a resource that is still owned by a stream::
+
+            @app.teardown_appcontext
+            def close_db(exc):
+                connection = g.pop("db", None)
+
+                if connection is not None and not app_ctx.is_leased(connection):
+                    connection.close()
+
+        .. versionadded:: 3.2
+        """
+        return any(lease.contains(resource_or_key) for lease in self._active_leases)
+
+    def lease(
+        self,
+        *keys: str | t.Any,
+        resources: cabc.Mapping[str, t.Any]
+        | cabc.Iterable[t.Any]
+        | t.Any
+        | None = None,
+        release: t.Callable[..., t.Any] | None = None,
+        name: str | None = None,
+    ) -> ContextLease:
+        """Transfer selected resources from this context to a new lease.
+
+        Only the selected resources leave this context's teardown ownership;
+        the context itself, ``g``, request, and session are not transferred.
+        This is the explicit lifecycle entry point for extensions that need to
+        keep a connection or other resource alive while a response streams.
+
+        Resources can be selected in several ways:
+
+        - By name from resources registered with :meth:`add_resource` or from
+          attributes on ``g``.
+        - By passing resource objects directly.
+        - With a mapping of names to resources.
+        - With ``resources=None`` and no keys to lease all registered
+          resources.
+
+        If ``release`` is given it is used for resources that do not already
+        have a release callback. A resource's own ``close`` method is used by
+        default. The lease can outlive the context.
+
+        .. code-block:: python
+
+            connection = app_ctx.add_resource(open_connection())
+            lease = app_ctx.lease(connection)
+            response = Response(stream_with_context(generate(), lease=lease))
+
+        :param keys: Resource names or resource objects to transfer.
+        :param resources: A mapping, iterable, or single resource to transfer.
+        :param release: Default release callback for selected resources.
+        :param name: Optional name for diagnostics.
+
+        .. versionadded:: 3.2
+        """
+        entries: list[_ResourceEntry] = []
+        selected_keys: list[str] = []
+
+        if (
+            resources is None
+            and release is None
+            and len(keys) == 2
+            and callable(keys[1])
+        ):
+            release = keys[1]
+            keys = (keys[0],)
+
+        if (
+            resources is None
+            and len(keys) == 1
+            and isinstance(keys[0], (cabc.Mapping, list, tuple, set, frozenset))
+        ):
+            resources = keys[0]
+            keys = ()
+
+        def add(
+            key: str, resource: t.Any, closer: t.Callable[..., t.Any] | None
+        ) -> None:
+            entries.append(_ResourceEntry(key, resource, closer))
+            selected_keys.append(key)
+
+        def select_name(key: str) -> None:
+            entry = self._resources.pop(key, None)
+
+            if entry is not None:
+                if release is not None:
+                    entry.release = release
+
+                add(entry.key, entry.resource, entry.release)
+                return
+
+            if hasattr(self.g, key):
+                resource = getattr(self.g, key)
+                # Move the attribute out of ``g`` so the context's own
+                # teardown callback cannot close it early. The lease is now
+                # the only owner of this selected resource.
+                delattr(self.g, key)
+                add(
+                    key,
+                    resource,
+                    release if release is not None else _default_release(resource),
+                )
+                return
+
+            raise KeyError(f"No app context resource named {key!r}.")
+
+        def detach_registered(resource: t.Any) -> _ResourceEntry | None:
+            existing = next(
+                (
+                    entry
+                    for entry in self._resources.values()
+                    if entry.resource is resource
+                ),
+                None,
+            )
+
+            if existing is not None:
+                del self._resources[existing.key]
+
+            return existing
+
+        def select_object(
+            resource: t.Any, closer: t.Callable[..., t.Any] | None
+        ) -> None:
+            if isinstance(resource, _ResourceEntry):
+                add(resource.key, resource.resource, closer or resource.release)
+                return
+
+            existing = detach_registered(resource)
+
+            if existing is not None:
+                add(existing.key, resource, closer or existing.release)
+                return
+
+            add(
+                self._next_resource_key(resource),
+                resource,
+                closer or _default_release(resource),
+            )
+
+        if resources is None:
+            if keys:
+                for key in keys:
+                    if isinstance(key, str):
+                        select_name(key)
+                    else:
+                        select_object(key, release)
+            else:
+                for entry in list(self._resources.values()):
+                    del self._resources[entry.key]
+                    add(entry.key, entry.resource, release or entry.release)
+        elif isinstance(resources, cabc.Mapping):
+            for key, value in resources.items():
+                if not isinstance(key, str):
+                    raise TypeError("Resource mapping keys must be strings.")
+
+                if isinstance(value, _ResourceEntry):
+                    add(key, value.resource, release or value.release)
+                elif (
+                    isinstance(value, (tuple, list))
+                    and len(value) == 2
+                    and callable(value[1])
+                ):
+                    detach_registered(value[0])
+                    add(key, value[0], value[1])
+                else:
+                    detach_registered(value)
+                    add(key, value, release or _default_release(value))
+        elif isinstance(resources, (list, tuple, set, frozenset)):
+            for resource in resources:
+                if (
+                    isinstance(resource, tuple)
+                    and len(resource) == 2
+                    and isinstance(resource[0], str)
+                ):
+                    detach_registered(resource[1])
+                    add(
+                        resource[0],
+                        resource[1],
+                        release or _default_release(resource[1]),
+                    )
+                elif (
+                    isinstance(resource, tuple)
+                    and len(resource) == 2
+                    and callable(resource[1])
+                ):
+                    select_object(resource[0], resource[1])
+                else:
+                    select_object(resource, release)
+        else:
+            select_object(resources, release)
+
+        for key in selected_keys:
+            self._resources.pop(key, None)
+
+        return ContextLease(self, entries, name=name)
+
+    def borrow(
+        self,
+        *keys: str | t.Any,
+        resources: cabc.Mapping[str, t.Any]
+        | cabc.Iterable[t.Any]
+        | t.Any
+        | None = None,
+        release: t.Callable[..., t.Any] | None = None,
+        name: str | None = None,
+    ) -> ContextLease:
+        """Alias for :meth:`lease`."""
+        return self.lease(*keys, resources=resources, release=release, name=name)
+
+    lease_resources = lease
+    lifecycle_lease = lease
+    resource_lease = lease
+    lend = lease
+    lend_resources = lease
+    borrow_resources = borrow
+
+    def _release_resources(self) -> None:
+        """Release resources that were not transferred to a lease."""
+        entries = list(reversed(list(self._resources.values())))
+        self._resources.clear()
+        errors = _CollectErrors()
+
+        for entry in entries:
+            if entry.release is not None:
+                with errors:
+                    _call_release(entry.release, entry.resource)
+
+        errors.raise_any("Errors during app context resource release")
 
     @property
     def request(self) -> Request:
@@ -459,6 +1081,12 @@ class AppContext:
         :param exc: An unhandled exception that was raised while the context was
             active. Passed to teardown functions.
 
+        .. versionchanged:: 3.2
+            Resources registered with :meth:`add_resource` that were not
+            transferred to a :class:`ContextLease` are released after the
+            request and app context teardown callbacks. Leased resources are
+            left for the lease to release.
+
         .. versionchanged:: 0.9
             Added the ``exc`` argument.
         """
@@ -495,6 +1123,9 @@ class AppContext:
         with collect_errors:
             self.app.do_teardown_appcontext(self, exc)
 
+        with collect_errors:
+            self._release_resources()
+
         _cv_app.reset(self._cv_token)
         self._cv_token = None
 
@@ -523,6 +1154,78 @@ class AppContext:
             )
 
         return f"<{type(self).__name__} {id(self)} of {self.app.name}>"
+
+
+def lease_context_resources(
+    *keys: str | t.Any,
+    resources: cabc.Mapping[str, t.Any] | cabc.Iterable[t.Any] | t.Any | None = None,
+    release: t.Callable[..., t.Any] | None = None,
+    name: str | None = None,
+    ctx: AppContext | None = None,
+) -> ContextLease:
+    """Lease selected resources from the active app context.
+
+    This is the module-level form of :meth:`AppContext.lease`, for extensions
+    that do not already have a reference to the context object.
+
+    .. code-block:: python
+
+        leave = 0
+
+        @app.teardown_appcontext
+        def close_db(exc):
+            if not has_request_context() or not app_ctx.is_leased("db"):
+                ...
+
+        lease = lease_context_resources("db")
+
+    .. versionadded:: 3.2
+    """
+    if ctx is None and keys and isinstance(keys[0], AppContext):
+        ctx = keys[0]
+        keys = keys[1:]
+
+    if ctx is None:
+        ctx = _cv_app.get(None)
+
+    if ctx is None:
+        raise RuntimeError(
+            "'lease_context_resources' can only be used when an app context is active."
+        )
+
+    return ctx.lease(*keys, resources=resources, release=release, name=name)
+
+
+lease_context = lease_context_resources
+lease_app_context_resources = lease_context_resources
+borrow_context_resources = lease_context_resources
+lease = lease_context_resources
+borrow = borrow_context_resources
+context_lease = lease_context_resources
+
+
+def is_context_resource_leased(
+    resource_or_key: object, ctx: AppContext | None = None
+) -> bool:
+    """Check whether a resource is owned by an active :class:`ContextLease`.
+
+    If ``ctx`` is not given, the active app context is used. Returns ``False``
+    outside an app context.
+
+    .. versionadded:: 3.2
+    """
+    if ctx is None:
+        ctx = _cv_app.get(None)
+
+    if ctx is None:
+        return False
+
+    return ctx.is_leased(resource_or_key)
+
+
+LifecycleLease = ContextLease
+ResourceLease = ContextLease
+AppContextLease = ContextLease
 
 
 def __getattr__(name: str) -> t.Any:

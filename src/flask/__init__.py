@@ -3,9 +3,20 @@ from .app import Flask as Flask
 from .blueprints import Blueprint as Blueprint
 from .config import Config as Config
 from .ctx import after_this_request as after_this_request
+from .ctx import AppContext as AppContext
+from .ctx import AppContextLease as AppContextLease
+from .ctx import borrow_context_resources as borrow_context_resources
+from .ctx import context_lease as context_lease
+from .ctx import ContextLease as ContextLease
 from .ctx import copy_current_request_context as copy_current_request_context
 from .ctx import has_app_context as has_app_context
 from .ctx import has_request_context as has_request_context
+from .ctx import is_context_resource_leased as is_context_resource_leased
+from .ctx import lease_app_context_resources as lease_app_context_resources
+from .ctx import lease_context as lease_context
+from .ctx import lease_context_resources as lease_context_resources
+from .ctx import LifecycleLease as LifecycleLease
+from .ctx import ResourceLease as ResourceLease
 from .globals import current_app as current_app
 from .globals import g as g
 from .globals import request as request
@@ -37,3 +48,6 @@ from .templating import stream_template as stream_template
 from .templating import stream_template_string as stream_template_string
 from .wrappers import Request as Request
 from .wrappers import Response as Response
+
+lease = lease_context_resources
+Lease = ContextLease

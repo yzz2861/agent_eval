@@ -30,6 +30,12 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add an explicit resource lease API for extensions. ``AppContext.lease``,
+    ``lease_context_resources``, and ``stream_with_context(..., lease=...)``
+    hand selected app context resources to a stream without keeping the whole
+    context's teardown pending. Leased resources stay alive after the owning
+    context is popped and are released exactly once with a deterministic
+    order.
 
 
 Version 3.1.3

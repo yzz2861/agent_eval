@@ -61,7 +61,12 @@ def stream_with_context(
 
 
 def stream_with_context(
-    generator_or_function: t.Iterator[t.AnyStr] | t.Callable[..., t.Iterator[t.AnyStr]],
+    generator_or_function: t.Iterator[t.AnyStr]
+    | t.Callable[..., t.Iterator[t.AnyStr]]
+    | None = None,
+    *lease_args: t.Any,
+    lease: t.Any = None,
+    leases: t.Any = None,
 ) -> t.Iterator[t.AnyStr] | t.Callable[[t.Iterator[t.AnyStr]], t.Iterator[t.AnyStr]]:
     """Wrap a response generator function so that it runs inside the current
     request context. This keeps :data:`.request`, :data:`.session`, and :data:`.g`
@@ -111,17 +116,57 @@ def stream_with_context(
 
             return Response(stream_with_context(generate()))
 
+    A :class:`.ContextLease`, or a sequence of leases, can be passed with the
+    ``lease`` or ``leases`` keyword. The leases are released after the wrapped
+    generator is closed and before the borrowed app context is popped. This
+    guarantees the same cleanup order whether the generator raises, the
+    client closes the response, or the parent context is popped first.
+
+    .. code-block:: python
+
+        lease = current_app_ctx.lease("db")
+        return Response(stream_with_context(generate(), lease=lease))
+
     .. versionadded:: 0.9
+
+    .. versionchanged:: 3.2
+        Added the ``lease`` and ``leases`` parameters.
     """
+    if generator_or_function is None:
+
+        def with_lease(
+            function: t.Callable[..., t.Iterator[t.AnyStr]],
+        ) -> t.Callable[[], t.Iterator[t.AnyStr]]:
+            def decorator(*args: t.Any, **kwargs: t.Any) -> t.Any:
+                generator = function(*args, **kwargs)
+                return stream_with_context(
+                    generator, *lease_args, lease=lease, leases=leases
+                )
+
+            return update_wrapper(decorator, function)  # type: ignore[return-value]
+
+        return with_lease
+
     try:
         gen = iter(generator_or_function)  # type: ignore[arg-type]
     except TypeError:
 
         def decorator(*args: t.Any, **kwargs: t.Any) -> t.Any:
             gen = generator_or_function(*args, **kwargs)  # type: ignore[operator]
-            return stream_with_context(gen)
+            return stream_with_context(gen, *lease_args, lease=lease, leases=leases)
 
         return update_wrapper(decorator, generator_or_function)  # type: ignore[arg-type]
+
+    selected_leases: list[t.Any] = []
+
+    for item in (*lease_args, lease, leases):
+        if item is None:
+            continue
+
+        if isinstance(item, (list, tuple, set, frozenset)):
+            selected_leases.extend(item)
+        else:
+            selected_leases.append(item)
 
     def generator() -> t.Iterator[t.AnyStr]:
         if (ctx := _cv_app.get(None)) is None:
@@ -136,9 +181,21 @@ def stream_with_context(
             try:
                 yield from gen
             finally:
-                # Clean up in case the user wrapped a WSGI iterator.
+                errors = _CollectErrors()
+
+                # Close the user's iterator first so its cleanup can still
+                # read resources from the active app context.
                 if hasattr(gen, "close"):
-                    gen.close()
+                    with errors:
+                        gen.close()
+
+                # Release only the leases handed to this stream, in the order
+                # they were passed. Other resources stay owned by the context.
+                for selected_lease in selected_leases:
+                    with errors:
+                        selected_lease.release()
+
+                errors.raise_any("Errors during stream cleanup")
 
     # Execute the generator to the sentinel value. This captures the current
     # context and pushes it to preserve it. Further iteration will yield from

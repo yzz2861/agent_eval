@@ -167,6 +167,30 @@ functions in a way that does not depend on other callbacks. All callbacks are
 called even if any raise an error.
 
 
+Leasing Context Resources
+--------------------------
+
+Streaming responses may outlive the request or app context that created them.
+An extension that owns a resource, such as a database connection, can register
+it with :meth:`.AppContext.add_resource`, then explicitly hand selected
+resources to the stream with :meth:`.AppContext.lease`::
+
+    connection = app_ctx.add_resource(open_connection())
+    lease = app_ctx.lease(connection)
+    return Response(stream_with_context(generate(), lease=lease))
+
+The lease moves ownership of only the selected resources out of the context.
+Popping the context does not release them, and their normal teardown order is
+not delayed. Releasing the lease calls each release callback exactly once in
+reverse order, followed by any callbacks added with :meth:`.ContextLease.defer`.
+The lease may be released after the context has already been popped.
+
+The module-level :func:`.lease_context_resources` function is equivalent, using
+the active app context. Extensions that store resources in ``g`` can check
+:meth:`.AppContext.is_leased` from a teardown callback to avoid closing a
+resource that is still owned by a stream.
+
+
 How the Context Works
 ---------------------
 

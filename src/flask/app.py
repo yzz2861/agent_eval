@@ -30,6 +30,7 @@ from werkzeug.wrappers import Response as BaseResponse
 from . import cli
 from . import typing as ft
 from .ctx import AppContext
+from .ctx import ContextLease
 from .globals import _cv_app
 from .globals import app_ctx
 from .globals import g
@@ -1558,6 +1559,37 @@ class Flask(App):
         .. versionadded:: 0.9
         """
         return AppContext(self)
+
+    def lease_resources(
+        self,
+        *keys: str | t.Any,
+        resources: t.Mapping[str, t.Any] | t.Iterable[t.Any] | t.Any | None = None,
+        release: t.Callable[..., t.Any] | None = None,
+        name: str | None = None,
+        ctx: AppContext | None = None,
+    ) -> ContextLease:
+        """Lease selected resources from the active app context.
+
+        This is a convenience for extensions using :data:`.current_app`.
+        It delegates to :meth:`AppContext.lease`.
+
+        .. versionadded:: 3.2
+        """
+        from .ctx import lease_context_resources
+
+        return lease_context_resources(
+            *keys,
+            resources=resources,
+            release=release,
+            name=name,
+            ctx=ctx,
+        )
+
+    lease = lease_resources
+    lifecycle_lease = lease_resources
+    resource_lease = lease_resources
+    borrow = lease_resources
+    borrow_resources = lease_resources
 
     def request_context(self, environ: WSGIEnvironment) -> AppContext:
         """Create an :class:`.AppContext` with request information representing

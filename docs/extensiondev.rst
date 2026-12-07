@@ -187,6 +187,26 @@ app context ends. If it should only be valid during a request, or would not be
 used in the CLI outside a request, use :meth:`~flask.Flask.teardown_request`.
 
 
+Leasing Resources for Streams
+-----------------------------
+
+Some extensions own a resource that must remain available after the request
+handler returns, such as a database connection used by a streaming response.
+Rather than keeping the entire app context alive or closing and reopening the
+resource, register it with the context and transfer only what the stream needs::
+
+    connection = app_ctx.add_resource(open_connection())
+    lease = app_ctx.lease(connection)
+    return Response(stream_with_context(generate(), lease=lease))
+
+The lease keeps the selected resource out of the context's teardown path. When
+the generator finishes, raises, or is closed, ``stream_with_context`` closes the
+generator and releases the lease before popping the borrowed context. Releasing
+the lease runs resource callbacks in reverse acquisition order, so cleanup can
+still read other context state, and only resources owned by that lease are
+released.
+
+
 Views and Models
 ----------------
 

@@ -287,6 +287,11 @@ Stream Helpers
 
 .. autofunction:: stream_with_context
 
+.. autofunction:: lease_context_resources
+
+.. autoclass:: ContextLease
+   :members:
+
 Useful Internals
 ----------------
 
