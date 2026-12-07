@@ -1273,6 +1273,68 @@ Here are two examples::
     to do so.
 
 
+.. _lazy-module-compilation:
+
+Lazy Module Compilation
+-----------------------
+
+.. versionadded:: 3.2
+
+By default, importing a template prepares a module and evaluates its top-level
+root code. Macro definitions create callable objects, but top-level
+assignments, output expressions, filters, and other side effects run while
+the module is prepared.
+
+Set ``lazy_modules=True`` on :class:`~jinja2.Environment`
+to enable an explicit lazy module compilation mode:
+
+.. code-block:: python
+
+    env = Environment(loader=DictLoader(templates), lazy_modules=True)
+
+The compiler records the public top-level macros and exported variables in
+``template.lazy_exports``. An imported module is represented by
+:class:`~jinja2.lazy.LazyTemplateModule`; its export manifest and
+``dir(module)`` are available before the root body runs. Accessing
+``module.name`` advances the ordinary compiled root generator through
+top-level checkpoints until ``name`` is defined. The value is then
+cached on that module instance. Macro bodies remain lazy in every mode: they
+execute when the macro is called, not when its definition is materialized.
+
+This is useful for a report server that preloads many macro modules during
+cold start but uses only a subset on each request. If used definitions appear
+before unused top-level fragments, accessing only a used macro or export does
+not execute the later unused fragments. Statements before the requested
+definition still run in source order because the compiled template retains
+sequential top-level semantics. Rendering or stringifying the module itself
+consumes the remaining root body.
+
+The supported boundaries are:
+
+- Context imports: ``{% import ... with context %}`` creates a
+  separate lazy module backed by the current context, so macros and exported
+  values can resolve current render variables. Ordinary imports without
+  context use the cached module for the loaded template and its globals,
+  matching the usual import visibility rules.
+- Inheritance: an ``{% extends %}`` statement resolves the parent and
+  updates the context block registry when its top-level node is materialized.
+  The parent root is not rendered until the child module body is consumed,
+  for example by ``str(module)`` or an include. Blocks and
+  ``super()`` keep their normal inheritance behavior.
+- Async: ``enable_async=True`` supports lazy
+  ``{% import ... as %}`` and ``{% from ... import %}``.
+  Attribute access on an async lazy module returns an awaitable, and named
+  imports are awaited by generated code. Includes use the async body stream.
+  Synchronously calling ``str()`` on an async lazy module raises a
+  clear runtime error; await ``_jinja_body_stream()`` or render through
+  the async API.
+- Reloads: when a loader's uptodate check reports a changed source, the
+  environment cache replaces the :class:`~jinja2.Template`. Each new
+  template owns a new lazy module; a Python object retained from the previous
+  generation still references the old template and module and is never reused
+  by a later load.
+
+
 .. _expressions:
 
 Expressions

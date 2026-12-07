@@ -39,6 +39,8 @@ from .exceptions import TemplateRuntimeError
 from .exceptions import TemplatesNotFound
 from .exceptions import TemplateSyntaxError
 from .exceptions import UndefinedError
+from .lazy import AsyncLazyTemplateModule
+from .lazy import LazyTemplateModule
 from .lexer import get_lexer
 from .lexer import Lexer
 from .lexer import TokenStream
@@ -262,6 +264,16 @@ class Environment:
         `enable_async`
             If set to true this enables async template execution which
             allows using async functions and generators.
+
+        lazy_modules
+            If set to true, templates imported as modules use lazy module
+            objects.  The compiler records the top-level macro and variable
+            exports, but importing a module does not consume its root body.
+            A requested export is materialized when first accessed by
+            advancing the normal compiled root to that top-level definition.
+            This is intended for servers that preload many macro modules but
+            only use a subset during a request.  See the template
+            documentation for context, inheritance, and async boundaries.
     """
 
     #: if this environment is sandboxed.  Modifying this variable won't make
@@ -316,6 +328,7 @@ class Environment:
         auto_reload: bool = True,
         bytecode_cache: t.Optional["BytecodeCache"] = None,
         enable_async: bool = False,
+        lazy_modules: bool = False,
     ):
         # !!Important notice!!
         #   The constructor accepts quite a few arguments that should be
@@ -361,6 +374,11 @@ class Environment:
 
         # configurable policies
         self.policies = DEFAULT_POLICIES.copy()
+
+        # Opt-in mode for imported module templates.  Module objects expose
+        # the compiler's export manifest immediately and advance the normal
+        # root generator only when an exported name is accessed.
+        self.lazy_modules = lazy_modules
 
         # load extensions
         self.extensions = load_extensions(self, extensions)
@@ -408,6 +426,7 @@ class Environment:
         auto_reload: bool = missing,
         bytecode_cache: t.Optional["BytecodeCache"] = missing,
         enable_async: bool = missing,
+        lazy_modules: bool = missing,
     ) -> "te.Self":
         """Create a new overlay environment that shares all the data with the
         current environment except for cache and the overridden attributes.
@@ -452,6 +471,9 @@ class Environment:
 
         if enable_async is not missing:
             rv.is_async = enable_async
+
+        if lazy_modules is not missing:
+            rv.lazy_modules = lazy_modules
 
         return _environment_config_check(rv)
 
@@ -1157,7 +1179,11 @@ class Template:
     filename: str | None
     blocks: dict[str, t.Callable[[Context], t.Iterator[str]]]
     root_render_func: t.Callable[[Context], t.Iterator[str]]
-    _module: t.Optional["TemplateModule"]
+    _module: (
+        t.Union["TemplateModule", "LazyTemplateModule", "AsyncLazyTemplateModule"]
+        | None
+    )
+    lazy_exports: tuple[str, ...]
     _debug_info: str
     _uptodate: t.Callable[[], bool] | None
 
@@ -1182,6 +1208,7 @@ class Template:
         finalize: t.Callable[..., t.Any] | None = None,
         autoescape: bool | t.Callable[[str | None], bool] = False,
         enable_async: bool = False,
+        lazy_modules: bool = False,
     ) -> t.Any:  # it returns a `Template`, but this breaks the sphinx build...
         env = get_spontaneous_environment(
             cls.environment_class,  # type: ignore
@@ -1207,6 +1234,7 @@ class Template:
             False,
             None,
             enable_async,
+            lazy_modules,
         )
         return env.from_string(source, template_class=cls)
 
@@ -1254,6 +1282,7 @@ class Template:
         t.name = namespace["name"]
         t.filename = namespace["__file__"]
         t.blocks = namespace["blocks"]
+        t.lazy_exports = tuple(namespace.get("lazy_exports", ()))
 
         # render function and module
         t.root_render_func = namespace["root"]
@@ -1388,7 +1417,7 @@ class Template:
         vars: dict[str, t.Any] | None = None,
         shared: bool = False,
         locals: t.Mapping[str, t.Any] | None = None,
-    ) -> "TemplateModule":
+    ) -> "TemplateModule | LazyTemplateModule":
         """This method works like the :attr:`module` attribute when called
         without arguments but it will evaluate the template on every call
         rather than caching it.  It's also possible to provide
@@ -1396,6 +1425,8 @@ class Template:
         as for the :meth:`new_context` method.
         """
         ctx = self.new_context(vars, shared, locals)
+        if self.environment.lazy_modules:
+            return LazyTemplateModule(self, ctx)
         return TemplateModule(self, ctx)
 
     async def make_module_async(
@@ -1403,13 +1434,15 @@ class Template:
         vars: dict[str, t.Any] | None = None,
         shared: bool = False,
         locals: t.Mapping[str, t.Any] | None = None,
-    ) -> "TemplateModule":
+    ) -> "TemplateModule | AsyncLazyTemplateModule":
         """As template module creation can invoke template code for
         asynchronous executions this method must be used instead of the
         normal :meth:`make_module` one.  Likewise the module attribute
         becomes unavailable in async mode.
         """
         ctx = self.new_context(vars, shared, locals)
+        if self.environment.lazy_modules:
+            return AsyncLazyTemplateModule(self, ctx)
         return TemplateModule(
             self,
             ctx,
@@ -1417,7 +1450,9 @@ class Template:
         )
 
     @internalcode
-    def _get_default_module(self, ctx: Context | None = None) -> "TemplateModule":
+    def _get_default_module(
+        self, ctx: Context | None = None
+    ) -> "TemplateModule | LazyTemplateModule":
         """If a context is passed in, this means that the template was
         imported. Imported templates have access to the current
         template's globals by default, but they can only be accessed via
@@ -1445,7 +1480,7 @@ class Template:
 
     async def _get_default_module_async(
         self, ctx: Context | None = None
-    ) -> "TemplateModule":
+    ) -> "TemplateModule | AsyncLazyTemplateModule":
         if ctx is not None:
             keys = ctx.globals_keys - self.globals.keys()
 

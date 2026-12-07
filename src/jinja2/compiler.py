@@ -344,6 +344,9 @@ class CodeGenerator(NodeVisitor):
         self.debug_info: list[tuple[int, int]] = []
         self._write_debug_info: int | None = None
 
+        # Public top-level names emitted by the lazy module compilation mode.
+        self.lazy_export_names: set[str] = set()
+
         # the number of new lines before the next write()
         self._new_lines = 0
 
@@ -790,6 +793,8 @@ class CodeGenerator(NodeVisitor):
         ):
             return
         public_names = [x for x in vars if x[:1] != "_"]
+        if getattr(self.environment, "lazy_modules", False):
+            self.lazy_export_names.update(public_names)
         if len(vars) == 1:
             name = next(iter(vars))
             ref = frame.symbols.ref(name)
@@ -883,7 +888,19 @@ class CodeGenerator(NodeVisitor):
             self.writeline("parent_template = None")
         self.enter_frame(frame)
         self.pull_dependencies(node.body)
-        self.blockvisit(node.body, frame)
+        if self.environment.lazy_modules:
+            # Empty yields are checkpoints for LazyTemplateModule.  They do
+            # not change rendered output, but let a requested export stop the
+            # root generator immediately after its top-level definition.
+            self.writeline("pass")
+            for top_level_node in node.body:
+                try:
+                    self.visit(top_level_node, frame)
+                except CompilerExit:
+                    break
+                self.writeline('yield ""')
+        else:
+            self.blockvisit(node.body, frame)
         self.leave_frame(frame, with_python_scope=True)
         self.outdent()
 
@@ -941,6 +958,9 @@ class CodeGenerator(NodeVisitor):
         self.writeline(f"blocks = {{{blocks_kv_str}}}", extra=1)
         debug_kv_str = "&".join(f"{k}={v}" for k, v in self.debug_info)
         self.writeline(f"debug_info = {debug_kv_str!r}")
+        if getattr(self.environment, "lazy_modules", False):
+            lazy_exports = repr(tuple(sorted(self.lazy_export_names)))
+            self.writeline(f"lazy_exports = {lazy_exports}")
 
     def visit_Block(self, node: nodes.Block, frame: Frame) -> None:
         """Call a block and register it for the template."""
@@ -1080,10 +1100,19 @@ class CodeGenerator(NodeVisitor):
                 f"finally: {self.choose_async('await gen.aclose()', 'gen.close()')}"
             )
         elif self.environment.is_async:
-            self.writeline(
-                "for event in (await template._get_default_module_async())"
-                "._body_stream:"
-            )
+            if self.environment.lazy_modules:
+                body_name = self.temporary_identifier()
+                self.writeline(
+                    f"{body_name} = await (await "
+                    "template._get_default_module_async()"
+                    ")._jinja_body_stream()"
+                )
+                self.writeline(f"for event in {body_name}:")
+            else:
+                self.writeline(
+                    "for event in (await template._get_default_module_async())"
+                    "._body_stream:"
+                )
             loop_body()
         else:
             self.writeline("yield from template._get_default_module()._body_stream")
@@ -1129,10 +1158,11 @@ class CodeGenerator(NodeVisitor):
                 name, alias = name
             else:
                 alias = name
-            self.writeline(
-                f"{frame.symbols.ref(alias)} ="
-                f" getattr(included_template, {name!r}, missing)"
-            )
+            if self.environment.is_async and self.environment.lazy_modules:
+                getter = f"await included_template._jinja_lazy_get({name!r})"
+            else:
+                getter = f"getattr(included_template, {name!r}, missing)"
+            self.writeline(f"{frame.symbols.ref(alias)} = {getter}")
             self.writeline(f"if {frame.symbols.ref(alias)} is missing:")
             self.indent()
             # The position will contain the template name, and will be formatted
@@ -1337,6 +1367,8 @@ class CodeGenerator(NodeVisitor):
         self.newline()
         if frame.toplevel:
             if not node.name.startswith("_"):
+                if getattr(self.environment, "lazy_modules", False):
+                    self.lazy_export_names.add(node.name)
                 self.write(f"context.exported_vars.add({node.name!r})")
             self.writeline(f"context.vars[{node.name!r}] = ")
         self.write(f"{frame.symbols.ref(node.name)} = ")
