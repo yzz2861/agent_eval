@@ -10,6 +10,7 @@ import tempfile
 import time
 
 from .core import DEFAULT_SETTINGS, ENOVAL, Cache, Disk, Timeout
+from .pager import ScanPage, ScanRecord, scan_page
 from .persistent import Deque, Index
 
 
@@ -541,6 +542,50 @@ class FanoutCache:
         """Reverse iterate keys in cache including expired items."""
         iterators = (reversed(shard) for shard in reversed(self._shards))
         return it.chain.from_iterable(iterators)
+
+    def scan_page(self, tag, limit=100, cursor=None, update_epoch=None):
+        """Return one diagnostic page of rows matching `tag`.
+
+        Rows from all shards are merged in ``(tag, key)`` order without
+        holding any global lock. Each page returns an opaque JSON cursor that
+        may be saved and reused later. Resuming with a saved cursor reports
+        shards that were reset, shards whose scan completed before or after an
+        update epoch, and business keys whose rowid or store_time changed
+        while the cursor was idle.
+
+        :param tag: tag identifying rows; None scans untagged rows
+        :param int limit: maximum number of records on the page (default 100)
+        :param str cursor: cursor returned by an earlier page, or None
+        :param update_epoch: update boundary; mapping of shard index to
+            baseline epoch from :meth:`scan_epochs` or a single integer.
+            Shards at or below their baseline are reported
+            ``'pre-update'`` and later ones ``'post-update'``
+        :return: :class:`diskcache.pager.ScanPage`
+
+        """
+        return scan_page(
+            self,
+            tag,
+            limit=limit,
+            cursor=cursor,
+            update_epoch=update_epoch,
+        )
+
+    def scan_epochs(self):
+        """Return current write epoch of every shard.
+
+        Capture the mapping immediately before an update starts and pass it
+        as ``update_epoch`` to :meth:`scan_page`. Each shard is then reported
+        as ``'pre-update'`` while its epoch remains at the captured value and
+        ``'post-update'`` once the update writes to it.
+
+        :return: dict mapping shard index to write epoch
+
+        """
+        return {
+            index: shard.write_epoch()
+            for index, shard in enumerate(self._shards)
+        }
 
     def __len__(self):
         """Count of items in cache including expired items."""

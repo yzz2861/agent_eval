@@ -65,6 +65,7 @@ METADATA = {
     'size': 0,
     'hits': 0,
     'misses': 0,
+    'epoch': 0,
 }
 
 EVICTION_POLICY = {
@@ -575,6 +576,32 @@ class Cache:
             ' AFTER DELETE ON Cache FOR EACH ROW BEGIN'
             ' UPDATE Settings SET value = value - OLD.size'
             ' WHERE key = "size"; END'
+        )
+
+        # Use triggers to keep the write epoch monotonically increasing. The
+        # epoch changes on every row insert, update, or delete so that long
+        # running diagnostic scans can detect concurrent modifications and
+        # shard resets without holding a write lock.
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Settings_epoch_insert'
+            ' AFTER INSERT ON Cache FOR EACH ROW BEGIN'
+            ' UPDATE Settings SET value = value + 1'
+            ' WHERE key = "epoch"; END'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Settings_epoch_update'
+            ' AFTER UPDATE ON Cache FOR EACH ROW BEGIN'
+            ' UPDATE Settings SET value = value + 1'
+            ' WHERE key = "epoch"; END'
+        )
+
+        sql(
+            'CREATE TRIGGER IF NOT EXISTS Settings_epoch_delete'
+            ' AFTER DELETE ON Cache FOR EACH ROW BEGIN'
+            ' UPDATE Settings SET value = value + 1'
+            ' WHERE key = "epoch"; END'
         )
 
         # Create tag index if requested.
@@ -2204,6 +2231,98 @@ class Cache:
             raise Timeout(count) from None
 
         return count
+
+    def write_epoch(self):
+        """Return monotonically increasing write epoch of the database.
+
+        The epoch is incremented once per row inserted, updated, or deleted
+        by database triggers. Reads never modify it. Compare epochs recorded
+        at different times to determine whether a shard was written while a
+        diagnostic scan was in progress or while a saved cursor was idle.
+
+        :return: current write epoch
+
+        """
+        rows = self._sql(
+            'SELECT value FROM Settings WHERE key = "epoch"'
+        ).fetchall()
+        ((value,),) = rows
+        return value
+
+    def scan_state(self):
+        """Return ``(epoch, max_rowid)`` fingerprint of the shard.
+
+        The pair identifies shard resets relevant to a resumed scan. A shard
+        that continues receiving writes keeps its epoch increasing while a
+        recreated database starts over with a small epoch and rowid.
+
+        :return: tuple of current epoch and maximum Cache rowid (or 0 if empty)
+
+        """
+        sql = self._sql
+        ((epoch,),) = sql(
+            'SELECT value FROM Settings WHERE key = "epoch"'
+        ).fetchall()
+        ((max_rowid,),) = sql(
+            'SELECT COALESCE(MAX(rowid), 0) FROM Cache'
+        ).fetchall()
+        return epoch, max_rowid
+
+    def scan_page(self, tag, last_key=None, last_raw=None, limit=100):
+        """Return one keyset-ordered page of rows matching `tag`.
+
+        Rows are ordered by ``(key, raw)`` which is the same order used by
+        :meth:`iterkeys`. The query takes no write lock, so concurrent cache
+        writers keep running. Returned rows include the ``rowid`` and
+        ``store_time`` used by callers to detect subsequent per-key changes.
+
+        :param tag: tag identifying items; None scans untagged items
+        :param last_key: serialized key column from the previous page
+        :param last_raw: raw flag column from the previous page
+        :param int limit: maximum number of rows to return
+        :return: list of ``(key, raw, rowid, store_time)`` tuples
+
+        """
+        sql = self._sql
+
+        if last_key is None:
+            query = (
+                'SELECT key, raw, rowid, store_time FROM Cache'
+                ' WHERE tag IS ?'
+                ' ORDER BY key ASC, raw ASC LIMIT ?'
+            )
+            args = (tag, limit)
+        else:
+            query = (
+                'SELECT key, raw, rowid, store_time FROM Cache'
+                ' WHERE tag IS ? AND (key > ? OR (key = ? AND raw > ?))'
+                ' ORDER BY key ASC, raw ASC LIMIT ?'
+            )
+            args = (tag, last_key, last_key, last_raw, limit)
+
+        return sql(query, args).fetchall()
+
+    def scan_versions(self, records):
+        """Look up current identity of previously scanned rows.
+
+        :param records: iterable of ``(key, raw, rowid, store_time)`` tuples
+            captured from an earlier page
+        :return: dict mapping ``(key, raw)`` to the current
+            ``(rowid, store_time)`` tuple or ``None`` when the key is gone
+
+        """
+        sql = self._sql
+        result = {}
+
+        for key, raw, _rowid, _store_time in records:
+            rows = sql(
+                'SELECT rowid, store_time FROM Cache'
+                ' WHERE key = ? AND raw = ?',
+                (key, raw),
+            ).fetchall()
+            result[(key, raw)] = rows[0] if rows else None
+
+        return result
 
     def iterkeys(self, reverse=False):
         """Iterate Cache keys in database sort order.

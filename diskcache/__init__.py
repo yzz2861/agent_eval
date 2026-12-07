@@ -18,6 +18,7 @@ from .core import (
     UnknownFileWarning,
 )
 from .fanout import FanoutCache
+from .pager import ScanPage, ScanRecord
 from .persistent import Deque, Index
 from .recipes import (
     Averager,
@@ -44,6 +45,8 @@ __all__ = [
     'JSONDisk',
     'Lock',
     'RLock',
+    'ScanPage',
+    'ScanRecord',
     'Timeout',
     'UNKNOWN',
     'UnknownFileWarning',

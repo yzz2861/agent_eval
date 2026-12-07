@@ -23,6 +23,15 @@ Read the :ref:`FanoutCache tutorial <tutorial-fanoutcache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+Diagnostic Scans
+~~~~~~~~~~~~~~~~
+
+.. autoclass:: diskcache.ScanPage
+   :members:
+
+.. autoclass:: diskcache.ScanRecord
+   :members:
+
 DjangoCache
 -----------
 

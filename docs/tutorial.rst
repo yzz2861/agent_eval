@@ -471,6 +471,57 @@ TypeError will occur::
 Observe the lack of parenthenses after :meth:`memoize
 <diskcache.FanoutCache.memoize>` above.
 
+Diagnostic Page Scans
+~~~~~~~~~~~~~~~~~~~~~
+
+Media and data pipelines sometimes need a stable, paginated listing of
+cached rows by tag while background processes keep appending and deleting
+data. :meth:`FanoutCache.scan_page <diskcache.FanoutCache.scan_page>`
+returns one globally ordered page of rows matching a tag. Rows are merged
+across every shard in ``(tag, key)`` order using short, per-shard read
+queries. No global lock is taken, so writers are never frozen for the whole
+scan.
+
+Each shard maintains a monotonically increasing write epoch, incremented by
+database triggers on every row insert, update, or delete. The opaque JSON
+cursor returned with each page stores every shard's keyset position, epoch,
+maximum rowid, and the records emitted on the previous page. Save the cursor
+string anywhere durable and pass it back later, even from a new process.
+
+.. code-block:: python
+
+    cursor = None
+    while True:
+        page = cache.scan_page('media', limit=100, cursor=cursor)
+        for record in page.records:
+            print(record.shard, record.key, record.state)
+        cursor = page.cursor
+        if page.done:
+            break
+
+On resume, each shard is classified in ``page.shards`` as ``stable``,
+``modified``, ``reset``, or ``unknown``. A modified shard kept its identity
+but received writes; the records from the previous page are then revalidated
+with point lookups. Keys whose rowid or store time changed appear in
+``page.revalidated`` as ``'changed'`` and deleted keys as ``'missing'``. A
+recreated shard is reported in ``page.reset_shards`` and its previous keys are
+treated as missing.
+
+To distinguish rows scanned before an update from rows scanned afterwards,
+capture the per-shard epochs with :meth:`FanoutCache.scan_epochs
+<diskcache.FanoutCache.scan_epochs>` immediately before the update starts and
+pass the mapping as ``update_epoch``. The baseline is embedded in the cursor,
+so resumed pages keep reporting ``'pre-update'`` and ``'post-update'`` phases
+without repeating the argument.
+
+.. code-block:: python
+
+    baseline = cache.scan_epochs()
+    # ... background update begins ...
+    page = cache.scan_page('media', update_epoch=baseline)
+    for index, status in page.shards.items():
+        print(index, status['phase'], status['state'])
+
 .. _`Sharding`: https://en.wikipedia.org/wiki/Shard_(database_architecture)
 
 .. _tutorial-djangocache:
