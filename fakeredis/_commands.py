@@ -86,6 +86,11 @@ class Signature:
         for i, (arg, type_) in enumerate(zip(args_list, types)):
             if isinstance(type_, Key):
                 item = db.get(arg)
+                if item is not None:
+                    # Every command that looks a key up counts as an access to it, reads and writes alike, exactly
+                    # like redis' lookupKey. Diagnostics that must not disturb the statistics (OBJECT IDLETIME/FREQ)
+                    # take their key as plain bytes instead and never reach this hook.
+                    db.track_access(item)
                 default = None
                 if type_.type_ is not None and item is not None and type(item.value) is not type_.type_:
                     raise SimpleError(msgs.WRONGTYPE_MSG)

@@ -4,16 +4,29 @@ import heapq
 import itertools
 import random
 import threading
+import time
 import weakref
 from collections import defaultdict
 from collections.abc import Iterator, MutableMapping
 from typing import Any, Callable
 
 
+# Access-frequency counter a freshly created key starts with, like redis' LFU_INIT_VAL.
+LFU_INIT_VAL = 5
+
+# maxmemory-policy values under which redis tracks an LFU counter instead of an LRU clock.
+_LFU_POLICIES = (b"allkeys-lfu", b"volatile-lfu")
+
+
 class Database(MutableMapping):  # type: ignore
-    def __init__(self, lock: threading.Lock | None, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self, lock: threading.Lock | None, config: dict[bytes, bytes] | None = None, *args: Any, **kwargs: Any
+    ) -> None:
         self._dict: dict[bytes, Any] = dict(*args, **kwargs)
         self.time = 0.0
+        # The server's config, shared by reference so CONFIG SET applies at runtime. Access statistics are only
+        # simulated when it is known; a stand-alone Database tracks nothing.
+        self._config = config
         # (expiry, key) for every expiry ever stored, soonest first, so sweeping out expired keys only looks at the
         # ones that are due rather than at every key. Entries are not removed when a key is deleted or its expiry
         # changes: the stored item is the truth, and an entry that no longer matches it is skipped when it surfaces.
@@ -97,6 +110,47 @@ class Database(MutableMapping):  # type: ignore
         index = random.randrange(len(self._dict))
         return next(itertools.islice(self._dict, index, None))
 
+    @property
+    def lfu_policy(self) -> bool:
+        """Whether the server's maxmemory-policy selects LFU access-frequency tracking over LRU idle-time tracking."""
+        if self._config is None:
+            return False
+        return self._config.get(b"maxmemory-policy", b"noeviction").lower() in _LFU_POLICIES
+
+    def _config_int(self, name: bytes, default: int) -> int:
+        assert self._config is not None
+        try:
+            return int(self._config.get(name, str(default).encode()))
+        except ValueError:
+            return default
+
+    def track_access(self, item: Item) -> None:
+        """Record one access to `item`, updating the access statistic the maxmemory-policy selects.
+
+        Like redis' lookupKey: LRU policies stamp the item with the current clock, LFU policies decay then
+        probabilistically increment its frequency counter. Diagnostic reads (OBJECT IDLETIME/FREQ) and SCAN do not
+        go through here and never count as accesses.
+        """
+        if self._config is None:
+            return
+        now = self.time
+        if not self.lfu_policy:
+            item.lru = now
+            return
+        decay_time = self._config_int(b"lfu-decay-time", 1)
+        log_factor = self._config_int(b"lfu-log-factor", 10)
+        idle_seconds = now - item.lru
+        item.lru = now
+        if decay_time > 0 and idle_seconds > 0:
+            # The counter fades by one per lfu-decay-time minutes spent untouched.
+            periods = int(idle_seconds // (decay_time * 60))
+            if periods > 0:
+                item.lfu = max(0, item.lfu - periods)
+        if item.lfu < 255:
+            base = max(0, item.lfu - LFU_INIT_VAL)
+            if random.random() < 1.0 / (base * log_factor + 1):
+                item.lfu += 1
+
     def __getitem__(self, key: bytes) -> Any:
         item = self._dict[key]
         if self.expired(item):
@@ -131,11 +185,15 @@ class Database(MutableMapping):  # type: ignore
 class Item:
     """An item stored in the database"""
 
-    __slots__ = ["expireat", "value"]
+    __slots__ = ["expireat", "lfu", "lru", "value"]
 
     def __init__(self, value: Any) -> None:
         self.value = value
         self.expireat = None
+        # Access statistics: the clock of the last access (LRU policies) and the access-frequency counter (LFU
+        # policies). A fresh item starts as just-accessed with redis' initial counter, LFU_INIT_VAL.
+        self.lru: float = time.time()
+        self.lfu: int = LFU_INIT_VAL
 
 
 class CommandItem:
@@ -146,12 +204,19 @@ class CommandItem:
 
     def __init__(self, key: bytes, db: Database, item: CommandItem | None = None, default: Any = None) -> None:
         self._expireat: float | None
+        self.lru: float | None
+        self.lfu: int | None
         if item is None:
             self._value = default
             self._expireat = None
+            self.lru = None
+            self.lfu = None
         else:
             self._value = item.value
             self._expireat = item.expireat
+            # Carried so a command can move them to another key (RENAME) and writeback can keep them.
+            self.lru = item.lru
+            self.lfu = item.lfu
         self.key = key
         self.db = db
         self._modified = False
@@ -200,6 +265,9 @@ class CommandItem:
             item = self.db.setdefault(self.key, Item(None))
             item.value = self.value
             item.expireat = self.expireat
+            if self.lru is not None and self.lfu is not None:
+                item.lru = self.lru
+                item.lfu = self.lfu
             self.db.schedule_expiry(self.key, self.expireat)
             return
 

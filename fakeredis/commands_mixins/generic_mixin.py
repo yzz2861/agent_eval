@@ -231,6 +231,26 @@ class GenericCommandsMixin(CommandsMixinBase):
     def randomkey(self) -> bytes | None:
         return self._db.random_key()
 
+    @command(name="OBJECT IDLETIME", fixed=(bytes,), server_types=("redis", "valkey"))
+    def object_idletime(self, key: bytes) -> int | None:
+        """Seconds since the key was last read or written. Diagnostic only: never counts as an access itself."""
+        if self._db.lfu_policy:
+            raise SimpleError(msgs.OBJECT_IDLETIME_LFU_POLICY_MSG)
+        item = self._db.get(key)
+        if item is None:
+            return None
+        return max(0, int(self._db.time - item.lru))
+
+    @command(name="OBJECT FREQ", fixed=(bytes,), server_types=("redis", "valkey"))
+    def object_freq(self, key: bytes) -> int | None:
+        """The key's LFU access-frequency counter. Diagnostic only: never counts as an access itself."""
+        if not self._db.lfu_policy:
+            raise SimpleError(msgs.OBJECT_FREQ_NOT_LFU_POLICY_MSG)
+        item = self._db.get(key)
+        if item is None:
+            return None
+        return item.lfu
+
     @command(name="RENAME", fixed=(Key(), Key()))
     def rename(self, key: CommandItem, newkey: CommandItem) -> SimpleString:
         if not key:
@@ -238,6 +258,9 @@ class GenericCommandsMixin(CommandsMixinBase):
         if newkey.key != key.key:
             newkey.value = key.value
             newkey.expireat = key.expireat
+            # Redis moves the value object to the new name, so the access statistics move with it.
+            newkey.lru = key.lru
+            newkey.lfu = key.lfu
             key.value = None
         return OK
 
@@ -264,6 +287,12 @@ class GenericCommandsMixin(CommandsMixinBase):
             expireat = None
         else:
             expireat = self._db.time + ttl / 1000.0
+        if key:
+            # RESTORE REPLACE deletes the existing key and creates a new one: the restored key is a new entity,
+            # so its access statistics start fresh rather than inheriting the replaced key's.
+            del self._db[key.key]
+            key.lru = None
+            key.lfu = None
         key.value = pickle.loads(value)
         key.expireat = expireat
         return OK

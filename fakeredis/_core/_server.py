@@ -132,9 +132,13 @@ class FakeServer:
         Configuration options:
         - `requirepass`: The password required to authenticate to the server.
         - `aclfile`: The path to the ACL file.
+        - `maxmemory-policy`: Selects the access statistics simulated for cold-key detection: LRU idle time under
+          LRU policies (the default), LFU access frequency under `allkeys-lfu`/`volatile-lfu`.
+        - `lfu-log-factor` / `lfu-decay-time`: Tuning for the LFU counter, as in redis.
         """
         self.lock = threading.Lock()
-        self.dbs: dict[int, Database] = defaultdict(lambda: Database(self.lock))
+        self.config: dict[bytes, bytes] = config or {}
+        self.dbs: dict[int, Database] = defaultdict(lambda: Database(self.lock, self.config))
         # Maps channel/pattern to a weak set of sockets
         self.script_cache: dict[bytes, bytes] = {}  # Maps SHA1 to the script source
         self.subscribers: dict[bytes, weakref.WeakSet[Any]] = defaultdict(weakref.WeakSet)
@@ -152,7 +156,6 @@ class FakeServer:
         if server_type not in ("redis", "dragonfly", "valkey", "kividb"):
             raise ValueError(f"Unsupported server type: {server_type}")
         self.server_type: ServerType = server_type
-        self.config: dict[bytes, bytes] = config or {}
         self.acl: AccessControlList = AccessControlList()
         self.clients: dict[str, dict[str, Any]] = {}
         self._next_client_id = 1

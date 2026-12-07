@@ -148,6 +148,14 @@ RESTORE_KEY_EXISTS = "BUSYKEY Target key name already exists."
 RESTORE_INVALID_CHECKSUM_MSG = "ERR DUMP payload version or checksum are wrong"
 
 RESTORE_INVALID_TTL_MSG = "ERR Invalid TTL value, must be >= 0"
+OBJECT_IDLETIME_LFU_POLICY_MSG = (
+    "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between "
+    "maxmemory policies at runtime LFU and LRU data will take some time to adjust."
+)
+OBJECT_FREQ_NOT_LFU_POLICY_MSG = (
+    "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching "
+    "between maxmemory policies at runtime LFU and LRU data will take some time to adjust."
+)
 JSON_WRONG_REDIS_TYPE = "ERR Existing key has wrong Redis type"
 JSON_KEY_NOT_FOUND = "ERR could not perform this operation on a key that doesn't exist"
 JSON_PATH_NOT_FOUND_OR_NOT_STRING = "ERR Path '{}' does not exist or not a string"
