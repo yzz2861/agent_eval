@@ -9,11 +9,16 @@ if TYPE_CHECKING:
     from .core import Connection
 
 
+class ClosedCursorError(ValueError, sqlite3.ProgrammingError):
+    """Raised when a cursor is used after it has been closed."""
+
+
 class Cursor:
     def __init__(self, conn: "Connection", cursor: sqlite3.Cursor) -> None:
         self.iter_chunk_size = conn._iter_chunk_size
         self._conn = conn
         self._cursor = cursor
+        self._closed = False
 
     def __aiter__(self) -> AsyncIterator[sqlite3.Row]:
         """The cursor proxy is also an async iterator."""
@@ -29,6 +34,10 @@ class Cursor:
 
     async def _execute(self, fn, *args, **kwargs):
         """Execute the given function on the shared connection's thread."""
+        if self._closed:
+            raise ClosedCursorError(
+                "Cannot operate on a closed cursor (Cursor closed)."
+            )
         return await self._conn._execute(fn, *args, **kwargs)
 
     async def execute(
@@ -69,7 +78,17 @@ class Cursor:
 
     async def close(self) -> None:
         """Close the cursor."""
-        await self._execute(self._cursor.close)
+        if self._closed:
+            return
+        self._closed = True
+        await self._conn._execute(self._cursor.close)
+
+    async def _close_for_scope(self) -> None:
+        """Close the cursor as part of a read scope shutdown."""
+        if self._closed:
+            return
+        self._closed = True
+        await self._conn._execute(self._cursor.close)
 
     @property
     def rowcount(self) -> int:

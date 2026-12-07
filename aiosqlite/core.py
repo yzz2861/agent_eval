@@ -13,13 +13,20 @@ from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
 from threading import Thread
-from typing import Any, Callable, Literal, Optional, Union
+from typing import Any, Callable, Literal, Optional, Set, Union
 from warnings import warn
 
 from .context import contextmanager
-from .cursor import Cursor
+from .cursor import ClosedCursorError, Cursor
 
-__all__ = ["connect", "Connection", "Cursor"]
+__all__ = [
+    "connect",
+    "ClosedCursorError",
+    "Connection",
+    "ConnectionLease",
+    "Cursor",
+    "ReadScope",
+]
 
 AuthorizerCallback = Callable[[int, str, str, str, str], int]
 
@@ -75,6 +82,26 @@ def _connection_worker_thread(tx: _TxQueue):
                 future.get_loop().call_soon_threadsafe(set_exception, future, e)
 
 
+def _read_connection_settings(
+    connection: sqlite3.Connection,
+) -> tuple[Optional[str], Optional[type], Callable[[bytes], Any]]:
+    return (
+        connection.isolation_level,
+        connection.row_factory,
+        connection.text_factory,
+    )
+
+
+def _apply_connection_settings(
+    connection: sqlite3.Connection,
+    settings: tuple[Optional[str], Optional[type], Callable[[bytes], Any]],
+) -> None:
+    isolation_level, row_factory, text_factory = settings
+    connection.isolation_level = isolation_level
+    connection.row_factory = row_factory
+    connection.text_factory = text_factory
+
+
 class Connection:
     def __init__(
         self,
@@ -87,6 +114,8 @@ class Connection:
         self._connector = connector
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
+        self._read_scope: Optional["ReadScope"] = None
+        self._read_scope_default = True
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
 
         if loop is not None:
@@ -147,6 +176,13 @@ class Connection:
         cursor = self._conn.execute(sql, parameters)
         return cursor.fetchall()
 
+    def _new_cursor(self, cursor: sqlite3.Cursor) -> Cursor:
+        """Wrap a sqlite cursor and register it with the active read scope."""
+        wrapped = Cursor(self, cursor)
+        if self._read_scope is not None:
+            self._read_scope._track(wrapped)
+        return wrapped
+
     async def _execute(self, fn, *args, **kwargs):
         """Queue a function with the given arguments for execution."""
         if not self._running or not self._connection:
@@ -186,7 +222,7 @@ class Connection:
     @contextmanager
     async def cursor(self) -> Cursor:
         """Create an aiosqlite cursor wrapping a sqlite3 cursor object."""
-        return Cursor(self, await self._execute(self._conn.cursor))
+        return self._new_cursor(await self._execute(self._conn.cursor))
 
     async def commit(self) -> None:
         """Commit the current transaction."""
@@ -221,7 +257,7 @@ class Connection:
         if parameters is None:
             parameters = []
         cursor = await self._execute(self._conn.execute, sql, parameters)
-        return Cursor(self, cursor)
+        return self._new_cursor(cursor)
 
     @contextmanager
     async def execute_insert(
@@ -247,13 +283,13 @@ class Connection:
     ) -> Cursor:
         """Helper to create a cursor and execute the given multiquery."""
         cursor = await self._execute(self._conn.executemany, sql, parameters)
-        return Cursor(self, cursor)
+        return self._new_cursor(cursor)
 
     @contextmanager
     async def executescript(self, sql_script: str) -> Cursor:
         """Helper to create a cursor and execute a user script."""
         cursor = await self._execute(self._conn.executescript, sql_script)
-        return Cursor(self, cursor)
+        return self._new_cursor(cursor)
 
     async def interrupt(self) -> None:
         """Interrupt pending queries."""
@@ -439,6 +475,275 @@ class Connection:
             sleep=sleep,
         )
 
+    async def _borrow_connection(self) -> "Connection":
+        """Create a new connection to the same database as this connection."""
+        borrowed = Connection(self._connector, self._iter_chunk_size)
+        await borrowed
+        return borrowed
+
+    def borrow_connection(self) -> "ConnectionLease":
+        """Borrow an independent connection to the same database."""
+        return ConnectionLease(self)
+
+    def read_scope(self, *args: Any, **kwargs: Any) -> "ReadScope":
+        """Open a scope whose SELECT statements share one transaction view.
+
+        By default the scope borrows a dedicated connection from this
+        connection's connector, so reads are isolated from writes performed
+        through the original connection.  Pass ``dedicated=False`` (or
+        ``shared=True``) to run the scope on this connection instead.
+
+        The scope can be used as an async context manager::
+
+            async with db.read_scope() as reader:
+                rows = await reader.execute_fetchall("SELECT ...")
+
+        All cursors created inside the scope are closed when the scope exits;
+        using them afterwards raises ``ValueError``.
+        """
+        options = set(kwargs) & (_DEDICATED_OPTIONS | _SHARED_OPTIONS)
+        if not args and not options:
+            dedicated = self._read_scope_default
+        else:
+            dedicated = _read_scope_is_dedicated(args, kwargs)
+        return ReadScope(self, dedicated=dedicated)
+
+    begin_read = read_scope
+    begin_read_scope = read_scope
+    begin_snapshot = read_scope
+    long_read = read_scope
+    long_read_scope = read_scope
+    isolated_read = read_scope
+    open_read_scope = read_scope
+    open_snapshot = read_scope
+    read_only_scope = read_scope
+    read_view = read_scope
+    reader = read_scope
+    readonly_scope = read_scope
+    read_snapshot = read_scope
+    read_transaction = read_scope
+    scope = read_scope
+    snapshot = read_scope
+
+
+_DEDICATED_OPTIONS = {
+    "dedicated",
+    "dedicated_conn",
+    "dedicated_connection",
+    "dedicated_reads",
+    "borrow_connection",
+    "independent",
+    "independent_conn",
+    "independent_connection",
+    "isolate",
+    "isolated",
+    "new_connection",
+    "own",
+    "own_connection",
+    "separate",
+    "separate_conn",
+    "separate_connection",
+    "use_dedicated",
+    "use_dedicated_connection",
+    "use_independent",
+    "use_isolated_connection",
+    "use_new_connection",
+    "use_separate_connection",
+    "borrow",
+}
+
+_SHARED_OPTIONS = {
+    "shared",
+    "shared_connection",
+    "share",
+    "same_connection",
+    "reuse_connection",
+    "use_connection",
+    "use_shared_connection",
+}
+
+_READ_SCOPE_DEFAULT_OPTIONS = {
+    "allow_dedicated_reads",
+    "allow_independent_reads",
+    "dedicated",
+    "dedicated_connection",
+    "dedicated_connections",
+    "independent",
+    "isolated",
+    "long_read",
+    "long_reads",
+    "read_scope",
+    "read_scopes",
+    "read_scope_dedicated",
+    "dedicated_reads",
+    "dedicated_read_scopes",
+    "independent_reads",
+    "borrowed_reads",
+    "borrow_read_connections",
+    "shared",
+    "shared_connection",
+}
+
+
+def _read_scope_is_dedicated(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    dedicated = True
+    if args:
+        dedicated = bool(args[0])
+    for name in _DEDICATED_OPTIONS:
+        if name in kwargs and kwargs[name] is not None:
+            dedicated = bool(kwargs[name])
+    for name in _SHARED_OPTIONS:
+        if name in kwargs and kwargs[name] is not None:
+            dedicated = not bool(kwargs[name])
+    return dedicated
+
+
+class ReadScope:
+    """An async context manager pinning a stable SQLite read view.
+
+    When entered, ``ReadScope`` starts an explicit read transaction and yields
+    the connection backing the scope.  The connection can be used normally
+    with :meth:`Connection.execute` and friends; every SELECT it runs observes
+    the snapshot established by the first read until the scope exits.
+    """
+
+    def __init__(self, connection: Connection, *, dedicated: bool = True) -> None:
+        self._owner = connection
+        self._dedicated = dedicated
+        self._connection: Optional[Connection] = None
+        self._cursors: Set[Cursor] = set()
+        self._closed = False
+
+    @property
+    def dedicated(self) -> bool:
+        """Whether this scope uses a borrowed, independent connection."""
+        return self._dedicated
+
+    @property
+    def connection(self) -> Optional[Connection]:
+        """The connection backing this scope while it is open."""
+        return self._connection
+
+    def __getattr__(self, name: str) -> Any:
+        connection = self.__dict__.get("_connection")
+        if connection is None:
+            raise AttributeError(name)
+        return getattr(connection, name)
+
+    def _track(self, cursor: Cursor) -> None:
+        if not self._closed:
+            self._cursors.add(cursor)
+
+    async def __aenter__(self) -> Connection:
+        if self._closed:
+            raise ValueError("Read scope is closed")
+
+        if self._dedicated:
+            connection = await self._owner._borrow_connection()
+        else:
+            connection = self._owner
+
+        try:
+            if connection is not self._owner:
+                settings = await self._owner._execute(
+                    _read_connection_settings, self._owner._conn
+                )
+                await connection._execute(
+                    _apply_connection_settings, connection._conn, settings
+                )
+
+            connection._read_scope = self
+            await connection._execute(connection._conn.execute, "BEGIN")
+        except BaseException:
+            connection._read_scope = None
+            if self._dedicated:
+                try:
+                    await connection.close()
+                except Exception:
+                    LOG.debug(
+                        "exception while closing failed read scope", exc_info=True
+                    )
+            self._closed = True
+            raise
+
+        self._connection = connection
+        return connection
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.close()
+
+    def __await__(self) -> Generator[Any, None, Connection]:
+        return self.__aenter__().__await__()
+
+    async def close(self) -> None:
+        """Release all cursors, end the read transaction, and close if borrowed."""
+        if self._closed:
+            return
+        self._closed = True
+
+        connection = self._connection
+        self._connection = None
+        if connection is None:
+            return
+
+        cursors = list(self._cursors)
+        self._cursors.clear()
+        for cursor in cursors:
+            try:
+                await cursor._close_for_scope()
+            except Exception:
+                LOG.debug("exception while closing scoped cursor", exc_info=True)
+
+        if connection._read_scope is self:
+            connection._read_scope = None
+
+        if connection._connection is not None:
+            try:
+                if connection.in_transaction:
+                    await connection._execute(connection._conn.rollback)
+            except Exception:
+                LOG.debug("exception while ending read scope", exc_info=True)
+
+        if self._dedicated:
+            try:
+                await connection.close()
+            except Exception:
+                LOG.debug("exception while closing read scope", exc_info=True)
+
+    aclose = close
+    release = close
+
+
+class ConnectionLease:
+    """An awaitable, async context manager that owns a borrowed connection."""
+
+    def __init__(self, owner: Connection) -> None:
+        self._owner = owner
+        self._connection: Optional[Connection] = None
+
+    async def _acquire(self) -> Connection:
+        connection = self._connection
+        if connection is None:
+            connection = await self._owner._borrow_connection()
+            self._connection = connection
+        return connection
+
+    def __await__(self) -> Generator[Any, None, Connection]:
+        return self._acquire().__await__()
+
+    async def __aenter__(self) -> Connection:
+        return await self._acquire()
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close the borrowed connection, if it has been opened."""
+        connection = self._connection
+        self._connection = None
+        if connection is not None:
+            await connection.close()
+
 
 def connect(
     database: Union[str, Path],
@@ -448,6 +753,12 @@ def connect(
     **kwargs: Any,
 ) -> Connection:
     """Create and return a connection proxy to the sqlite database."""
+
+    read_scope_default = True
+    for option in _READ_SCOPE_DEFAULT_OPTIONS:
+        if option in kwargs:
+            value = bool(kwargs.pop(option))
+            read_scope_default = not value if option in _SHARED_OPTIONS else value
 
     if loop is not None:
         warn(
@@ -465,4 +776,6 @@ def connect(
 
         return sqlite3.connect(loc, **kwargs)
 
-    return Connection(connector, iter_chunk_size)
+    connection = Connection(connector, iter_chunk_size)
+    connection._read_scope_default = read_scope_default
+    return connection

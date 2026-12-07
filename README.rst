@@ -54,6 +54,21 @@ aiosqlite also replicates most of the advanced features of ``sqlite3``:
         await db.execute('INSERT INTO foo some_table')
         assert db.total_changes > 0
 
+Long-running reads can borrow a dedicated connection and share one stable
+SQLite snapshot across several SELECT statements:
+
+.. code-block:: python
+
+    async with db.read_scope() as reader:
+        first = await reader.execute_fetchall('SELECT batch_id FROM batches')
+        await asyncio.sleep(1)
+        second = await reader.execute_fetchall('SELECT batch_id FROM batches')
+        assert first == second
+
+Writes can continue through the original connection, or through other
+connections, while the scope is open.  In WAL mode, releasing the scope
+allows a WAL checkpoint to complete.
+
 
 Install
 -------

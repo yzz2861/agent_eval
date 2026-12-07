@@ -12,6 +12,19 @@ Connection
 .. autoclass:: Connection
     :special-members: __aenter__, __aexit__, __await__
 
+.. automethod:: Connection.read_scope
+
+.. automethod:: Connection.borrow_connection
+
+Read scopes
+-----------
+
+.. autoclass:: ReadScope
+    :members: dedicated, connection, close, __aenter__, __aexit__, __await__
+
+.. autoclass:: ConnectionLease
+    :members: close, __aenter__, __aexit__, __await__
+
 Cursors
 -------
 
@@ -20,6 +33,9 @@ Cursors
 
 Errors
 ------
+
+.. autoexception:: ClosedCursorError
+    :members:
 
 .. autoexception:: Warning
     :members:
@@ -48,4 +64,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

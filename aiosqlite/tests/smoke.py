@@ -535,3 +535,134 @@ class SmokeTest(IsolatedAsyncioTestCase):
         loop.close()
 
         db.stop()
+
+
+class ReadScopeTest(IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        setup_logger()
+
+    def setUp(self):
+        td = TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.db = Path(td.name).resolve() / "test.db"
+
+    async def test_parallel_reads_see_one_snapshot_and_checkpoint(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("PRAGMA wal_autocheckpoint=0")
+            await db.execute(
+                "CREATE TABLE batches (id INTEGER PRIMARY KEY, batch TEXT)"
+            )
+            await db.execute("INSERT INTO batches VALUES (1, 'v1')")
+            await db.commit()
+
+            async with db.read_scope() as reader1:
+                async with db.read_scope() as reader2:
+                    first1 = await reader1.execute_fetchall("SELECT batch FROM batches")
+                    first2 = await reader2.execute_fetchall("SELECT batch FROM batches")
+                    self.assertEqual(first1, [("v1",)])
+                    self.assertEqual(first2, [("v1",)])
+
+                    async with aiosqlite.connect(self.db) as writer:
+                        await writer.execute("UPDATE batches SET batch='v2' WHERE id=1")
+                        await writer.commit()
+
+                    self.assertFalse(db.in_transaction)
+                    self.assertEqual(
+                        await reader1.execute_fetchall("SELECT batch FROM batches"),
+                        [("v1",)],
+                    )
+                    self.assertEqual(
+                        await reader2.execute_fetchall("SELECT batch FROM batches"),
+                        [("v1",)],
+                    )
+
+            async with db.read_scope() as latest:
+                self.assertEqual(
+                    await latest.execute_fetchall("SELECT batch FROM batches"),
+                    [("v2",)],
+                )
+
+            async with aiosqlite.connect(self.db) as checker:
+                checkpoint = await checker.execute_fetchall(
+                    "PRAGMA wal_checkpoint(TRUNCATE)"
+                )
+                self.assertEqual(checkpoint[0][0], 0)
+
+    async def test_scope_closes_unfinished_cursors(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("PRAGMA wal_autocheckpoint=0")
+            await db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            await db.execute("INSERT INTO items VALUES (1), (2), (3)")
+            await db.commit()
+
+            async with db.read_scope() as reader:
+                cursor = await reader.execute("SELECT * FROM items")
+                await cursor.fetchone()
+
+            with self.assertRaisesRegex(ValueError, "Cursor closed"):
+                await cursor.fetchall()
+            with self.assertRaisesRegex(ValueError, "Cursor closed"):
+                await cursor.execute("SELECT * FROM items")
+
+            checkpoint = await db.execute_fetchall("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.assertEqual(checkpoint[0][0], 0)
+
+    async def test_scope_reads_are_isolated_from_regular_execute(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            await db.execute("INSERT INTO items VALUES (1)")
+            await db.commit()
+
+            async with db.read_scope() as reader:
+                self.assertTrue(reader.in_transaction)
+                self.assertFalse(db.in_transaction)
+
+                self.assertEqual(
+                    await reader.execute_fetchall("SELECT count(*) FROM items"),
+                    [(1,)],
+                )
+
+                await db.execute("INSERT INTO items VALUES (2)")
+                await db.commit()
+                self.assertFalse(db.in_transaction)
+
+                self.assertEqual(
+                    await reader.execute_fetchall("SELECT count(*) FROM items"),
+                    [(1,)],
+                )
+                self.assertEqual(
+                    await db.execute_fetchall("SELECT count(*) FROM items"),
+                    [(2,)],
+                )
+
+    async def test_borrow_connection(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            await db.execute("INSERT INTO items VALUES (1)")
+            await db.commit()
+
+            reader = await db.borrow_connection()
+            self.assertIsNot(reader, db)
+            self.assertEqual(
+                await reader.execute_fetchall("SELECT * FROM items"), [(1,)]
+            )
+            await reader.close()
+
+            async with db.borrow_connection() as reader:
+                self.assertEqual(
+                    await reader.execute_fetchall("SELECT * FROM items"), [(1,)]
+                )
+
+    async def test_shared_scope_uses_owner_connection(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+
+            async with db.read_scope(shared=True) as reader:
+                self.assertIs(reader, db)
+                self.assertTrue(reader.in_transaction)
+
+            self.assertFalse(db.in_transaction)
