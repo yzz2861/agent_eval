@@ -12,6 +12,22 @@ Connection
 .. autoclass:: Connection
     :special-members: __aenter__, __aexit__, __await__
 
+.. automethod:: Connection.fence
+.. automethod:: Connection.queue_fence
+
+Queue fences
+------------
+
+.. autoclass:: Fence
+
+.. autoclass:: FenceResult
+
+.. autoclass:: WorkItemReport
+
+.. autoclass:: WorkStatus
+
+.. autoexception:: WorkItemBlocked
+
 Cursors
 -------
 
@@ -48,4 +64,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

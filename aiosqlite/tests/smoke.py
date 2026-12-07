@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import patch
 
@@ -469,6 +469,185 @@ class SmokeTest(IsolatedAsyncioTestCase):
 
         # no error
         await db.close()
+
+    async def test_queue_fence_classifies_cancelled_work(self):
+        """A fence distinguishes writes that ran from ones fenced off."""
+        gate = Event()
+        entered = Event()
+        self.addCleanup(gate.set)
+
+        def hold():
+            entered.set()
+            gate.wait(5)
+            return 7
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table fence_test (v integer)")
+            await db.create_function("hold", 0, hold)
+
+            # This write is already executing in the worker thread, inside hold().
+            in_flight = asyncio.create_task(
+                db.execute("insert into fence_test values (hold())")
+            )
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, entered.wait, 5)
+            self.assertTrue(entered.is_set())
+
+            # Cancel the first independent waiter before the fence. The write
+            # itself is already in the worker and must not be rolled back.
+            in_flight.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await in_flight
+
+            abandoned = asyncio.create_task(
+                db.execute("insert into fence_test values (2)")
+            )
+            failing = asyncio.create_task(
+                db.execute("insert into no_such_fence_table values (3)")
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+            fence_batch = db.fence()
+            old_batch = db.current_batch
+            self.assertGreater(old_batch, fence_batch.batch)
+
+            # Cancel the second independent waiter after the fence. This item
+            # was queued but has not reached the worker yet, so it gets blocked.
+            abandoned.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await abandoned
+
+            # Cancelling fence waiters must not cancel the fence itself.
+            waiter = asyncio.create_task(fence_batch.wait())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+
+            second_handle = db.fence()
+            self.assertEqual(second_handle.batch, fence_batch.batch)
+            waiter = asyncio.create_task(second_handle.wait())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+
+            # Later SQL belongs to the new batch and is not part of this fence.
+            later = asyncio.create_task(
+                db.execute("insert into fence_test values (4)")
+            )
+            await asyncio.sleep(0)
+
+            gate.set()
+            result = await db.fence()
+            self.assertEqual(result.batch, fence_batch.batch)
+            self.assertEqual(db.current_batch, old_batch)
+
+            with self.assertRaises(OperationalError) as failing_error:
+                await failing
+            await later
+
+            # The fence contains only work from the sealed batch: the connect,
+            # create table, create function, and in-flight write all executed;
+            # the abandoned write was blocked; the bad SQL failed.
+            self.assertEqual(len(result.executed), 4)
+            self.assertEqual(len(result.blocked), 1)
+            self.assertEqual(len(result.failed), 1)
+            self.assertTrue(all(item.batch == result.batch for item in result.items))
+
+            blocked = result.blocked[0]
+            self.assertIsInstance(blocked.error, aiosqlite.WorkItemBlocked)
+
+            failed = result.failed[0]
+            self.assertIsInstance(failed.error, sqlite3.OperationalError)
+            self.assertIn("no such table", str(failed.error))
+            self.assertIs(failed.error, failing_error.exception)
+
+            await db.commit()
+            async with db.execute("select v from fence_test order by v") as cursor:
+                rows = await cursor.fetchall()
+
+        # hold() completed despite its waiter being cancelled (7), and the later
+        # batch wrote 4. The fenced-off write 2 and failed write 3 never landed.
+        self.assertEqual(rows, [(4,), (7,)])
+
+    async def test_queue_fence_empty_and_repeat_wait(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table empty_fence (v integer)")
+
+            fence = db.fence()
+            first = await fence
+            second = await fence
+            self.assertEqual(first, second)
+            self.assertEqual(first.blocked, ())
+            self.assertEqual(first.failed, ())
+            self.assertTrue(first.executed)
+
+            # Without new work, a fresh call resumes the completed fence.
+            resumed = await db.fence()
+            self.assertEqual(resumed.batch, first.batch)
+            self.assertEqual(resumed, first)
+
+            # New work belongs to the next batch, sealed by a newer fence.
+            await db.execute("insert into empty_fence values (1)")
+            next_fence = db.fence()
+            self.assertGreater(next_fence.batch, first.batch)
+            result = await next_fence
+            self.assertEqual(result.batch, next_fence.batch)
+            self.assertEqual(len(result.executed), 1)
+            self.assertEqual(result.items[0].batch, result.batch)
+
+    async def test_queue_fence_attributes_in_flight_sqlite_failure(self):
+        gate = Event()
+        entered = Event()
+        self.addCleanup(gate.set)
+
+        def hold():
+            entered.set()
+            gate.wait(5)
+            return 5
+
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute(
+                "create table fence_failure (v integer, k integer unique)"
+            )
+            await db.execute("insert into fence_failure values (0, 1)")
+            await db.create_function("hold", 0, hold)
+
+            # The duplicate k=1 is only discovered after hold() returns, while
+            # the statement is already executing in the worker thread.
+            in_flight = asyncio.create_task(
+                db.execute("insert into fence_failure values (hold(), 1)")
+            )
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, entered.wait, 5)
+            self.assertTrue(entered.is_set())
+
+            in_flight.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await in_flight
+
+            fence = db.fence()
+            waiter = asyncio.create_task(fence.wait())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+
+            gate.set()
+            result = await db.fence()
+
+            self.assertEqual(len(result.failed), 1)
+            failure = result.failed[0]
+            self.assertIsInstance(failure.error, sqlite3.IntegrityError)
+            self.assertIn("UNIQUE constraint failed", str(failure.error))
+            self.assertEqual(failure.batch, fence.batch)
+
+            async with db.execute("select v, k from fence_failure") as cursor:
+                rows = await cursor.fetchall()
+
+        self.assertEqual(rows, [(0, 1)])
 
     async def test_backup_aiosqlite(self):
         def progress(a, b, c):

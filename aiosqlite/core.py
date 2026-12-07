@@ -6,9 +6,13 @@ Core implementation of aiosqlite proxies
 """
 
 import asyncio
+import enum
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Generator, Iterable
+import threading
+import weakref
+from collections.abc import AsyncIterator, Coroutine, Generator, Iterable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from queue import Empty, Queue, SimpleQueue
@@ -42,7 +46,402 @@ def set_exception(fut: asyncio.Future, e: BaseException) -> None:
 
 
 _STOP_RUNNING_SENTINEL = object()
-_TxQueue = SimpleQueue[tuple[Optional[asyncio.Future], Callable[[], Any]]]
+
+
+class WorkStatus(str, enum.Enum):
+    """The terminal status of a queued connection work item."""
+
+    EXECUTED = "executed"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+
+    def __str__(self) -> str:
+        return self.value
+
+
+class WorkItemBlocked(RuntimeError):
+    """Raised when a queued work item was fenced off before it could run."""
+
+
+def _describe(function: Callable[[], Any]) -> str:
+    """A small, stable label for a queued callable."""
+    inner = getattr(function, "func", function)
+    name = (
+        getattr(inner, "__qualname__", None)
+        or getattr(inner, "__name__", None)
+        or type(inner).__name__
+    )
+    args = getattr(function, "args", ())
+    if args and isinstance(args[0], str) and args[0].strip():
+        sql = " ".join(args[0].split())
+        if len(sql) > 60:
+            sql = sql[:57] + "..."
+        return f"{name}: {sql}"
+    return name
+
+
+@dataclass(frozen=True)
+class WorkItemReport:
+    """Terminal report for a single queued work item.
+
+    The live callable and execution result are intentionally not retained;
+    ``error`` carries the exception for failed items.
+    """
+
+    sequence: int
+    batch: int
+    status: WorkStatus
+    description: Optional[str] = None
+    function: Optional[Callable[[], Any]] = None
+    result: Any = None
+    error: Optional[BaseException] = None
+
+    @property
+    def id(self) -> int:
+        """Alias for :attr:`sequence`."""
+        return self.sequence
+
+    @property
+    def executed(self) -> bool:
+        return self.status is WorkStatus.EXECUTED
+
+    @property
+    def blocked(self) -> bool:
+        return self.status is WorkStatus.BLOCKED
+
+    @property
+    def failed(self) -> bool:
+        return self.status is WorkStatus.FAILED
+
+    @property
+    def exception(self) -> Optional[BaseException]:
+        """Alias for :attr:`error`."""
+        return self.error
+
+
+@dataclass(frozen=True)
+class FenceResult:
+    """Outcome of a queue fence, grouped by terminal status."""
+
+    batch: int
+    reports: tuple[WorkItemReport, ...]
+
+    @property
+    def executed(self) -> tuple[WorkItemReport, ...]:
+        return tuple(r for r in self.reports if r.status is WorkStatus.EXECUTED)
+
+    @property
+    def blocked(self) -> tuple[WorkItemReport, ...]:
+        return tuple(r for r in self.reports if r.status is WorkStatus.BLOCKED)
+
+    @property
+    def failed(self) -> tuple[WorkItemReport, ...]:
+        return tuple(r for r in self.reports if r.status is WorkStatus.FAILED)
+
+    @property
+    def items(self) -> tuple[WorkItemReport, ...]:
+        """All reports, in the order the work items were enqueued."""
+        return self.reports
+
+    @property
+    def errors(self) -> tuple[BaseException, ...]:
+        """Errors raised by failed work items, in enqueue order."""
+        return tuple(r.error for r in self.failed if r.error is not None)
+
+    @property
+    def ok(self) -> bool:
+        """True when every work item in the batch executed successfully."""
+        return not self.blocked and not self.failed
+
+    @property
+    def executed_ids(self) -> tuple[int, ...]:
+        return tuple(r.sequence for r in self.executed)
+
+    @property
+    def blocked_ids(self) -> tuple[int, ...]:
+        return tuple(r.sequence for r in self.blocked)
+
+    @property
+    def failed_ids(self) -> tuple[int, ...]:
+        return tuple(r.sequence for r in self.failed)
+
+    def __iter__(self):
+        return iter((self.executed, self.blocked, self.failed))
+
+    def __len__(self) -> int:
+        return 3
+
+    def __getitem__(self, key: Union[str, WorkStatus, int]) -> Any:
+        if isinstance(key, int):
+            return (self.executed, self.blocked, self.failed)[key]
+        name = key.value if isinstance(key, WorkStatus) else str(key)
+        if name in {"executed", "blocked", "failed", "items", "errors", "ok"}:
+            return getattr(self, name)
+        raise KeyError(key)
+
+
+class _WorkItem:
+    """A single function invocation waiting in the connection queue."""
+
+    __slots__ = (
+        "sequence",
+        "batch",
+        "future",
+        "function",
+        "description",
+        "loop",
+        "status",
+        "result",
+        "error",
+        "stop",
+    )
+
+    def __init__(
+        self,
+        sequence: int,
+        batch: Optional["_Batch"],
+        future: Optional[asyncio.Future],
+        function: Callable[[], Any],
+        loop: Optional[asyncio.AbstractEventLoop],
+        stop: bool = False,
+    ) -> None:
+        self.sequence = sequence
+        self.batch = batch
+        self.future = future
+        self.function = function
+        self.description = _describe(function)
+        self.loop = loop
+        self.status: Optional[WorkStatus] = None
+        self.result: Any = None
+        self.error: Optional[BaseException] = None
+        self.stop = stop
+
+    def settle(
+        self,
+        status: WorkStatus,
+        result: Any = None,
+        error: Optional[BaseException] = None,
+    ) -> None:
+        """Record the terminal state, even if the awaiting future was cancelled."""
+        if self.status is not None:
+            return
+
+        self.status = status
+        self.result = result
+        self.error = error
+
+        if self.batch is not None:
+            self.batch.item_done(self)
+
+        try:
+            fut = self.future
+            if fut is None:
+                return
+
+            loop = self.loop
+            if loop is None:
+                try:
+                    loop = fut.get_loop()
+                except Exception:
+                    loop = None
+            if loop is None or fut.done():
+                return
+
+            try:
+                if status is WorkStatus.EXECUTED:
+                    loop.call_soon_threadsafe(set_result, fut, result)
+                else:
+                    exc = error
+                    if exc is None:
+                        exc = WorkItemBlocked(
+                            "work item was fenced off before it could execute"
+                        )
+                    loop.call_soon_threadsafe(set_exception, fut, exc)
+            except RuntimeError:
+                # The event loop was closed while the worker was finishing.
+                pass
+        finally:
+            # Reports only need the category (and any failure), not the live
+            # result. Keeping cursors or large payloads alive can leak locks.
+            self.function = None
+            self.result = None
+            self.future = None
+            self.batch = None
+            self.loop = None
+
+
+class _Batch:
+    """A fixed set of work items sealed off by a queue fence."""
+
+    __slots__ = (
+        "id",
+        "connection",
+        "items",
+        "pending",
+        "sealed",
+        "loop",
+        "done",
+        "result",
+        "_lock",
+        "_event",
+    )
+
+    def __init__(self, batch_id: int, connection: Optional["Connection"] = None):
+        self.id = batch_id
+        self.connection = weakref.ref(connection) if connection is not None else None
+        self.items: list[_WorkItem] = []
+        self.pending = 0
+        self.sealed = False
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.done = False
+        self.result: Optional[FenceResult] = None
+        self._lock = threading.Lock()
+        self._event: Optional[asyncio.Event] = None
+
+    def add(self, item: _WorkItem) -> None:
+        with self._lock:
+            self.items.append(item)
+            self.pending += 1
+            if self.loop is None and item.loop is not None:
+                self.loop = item.loop
+
+    def seal(self) -> None:
+        with self._lock:
+            self.sealed = True
+            complete = self.pending == 0 and not self.done
+        if complete:
+            self._schedule_finalize()
+
+    def item_done(self, item: _WorkItem) -> None:
+        with self._lock:
+            if self.done:
+                return
+            self.pending -= 1
+            complete = self.pending == 0 and self.sealed
+        if complete:
+            self._schedule_finalize()
+
+    def _schedule_finalize(self) -> None:
+        loop = self.loop
+        if loop is not None:
+            try:
+                if loop.is_running():
+                    loop.call_soon_threadsafe(self._finalize)
+                    return
+            except Exception:
+                pass
+        self._finalize()
+
+    def _finalize(self) -> None:
+        with self._lock:
+            if self.done:
+                return
+            self.done = True
+            reports = tuple(
+                WorkItemReport(
+                    sequence=item.sequence,
+                    batch=self.id,
+                    status=item.status or WorkStatus.BLOCKED,
+                    description=item.description,
+                    error=item.error,
+                )
+                for item in self.items
+            )
+            self.result = FenceResult(batch=self.id, reports=reports)
+            connection = self.connection() if self.connection is not None else None
+
+        event = self._event
+        if event is not None:
+            event_loop = getattr(event, "_loop", None)
+            if event_loop is not None and event_loop.is_running():
+                try:
+                    event_loop.call_soon_threadsafe(event.set)
+                except RuntimeError:
+                    event.set()
+            else:
+                event.set()
+
+        if connection is not None:
+            connection._fence_finalized(self)
+
+    async def wait(self) -> FenceResult:
+        if self.done:
+            return self.result  # type: ignore[return-value]
+        if self._event is None:
+            self._event = asyncio.Event()
+        await self._event.wait()
+        return self.result  # type: ignore[return-value]
+
+
+class Fence(Coroutine[Any, Any, FenceResult]):
+    """Awaitable handle returned by :meth:`Connection.fence`.
+
+    A fence may be awaited by several independent coroutines. Cancelling one
+    waiter does not cancel the underlying batch; a fresh coroutine can call
+    :meth:`wait` (or await the same handle again) to obtain the result.
+    """
+
+    def __init__(self, batch: _Batch) -> None:
+        self._batch = batch
+        self._coro: Optional[Coroutine[Any, Any, FenceResult]] = None
+
+    @property
+    def batch(self) -> int:
+        return self._batch.id
+
+    @property
+    def result(self) -> Optional[FenceResult]:
+        return self._batch.result
+
+    @property
+    def done(self) -> bool:
+        return self._batch.done
+
+    def wait(self) -> Coroutine[Any, Any, FenceResult]:
+        """Return a fresh coroutine that waits for this fence."""
+        return self._batch.wait()
+
+    def __await__(self):
+        # Use a fresh waiter so the same handle can be awaited repeatedly.
+        return self._batch.wait().__await__()
+
+    def _ensure_coro(self) -> Coroutine[Any, Any, FenceResult]:
+        if self._coro is None:
+            self._coro = self._batch.wait()
+        return self._coro
+
+    def send(self, value):
+        return self._ensure_coro().send(value)
+
+    def throw(self, typ, val=None, tb=None):
+        coro = self._ensure_coro()
+        if val is None:
+            return coro.throw(typ)
+        if tb is None:
+            return coro.throw(typ, val)
+        return coro.throw(typ, val, tb)
+
+    def close(self) -> None:
+        if self._coro is not None:
+            self._coro.close()
+
+
+_TxQueue = SimpleQueue[_WorkItem]
+
+
+def _drain_blocked(tx: _TxQueue) -> None:
+    """Mark everything left in the queue as blocked by a stopped worker."""
+    while True:
+        try:
+            item = tx.get_nowait()
+        except Empty:
+            return
+
+        item.settle(
+            WorkStatus.BLOCKED,
+            None,
+            WorkItemBlocked("connection stopped before work item could start"),
+        )
 
 
 def _connection_worker_thread(tx: _TxQueue):
@@ -56,23 +455,47 @@ def _connection_worker_thread(tx: _TxQueue):
         # even after connection is closed (so we can finalize all
         # futures)
 
-        future, function = tx.get()
-
+        item = tx.get()
         try:
-            LOG.debug("executing %s", function)
-            result = function()
+            if item.stop:
+                result = item.function()
+                item.settle(WorkStatus.EXECUTED, result, None)
+                _drain_blocked(tx)
+                break
 
-            if future:
-                future.get_loop().call_soon_threadsafe(set_result, future, result)
-            LOG.debug("operation %s completed", function)
+            if (
+                item.batch is not None
+                and item.batch.sealed
+                and item.future is not None
+                and item.future.cancelled()
+            ):
+                # The caller gave up before this item reached the head of the
+                # queue. A fence sealed the batch, so skip the write entirely.
+                item.settle(
+                    WorkStatus.BLOCKED,
+                    None,
+                    WorkItemBlocked(
+                        "work item was fenced off before it could execute"
+                    ),
+                )
+                continue
+
+            LOG.debug("executing %s", item.function)
+            result = item.function()
+            item.settle(WorkStatus.EXECUTED, result, None)
+
+            LOG.debug("operation %s completed", item.function)
 
             if result is _STOP_RUNNING_SENTINEL:
+                _drain_blocked(tx)
                 break
 
         except BaseException as e:  # noqa B036
             LOG.debug("returning exception %s", e)
-            if future:
-                future.get_loop().call_soon_threadsafe(set_exception, future, e)
+            item.settle(WorkStatus.FAILED, None, e)
+            if item.stop:
+                _drain_blocked(tx)
+                break
 
 
 class Connection:
@@ -88,6 +511,15 @@ class Connection:
         self._tx: _TxQueue = SimpleQueue()
         self._iter_chunk_size = iter_chunk_size
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+
+        self._submit_lock = threading.Lock()
+        self._next_sequence = 0
+        self._next_batch_id = 0
+        self._batch = _Batch(self._next_batch_id, self)
+        self._next_batch_id += 1
+        self._pending_fence: Optional[_Batch] = None
+        self._last_fence_batch: Optional[_Batch] = None
+        self._last_fence_result: Optional[FenceResult] = None
 
         if loop is not None:
             warn(
@@ -124,11 +556,103 @@ class Connection:
             return _STOP_RUNNING_SENTINEL
 
         try:
-            future = asyncio.get_event_loop().create_future()
+            loop = asyncio.get_event_loop()
+            future = loop.create_future()
         except Exception:
+            loop = None
             future = None
 
-        self._tx.put_nowait((future, close_and_stop))
+        with self._submit_lock:
+            item = _WorkItem(
+                sequence=self._next_sequence,
+                batch=None,
+                future=future,
+                function=close_and_stop,
+                loop=loop,
+                stop=True,
+            )
+            self._next_sequence += 1
+            self._tx.put_nowait(item)
+        return future
+
+    def fence(self) -> Fence:
+        """Seal the current queue batch and return an awaitable fence.
+
+        All work items already enqueued at the moment this method is called
+        belong to the sealed batch; work submitted afterwards goes into a new
+        batch. Awaiting the fence waits until every item in the sealed batch
+        has reached a terminal state.
+
+        If a fence for the current batch is already pending, this returns another
+        independent handle for the same fence instead of creating a second
+        boundary. This makes it possible to cancel one waiter and resume waiting
+        from a fresh coroutine.
+        """
+        with self._submit_lock:
+            pending = self._pending_fence
+            if pending is not None:
+                return Fence(pending)
+
+            last = self._last_fence_batch
+            if not self._batch.items and last is not None and last.done:
+                # Nothing new was submitted since the previous fence. Let a
+                # fresh coroutine retrieve that result even after completion.
+                return Fence(last)
+
+            batch = self._batch
+            self._batch = _Batch(self._next_batch_id, self)
+            self._next_batch_id += 1
+            self._pending_fence = batch
+
+        batch.seal()
+        return Fence(batch)
+
+    queue_fence = fence
+
+    def _fence_finalized(self, batch: _Batch) -> None:
+        if self._pending_fence is batch:
+            self._pending_fence = None
+        self._last_fence_batch = batch
+        if batch.result is not None:
+            self._last_fence_result = batch.result
+
+    @property
+    def current_batch(self) -> int:
+        """Batch id that newly submitted work items will join."""
+        return self._batch.id
+
+    @property
+    def last_fence_result(self) -> Optional[FenceResult]:
+        """The most recently completed fence, if any."""
+        return self._last_fence_result
+
+    def _submit(
+        self,
+        function: Callable[[], Any],
+        *,
+        require_connection: bool = True,
+    ) -> asyncio.Future:
+        """Assign a work item to the current batch and enqueue it."""
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+
+        with self._submit_lock:
+            if not self._running:
+                raise ValueError("Connection closed")
+            if require_connection and not self._connection:
+                raise ValueError("Connection closed")
+
+            item = _WorkItem(
+                sequence=self._next_sequence,
+                batch=self._batch,
+                future=future,
+                function=function,
+                loop=loop,
+            )
+            self._next_sequence += 1
+            self._batch.add(item)
+            self._tx.put_nowait(item)
+
         return future
 
     @property
@@ -149,22 +673,15 @@ class Connection:
 
     async def _execute(self, fn, *args, **kwargs):
         """Queue a function with the given arguments for execution."""
-        if not self._running or not self._connection:
-            raise ValueError("Connection closed")
-
         function = partial(fn, *args, **kwargs)
-        future = asyncio.get_event_loop().create_future()
-
-        self._tx.put_nowait((future, function))
-
+        future = self._submit(function)
         return await future
 
     async def _connect(self) -> "Connection":
         """Connect to the actual sqlite database."""
         if self._connection is None:
             try:
-                future = asyncio.get_event_loop().create_future()
-                self._tx.put_nowait((future, self._connector))
+                future = self._submit(self._connector, require_connection=False)
                 self._connection = await future
             except BaseException:
                 self.stop()

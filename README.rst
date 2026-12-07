@@ -55,6 +55,27 @@ aiosqlite also replicates most of the advanced features of ``sqlite3``:
         assert db.total_changes > 0
 
 
+Queue fences
+------------
+
+Aiosqlite normally hides which queued statement is currently running in the
+worker thread.  ``Connection.fence()`` seals the work items enqueued so far and
+returns an awaitable fence; work submitted afterwards belongs to a new batch:
+
+.. code-block:: python
+
+    fence = db.fence()
+    result = await fence
+
+    # result.executed, result.blocked, and result.failed contain per-item reports
+    for report in result.failed:
+        print(report.error)
+
+Cancelling a waiter does not cancel the fence.  Calling ``db.fence()`` again
+while the batch is still pending returns another handle for the same fence, so a
+fresh coroutine can resume waiting after the original waiter was cancelled.
+
+
 Install
 -------
 
