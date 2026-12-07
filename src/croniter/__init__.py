@@ -18,6 +18,7 @@ from .croniter import (
     croniter_range,
     datetime_to_timestamp,
 )
+from .run_slot import RunSlot, RunSlotResolver
 
 __all__ = [
     "DAY_FIELD",
@@ -38,4 +39,6 @@ __all__ = [
     "croniter",
     "croniter_range",
     "datetime_to_timestamp",
+    "RunSlot",
+    "RunSlotResolver",
 ]

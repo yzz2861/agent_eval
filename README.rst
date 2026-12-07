@@ -256,6 +256,46 @@ Example using python built in module::
     >>> local_date = datetime(2017, 3, 26, tzinfo=timezone.utc)
     >>> val = croniter('0 0 * * *', local_date).get_next(datetime)
 
+Run-slot parameters
+====================
+Use ``RunSlotResolver`` when two segmented parameter tables describe sampling
+intervals for actual cron occurrences. The first table is indexed by the stable
+global task number; the second is indexed by the occurrence number inside the
+local natural day. Both tables are mappings of ``segment start -> parameter
+group``::
+
+    >>> import zoneinfo
+    >>> from croniter import RunSlotResolver
+    >>> tz = zoneinfo.ZoneInfo('America/New_York')
+    >>> resolver = RunSlotResolver(
+    ...     '0 * * * *',
+    ...     {0: {'interval': 60}, 10: {'interval': 120}},
+    ...     {1: {'phase': 'default'}, 3: {'phase': 'after-second'}},
+    ...     start_time=datetime(2025, 11, 1, 23, 30, tzinfo=tz),
+    ... )
+
+``get_slot()`` resolves a fire time. Use ``direction='next'`` or
+``direction='previous'`` for relative lookups, and ``duplicate_occurrence`` to
+select the early or late instant when a DST fall-back makes the same local
+wall clock occur twice. ``get_slot_for_task_number()`` and
+``get_slot_for_daily_occurrence()`` provide the reverse mappings::
+
+    >>> slot = resolver.get_slot_for_task_number(0)
+    >>> slot.run_time
+    >>> slot.task_number
+    >>> slot.daily_task_number
+    >>> slot.params
+
+The returned object also exposes both original parameter groups and their
+segment starts. When both tables change at the same occurrence, ``priority``
+selects ``'global'`` (the default) or ``'daily'``. The global task number and
+fire time remain stable when parameter mappings are changed later.
+
+The same query is available directly on a ``croniter`` instance::
+
+    >>> iterator = croniter('0 * * * *', local_date)
+    >>> iterator.get_run_slot(local_date, global_table, daily_table)
+
 About second repeats
 =====================
 Croniter is able to do second repetition crontabs form and by default seconds are the 6th field::

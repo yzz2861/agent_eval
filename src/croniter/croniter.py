@@ -11,10 +11,13 @@ import struct
 import sys
 import traceback as _traceback
 from time import time
-from typing import Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Union
 
 from dateutil.relativedelta import relativedelta
 from dateutil.tz import datetime_exists, tzutc
+
+if TYPE_CHECKING:
+    from .run_slot import RunSlot
 
 ExpandedExpression = list[Union[int, Literal["*", "l"]]]
 
@@ -387,6 +390,99 @@ class croniter:
         if issubclass(ret_type, datetime.datetime):
             return self.timestamp_to_datetime(self.cur)
         return self.cur
+
+    def get_run_slot(
+        self,
+        when: datetime.datetime,
+        global_params: Mapping[int, Any],
+        daily_params: Mapping[int, Any],
+        *,
+        direction: str = "current",
+        duplicate_occurrence: str = "earliest",
+        priority: str = "global",
+        task_number_base: int = 0,
+        daily_task_number_base: int = 1,
+    ) -> "RunSlot[Any, Any]":
+        # Import here to avoid a circular module import.
+        from .run_slot import RunSlotResolver
+
+        cron_expression = " ".join(self.expressions[: len(self.fields)])
+        resolver = RunSlotResolver(
+            cron_expression,
+            global_params,
+            daily_params,
+            start_time=self.timestamp_to_datetime(self.start_time),
+            priority=priority,
+            task_number_base=task_number_base,
+            daily_task_number_base=daily_task_number_base,
+            day_or=self._day_or,
+            second_at_beginning=self.second_at_beginning,
+        )
+        return resolver.get_slot(
+            when,
+            direction=direction,
+            duplicate_occurrence=duplicate_occurrence,
+            priority=priority,
+        )
+
+    @classmethod
+    def get_run_slot_for_task_number(
+        cls,
+        cron_expression: str,
+        task_number: int,
+        global_params: Mapping[int, Any],
+        daily_params: Mapping[int, Any],
+        *,
+        start_time: Optional[datetime.datetime] = None,
+        priority: str = "global",
+        task_number_base: int = 0,
+        daily_task_number_base: int = 1,
+        **croniter_kwargs: Any,
+    ) -> "RunSlot[Any, Any]":
+        # Import here to avoid a circular module import.
+        from .run_slot import RunSlotResolver
+
+        resolver = RunSlotResolver(
+            cron_expression,
+            global_params,
+            daily_params,
+            start_time=start_time,
+            priority=priority,
+            task_number_base=task_number_base,
+            daily_task_number_base=daily_task_number_base,
+            **croniter_kwargs,
+        )
+        return resolver.get_slot_for_task_number(task_number, priority=priority)
+
+    @classmethod
+    def get_run_slot_for_daily_occurrence(
+        cls,
+        cron_expression: str,
+        day: datetime.date,
+        daily_task_number: int,
+        global_params: Mapping[int, Any],
+        daily_params: Mapping[int, Any],
+        *,
+        start_time: Optional[datetime.datetime] = None,
+        priority: str = "global",
+        task_number_base: int = 0,
+        daily_task_number_base: int = 1,
+        **croniter_kwargs: Any,
+    ) -> "RunSlot[Any, Any]":
+        # Import here to avoid a circular module import.
+        from .run_slot import RunSlotResolver
+
+        resolver = RunSlotResolver(
+            cron_expression,
+            global_params,
+            daily_params,
+            start_time=start_time,
+            priority=priority,
+            task_number_base=task_number_base,
+            daily_task_number_base=daily_task_number_base,
+            **croniter_kwargs,
+        )
+        return resolver.get_slot_for_daily_occurrence(day, daily_task_number, priority=priority)
 
     def set_current(
         self, start_time: Optional[Union[datetime.datetime, float]], force: bool = True
