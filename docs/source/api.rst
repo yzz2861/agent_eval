@@ -24,14 +24,15 @@ directly at the top level:
    h11.DONE                   h11.RemoteProtocolError
    h11.EndOfMessage           h11.Request
    h11.ERROR                  h11.Response
+   h11.HeadToGetAdapter       h11.ResponsePromise
    h11.IDLE                   h11.SEND_BODY
    h11.InformationalResponse  h11.SEND_RESPONSE
    h11.LocalProtocolError     h11.SERVER
    h11.MIGHT_SWITCH_PROTOCOL  h11.SWITCHED_PROTOCOL
 
-These symbols fall into three main categories: event classes, special
-constants used to track different connection states, and the
-:class:`Connection` class itself. We'll describe them in that order.
+These symbols include event classes, special constants used to track
+different connection states, the :class:`Connection` class itself, and an
+adapter for proxying a HEAD request as an upstream GET request.
 
 .. _events:
 
@@ -444,6 +445,28 @@ The Connection object
       :attr:`client_is_waiting_for_100_continue`.
 
    .. autoattribute:: trailing_data
+
+
+HEAD-to-GET proxy adapter
+-------------------------
+
+.. autoclass:: HeadToGetAdapter
+
+   .. automethod:: downstream_request
+   .. automethod:: upstream_event
+   .. automethod:: send_downstream
+   .. automethod:: mark_upstream_closed
+   .. automethod:: mark_downstream_closed
+   .. automethod:: can_reuse
+   .. automethod:: start_next_cycle
+   .. autoattribute:: response_promise
+   .. autoattribute:: upstream_body_complete
+   .. autoattribute:: downstream_complete
+   .. autoattribute:: can_cache_content_length
+   .. autoattribute:: can_cache_trailers
+   .. autoattribute:: upstream_trailers
+
+.. autoclass:: ResponsePromise
 
 
 .. _error-handling:

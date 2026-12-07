@@ -16,6 +16,7 @@ from h11._events import (
     Request,
     Response,
 )
+from h11._proxy import HeadToGetAdapter, ResponsePromise
 from h11._state import (
     CLIENT,
     CLOSED,
@@ -56,6 +57,8 @@ __all__ = (
     "SEND_RESPONSE",
     "SERVER",
     "SWITCHED_PROTOCOL",
+    "HeadToGetAdapter",
+    "ResponsePromise",
     "ProtocolError",
     "LocalProtocolError",
     "RemoteProtocolError",
