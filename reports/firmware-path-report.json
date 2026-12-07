@@ -1,0 +1,919 @@
+{
+  "report_title": "设备固件站级外部名字 load/dump 路径对照",
+  "runtime": {
+    "python": "3.12.13",
+    "marshmallow_version": "4.3.1",
+    "marshmallow_file": "/Users/bill/领域专项项目/state/agent-eval-queue-20261208.K9ZheDfH/workspaces/ds20261207-agent-eval-pybackend130-075/src/marshmallow/__init__.py",
+    "generated_at": "2026-12-08T04:34:40+08:00"
+  },
+  "scenario": {
+    "migration": "设备固件速度字段从旧点路径 pad.speed 迁移为每个站一套外部 data_key。",
+    "inbound_entry": "StationIngestSchema_<station>().load(batch, many=True)",
+    "export_entry": "StationExportSchema_<station>().dump(loaded_batch, many=True)",
+    "nested_filter": "fields.Nested(FirmwarePadExportSchema, only=('speed',), data_key='pad')",
+    "boundary_rule": "post_load 记录 raw original_data 与字段写入后的结构；改写后的 pad.speed 是 hook 结果，不能冒充初始输入。"
+  },
+  "station_profiles": [
+    {
+      "station_id": "ST-01",
+      "station_name": "北门站",
+      "speed_key": "station_01_firmware_speed",
+      "revision_key": "station_01_firmware_revision",
+      "checksum_key": "station_01_firmware_checksum",
+      "legacy_speed_label": "pad.speed"
+    },
+    {
+      "station_id": "ST-02",
+      "station_name": "南门站",
+      "speed_key": "station_02_firmware_speed",
+      "revision_key": "station_02_firmware_revision",
+      "checksum_key": "station_02_firmware_checksum",
+      "legacy_speed_label": "pad.speed"
+    }
+  ],
+  "canonical_path_map": [
+    {
+      "station_id": "ST-01",
+      "station_name": "北门站",
+      "legacy_internal_path": "pad.speed",
+      "legacy_inbound_label": "pad.speed",
+      "inbound_data_key": "station_01_firmware_speed",
+      "ingest_declared_field": "firmware_speed",
+      "ingest_immediate_attribute": "firmware_speed",
+      "post_load_target_path": "pad.speed",
+      "export_parent_data_key": "pad",
+      "export_nested_only": [
+        "speed"
+      ],
+      "export_read_path": "pad.speed",
+      "export_data_key": "station_01_firmware_speed",
+      "export_external_path": "pad.station_01_firmware_speed",
+      "failure_wrong_alias": "pad.speed",
+      "failure_missing_data_key": "station_01_firmware_speed"
+    },
+    {
+      "station_id": "ST-02",
+      "station_name": "南门站",
+      "legacy_internal_path": "pad.speed",
+      "legacy_inbound_label": "pad.speed",
+      "inbound_data_key": "station_02_firmware_speed",
+      "ingest_declared_field": "firmware_speed",
+      "ingest_immediate_attribute": "firmware_speed",
+      "post_load_target_path": "pad.speed",
+      "export_parent_data_key": "pad",
+      "export_nested_only": [
+        "speed"
+      ],
+      "export_read_path": "pad.speed",
+      "export_data_key": "station_02_firmware_speed",
+      "export_external_path": "pad.station_02_firmware_speed",
+      "failure_wrong_alias": "pad.speed",
+      "failure_missing_data_key": "station_02_firmware_speed"
+    }
+  ],
+  "path_rows": [
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st01",
+      "declared_field": "station_code",
+      "field_type": "String",
+      "data_key": "stationCode",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": null,
+      "immediate_write_path": "station_code",
+      "inbound_external_path": "stationCode",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": true
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st01",
+      "declared_field": "station_name",
+      "field_type": "String",
+      "data_key": "stationName",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": null,
+      "immediate_write_path": "station_name",
+      "inbound_external_path": "stationName",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": true
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st01",
+      "declared_field": "firmware_speed",
+      "field_type": "Float",
+      "data_key": "station_01_firmware_speed",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": "firmware_speed",
+      "immediate_write_path": "firmware_speed",
+      "inbound_external_path": "station_01_firmware_speed",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": true,
+      "post_load_rewrite": {
+        "from_path": "firmware_speed",
+        "to_path": "pad.speed",
+        "boundary_original_label": "station_01_firmware_speed",
+        "rewritten_path_is_not_initial_input": true
+      },
+      "canonical_internal_path": "pad.speed",
+      "export_external_path": "pad.station_01_firmware_speed"
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st01",
+      "declared_field": "firmware_revision",
+      "field_type": "String",
+      "data_key": "station_01_firmware_revision",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": "firmware_revision",
+      "immediate_write_path": "firmware_revision",
+      "inbound_external_path": "station_01_firmware_revision",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": false,
+      "post_load_rewrite": {
+        "from_path": "firmware_revision",
+        "to_path": "pad.revision",
+        "boundary_original_label": "station_01_firmware_revision",
+        "rewritten_path_is_not_initial_input": true
+      }
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st01",
+      "declared_field": "firmware_checksum",
+      "field_type": "String",
+      "data_key": "station_01_firmware_checksum",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": "firmware_checksum",
+      "immediate_write_path": "firmware_checksum",
+      "inbound_external_path": "station_01_firmware_checksum",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": false,
+      "post_load_rewrite": {
+        "from_path": "firmware_checksum",
+        "to_path": "pad.checksum",
+        "boundary_original_label": "station_01_firmware_checksum",
+        "rewritten_path_is_not_initial_input": true
+      }
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "export_field",
+      "schema": "StationExportSchema_st01",
+      "declared_field": "station_code",
+      "field_type": "String",
+      "data_key": "stationCode",
+      "configured_attribute": null,
+      "read_path": "station_code",
+      "export_external_path": "stationCode",
+      "export_status": "included",
+      "exclusion_reason": "顶层导出字段位于 dump_fields。",
+      "observed_in_actual_dump": true,
+      "observed_value": "ST-01"
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "export_field",
+      "schema": "StationExportSchema_st01",
+      "declared_field": "station_name",
+      "field_type": "String",
+      "data_key": "stationName",
+      "configured_attribute": null,
+      "read_path": "station_name",
+      "export_external_path": "stationName",
+      "export_status": "included",
+      "exclusion_reason": "顶层导出字段位于 dump_fields。",
+      "observed_in_actual_dump": true,
+      "observed_value": "北门站"
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "export_nested_parent",
+      "schema": "StationExportSchema_st01",
+      "declared_field": "pad",
+      "field_type": "Nested",
+      "data_key": "pad",
+      "read_path": "pad",
+      "export_external_path": "pad",
+      "export_status": "included_container",
+      "exclusion_reason": "Nested 容器保留；子字段过滤条件 only=['speed']",
+      "observed_in_actual_dump": true,
+      "observed_value": {
+        "station_01_firmware_speed": 128.5
+      }
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "export_nested_child",
+      "schema": "FirmwarePadExportSchema",
+      "declared_field": "speed",
+      "field_type": "Float",
+      "data_key": "station_01_firmware_speed",
+      "configured_attribute": null,
+      "read_path": "pad.speed",
+      "export_external_path": "pad.station_01_firmware_speed",
+      "export_status": "included",
+      "exclusion_reason": "由 Nested(only=['speed']) 选中。",
+      "observed_in_actual_dump": true,
+      "observed_value": 128.5
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "export_nested_child",
+      "schema": "FirmwarePadExportSchema",
+      "declared_field": "revision",
+      "field_type": "String",
+      "data_key": "station_01_firmware_revision",
+      "configured_attribute": null,
+      "read_path": "pad.revision",
+      "export_external_path": "pad.station_01_firmware_revision",
+      "export_status": "excluded_by_nested_only",
+      "exclusion_reason": "Nested(only=['speed']) 仅选择 ['speed']；声明子字段 'revision' 被过滤。",
+      "observed_in_actual_dump": false,
+      "observed_value": null
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "export_nested_child",
+      "schema": "FirmwarePadExportSchema",
+      "declared_field": "checksum",
+      "field_type": "String",
+      "data_key": "station_01_firmware_checksum",
+      "configured_attribute": null,
+      "read_path": "pad.checksum",
+      "export_external_path": "pad.station_01_firmware_checksum",
+      "export_status": "excluded_by_nested_only",
+      "exclusion_reason": "Nested(only=['speed']) 仅选择 ['speed']；声明子字段 'checksum' 被过滤。",
+      "observed_in_actual_dump": false,
+      "observed_value": null
+    },
+    {
+      "station_id": "ST-01",
+      "scenario": "success_batch",
+      "stage": "export_field",
+      "schema": "StationExportSchema_st01",
+      "declared_field": "ingest_receipt",
+      "field_type": "String",
+      "data_key": "ingestReceipt",
+      "configured_attribute": null,
+      "read_path": "ingest_receipt",
+      "export_external_path": "ingestReceipt",
+      "export_status": "excluded_load_only",
+      "exclusion_reason": "load_only=True，Schema._serialize 不会遍历该字段。",
+      "observed_in_actual_dump": false,
+      "observed_value": null
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st02",
+      "declared_field": "station_code",
+      "field_type": "String",
+      "data_key": "stationCode",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": null,
+      "immediate_write_path": "station_code",
+      "inbound_external_path": "stationCode",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": true
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st02",
+      "declared_field": "station_name",
+      "field_type": "String",
+      "data_key": "stationName",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": null,
+      "immediate_write_path": "station_name",
+      "inbound_external_path": "stationName",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": true
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st02",
+      "declared_field": "firmware_speed",
+      "field_type": "Float",
+      "data_key": "station_02_firmware_speed",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": "firmware_speed",
+      "immediate_write_path": "firmware_speed",
+      "inbound_external_path": "station_02_firmware_speed",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": true,
+      "post_load_rewrite": {
+        "from_path": "firmware_speed",
+        "to_path": "pad.speed",
+        "boundary_original_label": "station_02_firmware_speed",
+        "rewritten_path_is_not_initial_input": true
+      },
+      "canonical_internal_path": "pad.speed",
+      "export_external_path": "pad.station_02_firmware_speed"
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st02",
+      "declared_field": "firmware_revision",
+      "field_type": "String",
+      "data_key": "station_02_firmware_revision",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": "firmware_revision",
+      "immediate_write_path": "firmware_revision",
+      "inbound_external_path": "station_02_firmware_revision",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": false,
+      "post_load_rewrite": {
+        "from_path": "firmware_revision",
+        "to_path": "pad.revision",
+        "boundary_original_label": "station_02_firmware_revision",
+        "rewritten_path_is_not_initial_input": true
+      }
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "inbound_load",
+      "schema": "StationIngestSchema_st02",
+      "declared_field": "firmware_checksum",
+      "field_type": "String",
+      "data_key": "station_02_firmware_checksum",
+      "data_key_origin": "显式 data_key",
+      "configured_attribute": "firmware_checksum",
+      "immediate_write_path": "firmware_checksum",
+      "inbound_external_path": "station_02_firmware_checksum",
+      "load_enabled": true,
+      "dump_enabled": true,
+      "required": false,
+      "post_load_rewrite": {
+        "from_path": "firmware_checksum",
+        "to_path": "pad.checksum",
+        "boundary_original_label": "station_02_firmware_checksum",
+        "rewritten_path_is_not_initial_input": true
+      }
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "export_field",
+      "schema": "StationExportSchema_st02",
+      "declared_field": "station_code",
+      "field_type": "String",
+      "data_key": "stationCode",
+      "configured_attribute": null,
+      "read_path": "station_code",
+      "export_external_path": "stationCode",
+      "export_status": "included",
+      "exclusion_reason": "顶层导出字段位于 dump_fields。",
+      "observed_in_actual_dump": true,
+      "observed_value": "ST-02"
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "export_field",
+      "schema": "StationExportSchema_st02",
+      "declared_field": "station_name",
+      "field_type": "String",
+      "data_key": "stationName",
+      "configured_attribute": null,
+      "read_path": "station_name",
+      "export_external_path": "stationName",
+      "export_status": "included",
+      "exclusion_reason": "顶层导出字段位于 dump_fields。",
+      "observed_in_actual_dump": true,
+      "observed_value": "南门站"
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "export_nested_parent",
+      "schema": "StationExportSchema_st02",
+      "declared_field": "pad",
+      "field_type": "Nested",
+      "data_key": "pad",
+      "read_path": "pad",
+      "export_external_path": "pad",
+      "export_status": "included_container",
+      "exclusion_reason": "Nested 容器保留；子字段过滤条件 only=['speed']",
+      "observed_in_actual_dump": true,
+      "observed_value": {
+        "station_02_firmware_speed": 241.75
+      }
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "export_nested_child",
+      "schema": "FirmwarePadExportSchema",
+      "declared_field": "speed",
+      "field_type": "Float",
+      "data_key": "station_02_firmware_speed",
+      "configured_attribute": null,
+      "read_path": "pad.speed",
+      "export_external_path": "pad.station_02_firmware_speed",
+      "export_status": "included",
+      "exclusion_reason": "由 Nested(only=['speed']) 选中。",
+      "observed_in_actual_dump": true,
+      "observed_value": 241.75
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "export_nested_child",
+      "schema": "FirmwarePadExportSchema",
+      "declared_field": "revision",
+      "field_type": "String",
+      "data_key": "station_02_firmware_revision",
+      "configured_attribute": null,
+      "read_path": "pad.revision",
+      "export_external_path": "pad.station_02_firmware_revision",
+      "export_status": "excluded_by_nested_only",
+      "exclusion_reason": "Nested(only=['speed']) 仅选择 ['speed']；声明子字段 'revision' 被过滤。",
+      "observed_in_actual_dump": false,
+      "observed_value": null
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "export_nested_child",
+      "schema": "FirmwarePadExportSchema",
+      "declared_field": "checksum",
+      "field_type": "String",
+      "data_key": "station_02_firmware_checksum",
+      "configured_attribute": null,
+      "read_path": "pad.checksum",
+      "export_external_path": "pad.station_02_firmware_checksum",
+      "export_status": "excluded_by_nested_only",
+      "exclusion_reason": "Nested(only=['speed']) 仅选择 ['speed']；声明子字段 'checksum' 被过滤。",
+      "observed_in_actual_dump": false,
+      "observed_value": null
+    },
+    {
+      "station_id": "ST-02",
+      "scenario": "success_batch",
+      "stage": "export_field",
+      "schema": "StationExportSchema_st02",
+      "declared_field": "ingest_receipt",
+      "field_type": "String",
+      "data_key": "ingestReceipt",
+      "configured_attribute": null,
+      "read_path": "ingest_receipt",
+      "export_external_path": "ingestReceipt",
+      "export_status": "excluded_load_only",
+      "exclusion_reason": "load_only=True，Schema._serialize 不会遍历该字段。",
+      "observed_in_actual_dump": false,
+      "observed_value": null
+    }
+  ],
+  "operations": [
+    {
+      "operation_id": "load-st01-success",
+      "title": "ST-01 入站成功：load(many=True)",
+      "call": "StationIngestSchema_st01().load(success_batch, many=True)",
+      "input": [
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站",
+          "station_01_firmware_speed": 128.5,
+          "station_01_firmware_revision": "st-01-firmware-1.2.1",
+          "station_01_firmware_checksum": "sha256:st-01:1"
+        },
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站",
+          "station_01_firmware_speed": 132.25,
+          "station_01_firmware_revision": "st-01-firmware-1.2.2",
+          "station_01_firmware_checksum": "sha256:st-01:2"
+        }
+      ],
+      "status": "success",
+      "result": [
+        {
+          "station_code": "ST-01",
+          "station_name": "北门站",
+          "pad": {
+            "speed": 128.5,
+            "revision": "st-01-firmware-1.2.1",
+            "checksum": "sha256:st-01:1"
+          }
+        },
+        {
+          "station_code": "ST-01",
+          "station_name": "北门站",
+          "pad": {
+            "speed": 132.25,
+            "revision": "st-01-firmware-1.2.2",
+            "checksum": "sha256:st-01:2"
+          }
+        }
+      ],
+      "duration_ms": 0.069,
+      "boundary_records": [
+        {
+          "boundary": "post_load",
+          "raw_original_input": {
+            "stationCode": "ST-01",
+            "stationName": "北门站",
+            "station_01_firmware_speed": 128.5,
+            "station_01_firmware_revision": "st-01-firmware-1.2.1",
+            "station_01_firmware_checksum": "sha256:st-01:1"
+          },
+          "after_field_deserialization": {
+            "station_code": "ST-01",
+            "station_name": "北门站",
+            "firmware_speed": 128.5,
+            "firmware_revision": "st-01-firmware-1.2.1",
+            "firmware_checksum": "sha256:st-01:1"
+          },
+          "rewritten_output": {
+            "station_code": "ST-01",
+            "station_name": "北门站",
+            "pad": {
+              "speed": 128.5,
+              "revision": "st-01-firmware-1.2.1",
+              "checksum": "sha256:st-01:1"
+            }
+          },
+          "rewrite_edges": [
+            {
+              "from_path": "firmware_speed",
+              "to_path": "pad.speed",
+              "initial_input_path": "station_01_firmware_speed",
+              "not_initial_input": true
+            },
+            {
+              "from_path": "firmware_revision",
+              "to_path": "pad.revision",
+              "initial_input_path": "station_01_firmware_revision",
+              "not_initial_input": true
+            },
+            {
+              "from_path": "firmware_checksum",
+              "to_path": "pad.checksum",
+              "initial_input_path": "station_01_firmware_checksum",
+              "not_initial_input": true
+            }
+          ]
+        },
+        {
+          "boundary": "post_load",
+          "raw_original_input": {
+            "stationCode": "ST-01",
+            "stationName": "北门站",
+            "station_01_firmware_speed": 132.25,
+            "station_01_firmware_revision": "st-01-firmware-1.2.2",
+            "station_01_firmware_checksum": "sha256:st-01:2"
+          },
+          "after_field_deserialization": {
+            "station_code": "ST-01",
+            "station_name": "北门站",
+            "firmware_speed": 132.25,
+            "firmware_revision": "st-01-firmware-1.2.2",
+            "firmware_checksum": "sha256:st-01:2"
+          },
+          "rewritten_output": {
+            "station_code": "ST-01",
+            "station_name": "北门站",
+            "pad": {
+              "speed": 132.25,
+              "revision": "st-01-firmware-1.2.2",
+              "checksum": "sha256:st-01:2"
+            }
+          },
+          "rewrite_edges": [
+            {
+              "from_path": "firmware_speed",
+              "to_path": "pad.speed",
+              "initial_input_path": "station_01_firmware_speed",
+              "not_initial_input": true
+            },
+            {
+              "from_path": "firmware_revision",
+              "to_path": "pad.revision",
+              "initial_input_path": "station_01_firmware_revision",
+              "not_initial_input": true
+            },
+            {
+              "from_path": "firmware_checksum",
+              "to_path": "pad.checksum",
+              "initial_input_path": "station_01_firmware_checksum",
+              "not_initial_input": true
+            }
+          ]
+        }
+      ],
+      "post_load_invoked": true
+    },
+    {
+      "operation_id": "dump-st01-success",
+      "title": "ST-01 导出成功：dump(many=True，Nested only=speed)",
+      "call": "StationExportSchema_st01().dump(loaded_batch, many=True)",
+      "input": [
+        {
+          "station_code": "ST-01",
+          "station_name": "北门站",
+          "pad": {
+            "speed": 128.5,
+            "revision": "st-01-firmware-1.2.1",
+            "checksum": "sha256:st-01:1"
+          }
+        },
+        {
+          "station_code": "ST-01",
+          "station_name": "北门站",
+          "pad": {
+            "speed": 132.25,
+            "revision": "st-01-firmware-1.2.2",
+            "checksum": "sha256:st-01:2"
+          }
+        }
+      ],
+      "status": "success",
+      "result": [
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站",
+          "pad": {
+            "station_01_firmware_speed": 128.5
+          }
+        },
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站",
+          "pad": {
+            "station_01_firmware_speed": 132.25
+          }
+        }
+      ],
+      "duration_ms": 0.048
+    },
+    {
+      "operation_id": "load-st02-success",
+      "title": "ST-02 入站成功：load(many=True)",
+      "call": "StationIngestSchema_st02().load(success_batch, many=True)",
+      "input": [
+        {
+          "stationCode": "ST-02",
+          "stationName": "南门站",
+          "station_02_firmware_speed": 241.75,
+          "station_02_firmware_revision": "st-02-firmware-1.2.1",
+          "station_02_firmware_checksum": "sha256:st-02:1"
+        }
+      ],
+      "status": "success",
+      "result": [
+        {
+          "station_code": "ST-02",
+          "station_name": "南门站",
+          "pad": {
+            "speed": 241.75,
+            "revision": "st-02-firmware-1.2.1",
+            "checksum": "sha256:st-02:1"
+          }
+        }
+      ],
+      "duration_ms": 0.028,
+      "boundary_records": [
+        {
+          "boundary": "post_load",
+          "raw_original_input": {
+            "stationCode": "ST-02",
+            "stationName": "南门站",
+            "station_02_firmware_speed": 241.75,
+            "station_02_firmware_revision": "st-02-firmware-1.2.1",
+            "station_02_firmware_checksum": "sha256:st-02:1"
+          },
+          "after_field_deserialization": {
+            "station_code": "ST-02",
+            "station_name": "南门站",
+            "firmware_speed": 241.75,
+            "firmware_revision": "st-02-firmware-1.2.1",
+            "firmware_checksum": "sha256:st-02:1"
+          },
+          "rewritten_output": {
+            "station_code": "ST-02",
+            "station_name": "南门站",
+            "pad": {
+              "speed": 241.75,
+              "revision": "st-02-firmware-1.2.1",
+              "checksum": "sha256:st-02:1"
+            }
+          },
+          "rewrite_edges": [
+            {
+              "from_path": "firmware_speed",
+              "to_path": "pad.speed",
+              "initial_input_path": "station_02_firmware_speed",
+              "not_initial_input": true
+            },
+            {
+              "from_path": "firmware_revision",
+              "to_path": "pad.revision",
+              "initial_input_path": "station_02_firmware_revision",
+              "not_initial_input": true
+            },
+            {
+              "from_path": "firmware_checksum",
+              "to_path": "pad.checksum",
+              "initial_input_path": "station_02_firmware_checksum",
+              "not_initial_input": true
+            }
+          ]
+        }
+      ],
+      "post_load_invoked": true
+    },
+    {
+      "operation_id": "dump-st02-success",
+      "title": "ST-02 导出成功：dump(many=True，Nested only=speed)",
+      "call": "StationExportSchema_st02().dump(loaded_batch, many=True)",
+      "input": [
+        {
+          "station_code": "ST-02",
+          "station_name": "南门站",
+          "pad": {
+            "speed": 241.75,
+            "revision": "st-02-firmware-1.2.1",
+            "checksum": "sha256:st-02:1"
+          }
+        }
+      ],
+      "status": "success",
+      "result": [
+        {
+          "stationCode": "ST-02",
+          "stationName": "南门站",
+          "pad": {
+            "station_02_firmware_speed": 241.75
+          }
+        }
+      ],
+      "duration_ms": 0.028
+    },
+    {
+      "operation_id": "load-st01-wrong-alias-and-missing-field",
+      "title": "ST-01 列表故障项：旧别名误用且站级 data_key 缺失",
+      "call": "StationIngestSchema_st01().load(failure_batch, many=True)",
+      "input": [
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站",
+          "station_01_firmware_speed": 128.5,
+          "station_01_firmware_revision": "st-01-firmware-1.2.1",
+          "station_01_firmware_checksum": "sha256:st-01:1"
+        },
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站-别名与缺字段故障项",
+          "pad.speed": 999.0,
+          "station_01_firmware_revision": "legacy-firmware-revision"
+        }
+      ],
+      "status": "validation_error",
+      "error_type": "ValidationError",
+      "error_message": "{1: {'station_01_firmware_speed': ['Missing data for required field.'], 'pad.speed': ['Unknown field.']}}",
+      "messages": {
+        "1": {
+          "station_01_firmware_speed": [
+            "Missing data for required field."
+          ],
+          "pad.speed": [
+            "Unknown field."
+          ]
+        }
+      },
+      "exception_data": [
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站",
+          "station_01_firmware_speed": 128.5,
+          "station_01_firmware_revision": "st-01-firmware-1.2.1",
+          "station_01_firmware_checksum": "sha256:st-01:1"
+        },
+        {
+          "stationCode": "ST-01",
+          "stationName": "北门站-别名与缺字段故障项",
+          "pad.speed": 999.0,
+          "station_01_firmware_revision": "legacy-firmware-revision"
+        }
+      ],
+      "valid_data_before_post_load": [
+        {
+          "station_code": "ST-01",
+          "station_name": "北门站",
+          "firmware_speed": 128.5,
+          "firmware_revision": "st-01-firmware-1.2.1",
+          "firmware_checksum": "sha256:st-01:1"
+        },
+        {
+          "station_code": "ST-01",
+          "station_name": "北门站-别名与缺字段故障项",
+          "firmware_revision": "legacy-firmware-revision",
+          "firmware_checksum": null
+        }
+      ],
+      "duration_ms": 0.042,
+      "boundary_records": [],
+      "post_load_invoked": false
+    },
+    {
+      "operation_id": "dump-st01-invalid-internal-value-probe",
+      "title": "ST-01 导出失败探针：内部 speed 为不可转换字符串",
+      "call": "StationExportSchema_st01().dump(probe_objects, many=True)",
+      "input": [
+        {
+          "station_code": "ST-01",
+          "station_name": "导出坏值边界探针",
+          "pad": {
+            "speed": "not-a-number",
+            "revision": "legacy",
+            "checksum": "x"
+          }
+        }
+      ],
+      "status": "error",
+      "error_type": "ValueError",
+      "error_message": "could not convert string to float: 'not-a-number'",
+      "duration_ms": 0.029
+    }
+  ],
+  "failure_locator": {
+    "list_index": 1,
+    "index_basis": "many=True 的 ErrorStore 使用从零开始的列表下标。",
+    "raw_item_path": "failure_batch[1]",
+    "wrong_alias_key": "pad.speed",
+    "wrong_alias_error_path": "messages['1']['pad.speed']",
+    "expected_data_key": "station_01_firmware_speed",
+    "missing_field_error_path": "messages['1']['station_01_firmware_speed']",
+    "inbound_labels_on_failed_item": [
+      "pad.speed",
+      "station_01_firmware_speed"
+    ],
+    "configured_internal_path": "pad.speed",
+    "ingest_declared_field": "firmware_speed",
+    "ingest_field_attribute": "firmware_speed",
+    "immediate_write_path": "firmware_speed",
+    "post_load_target_path": "pad.speed",
+    "export_read_path": "pad.speed",
+    "path_write_status": "故障项不会进入 post_load；该项没有写入 pad.speed。",
+    "partial_deserialized_failed_item": {
+      "station_code": "ST-01",
+      "station_name": "北门站-别名与缺字段故障项",
+      "firmware_revision": "legacy-firmware-revision",
+      "firmware_checksum": null
+    },
+    "export_name_contract": "station_01_firmware_speed",
+    "export_path_contract": "pad.station_01_firmware_speed",
+    "post_load_boundary_record_count": 0,
+    "post_load_note": "存在校验错误时 POST_LOAD 钩子不会执行；valid_data 是 post_load 前的部分结果。",
+    "messages": {
+      "station_01_firmware_speed": [
+        "Missing data for required field."
+      ],
+      "pad.speed": [
+        "Unknown field."
+      ]
+    }
+  },
+  "summary_findings": [
+    "成功入站按站级 data_key 查找；字段先写入扁平属性 firmware_speed，post_load 边界原像证明原始输入使用站级外部名字，而不是 pad.speed。",
+    "故障批次下标 1 的同一项同时出现旧别名 'pad.speed' 和缺失字段 'station_01_firmware_speed'，可分别按入站标签定位。",
+    "成功导出使用 many=True；外层保留 pad 对象，Nested(only=('speed',)) 只输出站级 speed data_key，revision/checksum 被 only 裁剪，ingest_receipt 因 load_only 不导出。",
+    "校验失败时 post_load 不执行；ValidationError.valid_data 是错误前的部分结果，不能当作 load 成功返回。",
+    "dump 不做字段校验；坏字符串探针在 Float 序列化转换时抛出真实 ValueError，报告按实际异常记录。"
+  ]
+}
