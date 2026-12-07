@@ -6,6 +6,10 @@ import typing
 
 # Key used for schema-level validation errors
 SCHEMA = "_schema"
+FIELD = "field"
+SCHEMA_LEVEL = "schema"
+PREPROCESSING = "preprocessing"
+POSTPROCESSING = "postprocessing"
 
 
 class MarshmallowError(Exception):
@@ -22,6 +26,8 @@ class ValidationError(MarshmallowError):
     :param field_name: Field name to store the error on.
     :param data: Raw input data.
     :param valid_data: Valid (de)serialized data.
+    :param error_sources: Source of each error, matching ``message``'s structure.
+    :param truncated_error_count: Number of errors omitted by an error budget.
     """
 
     def __init__(
@@ -32,12 +38,16 @@ class ValidationError(MarshmallowError):
         | typing.Iterable[typing.Mapping[str, typing.Any]]
         | None = None,
         valid_data: list[typing.Any] | dict[str, typing.Any] | None = None,
+        error_sources: dict[str, typing.Any] | None = None,
+        truncated_error_count: int = 0,
         **kwargs,
     ):
         self.messages = [message] if isinstance(message, (str, bytes)) else message
         self.field_name = field_name
         self.data = data
         self.valid_data = valid_data
+        self.error_sources = error_sources or {}
+        self.truncated_error_count = truncated_error_count
         self.kwargs = kwargs
         super().__init__(message)
 

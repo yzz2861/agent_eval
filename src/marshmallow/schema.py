@@ -30,7 +30,15 @@ from marshmallow.decorators import (
     VALIDATES_SCHEMA,
 )
 from marshmallow.error_store import ErrorStore
-from marshmallow.exceptions import SCHEMA, StringNotCollectionError, ValidationError
+from marshmallow.exceptions import (
+    FIELD,
+    POSTPROCESSING,
+    PREPROCESSING,
+    SCHEMA,
+    SCHEMA_LEVEL,
+    StringNotCollectionError,
+    ValidationError,
+)
 from marshmallow.orderedset import OrderedSet
 from marshmallow.utils import (
     get_value,
@@ -41,6 +49,11 @@ from marshmallow.utils import (
 
 if typing.TYPE_CHECKING:
     from marshmallow.fields import Field
+
+
+def _validate_error_budget(name: str, value: int | None) -> None:
+    if value is not None and value < 1:
+        raise ValueError(f"`{name}` must be a positive integer or None.")
 
 
 def _get_fields(attrs) -> list[tuple[str, Field]]:
@@ -220,6 +233,8 @@ class SchemaOpts:
         self.unknown = getattr(meta, "unknown", RAISE)
         self.register = getattr(meta, "register", True)
         self.many = getattr(meta, "many", False)
+        self.error_budget = getattr(meta, "error_budget", None)
+        self.branch_error_budget = getattr(meta, "branch_error_budget", None)
 
 
 class Schema(metaclass=SchemaMeta):
@@ -268,6 +283,9 @@ class Schema(metaclass=SchemaMeta):
         will be ignored. Use dot delimiters to specify nested fields.
     :param unknown: Whether to exclude, include, or raise an error for unknown
         fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
+    :param error_budget: Maximum number of leaf errors retained while loading.
+    :param branch_error_budget: Maximum number of leaf errors retained in each
+        collection branch.
 
     .. versionchanged:: 3.0.0
         Remove ``prefix`` parameter.
@@ -356,6 +374,10 @@ class Schema(metaclass=SchemaMeta):
         .. versionchanged:: 3.26.0 Deprecate ``ordered``. Field order is preserved by default.
         .. versionremoved:: 4.0.0 Remove ``ordered``.
         """
+        error_budget: typing.ClassVar[int | None]
+        """Maximum number of leaf errors retained while loading."""
+        branch_error_budget: typing.ClassVar[int | None]
+        """Maximum number of leaf errors retained in each collection branch."""
 
         fields: typing.ClassVar[tuple[str, ...] | list[str]]
         """Fields to include in the (de)serialized result"""
@@ -415,6 +437,8 @@ class Schema(metaclass=SchemaMeta):
         dump_only: types.StrSequenceOrSet = (),
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        error_budget: int | None = None,
+        branch_error_budget: int | None = None,
     ):
         # Raise error if only or exclude is passed as string, not list of strings
         if only is not None and not is_collection(only):
@@ -433,6 +457,18 @@ class Schema(metaclass=SchemaMeta):
         self.partial = partial
         self.unknown: types.UnknownOption = (
             self.opts.unknown if unknown is None else unknown
+        )
+        self.error_budget = (
+            self.opts.error_budget if error_budget is None else error_budget
+        )
+        self.branch_error_budget = (
+            self.opts.branch_error_budget
+            if branch_error_budget is None
+            else branch_error_budget
+        )
+        _validate_error_budget("error_budget", self.error_budget)
+        _validate_error_budget(
+            "branch_error_budget", self.branch_error_budget
         )
         self._normalize_nested_options()
         #: Dictionary mapping field_names -> :class:`Field` objects
@@ -521,10 +557,24 @@ class Schema(metaclass=SchemaMeta):
         try:
             value = getter_func(data)
         except ValidationError as error:
-            error_store.store_error(error.messages, field_name, index=index)
+            error_store.store_error(
+                error.messages,
+                field_name,
+                index=index,
+                source=FIELD,
+                error_sources=error.error_sources or None,
+                truncated_error_count=error.truncated_error_count,
+            )
             # When a Nested field fails validation, the marshalled data is stored
             # on the ValidationError's valid_data attribute
-            return error.valid_data or missing
+            if error.valid_data:
+                return error.valid_data
+            if (
+                error_store.error_budget is None
+                and error_store.branch_error_budget is None
+            ):
+                return missing
+            return data
         return value
 
     def _serialize(self, obj: typing.Any, *, many: bool = False):
@@ -623,7 +673,9 @@ class Schema(metaclass=SchemaMeta):
         index = index if self.opts.index_errors else None
         if many:
             if not is_sequence_but_not_string(data):
-                error_store.store_error([self.error_messages["type"]], index=index)
+                error_store.store_error(
+                    [self.error_messages["type"]], index=index, source=FIELD
+                )
                 ret_l = []
             else:
                 ret_l = [
@@ -641,7 +693,9 @@ class Schema(metaclass=SchemaMeta):
         ret_d = self.dict_class()
         # Check data is a dict
         if not isinstance(data, Mapping):
-            error_store.store_error([self.error_messages["type"]], index=index)
+            error_store.store_error(
+                [self.error_messages["type"]], index=index, source=FIELD
+            )
         else:
             partial_is_collection = is_collection(partial)
             for attr_name, field_obj in self.load_fields.items():
@@ -701,6 +755,7 @@ class Schema(metaclass=SchemaMeta):
                             [self.error_messages["unknown"]],
                             key,
                             index,
+                            source=FIELD,
                         )
         return ret_d
 
@@ -711,6 +766,8 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        error_budget: int | None = None,
+        branch_error_budget: int | None = None,
     ):
         """Deserialize a data structure to an object defined by this Schema's fields.
 
@@ -724,6 +781,9 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param error_budget: Maximum number of leaf errors retained for this load.
+        :param branch_error_budget: Maximum number of leaf errors retained in each
+            collection branch for this load.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -732,7 +792,13 @@ class Schema(metaclass=SchemaMeta):
             if invalid data are passed.
         """
         return self._do_load(
-            data, many=many, partial=partial, unknown=unknown, postprocess=True
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            postprocess=True,
+            error_budget=error_budget,
+            branch_error_budget=branch_error_budget,
         )
 
     def loads(
@@ -743,6 +809,8 @@ class Schema(metaclass=SchemaMeta):
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
+        error_budget: int | None = None,
+        branch_error_budget: int | None = None,
         **kwargs,
     ):
         """Same as :meth:`load`, except it uses `marshmallow.Schema.Meta.render_module` to deserialize
@@ -758,6 +826,9 @@ class Schema(metaclass=SchemaMeta):
         :param unknown: Whether to exclude, include, or raise an error for unknown
             fields in the data. Use `EXCLUDE`, `INCLUDE` or `RAISE`.
             If `None`, the value for `self.unknown` is used.
+        :param error_budget: Maximum number of leaf errors retained for this load.
+        :param branch_error_budget: Maximum number of leaf errors retained in each
+            collection branch for this load.
         :return: Deserialized data
 
         .. versionchanged:: 3.0.0b7
@@ -768,7 +839,14 @@ class Schema(metaclass=SchemaMeta):
             Rename ``json_module`` parameter to ``s``.
         """
         data = self.opts.render_module.loads(s, **kwargs)
-        return self.load(data, many=many, partial=partial, unknown=unknown)
+        return self.load(
+            data,
+            many=many,
+            partial=partial,
+            unknown=unknown,
+            error_budget=error_budget,
+            branch_error_budget=branch_error_budget,
+        )
 
     def _run_validator(
         self,
@@ -810,7 +888,12 @@ class Schema(metaclass=SchemaMeta):
                     )
                 else:
                     data_key = field_name
-            error_store.store_error(err.messages, data_key, index=index)
+            error_store.store_error(
+                err.messages,
+                data_key,
+                index=index,
+                source=SCHEMA_LEVEL,
+            )
 
     def validate(
         self,
@@ -818,6 +901,8 @@ class Schema(metaclass=SchemaMeta):
         *,
         many: bool | None = None,
         partial: bool | types.StrSequenceOrSet | None = None,
+        error_budget: int | None = None,
+        branch_error_budget: int | None = None,
     ) -> dict[str, list[str]]:
         """Validate `data` against the schema, returning a dictionary of
         validation errors.
@@ -829,10 +914,20 @@ class Schema(metaclass=SchemaMeta):
             any fields declared. Propagates down to ``Nested`` fields as well. If
             its value is an iterable, only missing fields listed in that iterable
             will be ignored. Use dot delimiters to specify nested fields.
+        :param error_budget: Maximum number of leaf errors retained for this load.
+        :param branch_error_budget: Maximum number of leaf errors retained in each
+            collection branch for this load.
         :return: A dictionary of validation errors.
         """
         try:
-            self._do_load(data, many=many, partial=partial, postprocess=False)
+            self._do_load(
+                data,
+                many=many,
+                partial=partial,
+                postprocess=False,
+                error_budget=error_budget,
+                branch_error_budget=branch_error_budget,
+            )
         except ValidationError as exc:
             return typing.cast("dict[str, list[str]]", exc.messages)
         return {}
@@ -847,6 +942,8 @@ class Schema(metaclass=SchemaMeta):
         partial: bool | types.StrSequenceOrSet | None = None,
         unknown: types.UnknownOption | None = None,
         postprocess: bool = True,
+        error_budget: int | None = None,
+        branch_error_budget: int | None = None,
     ):
         """Deserialize `data`, returning the deserialized result.
         This method is private API.
@@ -864,8 +961,21 @@ class Schema(metaclass=SchemaMeta):
         :param postprocess: Whether to run post_load methods.
         :return: Deserialized data
         """
-        error_store = ErrorStore()
-        errors: dict[str, list[str]] = {}
+        error_budget = self.error_budget if error_budget is None else error_budget
+        branch_error_budget = (
+            self.branch_error_budget
+            if branch_error_budget is None
+            else branch_error_budget
+        )
+        _validate_error_budget("error_budget", error_budget)
+        _validate_error_budget("branch_error_budget", branch_error_budget)
+        error_store = ErrorStore(
+            error_budget=error_budget,
+            branch_error_budget=branch_error_budget,
+        )
+        self._remaining_error_budget = error_budget
+        result: list | dict | None = None
+        processed_data = data
         many = self.many if many is None else bool(many)
         unknown = self.unknown if unknown is None else unknown
         if partial is None:
@@ -878,15 +988,21 @@ class Schema(metaclass=SchemaMeta):
                     data,
                     many=many,
                     original_data=data,
+                    error_store=error_store,
                     partial=partial,
                     unknown=unknown,
                 )
             except ValidationError as err:
-                errors = err.normalized_messages()
-                result: list | dict | None = None
+                error_store.store_error(
+                    err.messages, err.field_name, source=PREPROCESSING
+                )
         else:
             processed_data = data
-        if not errors:
+        preprocessing_errors = bool(error_store.errors)
+        budgets_enabled = (
+            error_budget is not None or branch_error_budget is not None
+        )
+        if not preprocessing_errors or budgets_enabled:
             # Deserialize data
             result = self._deserialize(
                 processed_data,
@@ -895,10 +1011,20 @@ class Schema(metaclass=SchemaMeta):
                 partial=partial,
                 unknown=unknown,
             )
+            if error_budget is not None:
+                self._remaining_error_budget = max(
+                    error_budget - error_store.error_count,
+                    0,
+                )
             # Run field-level validation
             self._invoke_field_validators(
                 error_store=error_store, data=result, many=many
             )
+            if error_budget is not None:
+                self._remaining_error_budget = max(
+                    error_budget - error_store.error_count,
+                    0,
+                )
             # Run schema-level validation
             if self._hooks[VALIDATES_SCHEMA]:
                 field_errors = bool(error_store.errors)
@@ -912,6 +1038,11 @@ class Schema(metaclass=SchemaMeta):
                     unknown=unknown,
                     field_errors=field_errors,
                 )
+                if error_budget is not None:
+                    self._remaining_error_budget = max(
+                        error_budget - error_store.error_count,
+                        0,
+                    )
                 self._invoke_schema_validators(
                     error_store=error_store,
                     pass_collection=False,
@@ -922,22 +1053,46 @@ class Schema(metaclass=SchemaMeta):
                     unknown=unknown,
                     field_errors=field_errors,
                 )
-            errors = error_store.errors
-            # Run post processors
-            if not errors and postprocess and self._hooks[POST_LOAD]:
-                try:
-                    result = self._invoke_load_processors(
-                        POST_LOAD,
-                        result,
-                        many=many,
-                        original_data=data,
-                        partial=partial,
-                        unknown=unknown,
-                    )
-                except ValidationError as err:
-                    errors = err.normalized_messages()
+            if error_budget is not None:
+                self._remaining_error_budget = max(
+                    error_budget - error_store.error_count,
+                    0,
+                )
+        error_store.apply_budget()
+        errors = error_store.errors
+        # Run post processors
+        if (
+            not error_store.errors
+            and not preprocessing_errors
+            and postprocess
+            and self._hooks[POST_LOAD]
+        ):
+            try:
+                result = self._invoke_load_processors(
+                    POST_LOAD,
+                    result,
+                    many=many,
+                    original_data=data,
+                    error_store=error_store,
+                    partial=partial,
+                    unknown=unknown,
+                )
+            except ValidationError as err:
+                error_store.store_error(
+                    err.messages,
+                    err.field_name,
+                    source=POSTPROCESSING,
+                )
+                error_store.apply_budget()
+                errors = error_store.errors
         if errors:
-            exc = ValidationError(errors, data=data, valid_data=result)
+            exc = ValidationError(
+                errors,
+                data=data,
+                valid_data=result,
+                error_sources=error_store.error_sources,
+                truncated_error_count=error_store.truncated_error_count,
+            )
             self.handle_error(exc, data, many=many, partial=partial)
             raise exc
 
@@ -1097,6 +1252,7 @@ class Schema(metaclass=SchemaMeta):
         *,
         many: bool,
         original_data,
+        error_store: ErrorStore,
         partial: bool | types.StrSequenceOrSet | None,
         unknown: types.UnknownOption | None,
     ):
@@ -1108,6 +1264,7 @@ class Schema(metaclass=SchemaMeta):
             data=data,
             many=many,
             original_data=original_data,
+            error_store=error_store,
             partial=partial,
             unknown=unknown,
         )
@@ -1117,6 +1274,7 @@ class Schema(metaclass=SchemaMeta):
             data=data,
             many=many,
             original_data=original_data,
+            error_store=error_store,
             partial=partial,
             unknown=unknown,
         )
@@ -1226,14 +1384,58 @@ class Schema(metaclass=SchemaMeta):
         data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
         many: bool,
         original_data=None,
+        error_store: ErrorStore | None = None,
         **kwargs,
     ):
         for attr_name, hook_many, processor_kwargs in self._hooks[tag]:
             if hook_many != pass_collection:
                 continue
-            # This will be a bound method.
+
             processor = getattr(self, attr_name)
             pass_original = processor_kwargs.get("pass_original", False)
+            tolerant_load = (
+                tag == PRE_LOAD
+                and error_store is not None
+                and (
+                    error_store.error_budget is not None
+                    or error_store.branch_error_budget is not None
+                )
+            )
+
+            if many and not pass_collection and tolerant_load:
+                if pass_original:
+                    processed_data = []
+                    for index, (item, original) in enumerate(
+                        zip_longest(data, original_data)
+                    ):
+                        try:
+                            processed_data.append(
+                                processor(item, original, many=many, **kwargs)
+                            )
+                        except ValidationError as err:
+                            error_store.store_error(
+                                err.messages,
+                                err.field_name,
+                                index=index if self.opts.index_errors else None,
+                                source=PREPROCESSING,
+                            )
+                            processed_data.append(item)
+                    data = processed_data
+                else:
+                    processed_data = []
+                    for index, item in enumerate(data):
+                        try:
+                            processed_data.append(processor(item, many=many, **kwargs))
+                        except ValidationError as err:
+                            error_store.store_error(
+                                err.messages,
+                                err.field_name,
+                                index=index if self.opts.index_errors else None,
+                                source=PREPROCESSING,
+                            )
+                            processed_data.append(item)
+                    data = processed_data
+                continue
 
             if many and not pass_collection:
                 if pass_original:
@@ -1243,6 +1445,18 @@ class Schema(metaclass=SchemaMeta):
                     ]
                 else:
                     data = [processor(item, many=many, **kwargs) for item in data]
+            elif tolerant_load:
+                try:
+                    if pass_original:
+                        data = processor(data, original_data, many=many, **kwargs)
+                    else:
+                        data = processor(data, many=many, **kwargs)
+                except ValidationError as err:
+                    error_store.store_error(
+                        err.messages,
+                        err.field_name,
+                        source=PREPROCESSING,
+                    )
             elif pass_original:
                 data = processor(data, original_data, many=many, **kwargs)
             else:

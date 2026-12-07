@@ -640,10 +640,19 @@ class Nested(Field):
         partial: bool | types.StrSequenceOrSet | None = None,  # noqa: FBT001
     ):
         try:
-            valid_data = self.schema.load(value, unknown=self.unknown, partial=partial)
+            valid_data = self.schema.load(
+                value,
+                unknown=self.unknown,
+                partial=partial,
+                error_budget=getattr(self.root, "_remaining_error_budget", None),
+                branch_error_budget=getattr(self.root, "branch_error_budget", None),
+            )
         except ValidationError as error:
             raise ValidationError(
-                error.messages, valid_data=error.valid_data
+                error.messages,
+                valid_data=error.valid_data,
+                error_sources=error.error_sources,
+                truncated_error_count=error.truncated_error_count,
             ) from error
         return valid_data
 
@@ -781,17 +790,40 @@ class List(Field[list[_InternalT | None]]):
         if not utils.is_collection(value):
             raise self.make_error("invalid")
 
-        result = []
+        preserve_slots = (
+            getattr(self.root, "_remaining_error_budget", None) is not None
+            or getattr(self.root, "branch_error_budget", None) is not None
+        )
+        result = [None] * len(value) if preserve_slots else []
         errors = {}
+        error_sources = {}
+        truncated_error_count = 0
         for idx, each in enumerate(value):
             try:
-                result.append(self.inner.deserialize(each, **kwargs))
+                deserialized = self.inner.deserialize(each, **kwargs)
+                if preserve_slots:
+                    result[idx] = deserialized
+                else:
+                    result.append(deserialized)
             except ValidationError as error:
                 if error.valid_data is not None:
-                    result.append(typing.cast("_InternalT", error.valid_data))
+                    valid_value = typing.cast("_InternalT", error.valid_data)
+                    if preserve_slots:
+                        result[idx] = valid_value
+                    else:
+                        result.append(valid_value)
+                elif preserve_slots:
+                    result[idx] = typing.cast("_InternalT", each)
                 errors.update({idx: error.messages})
+                truncated_error_count += error.truncated_error_count
+                error_sources.update({idx: error.error_sources})
         if errors:
-            raise ValidationError(errors, valid_data=result)
+            raise ValidationError(
+                errors,
+                valid_data=result,
+                error_sources=error_sources or None,
+                truncated_error_count=truncated_error_count,
+            )
         return result
 
 
@@ -877,6 +909,8 @@ class Tuple(Field[tuple]):
 
         result = []
         errors = {}
+        error_sources = {}
+        truncated_error_count = 0
 
         for idx, (field, each) in enumerate(zip(self.tuple_fields, value, strict=True)):
             try:
@@ -884,9 +918,21 @@ class Tuple(Field[tuple]):
             except ValidationError as error:
                 if error.valid_data is not None:
                     result.append(error.valid_data)
+                elif (
+                    getattr(self.root, "_remaining_error_budget", None) is not None
+                    or getattr(self.root, "branch_error_budget", None) is not None
+                ):
+                    result.append(each)
                 errors.update({idx: error.messages})
+                truncated_error_count += error.truncated_error_count
+                error_sources.update({idx: error.error_sources})
         if errors:
-            raise ValidationError(errors, valid_data=result)
+            raise ValidationError(
+                errors,
+                valid_data=result,
+                error_sources=error_sources or None,
+                truncated_error_count=truncated_error_count,
+            )
 
         return tuple(result)
 
@@ -1692,6 +1738,8 @@ class Mapping(Field[_MappingT], metaclass=abc.ABCMeta):
             return self.mapping_type(value)
 
         errors = collections.defaultdict(dict)
+        error_sources = collections.defaultdict(dict)
+        truncated_error_count = 0
 
         # Deserialize keys
         if self.key_field is None:
@@ -1703,6 +1751,8 @@ class Mapping(Field[_MappingT], metaclass=abc.ABCMeta):
                     keys[key] = self.key_field.deserialize(key, **kwargs)
                 except ValidationError as error:
                     errors[key]["key"] = error.messages
+                    truncated_error_count += error.truncated_error_count
+                    error_sources[key]["key"] = error.error_sources
 
         # Deserialize values
         result = self.mapping_type()
@@ -1716,6 +1766,8 @@ class Mapping(Field[_MappingT], metaclass=abc.ABCMeta):
                     deser_val = self.value_field.deserialize(val, **kwargs)
                 except ValidationError as error:
                     errors[key]["value"] = error.messages
+                    truncated_error_count += error.truncated_error_count
+                    error_sources[key]["value"] = error.error_sources
                     if error.valid_data is not None and key in keys:
                         result[keys[key]] = error.valid_data
                 else:
@@ -1723,7 +1775,12 @@ class Mapping(Field[_MappingT], metaclass=abc.ABCMeta):
                         result[keys[key]] = deser_val
 
         if errors:
-            raise ValidationError(errors, valid_data=result)
+            raise ValidationError(
+                dict(errors),
+                valid_data=result,
+                error_sources=dict(error_sources) or None,
+                truncated_error_count=truncated_error_count,
+            )
 
         return result
 

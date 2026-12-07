@@ -14,6 +14,8 @@ from marshmallow import (
     Schema,
     class_registry,
     fields,
+    pre_load,
+    post_load,
     validate,
     validates,
     validates_schema,
@@ -150,6 +152,187 @@ def test_load_many_stores_error_indices():
     assert 1 in errors
     assert "email" in errors[1]
     assert "homepage" in errors[1]
+
+
+def test_load_error_budgets_preserve_sources_and_valid_data_indices():
+    class WeatherReportSchema(Schema):
+        station = fields.Str(validate=validate.Length(min=2))
+        temperature = fields.Int()
+        pressure = fields.Int()
+
+        @pre_load
+        def reject_missing_pressure(self, data, **kwargs):
+            if "pressure" not in data:
+                raise ValidationError("Preprocessing failed.", "pressure")
+            return data
+
+        @validates_schema(skip_on_field_errors=False)
+        def reject_reserved_temperature(self, data, **kwargs):
+            if data.get("temperature") == 999:
+                raise ValidationError("Schema validation failed.", "temperature")
+
+    class WeatherBatchSchema(Schema):
+        reports = fields.List(fields.Nested(WeatherReportSchema()))
+
+        class Meta:
+            error_budget = 4
+            branch_error_budget = 3
+
+    data = {
+        "reports": [
+            {"station": "x", "temperature": 999},
+            {"station": "ok", "temperature": 1, "pressure": "bad"},
+        ]
+    }
+
+    with pytest.raises(ValidationError) as excinfo:
+        WeatherBatchSchema().load(data)
+
+    error = excinfo.value
+    report_errors = error.messages["reports"]
+    assert report_errors == {
+        0: {
+            "station": ["Shorter than minimum length 2."],
+            "temperature": ["Schema validation failed."],
+            "pressure": ["Preprocessing failed."],
+        },
+        1: {"pressure": ["Not a valid integer."]},
+    }
+    assert error.error_sources["reports"] == {
+        0: {
+            "station": ["field"],
+            "temperature": ["schema"],
+            "pressure": ["preprocessing"],
+        },
+        1: {"pressure": ["field"]},
+    }
+    assert error.truncated_error_count == 0
+    assert error.valid_data["reports"] == [
+        {"station": "x", "temperature": 999},
+        {"station": "ok", "temperature": 1, "pressure": "bad"},
+    ]
+
+
+def test_load_branch_error_budget_keeps_original_collection_indices():
+    class WeatherReportSchema(Schema):
+        station = fields.Str(validate=validate.Length(min=2))
+
+    data = [
+        {"station": "a"},
+        {"station": "bb"},
+        {"station": "c"},
+        {"station": "d"},
+    ]
+
+    with pytest.raises(ValidationError) as excinfo:
+        WeatherReportSchema().load(
+            data,
+            many=True,
+            error_budget=2,
+            branch_error_budget=1,
+        )
+
+    error = excinfo.value
+    assert list(error.messages) == [0, 2]
+    assert 2 in error.messages
+    assert error.truncated_error_count == 1
+    assert [item["station"] for item in error.valid_data] == [
+        "a",
+        "bb",
+        "c",
+        "d",
+    ]
+
+
+def test_error_budget_must_be_positive():
+    with pytest.raises(ValueError, match="error_budget"):
+        UserSchema(error_budget=0)
+
+    with pytest.raises(ValueError, match="branch_error_budget"):
+        UserSchema().load({}, branch_error_budget=0)
+
+
+def test_nested_error_budget_counts_errors_globally():
+    class ReportSchema(Schema):
+        station = fields.Str(validate=validate.Length(min=2))
+
+    class BatchSchema(Schema):
+        reports = fields.List(fields.Nested(ReportSchema()))
+
+    data = {
+        "reports": [
+            {"station": "a"},
+            {"station": "b"},
+            {"station": "c"},
+        ]
+    }
+
+    with pytest.raises(ValidationError) as excinfo:
+        BatchSchema().load(data, error_budget=2, branch_error_budget=1)
+
+    error = excinfo.value
+    assert list(error.messages["reports"]) == [0, 1]
+    assert error.truncated_error_count == 1
+
+
+def test_list_field_error_budget_keeps_result_slots_aligned():
+    class BatchSchema(Schema):
+        values = fields.List(fields.Int())
+
+    with pytest.raises(ValidationError) as excinfo:
+        BatchSchema().load(
+            {"values": [1, "bad", 2, "also bad"]},
+            error_budget=1,
+            branch_error_budget=1,
+        )
+
+    error = excinfo.value
+    assert list(error.messages["values"]) == [1]
+    assert error.valid_data["values"][1] == "bad"
+    assert error.valid_data["values"][3] == "also bad"
+
+
+def test_post_load_error_source_is_distinct_from_preprocessing():
+    class MySchema(Schema):
+        value = fields.Int()
+
+        @post_load
+        def reject_value(self, data, **kwargs):
+            if data["value"] == 1:
+                raise ValidationError("Postprocessing failed.", "value")
+            return data
+
+    with pytest.raises(ValidationError) as excinfo:
+        MySchema().load({"value": 1}, error_budget=1)
+
+    error = excinfo.value
+    assert error.error_sources == {"value": ["postprocessing"]}
+
+
+def test_error_sources_are_available_without_an_error_budget():
+    class MySchema(Schema):
+        value = fields.Int()
+
+    with pytest.raises(ValidationError) as excinfo:
+        MySchema().load({"value": "bad"})
+
+    assert excinfo.value.error_sources == {"value": ["field"]}
+    assert excinfo.value.truncated_error_count == 0
+
+
+def test_preprocessing_keeps_short_circuit_without_an_error_budget():
+    class MySchema(Schema):
+        value = fields.Int()
+
+        @pre_load
+        def reject_all(self, data, **kwargs):
+            raise ValidationError("Preprocessing failed.")
+
+    with pytest.raises(ValidationError) as excinfo:
+        MySchema().load({"value": 1})
+
+    assert excinfo.value.valid_data is None
+    assert excinfo.value.messages == {"_schema": ["Preprocessing failed."]}
 
 
 def test_dump_many():
