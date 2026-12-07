@@ -873,6 +873,117 @@ like this::
 
 
 ****************************************************************************
+:mod:`cachetools.shared` --- Borrowing results between cached wrappers
+****************************************************************************
+
+.. module:: cachetools.shared
+
+The :class:`SharedStore` provides an explicit key space for results
+that several :func:`~cachetools.cached` wrappers may share.  Each
+wrapper keeps its own cache, lock and condition variable, so evicting
+or clearing one wrapper's cache never removes entries from another
+wrapper.  The store only coordinates the shared identifiers that the
+wrappers agree on.
+
+Shared keys are matched exactly as mapping keys.  While a key is
+pending, other callers presenting the same key wait on the store's
+condition and receive the published result.  A key that differs in
+any identity component, for example a different tariff version, is a
+different key and never merges.  If the owning computation fails and
+releases the pending key without publishing, a waiting caller takes
+over and runs through its own wrapper, so the result is still written
+to that wrapper's cache.
+
+:class:`SharedEntry` binds a store and a wrapper to a key function
+that defines the key-space convention.  Its `read()` method is the
+explicit shared-read entry: it returns a completed shared result or
+the :data:`MISSING` sentinel and never computes or waits.  Its
+`call()` method borrows a finished result on a shared hit, and on a
+miss runs the bound wrapper with that wrapper's own cache and
+condition and publishes the result.
+
+The following example shows a preview and a settlement wrapper for
+the same electricity-price algorithm group.  The private keys are
+role prefixed, while the shared key contains only the request
+identity:
+
+.. code-block:: python
+
+   from threading import Condition, RLock
+
+   from cachetools import LRUCache, SharedEntry, SharedStore, cached
+
+   shared_store = SharedStore()
+
+   preview_lock = RLock()
+   preview_condition = Condition(preview_lock)
+   preview_cache = LRUCache(maxsize=2)
+
+   settle_lock = RLock()
+   settle_condition = Condition(settle_lock)
+   settle_cache = LRUCache(maxsize=8)
+
+   def shared_price_key(request):
+       return ("price-shared", request["id"], request["version"])
+
+   def preview_price_key(request):
+       return ("price-preview", request["id"], request["version"])
+
+   def settle_price_key(request):
+       return ("price-settle", request["id"], request["version"])
+
+   @cached(
+       preview_cache,
+       key=preview_price_key,
+       lock=preview_lock,
+       condition=preview_condition,
+   )
+   def preview_price(request):
+       return calculate_price(request)
+
+   @cached(
+       settle_cache,
+       key=settle_price_key,
+       lock=settle_lock,
+       condition=settle_condition,
+   )
+   def settle_price(request):
+       return calculate_price(request)
+
+   preview_shared = SharedEntry(
+       shared_store, preview_price, shared_price_key
+   )
+   settle_shared = SharedEntry(
+       shared_store, settle_price, shared_price_key
+   )
+
+   request = {"id": "REQ-1", "version": "v1"}
+
+   # The preview wrapper computes, stores in its own cache and
+   # publishes the result to the shared key space.
+   preview_shared.call(request)
+
+   # The settlement wrapper reads the shared result explicitly and
+   # borrows the identical object without running its algorithm.
+   settle_shared.read(request)
+   settle_shared.call(request)
+
+   # Clearing the preview cache only affects the preview wrapper.
+   preview_price.cache_clear()
+
+.. autoclass:: SharedStore
+   :members:
+
+.. autoclass:: SharedEntry
+   :members:
+
+.. data:: MISSING
+
+   Sentinel returned by :meth:`SharedStore.get` and
+   :meth:`SharedEntry.read` when no shared result is available.
+
+
+****************************************************************************
 :mod:`cachetools.func` --- :func:`functools.lru_cache`-compatible decorators
 ****************************************************************************
 

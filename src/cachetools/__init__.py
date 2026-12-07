@@ -9,6 +9,8 @@ __all__ = (
     "RRCache",
     "TLRUCache",
     "TTLCache",
+    "SharedEntry",
+    "SharedStore",
     "cached",
     "cachedmethod",
 )
@@ -23,6 +25,7 @@ import random
 import time
 
 from . import keys
+from .shared import SharedEntry, SharedStore
 
 
 class Cache(collections.abc.MutableMapping):

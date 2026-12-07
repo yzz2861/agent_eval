@@ -15,6 +15,9 @@ from typing import (
     type_check_only,
 )
 
+from .shared import SharedEntry as SharedEntry
+from .shared import SharedStore as SharedStore
+
 __all__: Final = (
     "Cache",
     "CacheInfo",
@@ -24,6 +27,8 @@ __all__: Final = (
     "RRCache",
     "TLRUCache",
     "TTLCache",
+    "SharedEntry",
+    "SharedStore",
     "cached",
     "cachedmethod",
 )
