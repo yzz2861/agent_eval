@@ -7,6 +7,7 @@ from .._events import (
     ConnectionClosed,
     Data,
     EndOfMessage,
+    Event,
     InformationalResponse,
     Request,
     Response,
@@ -1087,6 +1088,221 @@ def test_HEAD_framing_headers() -> None:
             == b"HTTP/1.1 200 \r\n"
             b"Transfer-Encoding: chunked\r\n\r\n"
         )
+
+
+def _make_ready_server_pair(method: str = "GET") -> ConnectionPair:
+    p = ConnectionPair()
+    p.send(
+        CLIENT,
+        [
+            Request(method=method, target="/", headers=[("Host", "example.com")]),
+            EndOfMessage(),
+        ],
+    )
+    return p
+
+
+def test_dry_run_head_and_204_two_legal_endings() -> None:
+    endings = [
+        (
+            Response(status_code=200, headers=[]),
+            b"HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\n\r\n",
+        ),
+        (Response(status_code=204, headers=[]), b"HTTP/1.1 204 \r\n\r\n"),
+    ]
+
+    for response, expected_data in endings:
+        p = _make_ready_server_pair("HEAD")
+        server = p.conn[SERVER]
+        server.receive_data(b"unread-input")
+        before_states = server.states
+        before_trailing = server.trailing_data
+
+        result = server.dry_run(response)
+        assert result.serialization_succeeded
+        assert result.data == expected_data
+        assert result.states == {CLIENT: DONE, SERVER: SEND_BODY}
+        assert result.next_event_types == (Data, EndOfMessage)
+
+        # Both attempts happened against the same original state, and neither
+        # touched it or the unread receive buffer.
+        assert server.states == before_states
+        assert server.trailing_data == before_trailing
+
+        # Replay on a fresh pair; the prediction must match the real send.
+        real = _make_ready_server_pair("HEAD")
+        real_data = real.conn[SERVER].send(response)
+        assert real_data == result.data
+        assert real.conn[SERVER].states == result.states
+
+
+def test_dry_run_zero_length_body_candidates() -> None:
+    p = _make_ready_server_pair("HEAD")
+    server = p.conn[SERVER]
+    server.send(Response(status_code=204, headers=[]))
+    server.receive_data(b"unread-input")
+    before_states = server.states
+    before_trailing = server.trailing_data
+
+    data_result = server.dry_run(Data(data=b"x"))
+    assert not data_result.serialization_succeeded
+    assert isinstance(data_result.error, LocalProtocolError)
+    assert data_result.data is None
+
+    eom_result = server.dry_run(EndOfMessage())
+    assert eom_result.serialization_succeeded
+    assert eom_result.data == b""
+    assert eom_result.states == {CLIENT: DONE, SERVER: DONE}
+    assert eom_result.next_event_types == (ConnectionClosed,)
+
+    assert server.states == before_states
+    assert server.trailing_data == before_trailing
+
+    assert server.send(EndOfMessage()) == eom_result.data
+    assert server.states == eom_result.states
+
+
+def test_dry_run_informational_response_and_final_response() -> None:
+    info = InformationalResponse(status_code=103, headers=[("Link", "</x>")])
+    final = Response(status_code=200, headers=[("Content-Length", "0")])
+
+    p = _make_ready_server_pair()
+    server = p.conn[SERVER]
+    server.receive_data(b"unread-input")
+    before_states = server.states
+    before_trailing = server.trailing_data
+
+    info_result = server.dry_run(info)
+    final_result = server.dry_run(final)
+
+    assert info_result.data == b"HTTP/1.1 103 \r\nLink: </x>\r\n\r\n"
+    assert info_result.states == {CLIENT: DONE, SERVER: SEND_RESPONSE}
+    assert info_result.next_event_types == (InformationalResponse, Response)
+    assert final_result.data == b"HTTP/1.1 200 \r\nContent-Length: 0\r\n\r\n"
+    assert final_result.states == {CLIENT: DONE, SERVER: SEND_BODY}
+    assert final_result.next_event_types == (Data, EndOfMessage)
+
+    assert server.states == before_states
+    assert server.trailing_data == before_trailing
+
+    real = _make_ready_server_pair()
+    real_server = real.conn[SERVER]
+    assert real_server.send(info) == info_result.data
+    assert real_server.states == info_result.states
+    assert real_server.send(final) == final_result.data
+    assert real_server.states == final_result.states
+
+
+def test_dry_run_connect_accept_stops_processing() -> None:
+    p = ConnectionPair()
+    p.send(
+        CLIENT,
+        Request(
+            method="CONNECT",
+            target="example.com:443",
+            headers=[("Host", "foo"), ("Content-Length", "1")],
+        ),
+    )
+    p.send(CLIENT, [Data(data=b"x"), EndOfMessage()])
+
+    server = p.conn[SERVER]
+    server.receive_data(b"opaque-tunnel-data")
+    before_trailing = server.trailing_data
+    assert server.their_state is MIGHT_SWITCH_PROTOCOL
+    assert server.next_event() is PAUSED
+
+    accept = Response(status_code=200, headers=[(b"transfer-encoding", b"chunked")])
+    result = server.dry_run(accept)
+    assert result.serialization_succeeded
+    assert result.states == {
+        CLIENT: SWITCHED_PROTOCOL,
+        SERVER: SWITCHED_PROTOCOL,
+    }
+    assert result.next_event_types == ()
+    assert server.states == {CLIENT: MIGHT_SWITCH_PROTOCOL, SERVER: SEND_RESPONSE}
+    assert server.trailing_data == before_trailing
+
+    real_data = server.send(accept)
+    assert real_data == result.data
+    assert server.states == result.states
+    assert server.next_event() is PAUSED
+    assert server.trailing_data == before_trailing
+
+
+def test_dry_run_reports_serialization_failure_without_mutating() -> None:
+    client = Connection(CLIENT)
+    before_states = client.states
+    bad = Request(
+        method="GET",
+        target="/",
+        headers=[("Host", "example.com")],
+        http_version="1.0",
+    )
+
+    result = client.dry_run(bad)
+    assert not result.serialization_succeeded
+    assert isinstance(result.error, LocalProtocolError)
+    assert result.data is None
+    assert result.states[CLIENT] is ERROR
+    assert client.states == before_states
+
+    with pytest.raises(LocalProtocolError):
+        client.send(bad)
+    assert client.states == result.states
+
+
+def test_dry_run_does_not_advance_live_body_writer() -> None:
+    p = ConnectionPair()
+    p.send(
+        CLIENT,
+        [
+            Request(
+                method="POST",
+                target="/",
+                headers=[("Host", "example.com"), ("Content-Length", "10")],
+            ),
+            Data(data=b"0123456789"),
+            EndOfMessage(),
+        ],
+    )
+    server = p.conn[SERVER]
+    p.send(SERVER, Response(status_code=200, headers=[("Content-Length", "10")]))
+    before_states = server.states
+
+    partial_result = server.dry_run(Data(data=b"01234"))
+    assert partial_result.serialization_succeeded
+    assert partial_result.data == b"01234"
+    assert server.states == before_states
+
+    result = server.dry_run(EndOfMessage())
+    assert not result.serialization_succeeded
+    assert isinstance(result.error, LocalProtocolError)
+    assert server.states == before_states
+
+    # The real ContentLengthWriter is still at its original count, so the real
+    # interaction can complete normally after the failed dry run.
+    p.send(
+        SERVER,
+        Data(data=b"0123456789"),
+        expect=[Data(data=b"0123456789"), EndOfMessage()],
+    )
+    assert server.send(EndOfMessage()) == b""
+    assert server.states == {CLIENT: DONE, SERVER: DONE}
+
+
+def test_dry_run_does_not_call_live_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    p = _make_ready_server_pair()
+    server = p.conn[SERVER]
+    calls: List[Event] = []
+
+    def unexpected_send(event: Event) -> bytes:
+        calls.append(event)
+        return b"unexpected"
+
+    monkeypatch.setattr(server, "send", unexpected_send)
+    result = server.dry_run(Response(status_code=204, headers=[]))
+    assert result.serialization_succeeded
+    assert calls == []
 
 
 def test_special_exceptions_for_lost_connection_in_message_body() -> None:

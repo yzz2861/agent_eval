@@ -396,8 +396,10 @@ The Connection object
 
    .. automethod:: receive_data
    .. automethod:: next_event
+   .. automethod:: next_event_types
    .. automethod:: send
    .. automethod:: send_with_data_passthrough
+   .. automethod:: dry_run
    .. automethod:: send_failed
 
    .. automethod:: start_next_cycle
@@ -444,6 +446,36 @@ The Connection object
       :attr:`client_is_waiting_for_100_continue`.
 
    .. autoattribute:: trailing_data
+
+
+.. autoclass:: DryRunResult
+
+   .. attribute:: event
+
+      The event passed to :meth:`Connection.dry_run`.
+
+   .. attribute:: serialized_event
+
+      The event that was serialized. For responses this is the event after
+      h11's framing-header normalization.
+
+   .. attribute:: data
+
+      The serialized bytes, or ``None`` for :class:`ConnectionClosed` events
+      and failed serializations.
+
+   .. attribute:: states
+
+      The predicted states after sending the event. These still show
+      :data:`ERROR` when serialization failed.
+
+   .. attribute:: next_event_types
+
+      Event classes that can be sent next from the predicted state.
+
+   .. attribute:: error
+
+      The protocol error that serialization would have raised, or ``None``.
 
 
 .. _error-handling:

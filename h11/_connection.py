@@ -1,5 +1,7 @@
 # This contains the main Connection class. Everything in h11 revolves around
 # this.
+import copy
+from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
@@ -32,6 +34,7 @@ from ._state import (
     ConnectionState,
     DONE,
     ERROR,
+    EVENT_TRIGGERED_TRANSITIONS,
     MIGHT_SWITCH_PROTOCOL,
     SEND_BODY,
     SERVER,
@@ -45,7 +48,7 @@ from ._util import (  # Import the internal things we need
 from ._writers import WRITERS, WritersType
 
 # Everything in __all__ gets re-exported as part of the h11 public API.
-__all__ = ["Connection", "NEED_DATA", "PAUSED"]
+__all__ = ["Connection", "DryRunResult", "NEED_DATA", "PAUSED"]
 
 
 class NEED_DATA(Sentinel, metaclass=Sentinel):
@@ -54,6 +57,90 @@ class NEED_DATA(Sentinel, metaclass=Sentinel):
 
 class PAUSED(Sentinel, metaclass=Sentinel):
     pass
+
+
+@dataclass(frozen=True)
+class DryRunResult:
+    """The result of :meth:`Connection.dry_run`.
+
+    A dry run processes an event against a detached copy of the connection.
+    ``event`` is the input event. ``serialized_event`` is the event that was
+    actually written; for responses this may differ from the input event
+    because h11 normalizes framing-related headers before sending. ``data``
+    is the serialized payload, or ``None`` when the event is
+    :class:`ConnectionClosed` or when serialization failed.
+
+    ``states`` is the state the connection would be in after the event. This
+    is still populated when an error occurred, because a failed send also
+    leaves the real connection in :data:`ERROR`. ``next_event_types`` lists
+    the event classes that could be sent from that predicted state.
+    """
+
+    event: Event
+    serialized_event: Event
+    data: Optional[bytes]
+    data_list: Optional[List[bytes]]
+    states: Dict[Type[Sentinel], Type[Sentinel]]
+    next_event_types: Tuple[Type[Event], ...]
+    error: Optional[Exception]
+    our_role: Type[Sentinel]
+    their_role: Type[Sentinel]
+
+    @property
+    def output(self) -> Optional[bytes]:
+        return self.data
+
+    @property
+    def serialized_data(self) -> Optional[bytes]:
+        return self.data
+
+    @property
+    def serialized(self) -> bool:
+        return self.error is None
+
+    @property
+    def serialization_succeeded(self) -> bool:
+        return self.error is None
+
+    @property
+    def success(self) -> bool:
+        return self.error is None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+    @property
+    def our_state(self) -> Type[Sentinel]:
+        return self.states[self.our_role]
+
+    @property
+    def their_state(self) -> Type[Sentinel]:
+        return self.states[self.their_role]
+
+    @property
+    def predicted_states(self) -> Dict[Type[Sentinel], Type[Sentinel]]:
+        return self.states
+
+    @property
+    def predicted_state(self) -> Type[Sentinel]:
+        return self.our_state
+
+    @property
+    def expected_states(self) -> Dict[Type[Sentinel], Type[Sentinel]]:
+        return self.states
+
+    @property
+    def next_events(self) -> Tuple[Type[Event], ...]:
+        return self.next_event_types
+
+    @property
+    def candidate_events(self) -> Tuple[Type[Event], ...]:
+        return self.next_event_types
+
+    @property
+    def allowed_events(self) -> Tuple[Type[Event], ...]:
+        return self.next_event_types
 
 
 # If we ever have this much buffered without it making a complete parseable
@@ -139,6 +226,22 @@ def _body_framing(
         return ("content-length", (0,))
     else:
         return ("http/1.0", ())
+
+
+def _send_event_types(
+    role: Type[Sentinel], state: Type[Sentinel]
+) -> Tuple[Type[Event], ...]:
+    """Return the event classes that ``role`` can send from ``state``."""
+    event_types: List[Type[Event]] = []
+    for event_type in EVENT_TRIGGERED_TRANSITIONS[role][state]:
+        # Tuples are internal annotations (for example, "Response with a
+        # pending CONNECT switch"). The underlying event type is listed
+        # separately where it is externally relevant.
+        if isinstance(event_type, tuple):
+            continue
+        if event_type not in event_types:
+            event_types.append(event_type)
+    return tuple(event_types)
 
 
 ################################################################
@@ -360,6 +463,96 @@ class Connection:
         See :ref:`switching-protocols` for discussion of why you'd want this.
         """
         return (bytes(self._receive_buffer), self._receive_buffer_closed)
+
+    def _clone_for_dry_run(self) -> "Connection":
+        # This intentionally does not copy the receive buffer or the reader:
+        # dry runs only send our own events, and the original connection's
+        # unprocessed input must remain exactly as it was. Mutable send-side
+        # state (the state machines and the body writer) is copied so that a
+        # dry run cannot affect the live connection.
+        clone = cast(Connection, object.__new__(type(self)))
+        clone.our_role = self.our_role
+        clone.their_role = self.their_role
+        clone._max_incomplete_event_size = self._max_incomplete_event_size
+        clone._cstate = copy.deepcopy(self._cstate)
+        clone._writer = copy.deepcopy(self._writer)
+        clone._reader = self._reader
+        clone._receive_buffer = ReceiveBuffer()
+        clone._receive_buffer_closed = self._receive_buffer_closed
+        clone.their_http_version = self.their_http_version
+        clone._request_method = self._request_method
+        clone.client_is_waiting_for_100_continue = (
+            self.client_is_waiting_for_100_continue
+        )
+        return clone
+
+    def next_event_types(self) -> Tuple[Type[Event], ...]:
+        """Return the event classes that our side may send next.
+
+        Some states (notably :data:`MIGHT_SWITCH_PROTOCOL`,
+        :data:`SWITCHED_PROTOCOL`, and :data:`ERROR`) have no legal outgoing
+        events and return an empty tuple. This method only inspects state; it
+        does not serialize or send anything.
+        """
+        return _send_event_types(self.our_role, self.our_state)
+
+    def dry_run(self, event: Event) -> DryRunResult:
+        """Predict what would happen if we sent ``event`` right now.
+
+        This is a non-mutating counterpart to :meth:`send`. It runs the same
+        state-machine and serialization logic against an isolated copy of the
+        connection, so the live connection's states, body writer, reader, and
+        :attr:`trailing_data` are all left untouched. It also does not invoke
+        :meth:`send` or any callbacks registered on the live connection.
+
+        The returned :class:`DryRunResult` reports the serialized bytes (if
+        any), whether serialization succeeded, the predicted final states, and
+        the event classes that could be sent next from that state.
+
+        Protocol errors are reported in ``result.error`` rather than raised.
+        The predicted ``states`` still reflect h11's normal error handling, so
+        a failed serialization is predicted to leave our side in
+        :data:`ERROR`, just as a real failed :meth:`send` would.
+        """
+        clone = self._clone_for_dry_run()
+        serialized_event: Event = event
+        data_list: Optional[List[bytes]] = None
+        error: Optional[Exception] = None
+
+        try:
+            if type(serialized_event) is Response:
+                serialized_event = clone._clean_up_response_headers_for_sending(
+                    serialized_event
+                )
+            writer = clone._writer
+            clone._process_event(clone.our_role, serialized_event)
+            if type(serialized_event) is not ConnectionClosed:
+                assert writer is not None
+                data_list = []
+                writer(serialized_event, data_list.append)
+        except Exception as exc:
+            clone._process_error(clone.our_role)
+            error = exc
+            data_list = None
+
+        if data_list is None:
+            data = None
+        else:
+            data = b"".join(data_list)
+
+        states = {role: state for role, state in clone.states.items()}
+        next_event_types = _send_event_types(clone.our_role, clone.our_state)
+        return DryRunResult(
+            event=event,
+            serialized_event=serialized_event,
+            data=data,
+            data_list=data_list,
+            states=states,
+            next_event_types=next_event_types,
+            error=error,
+            our_role=clone.our_role,
+            their_role=clone.their_role,
+        )
 
     def receive_data(self, data: bytes) -> None:
         """Add data to our internal receive buffer.
