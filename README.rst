@@ -116,6 +116,68 @@ In that case one can use the ``kvitems`` function instead:
         do_something_with(name)
 
 
+Sampling array elements
+-----------------------
+
+When reviewing very large arrays (for example millions of JSON records),
+it is often enough to keep the first few elements plus a periodic sample.
+The ``items`` family accepts a ``select`` callable that is
+applied while events are iterated, so selection happens in a single
+streaming pass: the stream is never scanned twice and no length or index
+is needed up front.
+
+``ijson.IntervalSelection(head=2, step=10000)`` keeps the first
+``head`` elements of every array instance and then every
+``step``-th zero-based index (by default indices
+``0, 1, 10000, 20000, ...``):
+
+.. code-block:: python
+
+    import ijson
+
+    selector = ijson.IntervalSelection(head=2, step=10000)
+    with open('records.json', 'rb') as f:
+        for record in ijson.items(f, 'records.item', select=selector):
+            review(record)
+
+The selector is invoked as ``selector(array_prefix, index)`` for
+every direct element of every array, where ``index`` is the
+element's zero-based position within that particular array instance. Each
+``start_array`` event opens a fresh counter, so several arrays that
+share the same prefix string (for example the ``rows`` arrays nested
+under repeated ``batches[*]`` levels) are counted independently. A
+plain callable can be passed for path-aware rules; for instance to sample
+only arrays whose prefix ends with ``.rows`` while passing wrapper
+arrays through:
+
+.. code-block:: python
+
+    policy = ijson.IntervalSelection(head=2, step=10000)
+
+    def rows_only(prefix, index):
+        if prefix == 'rows' or prefix.endswith('.rows'):
+            return policy(prefix, index)
+        return True
+
+    with open('batches.json', 'rb') as f:
+        for row in ijson.items(f, 'batches.item.rows.item', select=rows_only):
+            review(row)
+
+Selection only drops events downstream of the parser: skipped values are
+still lexed and parsed in full, so a syntax error inside a non-selected
+element is reported just like any other parse error. The same
+``select`` argument is accepted by ``items_coro`` and
+``items_async`` and works with every backend; the native
+``yajl2_c`` entry routes selection through the shared event pipeline.
+
+A complete end-to-end check (two backends, a one-million-row document,
+per-array object counts and a syntax error planted in a skipped element)
+is available at ``scripts/verify_interval_selection.py``. When no
+system libyajl is present the script builds the small yajl-ABI compatible
+C parser in ``scripts/yajl_abi_shim.c`` automatically, so the real
+``yajl2`` ctypes backend can be exercised offline.
+
+
 Lower-level interfaces
 ----------------------
 

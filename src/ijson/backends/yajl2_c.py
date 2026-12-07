@@ -61,10 +61,22 @@ def items_basecoro(target, prefix, map_type=None, **kwargs):
 def items_gen(file, prefix, map_type=None, **kwargs):
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
+    select = kwargs.pop('select', None)
+    if select is not None:
+        return common._make_items_gen(globals())(
+            f, prefix, map_type=map_type, buf_size=buf_size,
+            select=select, **kwargs
+        )
     return _yajl2.items(f, buf_size, prefix, map_type, **kwargs)
 
 def items_async(file, prefix, map_type=None, **kwargs):
     buf_size = _get_buf_size(kwargs)
+    select = kwargs.pop('select', None)
+    if select is not None:
+        return common.utils35._make_items_async(globals())(
+            file, prefix, map_type=map_type, buf_size=buf_size,
+            select=select, **kwargs
+        )
     return _yajl2.items_async(file, buf_size, prefix, map_type, **kwargs)
 
 common.enrich_backend(globals())

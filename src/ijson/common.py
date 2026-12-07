@@ -147,6 +147,105 @@ class ObjectBuilder:
             self._add(value)
 
 
+class IntervalSelection:
+    '''
+    Array-element selection policy implementing the "first few rows plus
+    every N-th row" sampling used when reviewing very large streams.
+
+    Indices are zero-based positions of each element within its own array
+    instance. The first head elements are always selected (by default the
+    first two rows, indices 0 and 1), and the periodic rule keeps indices
+    satisfying (index - offset) % step == 0 (by default offset=0 and
+    step=10000), so with the defaults the selected indices are
+    0, 1, 10000, 20000, ... . Set offset=step - 1 to count rows in
+    one-based fashion (selecting the 10000th, 20000th, ... rows, i.e.
+    zero-based indices 9999, 19999, ...).
+
+    Instances are callable with signature (array_prefix, index) and can be
+    passed as the select argument of ijson.items, ijson.items_coro or
+    ijson.items_async. A plain callable with the same signature can be
+    supplied instead for fully custom, path-aware policies.
+
+    The policy is applied independently to every array instance found in
+    the stream: arrays that share the same prefix string (for example several
+    rows arrays nested under repeated item levels) each keep their own
+    counter.
+    '''
+
+    def __init__(self, head=2, step=10000, *, offset=0):
+        if not isinstance(head, int) or head < 0:
+            raise ValueError('head must be a non-negative integer')
+        if not isinstance(step, int) or step <= 0:
+            raise ValueError('step must be a positive integer')
+        if not isinstance(offset, int) or offset < 0:
+            raise ValueError('offset must be a non-negative integer')
+        self.head = head
+        self.step = step
+        self.offset = offset
+
+    def __call__(self, array_prefix, index):
+        if index < self.head:
+            return True
+        return (index - self.offset) % self.step == 0
+
+
+@utils.coroutine
+def select_basecoro(target, selector):
+    '''
+    Coroutine filtering (prefix, event, value) events before they reach the
+    object-construction stage.
+
+    A stack of container frames mirrors the JSON nesting. Every start_array
+    opens a fresh frame with its own element counter, so each array instance
+    counts its direct children separately even when multiple arrays report
+    the same prefix string. For each direct array child the selector is
+    invoked with the array's prefix and the child's zero-based index; events
+    of rejected children are dropped. Dropping happens downstream of the
+    parser, which still consumes and validates every byte of skipped values,
+    so a syntax error inside a non-selected element is still reported.
+    '''
+    send = target.send
+    frames = []
+    while True:
+        prefix, event, value = (yield)
+        if event in ('start_array', 'start_map'):
+            parent = frames[-1] if frames else None
+            keep = True
+            if parent is not None and parent['kind'] == 'array':
+                index = parent['count']
+                parent['count'] += 1
+                keep = bool(selector(parent['prefix'], index))
+            muted = (parent['muted'] if parent is not None else False) or not keep
+            frame = {
+                'kind': 'array' if event == 'start_array' else 'map',
+                'count': 0,
+                'muted': muted,
+            }
+            if event == 'start_array':
+                frame['prefix'] = prefix
+            frames.append(frame)
+            if not muted:
+                send((prefix, event, value))
+        elif event in ('end_array', 'end_map'):
+            frame = frames.pop()
+            if not frame['muted']:
+                send((prefix, event, value))
+        elif event == 'map_key':
+            if not frames or not frames[-1]['muted']:
+                send((prefix, event, value))
+        else:
+            parent = frames[-1] if frames else None
+            if parent is not None and parent['kind'] == 'array':
+                index = parent['count']
+                parent['count'] += 1
+                keep = bool(selector(parent['prefix'], index))
+                muted = parent['muted'] or not keep
+            else:
+                muted = bool(frames and frames[-1]['muted'])
+            if not muted:
+                send((prefix, event, value))
+
+
 @utils.coroutine
 def items_basecoro(target, prefix, map_type=None):
     '''
@@ -244,12 +343,17 @@ def _parse_pipeline(backend, config):
     )
 
 
-def _items_pipeline(backend, prefix, map_type, config):
-    return (
+def _items_pipeline(backend, prefix, map_type, config, selector=None):
+    pipeline = [
         (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
+    ]
+    if selector is not None:
+        pipeline.append((select_basecoro, (selector,), {}))
+    pipeline.extend((
         (backend['parse_basecoro'], [], {}),
-        (backend['basic_parse_basecoro'], [], config)
-    )
+        (backend['basic_parse_basecoro'], [], config),
+    ))
+    return tuple(pipeline)
 
 
 def _kvitems_pipeline(backend, prefix, map_type, config):
@@ -279,10 +383,10 @@ def _make_parse_coro(backend):
 
 
 def _make_items_coro(backend):
-    def items_coro(target, prefix, map_type=None, **config):
+    def items_coro(target, prefix, map_type=None, select=None, **config):
         return utils.chain(
             target,
-            *_items_pipeline(backend, prefix, map_type, config)
+            *_items_pipeline(backend, prefix, map_type, config, selector=select)
         )
     return items_coro
 
@@ -349,10 +453,11 @@ def _make_parse_gen(backend):
 
 
 def _make_items_gen(backend):
-    def items_gen(file_obj, prefix, map_type=None, buf_size=64*1024, **config):
+    def items_gen(file_obj, prefix, map_type=None, buf_size=64*1024,
+                  select=None, **config):
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
-            *_items_pipeline(backend, prefix, map_type, config)
+            *_items_pipeline(backend, prefix, map_type, config, selector=select)
         )
     return items_gen
 
@@ -401,17 +506,32 @@ def _make_parse(backend):
 
 
 def _make_items(backend):
-    def items(source, prefix, map_type=None, buf_size=64*1024, **config):
+    def items(source, prefix, map_type=None, buf_size=64*1024, select=None, **config):
         source = _get_source(source)
         if is_async_file(source):
             return backend['items_async'](
-                source, prefix, map_type=map_type, buf_size=buf_size, **config
+                source, prefix, map_type=map_type, buf_size=buf_size,
+                select=select, **config
             )
         elif is_file(source):
+            if select is not None:
+                # Route selection through the shared event pipeline so the
+                # feature also works with backends shipping a native
+                # all-in-one items_gen (e.g. yajl2_c).
+                return utils.coros2gen(
+                    file_source(compat.bytes_reader(source), buf_size=buf_size),
+                    *_items_pipeline(backend, prefix, map_type, config,
+                                     selector=select)
+                )
             return backend['items_gen'](
                 source, prefix, map_type=map_type, buf_size=buf_size, **config
             )
         elif is_iterable(source):
+            if select is not None:
+                return utils.coros2gen(source,
+                    (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
+                    (select_basecoro, (select,), {})
+                )
             return utils.coros2gen(source,
                 (backend['items_basecoro'], (prefix,), {'map_type': map_type})
             )
@@ -461,13 +581,16 @@ def kvitems(events, prefix, map_type=None):
     )
 
 
-def items(events, prefix, map_type=None):
+def items(events, prefix, map_type=None, select=None):
     """Like ijson.items, but takes events generated via ijson.parse instead of
     a file"""
     warnings.warn(_common_functions_warn, DeprecationWarning)
-    return utils.coros2gen(events,
-        (items_basecoro, (prefix,), {'map_type': map_type})
-    )
+    pipeline = [
+        (items_basecoro, (prefix,), {'map_type': map_type}),
+    ]
+    if select is not None:
+        pipeline.append((select_basecoro, (select,), {}))
+    return utils.coros2gen(events, *pipeline)
 
 
 class BackendCapabilities:

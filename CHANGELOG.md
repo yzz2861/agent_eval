@@ -2,6 +2,23 @@
 
 ## Development
 
+* Added interval/row sampling to the object-construction entry points
+  (``ijson.items``, ``items_coro`` and ``items_async``):
+  the new ``select`` parameter accepts an
+  ``ijson.IntervalSelection(head=2, step=10000)`` policy or a plain
+  ``(array_prefix, index) -> bool`` callable and filters prefixed
+  events in a single streaming pass. Each array instance gets its own
+  element counter, so arrays sharing a repeated prefix are counted
+  independently; skipped values are still fully parsed and syntax-validated.
+  The feature lives in the backend-independent event pipeline and therefore
+  works with all backends (the native ``yajl2_c`` items entry routes
+  selection through the shared pipeline).
+* Added ``scripts/verify_interval_selection.py``, an end-to-end
+  verification driver that runs the same million-row JSON through two
+  backends, checks constructed-object counts and per-array counters,
+  verifies single-pass consumption on an unknown-length stream, and
+  confirms that a syntax error inside a non-selected element still raises.
+
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).
