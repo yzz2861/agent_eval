@@ -69,7 +69,8 @@ inserted into the cache.
    suitable `lock` object.
 
 .. autoclass:: Cache(maxsize, getsizeof=None)
-   :members: currsize, getsizeof, maxsize
+   :members: currsize, deadline, getsizeof, maxsize, remaining,
+             transfer_from, transfer_to
 
    This class discards arbitrary items using :meth:`popitem` to make
    space when necessary.  Derived classes may override :meth:`popitem`
@@ -235,7 +236,78 @@ inserted into the cache.
       removes all items that have expired by the current value
       returned by :attr:`timer`.
 
-      :returns: An iterable of expired `(key, value)` pairs.
+   :returns: An iterable of expired `(key, value)` pairs.
+
+
+Transferring items between caches
+=================================
+
+:meth:`Cache.transfer_to` moves or copies a batch of items into
+another cache.  It returns a :class:`TransferResult` that reports
+which items were transferred, retained, expired or rejected, and
+which destination items were evicted.
+
+.. autoclass:: TransferResult
+   :members:
+
+For timed caches, an item's remaining lifetime is preserved by
+default, so transferring it does not restart the destination's TTL or
+recalculate its TLRU business deadline.  The remaining time is
+``source.deadline(key) - source.timer()``.  The destination deadline
+is that remaining time added to ``destination.timer()``.  This works
+for timers with different origins or numeric types, as long as a
+duration from one timer can be added to a reading of the other.  Use
+`map_deadline` (also accepted as `deadline`) to convert between
+incompatible units explicitly.
+The callback receives the key, the value, the source deadline, the
+source time and the destination time, and returns a destination
+deadline.
+
+If `recompute` is true, the destination calculates a fresh deadline
+instead.  A :class:`TTLCache` destination uses its own `ttl`.  A
+:class:`TLRUCache` destination calls its `ttu` function with the
+destination's current time.  This is also the default when the source
+cache is untimed, since there is no existing deadline to preserve.
+
+At the source expiry edge, an item is expired when
+``source.timer() >= source.deadline(key)``.  Such an item is removed
+from the source and reported as expired.  The transfer inspects raw
+cache bookkeeping rather than calling :meth:`__getitem__`, so it does
+not count as a use, does not reorder LRU items or increment LFU
+counts, and cannot create a false hit by invoking :meth:`__missing__`.
+
+Items the destination cannot store because of its capacity are left
+in the source and reported as rejected.  By default the destination
+may evict other items as for a normal insertion, and those are listed
+in `evicted`.  With `evict` false, an item that would need space made
+by an eviction is rejected instead, leaving the destination intact.
+`retained` lists every considered item still stored by the source,
+including rejected items and accepted copies when `remove` is false.
+The module-level :func:`transfer` function is a shorthand, and
+:meth:`Cache.transfer_from` runs the same operation in the opposite
+direction.
+
+.. autofunction:: transfer
+.. autofunction:: migrate
+
+.. doctest::
+
+   >>> from cachetools import TTLCache
+   >>> source_timer = mock.Mock(return_value=0.0)
+   >>> destination_timer = mock.Mock(return_value=1000.0)
+   >>> source = TTLCache(maxsize=2, ttl=10, timer=source_timer)
+   >>> destination = TTLCache(
+   ...     maxsize=2, ttl=100, timer=destination_timer
+   ... )
+   >>> source['result'] = 42
+   >>> source_timer.return_value = 9.0
+   >>> report = source.transfer_to(destination)
+   >>> report.transferred
+   {'result': 42}
+   >>> destination.deadline('result')
+   1001.0
+   >>> 'result' in source
+   False
 
 
 Extending cache classes

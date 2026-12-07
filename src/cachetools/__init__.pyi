@@ -1,5 +1,5 @@
 import random
-from collections.abc import Callable, Iterator, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, MutableMapping, Sequence
 from contextlib import AbstractContextManager
 from typing import (
     Any,
@@ -24,8 +24,11 @@ __all__: Final = (
     "RRCache",
     "TLRUCache",
     "TTLCache",
+    "TransferResult",
     "cached",
     "cachedmethod",
+    "migrate",
+    "transfer",
 )
 __version__: str
 
@@ -37,6 +40,75 @@ _T = TypeVar("_T")
 _KT = TypeVar("_KT")
 _VT = TypeVar("_VT")
 _TT = TypeVar("_TT", default=float)
+
+class TransferResult(Generic[_KT, _VT]):
+    source: Any
+    destination: Any
+    transferred: dict[_KT, _VT]
+    retained: dict[_KT, _VT]
+    expired: dict[_KT, _VT]
+    rejected: dict[_KT, _VT]
+    evicted: dict[Any, Any]
+    def __init__(
+        self,
+        source: Any,
+        destination: Any,
+        transferred: dict[_KT, _VT],
+        retained: dict[_KT, _VT],
+        expired: dict[_KT, _VT],
+        rejected: dict[_KT, _VT],
+        evicted: dict[Any, Any],
+    ) -> None: ...
+    @property
+    def accepted(self) -> dict[_KT, _VT]: ...
+    @property
+    def moved(self) -> dict[_KT, _VT]: ...
+    @property
+    def inserted(self) -> dict[_KT, _VT]: ...
+    @property
+    def migrated(self) -> dict[_KT, _VT]: ...
+    @property
+    def transferred_items(self) -> dict[_KT, _VT]: ...
+    @property
+    def kept(self) -> dict[_KT, _VT]: ...
+    @property
+    def retained_items(self) -> dict[_KT, _VT]: ...
+    @property
+    def capacity_rejected(self) -> dict[_KT, _VT]: ...
+    @property
+    def failed(self) -> dict[_KT, _VT]: ...
+    @property
+    def dropped(self) -> dict[_KT, _VT]: ...
+    @property
+    def declined(self) -> dict[_KT, _VT]: ...
+    @property
+    def rejected_items(self) -> dict[_KT, _VT]: ...
+    @property
+    def expired_items(self) -> dict[_KT, _VT]: ...
+    @property
+    def destination_evicted(self) -> dict[Any, Any]: ...
+    @property
+    def evicted_items(self) -> dict[Any, Any]: ...
+    @property
+    def source_retained(self) -> dict[_KT, _VT]: ...
+    @property
+    def transferred_keys(self) -> set[_KT]: ...
+    @property
+    def retained_keys(self) -> set[_KT]: ...
+    @property
+    def expired_keys(self) -> set[_KT]: ...
+    @property
+    def rejected_keys(self) -> set[_KT]: ...
+    @property
+    def evicted_keys(self) -> set[Any]: ...
+
+TransferReport = TransferResult
+TransferOutcome = TransferResult
+MigrationResult = TransferResult
+MigrationReport = TransferResult
+MigrateResult = TransferResult
+TransferSummary = TransferResult
+MigrationOutcome = TransferResult
 
 class Cache(MutableMapping[_KT, _VT]):
     def __init__(
@@ -64,6 +136,50 @@ class Cache(MutableMapping[_KT, _VT]):
     def currsize(self) -> float: ...
     @staticmethod
     def getsizeof(value: _VT) -> float: ...
+    def deadline(self, key: _KT) -> Any | None: ...
+    def remaining(self, key: _KT, time: Any | None = None) -> Any | None: ...
+    expiry = deadline
+    expires = deadline
+    time_left = remaining
+    def transfer_to(
+        self,
+        destination: Cache[Any, Any],
+        keys: Iterable[_KT] | None = None,
+        *,
+        remove: bool = True,
+        recompute: bool = False,
+        evict: bool = True,
+        map_deadline: Callable[[_KT, _VT, Any, Any, Any], Any] | None = None,
+        deadline: Callable[[_KT, _VT, Any, Any, Any], Any] | None = None,
+    ) -> TransferResult[_KT, _VT]: ...
+    def transfer_from(
+        self,
+        source: Cache[Any, Any],
+        keys: Iterable[_KT] | None = None,
+        *,
+        remove: bool = True,
+        recompute: bool = False,
+        evict: bool = True,
+        map_deadline: Callable[[Any, Any, Any, Any, Any], Any] | None = None,
+        deadline: Callable[[Any, Any, Any, Any, Any], Any] | None = None,
+    ) -> TransferResult[Any, Any]: ...
+    transfer = transfer_to
+    migrate_to = transfer_to
+    migrate = transfer_to
+    move_to = transfer_to
+    move = transfer_to
+    handover_to = transfer_to
+    handover = transfer_to
+    transfer_items = transfer_to
+    migrate_items = transfer_to
+    export_to = transfer_to
+    export = transfer_to
+    migrate_from = transfer_from
+    move_from = transfer_from
+    handover_from = transfer_from
+    import_from = transfer_from
+    absorb = transfer_from
+    absorb_from = transfer_from
 
 class FIFOCache(Cache[_KT, _VT]): ...
 class LFUCache(Cache[_KT, _VT]): ...
@@ -306,3 +422,30 @@ def cachedmethod(
 ) -> Callable[
     [Callable[Concatenate[Any, _P], _R]], _cachedmethod_wrapper_info[_P, _R]
 ]: ...
+def transfer(
+    source: Cache[_KT, _VT],
+    destination: Cache[Any, Any],
+    keys: Iterable[_KT] | None = None,
+    *,
+    remove: bool = True,
+    recompute: bool = False,
+    evict: bool = True,
+    map_deadline: Callable[[_KT, _VT, Any, Any, Any], Any] | None = None,
+    deadline: Callable[[_KT, _VT, Any, Any, Any], Any] | None = None,
+) -> TransferResult[_KT, _VT]: ...
+def migrate(
+    source: Cache[_KT, _VT],
+    destination: Cache[Any, Any],
+    keys: Iterable[_KT] | None = None,
+    *,
+    remove: bool = True,
+    recompute: bool = False,
+    evict: bool = True,
+    map_deadline: Callable[[_KT, _VT, Any, Any, Any], Any] | None = None,
+    deadline: Callable[[_KT, _VT, Any, Any, Any], Any] | None = None,
+) -> TransferResult[_KT, _VT]: ...
+
+move = transfer
+handover = transfer
+transfer_items = transfer
+migrate_items = transfer

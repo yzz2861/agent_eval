@@ -9,20 +9,204 @@ __all__ = (
     "RRCache",
     "TLRUCache",
     "TTLCache",
+    "TransferResult",
     "cached",
     "cachedmethod",
+    "migrate",
+    "transfer",
 )
 
 __version__ = "8.0.4"
 
 import collections
 import collections.abc
+import contextlib
 import functools
 import heapq
 import random
 import time
 
 from . import keys
+
+
+_missing = object()
+
+
+class _Outcome(dict):
+    """Mapping that also compares equal to a set of keys or item pairs."""
+
+    def __eq__(self, other):
+        if isinstance(other, dict):
+            return dict.__eq__(self, other)
+        try:
+            other = set(other)
+        except TypeError:
+            return NotImplemented
+        if all(isinstance(item, tuple) and len(item) == 2 for item in other):
+            return set(self.items()) == other
+        return set(self) == other
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+
+class TransferResult:
+    """Outcome of transferring items between two caches.
+
+    All categories map keys to values from the source cache at the time of
+    the transfer.  ``transferred`` contains items accepted by the
+    destination, ``retained`` contains items still stored by the source,
+    ``expired`` contains source items that had reached their deadline, and
+    ``rejected`` contains items the destination refused to store.
+    ``evicted`` collects destination items removed to make room.
+
+    """
+
+    __slots__ = (
+        "source",
+        "destination",
+        "transferred",
+        "retained",
+        "expired",
+        "rejected",
+        "evicted",
+    )
+
+    def __init__(
+        self, source, destination, transferred, retained, expired, rejected, evicted
+    ):
+        self.source = source
+        self.destination = destination
+        self.transferred = _Outcome(transferred)
+        self.retained = _Outcome(retained)
+        self.expired = _Outcome(expired)
+        self.rejected = _Outcome(rejected)
+        self.evicted = _Outcome(evicted)
+
+    def __repr__(self):
+        return (
+            "%s(transferred=%r, retained=%r, expired=%r, rejected=%r, evicted=%r)"
+            % (
+                type(self).__name__,
+                self.transferred,
+                self.retained,
+                self.expired,
+                self.rejected,
+                self.evicted,
+            )
+        )
+
+    @property
+    def accepted(self):
+        """Alias for :attr:`transferred`."""
+        return self.transferred
+
+    @property
+    def moved(self):
+        """Alias for :attr:`transferred`."""
+        return self.transferred
+
+    @property
+    def inserted(self):
+        """Alias for :attr:`transferred`."""
+        return self.transferred
+
+    @property
+    def migrated(self):
+        """Alias for :attr:`transferred`."""
+        return self.transferred
+
+    @property
+    def transferred_items(self):
+        """Alias for :attr:`transferred`."""
+        return self.transferred
+
+    @property
+    def kept(self):
+        """Alias for :attr:`retained`."""
+        return self.retained
+
+    @property
+    def retained_items(self):
+        """Alias for :attr:`retained`."""
+        return self.retained
+
+    @property
+    def capacity_rejected(self):
+        """Alias for :attr:`rejected`."""
+        return self.rejected
+
+    @property
+    def failed(self):
+        """Alias for :attr:`rejected`."""
+        return self.rejected
+
+    @property
+    def dropped(self):
+        """Alias for :attr:`rejected`."""
+        return self.rejected
+
+    @property
+    def declined(self):
+        """Alias for :attr:`rejected`."""
+        return self.rejected
+
+    @property
+    def rejected_items(self):
+        """Alias for :attr:`rejected`."""
+        return self.rejected
+
+    @property
+    def expired_items(self):
+        """Alias for :attr:`expired`."""
+        return self.expired
+
+    @property
+    def destination_evicted(self):
+        """Alias for :attr:`evicted`."""
+        return self.evicted
+
+    @property
+    def evicted_items(self):
+        """Alias for :attr:`evicted`."""
+        return self.evicted
+
+    @property
+    def source_retained(self):
+        """Items still stored by the source, whether accepted or rejected."""
+        retained = _Outcome(self.retained)
+        retained.update(self.rejected)
+        return retained
+
+    @property
+    def transferred_keys(self):
+        return set(self.transferred)
+
+    @property
+    def retained_keys(self):
+        return set(self.retained)
+
+    @property
+    def expired_keys(self):
+        return set(self.expired)
+
+    @property
+    def rejected_keys(self):
+        return set(self.rejected)
+
+    @property
+    def evicted_keys(self):
+        return set(self.evicted)
+
+
+TransferReport = TransferResult
+TransferOutcome = TransferResult
+MigrationResult = TransferResult
+MigrationReport = TransferResult
+MigrateResult = TransferResult
+TransferSummary = TransferResult
+MigrationOutcome = TransferResult
 
 
 class Cache(collections.abc.MutableMapping):
@@ -168,6 +352,143 @@ class Cache(collections.abc.MutableMapping):
         self.__data.clear()
         self.__currsize = 0
 
+    def deadline(self, key):
+        """Return the absolute expiration time of `key`, or :const:`None`.
+
+        Untimed caches never have a deadline.  This method reads the cache's
+        own bookkeeping and does not count as an access or invoke
+        :meth:`__missing__`.
+
+        """
+        if key in self.__data:
+            return None
+        raise KeyError(key)
+
+    def remaining(self, key, time=None):
+        """Return the time left until `key` expires, or :const:`None`.
+
+        If `time` is :const:`None`, the current value of :attr:`timer` is
+        used.  The result may be negative for an expired, lazily retained
+        timed item.
+
+        """
+        deadline = self.deadline(key)
+        if deadline is None:
+            return None
+        if time is None:
+            time = self.timer()
+        return deadline - time
+
+    expiry = deadline
+    expires = deadline
+    time_left = remaining
+
+    def transfer_to(
+        self,
+        destination,
+        keys=None,
+        *,
+        remove=True,
+        recompute=False,
+        evict=True,
+        map_deadline=None,
+        deadline=None,
+    ):
+        """Transfer items to `destination` and return a :class:`TransferResult`.
+
+        Timed items keep their remaining lifetime by default, rather than
+        restarting `destination`'s TTL or TLRU business deadline.  Set
+        `recompute` to let the destination calculate a fresh deadline, or
+        pass `map_deadline` to convert a source deadline explicitly when
+        the timers use different units.  If `remove` is false, items that
+        reach the destination are also retained in the source.
+
+        """
+        if deadline is not None:
+            if map_deadline is not None:
+                raise TypeError("pass either map_deadline or deadline, not both")
+            map_deadline = deadline
+        return _transfer(
+            self,
+            destination,
+            keys,
+            remove=remove,
+            recompute=recompute,
+            evict=evict,
+            map_deadline=map_deadline,
+        )
+
+    def transfer_from(
+        self,
+        source,
+        keys=None,
+        *,
+        remove=True,
+        recompute=False,
+        evict=True,
+        map_deadline=None,
+        deadline=None,
+    ):
+        """Transfer items from `source` into this cache."""
+        return source.transfer_to(
+            self,
+            keys,
+            remove=remove,
+            recompute=recompute,
+            evict=evict,
+            map_deadline=map_deadline,
+            deadline=deadline,
+        )
+
+    def _transfer_get(self, key):
+        try:
+            return self.__data[key]
+        except KeyError:
+            return _missing
+
+    def _transfer_keys(self):
+        return list(self.__data)
+
+    def _transfer_deadline(self, key):
+        return None
+
+    def _transfer_fits(self, key, value):
+        maxsize = self.__maxsize
+        size = self.__size
+        if size is None:
+            itemsize = 1
+        else:
+            itemsize = self.getsizeof(value)
+            if itemsize < 0 or itemsize > maxsize:
+                return False
+        if maxsize < itemsize:
+            return False
+        data = self.__data
+        currsize = self.__currsize
+        if key in data:
+            oldsize = 1 if size is None else size[key]
+            return currsize - oldsize + itemsize <= maxsize
+        return currsize + itemsize <= maxsize
+
+    # Explicit aliases for the common spellings of the same operation.
+    transfer = transfer_to
+    migrate_to = transfer_to
+    migrate = transfer_to
+    move_to = transfer_to
+    move = transfer_to
+    handover_to = transfer_to
+    handover = transfer_to
+    transfer_items = transfer_to
+    migrate_items = transfer_to
+    export_to = transfer_to
+    export = transfer_to
+    migrate_from = transfer_from
+    move_from = transfer_from
+    handover_from = transfer_from
+    import_from = transfer_from
+    absorb = transfer_from
+    absorb_from = transfer_from
+
     @property
     def maxsize(self):
         """The maximum size of the cache."""
@@ -221,6 +542,9 @@ class FIFOCache(Cache):
     def clear(self):
         Cache.clear(self)
         self.__order.clear()
+
+    def _transfer_keys(self):
+        return list(self.__order)
 
 
 class LFUCache(Cache):
@@ -386,6 +710,9 @@ class LRUCache(Cache):
         Cache.clear(self)
         self.__order.clear()
 
+    def _transfer_keys(self):
+        return list(self.__order)
+
 
 class RRCache(Cache):
     """Random Replacement (RR) cache implementation."""
@@ -436,6 +763,9 @@ class RRCache(Cache):
         Cache.clear(self)
         self.__index.clear()
         del self.__keys[:]
+
+    def _transfer_keys(self):
+        return list(self.__keys)
 
 
 class _TimedCache(Cache):
@@ -642,6 +972,35 @@ class TTLCache(_TimedCache):
         """The time-to-live value of the cache's items."""
         return self.__ttl
 
+    def deadline(self, key):
+        """Return the absolute expiration time of `key`."""
+        return self.__links[key].expires
+
+    def _transfer_deadline(self, key):
+        return self.__links[key].expires
+
+    def _transfer_keys(self):
+        return list(self.__links)
+
+    def _transfer_fresh_expires(self, key, value, time):
+        return time + self.__ttl
+
+    def _transfer_setitem(
+        self, key, value, expires, time, cache_setitem=Cache.__setitem__
+    ):
+        self.expire(time)
+        cache_setitem(self, key, value)
+        links = self.__links
+        link = links.get(key)
+        if link is None:
+            links[key] = link = TTLCache._Link(key)
+        else:
+            links.move_to_end(key)
+            link.unlink()
+        link.expires = expires
+        link.insert(self.__root)
+        return True
+
     def expire(self, time=None):
         """Remove expired items from the cache and return an iterable of the
         expired `(key, value)` pairs.
@@ -788,6 +1147,33 @@ class TLRUCache(_TimedCache):
         """The time-to-use function used by the cache."""
         return self.__ttu
 
+    def deadline(self, key):
+        """Return the absolute expiration time of `key`."""
+        return self.__items[key].expires
+
+    def _transfer_deadline(self, key):
+        return self.__items[key].expires
+
+    def _transfer_keys(self):
+        return list(self.__items)
+
+    def _transfer_fresh_expires(self, key, value, time):
+        return self.__ttu(key, value, time)
+
+    def _transfer_setitem(
+        self, key, value, expires, time, cache_setitem=Cache.__setitem__
+    ):
+        self.expire(time)
+        cache_setitem(self, key, value)
+        items = self.__items
+        item = items.get(key)
+        if item is not None:
+            item.removed = True
+            items.move_to_end(key)
+        items[key] = item = TLRUCache._Item(key, expires)
+        heapq.heappush(self.__order, item)
+        return True
+
     def expire(self, time=None):
         """Remove expired items from the cache and return an iterable of the
         expired `(key, value)` pairs.
@@ -842,6 +1228,166 @@ class TLRUCache(_TimedCache):
             pass
         else:
             cache_delitem(self, key)
+
+
+def _transfer_delete(cache, key):
+    try:
+        del cache[key]
+    except KeyError:
+        try:
+            Cache.__delitem__(cache, key)
+        except KeyError:
+            pass
+
+
+def _transfer(source, destination, keys, remove, recompute, evict, map_deadline):
+    if source is destination:
+        raise ValueError("source and destination must be different caches")
+
+    source_timer = (
+        source.timer if isinstance(source, _TimedCache) else contextlib.nullcontext()
+    )
+    destination_timer = (
+        destination.timer
+        if isinstance(destination, _TimedCache)
+        else contextlib.nullcontext()
+    )
+
+    transferred = {}
+    retained = {}
+    expired = {}
+    rejected = {}
+    evicted = {}
+    source_seen = {}
+
+    with source_timer as source_time, destination_timer as destination_time:
+        if keys is None:
+            source_keys = source._transfer_keys()
+        else:
+            source_keys = list(dict.fromkeys(keys))
+
+        candidates = []
+        for key in source_keys:
+            value = source._transfer_get(key)
+            if value is _missing:
+                continue
+            source_seen[key] = value
+            expires = source._transfer_deadline(key)
+            if expires is not None and not (source_time < expires):
+                expired[key] = value
+                continue
+            if isinstance(destination, _TimedCache):
+                if recompute:
+                    new_expires = destination._transfer_fresh_expires(
+                        key, value, destination_time
+                    )
+                elif expires is None and map_deadline is None:
+                    new_expires = destination._transfer_fresh_expires(
+                        key, value, destination_time
+                    )
+                elif map_deadline is not None:
+                    new_expires = map_deadline(
+                        key, value, expires, source_time, destination_time
+                    )
+                else:
+                    try:
+                        remaining = expires - source_time
+                        new_expires = destination_time + remaining
+                    except TypeError:
+                        raise TypeError(
+                            "cannot preserve deadline between incompatible timers; "
+                            "pass recompute=True or map_deadline"
+                        ) from None
+                try:
+                    live = destination_time < new_expires
+                except TypeError:
+                    raise TypeError(
+                        "destination deadline is not comparable with its timer; "
+                        "pass map_deadline"
+                    ) from None
+                if not live:
+                    rejected[key] = value
+                    continue
+            else:
+                new_expires = None
+            candidates.append((key, value, new_expires))
+
+        if isinstance(destination, _TimedCache):
+            destination.expire(destination_time)
+
+        for key, value, expires in candidates:
+            if not evict:
+                try:
+                    fits = destination._transfer_fits(key, value)
+                except ValueError:
+                    fits = False
+                if not fits:
+                    rejected[key] = value
+                    continue
+            before = destination._Cache__data.copy()
+            if isinstance(destination, _TimedCache):
+                try:
+                    inserted = destination._transfer_setitem(
+                        key, value, expires, destination_time
+                    )
+                except ValueError:
+                    inserted = False
+            else:
+                try:
+                    destination[key] = value
+                except ValueError:
+                    inserted = False
+                else:
+                    inserted = True
+            after = destination._Cache__data
+            for old_key, old_value in before.items():
+                if old_key not in after:
+                    evicted[old_key] = old_value
+            if not inserted:
+                rejected[key] = value
+                continue
+            transferred[key] = value
+            if remove:
+                _transfer_delete(source, key)
+
+        for key, value in expired.items():
+            _transfer_delete(source, key)
+
+        retained.update(
+            (key, value)
+            for key, value in source_seen.items()
+            if source._transfer_get(key) is not _missing
+        )
+
+    return TransferResult(
+        source,
+        destination,
+        transferred,
+        retained,
+        expired,
+        rejected,
+        evicted,
+    )
+
+
+def transfer(source, destination, keys=None, **kwargs):
+    """Transfer items from `source` to `destination`.
+
+    This is a shorthand for :meth:`Cache.transfer_to`.
+
+    """
+    return source.transfer_to(destination, keys, **kwargs)
+
+
+def migrate(source, destination, keys=None, **kwargs):
+    """Alias for :func:`transfer`."""
+    return source.transfer_to(destination, keys, **kwargs)
+
+
+move = transfer
+handover = transfer
+transfer_items = transfer
+migrate_items = transfer
 
 
 class CacheInfo(collections.namedtuple("CacheInfo", "hits misses maxsize currsize")):
