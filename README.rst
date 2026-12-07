@@ -256,6 +256,37 @@ Example using python built in module::
     >>> local_date = datetime(2017, 3, 26, tzinfo=timezone.utc)
     >>> val = croniter('0 0 * * *', local_date).get_next(datetime)
 
+Evidence based candidate audits
+===============================
+When taking over a job whose history is incomplete, ``audit_cron_candidates`` separates
+rules that are disproved by a proven complete gap from rules that merely lack enough evidence.
+Use timezone-aware datetimes so DST repetitions retain both UTC offsets::
+
+    >>> from croniter import (
+    ...     AuditEvidence, CompleteGap, CronCandidate,
+    ...     audit_cron_candidates, INSUFFICIENT_EVIDENCE, REFUTED,
+    ... )
+    >>> evidence = AuditEvidence(
+    ...     known_start,
+    ...     (CompleteGap(gap_start, gap_end),),
+    ... )
+    >>> candidates = (
+    ...     CronCandidate("30 1 15 * 0", day_or=True),
+    ...     CronCandidate("30 1 15 * 0", day_or=False),
+    ...     CronCandidate("30 1 * * L0"),
+    ... )
+    >>> report = audit_cron_candidates(evidence, candidates, horizon)
+    >>> report.search_exhaustive
+    False
+    >>> [result.status for result in report.results]
+    ['refuted', 'insufficient_evidence', 'insufficient_evidence']
+
+``search_field_combinations`` builds a finite set from supplied minute/hour, day, month and
+weekday values. Restrict it with ``combinations`` (``dom``, ``dow``, ``dom_or_dow``,
+``dom_and_dow`` and ``last_dow``) and/or ``limit``. The report always states that this finite
+search is not an exhaustive proof over every possible cron expression. A truncated search also
+sets ``truncated=True``.
+
 About second repeats
 =====================
 Croniter is able to do second repetition crontabs form and by default seconds are the 6th field::
