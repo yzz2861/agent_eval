@@ -53,6 +53,15 @@ Release 0.14 (in development)
 
 .. rubric:: New features
 
+* Added an opt-in repeated-field item-by-item driving layer for query and form fields:
+  ``bottle.FieldRule`` walks repeated values in wire order with per-item
+  converters, validators and reset directives, while ``bottle.FieldDrive`` keeps the raw values, conversion failures, the inherited route-binding default and the
+  ordinary ``FormsDict`` view in separate channels. ``MultiDict.get`` and ``MultiDict.getall`` are unchanged.
+* Added ``bottle.ConsumptionLedger`` and ``bottle.FieldRegistry`` so plugins and routes can consume the same field through independent cursors and count
+  drives, failures, resets and per-consumer consumption; each ``Bottle`` application (including mounted child applications) owns a separate registry.
+* Added ``bottle.RepeatedFieldPlugin`` plus ``BaseRequest.drive_field()`` and ``MultiDict.field_drive()`` entry points. See
+  ``test/test_repeated_fields.py`` for the two-route, sub-application and
+  retry acceptance scenario.
 * ``bottle.HTTPError`` raised on invalid JSON now include the underlying exception in the ``exception`` field.
 
 
@@ -272,4 +281,3 @@ This is an incomplete list of new features and improved functionality.
 * New :func:`get`, :func:`post`, :func:`put` and :func:`delete` decorators.
 * The :class:`SimpleTemplate` engine got full unicode support.
 * Lots of non-critical bugfixes.
-

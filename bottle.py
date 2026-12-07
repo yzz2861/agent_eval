@@ -165,6 +165,12 @@ def makelist(data):  # This is just too handy
         return []
 
 
+#: Sentinel for "no explicit default/inherited value" in the repeated-field
+#: driving API. Distinct from None so a binding can explicitly inherit
+#: None if it wants to.
+_FIELD_UNSET = object()
+
+
 class DictProperty:
     """ Property that maps to a key in a local dict-like attribute. """
 
@@ -624,6 +630,10 @@ class Bottle:
         self.routes = []  # List of installed :class:`Route` instances.
         self.router = Router()  # Maps requests to :class:`Route` instances.
         self.error_handler = {}
+
+        #: Cumulative counters for the opt-in repeated-field driving API.
+        #: Mounted child applications own a separate registry.
+        self.field_registry = FieldRegistry()
 
         # Core plugins
         self.plugins = []  # List of installed plugins.
@@ -1227,6 +1237,18 @@ class BaseRequest:
         for key, value in self.forms.allitems():
             params[key] = value
         return params
+
+    def drive_field(self, name, rule=None, default=_FIELD_UNSET,
+                    registry=None, cache=True):
+        """ Drive a repeated query/form field with an opt-in FieldRule.
+
+        Returns a FieldDrive that keeps the raw wire values, per-item
+        conversion failures, the inherited binding default and the underlying
+        FormsDict (the ordinary get/getall view) in separate channels. See
+        drive_repeated_field for details.
+        """
+        return drive_repeated_field(self, name, rule=rule, default=default,
+                                    registry=registry, cache=cache)
 
     @DictProperty('environ', 'bottle.request.files', read_only=True)
     def files(self):
@@ -2137,6 +2159,19 @@ class MultiDict(DictMixin):
     getone = get
     getlist = getall
 
+    def field_drive(self, name, rule=None, default=_FIELD_UNSET):
+        """ Build an opt-in FieldDrive for name from this MultiDict.
+
+        The MultiDict itself is unchanged: get and getall keep their usual
+        semantics. This is a read-only, ordered item-by-item interpretation
+        layer used by the repeated-field driving rules.
+        """
+        if rule is None:
+            rule = FieldRule(name)
+        elif isinstance(rule, dict):
+            rule = FieldRule(name, **rule)
+        return rule.drive(self, name=name, default=default)
+
 
 class FormsDict(MultiDict):
     """ This :class:`MultiDict` subclass is used to store request form data.
@@ -2251,6 +2286,537 @@ class WSGIHeaderDict(DictMixin):
 
     def __contains__(self, key):
         return self._ekey(key) in self.environ
+
+
+###############################################################################
+# Repeated-field item-by-item driving (opt-in) ################################
+###############################################################################
+# The ordinary MultiDict keeps every repeated value and its get/getall API is
+# the low-level access path. The classes and functions below add an optional,
+# ordered driving layer on top of that view: each occurrence of a field is
+# walked in wire order, per-item conversion and validation failures are kept
+# apart from the raw values, reset directives restore the value supplied by
+# the route binding (the inherited default), and several plugins may consume
+# the same observation through independent cursors without overwriting each
+# other.
+
+
+class FieldDriveError(BottleException):
+    """Raised by a strict FieldRule when one or more items cannot be driven."""
+
+    def __init__(self, drive):
+        self.drive = drive
+        details = '; '.join('#%d %r: %s' % (f.index, f.raw, f.message)
+                            for f in drive.failures)
+        BottleException.__init__(
+            self, 'Repeated field %r has %d failed item(s): %s'
+            % (drive.name, len(drive.failures), details))
+
+
+class FieldConversionFailure(object):
+    """A single repeated-field item that failed conversion or validation.
+
+    The original raw value and its zero-based wire index are preserved so the
+    failure can be reported, logged or retried without losing the item.
+    """
+
+    __slots__ = ('name', 'index', 'raw', 'error', 'message')
+
+    def __init__(self, name, index, raw, error=None, message=None):
+        self.name = name
+        self.index = index
+        self.raw = raw
+        self.error = error
+        if message is None:
+            message = str(error) if error is not None else 'conversion failed'
+        self.message = message
+
+    def __repr__(self):
+        return '<FieldConversionFailure %s[%d]=%r: %s>' % (
+            self.name, self.index, self.raw, self.message)
+
+    def to_dict(self):
+        return {'name': self.name, 'index': self.index, 'raw': self.raw,
+                'error': type(self.error).__name__
+                if self.error is not None else None,
+                'message': self.message}
+
+
+class FieldItem(object):
+    """One occurrence of a repeated field, in wire order.
+
+    value holds the converted value (or the raw value when no converter is
+    configured). failure is a FieldConversionFailure record for failed
+    items. reset marks a control item that asked the rule to restore the
+    binding default.
+    """
+
+    __slots__ = ('index', 'raw', 'value', 'failure', 'reset')
+
+    def __init__(self, index, raw, value=_FIELD_UNSET, failure=None,
+                 reset=False):
+        self.index = index
+        self.raw = raw
+        self.value = value
+        self.failure = failure
+        self.reset = reset
+
+    @property
+    def ok(self):
+        return self.failure is None
+
+    def __repr__(self):
+        if self.reset:
+            state = 'reset'
+        elif self.failure is not None:
+            state = 'failed: %s' % self.failure.message
+        else:
+            state = repr(self.value)
+        return '<FieldItem #%d %r -> %s>' % (self.index, self.raw, state)
+
+
+class ConsumptionLedger(object):
+    """Independent consumption cursors for one FieldDrive.
+
+    Every consumer (a plugin, hook or route) gets its own position over the
+    same ordered items. Consuming advances only that consumer cursor and
+    updates its counters; one consumer can never overwrite another progress.
+    """
+
+    def __init__(self, drive):
+        self.drive = drive
+        self._states = {}
+        self._lock = threading.RLock()
+
+    def _state(self, consumer):
+        state = self._states.get(consumer)
+        if state is None:
+            state = {'position': 0, 'consumed': 0, 'calls': 0}
+            self._states[consumer] = state
+        return state
+
+    def position(self, consumer):
+        """Number of items already handed to this consumer."""
+        with self._lock:
+            return self._state(consumer)['position']
+
+    def consumed_count(self, consumer):
+        """Total number of items handed to this consumer."""
+        with self._lock:
+            return self._state(consumer)['consumed']
+
+    def call_count(self, consumer):
+        """Number of consume calls made by this consumer."""
+        with self._lock:
+            return self._state(consumer)['calls']
+
+    def peek(self, consumer, count=None):
+        """Return the next count items without advancing the cursor."""
+        with self._lock:
+            state = self._state(consumer)
+            items = self.drive.items
+            start = state['position']
+            if count is None:
+                return tuple(items[start:])
+            return tuple(items[start:start + max(0, count)])
+
+    def consume(self, consumer, count=None, registry=None):
+        """Advance consumer and return the next items.
+
+        With count=None all remaining items are returned; otherwise at most
+        count items are returned. Counters are updated locally and, when a
+        FieldRegistry is attached to the drive or passed explicitly, recorded
+        in the application-level registry as well.
+        """
+        with self._lock:
+            state = self._state(consumer)
+            batch = self.peek(consumer, count)
+            state['position'] += len(batch)
+            state['consumed'] += len(batch)
+            state['calls'] += 1
+            if registry is None:
+                registry = getattr(self.drive, 'registry', None)
+            if registry is not None:
+                registry.record_consume(self.drive.name, consumer,
+                                        items=len(batch), calls=1)
+            return batch
+
+    def rewind(self, consumer=None):
+        """Reset one consumer cursor and counters, or every consumer."""
+        with self._lock:
+            if consumer is None:
+                self._states.clear()
+            else:
+                self._states.pop(consumer, None)
+
+    def snapshot(self):
+        """Return a plain dict of per-consumer progress and counters."""
+        with self._lock:
+            return dict((name, dict(state))
+                        for name, state in self._states.items())
+
+
+class FieldRegistry(object):
+    """Application-scoped counters for repeated-field driving.
+
+    Each Bottle application owns one registry (app.field_registry). A mounted
+    child application keeps its own registry, so sub-application traffic is
+    counted separately. Every new observation (including a retry that builds
+    a fresh WSGI environ) adds to the cumulative counters instead of reusing a
+    previous request cursor.
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.drives = {}
+        self.failures = {}
+        self.resets = {}
+        self.consumptions = {}
+        self.calls = {}
+
+    def _bump(self, mapping, key, amount=1):
+        with self._lock:
+            mapping[key] = mapping.get(key, 0) + amount
+
+    def record_drive(self, drive):
+        self._bump(self.drives, drive.name)
+        self._bump(self.failures, drive.name, len(drive.failures))
+        self._bump(self.resets, drive.name, drive.reset_count)
+
+    def record_consume(self, field, consumer, items=0, calls=0):
+        key = (field, consumer)
+        self._bump(self.consumptions, key, items)
+        self._bump(self.calls, key, calls)
+
+    def snapshot(self):
+        """Return shallow copies of all counter mappings."""
+        with self._lock:
+            return {'drives': dict(self.drives),
+                    'failures': dict(self.failures),
+                    'resets': dict(self.resets),
+                    'consumptions': dict(self.consumptions),
+                    'calls': dict(self.calls)}
+
+    def reset(self):
+        """Clear all counters (mainly useful in tests)."""
+        with self._lock:
+            for mapping in (self.drives, self.failures, self.resets,
+                            self.consumptions, self.calls):
+                mapping.clear()
+
+
+class FieldDrive(object):
+    """The separated observation of one repeated field for one request.
+
+    The channels kept apart by the driving API are raw (the original wire
+    values in order), failures (per-item conversion/validation failures),
+    inherited (the value supplied by the route binding/default) and form (the
+    ordinary MultiDict/FormsDict container). items, values, accumulated and
+    value are the ordered driving result; ledger exposes the cooperative
+    per-consumer cursors.
+    """
+
+    def __init__(self, name, form, raw, items, values, failures,
+                 accumulated, inherited, reset_count, value, registry=None):
+        self.name = name
+        self.form = form
+        self.raw = tuple(raw)
+        self.items = tuple(items)
+        self.values = tuple(values)
+        self.failures = tuple(failures)
+        self.accumulated = accumulated
+        self.inherited = inherited
+        self.reset_count = reset_count
+        self.value = value
+        self.registry = registry
+        self.ledger = ConsumptionLedger(self)
+
+    @property
+    def present(self):
+        """True if the field appeared in the request at least once."""
+        return bool(self.raw)
+
+    @property
+    def has_failures(self):
+        """True if at least one item failed conversion or validation."""
+        return bool(self.failures)
+
+    def consume(self, consumer, count=None):
+        """Consume items as a named consumer with an independent cursor."""
+        return self.ledger.consume(consumer, count, registry=self.registry)
+
+    def consumer_snapshot(self):
+        """Return per-consumer cursor and counter state."""
+        return self.ledger.snapshot()
+
+    def to_dict(self):
+        """Return a JSON-friendly, fully separated report of the drive."""
+        accumulated = self.accumulated
+        if isinstance(accumulated, (list, tuple)):
+            accumulated = list(accumulated)
+        return {'name': self.name,
+                'present': self.present,
+                'raw': list(self.raw),
+                'items': [{'index': item.index, 'raw': item.raw,
+                           'value': item.value if item.value is not _FIELD_UNSET
+                           else None,
+                           'reset': item.reset,
+                           'failed': item.failure is not None}
+                          for item in self.items],
+                'values': list(self.values),
+                'failures': [failure.to_dict() for failure in self.failures],
+                'inherited': self.inherited,
+                'accumulated': accumulated,
+                'value': self.value,
+                'reset_count': self.reset_count,
+                'consumers': self.ledger.snapshot()}
+
+    def __repr__(self):
+        return '<FieldDrive %s raw=%r failures=%d value=%r>' % (
+            self.name, self.raw, len(self.failures), self.value)
+
+
+class FieldRule(object):
+    """An opt-in item-by-item driving rule for one repeated field.
+
+    name is the field name (it may be supplied to drive instead). convert is
+    an optional callable taking a raw string and returning the converted
+    value; exceptions are captured as FieldConversionFailure records and do
+    not stop later items. validate is an optional callable receiving
+    (value, item) that may raise to reject a converted item. accumulate
+    selects how successful items are combined: list (default, an ordered tuple
+    of converted values), last (the newest converted value) or a reducer
+    callable(state, item). reset_values lists raw item values that act as
+    reset directives: a matching item clears the accumulation and makes the
+    drive resolve to the binding default. default is the inherited value
+    used when the field is absent or the accumulation is empty (also after a
+    reset); a default passed to drive takes precedence. With strict=True,
+    drive raises FieldDriveError if any item fails.
+    """
+
+    def __init__(self, name=None, convert=None, validate=None,
+                 accumulate='list', initial=None, reset_values=(),
+                 default=_FIELD_UNSET, strict=False):
+        self.name = name
+        self.convert = convert
+        self.validate = validate
+        self.accumulate = accumulate
+        self.initial = initial
+        self.reset_values = tuple(reset_values)
+        self.default = default
+        self.strict = strict
+
+    def _new_accumulator(self):
+        if self.accumulate == 'list':
+            return []
+        if self.accumulate == 'last':
+            return _FIELD_UNSET
+        if callable(self.accumulate):
+            return self.initial
+        raise ValueError('Unknown accumulate strategy: %r' % (self.accumulate,))
+
+    def drive(self, form, name=None, default=_FIELD_UNSET):
+        """Walk the ordered values of name in form and build a FieldDrive."""
+        name = name or self.name
+        if not name:
+            raise ValueError('FieldRule requires a field name')
+        if default is _FIELD_UNSET:
+            default = self.default
+        inherited = None if default is _FIELD_UNSET else default
+
+        raw_values = tuple(form.getall(name)) if form is not None else ()
+        accumulator = self._new_accumulator()
+        items = []
+        values = []
+        failures = []
+        reset_count = 0
+
+        for index, raw in enumerate(raw_values):
+            if raw in self.reset_values:
+                reset_count += 1
+                items.append(FieldItem(index, raw, reset=True))
+                accumulator = self._new_accumulator()
+                continue
+
+            item = FieldItem(index, raw)
+            value = raw
+            try:
+                if self.convert is not None:
+                    value = self.convert(raw)
+                if self.validate is not None:
+                    self.validate(value, item)
+            except Exception as error:
+                failure = FieldConversionFailure(name, index, raw, error=error)
+                item.failure = failure
+                failures.append(failure)
+                items.append(item)
+                continue
+
+            item.value = value
+            items.append(item)
+            values.append(value)
+            if self.accumulate == 'list':
+                accumulator.append(value)
+            elif self.accumulate == 'last':
+                accumulator = value
+            else:
+                accumulator = self.accumulate(accumulator, item)
+
+        if self.accumulate == 'list':
+            accumulated = tuple(accumulator)
+            has_result = bool(accumulator)
+        elif self.accumulate == 'last':
+            accumulated = accumulator
+            has_result = accumulator is not _FIELD_UNSET
+        else:
+            accumulated = accumulator
+            has_result = True
+
+        if has_result:
+            driven_value = accumulated
+        elif default is not _FIELD_UNSET:
+            driven_value = inherited
+        elif self.accumulate == 'list':
+            driven_value = ()
+        else:
+            driven_value = None
+
+        drive = FieldDrive(name, form, raw_values, items, values, failures,
+                           accumulated, inherited, reset_count, driven_value)
+        if self.strict and failures:
+            raise FieldDriveError(drive)
+        return drive
+
+
+def _callback_accepts(callback, parameter_name):
+    """Return True if callback declares a keyword parameter of that name."""
+    try:
+        signature = inspect.signature(callback)
+    except (TypeError, ValueError):
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if parameter.name == parameter_name and parameter.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY):
+            return True
+    return False
+
+
+def drive_repeated_field(request, name, rule=None, default=_FIELD_UNSET,
+                         registry=None, cache=True):
+    """Build the FieldDrive for name from a Request or a WSGI environ.
+
+    The observation is cached in the environ under a bottle.field_drive.name
+    key so a plugin, hooks and the route handler share one ledger and one set
+    of consumer cursors within a request. Pass cache=False to build a fresh
+    observation. rule may be a FieldRule or a mapping of FieldRule options;
+    when omitted a plain ordered rule without conversion is used.
+    """
+    environ = getattr(request, 'environ', request)
+    if not isinstance(environ, dict):
+        raise TypeError('drive_repeated_field expects a Request or environ')
+
+    cache_key = 'bottle.field_drive.' + str(name)
+    if cache and cache_key in environ:
+        return environ[cache_key]
+
+    form = environ.get('bottle.request.query')
+    if form is None:
+        bound_request = environ.get('bottle.request')
+        if bound_request is not None:
+            form = bound_request.query
+        else:
+            form = None
+    if form is None:
+        form = FormsDict()
+        for key, value in _parse_qsl(environ.get('QUERY_STRING', ''), 'utf8'):
+            form[key] = value
+
+    if rule is None:
+        rule = FieldRule(name)
+    elif isinstance(rule, dict):
+        rule = FieldRule(name, **rule)
+    elif not isinstance(rule, FieldRule):
+        raise TypeError('rule must be a FieldRule or a dict of options')
+
+    drive = rule.drive(form, name=name, default=default)
+
+    if registry is None:
+        route = environ.get('bottle.route')
+        registry = getattr(getattr(route, 'app', None), 'field_registry', None)
+        if registry is None:
+            registry = getattr(environ.get('bottle.app'), 'field_registry', None)
+    drive.registry = registry
+    if registry is not None:
+        registry.record_drive(drive)
+
+    if cache:
+        environ[cache_key] = drive
+    return drive
+
+
+#: Short alias for drive_repeated_field.
+drive_field = drive_repeated_field
+
+
+class RepeatedFieldPlugin(object):
+    """Bottle plugin that drives one repeated field for a route.
+
+    The plugin creates the shared request-scoped FieldDrive, optionally lets a
+    named consumer walk the items through its own cursor and injects the drive
+    into the callback as the inject keyword when the callback accepts it.
+
+    Multiple instances with distinct consumer names cooperate on the same
+    field without overwriting each other consumption position.
+    """
+
+    def __init__(self, field, rule=None, default=_FIELD_UNSET,
+                 consumer=None, count=None, inject='field_drive',
+                 consume=True):
+        self.field = field
+        if rule is None or isinstance(rule, dict):
+            self.rule = FieldRule(field, **(rule or {}))
+        else:
+            self.rule = rule
+        self.default = default
+        self.consumer = consumer or ('repeated-field:%s' % field)
+        self.count = count
+        self.inject = inject
+        self.consume = consume
+        self.name = 'repeated-field:%s' % self.consumer
+        self.app = None
+
+    def setup(self, app):
+        self.app = app
+
+    def apply(self, callback, route):
+        field = self.field or route.config.get('repeated_field')
+        rule = self.rule
+        default = self.default
+        consumer = self.consumer
+        count = self.count
+        inject = self.inject
+        should_consume = self.consume
+        registry = getattr(route.app, 'field_registry', None)
+
+        @functools.wraps(callback)
+        def wrapper(*args, **kwargs):
+            drive = drive_repeated_field(request, field, rule=rule,
+                                         default=default, registry=registry)
+            if should_consume:
+                drive.consume(consumer, count)
+            if inject and _callback_accepts(callback, inject):
+                kwargs[inject] = drive
+            return callback(*args, **kwargs)
+
+        return wrapper
+
+
+#: Vocabulary aliases for the repeated-field driving API.
+RepeatedFieldRule = FieldRule
+FieldObservation = FieldDrive
 
 
 class ConfigDict(dict):

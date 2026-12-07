@@ -150,6 +150,29 @@ Data Structures
 .. autoclass:: FormsDict
    :members:
 
+.. autoclass:: FieldRule
+   :members:
+
+.. autoclass:: FieldDrive
+   :members:
+
+.. autoclass:: FieldItem
+   :members:
+
+.. autoclass:: FieldConversionFailure
+   :members:
+
+.. autoclass:: ConsumptionLedger
+   :members:
+
+.. autoclass:: FieldRegistry
+   :members:
+
+.. autoclass:: RepeatedFieldPlugin
+   :members:
+
+.. autofunction:: drive_repeated_field
+
 .. autoclass:: FileUpload
    :members:
 
@@ -228,4 +251,3 @@ Misc utilities
 .. autofunction:: load
 
 .. autofunction:: load_app
-   
