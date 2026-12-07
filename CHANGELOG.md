@@ -2,6 +2,11 @@
 
 ## Development
 
+* Added optional byte-accurate `event_spans` support to `basic_parse` and `parse`,
+  including `Span`, `SourceTable`, decoded-character to pre-parse byte mapping for
+  escapes and multibyte UTF-8, distinct container start/end spans, and an explicit
+  `capabilities.event_spans` initialization error for backends without support.
+
 * Fixed handling of integers longer than `sys.get_int_max_str_digits()`:
   the `yajl2_c` backend no longer crashes on them, and all backends
   now raise the `ValueError` produced by `int()` (#188).

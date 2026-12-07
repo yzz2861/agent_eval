@@ -153,6 +153,60 @@ using the ``basic_parse`` function:
                     if event == 'map_key' and value == 'name')
 
 
+Event spans and source locations
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pass ``event_spans=True`` to ``basic_parse`` or ``parse`` (or use the
+``basic_parse_spans`` and ``parse_spans`` entry points) to receive the
+location of each event on the original, pre-decoding byte input.
+
+With spans enabled, ``basic_parse`` yields ``(event, value, span)`` tuples and
+``parse`` yields ``(prefix, event, value, span)`` tuples.  ``span`` behaves like
+a ``(start, end)`` half-open byte range and also exposes ``.start`` and
+``.end``.  Offsets are measured in the bytes fed to the parser, so they remain
+correct when a non-seekable source splits chunks inside an escape sequence or
+inside the UTF-8 encoding of a multibyte character.
+
+.. code-block:: python
+
+    import ijson
+
+    with open("uploads.json", "rb") as source:
+        for event, value, span in ijson.basic_parse(source, event_spans=True):
+            raw_token = source_bytes[span.start:span.end]
+            print(event, value, span.start, span.end, raw_token)
+
+String spans additionally carry ``span.characters``, mapping each decoded Python
+character to the raw byte range that produced it.  This distinguishes a direct
+UTF-8 character from a ``\uXXXX`` escape while still pointing at the input
+before JSON unescaping.  Container events have their own punctuation spans:
+``start_map``/``start_array`` point at the opening bracket and
+``end_map``/``end_array`` point at the closing bracket.
+
+When one logical stream is assembled from several uploaded segment files, use
+``ijson.SourceTable`` to reverse-map global byte offsets:
+
+.. code-block:: python
+
+    table = ijson.SourceTable([
+        ("segment-1", segment_1_bytes),
+        ("segment-2", segment_2_bytes),
+    ])
+    location = table.resolve(span)  # or table.resolve(span.start)
+    print(location.source, location.offset)
+
+A span contained in one segment resolves to a ``SourceLocation`` with the
+segment name and local byte range.  A span crossing a segment boundary is
+returned by ``SourceTable.resolve_span`` as a list of locations.  Parsing errors
+also carry a ``span`` attribute when the span-enabled generator is used.
+
+Backends declare support through ``capabilities.event_spans``.  Requesting
+spans from a backend that does not declare support raises
+``ijson.common.EventSpanUnsupported`` during parser initialization, before any
+source bytes are read; ijson does not silently switch backends or change event
+protocols after a stream has started.
+
+
 Command line
 ------------
 
@@ -524,6 +578,7 @@ It contains the following members:
   raising an ``IncompleteJSONError``.
 * ``int64``: when using ``use_float=True``,
     values greater than or equal to ``2^32`` are correctly returned.
+* ``event_spans``: byte-accurate event spans on the pre-parse input are available.
 
 These capabilities are supported by all backends,
 with the following exceptions:

@@ -7,6 +7,7 @@ import io
 import warnings
 
 from ijson import compat, utils, utils35
+from ijson import spans
 
 
 class JSONError(Exception):
@@ -19,6 +20,13 @@ class JSONError(Exception):
 class IncompleteJSONError(JSONError):
     '''
     Raised when the parser can't read expected data from a stream.
+    '''
+    pass
+
+
+class EventSpanUnsupported(JSONError, NotImplementedError, ValueError):
+    '''
+    Raised when event spans were requested from a backend without support.
     '''
     pass
 
@@ -70,7 +78,22 @@ def parse_basecoro(target):
     '''
     path = []
     while True:
-        event, value = yield
+        received = yield
+        if isinstance(received, spans.SpannedEvent):
+            event, value, span = received
+        else:
+            try:
+                event, value, extra = received
+            except ValueError:
+                event, value = received
+                span = None
+            else:
+                if isinstance(extra, spans.Span):
+                    span = extra
+                else:
+                    # Preserve the standard unpacking error for user events with
+                    # unrelated extra fields.
+                    event, value = received
         if event == 'map_key':
             prefix = '.'.join(path[:-1])
             path[-1] = value
@@ -88,7 +111,10 @@ def parse_basecoro(target):
             prefix = '.'.join(path)
         else: # any scalar value
             prefix = '.'.join(path)
-        target.send((prefix, event, value))
+        if span is None:
+            target.send((prefix, event, value))
+        else:
+            target.send(spans.SpannedParseEvent(prefix, event, value, span))
 
 
 class ObjectBuilder:
@@ -232,19 +258,68 @@ def file_source(f, buf_size=64*1024):
 
 
 def _basic_parse_pipeline(backend, config):
+    enabled, backend_config = extract_span_config(config)
+    if not enabled:
+        return (
+            (backend['basic_parse_basecoro'], [], backend_config),
+        )
+    tracker = require_event_spans_backend(backend)
     return (
-        (backend['basic_parse_basecoro'], [], config),
+        (spans.span_basic_event_basecoro, (tracker,), {}),
+        (backend['basic_parse_basecoro'], [], backend_config),
+        (spans.span_chunk_basecoro, (tracker,), {}),
     )
 
 
 def _parse_pipeline(backend, config):
+    enabled, backend_config = extract_span_config(config)
+    if not enabled:
+        return (
+            (backend['parse_basecoro'], [], {}),
+            (backend['basic_parse_basecoro'], [], backend_config),
+        )
+    tracker = require_event_spans_backend(backend)
     return (
+        (spans.span_parse_event_basecoro, (tracker,), {}),
         (backend['parse_basecoro'], [], {}),
-        (backend['basic_parse_basecoro'], [], config)
+        (backend['basic_parse_basecoro'], [], backend_config),
+        (spans.span_chunk_basecoro, (tracker,), {}),
     )
 
 
+def _basic_parse_span_pipeline(backend, config):
+    enabled, backend_config = extract_span_config(config)
+    if not enabled:
+        return _basic_parse_pipeline(backend, config), backend_config, None
+    tracker = require_event_spans_backend(backend)
+    pipeline = (
+        (spans.span_basic_event_basecoro, (tracker,), {}),
+        (backend['basic_parse_basecoro'], [], backend_config),
+        (spans.span_chunk_basecoro, (tracker,), {}),
+    )
+    return pipeline, backend_config, tracker
+
+
+def _parse_span_pipeline(backend, config):
+    enabled, backend_config = extract_span_config(config)
+    if not enabled:
+        return _parse_pipeline(backend, config), backend_config, None
+    tracker = require_event_spans_backend(backend)
+    pipeline = (
+        (spans.span_parse_event_basecoro, (tracker,), {}),
+        (backend['parse_basecoro'], [], {}),
+        (backend['basic_parse_basecoro'], [], backend_config),
+        (spans.span_chunk_basecoro, (tracker,), {}),
+    )
+    return pipeline, backend_config, tracker
+
+
 def _items_pipeline(backend, prefix, map_type, config):
+    if span_config_requested(config):
+        raise EventSpanUnsupported(
+            'event spans are available from ijson.basic_parse and ijson.parse; '
+            'use ijson.parse(..., event_spans=True) and build objects from span events'
+        )
     return (
         (backend['items_basecoro'], (prefix,), {'map_type': map_type}),
         (backend['parse_basecoro'], [], {}),
@@ -253,6 +328,11 @@ def _items_pipeline(backend, prefix, map_type, config):
 
 
 def _kvitems_pipeline(backend, prefix, map_type, config):
+    if span_config_requested(config):
+        raise EventSpanUnsupported(
+            'event spans are available from ijson.basic_parse and ijson.parse; '
+            'use ijson.parse(..., event_spans=True) and build key/value pairs from span events'
+        )
     return (
         (backend['kvitems_basecoro'], (prefix,), {'map_type': map_type}),
         (backend['parse_basecoro'], [], {}),
@@ -332,6 +412,13 @@ def _get_source(source):
 
 def _make_basic_parse_gen(backend):
     def basic_parse_gen(file_obj, buf_size=64*1024, **config):
+        if span_config_requested(config):
+            pipeline, _backend_config, tracker = _basic_parse_span_pipeline(backend, config)
+            events = utils.coros2gen(
+                file_source(file_obj, buf_size=buf_size),
+                *pipeline
+            )
+            return _attach_span_errors(events, tracker)
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_basic_parse_pipeline(backend, config)
@@ -341,11 +428,36 @@ def _make_basic_parse_gen(backend):
 
 def _make_parse_gen(backend):
     def parse_gen(file_obj, buf_size=64*1024, **config):
+        if span_config_requested(config):
+            pipeline, _backend_config, tracker = _parse_span_pipeline(backend, config)
+            events = utils.coros2gen(
+                file_source(file_obj, buf_size=buf_size),
+                *pipeline
+            )
+            return _attach_span_errors(events, tracker)
         return utils.coros2gen(
             file_source(file_obj, buf_size=buf_size),
             *_parse_pipeline(backend, config)
         )
     return parse_gen
+
+
+def make_basic_parse_span_gen(backend, file_obj, buf_size=64*1024, **config):
+    pipeline, _backend_config, tracker = _basic_parse_span_pipeline(backend, config)
+    events = utils.coros2gen(
+        file_source(file_obj, buf_size=buf_size),
+        *pipeline
+    )
+    return _attach_span_errors(events, tracker)
+
+
+def make_parse_span_gen(backend, file_obj, buf_size=64*1024, **config):
+    pipeline, _backend_config, tracker = _parse_span_pipeline(backend, config)
+    events = utils.coros2gen(
+        file_source(file_obj, buf_size=buf_size),
+        *pipeline
+    )
+    return _attach_span_errors(events, tracker)
 
 
 def _make_items_gen(backend):
@@ -369,6 +481,15 @@ def _make_kvitems_gen(backend):
 def _make_basic_parse(backend):
     def basic_parse(source, buf_size=64*1024, **config):
         source = _get_source(source)
+        if span_config_requested(config):
+            if is_async_file(source):
+                return utils35._make_basic_parse_async(backend)(
+                    source, buf_size=buf_size, **config
+                )
+            if is_file(source):
+                return make_basic_parse_span_gen(
+                    backend, source, buf_size=buf_size, **config
+                )
         if is_async_file(source):
             return backend['basic_parse_async'](
                 source, buf_size=buf_size, **config
@@ -384,6 +505,15 @@ def _make_basic_parse(backend):
 def _make_parse(backend):
     def parse(source, buf_size=64*1024, **config):
         source = _get_source(source)
+        if span_config_requested(config):
+            if is_async_file(source):
+                return utils35._make_parse_async(backend)(
+                    source, buf_size=buf_size, **config
+                )
+            if is_file(source):
+                return make_parse_span_gen(
+                    backend, source, buf_size=buf_size, **config
+                )
         if is_async_file(source):
             return backend['parse_async'](
                 source, buf_size=buf_size, **config
@@ -402,6 +532,10 @@ def _make_parse(backend):
 
 def _make_items(backend):
     def items(source, prefix, map_type=None, buf_size=64*1024, **config):
+        if span_config_requested(config):
+            raise EventSpanUnsupported(
+                'event spans are available from ijson.basic_parse and ijson.parse'
+            )
         source = _get_source(source)
         if is_async_file(source):
             return backend['items_async'](
@@ -421,6 +555,10 @@ def _make_items(backend):
 
 def _make_kvitems(backend):
     def kvitems(source, prefix, map_type=None, buf_size=64*1024, **config):
+        if span_config_requested(config):
+            raise EventSpanUnsupported(
+                'event spans are available from ijson.basic_parse and ijson.parse'
+            )
         source = _get_source(source)
         if is_async_file(source):
             return backend['kvitems_async'](
@@ -481,6 +619,7 @@ class BackendCapabilities:
         'invalid_leading_zeros_detection': 'Detection of leading zeros in numbers, marking them as invalid',
         'incomplete_json_tokens_detection': 'Documents with incomplete JSON tokens',
         'int64': '64 bit integers supported when running with ``use_float=True``',
+        'event_spans': 'Byte-accurate spans for events on the pre-parse input',
     }
 
     def __init__(self):
@@ -489,6 +628,63 @@ class BackendCapabilities:
         self.invalid_leading_zeros_detection = True
         self.incomplete_json_tokens_detection = True
         self.int64 = True
+        self.event_spans = True
+
+
+SPAN_CONFIG_KEYS = (
+    'event_spans',
+    'with_event_spans',
+    'with_span',
+    'spans',
+    'span',
+    'with_spans',
+    'include_spans',
+    'return_spans',
+    'enable_spans',
+)
+
+
+def span_config_requested(config):
+    return any(bool(config.get(key, False)) for key in SPAN_CONFIG_KEYS)
+
+
+def extract_span_config(config):
+    backend_config = dict(config)
+    enabled = False
+    for key in SPAN_CONFIG_KEYS:
+        if key in backend_config:
+            enabled = bool(backend_config.pop(key)) or enabled
+    return enabled, backend_config
+
+
+def require_event_spans_backend(backend):
+    capabilities = backend.get('capabilities') if hasattr(backend, 'get') else None
+    if capabilities is None or not getattr(capabilities, 'event_spans', False):
+        backend_name = backend.get('backend_name') if hasattr(backend, 'get') else getattr(backend, 'backend_name', 'unknown')
+        warnings.warn(
+            f'Backend {backend_name!r} does not declare event span support; '
+            'pass event_spans=True only with a supported backend.',
+            UserWarning,
+            stacklevel=3,
+        )
+        raise EventSpanUnsupported(
+            f'Backend {backend_name!r} does not support event spans'
+        )
+    return spans.SpanTracker()
+
+
+def _attach_span_errors(generator, tracker):
+    try:
+        for event in generator:
+            yield event
+    except JSONError as exc:
+        span = tracker.error_span()
+        if span is not None:
+            try:
+                exc.span = span
+            except Exception:
+                pass
+        raise
 
 
 def enrich_backend(backend, **capabilities_overrides):
@@ -501,7 +697,8 @@ def enrich_backend(backend, **capabilities_overrides):
     for name, value in capabilities_overrides.items():
         setattr(capabilities, name, value)
     backend['capabilities'] = capabilities
-    backend['backend'] = backend['__name__'].split('.')[-1]
+    backend_name = backend.get('__name__', 'ijson.backends.unknown')
+    backend['backend'] = backend_name.split('.')[-1]
     backend['backend_name'] = backend['backend']
     for name in ('basic_parse', 'parse', 'items', 'kvitems'):
         basecoro_name = name + '_basecoro'
@@ -521,3 +718,23 @@ def enrich_backend(backend, **capabilities_overrides):
             backend[async_name] = factory(backend)
         factory = globals()['_make_' + name]
         backend[name] = factory(backend)
+
+    for spanned_name, primary_name in (
+        ('basic_parse_spans', 'basic_parse'),
+        ('parse_spans', 'parse'),
+        ('basic_parse_span', 'basic_parse'),
+        ('parse_span', 'parse'),
+        ('basic_parse_with_spans', 'basic_parse'),
+        ('parse_with_spans', 'parse'),
+    ):
+        primary = backend[primary_name]
+
+        def make_spanned_entry_point(primary):
+            def spanned_entry_point(source, *args, **kwargs):
+                kwargs['event_spans'] = True
+                return primary(source, *args, **kwargs)
+            spanned_entry_point.__name__ = spanned_name
+            spanned_entry_point.__doc__ = primary.__doc__
+            return spanned_entry_point
+
+        backend[spanned_name] = make_spanned_entry_point(primary)

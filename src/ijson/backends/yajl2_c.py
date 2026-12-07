@@ -20,11 +20,21 @@ def basic_parse_basecoro(target, **kwargs):
     return _yajl2.basic_parse_basecoro(target.send, **kwargs)
 
 def basic_parse_gen(file, **kwargs):
+    if common.span_config_requested(kwargs):
+        buf_size = kwargs.pop('buf_size', 64 * 1024)
+        return common.make_basic_parse_span_gen(
+            globals(), compat.bytes_reader(file), buf_size=buf_size, **kwargs
+        )
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.basic_parse(f, buf_size, **kwargs)
 
 def basic_parse_async(file, **kwargs):
+    if common.span_config_requested(kwargs):
+        buf_size = kwargs.pop('buf_size', 64 * 1024)
+        return common.utils35._make_basic_parse_async(globals())(
+            file, buf_size=buf_size, **kwargs
+        )
     buf_size = _get_buf_size(kwargs)
     return _yajl2.basic_parse_async(file, buf_size, **kwargs)
 
@@ -33,11 +43,21 @@ def parse_basecoro(target, **kwargs):
     return _yajl2.parse_basecoro(target.send, **kwargs)
 
 def parse_gen(file, **kwargs):
+    if common.span_config_requested(kwargs):
+        buf_size = kwargs.pop('buf_size', 64 * 1024)
+        return common.make_parse_span_gen(
+            globals(), compat.bytes_reader(file), buf_size=buf_size, **kwargs
+        )
     f = compat.bytes_reader(file)
     buf_size = _get_buf_size(kwargs)
     return _yajl2.parse(f, buf_size, **kwargs)
 
 def parse_async(file, **kwargs):
+    if common.span_config_requested(kwargs):
+        buf_size = kwargs.pop('buf_size', 64 * 1024)
+        return common.utils35._make_parse_async(globals())(
+            file, buf_size=buf_size, **kwargs
+        )
     buf_size = _get_buf_size(kwargs)
     return _yajl2.parse_async(file, buf_size, **kwargs)
 
