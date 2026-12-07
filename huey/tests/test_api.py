@@ -14,6 +14,8 @@ from huey.api import TaskWrapper
 from huey.api import chord
 from huey.api import crontab
 from huey.api import group
+from huey.api import DerivedRunDependencyError
+from huey.api import DerivedRunGroup
 from huey.constants import EmptyData
 from huey.exceptions import CancelExecution
 from huey.exceptions import RateLimitExceeded
@@ -2453,6 +2455,206 @@ class TestChordPrimitive(BaseTestCase):
 
 
 class TestTaskChaining(BaseTestCase):
+    def test_derived_run_group_preserves_graph_and_isolates_payload(self):
+        @self.huey.task(retries=2, retry_delay=3, retry_backoff=4)
+        def add(payload):
+            payload['seen'] = payload['value'] + 1
+            return payload
+
+        original_payload = {'value': 1}
+        original = add.s(original_payload).then(add)
+        derived = self.huey.derive_run_group(original, 'calibration-v2',
+                                             enqueue=False)
+
+        self.assertIsInstance(derived, DerivedRunGroup)
+        self.assertEqual(derived.namespace, 'calibration-v2')
+        self.assertIsNot(derived.task, original)
+        self.assertIsNot(derived.task.args[0], original_payload)
+        self.assertEqual(derived.task.args, ({'value': 1},))
+        self.assertEqual(derived.task.retries, 2)
+        self.assertEqual(derived.task.retry_delay, 3)
+        self.assertEqual(derived.task.retry_backoff, 4)
+        self.assertEqual(derived.task.on_complete.retries, 2)
+        self.assertTrue(derived.task.id.startswith('calibration-v2:'))
+        self.assertTrue(
+            derived.task.on_complete.id.startswith('calibration-v2:'))
+
+        original_payload['value'] = 99
+        self.assertEqual(derived.task.args[0]['value'], 1)
+
+    def test_derived_run_group_uses_separate_result_keys(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        original = add.s(1)
+        original_result = self.huey.enqueue(original)
+        derived = self.huey.derive_run_group(add.s(1), 'derived')
+
+        self.assertEqual(len(self.huey), 2)
+        self.assertNotEqual(original_result.id, derived.result.id)
+        self.assertEqual(self.execute_next(), 2)
+        self.assertEqual(self.execute_next(), 2)
+        self.assertEqual(original_result.get(preserve=True), 2)
+        self.assertEqual(derived.result.get(preserve=True), 2)
+        self.assertEqual(self.huey.result_count(), 2)
+
+    def test_derived_run_group_preserves_retry_requeue(self):
+        attempts = []
+
+        @self.huey.task(retries=1)
+        def flaky(value):
+            attempts.append(value)
+            if len(attempts) == 1:
+                raise TestError('retry')
+            return value + 1
+
+        derived = self.huey.derive_run_group(flaky.s(1), 'derived')
+        first = self.huey.dequeue()
+        self.assertTrue(first.id.startswith('derived:'))
+        self.assertEqual(first.retries, 1)
+        self.assertIsNone(self.huey.execute(first))
+
+        retried = self.huey.dequeue()
+        self.assertEqual(retried.id, first.id)
+        self.assertEqual(retried.retries, 0)
+        self.assertEqual(self.huey.execute(retried), 2)
+        self.assertEqual(derived.result.get(), 2)
+
+    def test_derived_run_group_revoke_leaves_original_running(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        fan_out = group([add.s(1).then(add), add.s(10)])
+        original = self.huey.enqueue(fan_out)
+        derived = self.huey.derive_run_group(fan_out, 'derived')
+
+        self.assertEqual(len(self.huey), 4)
+        derived.abort()
+        self.assertEqual(len(self.huey), 4)
+
+        while len(self.huey):
+            task = self.huey.dequeue()
+            result = self.huey.execute(task)
+            if task.id.startswith('derived:'):
+                self.assertIsNone(result)
+        self.assertEqual(len(self.huey), 0)
+        self.assertEqual(original.get(), [[2, 3], 11])
+        self.assertEqual(derived.result.get(), [[None, None], None])
+
+    def test_derived_run_group_restore_revoked_graph(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        @self.huey.task()
+        def handle_error(error):
+            return error
+
+        derived = self.huey.derive_run_group(
+            add.s(1).error(handle_error),
+            'derived',
+            enqueue=False)
+
+        derived.revoke()
+        self.assertTrue(derived.result is None)
+        self.assertTrue(self.huey.is_revoked(derived.task))
+        self.assertTrue(self.huey.is_revoked(derived.task.on_error))
+        self.assertTrue(derived.restore())
+        self.assertFalse(self.huey.is_revoked(derived.task))
+        self.assertFalse(self.huey.is_revoked(derived.task.on_error))
+
+    def test_derived_run_group_requires_branch_dependencies(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        chain = add.s(1).then(add)
+        with self.assertRaises(DerivedRunDependencyError) as ctx:
+            self.huey.derive_run_group(
+                group([chain, add.s(10)]),
+                'derived',
+                tasks=[chain.on_complete.id],
+                enqueue=False)
+
+        self.assertEqual(
+            ctx.exception.missing,
+            ('%s -> %s' % (chain.id, chain.on_complete.id),))
+        self.assertEqual(len(self.huey), 0)
+
+    def test_derived_run_group_can_select_complete_branch(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        chain = add.s(1).then(add)
+        other = add.s(10)
+        derived = self.huey.derive_run_group(
+            group([chain, other]),
+            'derived',
+            tasks=[chain.id],
+            enqueue=False)
+
+        self.assertEqual(len(derived.task.tasks), 1)
+        self.assertEqual(len(derived.task.tasks[0].args), 1)
+        self.assertIsNotNone(derived.task.tasks[0].on_complete)
+
+    def test_derived_run_group_deduplicates_selected_branch(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        chain = add.s(1).then(add)
+        other = add.s(10)
+        derived = self.huey.derive_run_group(
+            group([chain, other]),
+            'derived',
+            tasks=[chain.id, chain.id],
+            enqueue=False)
+
+        self.assertEqual(len(derived.task.tasks), 1)
+        self.assertTrue(
+            derived.task.tasks[0].on_complete.id.startswith('derived:'))
+
+    def test_derived_run_group_selects_single_task_branch(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        task = add.s(1)
+        derived = self.huey.derive_run_group(
+            task,
+            'derived',
+            tasks=[task.id],
+            enqueue=False)
+
+        self.assertTrue(derived.task.id.startswith('derived:'))
+        self.assertEqual(derived.task.args, (1,))
+
+    def test_derived_run_group_can_select_chord_branch(self):
+        @self.huey.task()
+        def add(value):
+            return value + 1
+
+        @self.huey.task()
+        def aggregate(values):
+            return sum(values)
+
+        chain = add.s(1).then(add)
+        other = add.s(10)
+        derived = self.huey.derive_run_group(
+            chord([chain, other], aggregate.s()),
+            'derived',
+            tasks=[other.id])
+
+        self.assertEqual(len(derived.task.tasks), 1)
+        self.assertTrue(derived.task.callback.id.startswith('derived:'))
+        self.assertEqual(len(self.huey), 1)
+        self.assertEqual(self.execute_next(), 11)
+        self.assertEqual(self.execute_next(), 11)
+        self.assertEqual(derived.result.get(), 11)
+
     def test_pipeline_tuple(self):
         @self.huey.task()
         def fib(a, b=1):

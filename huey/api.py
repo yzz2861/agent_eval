@@ -324,6 +324,11 @@ class Huey(object):
         results = self._pipeline_results(task)
         return ResultGroup(results) if len(results) > 1 else results[0]
 
+    def derive_run_group(self, task, namespace, tasks=None, enqueue=True):
+        derived = _derive_task_graph(task, namespace, tasks)
+        result = self.enqueue(derived) if enqueue else None
+        return DerivedRunGroup(self, namespace, derived, result)
+
     def _enqueue_chord(self, chord_obj):
         cid = str(uuid.uuid4())
         size = len(chord_obj.tasks)
@@ -1180,6 +1185,172 @@ class chord(object):
     def error(self, task, *args, **kwargs):
         self.callback.error(task, *args, **kwargs)
         return self
+
+
+class DerivedRunDependencyError(ValueError):
+    def __init__(self, missing):
+        self.missing = tuple(missing)
+        super(DerivedRunDependencyError, self).__init__(
+            'derived run group is missing dependencies: %s' %
+            ', '.join(self.missing))
+
+
+def _derive_task_graph(task, namespace, selected=None):
+    if not isinstance(namespace, str) or not namespace:
+        raise ValueError('namespace must be a non-empty string')
+
+    derived = copy.deepcopy(task)
+    if selected is None:
+        _assign_derived_ids(derived, namespace)
+        return derived
+
+    if not selected:
+        raise DerivedRunDependencyError(['selected task'])
+
+    selected_ids = [_task_selector(item) for item in selected]
+    roots = _task_graph_roots(derived)
+    roots_by_id = {root.id: root for root in roots}
+    tasks_by_id = {}
+    dependencies = {}
+    for root in roots:
+        _index_task_graph(root, tasks_by_id, dependencies)
+
+    chosen = []
+    chosen_ids = set()
+    missing = []
+    for selected_id in selected_ids:
+        if selected_id in roots_by_id:
+            if selected_id not in chosen_ids:
+                chosen.append(roots_by_id[selected_id])
+                chosen_ids.add(selected_id)
+        elif selected_id in tasks_by_id:
+            path = tuple(dependencies[selected_id]) + (selected_id,)
+            missing.append(' -> '.join(path))
+        else:
+            missing.append(selected_id)
+
+    if missing:
+        raise DerivedRunDependencyError(missing)
+
+    if isinstance(derived, (group, chord)):
+        derived.tasks = chosen
+    elif len(chosen) != 1 or chosen[0] is not derived:
+        raise DerivedRunDependencyError(selected_ids)
+    _assign_derived_ids(derived, namespace)
+    return derived
+
+
+def _task_graph_roots(task):
+    if isinstance(task, (group, chord)):
+        return list(task.tasks)
+    return [task]
+
+
+def _task_selector(task):
+    if isinstance(task, Task):
+        return task.id
+    if isinstance(task, TaskWrapper):
+        return task.name
+    if not isinstance(task, str):
+        raise TypeError('task selector must be a task id, Task, or '
+                        'TaskWrapper instance')
+    return task
+
+
+def _index_task_graph(task, tasks_by_id, dependencies, path=()):
+    tasks_by_id[task.id] = task
+    dependencies[task.id] = list(path)
+    next_path = path + (task.id,)
+    if task.on_complete is not None:
+        _index_task_graph(task.on_complete, tasks_by_id, dependencies,
+                          next_path)
+    if task.on_error is not None:
+        _index_task_graph(task.on_error, tasks_by_id, dependencies,
+                          next_path)
+    if task.chord_config is not None:
+        _index_task_graph(task.chord_config.callback, tasks_by_id,
+                          dependencies, next_path)
+
+
+def _assign_derived_ids(task, namespace, chord_size=None, chord_index=None):
+    if isinstance(task, group):
+        for item in task.tasks:
+            _assign_derived_ids(item, namespace)
+        return
+    if isinstance(task, chord):
+        size = len(task.tasks)
+        for index, item in enumerate(task.tasks):
+            _assign_derived_ids(item, namespace, size, index)
+        _assign_derived_ids(task.callback, namespace)
+        return
+
+    task.id = '%s:%s' % (namespace, task.id)
+    task.revoke_id = 'r:%s' % task.id
+    if task.on_complete is not None:
+        _assign_derived_ids(task.on_complete, namespace, chord_size,
+                            chord_index)
+    if task.on_error is not None:
+        _assign_derived_ids(task.on_error, namespace, chord_size,
+                            chord_index)
+    if task.chord_config is not None:
+        config = task.chord_config
+        callback = copy.deepcopy(config.callback)
+        _assign_derived_ids(callback, namespace)
+        task.chord_config = ChordConfig(
+            '%s:%s' % (namespace, config.cid),
+            config.size if chord_size is None else chord_size,
+            config.idx if chord_index is None else chord_index,
+            callback)
+
+
+class DerivedRunGroup(object):
+    def __init__(self, huey, namespace, task, result=None):
+        self.huey = huey
+        self.namespace = namespace
+        self.task = task
+        self.result = result
+
+    def _tasks(self):
+        if isinstance(self.task, chord):
+            return list(self.task.tasks) + [self.task.callback]
+        if isinstance(self.task, group):
+            return list(self.task.tasks)
+        return [self.task]
+
+    def revoke(self, revoke_until=None, revoke_once=False):
+        for task in self._tasks():
+            self._revoke_task_graph(self.huey, task, revoke_until,
+                                    revoke_once)
+    abort = revoke
+
+    def restore(self):
+        restored = False
+        for task in self._tasks():
+            restored = (self._restore_task_graph(self.huey, task) or
+                        restored)
+        return restored
+
+    def _walk(self, task):
+        yield task
+        if task.on_complete is not None:
+            for item in self._walk(task.on_complete):
+                yield item
+        if task.on_error is not None:
+            for item in self._walk(task.on_error):
+                yield item
+        if task.chord_config is not None:
+            for item in self._walk(task.chord_config.callback):
+                yield item
+
+    def _revoke_task_graph(self, huey, task, revoke_until, revoke_once):
+        for item in self._walk(task):
+            huey.revoke(item, revoke_until, revoke_once)
+
+    def _restore_task_graph(self, huey, task):
+        restored = False
+        for item in self._walk(task):
+            restored = huey.restore(item) or restored
+        return restored
 
 
 class Result(object):

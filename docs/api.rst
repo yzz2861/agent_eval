@@ -797,6 +797,26 @@ Huey object
             :py:meth:`~Huey.enqueue` directly when working with pipelines,
             groups, or chords.
 
+    .. py:method:: derive_run_group(task, namespace, tasks=None, enqueue=True)
+
+        :param task: a :py:class:`Task`, :py:class:`group`, or
+            :py:class:`chord` representing the original run.
+        :param str namespace: prefix used for every derived task id and result
+            key.
+        :param list tasks: optional fan-out branch task ids or :py:class:`Task`
+            instances. A downstream task may only be selected together with
+            all of its upstream dependencies.
+        :param bool enqueue: enqueue the derived run when ``True``.
+        :returns: :py:class:`DerivedRunGroup`.
+        :raises DerivedRunDependencyError: if a selected branch is missing an
+            upstream dependency.
+
+        Deep-copy a task graph and enqueue the copy through the same Huey
+        storage backend. The copied tasks retain their arguments, pipeline and
+        error-handler links, scheduling metadata, and retry settings while
+        receiving namespaced ids so their result and revocation keys cannot
+        overwrite the original run.
+
     .. py:method:: revoke(task, revoke_until=None, revoke_once=False)
 
         .. seealso:: Use :py:meth:`Result.revoke` instead.
@@ -1734,6 +1754,32 @@ Huey object
                 .error(on_fetch_error)
                 .then(aggregate))
 
+.. py:class:: DerivedRunGroup(huey, namespace, task, result=None)
+
+    Handle returned by :py:meth:`Huey.derive_run_group`. ``task`` is the
+    copied task graph and ``result`` is its normal :py:class:`Result`,
+    :py:class:`ResultGroup`, or :py:class:`ChordResult` handle when the run is
+    enqueued and result storage is enabled.
+
+    .. py:method:: revoke(revoke_until=None, revoke_once=False)
+
+        Revoke every task in the derived task graph, including its pipelines,
+        error handlers, and chord callback.
+
+    .. py:method:: abort(revoke_until=None, revoke_once=False)
+
+        Alias for :py:meth:`DerivedRunGroup.revoke`.
+
+    .. py:method:: restore()
+
+        Restore every revoked task in the derived task graph.
+
+.. py:exception:: DerivedRunDependencyError
+
+    Raised when a requested derived branch omits an upstream task. The
+    ``missing`` attribute contains the complete dependency path that would be
+    required.
+
 .. py:class:: chord(tasks, callback)
 
     A :py:class:`chord` consists of a group of tasks that execute in parallel
@@ -2543,4 +2589,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-
