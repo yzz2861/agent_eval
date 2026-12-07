@@ -5,9 +5,11 @@ from pathlib import Path
 import pytest
 
 from jinja2 import ChainableUndefined
+from jinja2 import ChoiceLoader
 from jinja2 import DebugUndefined
 from jinja2 import DictLoader
 from jinja2 import Environment
+from jinja2 import PrefixLoader
 from jinja2 import is_undefined
 from jinja2 import make_logging_undefined
 from jinja2 import meta
@@ -161,6 +163,237 @@ class TestExtendedAPI:
 
 
 class TestMeta:
+    def test_template_graph_requires_loader(self):
+        with pytest.raises(TypeError, match="no loader"):
+            meta.find_template_graph(Environment(), "entry.html")
+
+    def test_template_graph_resolves_choice_loader_references(self):
+        class RelativeEnvironment(Environment):
+            def join_path(self, template, parent):
+                if template == "_partial.html":
+                    return "pages/partial.html"
+                return template
+
+        loader = ChoiceLoader(
+            [
+                DictLoader(
+                    {
+                        "pages/entry.html": (
+                            '{% extends "layout.html" %}'
+                            '{% include ["missing.html", "_partial.html"] %}'
+                            '{% import "helpers.html" as helpers %}'
+                            '{% from "values.html" import value %}'
+                        ),
+                        "pages/partial.html": "override partial",
+                        "helpers.html": "{% macro item() %}override{% endmacro %}",
+                    }
+                ),
+                DictLoader(
+                    {
+                        "layout.html": "layout {% block body %}{% endblock %}",
+                        "pages/partial.html": "fallback partial",
+                        "helpers.html": "{% macro item() %}fallback{% endmacro %}",
+                        "values.html": "{% set value = 'value' %}",
+                    }
+                ),
+            ]
+        )
+        env = RelativeEnvironment(loader=loader)
+        graph = meta.find_template_graph(env, "pages/entry.html")
+
+        assert graph.nodes == {
+            "pages/entry.html",
+            "layout.html",
+            "pages/partial.html",
+            "helpers.html",
+            "values.html",
+        }
+        assert [(edge.source, edge.target) for edge in graph.edges] == [
+            ("pages/entry.html", "layout.html"),
+            ("pages/entry.html", "pages/partial.html"),
+            ("pages/entry.html", "helpers.html"),
+            ("pages/entry.html", "values.html"),
+        ]
+        assert all(edge.resolved for edge in graph.edges)
+        include = next(
+            edge for edge in graph.edges if edge.target == "pages/partial.html"
+        )
+        assert include.reference_type == "Include"
+        assert include.candidates == ("missing.html", "pages/partial.html")
+        assert graph.deferred == []
+        assert graph.cycles == []
+        rendered = env.get_template("pages/entry.html").render()
+        assert "override partial" in rendered
+        assert "fallback partial" not in rendered
+
+    def test_template_graph_keeps_same_named_prefix_loader_templates_separate(self):
+        loader = PrefixLoader(
+            {
+                "site-a": DictLoader(
+                    {
+                        "entry.html": '{% include "site-a/menu.html" %}',
+                        "menu.html": "A menu",
+                    }
+                ),
+                "site-b": DictLoader(
+                    {
+                        "entry.html": '{% include "site-b/menu.html" %}',
+                        "menu.html": "B menu",
+                    }
+                ),
+            }
+        )
+        env = Environment(loader=loader)
+        graph = env.get_template_graph("site-a/entry.html")
+
+        assert graph.nodes == {"site-a/entry.html", "site-a/menu.html"}
+        assert graph.runtime_names == {
+            "site-a/entry.html": "entry.html",
+            "site-a/menu.html": "menu.html",
+        }
+        assert graph.edges[0].source == "site-a/entry.html"
+        assert graph.edges[0].target == "site-a/menu.html"
+        assert env.get_template("site-a/entry.html").render() == "A menu"
+        other_graph = meta.find_template_graph(env, "site-b/entry.html")
+        assert other_graph.edges[0].target == "site-b/menu.html"
+        assert env.get_template("site-b/entry.html").render() == "B menu"
+
+    def test_template_graph_mixes_choice_prefix_and_join_path(self):
+        class SiteEnvironment(Environment):
+            def join_path(self, template, parent):
+                if template.startswith("site-"):
+                    return template
+                return template
+
+        loader = ChoiceLoader(
+            [
+                PrefixLoader(
+                    {
+                        "site-a": DictLoader(
+                            {
+                                "entry.html": '{% include "site-a/menu.html" %}',
+                                "menu.html": "A menu",
+                            }
+                        ),
+                        "site-b": DictLoader(
+                            {
+                                "entry.html": '{% include "site-b/menu.html" %}',
+                                "menu.html": "B menu",
+                            }
+                        ),
+                    }
+                )
+            ]
+        )
+        env = SiteEnvironment(loader=loader)
+        graph = meta.find_template_graph(env, "site-a/entry.html")
+
+        assert graph.edges[0].target == "site-a/menu.html"
+        assert graph.runtime_names["site-a/entry.html"] == "entry.html"
+        assert graph.runtime_names["site-a/menu.html"] == "menu.html"
+        assert env.get_template("site-a/entry.html").render() == "A menu"
+
+    def test_template_graph_reports_cycles_without_rendering(self):
+        env = Environment(
+            loader=DictLoader(
+                {
+                    "one.html": '{% extends "two.html" %}',
+                    "two.html": '{% extends "one.html" %}',
+                }
+            )
+        )
+        graph = meta.get_template_graph(env, "one.html")
+
+        assert graph.nodes == {"one.html", "two.html"}
+        assert graph.cycles == [["one.html", "two.html"]]
+        assert all(edge.is_cycle for edge in graph.edges)
+        assert {edge.reference_type for edge in graph.edges} == {"Extends"}
+        with pytest.raises(RecursionError):
+            env.get_template("one.html").render()
+
+    def test_template_graph_defers_dynamic_names_and_does_not_call_filters(self):
+        def boom(value):
+            raise AssertionError("filters must not execute during graph analysis")
+
+        env = Environment(
+            loader=DictLoader(
+                {
+                    "entry.html": (
+                        '{% extends dynamic_layout %}'
+                        '{% include ["static.html", dynamic_partial] %}'
+                        '{% import "macros.html" | boom as macros %}'
+                    ),
+                    "static.html": "static",
+                    "macros.html": "",
+                }
+            )
+        )
+        env.filters["boom"] = boom
+        graph = meta.find_template_graph(env, "entry.html")
+
+        assert len(graph.edges) == 3
+        assert all(edge in graph.deferred for edge in graph.edges)
+        assert len(graph.deferred) == 3
+        assert [(edge.reference_type, edge.static) for edge in graph.deferred] == [
+            ("Extends", False),
+            ("Include", False),
+            ("Import", False),
+        ]
+        include = next(
+            edge for edge in graph.deferred if edge.reference_type == "Include"
+        )
+        assert include.target == "static.html"
+        assert include.candidates == ("static.html",)
+        assert graph.nodes == {"entry.html"}
+
+    def test_template_graph_defers_static_list_for_import_and_extends(self):
+        env = Environment(
+            loader=DictLoader(
+                {
+                    "entry.html": '{% import ["macros.html"] as macros %}',
+                    "macros.html": "",
+                }
+            )
+        )
+        graph = meta.find_template_graph(env, "entry.html")
+
+        assert graph.nodes == {"entry.html"}
+        assert len(graph.edges) == 1
+        assert graph.edges == graph.deferred
+        assert graph.edges[0].static is True
+        assert graph.edges[0].resolved is False
+
+    def test_template_graph_records_unresolved_static_references(self):
+        env = Environment(
+            loader=DictLoader(
+                {
+                    "entry.html": (
+                        '{% include "missing.html" ignore missing %}'
+                        '{% extends "layout.html" %}'
+                    )
+                }
+            )
+        )
+        graph = meta.find_template_graph(env, "entry.html")
+
+        assert graph.nodes == {"entry.html"}
+        assert len(graph.edges) == 2
+        assert all(not edge.resolved for edge in graph.edges)
+        assert list(graph.unresolved) == ["missing.html", "layout.html"]
+        include, extends = graph.edges
+        assert include.ignore_missing is True
+        assert extends.ignore_missing is False
+
+    def test_template_graph_keeps_ignore_missing_on_deferred_include(self):
+        env = Environment(
+            loader=DictLoader({"entry.html": "{% include dynamic ignore missing %}"})
+        )
+        graph = meta.find_template_graph(env, "entry.html")
+
+        assert graph.edges == graph.deferred
+        assert graph.edges[0].ignore_missing is True
+        assert graph.edges[0].static is False
+
     def test_find_undeclared_variables(self, env):
         ast = env.parse("{% set foo = 42 %}{{ bar + foo }}")
         x = meta.find_undeclared_variables(ast)

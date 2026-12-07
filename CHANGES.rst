@@ -13,6 +13,9 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   Add the meta API ``find_template_graph`` for source-only template include,
+    extends and import dependency graphs, including deferred dynamic references
+    and loader-resolved template names.
 
 
 Version 3.1.6

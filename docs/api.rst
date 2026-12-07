@@ -917,3 +917,15 @@ returned by the :meth:`Environment.parse` method.
 .. autofunction:: jinja2.meta.find_undeclared_variables
 
 .. autofunction:: jinja2.meta.find_referenced_templates
+
+.. autofunction:: jinja2.meta.find_template_graph
+
+.. autofunction:: jinja2.meta.get_template_graph
+
+.. automethod:: jinja2.Environment.get_template_graph
+
+.. autoclass:: jinja2.meta.TemplateGraph
+   :members:
+
+.. autoclass:: jinja2.meta.TemplateReference
+   :members:

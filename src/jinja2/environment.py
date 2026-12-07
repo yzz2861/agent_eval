@@ -61,6 +61,7 @@ if t.TYPE_CHECKING:
     from .bccache import BytecodeCache
     from .ext import Extension
     from .loaders import BaseLoader
+    from .meta import TemplateGraph
 
 _env_bound = t.TypeVar("_env_bound", bound="Environment")
 
@@ -951,6 +952,20 @@ class Environment:
         joining here.
         """
         return template
+
+    @internalcode
+    def get_template_graph(self, name: str) -> "TemplateGraph":
+        """Build a source-only reference graph for a template entry.
+
+        Static ``include``, ``extends``, ``import`` and ``from import``
+        references are resolved using this environment's loader. Dynamic
+        references are recorded as deferred until rendering.
+
+        .. versionadded:: 3.2
+        """
+        from .meta import find_template_graph
+
+        return find_template_graph(self, name)
 
     @internalcode
     def _load_template(
