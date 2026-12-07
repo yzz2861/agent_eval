@@ -108,6 +108,21 @@ class _AppCtxGlobals:
     def __iter__(self) -> t.Iterator[str]:
         return iter(self.__dict__)
 
+    def register_template_result(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        """Register a template result for the current request.
+
+        This is a convenience method for :func:`flask.register_template_result`.
+        """
+        from .template_results import register_template_result
+
+        return register_template_result(*args, **kwargs)
+
+    def get_template_results(self) -> list[t.Any]:
+        """Return the template result receipts for the current request."""
+        from .template_results import get_template_result_receipts
+
+        return get_template_result_receipts()
+
     def __repr__(self) -> str:
         ctx = _cv_app.get(None)
         if ctx is not None:
@@ -351,6 +366,26 @@ class AppContext:
     def has_request(self) -> bool:
         """True if this context was created with request data."""
         return self._request is not None
+
+    @property
+    def template_results(self) -> list[t.Any]:
+        """The template result receipts for this request context."""
+        from .template_results import get_template_result_receipts
+
+        return get_template_result_receipts()
+
+    @property
+    def template_result_registry(self) -> t.Any:
+        """The template result registry for this request context."""
+        from .template_results import get_template_result_registry
+
+        return get_template_result_registry()
+
+    def register_template_result(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        """Register a template result for this request context."""
+        from .template_results import register_template_result
+
+        return register_template_result(*args, **kwargs)
 
     def copy(self) -> te.Self:
         """Create a new context with the same data objects as this context. See

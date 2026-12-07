@@ -31,6 +31,24 @@ from .signals import request_finished as request_finished
 from .signals import request_started as request_started
 from .signals import request_tearing_down as request_tearing_down
 from .signals import template_rendered as template_rendered
+from .template_results import current_template_results as current_template_results
+from .template_results import (
+    get_template_result_receipts as get_template_result_receipts,
+)
+from .template_results import (
+    get_template_result_registry as get_template_result_registry,
+)
+from .template_results import get_template_results as get_template_results
+from .template_results import record_template_result as record_template_result
+from .template_results import register_rendered_template as register_rendered_template
+from .template_results import register_template_output as register_template_output
+from .template_results import register_template_reference as register_template_reference
+from .template_results import register_template_render as register_template_render
+from .template_results import register_template_result as register_template_result
+from .template_results import TemplateRenderReceipt as TemplateRenderReceipt
+from .template_results import TemplateResult as TemplateResult
+from .template_results import TemplateResultReceipt as TemplateResultReceipt
+from .template_results import TemplateResultRegistry as TemplateResultRegistry
 from .templating import render_template as render_template
 from .templating import render_template_string as render_template_string
 from .templating import stream_template as stream_template

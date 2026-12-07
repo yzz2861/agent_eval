@@ -898,6 +898,10 @@ class Flask(App):
 
         .. versionadded:: 0.7
         """
+        from .template_results import _discard_template_results
+
+        _discard_template_results(ctx)
+
         if isinstance(e, BadRequestKeyError) and (
             self.debug or self.config["TRAP_BAD_REQUEST_ERRORS"]
         ):
@@ -945,6 +949,10 @@ class Flask(App):
 
         .. versionadded:: 0.3
         """
+        from .template_results import _discard_template_results
+
+        _discard_template_results(ctx)
+
         exc_info = sys.exc_info()
         got_request_exception.send(self, _async_wrapper=self.ensure_sync, exception=e)
         propagate = self.config["PROPAGATE_EXCEPTIONS"]
@@ -1465,6 +1473,10 @@ class Flask(App):
 
         if not self.session_interface.is_null_session(ctx._get_session()):
             self.session_interface.save_session(self, ctx._get_session(), response)
+
+        from .template_results import _finalize_template_results
+
+        response = _finalize_template_results(ctx, response)
 
         return response
 

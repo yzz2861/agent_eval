@@ -52,6 +52,27 @@ class Request(RequestBase):
     #: something similar.
     routing_exception: HTTPException | None = None
 
+    def register_template_result(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        """Register a template result for the current request.
+
+        This is a convenience method for :func:`flask.register_template_result`.
+        """
+        from .template_results import register_template_result
+
+        return register_template_result(*args, **kwargs)
+
+    @property
+    def template_results(self) -> list[t.Any]:
+        """The template result receipts registered for this request."""
+        receipts = getattr(self, "_template_result_receipts", None)
+
+        if receipts is not None:
+            return receipts  # type: ignore[no-any-return]
+
+        from .template_results import get_template_result_receipts
+
+        return get_template_result_receipts()
+
     _max_content_length: int | None = None
     _max_form_memory_size: int | None = None
     _max_form_parts: int | None = None
@@ -240,6 +261,23 @@ class Response(ResponseBase):
     default_mimetype: str | None = "text/html"
 
     json_module = json
+
+    def register_template_result(self, *args: t.Any, **kwargs: t.Any) -> t.Any:
+        """Register a template result that should enter this response.
+
+        This is a convenience method for :func:`flask.register_template_result`.
+        The returned receipt is decided when the final response is produced.
+        """
+        from .template_results import register_template_result
+
+        return register_template_result(*args, **kwargs)
+
+    @property
+    def template_results(self) -> list[t.Any]:
+        """The template result receipts registered for this request."""
+        from .template_results import get_template_result_receipts
+
+        return get_template_result_receipts()
 
     @property
     def max_cookie_size(self) -> int:  # type: ignore

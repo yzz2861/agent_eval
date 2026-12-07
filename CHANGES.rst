@@ -30,6 +30,11 @@ Unreleased
     of only lower case file extensions. :pr:`6012`
 -   Fix parsing IPv6 with port in ``run`` and the test client. :pr:`6096`
 -   Add ``app.query`` route decorator for the HTTP QUERY method.
+-   Add a request scoped template result registry. Applications can explicitly
+    register a rendered fragment's identifier, owning blueprint, and rendered
+    part. The returned receipt is decided against the final response, so a
+    fragment from a failed render or replaced error response is not reported
+    as outbound. :func:`flask.register_template_result`
 
 
 Version 3.1.3

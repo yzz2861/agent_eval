@@ -12,6 +12,14 @@ from .globals import app_ctx
 from .helpers import stream_with_context
 from .signals import before_render_template
 from .signals import template_rendered
+from .template_results import _capture_current_render
+from .template_results import _current_template_result
+from .template_results import _sent_prefix
+from .template_results import (
+    get_template_result_receipts as get_template_result_receipts,
+)
+from .template_results import register_template_result as register_template_result
+from .template_results import TemplateResultReceipt as TemplateResultReceipt
 
 if t.TYPE_CHECKING:  # pragma: no cover
     from .sansio.app import App
@@ -127,6 +135,7 @@ def _render(ctx: AppContext, template: Template, context: dict[str, t.Any]) -> s
         app, _async_wrapper=app.ensure_sync, template=template, context=context
     )
     rv = template.render(context)
+    _capture_current_render(rv, template)
     template_rendered.send(
         app, _async_wrapper=app.ensure_sync, template=template, context=context
     )
@@ -169,11 +178,34 @@ def _stream(
         app, _async_wrapper=app.ensure_sync, template=template, context=context
     )
 
+    receipt = _current_template_result()
+
     def generate() -> t.Iterator[str]:
-        yield from template.generate(context)
-        template_rendered.send(
-            app, _async_wrapper=app.ensure_sync, template=template, context=context
-        )
+        if receipt is None:
+            yield from template.generate(context)
+            template_rendered.send(
+                app, _async_wrapper=app.ensure_sync, template=template, context=context
+            )
+            return
+
+        chunks: list[str] = []
+
+        try:
+            for chunk in template.generate(context):
+                chunks.append(chunk)
+                yield chunk
+        except BaseException as e:
+            body = "".join(chunks)
+            partial = (
+                _sent_prefix(body.encode(), receipt.part) if receipt.part else body
+            )
+            receipt.mark_failed(e, partial or None)
+            raise
+        else:
+            _capture_current_render("".join(chunks), template, receipt)
+            template_rendered.send(
+                app, _async_wrapper=app.ensure_sync, template=template, context=context
+            )
 
     return stream_with_context(generate())
 

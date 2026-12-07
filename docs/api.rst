@@ -275,6 +275,16 @@ Template Rendering
 
 .. autofunction:: get_template_attribute
 
+.. autofunction:: register_template_result
+
+.. autofunction:: get_template_result_receipts
+
+.. autoclass:: TemplateResultReceipt
+    :members:
+
+.. autoclass:: TemplateResultRegistry
+    :members:
+
 Configuration
 -------------
 
