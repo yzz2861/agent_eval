@@ -753,6 +753,16 @@ def skip_sync(fo, sync_marker):
         raise ValueError("expected sync marker not found")
 
 
+def _can_seek(fo):
+    seekable = getattr(fo, "seekable", None)
+    if callable(seekable):
+        try:
+            return bool(seekable())
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def null_read_block(decoder):
     """Read block in "null" codec."""
     return BytesIO(decoder.read_bytes())
@@ -868,7 +878,29 @@ def _iter_avro_records(
         except EOFError:
             return
 
+        if codec == "null" and _can_seek(decoder.fo):
+            fo = decoder.fo
+            block_length = decoder.read_long()
+            payload_start = fo.tell()
+
+            fo.seek(block_length, 1)
+            skip_sync(fo, sync_marker)
+            sync_end = fo.tell()
+
+            fo.seek(payload_start)
+            for i in range(block_count):
+                yield read_data(
+                    decoder,
+                    writer_schema,
+                    named_schemas,
+                    reader_schema,
+                    options,
+                )
+            fo.seek(sync_end)
+            continue
+
         block_fo = read_block(decoder)
+        skip_sync(decoder.fo, sync_marker)
 
         for i in range(block_count):
             yield read_data(
@@ -878,8 +910,6 @@ def _iter_avro_records(
                 reader_schema,
                 options,
             )
-
-        skip_sync(decoder.fo, sync_marker)
 
 
 def _iter_avro_blocks(
@@ -971,6 +1001,7 @@ class Block:
         self.options = options
 
     def __iter__(self):
+        self.bytes_.seek(0)
         for i in range(self.num_records):
             yield read_data(
                 BinaryDecoder(self.bytes_),
