@@ -136,6 +136,24 @@ Have a look at the blocks documentation to see what they do; also, the
 ``examples`` directory contains some example scripts using the library.
 
 
+Streaming metadata scans
+========================
+
+Packet bodies are not loaded while scanning metadata.  This is useful when
+only record lengths and timestamps are needed::
+
+    with open('/tmp/mycapture.pcap', 'rb') as fp:
+        for block in FileScanner(fp, metadata_only=True):
+            print(block.record_length, getattr(block, 'timestamp', None))
+
+The complete record boundary (including the trailing length field) is still
+checked before each block is returned.  ``block.record_confirmed`` reports
+that check, while ``block.fields_read`` reports whether the fields themselves
+were decoded.  If a packet body is needed later, accessing ``block.packet_data``
+reads it from the same input; large bodies are not kept in memory by the scan.
+Underlying reads are split into chunks of at most 32 KiB.
+
+
 Hacking
 =======
 

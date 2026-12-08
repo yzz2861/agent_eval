@@ -9,7 +9,6 @@ They can optionally expose some other properties, used eg. to provide
 better access to decoded information, ...
 """
 
-
 import io
 import itertools
 
@@ -17,6 +16,7 @@ from pcapng import strictness as strictness
 from pcapng.constants import link_types
 from pcapng.structs import (
     IntField,
+    LazyBytes,
     ListField,
     NameResolutionRecordField,
     Option,
@@ -24,6 +24,7 @@ from pcapng.structs import (
     OptionsField,
     PacketBytes,
     RawBytes,
+    read_bytes_padded,
     struct_decode,
     write_bytes_padded,
     write_int,
@@ -42,13 +43,33 @@ class Block(object):
         # These are in addition to the above two properties
         "magic_number",
         "_decoded",
+        "_from_raw",
+        "_fields_read",
+        "_boundary_confirmed",
+        "_record_start",
+        "_record_length",
+        "_payload_length",
+        "_record_end",
     ]
 
     def __init__(self, **kwargs):
+        self._from_raw = False
+        self._fields_read = False
+        self._boundary_confirmed = False
+        self._record_start = None
+        self._record_length = None
+        self._payload_length = None
+        self._record_end = None
+
         if "raw" in kwargs:
-            self._decoded = struct_decode(
-                self.schema, io.BytesIO(kwargs["raw"]), kwargs["endianness"]
-            )
+            raw = kwargs["raw"]
+            if hasattr(raw, "read") and not isinstance(raw, (bytes, bytearray)):
+                stream = raw
+            else:
+                stream = io.BytesIO(raw)
+            self._decoded = struct_decode(self.schema, stream, kwargs["endianness"])
+            self._from_raw = True
+            self._fields_read = True
         else:
             self._decoded = {}
             for key, packed_type, default in self.schema:
@@ -66,6 +87,49 @@ class Block(object):
                         self._decoded[key] = kwargs[key]
                     except KeyError:
                         self._decoded[key] = default
+
+    @property
+    def record_length(self):
+        """Total size of the on-disk record, including header and trailer."""
+        return self._record_length
+
+    @property
+    def block_length(self):
+        return self._record_length
+
+    @property
+    def total_length(self):
+        return self._record_length
+
+    @property
+    def payload_length(self):
+        return self._payload_length
+
+    @property
+    def fields_read(self):
+        """True once the fields themselves have been decoded."""
+        return self._fields_read
+
+    @property
+    def record_confirmed(self):
+        """True once the trailing record length has also been validated."""
+        return self._boundary_confirmed
+
+    @property
+    def boundary_confirmed(self):
+        return self._boundary_confirmed
+
+    @property
+    def complete(self):
+        return self._boundary_confirmed
+
+    @property
+    def data_fragment(self):
+        """Return a deferred raw-data fragment, if this block has one."""
+        for value in self._decoded.values():
+            if isinstance(value, LazyBytes):
+                return value
+        return None
 
     def __eq__(self, other):
         if self.__class__ != other.__class__:
@@ -393,6 +457,11 @@ class BasePacketBlock(SectionMemberBlock, BlockWithInterfaceMixin):
 
     @property
     def captured_len(self):
+        if self._from_raw:
+            try:
+                return self._decoded["captured_len"]
+            except KeyError:
+                pass
         return len(self.packet_data)
 
     # Helper function. If the user hasn't explicitly set an original packet
@@ -465,12 +534,30 @@ class SimplePacket(BasePacketBlock):
         if "raw" in kwargs:
             # Since we can't be sure of the packet length without the snap length,
             # we have to do a bit of work here
-            stream = io.BytesIO(kwargs["raw"])
+            raw = kwargs["raw"]
+            if hasattr(raw, "read") and not isinstance(raw, (bytes, bytearray)):
+                stream = raw
+            else:
+                stream = io.BytesIO(raw)
             self._decoded = struct_decode(self.schema[:1], stream, kwargs["endianness"])
             # Now we can get our ``captured_len`` property which is required
             # to really know how much data we can load
-            rb = RawBytes(self.captured_len)
-            self._decoded["packet_data"] = rb.load(stream)
+            length = self.captured_len
+            if hasattr(stream, "read_lazy"):
+                data = stream.read_lazy(length)
+                padding = (4 - (length % 4)) % 4
+                if padding:
+                    stream.skip_padding(padding)
+            else:
+                data = read_bytes_padded(stream, length)
+            self._decoded["packet_data"] = data
+            self._from_raw = True
+            self._fields_read = True
+            self._boundary_confirmed = False
+            self._record_start = None
+            self._record_length = None
+            self._payload_length = None
+            self._record_end = None
         else:
             super(SimplePacket, self).__init__(section, **kwargs)
 
@@ -672,6 +759,14 @@ class UnknownBlock(Block):
     def __init__(self, block_type, data):
         self.block_type = block_type
         self.data = data
+        self._decoded = {"data": data}
+        self._from_raw = True
+        self._fields_read = True
+        self._boundary_confirmed = False
+        self._record_start = None
+        self._record_length = None
+        self._payload_length = None
+        self._record_end = None
 
     def __repr__(self):
         return "UnknownBlock(0x{0:08X}, {1!r})".format(self.block_type, self.data)

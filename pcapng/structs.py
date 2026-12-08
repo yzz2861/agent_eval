@@ -33,6 +33,10 @@ SECTION_HEADER_MAGIC = 0x0A0D0D0A
 BYTE_ORDER_MAGIC = 0x1A2B3C4D
 BYTE_ORDER_MAGIC_INVERSE = 0x4D3C2B1A
 
+# Keep individual reads bounded while records are being inspected.  A larger
+# read is split into pieces of at most this many bytes.
+MAX_READ_SIZE = 32 * 1024
+
 # Anything greater and we cannot safely read
 # todo: add support for this!
 CURRENT_SUPPORTED_VERSION = (1, 0)
@@ -166,7 +170,12 @@ def read_section_header(stream):
     # ..and we then just want to read the appropriate amount of raw data.
     # Exclude: magic, len, bom, len (16 bytes)
     payload_size = blk_len - (4 + 4 + 4 + 4)
-    block_data = read_bytes_padded(stream, payload_size)
+    if payload_size < 0:
+        raise CorruptedFile("Invalid block length: {0}".format(blk_len))
+    block_data = read_bytes_chunked(stream, payload_size)
+    padding = (4 - (payload_size % 4)) % 4
+    if padding:
+        read_bytes_chunked(stream, padding)
 
     # Double-check lenght at block end
     blk_len2 = read_int(stream, 32, False, endianness)
@@ -178,6 +187,8 @@ def read_section_header(stream):
     return {
         "endianness": endianness,
         "data": block_data,
+        "block_length": blk_len,
+        "payload_length": payload_size,
     }
 
 
@@ -231,6 +242,133 @@ def read_bytes(stream, size):
     return data
 
 
+def read_bytes_chunked(stream, size, max_chunk_size=MAX_READ_SIZE):
+    """Read exactly ``size`` bytes, never asking the stream for more than
+    ``max_chunk_size`` bytes at a time.
+
+    The returned value is still a single bytes object (so callers interested
+    in a field get the same result as :func:`read_bytes`), but record bodies
+    should normally be represented by :class:`LazyBytes` instead.
+    """
+    if size == 0:
+        return b""
+
+    max_chunk_size = max(1, min(int(max_chunk_size), MAX_READ_SIZE))
+    chunks = []
+    total = 0
+    while total < size:
+        request = min(max_chunk_size, size - total)
+        data = stream.read(request)
+        if not data:
+            if total == 0:
+                raise StreamEmpty("Zero bytes read from stream")
+            raise TruncatedFile(
+                "Trying to read {0} bytes, only got {1}".format(size, total)
+            )
+        chunks.append(data)
+        total += len(data)
+        if len(data) != request:
+            # A regular file can return short reads; continue until EOF.
+            continue
+    return b"".join(chunks)
+
+
+def _stream_can_seek(stream):
+    """Best-effort detection of a rewindable binary stream."""
+    try:
+        if hasattr(stream, "seekable") and not stream.seekable():
+            return False
+        pos = stream.tell()
+        stream.seek(pos)
+        return True
+    except (AttributeError, IOError, OSError, TypeError, ValueError):
+        return False
+
+
+class LazyBytes(object):
+    """A byte sequence which is read from its source on first use.
+
+    Metadata-only scans are able to skip large packet bodies without keeping
+    them in memory.  If the body is requested later, this object reads the
+    original range from the same input stream (in bounded chunks) and caches
+    the result.  Its length is known without touching the payload.
+    """
+
+    __slots__ = ["_stream", "_offset", "_length", "_max_read_size", "_cache"]
+
+    def __init__(self, stream, offset, length, max_read_size=MAX_READ_SIZE):
+        self._stream = stream
+        self._offset = offset
+        self._length = length
+        self._max_read_size = max_read_size
+        self._cache = None
+
+    def _load(self):
+        if self._cache is not None:
+            return self._cache
+
+        stream = self._stream
+        position = None
+        try:
+            position = stream.tell()
+            stream.seek(self._offset)
+        except (AttributeError, IOError, OSError, TypeError, ValueError):
+            position = None
+
+        try:
+            data = read_bytes_chunked(stream, self._length, self._max_read_size)
+        finally:
+            if position is not None:
+                try:
+                    stream.seek(position)
+                except (IOError, OSError, TypeError, ValueError):
+                    pass
+
+        self._cache = data
+        return data
+
+    def __len__(self):
+        return self._length
+
+    def __bytes__(self):
+        return self._load()
+
+    def __eq__(self, other):
+        if isinstance(other, LazyBytes):
+            if len(self) != len(other):
+                return False
+            return self._load() == other._load()
+        if isinstance(other, (bytes, bytearray, memoryview)):
+            return self._load() == bytes(other)
+        return NotImplemented
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __hash__(self):
+        return hash(self._load())
+
+    def __getitem__(self, item):
+        return self._load()[item]
+
+    def __iter__(self):
+        return iter(self._load())
+
+    def __contains__(self, item):
+        return item in self._load()
+
+    def __getattr__(self, name):
+        # Make the common bytes helpers (decode, hex, split, ...) work when
+        # the caller actually wants the payload.
+        return getattr(self._load(), name)
+
+    def __repr__(self):
+        return "<LazyBytes length={0}>".format(self._length)
+
+
 def write_bytes(stream, data):
     """
     Write the given amount of raw bytes to a stream.
@@ -238,6 +376,8 @@ def write_bytes(stream, data):
     :param stream: the stream into which to write data
     :param data: the data to write
     """
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        data = bytes(data)
     stream.write(data)
 
 
@@ -258,10 +398,10 @@ def read_bytes_padded(stream, size, pad_block_size=4):
     if stream.tell() % pad_block_size != 0:
         raise RuntimeError("Stream is misaligned!")
 
-    data = read_bytes(stream, size)
+    data = read_bytes_chunked(stream, size)
     padding = (pad_block_size - (size % pad_block_size)) % pad_block_size
     if padding > 0:
-        read_bytes(stream, padding)
+        read_bytes_chunked(stream, padding)
     return data
 
 
@@ -415,6 +555,12 @@ class PacketBytes(StructField):
                     self.dependency
                 )
             )
+        if hasattr(stream, "read_lazy"):
+            data = stream.read_lazy(length)
+            padding = (4 - (length % 4)) % 4
+            if padding:
+                stream.skip_padding(padding)
+            return data
         return read_bytes_padded(stream, length)
 
     def encode(self, packet, stream, endianness=None):
@@ -1029,7 +1175,19 @@ def struct_decode(schema, stream, endianness="="):
 
     decoded = {}
     for name, field, default in schema:
-        decoded[name] = field.load(stream, endianness=endianness, seen=decoded)
+        try:
+            decoded[name] = field.load(stream, endianness=endianness, seen=decoded)
+        except PcapngLoadError as error:
+            # Keep whatever fields were decoded before hitting a truncated or
+            # corrupted part of the record.  The scanner annotates these
+            # further with record-completion state.
+            error.fields = decoded
+            error.metadata = decoded
+            error.fields_read = bool(decoded)
+            error.record_confirmed = False
+            error.boundary_confirmed = False
+            error.complete = False
+            raise
     return decoded
 
 

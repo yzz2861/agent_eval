@@ -68,3 +68,37 @@ class BadMagic(PcapngLoadError):
     """
 
     pass
+
+
+def annotate_parse_error(error, block=None, fields=None):
+    """Attach partial parse information to an exception.
+
+    Callers that stop scanning because of a truncated or corrupted record can
+    still inspect the fields which were decoded before the problem was found:
+    ``fields_read`` is true, while ``record_confirmed`` remains false because
+    the trailing record length could not be validated.
+    """
+    if fields is None and block is not None:
+        fields = getattr(block, "_decoded", None)
+
+    if fields is not None:
+        error.fields = fields
+        error.metadata = fields
+    elif not hasattr(error, "fields"):
+        error.fields = None
+        error.metadata = None
+
+    error.block = block
+    error.partial_block = block
+    error.fields_read = bool(fields) or bool(
+        getattr(block, "fields_read", False) if block is not None else False
+    )
+    error.record_confirmed = bool(
+        getattr(block, "record_confirmed", False) if block is not None else False
+    )
+    error.boundary_confirmed = error.record_confirmed
+    error.complete = error.record_confirmed
+    if block is not None:
+        error.record_length = getattr(block, "record_length", None)
+        error.block_type = getattr(block, "block_type", None)
+    return error
