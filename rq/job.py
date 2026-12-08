@@ -236,6 +236,7 @@ class Job:
         self.allow_dependency_failures: bool | None = None
         self.enqueue_at_front: bool | None = None
         self.group_id: str | None = None
+        self.batch_id: str | None = None
         self.enqueue_at_front_on_retry: bool = False
         self.repeats_left: int | None = None
         self.repeat_intervals: list[int] | None = None
@@ -997,6 +998,7 @@ class Job:
 
         self.last_heartbeat = str_to_date(v) if (v := obj.get('last_heartbeat')) else None
         self.group_id = as_text(obj['group_id']) if obj.get('group_id') else None
+        self.batch_id = as_text(obj['batch_id']) if obj.get('batch_id') else None
         result = obj.get('result')
         if result:
             try:
@@ -1111,6 +1113,7 @@ class Job:
             'last_heartbeat': utcformat(self.last_heartbeat) if self.last_heartbeat else '',
             'worker_name': self.worker_name or '',
             'group_id': self.group_id or '',
+            'batch_id': self.batch_id or '',
         }
 
         if self.number_of_retries is not None:

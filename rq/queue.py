@@ -4,6 +4,7 @@ import logging
 import sys
 import uuid
 import warnings
+import json
 from collections import defaultdict, namedtuple
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
@@ -26,19 +27,20 @@ if TYPE_CHECKING:
     from .job import Retry
 
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
+from .batch import Batch, BatchStatus
 from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
 from .dependency import Dependency
-from .exceptions import DequeueTimeout, NoSuchJobError
+from .exceptions import DequeueTimeout, NoSuchBatchError, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
 from .job_lifecycle import format_exc_info, record_job_failure
 from .logutils import blue, green
 from .rate_limit import RateLimit, RateLimitRegistry
 from .repeat import Repeat
-from .scripts import save_unique_job, schedule_unique_job
+from .scripts import promote_batch_jobs, save_unique_job, schedule_unique_job
 from .serializers import Serializer, resolve_serializer
 from .types import FunctionReferenceType, JobDependencyType
-from .utils import as_text, backend_class, compact, get_version, import_attribute, now, parse_timeout
+from .utils import as_text, backend_class, compact, get_version, import_attribute, now, parse_timeout, utcformat
 from .webhook import Webhook
 
 logger = logging.getLogger('rq.queue')
@@ -76,6 +78,43 @@ class EnqueueData(
     __slots__ = ()
 
 
+class EnqueueResult(list):
+    """The list of jobs returned by ``enqueue_many`` plus its batch receipt.
+
+    It behaves exactly like the list that ``enqueue_many`` has always returned,
+    so existing callers keep working, while exposing the receipt needed to
+    verify or recover an interrupted submission.
+    """
+
+    def __init__(self, jobs=(), batch: Batch | None = None):
+        super().__init__(jobs)
+        self.batch = batch
+
+    @property
+    def batch_id(self) -> str | None:
+        return self.batch.id if self.batch else None
+
+    @property
+    def status(self) -> BatchStatus | None:
+        return self.batch.status if self.batch else None
+
+    @property
+    def complete(self) -> bool:
+        return self.batch.complete if self.batch else False
+
+    @property
+    def committed(self) -> bool:
+        return self.batch.committed if self.batch else False
+
+    @property
+    def resolved(self) -> bool:
+        return self.batch.resolved if self.batch else False
+
+    @property
+    def job_ids(self) -> list[str]:
+        return [job.id for job in self]
+
+
 class EnqueueArgs(NamedTuple):
     """Helper type to use when calling Queue.parse_args"""
 
@@ -109,6 +148,13 @@ class Queue:
     DEFAULT_TIMEOUT: int = 180  # Default timeout seconds.
     redis_queue_namespace_prefix: str = RQ_KEY_PREFIX + ':queue:'
     redis_queues_keys: str = RQ_KEY_PREFIX + ':queues'
+    redis_batch_namespace_prefix: str = RQ_KEY_PREFIX + ':batch:'
+    redis_batches_key: str = RQ_KEY_PREFIX + ':batches'
+
+    @classmethod
+    def batch_key(cls, batch_id: str) -> str:
+        """Return the Redis key holding a batch receipt."""
+        return f'{cls.redis_batch_namespace_prefix}{batch_id}'
 
     @classmethod
     def all(
@@ -872,22 +918,36 @@ class Queue:
         )
 
     def enqueue_many(
-        self, job_datas: Iterable[EnqueueData], pipeline: Pipeline | None = None, group_id: str | None = None
-    ) -> list[Job]:
+        self,
+        job_datas: Iterable[EnqueueData],
+        pipeline: Pipeline | None = None,
+        group_id: str | None = None,
+        batch_id: str | None = None,
+        batch: str | None = None,
+    ) -> EnqueueResult:
         """Creates multiple jobs (created via `Queue.prepare_data` calls)
         to represent the delayed function calls and enqueues them.
+
+        All job hashes, dependency links and the batch receipt are written in a
+        single transaction.  When a batch contains dependent jobs, a second
+        atomic step resolves which deferred members are eligible to run.  A
+        crash between those steps therefore leaves a complete, verifiable batch
+        that can be resumed without duplicating or reordering queued jobs.
 
         Args:
             job_datas (Iterable[EnqueueData]): An iterable of job data
             pipeline (Optional[Pipeline], optional): The Redis Pipeline. Defaults to None.
+            group_id (Optional[str], optional): A group id to attach to the jobs.
+            batch_id (Optional[str], optional): A stable id for the batch.  Reusing an id makes
+                the submission idempotent and returns the already committed jobs.
+            batch (Optional[str], optional): Alias for ``batch_id``.
 
         Returns:
-            List[Job]: A list of enqueued jobs
+            EnqueueResult: A list of enqueued jobs, carrying the batch receipt.
         """
 
-        jobs_without_dependencies = []
-        jobs_with_unmet_dependencies = []
-        jobs_with_met_dependencies = []
+        if batch_id is None:
+            batch_id = batch
 
         def get_job_kwargs(job_data, initial_status):
             return {
@@ -927,55 +987,315 @@ class Queue:
             else:
                 job_datas_without_dependencies.append(job_data)
 
+        if batch_id is not None and self.connection.exists(self.batch_key(batch_id)):
+            return self._resume_batch(batch_id)
+
+        track_batch = batch_id is not None or bool(job_datas_with_dependencies)
+        if track_batch and batch_id is None:
+            batch_id = uuid.uuid4().hex
+
+        created_at = utcformat(now())
+
         pipe = pipeline if pipeline is not None else self.connection.pipeline()
+        if pipeline is not None and getattr(pipe, 'watching', False) and not pipe.explicit_transaction:
+            pipe.multi()
 
         # Add Queue key set
         pipe.sadd(self.redis_queues_keys, self.key)
 
-        # Enqueue jobs without dependencies
-        if job_datas_without_dependencies:
-            jobs_without_dependencies = [
-                self._enqueue_job(
-                    self.create_job(**get_job_kwargs(job_data, JobStatus.QUEUED)),
-                    pipeline=pipe,
-                    at_front=job_data.at_front,
-                )
-                for job_data in job_datas_without_dependencies
-            ]
-            if pipeline is None:
-                pipe.execute()
+        jobs_without_dependencies = [
+            self.create_job(**get_job_kwargs(job_data, JobStatus.QUEUED))
+            for job_data in job_datas_without_dependencies
+        ]
+        jobs_with_dependencies = [
+            self.create_job(**get_job_kwargs(job_data, JobStatus.DEFERRED))
+            for job_data in job_datas_with_dependencies
+        ]
 
-        if job_datas_with_dependencies:
-            # Save all jobs with dependencies as deferred
-            jobs_with_dependencies = [
-                self.create_job(**get_job_kwargs(job_data, JobStatus.DEFERRED))
-                for job_data in job_datas_with_dependencies
-            ]
-            for job in jobs_with_dependencies:
-                job.save(pipeline=pipe)
-            if pipeline is None:
-                pipe.execute()
+        for job in jobs_without_dependencies + jobs_with_dependencies:
+            if track_batch:
+                job.batch_id = batch_id
 
-            # Enqueue the jobs whose dependencies have been met
-            at_front_job_ids = {
-                job.id
-                for job, job_data in zip(jobs_with_dependencies, job_datas_with_dependencies)
-                if job_data.at_front
-            }
-            jobs_with_met_dependencies, jobs_with_unmet_dependencies = Dependency.get_jobs_with_met_dependencies(
-                jobs_with_dependencies, pipeline=pipe
-            )
-            jobs_with_met_dependencies = [
-                self._enqueue_job(job, pipeline=pipe, at_front=job.enqueue_at_front or job.id in at_front_job_ids)
-                for job in jobs_with_met_dependencies
-            ]
+        for job, job_data in zip(jobs_with_dependencies, job_datas_with_dependencies):
+            if job_data.at_front:
+                job.enqueue_at_front = True
+
+        ordinary_ids = [job.id for job in jobs_without_dependencies]
+        dependent_ids = [job.id for job in jobs_with_dependencies]
+
+        # ---- Durable receipt: ordinary jobs, dependent jobs and dependency links
+        # all land in the same MULTI/EXEC.  Nothing partial can be observed here.
+        for job, job_data in zip(jobs_without_dependencies, job_datas_without_dependencies):
+            self._enqueue_job(job, pipeline=pipe, at_front=job_data.at_front)
+
+        for job in jobs_with_dependencies:
+            job.save(pipeline=pipe)
+            job.register_dependency(pipeline=pipe)
             # As in setup_dependencies(), deferred jobs expire after their ttl
-            for job in jobs_with_unmet_dependencies:
-                job.cleanup(ttl=job.ttl, pipeline=pipe)
+            job.cleanup(ttl=job.ttl, pipeline=pipe)
+
+        committed_at = created_at
+        resolved_at = created_at if not jobs_with_dependencies else None
+        if track_batch:
+            self._write_batch_receipt(
+                pipeline=pipe,
+                batch_id=batch_id,
+                status=BatchStatus.RESOLVED if not jobs_with_dependencies else BatchStatus.COMMITTED,
+                job_ids=ordinary_ids + dependent_ids,
+                result_job_ids=ordinary_ids + dependent_ids,
+                created_at=created_at,
+                committed_at=committed_at,
+                resolved_at=resolved_at,
+                has_dependencies=bool(jobs_with_dependencies),
+            )
+
+        if not jobs_with_dependencies:
             if pipeline is None:
                 pipe.execute()
+            jobs_with_unmet_dependencies = []
+            jobs_with_met_dependencies = []
+        elif pipeline is None:
+            # The receipt is now durable.  Resolve deferred members separately so an
+            # interruption here is recoverable from the receipt alone.
+            pipe.execute()
+            resolution_time = utcformat(now())
+            promoted = promote_batch_jobs(
+                self.connection,
+                queue_key=self.key,
+                deferred_key=self.deferred_job_registry.key,
+                batch_key=self.batch_key(batch_id),
+                job_prefix=self.job_class.redis_job_namespace_prefix,
+                enqueued_at=resolution_time,
+                resolved_at=resolution_time,
+                job_ids=ordinary_ids + dependent_ids,
+                ordinary_job_ids=ordinary_ids,
+                dependent_job_ids=dependent_ids,
+            )
+            promoted_ids = {as_text(job_id) for job_id in promoted}
+            jobs_with_met_dependencies = [job for job in jobs_with_dependencies if job.id in promoted_ids]
+            jobs_with_unmet_dependencies = [job for job in jobs_with_dependencies if job.id not in promoted_ids]
+            resolved_at = resolution_time
+        else:
+            # Caller owns EXEC.  Classify for the return value with a batch-scoped
+            # read; the Lua step queued below recomputes it atomically at EXEC time.
+            met_by_id = self._batch_dependencies_met(jobs_with_dependencies)
+            jobs_with_met_dependencies = [job for job in jobs_with_dependencies if met_by_id.get(job.id)]
+            jobs_with_unmet_dependencies = [job for job in jobs_with_dependencies if not met_by_id.get(job.id)]
+            resolve_time = created_at
+            promote_batch_jobs(
+                pipe,
+                queue_key=self.key,
+                deferred_key=self.deferred_job_registry.key,
+                batch_key=self.batch_key(batch_id),
+                job_prefix=self.job_class.redis_job_namespace_prefix,
+                enqueued_at=resolve_time,
+                resolved_at=resolve_time,
+                job_ids=ordinary_ids + dependent_ids,
+                ordinary_job_ids=ordinary_ids,
+                dependent_job_ids=dependent_ids,
+            )
+            resolved_at = resolve_time
 
-        return jobs_without_dependencies + jobs_with_unmet_dependencies + jobs_with_met_dependencies
+        result_jobs = jobs_without_dependencies + jobs_with_unmet_dependencies + jobs_with_met_dependencies
+        receipt = None
+        if track_batch:
+            receipt = Batch(
+                batch_id=batch_id,
+                queue=self.name,
+                status=BatchStatus.RESOLVED,
+                job_ids=ordinary_ids + dependent_ids,
+                result_job_ids=[job.id for job in result_jobs],
+                created_at=created_at,
+                committed_at=committed_at,
+                resolved_at=resolved_at,
+                promoted_job_ids=[job.id for job in jobs_with_met_dependencies],
+                has_dependencies=bool(jobs_with_dependencies),
+            )
+        return EnqueueResult(result_jobs, batch=receipt)
+
+    def _write_batch_receipt(
+        self,
+        pipeline: Pipeline,
+        batch_id: str,
+        status: BatchStatus,
+        job_ids: list[str],
+        result_job_ids: list[str],
+        created_at: str,
+        committed_at: str,
+        resolved_at: str | None,
+        has_dependencies: bool,
+        promoted_job_ids: list[str] | None = None,
+    ) -> None:
+        """Write only batch-scoped metadata, inside the caller's transaction."""
+        pipeline.sadd(self.redis_batches_key, batch_id)
+        mapping = {
+            'id': batch_id,
+            'queue': self.name,
+            'status': status.value,
+            'job_ids': json.dumps(job_ids),
+            'result_job_ids': json.dumps(result_job_ids),
+            'created_at': created_at,
+            'committed_at': committed_at,
+            'has_dependencies': int(has_dependencies),
+        }
+        if resolved_at:
+            mapping['resolved_at'] = resolved_at
+        if promoted_job_ids:
+            mapping['promoted_job_ids'] = json.dumps(promoted_job_ids)
+        pipeline.hset(self.batch_key(batch_id), mapping=mapping)
+
+    def _batch_dependencies_met(self, jobs: Iterable[Job]) -> dict[str, bool]:
+        """Evaluate dependencies for one batch with one status read."""
+        jobs = list(jobs)
+        batch_ids = {job.id for job in jobs}
+        dependency_ids = {dependency_id for job in jobs for dependency_id in job._dependency_ids}
+        external_ids = dependency_ids - batch_ids
+        statuses: dict[str, str | None] = {}
+        if external_ids:
+            external_ids = list(external_ids)
+            with self.connection.pipeline() as status_pipe:
+                for dependency_id in external_ids:
+                    status_pipe.hget(self.job_class.key_for(dependency_id), 'status')
+                raw_statuses = status_pipe.execute()
+            statuses = {
+                dependency_id: as_text(raw) if raw else None
+                for dependency_id, raw in zip(external_ids, raw_statuses)
+            }
+
+        result = {}
+        for job in jobs:
+            met = True
+            for dependency_id in job._dependency_ids:
+                if dependency_id in batch_ids:
+                    met = False
+                    break
+                status = statuses.get(dependency_id)
+                if status is None or status == JobStatus.FINISHED.value:
+                    continue
+                if job.allow_dependency_failures and status == JobStatus.FAILED.value:
+                    continue
+                met = False
+                break
+            result[job.id] = met
+        return result
+
+    def get_batch(self, batch_id: str) -> Batch:
+        """Read a batch receipt.  This touches only the receipt key."""
+        raw = self.connection.hgetall(self.batch_key(batch_id))
+        if not raw:
+            raise NoSuchBatchError(f'No such batch: {batch_id}')
+        return Batch.from_redis(batch_id, raw, connection=self.connection)
+
+    fetch_batch = get_batch
+    get_batch_receipt = get_batch
+
+    def get_batch_status(self, batch_id: str) -> BatchStatus | None:
+        """Return the receipt status without reading any job hashes."""
+        raw = self.connection.hget(self.batch_key(batch_id), 'status')
+        return BatchStatus(as_text(raw)) if raw else None
+
+    batch_status = get_batch_status
+
+    def batch_is_complete(self, batch_id: str) -> bool:
+        """True when the receipt proves the whole batch was received."""
+        return self.get_batch_status(batch_id) in (BatchStatus.COMMITTED, BatchStatus.RESOLVED)
+
+    is_batch_complete = batch_is_complete
+
+    def _resume_batch(self, batch_id: str) -> EnqueueResult:
+        """Idempotently return an already committed batch and resolve it if needed."""
+        batch = self.recover_batch(batch_id)
+        jobs = batch.get_jobs(self.connection, serializer=self.serializer)
+        return EnqueueResult(jobs, batch=batch)
+
+    def recover_batch(self, batch_id: str, pipeline: Pipeline | None = None) -> Batch:
+        """Verify and finish a committed batch using only its receipt and members.
+
+        Recovery reads the receipt, the batch's member job hashes and those
+        members' dependency statuses.  It never scans unrelated queue entries.
+        Jobs that are not ``DEFERRED`` are left untouched, so retrying recovery
+        cannot append duplicates or reorder an existing queue.
+        """
+        batch = self.get_batch(batch_id)
+        job_ids = batch.job_ids or batch.result_job_ids
+        fetched = self.job_class.fetch_many(job_ids, connection=self.connection, serializer=self.serializer)
+        missing = [job_id for job_id, job in zip(job_ids, fetched) if job is None]
+
+        if missing:
+            batch.status = BatchStatus.INCOMPLETE
+            batch.missing_job_ids = missing
+            self.connection.hset(
+                self.batch_key(batch_id),
+                mapping={'status': BatchStatus.INCOMPLETE.value, 'missing_job_ids': json.dumps(missing)},
+            )
+            return batch
+
+        if batch.status == BatchStatus.RESOLVED:
+            return batch
+
+        jobs = [job for job in fetched if job is not None]
+        ordinary_ids = [job.id for job in jobs if not job._dependency_ids]
+        dependent_ids = [job.id for job in jobs if job._dependency_ids]
+        resolved_at = utcformat(now())
+
+        target_queue = self
+        if batch.queue and batch.queue != self.name:
+            target_queue = self.__class__(
+                name=batch.queue,
+                connection=self.connection,
+                job_class=self.job_class,
+                serializer=self.serializer,
+                death_penalty_class=self.death_penalty_class,
+            )
+
+        target = pipeline if pipeline is not None else self.connection
+        promoted = promote_batch_jobs(
+            target,
+            queue_key=target_queue.key,
+            deferred_key=target_queue.deferred_job_registry.key,
+            batch_key=self.batch_key(batch_id),
+            job_prefix=self.job_class.redis_job_namespace_prefix,
+            enqueued_at=resolved_at,
+            resolved_at=resolved_at,
+            job_ids=job_ids,
+            ordinary_job_ids=ordinary_ids,
+            dependent_job_ids=dependent_ids,
+        )
+
+        batch.status = BatchStatus.RESOLVED
+        batch.resolved_at = resolved_at
+        if isinstance(promoted, (list, tuple, set)):
+            batch.promoted_job_ids = [as_text(job_id) for job_id in promoted]
+        return batch
+
+    recover_batch_receipt = recover_batch
+
+    def recover_interrupted_batches(self, connection=None) -> list[Batch]:
+        """Recover every receipt that is committed but not yet resolved.
+
+        Batch receipts are indexed separately from jobs, so this only reads
+        batch metadata.  It can be called on an instance, or on ``Queue`` with
+        a connection, e.g. ``Queue.recover_interrupted_batches(connection)``.
+        """
+        queue = self if isinstance(self, Queue) else None
+        conn = connection or (queue.connection if queue is not None else self)
+        batches_key = queue.redis_batches_key if queue is not None else Queue.redis_batches_key
+        batch_key_for = queue.batch_key if queue is not None else Queue.batch_key
+        batch_ids = [as_text(batch_id) for batch_id in conn.smembers(batches_key)]
+        recovered = []
+        for batch_id in batch_ids:
+            raw = conn.hgetall(batch_key_for(batch_id))
+            if not raw:
+                conn.srem(batches_key, batch_id)
+                continue
+            batch = Batch.from_redis(batch_id, raw, connection=conn)
+            if batch.status != BatchStatus.COMMITTED:
+                continue
+            target_queue = queue or self.__class__(name=batch.queue, connection=conn)
+            recovered.append(target_queue.recover_batch(batch_id))
+        return recovered
+
+    recover_batches = recover_interrupted_batches
 
     def run_job(self, job: Job) -> Job:
         """Run the job

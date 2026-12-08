@@ -6,6 +6,10 @@ class NoSuchGroupError(Exception):
     """Raised by ``Group.fetch()`` when no group with the given name exists in Redis."""
 
 
+class NoSuchBatchError(Exception):
+    """Raised when a batch receipt cannot be found in Redis."""
+
+
 class DeserializationError(Exception):
     """Raised when a job's stored data (function, args and kwargs) cannot be loaded by its serializer."""
 

@@ -1,4 +1,5 @@
 import calendar
+import json
 import logging
 from typing import Literal
 
@@ -143,6 +144,129 @@ def _build_hset_args(job):
             else:
                 hset_args.append(str(value) if not isinstance(value, str) else value)
     return hset_args
+
+
+# Atomically resolve the deferred members of a batch.  This is the only write
+# that happens after the batch receipt's job hashes and dependency links are
+# durably committed.  For every member still in DEFERRED, read its dependency
+# statuses from the same job hashes, then promote it exactly once.
+PROMOTE_BATCH_JOBS_SCRIPT = """
+    -- KEYS[1] = queue list key
+    -- KEYS[2] = deferred registry key
+    -- KEYS[3] = batch receipt key
+    -- ARGV[1] = job key prefix (rq:job:)
+    -- ARGV[2] = enqueued_at timestamp
+    -- ARGV[3] = resolved_at timestamp
+    -- ARGV[4] = JSON list of jobs submitted without dependencies
+    -- ARGV[5] = JSON list of jobs submitted with dependencies
+
+    local queue_key = KEYS[1]
+    local deferred_key = KEYS[2]
+    local batch_key = KEYS[3]
+    local job_prefix = ARGV[1]
+    local enqueued_at = ARGV[2]
+    local resolved_at = ARGV[3]
+    local ordinary_ids = cjson.decode(ARGV[4])
+    local dependent_ids = cjson.decode(ARGV[5])
+    local promoted = {}
+
+    local unmet = {}
+    for _, job_id in ipairs(dependent_ids) do
+        local job_key = job_prefix .. job_id
+        local status = redis.call('HGET', job_key, 'status')
+        if status == 'deferred' then
+            local deps_json = redis.call('HGET', job_key, 'dependency_ids')
+            local deps = {}
+            if deps_json then
+                deps = cjson.decode(deps_json)
+            end
+            local allow_failures = tonumber(redis.call('HGET', job_key, 'allow_dependency_failures') or '0')
+            local met = true
+            for _, dep_id in ipairs(deps) do
+                local dep_status = redis.call('HGET', job_prefix .. dep_id, 'status')
+                if dep_status == false then
+                    -- A dependency whose job hash was deleted is considered met.
+                elseif dep_status == 'finished' then
+                    -- Met.
+                elseif allow_failures == 1 and dep_status == 'failed' then
+                    -- Met because the dependent allows failures.
+                else
+                    met = false
+                    break
+                end
+            end
+
+            if met then
+                redis.call('HSET', job_key, 'status', 'queued', 'enqueued_at', enqueued_at)
+                redis.call('ZREM', deferred_key, job_id)
+                local at_front = redis.call('HGET', job_key, 'enqueue_at_front')
+                if at_front and at_front ~= '0' then
+                    redis.call('LPUSH', queue_key, job_id)
+                else
+                    redis.call('RPUSH', queue_key, job_id)
+                end
+                for _, dep_id in ipairs(deps) do
+                    redis.call('SREM', job_prefix .. dep_id .. ':dependents', job_id)
+                end
+                promoted[#promoted + 1] = job_id
+            else
+                unmet[#unmet + 1] = job_id
+            end
+        elseif status then
+            -- Another worker (or a previous recovery pass) already moved this member.
+            promoted[#promoted + 1] = job_id
+        end
+    end
+
+    local result = {}
+    for _, job_id in ipairs(ordinary_ids) do
+        result[#result + 1] = job_id
+    end
+    for _, job_id in ipairs(unmet) do
+        result[#result + 1] = job_id
+    end
+    for _, job_id in ipairs(promoted) do
+        result[#result + 1] = job_id
+    end
+
+    redis.call(
+        'HSET',
+        batch_key,
+        'status', 'resolved',
+        'resolved_at', resolved_at,
+        'result_job_ids', cjson.encode(result),
+        'promoted_job_ids', cjson.encode(promoted)
+    )
+    return promoted
+"""
+
+
+def promote_batch_jobs(
+    connection,
+    queue_key: str,
+    deferred_key: str,
+    batch_key: str,
+    job_prefix: str,
+    enqueued_at: str,
+    resolved_at: str,
+    job_ids,
+    ordinary_job_ids=None,
+    dependent_job_ids=None,
+):
+    """Run the batch promotion script on a connection or pipeline."""
+    if ordinary_job_ids is None or dependent_job_ids is None:
+        all_ids = list(job_ids)
+        ordinary_job_ids = all_ids
+        dependent_job_ids = []
+    keys = [queue_key, deferred_key, batch_key]
+    args = [
+        job_prefix,
+        enqueued_at,
+        resolved_at,
+        json.dumps(list(ordinary_job_ids)),
+        json.dumps(list(dependent_job_ids)),
+    ]
+    return connection.eval(PROMOTE_BATCH_JOBS_SCRIPT, len(keys), *keys, *args)
 
 
 def get_unique_schedule_script(connection):
