@@ -64,11 +64,19 @@ class ARanges:
         """ Given an address, get the offset of the CU it belongs to, where
             'offset' refers to the offset in the .debug_info section.
         """
-        tup = self.entries[bisect_right(self.keys, addr) - 1]
-        if tup.begin_addr <= addr < tup.begin_addr + tup.length:
-            return tup.info_offset
-        else:
-            return None
+        entries = self.entries_at_addr(addr)
+        return entries[0].info_offset if entries else None
+
+    def entries_at_addr(self, addr: int) -> tuple[ARangeEntry, ...]:
+        """ Return every aranges entry whose half-open range contains addr."""
+        index = bisect_right(self.keys, addr) - 1
+        entries: list[ARangeEntry] = []
+        while index >= 0 and self.keys[index] <= addr:
+            entry = self.entries[index]
+            if entry.begin_addr <= addr < entry.begin_addr + entry.length:
+                entries.append(entry)
+            index -= 1
+        return tuple(reversed(entries))
 
 
     #------ PRIVATE ------#

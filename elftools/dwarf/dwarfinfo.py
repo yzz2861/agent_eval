@@ -16,6 +16,7 @@ from ..common.exceptions import DWARFError
 from ..common.utils import dwarf_assert, parse_cstring_from_stream, struct_parse
 from ..construct.lib.container import Container
 from .abbrevtable import AbbrevTable
+from .addressindex import AddressIndex, AddressLookupResult
 from .aranges import ARanges
 from .callframe import CallFrameInfo
 from .compileunit import CompileUnit
@@ -152,6 +153,21 @@ class DWARFInfo:
         # Access with .iter_CUs(), .get_CU_containing(), and/or .get_CU_at().
         self._cu_cache: list[CompileUnit] = []
         self._cu_offsets_map: list[int] = []
+
+    @cached_property
+    def address_index(self) -> AddressIndex:
+        """Cached index mapping runtime addresses to compilation unit ranges."""
+        return AddressIndex(self)
+
+    def get_address_index(self) -> AddressIndex:
+        """ Return the cached AddressIndex for this DWARF information."""
+        return self.address_index
+
+    def lookup_address(self, address: int) -> AddressLookupResult:
+        """ Look up a runtime address and distinguish indexed, fallback, hole,
+            and incomplete-index states.
+        """
+        return self.address_index.lookup(address)
 
     @property
     def has_debug_info(self) -> bool:
@@ -754,4 +770,3 @@ class DWARFInfo:
         # which is meant to be referenced from primary DWARF,
         # it points at DWARF proper.
         return None
-
