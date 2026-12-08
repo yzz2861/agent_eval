@@ -1,9 +1,14 @@
-import click
+import copy
+import dataclasses
 import json
 import pathlib
-import sqlite_utils
 import sqlite3
 import sys
+
+import click
+import sqlite_utils
+
+from .recovery import RecoveryError, restore_snapshot, scan_snapshot
 
 
 @click.group()
@@ -82,38 +87,137 @@ def dump(dbpath, output, tables, all, exclude):
     type=click.Path(file_okay=False, dir_okay=True),
 )
 @click.option("--replace", is_flag=True, help="Replace tables if they exist already")
-def load(dbpath, directory, replace):
+@click.option(
+    "--batch-size",
+    type=click.IntRange(1, 100000),
+    default=256,
+    show_default=True,
+    help="Number of rows in each staged insert batch",
+)
+@click.option(
+    "--receipt",
+    type=click.Path(file_okay=True, dir_okay=False, allow_dash=False),
+    default=None,
+    help="Write the JSON completion receipt to this path",
+)
+def load(dbpath, directory, replace, batch_size, receipt):
     """
     Load flat files from a directory into a SQLite database
 
     Usage:
 
         sqlite-diffable load my.db dump-location/
+
+    All tables are staged and published in one atomic generation. A corrupt
+    tail record prevents the swap and leaves the previously published tables
+    unchanged.
     """
-    db = sqlite_utils.Database(dbpath)
-    directory = pathlib.Path(directory)
-    metadatas = directory.glob("*.metadata.json")
-    for metadata in metadatas:
-        info = json.loads(metadata.read_text())
-        columns = info["columns"]
-        schema = info["schema"]
-        if db[info["name"]].exists() and replace:
-            db[info["name"]].drop()
-        try:
-            db.execute(schema)
-        except sqlite3.OperationalError as ex:
-            msg = str(ex)
-            if "already exists" in msg:
-                msg += "\n\nUse the --replace option to over-write existing tables"
-            raise click.ClickException(msg)
-        # Now insert the rows
-        ndjson = metadata.parent / metadata.stem.replace(".metadata", ".ndjson")
-        rows = (
-            dict(zip(columns, json.loads(line)))
-            for line in ndjson.open()
-            if line.strip()
+    _run_restore(
+        dbpath,
+        directory,
+        replace=replace,
+        batch_size=batch_size,
+        receipt=receipt,
+    )
+
+
+def _run_restore(dbpath, directory, replace, batch_size, receipt):
+    try:
+        result = restore_snapshot(
+            dbpath,
+            directory,
+            replace=replace,
+            batch_size=batch_size,
+            receipt_path=receipt,
         )
-        db[info["name"]].insert_all(rows)
+    except RecoveryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise click.ClickException(f"SQLite restore failed: {exc}") from exc
+    except OSError as exc:
+        raise click.ClickException(f"Restore could not access files: {exc}") from exc
+    click.echo(
+        json.dumps(
+            dataclasses.asdict(result),
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
+@cli.command(name="restore")
+@click.argument(
+    "dbpath",
+    type=click.Path(file_okay=True, allow_dash=False, dir_okay=False),
+    required=True,
+)
+@click.argument(
+    "directory",
+    type=click.Path(file_okay=False, dir_okay=True),
+    required=True,
+)
+@click.option(
+    "--replace/--no-replace",
+    default=True,
+    help="Atomically replace the tables named by the snapshot",
+)
+@click.option(
+    "--batch-size",
+    type=click.IntRange(1, 100000),
+    default=256,
+    show_default=True,
+    help="Number of rows in each staged insert batch",
+)
+@click.option(
+    "--receipt",
+    type=click.Path(file_okay=True, dir_okay=False, allow_dash=False),
+    default=None,
+    help="Write the JSON completion receipt to this path",
+)
+def restore_command(dbpath, directory, replace, batch_size, receipt):
+    """Atomically recover all tables from a diffable snapshot directory."""
+    _run_restore(
+        dbpath,
+        directory,
+        replace=replace,
+        batch_size=batch_size,
+        receipt=receipt,
+    )
+
+
+recover_command = copy.copy(cli.commands["restore"])
+recover_command.name = "recover"
+cli.add_command(recover_command)
+
+
+@cli.command(name="verify")
+@click.argument(
+    "directory",
+    type=click.Path(file_okay=False, dir_okay=True),
+    required=True,
+)
+def verify_snapshot_command(directory):
+    """Validate all snapshot records, including the final tail record."""
+    try:
+        result = scan_snapshot(directory)
+    except RecoveryError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except OSError as exc:
+        raise click.ClickException(f"Snapshot verification failed: {exc}") from exc
+    click.echo(
+        json.dumps(
+            dataclasses.asdict(result),
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
+verify_snapshot_command_alias = copy.copy(cli.commands["verify"])
+verify_snapshot_command_alias.name = "verify-snapshot"
+cli.add_command(verify_snapshot_command_alias)
 
 
 @cli.command()

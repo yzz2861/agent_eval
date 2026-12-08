@@ -42,6 +42,42 @@ You can replace those tables (dropping them before restoring them) using the `--
 ```bash
 sqlite-diffable load restored.db dump/ --replace
 ```
+
+### Atomic snapshot recovery
+
+`load` treats all tables in a snapshot directory as one recovery generation.
+Each NDJSON file is validated line by line and loaded into uniquely named stage
+tables. Only after every table has been parsed and counted does one SQLite
+transaction rename the stage tables into the published table names.
+
+If the final record of any table is truncated or otherwise cannot be parsed, the
+command fails before the swap. The previously published tables remain in place;
+staging tables from the failed attempt are removed, and the next run can retry
+after the input file is repaired. A successful run prints a JSON receipt with
+the generation, commit time, per-table row counts, and SHA-256 hashes. The same
+receipt is written to `<database>.sqlite-diffable/latest.json`.
+
+Use the dedicated recovery command when restoring an existing main database:
+
+```bash
+sqlite-diffable restore main.db snapshot/
+```
+
+`restore` replaces the snapshot tables by default. The older `load` command keeps
+its original safety rule: existing tables require `--replace`.
+
+Validate a snapshot without changing a database:
+
+```bash
+sqlite-diffable verify snapshot/
+```
+
+The swap uses SQLite transaction and snapshot semantics. A reader that already
+has an open read transaction and cursor continues to see the previous generation
+until it finishes, while new connections see both complete new tables immediately
+after commit. The recovery connection enables WAL when possible and uses bounded
+insert batches plus short lock retries so concurrent write jobs can continue.
+
 ## Converting to JSON objects
 
 Table rows are stored in the `.ndjson` files as newline-delimited JSON arrays, like this:
