@@ -1,9 +1,181 @@
 import click
 import json
+import os
 import pathlib
+import shutil
 import sqlite_utils
 import sqlite3
 import sys
+import tempfile
+
+
+def _quote_identifier(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _connect_snapshot(dbpath):
+    conn = sqlite3.connect(str(dbpath), timeout=30, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _table_names(conn):
+    return [
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    ]
+
+
+def _table_metadata(conn, table):
+    columns = [
+        row[1]
+        for row in conn.execute(
+            "PRAGMA table_info({})".format(_quote_identifier(table))
+        )
+    ]
+    schema = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()[0]
+    return columns, schema
+
+
+def _dump_table(conn, table, staging, row_callback=None):
+    columns, schema = _table_metadata(conn, table)
+    tablename = table.replace("/", "")
+    filepath = staging / "{}.ndjson".format(tablename)
+    metapath = staging / "{}.metadata.json".format(tablename)
+    with filepath.open("w", encoding="utf-8") as fp:
+        cursor = conn.execute(
+            "SELECT * FROM {}".format(_quote_identifier(table))
+        )
+        for row in cursor:
+            fp.write(json.dumps(row, default=repr) + "\n")
+            if row_callback is not None:
+                row_callback(table, row)
+    metapath.write_text(
+        json.dumps(
+            {
+                "name": table,
+                "columns": columns,
+                "schema": schema,
+            },
+            indent=4,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _temporary_link(output, staging):
+    fd, candidate = tempfile.mkstemp(
+        prefix=".{}.--".format(output.name),
+        suffix=".link",
+        dir=str(output.parent),
+    )
+    os.close(fd)
+    os.unlink(candidate)
+    os.symlink(staging.name, candidate)
+    return pathlib.Path(candidate)
+
+
+def _publish_dump(output, staging):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.is_symlink():
+        link_target = os.readlink(output)
+        old_target = (
+            pathlib.Path(link_target)
+            if os.path.isabs(link_target)
+            else output.parent / link_target
+        )
+        candidate = _temporary_link(output, staging)
+        os.replace(candidate, output)
+        try:
+            if (
+                old_target.parent == output.parent
+                and old_target.name.startswith(".{}.--".format(output.name))
+                and old_target != staging
+            ):
+                shutil.rmtree(old_target)
+        except FileNotFoundError:
+            pass
+        return
+
+    if output.exists():
+        backup = output.parent / ".{}.--backup".format(output.name)
+        os.rename(output, backup)
+        try:
+            candidate = _temporary_link(output, staging)
+            os.replace(candidate, output)
+        except Exception:
+            if not output.exists():
+                os.rename(backup, output)
+            raise
+        shutil.rmtree(backup)
+    else:
+        candidate = _temporary_link(output, staging)
+        os.replace(candidate, output)
+
+
+def dump_database(
+    dbpath, output, tables=None, all_tables=False, exclude=(), row_callback=None
+):
+    if not tables and not all_tables:
+        raise click.ClickException("You must pass --all or specify some tables")
+    output = pathlib.Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = pathlib.Path(
+        tempfile.mkdtemp(
+            prefix=".{}.--".format(output.name),
+            suffix=".staging",
+            dir=str(output.parent),
+        )
+    )
+    try:
+        conn = _connect_snapshot(dbpath)
+        export_failed = False
+        try:
+            if all_tables:
+                selected_tables = [
+                    table
+                    for table in _table_names(conn)
+                    if table not in set(exclude)
+                ]
+            else:
+                existing_tables = set(_table_names(conn))
+                missing = sorted(set(tables) - existing_tables)
+                if missing:
+                    raise click.ClickException(
+                        "No such table: {}".format(", ".join(missing))
+                    )
+                selected_tables = sorted(set(tables) - set(exclude))
+            for table in selected_tables:
+                _dump_table(conn, table, staging, row_callback=row_callback)
+            conn.commit()
+        except Exception:
+            export_failed = True
+            raise
+        finally:
+            if export_failed:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                shutil.rmtree(staging, ignore_errors=True)
+            conn.close()
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    _publish_dump(output, staging)
 
 
 @click.group()
@@ -41,35 +213,13 @@ def dump(dbpath, output, tables, all, exclude):
 
         sqlite-diffable dump my.db output/ --all --exclude table1 --exclude table2
     """
-    if not tables and not all:
-        raise click.ClickException("You must pass --all or specify some tables")
-    output = pathlib.Path(output)
-    output.mkdir(exist_ok=True)
-    conn = sqlite_utils.Database(dbpath)
-    if all:
-        tables = set(conn.table_names()) - set(exclude)
-    else:
-        tables = set(tables) - set(exclude)
-    for table in tables:
-        tablename = table.replace("/", "")
-        filepath = output / "{}.ndjson".format(tablename)
-        metapath = output / "{}.metadata.json".format(tablename)
-        # Dump rows to filepath
-        with filepath.open("w") as fp:
-            for row in conn[table].rows:
-                fp.write(json.dumps(list(row.values()), default=repr) + "\n")
-            fp.close()
-        # Dump out metadata
-        metapath.open("w").write(
-            json.dumps(
-                {
-                    "name": table,
-                    "columns": [c.name for c in conn[table].columns],
-                    "schema": conn[table].schema,
-                },
-                indent=4,
-            )
-        )
+    dump_database(
+        dbpath,
+        output,
+        tables=tables,
+        all_tables=all,
+        exclude=exclude,
+    )
 
 
 @cli.command()

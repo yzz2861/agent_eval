@@ -30,6 +30,11 @@ sqlite-diffable dump fixtures.db dump/ --all \
   --exclude unwanted_first_table \
   --exclude unwanted_second_table
 ```
+
+Each dump is read through one SQLite snapshot transaction. All selected tables and their rows therefore come from the same database version, even if another process commits while the dump is running. The database is put in WAL mode for the dump, which allows a concurrent writer to continue committing.
+
+Rows are streamed through a SQLite cursor instead of being loaded into Python all at once. The completed files are published through a temporary directory and an atomic directory-link replacement, so an interrupted dump leaves the previous complete output directory available.
+
 ## Loading a database
 
 To load a previously dumped database, run the following:
