@@ -14,5 +14,16 @@ with suppress(ImportError):
 with suppress(ImportError):
     from .zmq import Client, Server
 
+from .tail import (
+    TailIncomplete,
+    MARKER_SIZE,
+    find_tail,
+    iter_marked,
+    mark,
+    pack_marker,
+    read_fragment_at,
+    unpack_marker,
+)
+
 from . import _version
 __version__ = _version.get_versions()['version']

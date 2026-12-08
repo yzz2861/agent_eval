@@ -6,6 +6,7 @@ import string
 import tempfile
 
 from .core import Interface
+from . import tail
 import locket
 
 
@@ -96,6 +97,79 @@ class File(Interface):
 
     def filename(self, key):
         return filename(self.path, key)
+
+    def marked_filename(self, key):
+        marked_key = ('__marked__', key) if not isinstance(key, tuple) \
+            else ('__marked__',) + key
+        return filename(self.path, marked_key)
+
+    def index_filename(self, key):
+        index_key = ('__marked_index__', key) if not isinstance(key, tuple) \
+            else ('__marked_index__',) + key
+        return filename(self.path, index_key)
+
+    def append_marked(self, data, lock=True, fsync=False, **kwargs):
+        """Append confirmation marked fragments.
+
+        Each value is framed with the twelve byte marker understood by
+        :mod:`partd.tail`; a companion index slot is committed only after the
+        data bytes are on disk.  Marked fragments live alongside the ordinary
+        partition files and are read back by position with :meth:`tail`.
+        """
+        if lock:
+            self.lock.acquire()
+        try:
+            for key, value in data.items():
+                data_fn = self.marked_filename(key)
+                index_fn = self.index_filename(key)
+                for fn in (data_fn, index_fn):
+                    if not os.path.exists(os.path.dirname(fn)):
+                        os.makedirs(os.path.dirname(fn))
+                with open(data_fn, 'ab') as stream:
+                    stream.write(tail.mark(value))
+                    if fsync:
+                        os.fsync(stream)
+                # The index slot commits the fragment only once its data is
+                # durable.  Readers treat bytes without an index slot as an
+                # in-flight fragment rather than a confirmed result.
+                with open(index_fn, 'ab') as stream:
+                    stream.write(tail.index_entry(value))
+                    if fsync:
+                        os.fsync(stream)
+        finally:
+            if lock:
+                self.lock.release()
+
+    def tail(self, key, count=1, lock=True):
+        """Return the last ``count`` confirmed marked fragments for ``key``.
+
+        Returns ``(fragments, positions)`` in stream order.  ``positions`` are
+        absolute byte offsets suitable for :meth:`read_fragment_at`.  A
+        partially appended tail raises :class:`partd.tail.TailIncomplete`.
+        """
+        if lock:
+            self.lock.acquire()
+        try:
+            try:
+                with open(self.marked_filename(key), 'rb') as data, \
+                        open(self.index_filename(key), 'rb') as index:
+                    return tail.find_tail(data, index, count=count, key=key)
+            except OSError:
+                return [], []
+        finally:
+            if lock:
+                self.lock.release()
+
+    def read_fragment_at(self, key, position, lock=True):
+        """Verify and read one marked fragment by absolute stream position."""
+        if lock:
+            self.lock.acquire()
+        try:
+            with open(self.marked_filename(key), 'rb') as stream:
+                return tail.read_fragment_at(stream, position, key=key)
+        finally:
+            if lock:
+                self.lock.release()
 
     def __exit__(self, *args):
         self.drop()

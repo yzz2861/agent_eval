@@ -74,6 +74,37 @@ consistently.  This can be done with a server
         >>> p = Client('ipc://server')  # Client machine talks to remote server
 
 
+Tail reads of confirmed fragments
+---------------------------------
+
+Aggregators often only need the newest result for a partition rather than the
+whole byte stream.  Reading a multi-megabyte partition in full makes every
+reader pay for the entire history, which inflates resident memory as more
+readers arrive.  Partd supports confirmation marked fragments for this case::
+
+    >>> p = File('/path/to/dataset/')
+    >>> p.append_marked({'x': b'first result'})
+    >>> p.append_marked({'x': b'second result'})
+    >>> fragments, positions = p.tail('x', count=1)
+    >>> fragments
+    [b'second result']
+
+Each fragment is stored with a twelve byte marker (an eight byte length plus a
+four byte CRC32) and a companion append-only index.  ``tail`` seeks to the end
+of the index, reads only the requested slots and then reads just those
+fragments, so the cost of checking the last two fragments stays bounded even
+when a partition grows to tens of megabytes.  The returned ``positions`` let
+an aggregator re-check the same unit by position::
+
+    >>> payload, next_position = p.read_fragment_at('x', positions[0])
+
+If a writer is still appending the newest fragment, the uncommitted tail is
+reported explicitly with ``TailIncomplete`` instead of being mistaken for a
+confirmed result.  The exception carries the fragment's start position and any
+complete fragments that precede it; once the write finishes, retrying the same
+position returns the completed fragment.
+
+
 Encodings and Compression
 -------------------------
 

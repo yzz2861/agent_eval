@@ -1,5 +1,7 @@
 from .core import Interface
+from . import tail
 from threading import Lock
+import io
 
 
 class Dict(Interface):
@@ -61,6 +63,61 @@ class Dict(Interface):
     def drop(self):
         self._iset_seen.clear()
         self.data.clear()
+
+    @staticmethod
+    def _marked_key(key):
+        return ('__marked__', key) if not isinstance(key, tuple) \
+            else ('__marked__',) + key
+
+    @staticmethod
+    def _index_key(key):
+        return ('__marked_index__', key) if not isinstance(key, tuple) \
+            else ('__marked_index__',) + key
+
+    def append_marked(self, data, lock=True, **kwargs):
+        """Append confirmation marked fragments, mirroring :meth:`File.append_marked`."""
+        if lock:
+            self.lock.acquire()
+        try:
+            for key, value in data.items():
+                marked = self._marked_key(key)
+                index = self._index_key(key)
+                # Data first, index second: a fragment is only confirmed once
+                # its index slot is present, matching File.append_marked.
+                self.data[marked] = self.data.get(marked, b'') + tail.mark(value)
+                self.data[index] = (
+                    self.data.get(index, b'') + tail.index_entry(value)
+                )
+        finally:
+            if lock:
+                self.lock.release()
+
+    def _marked_streams(self, key):
+        return (io.BytesIO(self.data.get(self._marked_key(key), b'')),
+                io.BytesIO(self.data.get(self._index_key(key), b'')))
+
+    def tail(self, key, count=1, lock=True):
+        """Return the last ``count`` confirmed marked fragments for ``key``."""
+        if lock:
+            self.lock.acquire()
+        try:
+            data, index = self._marked_streams(key)
+            with data, index:
+                return tail.find_tail(data, index, count=count, key=key)
+        finally:
+            if lock:
+                self.lock.release()
+
+    def read_fragment_at(self, key, position, lock=True):
+        """Verify and read one marked fragment by absolute stream position."""
+        if lock:
+            self.lock.acquire()
+        try:
+            with io.BytesIO(self.data.get(self._marked_key(key), b'')) as stream:
+                return tail.read_fragment_at(stream, position, key=key)
+        finally:
+            if lock:
+                self.lock.release()
 
     def __exit__(self, *args):
         self.drop()
