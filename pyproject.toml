@@ -49,6 +49,9 @@ pyfive = ["pyfive>=1.2.0"]
 h5pyd = ["h5pyd>=1.0.0"]
 test = ["h5py", "h5pyd>=1.0.0", "hsds>=1.0.0", "netCDF4", "pyfive>=1.2.0", "pytest"]
 
+[project.scripts]
+h5netcdf-swmr-recover = "h5netcdf.swmr_recovery:main"
+
 [tool.setuptools.dynamic]
 readme = { file = ["README.rst"]}
 

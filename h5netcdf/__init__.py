@@ -14,3 +14,14 @@ except Exception:
     __version__ = "999"
 
 from .core import CompatibilityError, Dimension, File, Group, Variable  # noqa
+from .swmr_recovery import (
+    ActiveSWMRWriterError as ActiveSWMRWriterError,
+    RecoveryReport as RecoveryReport,
+    RecoveredSWMRWriter as RecoveredSWMRWriter,
+    SWMRReadBudgetExceeded as SWMRReadBudgetExceeded,
+    SWMRRecoveryError as SWMRRecoveryError,
+    SWMRVerificationError as SWMRVerificationError,
+    inspect_swmr as inspect_swmr,
+    recover_archive as recover_archive,
+    recover_swmr as recover_swmr,
+)

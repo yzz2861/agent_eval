@@ -21,3 +21,9 @@ This page provides an auto-generated summary of h5netcdf's new API.
    CompoundType
    EnumType
    VLType
+   recover_swmr
+   recover_archive
+   inspect_swmr
+   RecoveryReport
+   RecoveredSWMRWriter
+   ActiveSWMRWriterError

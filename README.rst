@@ -352,6 +352,51 @@ for a few key versions:
 .. _upstream bug: https://github.com/h5netcdf/h5netcdf/issues/136
 .. _[*]: https://github.com/h5netcdf/h5netcdf/issues/128
 
+SWMR writer recovery
+~~~~~~~~~~~~~~~~~~~~
+
+When a SWMR writer is killed before closing, HDF5 can retain its write/SWMR
+consistency flag.  A new ordinary writer then fails even though no writer
+process remains.  ``h5netcdf.swmr_recovery`` provides a bounded, machine
+checkable recovery entry for this situation.
+
+The verification cycle reads only the HDF5 superblock prefix and small
+``<file>.swmr-*.json`` sidecar records; it does not scan or copy the array
+payload.  The default explicit read budget is 512 KiB.  It also checks the
+advisory writer lock and live write holders.  If the previous writer is still
+alive, recovery raises ``ActiveSWMRWriterError`` and never clears the flag or
+admits another writer.
+
+Inspect an archive without modifying it:
+
+.. code-block:: console
+
+    python -m h5netcdf.swmr_recovery readings.nc
+
+Verify, clear a stale metadata flag, and record the new generation:
+
+.. code-block:: console
+
+    python -m h5netcdf.swmr_recovery readings.nc --recover --json
+
+For an in-process sampler, use the context manager after recovery.  The single
+verification cycle runs inside ``recover_swmr``; the first ordinary write then
+goes directly through the returned ``h5netcdf.File`` object:
+
+.. code-block:: python
+
+    from h5netcdf import recover_swmr
+
+    with recover_swmr("readings.nc") as writer:
+        writer.file["rain"][8:16] = new_batch
+        writer.flush()
+        writer.publish_commit("batch-002", {"time": 16, "rain": 16})
+
+Readers that already opened the confirmed old window keep their handles and
+their committed prefix.  An unfinished batch recorded in
+``<file>.swmr-state.json`` remains marked as pending and is not used as the
+resume watermark; the next writer continues from the last published boundary.
+
 .. changelog
 
 Changelog

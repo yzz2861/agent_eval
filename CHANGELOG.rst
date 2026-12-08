@@ -3,6 +3,8 @@ Change Log
 
 Development version (unreleased):
 
+- Add ``h5netcdf.swmr_recovery`` with a bounded one-cycle verification/recovery entry for interrupted HDF5 SWMR writers. It rejects live write holders, preserves existing reader windows, records the last published batch boundary, clears stale superblock status metadata, and provides a JSON CLI plus multi-process acceptance tests.
+
 - Stop adding ``_Netcdf4Dimid`` to regular variables when they are created. The attribute is now written only for dimension scales, matching latest netCDF-C behavior (https://github.com/Unidata/netcdf-c/pull/3483). (:pull:`342`) by `Kai Mühlbauer <https://github.com/kmuehlbauer>`_
 - Fix legacy API writes with negative indices on unlimited dimensions, which were dropped or written to the wrong record (:issue:`340`, :pull:`341`) by `AryanRG <https://github.com/AryanRG>`_
   Legacy scalar writes accept a full slice (``[:]``) and raise ``IndexError`` for integer indices.
