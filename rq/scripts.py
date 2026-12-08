@@ -4,6 +4,7 @@ from typing import Literal
 
 from .defaults import RQ_KEY_PREFIX
 from .exceptions import DuplicateJobError
+from .job_history import JobHistory
 from .logutils import blue, green
 
 logger = logging.getLogger('rq.scripts')
@@ -12,20 +13,36 @@ logger = logging.getLogger('rq.scripts')
 UNIQUE_ENQUEUE_SCRIPT = """
     -- KEYS[1] = job key (rq:job:{job_id})
     -- KEYS[2] = queue key (rq:queue:{queue_name})
+    -- KEYS[3] = job history key (rq:job_history:{job_id})
+    -- KEYS[4..9] = state registry keys; KEYS[10] = execution registry
     -- ARGV[1] = job_id
     -- ARGV[2] = push direction ("L", "R", or "N" for no push)
     -- ARGV[3] = TTL in seconds (-1 for no TTL)
-    -- ARGV[4+] = field1, value1, field2, value2, ... for HSET
+    -- ARGV[4] = execution key prefix
+    -- ARGV[5+] = field1, value1, field2, value2, ... for HSET
 
-    -- Check if job hash already exists
-    if redis.call("EXISTS", KEYS[1]) == 1 then
-        return 0  -- Duplicate, reject
+    if redis.call("EXISTS", KEYS[3]) == 1 then
+        return 0
+    end
+
+    redis.call("DEL", KEYS[1])
+    local execution_key_prefix = ARGV[4]
+    local execution_ids = redis.call("ZRANGE", KEYS[10], 0, -1)
+    for index = 1, #execution_ids do
+        redis.call("DEL", execution_key_prefix .. ARGV[1] .. ":" .. execution_ids[index])
+        redis.call("ZREM", KEYS[4], ARGV[1] .. ":" .. execution_ids[index])
+    end
+    redis.call("DEL", KEYS[10])
+    for index = 4, #KEYS do
+        redis.call("ZREM", KEYS[index], ARGV[1])
     end
 
     -- Save job hash
-    if #ARGV > 3 then
-        redis.call("HSET", KEYS[1], unpack(ARGV, 4))
+    if #ARGV > 4 then
+        redis.call("HSET", KEYS[1], unpack(ARGV, 5))
     end
+
+    redis.call("LREM", KEYS[2], 0, ARGV[1])
 
     -- Set TTL if specified
     local ttl = tonumber(ARGV[3])
@@ -82,9 +99,11 @@ def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False):
         push_direction = 'R'
 
     # Execute the Lua script
+    queue_name = queue_key.removeprefix(RQ_KEY_PREFIX + ':queue:')
+    registry_keys = _registry_keys_for_queue(connection, queue_name, job.id)
     result = script(
-        keys=[job.key, queue_key],
-        args=[job.id, push_direction, ttl] + hset_args,
+        keys=[job.key, queue_key, JobHistory.get_key(job.id), *registry_keys],
+        args=[job.id, push_direction, ttl, RQ_KEY_PREFIX + ':execution:'] + hset_args,
     )
 
     if result == 0:
@@ -94,25 +113,63 @@ def save_unique_job(connection, queue_key, job, enqueue=True, at_front=False):
     return True
 
 
+def _registry_keys_for_queue(connection, queue_name: str, job_id: str) -> list[str]:
+    from .executions import ExecutionRegistry
+    from .registry import (
+        CanceledJobRegistry,
+        DeferredJobRegistry,
+        FailedJobRegistry,
+        ReadyJobRegistry,
+        ScheduledJobRegistry,
+        StartedJobRegistry,
+    )
+
+    registries = [
+        StartedJobRegistry,
+        FailedJobRegistry,
+        DeferredJobRegistry,
+        ReadyJobRegistry,
+        ScheduledJobRegistry,
+        CanceledJobRegistry,
+    ]
+    keys = [registry(queue_name, connection=connection).key for registry in registries]
+    keys.append(ExecutionRegistry(job_id=job_id, connection=connection).key)
+    return keys
+
+
 # Lua script for atomic unique schedule: check existence, save job, add to scheduled registry
 UNIQUE_SCHEDULE_SCRIPT = """
     -- KEYS[1] = job key (rq:job:{job_id})
     -- KEYS[2] = scheduled registry key (rq:scheduled:{queue_name})
     -- KEYS[3] = queues key (rq:queues)
+    -- KEYS[4] = job history key (rq:job_history:{job_id})
+    -- KEYS[5..10] = state registry keys; KEYS[11] = execution registry
     -- ARGV[1] = job_id
     -- ARGV[2] = TTL in seconds (-1 for no TTL)
     -- ARGV[3] = scheduled timestamp (UTC)
     -- ARGV[4] = queue key (rq:queue:{queue_name})
-    -- ARGV[5+] = field1, value1, field2, value2, ... for HSET
+    -- ARGV[5] = execution key prefix
+    -- ARGV[6+] = field1, value1, field2, value2, ... for HSET
 
-    -- Check if job hash already exists
-    if redis.call("EXISTS", KEYS[1]) == 1 then
-        return 0  -- Duplicate, reject
+    if redis.call("EXISTS", KEYS[4]) == 1 then
+        return 0
+    end
+
+    redis.call("DEL", KEYS[1])
+    local execution_key_prefix = ARGV[5]
+    local execution_ids = redis.call("ZRANGE", KEYS[11], 0, -1)
+    for index = 1, #execution_ids do
+        redis.call("DEL", execution_key_prefix .. ARGV[1] .. ":" .. execution_ids[index])
+        redis.call("ZREM", KEYS[5], ARGV[1] .. ":" .. execution_ids[index])
+    end
+    redis.call("DEL", KEYS[11])
+    for index = 5, #KEYS do
+        redis.call("ZREM", KEYS[index], ARGV[1])
     end
 
     -- Save job hash
-    if #ARGV > 4 then
-        redis.call("HSET", KEYS[1], unpack(ARGV, 5))
+    if #ARGV > 5 then
+        redis.call("HSET", KEYS[1], unpack(ARGV, 6))
     end
 
     -- Set TTL if specified
@@ -179,10 +236,12 @@ def schedule_unique_job(connection, queue_key, registry_key, job, scheduled_date
     timestamp = calendar.timegm(scheduled_datetime.utctimetuple())
 
     queues_key = RQ_KEY_PREFIX + ':queues'
+    queue_name = queue_key.removeprefix(RQ_KEY_PREFIX + ':queue:')
+    registry_keys = _registry_keys_for_queue(connection, queue_name, job.id)
 
     result = script(
-        keys=[job.key, registry_key, queues_key],
-        args=[job.id, ttl, timestamp, queue_key] + hset_args,
+        keys=[job.key, registry_key, queues_key, JobHistory.get_key(job.id), *registry_keys],
+        args=[job.id, ttl, timestamp, queue_key, RQ_KEY_PREFIX + ':execution:'] + hset_args,
     )
 
     if result == 0:

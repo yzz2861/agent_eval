@@ -118,7 +118,8 @@ queue.enqueue(my_function, repeat=Repeat(times=3, interval=[5, 10, 15]))
 
 ## Unique Jobs
 
-You can prevent duplicate jobs from being enqueued by using the `unique` parameter:
+You can make redispatch idempotent by using the `unique` parameter. Unfinished jobs with the same
+ID are replaced atomically, while completed IDs are rejected until their job history expires:
 
 ```python
 job = queue.enqueue(send_email, user_id, job_id='welcome-42', unique=True)

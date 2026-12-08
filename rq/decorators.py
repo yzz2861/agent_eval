@@ -23,6 +23,7 @@ class job:  # noqa
         connection: Redis,
         timeout: int | None = None,
         result_ttl: int | None = None,
+        history_ttl: int | None = None,
         ttl: int | None = None,
         queue_class: type[Queue] | None = None,
         depends_on: list[Any] | None = None,
@@ -55,6 +56,7 @@ class job:  # noqa
             connection (Optional[Redis], optional): Redis Connection. Defaults to None.
             timeout (Optional[int], optional): Job timeout. Defaults to None.
             result_ttl (int, optional): Result time to live. Defaults to the worker's default_result_ttl.
+            history_ttl (int, optional): Completion history time to live. Defaults to None.
             ttl (Optional[int], optional): Time to live. Defaults to None.
             queue_class (Optional[Queue], optional): A custom class that inherits from `Queue`. Defaults to None.
             depends_on (Optional[List[Any]], optional): A list of dependents jobs. Defaults to None.
@@ -77,6 +79,7 @@ class job:  # noqa
         self.connection = connection
         self.timeout = timeout
         self.result_ttl = result_ttl
+        self.history_ttl = history_ttl
         self.ttl = ttl
         self.meta = meta
         self.depends_on = depends_on
@@ -113,6 +116,7 @@ class job:  # noqa
                 kwargs=kwargs,
                 timeout=self.timeout,
                 result_ttl=self.result_ttl,
+                history_ttl=self.history_ttl,
                 ttl=self.ttl,
                 depends_on=depends_on,
                 job_id=job_id,

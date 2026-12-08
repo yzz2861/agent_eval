@@ -1,6 +1,7 @@
 # ruff: noqa: F401
 from .callbacks import Callback
 from .job import Retry, cancel_job, get_current_job, requeue_job
+from .job_history import JobHistory
 from .queue import Queue
 from .rate_limit import RateLimit
 from .repeat import Repeat
@@ -10,6 +11,7 @@ from .worker import SimpleWorker, SpawnWorker, Worker
 
 __all__ = [
     'Callback',
+    'JobHistory',
     'Retry',
     'cancel_job',
     'get_current_job',

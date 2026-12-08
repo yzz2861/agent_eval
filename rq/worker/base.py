@@ -1525,16 +1525,15 @@ class BaseWorker:
                     self.increment_total_working_time(job.ended_at - job.started_at, pipeline)  # type: ignore
 
                     result_ttl = job.get_result_ttl(self.default_result_ttl)
-                    if result_ttl != 0:
-                        self.log.debug("Worker %s: saving job %s's successful execution result", self.name, job.id)
-                        job._handle_success(
-                            result_ttl,
-                            pipeline=pipeline,
-                            worker_name=self.name,
-                            execution_id=execution.id,
-                            execution_started_at=execution.created_at,
-                            execution_ended_at=job.ended_at,
-                        )
+                    self.log.debug("Worker %s: saving job %s's completion history", self.name, job.id)
+                    job._handle_success(
+                        result_ttl,
+                        pipeline=pipeline,
+                        worker_name=self.name,
+                        execution_id=execution.id,
+                        execution_started_at=execution.created_at,
+                        execution_ended_at=job.ended_at,
+                    )
 
                     if job.repeats_left is not None and job.repeats_left > 0:
                         from ..repeat import Repeat

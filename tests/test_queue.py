@@ -3,7 +3,6 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from rq import Queue, Retry
-from rq.exceptions import DuplicateJobError
 from rq.job import Job, JobStatus
 from rq.registry import (
     CanceledJobRegistry,
@@ -915,19 +914,18 @@ class TestQueue(RQTestCase):
 
 
 class TestUniqueJob(RQTestCase):
-    def test_enqueue_unique_raises_on_duplicate(self):
-        """Enqueueing with unique=True raises DuplicateJobError for duplicate job_id"""
+    def test_enqueue_unique_redispatches_unfinished_duplicate(self):
+        """Enqueueing with unique=True replaces an unfinished duplicate job_id"""
         queue = Queue(connection=self.connection)
 
         # First enqueue succeeds
         job1 = queue.enqueue(say_hello, job_id='unique-job', unique=True)
         self.assertIsNotNone(job1)
 
-        # Second enqueue with same job_id raises DuplicateJobError
-        with self.assertRaises(DuplicateJobError) as context:
-            queue.enqueue(say_hello, job_id='unique-job', unique=True)
-
-        self.assertIn('unique-job', str(context.exception))
+        # Second enqueue redispatches the unfinished identity without adding a queue duplicate.
+        redispatched = queue.enqueue(say_hello, job_id='unique-job', unique=True)
+        self.assertEqual(queue.job_ids, ['unique-job'])
+        self.assertEqual(redispatched.get_status(), JobStatus.QUEUED)
 
     def test_enqueue_without_unique_allows_duplicate_ids(self):
         """Enqueueing without unique=True allows jobs with same ID (overwrites)"""

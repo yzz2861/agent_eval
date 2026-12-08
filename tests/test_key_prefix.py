@@ -11,6 +11,7 @@ from redis import Redis
 from rq import Queue
 from rq.cron_scheduler_registry import get_registry_key
 from rq.defaults import RQ_KEY_PREFIX, validate_key_prefix
+from rq.job_history import JobHistory
 from rq.results import Result
 from rq.worker_registration import REDIS_WORKER_KEYS, WORKERS_BY_QUEUE_KEY
 
@@ -26,6 +27,10 @@ class TestKeyPrefix(unittest.TestCase):
     def test_results_key_uses_prefix(self):
         with patch('rq.results.RQ_KEY_PREFIX', 'myapp'):
             self.assertEqual(Result.get_key('abc123'), 'myapp:results:abc123')
+
+    def test_job_history_key_uses_prefix(self):
+        with patch('rq.job_history.RQ_KEY_PREFIX', 'myapp'):
+            self.assertEqual(JobHistory.get_key('abc123'), 'myapp:job_history:abc123')
 
     def test_queue_registry_cleaning_key_uses_prefix(self):
         queue = Queue('default', connection=Redis())

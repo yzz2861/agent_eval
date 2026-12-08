@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from redis import WatchError
 
-from .defaults import CALLBACK_TIMEOUT, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
+from .defaults import CALLBACK_TIMEOUT, DEFAULT_JOB_HISTORY_TTL, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from .types import FailureCallbackType, SuccessCallbackType
 
 if TYPE_CHECKING:
@@ -213,6 +213,7 @@ class Job:
         self._failure_callback_timeout: int | None = None
         self._stopped_callback_timeout: int | None = None
         self.result_ttl: int | None = None
+        self.history_ttl: int | None = None
         self.failure_ttl: int | None = None
         self.ttl: int | None = None
         self.worker_name: str | None = None
@@ -254,6 +255,7 @@ class Job:
         kwargs: dict[str, Any] | None = None,
         connection: Redis | None = None,
         result_ttl: int | None = None,
+        history_ttl: int | None = None,
         ttl: int | None = None,
         status: JobStatus | None = None,
         description: str | None = None,
@@ -286,6 +288,8 @@ class Job:
             connection (Redis): The Redis connection to use. Defaults to None.
                 This will be "resolved" using the `resolve_connection` function when initializing the Job Class.
             result_ttl (Optional[int], optional): The amount of time in seconds the results should live.
+                Defaults to None.
+            history_ttl (Optional[int], optional): The amount of time in seconds completion history should live.
                 Defaults to None.
             ttl (Optional[int], optional): The Time To Live (TTL) for the job itself. Defaults to None.
             status (JobStatus, optional): The Job Status. Defaults to None.
@@ -380,6 +384,7 @@ class Job:
         # Extra meta data
         job.description = description or job.get_call_string()
         job.result_ttl = parse_timeout(result_ttl)
+        job.history_ttl = parse_timeout(history_ttl)
         job.failure_ttl = parse_timeout(failure_ttl)
         job.ttl = parse_timeout(ttl)
         job.timeout = parse_timeout(timeout)
@@ -1005,6 +1010,7 @@ class Job:
                 self._result = UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
         self.timeout = parse_timeout(obj.get('timeout')) if obj.get('timeout') else None
         self.result_ttl = int(obj['result_ttl']) if obj.get('result_ttl') else None
+        self.history_ttl = int(obj['history_ttl']) if obj.get('history_ttl') else None
         self.failure_ttl = int(obj['failure_ttl']) if obj.get('failure_ttl') else None
 
         # Beginning from v2.4.1, jobs are created with a status, so the fallback to CREATED
@@ -1158,6 +1164,8 @@ class Job:
             obj['webhooks'] = json.dumps([webhook.to_dict() for webhook in self.webhooks])
         if self.result_ttl is not None:
             obj['result_ttl'] = self.result_ttl
+        if self.history_ttl is not None:
+            obj['history_ttl'] = self.history_ttl
         if self.failure_ttl is not None:
             obj['failure_ttl'] = self.failure_ttl
         obj['status'] = self._status
@@ -1415,7 +1423,13 @@ class Job:
             )
             registry.remove(self, pipeline=pipeline)
 
-    def delete(self, pipeline: Pipeline | None = None, remove_from_queue: bool = True, delete_dependents: bool = False):
+    def delete(
+        self,
+        pipeline: Pipeline | None = None,
+        remove_from_queue: bool = True,
+        delete_dependents: bool = False,
+        delete_history: bool = False,
+    ):
         """Cancels the job and deletes its hash and execution results from Redis. Jobs depending
         on this job can optionally be deleted as well.
 
@@ -1423,6 +1437,8 @@ class Job:
             pipeline (Optional[Pipeline], optional): Redis' pipeline. Defaults to None.
             remove_from_queue (bool, optional): Whether the job should be removed from the queue. Defaults to True.
             delete_dependents (bool, optional): Whether job dependents should also be deleted. Defaults to False.
+            delete_history (bool, optional): Whether compact completion history should also be deleted.
+                Defaults to False.
         """
         from .results import Result
 
@@ -1442,7 +1458,16 @@ class Job:
             group = Group.fetch(self.group_id, self.connection)
             group.delete_job(self.id, pipeline=pipeline)
 
-        connection.delete(self.key, self.dependents_key, self.dependencies_key, Result.get_key(self.id))
+        connection.delete(
+            self.key,
+            self.dependents_key,
+            self.dependencies_key,
+            Result.get_key(self.id),
+        )
+        if delete_history:
+            from .job_history import JobHistory
+
+            connection.delete(JobHistory.get_key(self.id))
 
         if self.has_rate_limit:
             from .rate_limit import RateLimitRegistry
@@ -1570,6 +1595,9 @@ class Job:
         """
         return default_ttl if self.result_ttl is None else self.result_ttl
 
+    def get_history_ttl(self, default_ttl: int = DEFAULT_JOB_HISTORY_TTL) -> int:
+        return default_ttl if self.history_ttl is None else self.history_ttl
+
     # Representation
     def get_call_string(self) -> str | None:  # noqa
         """Returns a string representation of the call, formatted as a regular
@@ -1654,16 +1682,30 @@ class Job:
         self.save(pipeline=pipeline, include_meta=False, include_result=False)
         from .results import Result
 
-        Result.create(
-            self,
-            Result.Type.SUCCESSFUL,
-            return_value=self._result,
-            ttl=result_ttl,
+        if result_ttl != 0:
+            Result.create(
+                self,
+                Result.Type.SUCCESSFUL,
+                return_value=self._result,
+                ttl=result_ttl,
+                worker_name=worker_name,
+                pipeline=pipeline,
+                execution_id=execution_id,
+                execution_started_at=execution_started_at,
+                execution_ended_at=execution_ended_at,
+            )
+
+        from .job_history import JobHistory
+
+        JobHistory.record_completion(
+            self.id,
+            connection=self.connection,
+            status=JobStatus.FINISHED,
+            started_at=self.started_at,
+            ended_at=self.ended_at,
             worker_name=worker_name,
             pipeline=pipeline,
-            execution_id=execution_id,
-            execution_started_at=execution_started_at,
-            execution_ended_at=execution_ended_at,
+            ttl=self.get_history_ttl(),
         )
 
         if result_ttl != 0:

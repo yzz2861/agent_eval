@@ -68,6 +68,14 @@ after `DEFAULT_RESULT_TTL` seconds
 """
 
 
+DEFAULT_JOB_HISTORY_TTL = -1
+"""The Time To Live (TTL) in seconds to keep compact job completion history."""
+
+
+MAX_RESULT_BODY_SIZE = 16 * 1024 * 1024
+"""Maximum supported serialized size for a job result body."""
+
+
 DEFAULT_FAILURE_TTL = 31536000
 """ The Time To Live (TTL) in seconds to keep job failure information
 Means that the failure information will be expired from Redis

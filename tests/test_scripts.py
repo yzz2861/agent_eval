@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from rq import Queue
 from rq.exceptions import DuplicateJobError
 from rq.job import Job, JobStatus
+from rq.job_history import JobHistory
 from rq.scripts import acquire_or_refresh_lock, release_lock, save_unique_job, schedule_unique_job
 from tests import RQTestCase
 from tests.fixtures import say_hello
@@ -83,20 +84,17 @@ class TestSaveUniqueJob(RQTestCase):
         ttl = self.connection.ttl(job_without_ttl.key)
         self.assertEqual(ttl, -1)
 
-    def test_enqueue_job_unique_raises_on_duplicate(self):
-        """save_unique_job raises DuplicateJobError when job already exists."""
+    def test_enqueue_job_unique_redispatches_unfinished_job(self):
+        """save_unique_job replaces an unfinished job instead of adding another queue entry."""
         queue = Queue(connection=self.connection)
 
         # Create and enqueue first job
         job1 = self._create_job_for_unique_enqueue(queue, 'duplicate-job')
         save_unique_job(queue.connection, queue.key, job1, at_front=False)
 
-        # Try to enqueue second job with same ID
+        # Redispatch the same unfinished identity.
         job2 = self._create_job_for_unique_enqueue(queue, 'duplicate-job')
-        with self.assertRaises(DuplicateJobError) as context:
-            save_unique_job(queue.connection, queue.key, job2, at_front=False)
-
-        self.assertIn('duplicate-job', str(context.exception))
+        save_unique_job(queue.connection, queue.key, job2, at_front=False)
 
         # Verify only one job is in the queue
         self.assertEqual(queue.count, 1)
@@ -105,12 +103,22 @@ class TestSaveUniqueJob(RQTestCase):
         job3 = self._create_job_for_unique_enqueue(queue, 'sync-duplicate-job')
         save_unique_job(queue.connection, queue.key, job3, enqueue=False)
 
-        # Try to enqueue second job with same ID (also without pushing)
+        # Redispatch also works without adding another queue entry.
         job4 = self._create_job_for_unique_enqueue(queue, 'sync-duplicate-job')
-        with self.assertRaises(DuplicateJobError) as context:
-            save_unique_job(queue.connection, queue.key, job4, enqueue=False)
+        save_unique_job(queue.connection, queue.key, job4, enqueue=False)
+        self.assertEqual(queue.count, 1)
 
-        self.assertIn('sync-duplicate-job', str(context.exception))
+    def test_enqueue_job_unique_raises_on_completed_identity(self):
+        queue = Queue(connection=self.connection)
+        job = self._create_job_for_unique_enqueue(queue, 'completed-job')
+        save_unique_job(queue.connection, queue.key, job, at_front=False)
+        JobHistory.record_completion(job.id, connection=self.connection, status=JobStatus.FINISHED)
+
+        redispatched = self._create_job_for_unique_enqueue(queue, 'completed-job')
+        with self.assertRaises(DuplicateJobError) as context:
+            save_unique_job(queue.connection, queue.key, redispatched, at_front=False)
+
+        self.assertIn('completed-job', str(context.exception))
 
     def test_enqueue_job_unique_stores_job_data_correctly(self):
         """save_unique_job stores all job data correctly in Redis."""
@@ -186,8 +194,8 @@ class TestScheduleUniqueJob(RQTestCase):
         ttl = self.connection.ttl(job_no_ttl.key)
         self.assertEqual(ttl, -1)
 
-    def test_schedule_unique_job_raises_on_duplicate(self):
-        """schedule_unique_job raises DuplicateJobError when job already exists."""
+    def test_schedule_unique_job_redispatches_unfinished_job(self):
+        """schedule_unique_job replaces an unfinished scheduled job."""
         queue = Queue(connection=self.connection)
         registry_key = 'rq:scheduled:default'
         scheduled_time = datetime.now(timezone.utc) + timedelta(hours=1)
@@ -196,10 +204,8 @@ class TestScheduleUniqueJob(RQTestCase):
         schedule_unique_job(self.connection, queue.key, registry_key, job1, scheduled_time)
 
         job2 = self._create_job_for_schedule(queue, 'dup-sched-job')
-        with self.assertRaises(DuplicateJobError) as context:
-            schedule_unique_job(self.connection, queue.key, registry_key, job2, scheduled_time)
-
-        self.assertIn('dup-sched-job', str(context.exception))
+        schedule_unique_job(self.connection, queue.key, registry_key, job2, scheduled_time)
+        self.assertEqual(self.connection.zcard(registry_key), 1)
 
 
 class TestAcquireOrRefreshLock(RQTestCase):

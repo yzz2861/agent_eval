@@ -2,9 +2,10 @@ import tempfile
 import time
 from datetime import timedelta
 
-from rq.defaults import UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
+from rq.defaults import MAX_RESULT_BODY_SIZE, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
 from rq.executions import prepare_execution
-from rq.job import Job, Retry
+from rq.job import Job, JobStatus, Retry
+from rq.job_history import JobHistory
 from rq.queue import Queue
 from rq.registry import StartedJobRegistry
 from rq.results import Result
@@ -17,6 +18,72 @@ from .fixtures import div_by_zero, say_hello
 
 
 class TestResult(RQTestCase):
+    def test_result_ttl_zero_keeps_completion_history(self):
+        queue = Queue(connection=self.connection, is_async=False)
+        job = queue.enqueue(say_hello, result_ttl=0)
+
+        self.assertFalse(self.connection.exists(job.key))
+        self.assertFalse(self.connection.exists(Result.get_key(job.id)))
+
+        history = JobHistory.fetch(job.id, self.connection)
+        self.assertIsNotNone(history)
+        assert history is not None
+        self.assertEqual(history.status.value, JobStatus.FINISHED.value)
+        self.assertEqual(history.status, JobStatus.FINISHED)
+        self.assertIsNotNone(history.started_at)
+        self.assertIsNotNone(history.ended_at)
+
+    def test_completion_history_has_direct_compact_key(self):
+        queue = Queue(connection=self.connection, is_async=False)
+        job = queue.enqueue(say_hello, result_ttl=0)
+
+        key = JobHistory.get_key(job.id)
+        payload = self.connection.hgetall(key)
+        self.assertTrue(payload)
+        self.assertLess(self.connection.memory_usage(key) or 0, 1024)
+
+    def test_completion_history_uses_independent_ttl(self):
+        queue = Queue(connection=self.connection, is_async=False)
+        job = queue.enqueue(say_hello, result_ttl=0, history_ttl=100)
+
+        key = JobHistory.get_key(job.id)
+        self.assertFalse(self.connection.exists(Result.get_key(job.id)))
+        self.assertGreater(self.connection.ttl(key), 0)
+        self.assertLessEqual(self.connection.ttl(key), 100)
+
+    def test_completion_history_zero_ttl_is_not_retained(self):
+        queue = Queue(connection=self.connection, is_async=False)
+        job = queue.enqueue(say_hello, result_ttl=0, history_ttl=0)
+
+        self.assertFalse(self.connection.exists(JobHistory.get_key(job.id)))
+
+    def test_result_body_ttl_does_not_expire_completion_history(self):
+        queue = Queue(connection=self.connection, is_async=False)
+        job = queue.enqueue(say_hello, result_ttl=1, history_ttl=-1)
+
+        self.assertGreater(self.connection.ttl(Result.get_key(job.id)), 0)
+        self.assertEqual(self.connection.ttl(JobHistory.get_key(job.id)), -1)
+
+    def test_history_ttl_is_persisted_on_job(self):
+        queue = Queue(connection=self.connection)
+        job = queue.create_job(say_hello, history_ttl=100)
+        job.save()
+
+        fetched = Job.fetch(job.id, connection=self.connection)
+        self.assertEqual(fetched.history_ttl, 100)
+
+    def test_supports_16_mib_result_body(self):
+        queue = Queue(connection=self.connection)
+        job = queue.enqueue(say_hello)
+        body = 'x' * MAX_RESULT_BODY_SIZE
+
+        Result.create(job, Result.Type.SUCCESSFUL, ttl=10, return_value=body)
+
+        result = Result.fetch_latest(job)
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(len(result.return_value), MAX_RESULT_BODY_SIZE)
+
     def test_all_uses_job_serializer_by_default(self):
         """Result.all() defaults to the serializer configured on the Job.
 

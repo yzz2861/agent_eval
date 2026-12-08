@@ -287,9 +287,10 @@ class Result:
         key = self.get_key(self.job_id)
 
         connection = pipeline if pipeline is not None else self.connection
-        # result = connection.zadd(key, {self.serialize(): self.created_at.timestamp()})
+        if ttl == 0:
+            return None
+
         result = connection.xadd(key, self.serialize(), maxlen=10)
-        # If xadd() is called in a pipeline, it returns a pipeline object instead of stream ID
         if pipeline is None:
             self.id = result.decode()
         if ttl is not None:

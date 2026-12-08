@@ -11,6 +11,7 @@ from rq.defaults import CALLBACK_TIMEOUT
 from rq.exceptions import DeserializationError, InvalidJobOperation, NoSuchJobError
 from rq.executions import Execution
 from rq.job import Callback, Job, JobStatus, cancel_job, get_current_job
+from rq.job_history import JobHistory
 from rq.queue import Queue
 from rq.registry import (
     CanceledJobRegistry,
@@ -753,11 +754,12 @@ class TestJob(RQTestCase):
         self.assertNotIn(job, registry)
 
     def test_job_delete_removes_results(self):
-        """Deleting a job also removes its stored execution results."""
+        """Deleting a job removes result payloads but preserves completion history."""
         job = Job.create(fixtures.say_hello, connection=self.connection, status=JobStatus.FINISHED)
         job.save()
         Result.create_failure(job, ttl=-1, exc_string='failed attempt')
         Result.create(job, Result.Type.SUCCESSFUL, ttl=-1, return_value='Hello')
+        JobHistory.record_completion(job.id, connection=self.connection, status=JobStatus.FINISHED)
         other_job = Job.create(fixtures.say_hello, connection=self.connection, status=JobStatus.FINISHED)
         other_job.save()
         Result.create(other_job, Result.Type.SUCCESSFUL, ttl=-1, return_value='Other result')
@@ -767,8 +769,12 @@ class TestJob(RQTestCase):
 
         self.assertFalse(self.connection.exists(job.key))
         self.assertFalse(self.connection.exists(Result.get_key(job.id)))
+        self.assertTrue(self.connection.exists(JobHistory.get_key(job.id)))
         self.assertEqual(job.results(), [])
         self.assertEqual(other_job.return_value(), 'Other result')
+
+        job.delete(delete_history=True)
+        self.assertFalse(self.connection.exists(JobHistory.get_key(job.id)))
 
     def test_job_delete_results_with_pipeline(self):
         """Result deletion waits for the caller's pipeline to execute."""

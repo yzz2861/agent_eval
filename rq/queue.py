@@ -53,6 +53,7 @@ class EnqueueData(
             'kwargs',
             'timeout',
             'result_ttl',
+            'history_ttl',
             'ttl',
             'failure_ttl',
             'description',
@@ -83,6 +84,7 @@ class EnqueueArgs(NamedTuple):
     timeout: int | str | None
     description: str | None
     result_ttl: int | None
+    history_ttl: int | None
     ttl: int | None
     failure_ttl: int | None
     depends_on: JobDependencyType | None
@@ -547,6 +549,7 @@ class Queue:
         kwargs: dict | None = None,
         timeout: int | None = None,
         result_ttl: int | None = None,
+        history_ttl: int | None = None,
         ttl: int | None = None,
         failure_ttl: int | None = None,
         description: str | None = None,
@@ -572,6 +575,7 @@ class Queue:
             kwargs (Optional[Dict], optional): The `**kwargs` to pass to the function. Defaults to None.
             timeout (Optional[int], optional): Function timeout. Defaults to None, use -1 for infinite timeout.
             result_ttl (Optional[int], optional): Result time to live. Defaults to None.
+            history_ttl (Optional[int], optional): Completion history time to live. Defaults to None.
             ttl (Optional[int], optional): Time to live. Defaults to None.
             failure_ttl (Optional[int], optional): Failure time to live. Defaults to None.
             description (Optional[str], optional): The description. Defaults to None.
@@ -606,6 +610,7 @@ class Queue:
             raise ValueError('0 timeout is not allowed. Use -1 for infinite timeout')
 
         result_ttl = parse_timeout(result_ttl)
+        history_ttl = parse_timeout(history_ttl)
         failure_ttl = parse_timeout(failure_ttl)
 
         ttl = parse_timeout(ttl)
@@ -618,6 +623,7 @@ class Queue:
             kwargs=kwargs,
             connection=self.connection,
             result_ttl=result_ttl,
+            history_ttl=history_ttl,
             ttl=ttl,
             failure_ttl=failure_ttl,
             status=status,
@@ -721,6 +727,7 @@ class Queue:
         kwargs: dict | None = None,
         timeout: int | None = None,
         result_ttl: int | None = None,
+        history_ttl: int | None = None,
         ttl: int | None = None,
         failure_ttl: int | None = None,
         description: str | None = None,
@@ -781,6 +788,7 @@ class Queue:
             args=args,
             kwargs=kwargs,
             result_ttl=result_ttl,
+            history_ttl=history_ttl,
             ttl=ttl,
             failure_ttl=failure_ttl,
             description=description,
@@ -806,6 +814,7 @@ class Queue:
         kwargs: dict | None = None,
         timeout: int | None = None,
         result_ttl: int | None = None,
+        history_ttl: int | None = None,
         ttl: int | None = None,
         failure_ttl: int | None = None,
         description: str | None = None,
@@ -856,6 +865,7 @@ class Queue:
             kwargs,
             timeout,
             result_ttl,
+            history_ttl,
             ttl,
             failure_ttl,
             description,
@@ -895,6 +905,7 @@ class Queue:
                 'args': job_data.args,
                 'kwargs': job_data.kwargs,
                 'result_ttl': job_data.result_ttl,
+                'history_ttl': job_data.history_ttl,
                 'ttl': job_data.ttl,
                 'failure_ttl': job_data.failure_ttl,
                 'description': job_data.description,
@@ -990,7 +1001,20 @@ class Queue:
         job.ended_at = now()
         result_ttl = job.get_result_ttl(default_ttl=DEFAULT_RESULT_TTL)
         with self.connection.pipeline() as pipeline:
-            job._handle_success(result_ttl=result_ttl, pipeline=pipeline, worker_name='')
+            if result_ttl != 0:
+                job._handle_success(result_ttl=result_ttl, pipeline=pipeline, worker_name='')
+            else:
+                from .job_history import JobHistory
+
+                job.set_status(JobStatus.FINISHED, pipeline=pipeline)
+                JobHistory.record_completion(
+                    job.id,
+                    connection=job.connection,
+                    started_at=job.started_at,
+                    ended_at=job.ended_at,
+                    pipeline=pipeline,
+                    ttl=job.get_history_ttl(),
+                )
             job.cleanup(result_ttl, pipeline=pipeline)
             pipeline.execute()
         return job
@@ -1020,6 +1044,7 @@ class Queue:
         timeout = kwargs.pop('job_timeout', None)
         description = kwargs.pop('description', None)
         result_ttl = kwargs.pop('result_ttl', None)
+        history_ttl = kwargs.pop('history_ttl', None)
         ttl = kwargs.pop('ttl', None)
         failure_ttl = kwargs.pop('failure_ttl', None)
         depends_on = kwargs.pop('depends_on', None)
@@ -1046,6 +1071,7 @@ class Queue:
             timeout,
             description,
             result_ttl,
+            history_ttl,
             ttl,
             failure_ttl,
             depends_on,
@@ -1082,6 +1108,7 @@ class Queue:
             timeout,
             description,
             result_ttl,
+            history_ttl,
             ttl,
             failure_ttl,
             depends_on,
@@ -1107,6 +1134,7 @@ class Queue:
             kwargs=kwargs,
             timeout=timeout,
             result_ttl=result_ttl,
+            history_ttl=history_ttl,
             ttl=ttl,
             failure_ttl=failure_ttl,
             description=description,
@@ -1140,6 +1168,7 @@ class Queue:
             timeout,
             description,
             result_ttl,
+            history_ttl,
             ttl,
             failure_ttl,
             depends_on,
@@ -1165,6 +1194,7 @@ class Queue:
             kwargs=kwargs,
             timeout=timeout,
             result_ttl=result_ttl,
+            history_ttl=history_ttl,
             ttl=ttl,
             failure_ttl=failure_ttl,
             description=description,

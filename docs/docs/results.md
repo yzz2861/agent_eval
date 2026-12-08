@@ -16,6 +16,17 @@ _New in version 1.12.0._
 Each job execution is recorded as a `Result` object. `job.latest_result()`
 returns the most recent result, and `job.results()` returns the job's recorded
 execution history. RQ stores up to the 10 most recent results for each job.
+Successful jobs also have a compact `JobHistory` record keyed directly by job ID.
+It preserves the completion fact even when `result_ttl=0` immediately removes the result body.
+
+```python
+from rq import JobHistory
+from rq.job import JobStatus
+
+history = JobHistory.fetch('my-job-id', connection=redis)
+if history is not None and history.status == JobStatus.FINISHED:
+    print('Job finished; result body may already have expired')
+```
 
 Each `Result` has the following attributes:
 
@@ -78,6 +89,17 @@ You can do the following:
     q.enqueue(foo, result_ttl=86400)  # result expires after 1 day
     q.enqueue(foo, result_ttl=0)  # result gets deleted immediately
     q.enqueue(foo, result_ttl=-1)  # result never expires--you should delete jobs manually
+
+Use `history_ttl` to control the compact completion record independently. It defaults to
+`-1`, so a restart can still verify that the job finished after the result body expires:
+
+    q.enqueue(foo, result_ttl=0, history_ttl=86400)
+
+The result body supports payloads up to 16 MiB. The completion record stores only status,
+timestamps and worker metadata, keeping its persistent overhead below 1 KiB.
+
+`job.delete()` removes the job and result body but keeps completion history by default. Pass
+`delete_history=True` to remove the history as well and make the job ID reusable immediately.
 
 ## Asking RQ to Retry
 _New in version 2.1.0._

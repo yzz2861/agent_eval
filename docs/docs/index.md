@@ -195,15 +195,17 @@ queue = Queue(connection=Redis())
 # First enqueue succeeds
 job = queue.enqueue(send_welcome_email, user_id, job_id='welcome-email-42', unique=True)
 
-# Attempting to enqueue again with the same job_id raises DuplicateJobError
+# Unfinished identities can be redispatched; completed identities raise DuplicateJobError
 try:
     queue.enqueue(send_welcome_email, user_id, job_id='welcome-email-42', unique=True)
 except DuplicateJobError:
-    print('Job already exists!')
+    print('Job already completed!')
 ```
 
-The uniqueness constraint lasts until the job is deleted. Once a job is deleted, the same
-`job_id` can be reused:
+The same `job_id` can be redispatched while it is queued, scheduled, started, failed, stopped or
+canceled. The atomic enqueue replaces the unfinished state and removes stale queue or execution
+index entries, so redispatch works even if the original worker disappeared. A completed identity
+remains blocked until its compact `JobHistory` record expires or is removed.
 
 ```python
 job = queue.enqueue(my_task, job_id='my-job', unique=True)
