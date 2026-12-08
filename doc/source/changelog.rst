@@ -6,6 +6,8 @@ Changelog
 ------------------
 - Dropped support for Python 3.8 (:pr:`106`) `Guido Imperiale`_
 - New object :class:`KeyMap` (:pr:`110`) `Guido Imperiale`_
+- New object :class:`FileReadSession`; :class:`File` now supports versioned,
+  point-in-time read sessions with copy-on-write reclamation.
 
 
 3.0.0 - 2023-04-17

@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from zict import File
+from zict import File, FileReadSession
 from zict.tests import utils_test
 
 
@@ -46,6 +46,209 @@ def test_memmap_implementation(tmp_path, check_fd_leaks):
     # Buffer is writeable
     mv2[0] = mv2[1]
     assert mv2 == b"223"
+
+
+def test_versioned_read_session_is_consistent(tmp_path):
+    z = File(tmp_path, versioned=True)
+    for i in range(32):
+        z[str(i)] = bytes([i])
+
+    with z.read_session() as session:
+        expected = {str(i): bytes([i]) for i in range(32)}
+        assert dict(session.items()) == expected
+
+        for i in range(16, 32):
+            z[str(i)] = bytes([i + 100])
+
+        assert dict(session.items()) == expected
+        assert [session[str(i)] for i in range(32)] == list(expected.values())
+        latest = z.read_session()
+        assert latest.version == session.version + 16
+        latest.close()
+
+    reopened = File(tmp_path)
+    assert [reopened[str(i)] for i in range(16, 32)] == [
+        bytes([i + 100]) for i in range(16, 32)
+    ]
+    reopened.close()
+    z.close()
+
+
+def test_versioned_read_session_can_reopen_specific_version(tmp_path):
+    z = File(tmp_path, versioned=True)
+    z["x"] = b"v1"
+    old_session = z.read_session()
+    version = old_session.version
+    z["x"] = b"v2"
+
+    session = z.read_session(version)
+    assert session.version == version
+    assert session["x"] == b"v1"
+    assert old_session["x"] == b"v1"
+
+    session.close()
+    assert old_session["x"] == b"v1"
+    old_session.close()
+    with pytest.raises(KeyError):
+        z.read_session(version + 100)
+    z.close()
+
+
+def test_versioned_read_session_retains_deleted_values(tmp_path):
+    z = File(tmp_path, versioned=True)
+    z["x"] = b"old"
+    session = z.read_session()
+    z["x"] = b"new"
+
+    assert session["x"] == b"old"
+    assert z["x"] == b"new"
+    object_files = [
+        name for name in os.listdir(tmp_path) if not name.startswith(".zict-")
+    ]
+    assert len(object_files) == 2
+
+    session.close()
+    object_files = [
+        name for name in os.listdir(tmp_path) if not name.startswith(".zict-")
+    ]
+    assert object_files == [z.filenames["x"]]
+    z.close()
+
+
+def test_versioned_session_retains_deleted_key_until_closed(tmp_path):
+    z = File(tmp_path, versioned=True)
+    z["x"] = b"old"
+    old_filename = z.filenames["x"]
+    session = z.read_session()
+
+    del z["x"]
+    assert "x" not in z
+    assert session["x"] == b"old"
+    assert old_filename in os.listdir(tmp_path)
+
+    session.close()
+    assert old_filename not in os.listdir(tmp_path)
+    z.close()
+
+
+def test_versioned_writes_without_sessions_keep_only_live_values(tmp_path):
+    z = File(tmp_path, versioned=True)
+    for i in range(32):
+        z[str(i)] = bytes([i])
+    for i in range(16, 32):
+        z[str(i)] = bytes([i + 100])
+
+    object_files = [
+        name for name in os.listdir(tmp_path) if not name.startswith(".zict-")
+    ]
+    assert len(object_files) == 32
+    assert sorted(z.filenames.values()) == sorted(object_files)
+    z.close()
+
+
+def test_versioned_session_disk_usage_tracks_modified_objects(tmp_path):
+    z = File(tmp_path, versioned=True)
+    for i in range(32):
+        z[str(i)] = bytes([i])
+
+    session = z.read_session()
+    for i in range(16, 32):
+        z[str(i)] = bytes([i + 100])
+
+    object_files = [
+        name for name in os.listdir(tmp_path) if not name.startswith(".zict-")
+    ]
+    assert len(object_files) == 48
+
+    session.close()
+    object_files = [
+        name for name in os.listdir(tmp_path) if not name.startswith(".zict-")
+    ]
+    assert len(object_files) == 32
+    z.close()
+
+
+def test_versioned_directory_reopens_and_discards_unreferenced_old_files(tmp_path):
+    z = File(tmp_path, versioned=True)
+    z["x"] = b"old"
+    old_filename = z.filenames["x"]
+    session = z.read_session()
+    z["x"] = b"new"
+    assert old_filename in os.listdir(tmp_path)
+    session.close()
+
+    reopened = File(tmp_path)
+    assert reopened.versioned
+    assert reopened["x"] == b"new"
+    assert old_filename not in os.listdir(tmp_path)
+    reopened.close()
+    z.close()
+
+
+def test_versioned_recovery_removes_temporary_files(tmp_path):
+    z = File(tmp_path, versioned=True)
+    z["x"] = b"old"
+    tmp_filename = ".zict-tmp-manifest-crashed"
+    (tmp_path / tmp_filename).write_bytes(b"incomplete")
+
+    reopened = File(tmp_path)
+    assert reopened["x"] == b"old"
+    assert tmp_filename not in os.listdir(tmp_path)
+    reopened.close()
+    z.close()
+
+
+def test_versioned_recovery_keeps_persisted_session(tmp_path):
+    z = File(tmp_path, versioned=True)
+    z["x"] = b"old"
+    session = z.read_session()
+    old_filename = z.filenames["x"]
+    z["x"] = b"new"
+
+    reopened = File(tmp_path)
+    assert reopened["x"] == b"new"
+    assert old_filename in os.listdir(tmp_path)
+    reopened.close()
+
+    File(tmp_path).close()
+    assert old_filename in os.listdir(tmp_path)
+    session.close()
+
+    reopened = File(tmp_path)
+    assert reopened["x"] == b"new"
+    assert old_filename not in os.listdir(tmp_path)
+    reopened.close()
+    z.close()
+
+
+def test_versioned_read_session_is_read_only_and_closeable_twice(tmp_path):
+    z = File(tmp_path, versioned=True)
+    z["x"] = b"old"
+    session = z.read_session()
+
+    with pytest.raises(TypeError):
+        session["x"] = b"new"
+    with pytest.raises(TypeError):
+        del session["x"]
+
+    session.close()
+    session.close()
+    with pytest.raises(ValueError):
+        session["x"]
+    z.close()
+
+
+def test_read_session_requires_versioned_directory(tmp_path):
+    with pytest.raises(ValueError):
+        File(tmp_path).read_session()
+
+
+def test_file_read_session_is_exported_type(tmp_path):
+    z = File(tmp_path, versioned=True)
+    session = z.read_session()
+    assert isinstance(session, FileReadSession)
+    session.close()
+    z.close()
 
 
 def test_str(tmp_path, check_fd_leaks):

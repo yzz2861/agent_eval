@@ -3,6 +3,7 @@ from zict.buffer import Buffer as Buffer
 from zict.cache import Cache as Cache
 from zict.cache import WeakValueMapping as WeakValueMapping
 from zict.file import File as File
+from zict.file import FileReadSession as FileReadSession
 from zict.func import Func as Func
 from zict.keymap import KeyMap as KeyMap
 from zict.lmdb import LMDB as LMDB

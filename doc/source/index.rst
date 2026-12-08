@@ -53,6 +53,8 @@ API
    :members:
 .. autoclass:: File
    :members:
+.. autoclass:: FileReadSession
+   :members:
 .. autoclass:: Func
    :members:
 .. autoclass:: KeyMap
