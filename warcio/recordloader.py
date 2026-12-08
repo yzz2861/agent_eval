@@ -23,6 +23,7 @@ class ArcWarcRecord(object):
          self.http_headers, self.content_type, self.length) = args
         self.payload_length = kwargs.get('payload_length', -1)
         self.digest_checker = kwargs.get('digest_checker')
+        self._loader_format = None
 
     def content_stream(self):
         if not self.http_headers:
@@ -91,6 +92,7 @@ class ArcWarcRecordLoader(object):
                                      _detect_type_load_headers(stream,
                                                                statusline,
                                                                known_format))
+        original_format = the_format
 
         if the_format == 'arc':
             uri = rec_headers.get_header('uri')
@@ -156,9 +158,13 @@ class ArcWarcRecordLoader(object):
         if is_verifying:
             stream.begin_payload()
 
-        return ArcWarcRecord(the_format, rec_type,
-                             rec_headers, stream, http_headers,
-                             content_type, length, payload_length=payload_length, digest_checker=digest_checker)
+        record = ArcWarcRecord(the_format, rec_type,
+                               rec_headers, stream, http_headers,
+                               content_type, length,
+                               payload_length=payload_length,
+                               digest_checker=digest_checker)
+        record._loader_format = original_format
+        return record
 
     def wrap_digest_verifying_stream(self, stream, rec_type, rec_headers, digest_checker, length=None):
         payload_digest = rec_headers.get_header('WARC-Payload-Digest')
@@ -376,5 +382,3 @@ class ARC2WARCHeadersParser(ARCHeadersParser):
             headers.append((name, value))
 
         return ('WARC/1.0', headers)
-
-

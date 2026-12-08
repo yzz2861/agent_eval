@@ -17,6 +17,21 @@ from contextlib import closing, contextmanager
 import subprocess
 
 
+class CountingStream(object):
+    def __init__(self, data):
+        self.data = data
+        self.bytes_read = 0
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = len(self.data)
+
+        chunk = self.data[:size]
+        self.data = self.data[len(chunk):]
+        self.bytes_read += len(chunk)
+        return chunk
+
+
 #==============================================================================
 class TestArchiveIterator(object):
     def _load_archive(self, filename, offset=0, cls=ArchiveIterator,
@@ -190,6 +205,57 @@ class TestArchiveIterator(object):
 
         proc.stdout.close()
         proc.wait()
+
+    def test_unseekable_uncompressed_range_without_draining_record(self):
+        body = b'0123456789abcdef' * (32 * 1024)
+        small_body = b'small-record'
+
+        writer = BufferWARCWriter(gzip=False)
+        first = writer.create_warc_record('http://example.com/first', 'resource',
+                                           payload=BytesIO(body), length=len(body))
+        second = writer.create_warc_record('http://example.com/second', 'resource',
+                                            payload=BytesIO(small_body),
+                                            length=len(small_body))
+        writer.write_record(first)
+        writer.write_record(second)
+        archive = writer.get_contents()
+
+        source = CountingStream(archive)
+        iter_ = ArchiveIterator(source, check_digests=True)
+
+        first_record = next(iter_)
+        first_offset = iter_.get_record_offset()
+        first_length = iter_.get_record_length()
+        head = first_record.raw_stream.read(16)
+
+        assert head == body[:16]
+        assert source.bytes_read <= 32 * 1024
+        assert first_record.digest_checker.passed is None
+
+        rest = first_record.raw_stream.read()
+        assert head + rest == body
+        assert first_record.digest_checker.passed is True
+
+        second_record = next(iter_)
+        assert second_record.digest_checker.passed is None
+        assert second_record.raw_stream.read() == small_body
+        assert second_record.digest_checker.passed is True
+
+        reference = ArchiveIterator(BytesIO(archive), check_digests=True)
+        reference_first = next(reference)
+        reference_first_offset = reference.get_record_offset()
+        reference_first_length = reference.get_record_length()
+        assert reference_first.raw_stream.read() == body
+        reference_second = next(reference)
+        reference_second_offset = reference.get_record_offset()
+        reference_second_length = reference.get_record_length()
+        assert reference_second.raw_stream.read() == small_body
+
+        assert first_offset == reference_first_offset
+        assert first_length == reference_first_length
+        assert iter_.get_record_offset() == reference_second_offset
+        assert iter_.get_record_length() == reference_second_length
+        assert source.bytes_read == len(archive)
 
     def test_example_warc_trunc(self):
         """ WARC file with content-length truncated on a response record

@@ -84,6 +84,7 @@ class ArchiveIterator(six.Iterator):
         self.check_digests = check_digests
         self.err_count = 0
         self.record = None
+        self.record_consumed = False
 
         self.the_iter = self._iterate_records()
 
@@ -203,10 +204,11 @@ class ArchiveIterator(six.Iterator):
             return None
 
         # already at end of this record, don't read until it is consumed
-        if self.member_info:
+        if self.member_info and self.record_consumed:
             return None
 
         curr_offset = self.offset
+        member_info = self.member_info
 
         while True:
             b = self.record.raw_stream.read(BUFF_SIZE)
@@ -229,31 +231,60 @@ class ArchiveIterator(six.Iterator):
         if self.next_line:
             self.offset -= len(self.next_line)
 
-        length = self.offset - curr_offset
+        if member_info is None:
+            length = self.offset - curr_offset
 
-        if not self.reader.decompressor:
-            length -= empty_size
+            if not self.reader.decompressor:
+                length -= empty_size
 
-        self.member_info = (curr_offset, length)
+            member_info = (curr_offset, length)
+
+        self.member_info = member_info
+        self.record_consumed = True
         #return self.member_info
         #return next_line
 
     def get_record_offset(self):
-        if not self.member_info:
+        if self.member_info is None:
             self.read_to_end()
 
         return self.member_info[0]
 
     def get_record_length(self):
-        if not self.member_info:
+        if self.member_info is None:
             self.read_to_end()
 
         return self.member_info[1]
+
+    def _reader_position(self):
+        return self.reader.tell() - self.reader.rem_length()
+
+    def _set_member_info_from_headers(self, record, next_line,
+                                      record_offset, reader_start):
+        if self.reader.decompressor or record.length is None or record.length < 0:
+            return
+
+        is_arc_record = getattr(record, '_loader_format', None) in ('arc', 'arc2warc')
+
+        if is_arc_record:
+            if next_line is None:
+                header_length = self._reader_position() - reader_start
+            else:
+                header_length = record.rec_headers.total_len
+                header_length += len(next_line)
+        else:
+            header_length = record.rec_headers.total_len
+
+        self.member_info = (record_offset, header_length + record.length)
+        self.record_consumed = False
 
     def _next_record(self, next_line):
         """ Use loader to parse the record from the reader stream
         Supporting warc and arc records
         """
+        record_offset = self.offset
+        reader_start = self._reader_position()
+
         record = self.loader.parse_record_stream(self.reader,
                                                  next_line,
                                                  self.known_format,
@@ -262,6 +293,9 @@ class ArchiveIterator(six.Iterator):
                                                  self.check_digests)
 
         self.member_info = None
+        self.record_consumed = False
+        self._set_member_info_from_headers(record, next_line,
+                                           record_offset, reader_start)
 
         # Track known format for faster parsing of other records
         if not self.mixed_arc_warc:
@@ -282,6 +316,3 @@ class ARCIterator(ArchiveIterator):
     def __init__(self, *args, **kwargs):
         super(ARCIterator, self).__init__(*args, **kwargs)
         self.known_format = 'arc'
-
-
-
