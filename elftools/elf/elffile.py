@@ -16,12 +16,21 @@ from functools import cached_property
 from io import BytesIO
 from typing import IO, TYPE_CHECKING, Any
 
-from ..common.exceptions import ELFError, ELFParseError
+from ..common.exceptions import (
+    ELFDebugLinkIncompleteError,
+    ELFDebugLinkMismatchError,
+    ELFError,
+    ELFParseError,
+)
 from ..common.utils import elf_assert, struct_parse
-from ..dwarf.dwarf_util import _file_crc32
 from ..dwarf.dwarfinfo import DebugSectionDescriptor, DwarfConfig, DWARFInfo
 from ..ehabi.ehabiinfo import EHABIInfo
 from .constants import SHN_INDICES
+from .debuglink import (
+    DebugLinkStatus,
+    DebugLinkVerification,
+    verify_debug_link,
+)
 from .dynamic import DynamicSection, DynamicSegment
 from .gnuversions import GNUVerDefSection, GNUVerNeedSection, GNUVerSymSection
 from .hash import ELFHashSection, GNUHashSection
@@ -302,6 +311,11 @@ class ELFFile:
 
             If follow_links is True, we will try to load the external and/or supplementary
             object file (if any), and use it to resolve references and imports.
+
+            A .gnu_debuglink companion that is still arriving raises
+            ELFDebugLinkIncompleteError. A complete companion whose checksum
+            does not match raises ELFDebugLinkMismatchError. Both errors leave
+            the main file's sections and local symbols available to the caller.
         """
         # Expect that has_dwarf_info() was called, so at least .debug_info is
         # present.
@@ -315,9 +329,9 @@ class ELFFile:
         if debuglink_section and not self.has_dwarf_info(True) and follow_links and self.stream_loader:
             debuglink = struct_parse(self.structs.Gnu_debuglink, debuglink_section.stream, debuglink_section.header.sh_offset)
             with self.stream_loader(os.fsdecode(debuglink.filename)) as ext_file:
-                # Validate checksum...
-                if _file_crc32(ext_file) != debuglink.checksum:
-                    raise ELFError('The linked DWARF file does not match the checksum in the link.')
+                verification = verify_debug_link(ext_file, debuglink.checksum)
+                if verification.status is not DebugLinkStatus.MATCH:
+                    self._raise_debug_link_error(debuglink, verification)
                 ext_file.seek(0, os.SEEK_SET)
                 ext_elffile = ELFFile(ext_file, self.stream_loader)
                 # Inheriting the stream loader like that might be wrong if the supplementary DWARF link in the other file
@@ -395,6 +409,26 @@ class ELFFile:
         if follow_links:
             dwarfinfo.supplementary_dwarfinfo = self.get_supplementary_dwarfinfo(dwarfinfo)
         return dwarfinfo
+
+    def _raise_debug_link_error(self, debuglink: Container,
+                                verification: DebugLinkVerification) -> None:
+        """Raise the diagnostic matching a failed debuglink verification."""
+        filename = os.fsdecode(debuglink.filename)
+        checksum = verification.checksum
+        size = verification.size
+        if verification.status is DebugLinkStatus.INCOMPLETE:
+            raise ELFDebugLinkIncompleteError(
+                f"The linked DWARF file '{filename}' is incomplete or truncated "
+                f"after {size} bytes; its checksum cannot match until the "
+                f"complete companion has arrived.",
+                filename=filename,
+                expected_checksum=debuglink.checksum,
+                actual_checksum=checksum)
+        raise ELFDebugLinkMismatchError(
+            'The linked DWARF file does not match the checksum in the link.',
+            filename=filename,
+            expected_checksum=debuglink.checksum,
+            actual_checksum=checksum)
 
     def has_dwarf_link(self) -> bool:
         """ Whether the binary's debug info is in an
