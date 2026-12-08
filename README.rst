@@ -72,6 +72,24 @@ A special ``ArcWarcRecord.content_stream()`` function provides a stream that
 automatically decompresses and de-chunks the HTTP payload, if it is
 compressed and/or transfer-encoding chunked.
 
+Record Completeness
+~~~~~~~~~~~~~~~~~~~
+
+After a record has been read to the end of its storage member, each
+``ArcWarcRecord`` has a verifiable ``completeness`` state:
+
+- ``complete``: the record content and, for gzip input, the gzip member
+  trailer were all read successfully.
+- ``content-complete``: all declared record content was available, but the
+  final gzip member trailer (CRC/ISIZE) was missing at end-of-input.
+- ``incomplete``: the declared content itself could not be read in full.
+
+The convenience attributes ``complete``, ``content_complete``,
+``trailer_missing``, and the iterator's ``final_status`` expose these states
+as booleans or a final aggregate status. Completeness is determined in the
+same single forward pass used to read the records; earlier complete records
+keep their original offset and length.
+
 ARC Files
 ~~~~~~~~~
 

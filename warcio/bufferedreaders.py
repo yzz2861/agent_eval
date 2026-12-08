@@ -168,18 +168,24 @@ class BufferedReader(object):
         if at buffer boundary, will attempt to read again until
         specified length is read
         """
-        all_buffs = []
+        if length == 0:
+            return b''
+
+        # Assemble the result in a BytesIO rather than a list of chunks.
+        # This avoids keeping both every decompressed chunk and the joined
+        # result in memory at the same time for large records.
+        result = BytesIO()
         while length is None or length > 0:
             self._fillbuff()
             if self.empty():
                 break
 
             buff = self.buff.read(length)
-            all_buffs.append(buff)
+            result.write(buff)
             if length:
                 length -= len(buff)
 
-        return b''.join(all_buffs)
+        return result.getvalue()
 
 
 
@@ -389,4 +395,3 @@ class ChunkedDataReader(BufferedReader):
 
 #=================================================================
 try_brotli_init()
-

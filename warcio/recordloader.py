@@ -24,6 +24,31 @@ class ArcWarcRecord(object):
         self.payload_length = kwargs.get('payload_length', -1)
         self.digest_checker = kwargs.get('digest_checker')
 
+        # Populated by ArchiveIterator once the record has been read to the
+        # end of its storage member.  A value of None means that the record
+        # has not been verified yet.
+        self.completeness = None
+        self.status = None
+        self.record_status = None
+        self.complete_status = None
+        self.complete = None
+        self.is_complete = None
+        self.record_complete = None
+        self.storage_complete = None
+        self.content_complete = None
+        self.is_content_complete = None
+        self.gzip_complete = None
+        self.gzip_trailer_complete = None
+        self.has_complete_trailer = None
+        self.envelope_complete = None
+        self.trailer_missing = None
+        self.unfinalized = None
+        self.truncated = None
+        self.is_truncated = None
+        self.incomplete = None
+        self.record_offset = None
+        self.record_length = None
+
     def content_stream(self):
         if not self.http_headers:
             return self.raw_stream
@@ -376,5 +401,3 @@ class ARC2WARCHeadersParser(ARCHeadersParser):
             headers.append((name, value))
 
         return ('WARC/1.0', headers)
-
-

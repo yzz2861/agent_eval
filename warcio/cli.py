@@ -29,9 +29,9 @@ def main(args=None):
     index.add_argument('inputs', nargs='*', help='input file(s); default is stdin')
     index.add_argument('-f', '--fields', default='offset,warc-type,warc-target-uri',
             help='fields to include in json output; supported values are "offset", '
-                 '"length", "filename", "http:status", "http:{http-header}" '
-                 '(arbitrary http header), and "{warc-header}" (arbitrary warc '
-                 'record header)')
+                 '"length", "complete", "completeness"/"status", "filename", '
+                 '"http:status", "http:{http-header}" (arbitrary http header), '
+                 'and "{warc-header}" (arbitrary warc record header)')
     index.add_argument('-o', '--output', help='output file; default is stdout')
     index.set_defaults(func=indexer)
 
@@ -95,4 +95,3 @@ def recompressor(cmd):
 # ============================================================================
 if __name__ == "__main__":  #pragma: no cover
     main()
-

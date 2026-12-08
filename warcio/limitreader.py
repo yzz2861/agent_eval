@@ -4,14 +4,22 @@ class LimitReader(object):
     A reader which will not read more than specified limit
     """
 
-    def __init__(self, stream, limit):
+    def __init__(self, stream, limit, on_limit_reached=None):
         self.stream = stream
         self.limit = limit
         self._orig_limit = limit
+        self._on_limit_reached = on_limit_reached
+        self._limit_notified = False
 
     def _update(self, buff):
         length = len(buff)
         self.limit -= length
+
+        if (self.limit == 0 and not self._limit_notified and
+                self._on_limit_reached is not None):
+            self._limit_notified = True
+            self._on_limit_reached()
+
         return buff
 
     def read(self, length=None):
@@ -65,4 +73,3 @@ class LimitReader(object):
             pass
 
         return stream
-

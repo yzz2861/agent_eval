@@ -8,6 +8,45 @@ from warcio.utils import BUFF_SIZE
 import sys
 import six
 
+
+# Per-record storage completeness states.
+#
+# COMPLETE:          the record content and (for gzip input) the gzip member
+#                    trailer were both read successfully.
+# CONTENT_COMPLETE:  all declared record content was available, but the gzip
+#                    member trailer was not present at end-of-input.
+# INCOMPLETE:        the declared record content itself could not be read in
+#                    full.
+COMPLETE = 'complete'
+CONTENT_COMPLETE = 'content-complete'
+INCOMPLETE = 'incomplete'
+
+# Backwards/alternate names for the same states, useful when a caller wants to
+# describe the storage-envelope condition explicitly.
+RECORD_COMPLETE = COMPLETE
+RECORD_CONTENT_COMPLETE = CONTENT_COMPLETE
+RECORD_INCOMPLETE = INCOMPLETE
+STATUS_COMPLETE = COMPLETE
+STATUS_CONTENT_COMPLETE = CONTENT_COMPLETE
+STATUS_INCOMPLETE = INCOMPLETE
+TRAILER_MISSING = CONTENT_COMPLETE
+UNFINISHED = CONTENT_COMPLETE
+TRUNCATED = CONTENT_COMPLETE
+BROKEN = INCOMPLETE
+
+_STATUS_RANK = {COMPLETE: 0, CONTENT_COMPLETE: 1, INCOMPLETE: 2}
+
+
+class RecordCompleteness(object):
+    """ Namespace for the per-record storage completeness states."""
+    COMPLETE = COMPLETE
+    CONTENT_COMPLETE = CONTENT_COMPLETE
+    INCOMPLETE = INCOMPLETE
+    TRAILER_MISSING = CONTENT_COMPLETE
+
+
+Completeness = RecordCompleteness
+
 # ============================================================================
 class UnseekableYetTellable:
     def __init__(self, fh):
@@ -85,6 +124,17 @@ class ArchiveIterator(six.Iterator):
         self.err_count = 0
         self.record = None
 
+        # Final/worst completeness observed across all yielded records.
+        self.final_status = None
+        self.final_completeness = None
+        self.complete = None
+        self.is_complete = None
+        self.content_complete = None
+        self.is_content_complete = None
+        self.truncated = None
+        self._worst_status = None
+        self._in_read_to_end = False
+
         self.the_iter = self._iterate_records()
 
     def __iter__(self):
@@ -110,6 +160,11 @@ class ArchiveIterator(six.Iterator):
                 self.record = self._next_record(self.next_line)
                 if raise_invalid_gzip:
                     self._raise_invalid_gzip_err()
+
+                # Records without a body (or whose entire body was consumed
+                # while parsing headers) can be finalized before yielding.
+                if getattr(self.record.raw_stream, 'limit', None) == 0:
+                    self._content_finished(self.record)
 
                 yield self.record
 
@@ -206,6 +261,21 @@ class ArchiveIterator(six.Iterator):
         if self.member_info:
             return None
 
+        # Guard against reentrancy from the end-of-content callback.
+        if self._in_read_to_end:
+            return None
+
+        self._in_read_to_end = True
+        try:
+            return self._read_to_end()
+        finally:
+            self._in_read_to_end = False
+
+    def _read_to_end(self):
+        """ Read the remainder of the current record and finalize its
+        storage-completeness state.
+        """
+
         curr_offset = self.offset
 
         while True:
@@ -235,8 +305,136 @@ class ArchiveIterator(six.Iterator):
             length -= empty_size
 
         self.member_info = (curr_offset, length)
+
+        self._finalize_record_status()
         #return self.member_info
         #return next_line
+
+    def _content_finished(self, record):
+        """ Called once the declared content of a record has been consumed.
+
+        At this point it is safe to read the remaining bytes of the storage
+        member (trailing CRLF and gzip trailer) and classify the record.
+        """
+        if self._in_read_to_end or self.member_info:
+            return
+        if record is not self.record:
+            return
+        if getattr(record.raw_stream, 'limit', None) != 0:
+            return
+
+        self.read_to_end()
+
+    def _finalize_record_status(self):
+        """ Record the storage completeness state of the current record.
+
+        This is deliberately done only after the record has been read to the
+        end of its storage member.  It does not seek or re-read the input.
+        """
+        record = self.record
+        if not record:
+            return None
+
+        gzip_complete = None
+        if self.reader and self.reader.decompressor:
+            # zlib sets eof only after the complete member, including the
+            # gzip CRC/ISIZE trailer, has been consumed.  A missing trailer
+            # still produces all of the payload, so content can be complete
+            # while this remains False.
+            gzip_complete = bool(self.reader.decompressor.eof)
+
+        raw_stream = record.raw_stream
+        limit = getattr(raw_stream, 'limit', None)
+        if limit is not None:
+            content_complete = limit == 0
+        elif record.length is not None and record.length >= 0:
+            content_complete = True
+        elif gzip_complete is None:
+            content_complete = True
+        else:
+            # No declared length: only the gzip member end can tell us that
+            # the available content was read completely.
+            content_complete = bool(gzip_complete)
+
+        if not content_complete:
+            status = INCOMPLETE
+        elif gzip_complete is False:
+            status = CONTENT_COMPLETE
+        else:
+            status = COMPLETE
+
+        trailer_missing = status == CONTENT_COMPLETE
+
+        record.completeness = status
+        record.status = status
+        record.record_status = status
+        record.complete_status = status
+        record.complete = status == COMPLETE
+        record.is_complete = record.complete
+        record.record_complete = record.complete
+        record.storage_complete = record.complete
+        record.content_complete = content_complete
+        record.is_content_complete = content_complete
+        record.gzip_complete = gzip_complete
+        record.gzip_trailer_complete = gzip_complete
+        record.has_complete_trailer = gzip_complete
+        record.envelope_complete = (status == COMPLETE)
+        record.trailer_missing = trailer_missing
+        record.unfinalized = trailer_missing
+        record.truncated = status != COMPLETE
+        record.is_truncated = record.truncated
+        record.incomplete = status == INCOMPLETE
+
+        if self.member_info:
+            record.record_offset = self.member_info[0]
+            record.record_length = self.member_info[1]
+            record.offset = self.member_info[0]
+
+        self._observe_status(status)
+        return status
+
+    def _observe_status(self, status):
+        if status is None:
+            return
+        if (self._worst_status is None or
+                _STATUS_RANK[status] > _STATUS_RANK[self._worst_status]):
+            self._worst_status = status
+
+        self.final_status = self._worst_status
+        self.final_completeness = self._worst_status
+        self.complete = self._worst_status == COMPLETE
+        self.is_complete = self.complete
+        self.content_complete = self._worst_status != INCOMPLETE
+        self.is_content_complete = self.content_complete
+        self.truncated = self._worst_status != COMPLETE
+
+    def get_record_completeness(self):
+        """ Return the completeness state of the current record.
+
+        Reading is performed sequentially, and the record is read to the
+        end of its storage member if that has not happened already.
+        """
+        if not self.record:
+            return None
+
+        if not self.member_info:
+            self.read_to_end()
+        elif self.record.completeness is None:
+            self._finalize_record_status()
+
+        return self.record.completeness
+
+    def get_record_complete(self):
+        """ Return True only when the current record and its storage
+        envelope (if any) are complete.
+        """
+        return self.get_record_completeness() == COMPLETE
+
+    def get_record_status(self):
+        return self.get_record_completeness()
+
+    def get_final_status(self):
+        return self.final_status
 
     def get_record_offset(self):
         if not self.member_info:
@@ -263,6 +461,12 @@ class ArchiveIterator(six.Iterator):
 
         self.member_info = None
 
+        record.record_offset = self.offset
+        record.offset = self.offset
+        if hasattr(record.raw_stream, 'limit'):
+            record.raw_stream._on_limit_reached = (
+                lambda rec=record: self._content_finished(rec))
+
         # Track known format for faster parsing of other records
         if not self.mixed_arc_warc:
             self.known_format = record.format
@@ -282,6 +486,3 @@ class ARCIterator(ArchiveIterator):
     def __init__(self, *args, **kwargs):
         super(ARCIterator, self).__init__(*args, **kwargs)
         self.known_format = 'arc'
-
-
-

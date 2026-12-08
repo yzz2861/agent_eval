@@ -1,6 +1,7 @@
 from __future__ import print_function
 
 from warcio.archiveiterator import ArchiveIterator
+from warcio.archiveiterator import CONTENT_COMPLETE
 from warcio.exceptions import ArchiveLoadFailed
 from warcio.utils import fsspec_open
 
@@ -46,6 +47,11 @@ class Checker(object):
                 rec_type = record.rec_headers.get_header('WARC-Type')
                 rec_offset = it.get_record_offset()
 
+                status_msg = None
+                if record.completeness == CONTENT_COMPLETE:
+                    self.exit_value = 1
+                    status_msg = 'content complete, gzip trailer missing'
+
                 if record.digest_checker.passed is False:
                     self.exit_value = 1
                     output = list(record.digest_checker.problems) 
@@ -60,12 +66,14 @@ class Checker(object):
                     else:
                         d_msg = 'no digest to check'
 
-                if d_msg or output:
+                if d_msg or output or status_msg:
                     if not printed_filename:
                         print(filename)
                         printed_filename = True
                     print(' ', 'offset', rec_offset, 'WARC-Record-ID', rec_id, rec_type)
                     if d_msg:
                         print('   ', d_msg)
+                    if status_msg:
+                        print('   ', status_msg)
                     for o in output:
                         print('   ', o)

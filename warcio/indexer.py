@@ -67,6 +67,11 @@ class Indexer(object):
             value = str(it.get_record_offset())
         elif name == 'length':
             value = str(it.get_record_length())
+        elif name in ('complete', 'is-complete', 'is_complete'):
+            value = str(it.get_record_complete()).lower()
+        elif name in ('completeness', 'status', 'complete-status',
+                      'complete_status', 'record-status', 'record_status'):
+            value = it.get_record_completeness()
         elif name == 'filename':
             value = os.path.basename(filename)
         elif name == 'http:status':
@@ -85,5 +90,4 @@ class Indexer(object):
 
     def _write_line(self, out, index, record, filename):
         out.write(json.dumps(index) + '\n')
-
 
