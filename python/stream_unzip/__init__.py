@@ -35,7 +35,10 @@ def stream_unzip(
     chunk_size: int=_DEFAULT_CHUNK_SIZE,
     allow_zip64: bool=True,
     allowed_encryption_mechanisms: Container[_Encryption]=_ALL_ENCRYPTIONS,
-) -> Generator[Tuple[bytes, int, Generator[bytes, Any, None]], Any, None]:
+    allow_skip: bool=False,
+    allow_skipping: bool=False,
+    skip_unfinished: bool=False,
+) -> Generator[Tuple[bytes, int, '_UnzippedChunks'], Any, None]:
     local_file_header_signature = b'PK\x03\x04'
     local_file_header_struct = Struct('<H2sHHHIIIHH')
     zip64_compressed_size = 0xFFFFFFFF
@@ -488,9 +491,250 @@ def stream_unzip(
                 raise UnexpectedSignatureError(signature)
 
     for file_name, file_size, unzipped_chunks in all():
-        yield file_name, file_size, unzipped_chunks
-        for _ in unzipped_chunks:
+        chunks = _UnzippedChunks(unzipped_chunks)
+        yield file_name, file_size, chunks
+
+        if chunks.exhausted:
+            continue
+
+        if chunks.skip_requested:
+            chunks.drain_after_skip()
+        elif allow_skip or allow_skipping or skip_unfinished:
+            chunks.skip()
+        else:
+            for _ in chunks:
+                pass
             raise UnfinishedIterationError()
+
+
+class SkipResult:
+    """The outcome of explicitly abandoning the rest of a member's body."""
+
+    __slots__ = ('status', 'validation_status', 'error', 'validated')
+
+    def __init__(self, status: str, error: Optional[Exception]=None, validated: bool=True, validation_status: Optional[str]=None):
+        self.status = status
+        self.validation_status = validation_status
+        self.error = error
+        self.validated = validated
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+    @property
+    def valid(self) -> Optional[bool]:
+        if not self.validated:
+            return None
+        if self.validation_status == 'invalid':
+            return False
+        return self.error is None
+
+    @property
+    def exception(self) -> Optional[Exception]:
+        return self.error
+
+    @property
+    def integrity_status(self) -> Optional[str]:
+        return self.validation_status
+
+    @property
+    def state(self) -> str:
+        return self.status
+
+    def raise_if_error(self):
+        if self.error is not None:
+            raise self.error
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+    def __repr__(self) -> str:
+        return 'SkipResult(status={!r}, validation_status={!r}, error={!r}, validated={!r})'.format(
+            self.status, self.validation_status, self.error, self.validated
+        )
+
+
+class _UnzippedChunks:
+    """A member body that can be read normally or explicitly abandoned.
+
+    Iterating normally has the same semantics as before. Calling skip() drains
+    the remaining compressed bytes through the normal decompressor and checks,
+    so the archive position advances exactly once and the next local header can
+    be read. Integrity failures of a skipped member are reported on the result
+    instead of preventing a later selected member from being read. Explicit
+    abandonment is tracked separately from normal completion so that a caller
+    that simply moves on without reading or skipping still gets
+    UnfinishedIterationError.
+    """
+
+    __slots__ = (
+        '_chunks', '_exhausted', '_failed', '_skip_requested',
+        'status', 'validation_status', 'error', 'result'
+    )
+
+    def __init__(self, chunks: Generator[bytes, Any, None]):
+        self._chunks = chunks
+        self._exhausted = False
+        self._failed = False
+        self._skip_requested = False
+        self.status: Optional[str] = None
+        self.validation_status: Optional[str] = None
+        self.error: Optional[Exception] = None
+        self.result: Optional[SkipResult] = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        if self._exhausted or self._failed:
+            raise StopIteration
+
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            self._exhausted = True
+            if self.status is None:
+                self.status = 'complete'
+            if self.validation_status is None:
+                self.validation_status = 'valid'
+            raise
+        except IntegrityError as e:
+            self.error = e
+            self._failed = True
+            raise
+        except BaseException as e:
+            if isinstance(e, Exception) and self.error is None:
+                self.error = e
+            self._failed = True
+            raise
+
+    @property
+    def exhausted(self) -> bool:
+        return self._exhausted
+
+    @property
+    def skip_requested(self) -> bool:
+        return self._skip_requested
+
+    @property
+    def valid(self) -> Optional[bool]:
+        if self.error is not None:
+            return False
+        if self.validation_status is None:
+            return None
+        return self.validation_status == 'valid'
+
+    @property
+    def skipped(self) -> bool:
+        return self._skip_requested
+
+    @property
+    def done(self) -> bool:
+        return self._exhausted
+
+    @property
+    def skip_result(self) -> Optional[SkipResult]:
+        return self.result
+
+    @property
+    def skip_status(self) -> Optional[str]:
+        return self.status
+
+    @property
+    def integrity_status(self) -> Optional[str]:
+        return self.validation_status
+
+    @property
+    def exception(self) -> Optional[Exception]:
+        return self.error
+
+    @property
+    def state(self) -> Optional[str]:
+        return self.status
+
+    @property
+    def closed(self) -> bool:
+        return self._skip_requested
+
+    def _set_result(self):
+        self.result = SkipResult(
+            self.status or 'skipped', self.error, self.validation_status in ('valid', 'invalid'), self.validation_status
+        )
+        return self.result
+
+    def skip(self, validate: bool=True, raise_on_error: bool=False) -> SkipResult:
+        """Explicitly abandon the rest of this member.
+
+        The remaining body is consumed through the existing decoder rather than
+        by seeking, so compressed input is read only once and memory stays
+        bounded by chunk_size. Integrity errors are retained on the returned
+        SkipResult (and on this object's ``error`` attribute). Set
+        ``raise_on_error=True`` to raise one instead. ``validate=False`` is
+        accepted for callers that only want the abandonment contract; the body
+        is still drained safely, but its integrity outcome is not asserted.
+        """
+        self._skip_requested = True
+
+        if not self._exhausted and not self._failed:
+            try:
+                for _ in self:
+                    pass
+            except IntegrityError as e:
+                self.error = e
+                self._exhausted = True
+            except BaseException:
+                raise
+
+        if not self._exhausted:
+            self._exhausted = True
+
+        self.status = 'skipped'
+        if not validate:
+            self.validation_status = 'not-checked'
+            self.error = None
+        elif self.error is not None:
+            self.validation_status = 'invalid'
+        else:
+            self.validation_status = 'valid'
+
+        self._set_result()
+        if raise_on_error and self.error is not None:
+            raise self.error
+        return self.result
+
+    def drain_after_skip(self):
+        if self._exhausted or self._failed:
+            return
+        try:
+            for _ in self:
+                pass
+        except IntegrityError:
+            self._exhausted = True
+        else:
+            self._exhausted = True
+
+    def close(self, validate: bool=True) -> None:
+        """Explicitly abandon this member, naming the generator-style operation."""
+        self.skip(validate=validate)
+
+    def discard(self) -> SkipResult:
+        return self.skip()
+
+    def abandon(self) -> SkipResult:
+        return self.skip()
+
+    def drain(self) -> SkipResult:
+        return self.skip()
+
+    def skip_remaining(self) -> SkipResult:
+        return self.skip()
+
+    def send(self, value):
+        return self._chunks.send(value)
+
+    def throw(self, *args):
+        return self._chunks.throw(*args)
 
 
 async def async_stream_unzip(
@@ -499,7 +743,10 @@ async def async_stream_unzip(
     chunk_size: int=_DEFAULT_CHUNK_SIZE,
     allow_zip64: bool=True,
     allowed_encryption_mechanisms: Container[_Encryption]=_ALL_ENCRYPTIONS,
-) -> AsyncGenerator[Tuple[bytes, int, AsyncGenerator[bytes, None]], None]:
+    allow_skip: bool=False,
+    allow_skipping: bool=False,
+    skip_unfinished: bool=False,
+) -> AsyncGenerator[Tuple[bytes, int, Any], None]:
     async def to_async_iterable(sync_iterable):
         # asyncio.to_thread is not available until Python 3.9, and StopIteration doesn't get
         # propagated by run_in_executor, so we use a sentinel to detect the end of the iterable
@@ -529,6 +776,45 @@ async def async_stream_unzip(
                 break
             yield value
 
+    class AsyncUnzippedChunks:
+        def __init__(self, sync_chunks):
+            self._sync_chunks = sync_chunks
+            self._chunks = to_async_iterable(sync_chunks)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return await self._chunks.__anext__()
+
+        async def skip(self, validate: bool=True, raise_on_error: bool=False):
+            if trio is not None:
+                return await trio.to_thread.run_sync(
+                    lambda: self._sync_chunks.skip(validate, raise_on_error)
+                )
+            return await loop.run_in_executor(
+                None, lambda: self._sync_chunks.skip(validate, raise_on_error)
+            )
+
+        async def aclose(self):
+            return await self.skip()
+
+        @property
+        def status(self):
+            return self._sync_chunks.status
+
+        @property
+        def validation_status(self):
+            return self._sync_chunks.validation_status
+
+        @property
+        def error(self):
+            return self._sync_chunks.error
+
+        @property
+        def result(self):
+            return self._sync_chunks.result
+
     # A slightly complex dance to both find the asyncio event loop and to work out if we're not in
     # asyncio event loop and instead in trio
     trio = None
@@ -547,10 +833,13 @@ async def async_stream_unzip(
         chunk_size=chunk_size,
         allow_zip64=allow_zip64,
         allowed_encryption_mechanisms=allowed_encryption_mechanisms,
+        allow_skip=allow_skip,
+        allow_skipping=allow_skipping,
+        skip_unfinished=skip_unfinished,
     )
 
     async for name, size, chunks in to_async_iterable(unzipped_chunks):
-        yield name, size, to_async_iterable(chunks)
+        yield name, size, AsyncUnzippedChunks(chunks)
 
 
 class UnzipError(Exception):

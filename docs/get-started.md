@@ -43,4 +43,24 @@ for file_name, file_size, unzipped_chunks in stream_unzip(zipped_chunks()):
         print(chunk)
 ```
 
+If a member is not needed, explicitly abandon its remaining body with `skip()` (or
+the generator-style `close()`). The rest of the compressed body is still consumed
+through the normal decoder, so the input is read only once and the next member can
+be read from the correct position:
+
+```python
+for file_name, file_size, unzipped_chunks in stream_unzip(zipped_chunks()):
+    if file_name != b'keep.dat':
+        result = unzipped_chunks.skip()
+        if result.error is not None:
+            print('skipped invalid member:', file_name, result.error)
+        continue
+    for chunk in unzipped_chunks:
+        print(chunk)
+```
+
+Explicitly skipping records the member as skipped, including its integrity status,
+without raising `UnfinishedIterationError`. A caller that moves to the next member
+without reading or skipping the current body still gets the original error.
+
 The file name and file size are extracted as reported from the file. If you don't trust the creator of the ZIP file, these should be treated as untrusted input.

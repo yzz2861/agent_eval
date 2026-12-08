@@ -28,7 +28,8 @@ def stream_unzip(
         stream_unzip.AES_192,
         stream_unzip.AES_256,
     ),
-) -> Generator[Tuple[bytes, int, Generator[bytes, Any, None]], Any, None]:
+    allow_skip: bool=False,
+) -> Generator[Tuple[bytes, int, _UnzippedChunks], Any, None]:
 ```
 
 <hr class="govuk-section-break govuk-section-break--l">
@@ -42,17 +43,18 @@ def stream_unzip(
 | chunk_size                              | int             | How many bytes to fetch from `zipfile_chunks` before attempting to process them
 | allow_zip64                             | bool            | Whether to allow ZIP64 member files.
 | allowed_<wbr>encryption_<wbr>mechanisms | Container       | The allowed encryption mechanisms of the ZIP. If a member file with an encryption type is encountered an exception is thrown. See [Encryption types](/api/encryption-types/) for more details.
+| allow_skip                              | bool            | Whether moving to the next member without reading or explicitly skipping the current body should skip it instead of raising `UnfinishedIterationError`.
 
 
 ### Returns
 
 #### Type
 
-Generator[Tuple[bytes, int, Generator[bytes, Any, None]], Any, None]
+Generator[Tuple[bytes, int, _UnzippedChunks], Any, None]
 
 #### Type
 
-Each item yielded by the generator is a member file, which is a tuple of file name, size in bytes of the member file, and a generator of the bytes of the member file.
+Each item yielded by the generator is a member file, which is a tuple of file name, size in bytes of the member file, and an iterable of the bytes of the member file. The iterable also has `skip()` (and `close()`) for explicitly abandoning the remaining body while advancing to the next member.
 
 <hr class="govuk-section-break govuk-section-break--l govuk-section-break--visible">
 
@@ -81,7 +83,8 @@ async def async_stream_unzip(
         stream_unzip.AES_192,
         stream_unzip.AES_256,
     ),
-) -> AsyncGenerator[Tuple[bytes, int, AsyncGenerator[bytes, None]], None]:
+    allow_skip: bool=False,
+) -> AsyncGenerator[Tuple[bytes, int, Any], None]:
 ```
 
 <hr class="govuk-section-break govuk-section-break--l">
@@ -95,17 +98,18 @@ async def async_stream_unzip(
 | chunk_size                              | int                  | How many bytes to fetch from `zipfile_chunks` before attempting to process them
 | allow_zip64                             | bool                 | Whether to allow ZIP64 member files.
 | allowed_<wbr>encryption_<wbr>mechanisms | Container            | The allowed encryption mechanisms of the ZIP. If a member file with an encryption type is encountered an exception is thrown. See [Encryption types](/api/encryption-types/) for more details.
+| allow_skip                              | bool                 | Whether moving to the next member without reading or explicitly skipping the current body should skip it instead of raising `UnfinishedIterationError`.
 
 
 ### Returns
 
 #### Type
 
-AsyncGenerator[Tuple[bytes, int, AsyncGenerator[bytes, None]], None]
+AsyncGenerator[Tuple[bytes, int, Any], None]
 
 #### Description
 
-Each item yielded by the async generator is a member file, which is a tuple of file name, size in bytes of the member file, and a async generator of the bytes of the member file.
+Each item yielded by the async generator is a member file, which is a tuple of file name, size in bytes of the member file, and an async iterable of the bytes of the member file. The async iterable also has `await skip()` (and `await aclose()`) for explicitly abandoning the remaining body while advancing to the next member.
 
 <hr class="govuk-section-break govuk-section-break--l govuk-section-break--visible">
 
