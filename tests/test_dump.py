@@ -2,6 +2,7 @@ from click.testing import CliRunner
 from sqlite_diffable import cli
 import sqlite_utils
 import json
+import sqlite3
 
 
 def test_dump(one_table_db, tmpdir):
@@ -40,7 +41,8 @@ def test_dump_all(two_tables_db, tmpdir):
 def test_dump_exclude(two_tables_db, tmpdir):
     output_dir = tmpdir / "out"
     result = CliRunner().invoke(
-        cli.cli, ["dump", two_tables_db, str(output_dir), "--all", "--exclude", "second_table"]
+        cli.cli,
+        ["dump", two_tables_db, str(output_dir), "--all", "--exclude", "second_table"],
     )
     assert result.exit_code == 0, result.output
     assert (output_dir / "one_table.ndjson").exists()
@@ -87,3 +89,68 @@ def test_load(two_tables_db, tmpdir):
         {"id": 1, "name": "Stacey"},
         {"id": 2, "name": "Tilda"},
     ]
+
+
+def test_dump_writes_complete_snapshot_manifest(one_table_db, tmpdir):
+    output_dir = tmpdir / "out"
+    result = CliRunner().invoke(
+        cli.cli, ["dump", one_table_db, str(output_dir), "one_table"]
+    )
+    assert result.exit_code == 0, result.output
+    manifest = json.loads((output_dir / "_snapshot.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "complete"
+    assert isinstance(manifest["schema_version"], int)
+    assert len(manifest["tables"]) == 1
+    table = manifest["tables"][0]
+    assert table["name"] == "one_table"
+    assert table["columns"] == ["id", "name"]
+    assert (
+        table["schema"]
+        == "CREATE TABLE [one_table] (\n   [id] INTEGER PRIMARY KEY,\n   [name] TEXT\n)"
+    )
+    assert table["ndjson"] == "one_table.ndjson"
+    assert table["metadata"] == "one_table.metadata.json"
+    assert table["rows"] == 3
+    assert table["bytes"] > 0
+    assert len(table["sha256"]) == 64
+
+
+def test_load_refuses_partial_snapshot(tmpdir):
+    output_dir = tmpdir / "out"
+    output_dir.mkdir()
+    (output_dir / "_snapshot.json").write_text(
+        json.dumps({"format": "sqlite-diffable-snapshot", "status": "failed"}),
+        encoding="utf-8",
+    )
+    restore_db = tmpdir / "restore.db"
+    result = CliRunner().invoke(cli.cli, ["load", str(restore_db), str(output_dir)])
+    assert result.exit_code == 1
+    assert "status is 'failed'" in result.output
+
+
+def test_load_refuses_rows_with_missing_values(tmpdir):
+    output_dir = tmpdir / "out"
+    output_dir.mkdir()
+    (output_dir / "t.metadata.json").write_text(
+        json.dumps(
+            {
+                "name": "t",
+                "columns": ["id", "name", "extra"],
+                "schema": "CREATE TABLE [t] ([id] INTEGER PRIMARY KEY, [name] TEXT, [extra] TEXT DEFAULT 'x')",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (output_dir / "t.ndjson").write_text('[1, "Stacey"]\n', encoding="utf-8")
+    restore_db = tmpdir / "restore.db"
+    result = CliRunner().invoke(cli.cli, ["load", str(restore_db), str(output_dir)])
+    assert result.exit_code == 1
+    assert "refusing to fill missing values with defaults" in result.output
+    conn = sqlite3.connect(str(restore_db))
+    assert (
+        conn.execute(
+            "select 1 from sqlite_master where type = 'table' and name = 't'"
+        ).fetchone()
+        is None
+    )
+    conn.close()

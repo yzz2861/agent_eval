@@ -108,3 +108,21 @@ That file for the `redirects_redirect.ndjson` table might look like this:
 [2, "feeds.simonwillison.net", "swn-entries", "https://simonwillison.net/atom/entries/", "2017-10-01T21:12:32.478849+00:00"]
 [3, "feeds.simonwillison.net", "swn-links", "https://simonwillison.net/atom/links/", "2017-10-01T21:12:54.820729+00:00"]
 ```
+
+The data and its metadata are written from a single SQLite read transaction, so
+the rows, column list and `CREATE TABLE` schema all belong to the same database
+snapshot. The dump uses WAL mode and streams rows directly to disk, which means
+writers (including `ALTER TABLE` statements) can continue while a dump is in
+progress and the export does not need to retain the table in Python memory.
+
+Each dump directory also contains a `_snapshot.json` manifest. It records the
+snapshot's `schema_version`, the tables that were exported, their columns and
+schemas, row counts and content hashes. While a dump is running its status is
+`in_progress`; it becomes `complete` only after every table has been written. If
+the whole snapshot cannot be exported the status is set to `failed` and an
+error is recorded instead of leaving callers to guess whether a partial export
+is usable.
+
+`load` refuses to restore a dump whose manifest is not `complete`, and refuses
+rows whose value count does not exactly match the declared columns. Missing
+values are never silently filled in using SQLite column defaults.
