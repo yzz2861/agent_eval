@@ -171,6 +171,7 @@ if TYPE_CHECKING:
     from zarr.codecs.sharding import IndexLocation, ShardingCodec
     from zarr.core.buffer import Buffer
     from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar
+    from zarr.core.partial_chunks import PartialChunkRead, PartialChunkReport
     from zarr.storage import StoreLike
     from zarr.types import AnyArray, AnyAsyncArray, ArrayV2, ArrayV3, AsyncArrayV2, AsyncArrayV3
 
@@ -2983,6 +2984,38 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
                 prototype=prototype,
             )
         )
+
+    def inspect_partial_chunks(
+        self,
+        selection: Any = None,
+        *,
+        include_values: bool = True,
+        retry_attempts: int = 2,
+    ) -> PartialChunkReport:
+        """Inspect chunks touched by selection without raising on a short chunk.
+
+        Returns a structured report with complete neighboring chunks and a
+        unique coordinate-level diagnosis for missing or truncated chunks.
+        """
+        from zarr.core.partial_chunks import inspect_partial_chunks
+
+        return inspect_partial_chunks(
+            self,
+            selection,
+            include_values=include_values,
+            retry_attempts=retry_attempts,
+        )
+
+    def read_partial_chunks(
+        self,
+        selection: Any = None,
+        *,
+        retry_attempts: int = 2,
+    ) -> PartialChunkRead:
+        """Read touched chunks while retaining explicit incomplete-chunk state."""
+        from zarr.core.partial_chunks import read_partial_chunks
+
+        return read_partial_chunks(self, selection, retry_attempts=retry_attempts)
 
     def set_basic_selection(
         self,
