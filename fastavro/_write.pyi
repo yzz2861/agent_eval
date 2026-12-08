@@ -31,6 +31,7 @@ class Writer(GenericWriter):
     sync_interval: int
     compression_level: Optional[int]
     block_writer: Callable
+    confirmed_offset: Optional[int]
     def __init__(
         self,
         fo: Union[IO, BinaryEncoder],

@@ -22,7 +22,7 @@ from .validation import _validate
 from .read import HEADER_SCHEMA, SYNC_SIZE, MAGIC, reader
 from .logical_writers import LOGICAL_WRITERS
 from .schema import extract_record_type, extract_logical_type, parse_schema
-from ._write_common import _is_appendable
+from ._write_common import _is_appendable, _recover_appendable
 from .types import Schema, NamedSchemas
 
 
@@ -524,6 +524,7 @@ class Writer(GenericWriter):
         self.block_count = 0
         self.sync_interval = sync_interval
         self.compression_level = compression_level
+        self.confirmed_offset = None
 
         if _is_appendable(self.encoder._fo):
             # Seed to the beginning to read the header
@@ -537,9 +538,14 @@ class Writer(GenericWriter):
             codec = avro_reader.metadata.get("avro.codec", "null")
 
             self.sync_marker = header["sync"]
+            header_end = self.encoder._fo.tell()
+
+            self.confirmed_offset = _recover_appendable(
+                self.encoder._fo, header_end, self.sync_marker
+            )
 
             # Seek to the end of the file
-            self.encoder._fo.seek(0, 2)
+            self.encoder._fo.seek(self.confirmed_offset)
 
             self.block_writer = BLOCK_WRITERS[codec]
         else:

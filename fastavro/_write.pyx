@@ -23,7 +23,7 @@ from ._logical_writers import LOGICAL_WRITERS
 from ._validation import _validate
 from ._read import HEADER_SCHEMA, SYNC_SIZE, MAGIC, reader
 from ._schema import extract_record_type, extract_logical_type, parse_schema
-from ._write_common import _is_appendable
+from ._write_common import _is_appendable, _recover_appendable
 
 CYTHON_MODULE = 1  # Tests check this to confirm whether using the Cython code.
 
@@ -649,6 +649,7 @@ cdef class Writer:
     cdef public long64 sync_interval
     cdef public object block_writer
     cdef public object compression_level
+    cdef public object confirmed_offset
     cdef public dict _named_schemas
     cdef public dict options
 
@@ -673,6 +674,7 @@ cdef class Writer:
         self.block_count = 0
         self.sync_interval = sync_interval
         self.compression_level = compression_level
+        self.confirmed_offset = None
         self.options = options
 
         if _is_appendable(self.fo):
@@ -685,9 +687,14 @@ cdef class Writer:
             codec = avro_reader.metadata.get("avro.codec", "null")
 
             self.sync_marker = header["sync"]
+            header_end = self.fo.tell()
+
+            self.confirmed_offset = _recover_appendable(
+                self.fo, header_end, self.sync_marker
+            )
 
             # Seek to the end of the file
-            self.fo.seek(0, 2)
+            self.fo.seek(self.confirmed_offset)
 
             self.block_writer = BLOCK_WRITERS[codec]
         else:
