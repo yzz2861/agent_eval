@@ -802,6 +802,8 @@ __all__ = [
     'PREDICTOR',
     'RESUNIT',
     'SAMPLEFORMAT',
+    'TagEndpointReport',
+    'TagWindow',
     'TIFF',
     '_TIFF',  # private
     'FileCache',
@@ -854,6 +856,8 @@ __all__ = [
     'read_micromanager_metadata',
     'read_ndtiff_index',
     'read_scanimage_metadata',
+    'read_tag_endpoints',
+    'read_tag_window',
     'repeat_nd',
     'reshape_axes',
     'reshape_nd',
@@ -6439,6 +6443,17 @@ class TiffPage:
                     if code in TIFF.TAG_STRUCTURAL
                     else logger().warning
                 )(f'<TiffTag.fromfile> raised {exc!r:.128}')
+                try:
+                    partial_tag = TiffTag.fromfile(
+                        parent,
+                        offset=tagoffset + i * tagsize_,
+                        header=tagdata,
+                        validate=False,
+                    )
+                except Exception:
+                    pass
+                else:
+                    tags.add(partial_tag)
                 continue
             tags.add(tag)
 
@@ -10762,6 +10777,328 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
 
 
 @final
+class TagWindow:
+    """Decoded values and verified boundary for a contiguous tag window.
+
+    The values are read directly from the tag's value range.  The complete
+    tag value is neither read nor cached by this result.
+    """
+
+    __slots__ = (
+        'available_bytes',
+        'available_count',
+        'byteorder',
+        'code',
+        'confirmed_start',
+        'confirmed_stop',
+        'declared_count',
+        'dtype',
+        'partial_bytes',
+        'start',
+        'stop',
+        'tag_complete',
+        'value_offset',
+        'values',
+    )
+
+    def __init__(
+        self,
+        *,
+        code: int,
+        dtype: int,
+        byteorder: ByteOrder,
+        declared_count: int,
+        value_offset: int,
+        start: int,
+        stop: int,
+        values: tuple[Any, ...],
+        available_count: int,
+        available_bytes: int,
+        partial_bytes: int,
+        confirmed_start: int,
+        confirmed_stop: int,
+        tag_complete: bool,
+    ) -> None:
+        self.code = code
+        self.dtype = dtype
+        self.byteorder = byteorder
+        self.declared_count = declared_count
+        self.value_offset = value_offset
+        self.start = start
+        self.stop = stop
+        self.values = values
+        self.available_count = available_count
+        self.available_bytes = available_bytes
+        self.partial_bytes = partial_bytes
+        self.confirmed_start = confirmed_start
+        self.confirmed_stop = confirmed_stop
+        self.tag_complete = tag_complete
+
+    @property
+    def complete(self) -> bool:
+        """True if every requested item was read and decoded completely."""
+        return (
+            self.confirmed_start == self.start
+            and self.confirmed_stop == self.stop
+            and len(self.values) == self.stop - self.start
+        )
+
+    @property
+    def truncated(self) -> bool:
+        """True if the tag body or requested window is not fully verified."""
+        return not self.tag_complete or not self.complete
+
+    @property
+    def requested_range(self) -> tuple[int, int]:
+        """Requested half-open item range."""
+        return self.start, self.stop
+
+    @property
+    def confirmed_range(self) -> tuple[int, int]:
+        """Confirmed half-open item range within the requested window."""
+        return self.confirmed_start, self.confirmed_stop
+
+    @property
+    def available_range(self) -> tuple[int, int]:
+        """Complete items physically available from the tag value start."""
+        return 0, self.available_count
+
+    @property
+    def missing_count(self) -> int:
+        """Declared complete items not backed by complete bytes."""
+        return max(0, self.declared_count - self.available_count)
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self.values)
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __getitem__(self, index: int) -> Any:
+        return self.values[index]
+
+    def __repr__(self) -> str:
+        return (
+            f'<tifffile.TagWindow code={self.code} '
+            f'range=({self.start}, {self.stop}) '
+            f'values={len(self.values)} '
+            f'declared_count={self.declared_count} '
+            f'complete={self.complete}>'
+        )
+
+
+@final
+class TagEndpointReport:
+    """Verified head and tail windows of a long tag."""
+
+    __slots__ = (
+        'available_tail',
+        'byteorder',
+        'code',
+        'declared_count',
+        'head',
+        'tail',
+    )
+
+    def __init__(
+        self,
+        *,
+        code: int,
+        byteorder: ByteOrder,
+        declared_count: int,
+        head: TagWindow,
+        tail: TagWindow,
+        available_tail: TagWindow,
+    ) -> None:
+        self.code = code
+        self.byteorder = byteorder
+        self.declared_count = declared_count
+        self.head = head
+        self.tail = tail
+        self.available_tail = available_tail
+
+    @property
+    def values(self) -> tuple[Any, ...]:
+        """Confirmed head values followed by confirmed tail values."""
+        return self.head.values + self.tail.values
+
+    @property
+    def verified_values(self) -> tuple[Any, ...]:
+        """Head values followed by the last physically available values."""
+        return self.head.values + self.available_tail.values
+
+    @property
+    def complete(self) -> bool:
+        """True if both endpoint windows and the whole tag boundary verify."""
+        return (
+            self.head.complete
+            and self.tail.complete
+            and self.head.tag_complete
+            and self.tail.tag_complete
+        )
+
+    @property
+    def truncated(self) -> bool:
+        """True if either endpoint or the declared tag body is incomplete."""
+        return not self.complete
+
+    @property
+    def available_count(self) -> int:
+        return self.head.available_count
+
+    @property
+    def confirmed_range(self) -> tuple[int, int]:
+        return self.head.available_range
+
+    def __iter__(self) -> Iterator[Any]:
+        return iter(self.values)
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __getitem__(self, index: int) -> Any:
+        return self.values[index]
+
+    def __repr__(self) -> str:
+        return (
+            f'<tifffile.TagEndpointReport code={self.code} '
+            f'declared_count={self.declared_count} '
+            f'complete={self.complete}>'
+        )
+
+
+def _unpack_tag_window_values(
+    data: bytes,
+    dtype: int,
+    byteorder: ByteOrder,
+) -> tuple[Any, ...]:
+    """Decode complete fixed-size values in a bounded tag byte window."""
+    if not data:
+        return ()
+    if dtype in {1, 2, 7}:
+        return tuple(data)
+
+    dataformat = TIFF.DATA_FORMATS[dtype]
+    units_per_item = int(dataformat[:-1])
+    item_count = len(data) // struct.calcsize(dataformat)
+    struct_format = f'{byteorder}{item_count * units_per_item}{dataformat[-1]}'
+    unpacked = struct.unpack(struct_format, data)
+    if units_per_item == 1:
+        return unpacked
+    return tuple(
+        unpacked[index : index + units_per_item]
+        for index in range(0, len(unpacked), units_per_item)
+    )
+
+
+def _read_tag_window(
+    tag: TiffTag,
+    start: int,
+    stop: int,
+) -> TagWindow:
+    """Read and decode one bounded contiguous window from a TiffTag."""
+    try:
+        dataformat = TIFF.DATA_FORMATS[tag.dtype]
+    except KeyError as exc:
+        msg = f'<tifffile.TiffTag {tag.code}> unsupported dtype {tag.dtype!r}'
+        raise TiffFileError(msg) from exc
+
+    item_size = struct.calcsize(dataformat)
+    declared_count = int(tag.count)
+    start = int(start)
+    stop = int(stop)
+    if start < 0:
+        start += declared_count
+    if stop < 0:
+        stop += declared_count
+    if (
+        not 0 <= start <= declared_count
+        or not 0 <= stop <= declared_count
+        or start > stop
+    ):
+        msg = (
+            f'<tifffile.TiffTag {tag.code}> invalid window '
+            f'({start=}, {stop=}) for count {declared_count}'
+        )
+        raise ValueError(msg)
+
+    fh = tag.parent.filehandle
+    byteorder = tag.parent.tiff.byteorder
+    value_offset = int(tag.valueoffset)
+    declared_bytes = declared_count * item_size
+    file_size = int(fh.size)
+
+    if value_offset < 0 or file_size < 0:
+        physical_bytes = 0
+    else:
+        physical_bytes = max(
+            0,
+            min(file_size, value_offset + declared_bytes) - value_offset,
+        )
+    available_count = min(declared_count, physical_bytes // item_size)
+    partial_bytes = physical_bytes - available_count * item_size
+
+    read_start = start
+    read_stop = min(stop, available_count)
+    data = b''
+    confirmed_stop = read_start
+    was_closed = fh.closed
+    if was_closed:
+        warnings.warn(
+            f'{tag!r} reading tag window from closed file',
+            UserWarning,
+            stacklevel=3,
+        )
+        fh.open()
+
+    try:
+        if read_stop > read_start:
+            read_offset = value_offset + read_start * item_size
+            read_size = (read_stop - read_start) * item_size
+            with fh.lock:
+                position = fh.tell()
+                try:
+                    fh.seek(read_offset)
+                    chunks: list[bytes] = []
+                    remaining = read_size
+                    while remaining > 0:
+                        chunk = fh.read(remaining)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    data = b''.join(chunks)
+                finally:
+                    fh.seek(position)
+
+            decodable_size = len(data) - (len(data) % item_size)
+            data = data[:decodable_size]
+            confirmed_stop = read_start + len(data) // item_size
+
+        values = _unpack_tag_window_values(data, int(tag.dtype), byteorder)
+        tag_complete = value_offset >= 0 and physical_bytes == declared_bytes
+        return TagWindow(
+            code=int(tag.code),
+            dtype=int(tag.dtype),
+            byteorder=byteorder,
+            declared_count=declared_count,
+            value_offset=value_offset,
+            start=start,
+            stop=stop,
+            values=values,
+            available_count=available_count,
+            available_bytes=physical_bytes,
+            partial_bytes=partial_bytes,
+            confirmed_start=read_start,
+            confirmed_stop=confirmed_stop,
+            tag_complete=tag_complete,
+        )
+    finally:
+        if was_closed:
+            fh.close()
+
+
+@final
 class TiffTag:
     """TIFF tag structure.
 
@@ -11116,6 +11453,81 @@ class TiffTag:
         """Number of bytes of tag value in file."""
         return self.count * struct.calcsize(TIFF.DATA_FORMATS[self.dtype])
 
+    def read_window(
+        self,
+        start: int | slice = 0,
+        stop: int | None = None,
+        *,
+        count: int | None = None,
+    ) -> TagWindow:
+        """Read a bounded contiguous window of tag values.
+
+        Parameters:
+            start:
+                Zero-based start item index, or a slice.  Negative indices
+                are relative to the declared tag count.
+            stop:
+                Exclusive stop item index.  Defaults to the declared count.
+            count:
+                Number of items to read from start when stop is not given.
+
+        The requested bytes are read with bounded seeks and reads.  The tag's
+        full value and the TiffTag value cache are not populated.  If the tag
+        body is shorter than declared, the returned TagWindow reports the
+        confirmed prefix and the unconfirmed declared range separately.
+
+        """
+        if isinstance(start, slice):
+            if stop is not None or count is not None:
+                msg = 'slice start cannot be combined with stop or count'
+                raise TypeError(msg)
+            start_index, stop_index, step = start.indices(self.count)
+            if step != 1:
+                msg = 'tag windows only support unit strides'
+                raise ValueError(msg)
+            return _read_tag_window(self, start_index, stop_index)
+
+        start_index = int(start)
+        if count is not None:
+            if stop is not None:
+                msg = 'stop and count cannot both be specified'
+                raise TypeError(msg)
+            stop_index = start_index + int(count)
+        else:
+            stop_index = self.count if stop is None else int(stop)
+        return _read_tag_window(self, start_index, stop_index)
+
+    def read_head(self, count: int = 2) -> TagWindow:
+        """Read the first count values of the tag."""
+        count = max(0, min(int(count), self.count))
+        return self.read_window(0, count)
+
+    def read_tail(self, count: int = 2) -> TagWindow:
+        """Read the last count declared values of the tag."""
+        count = max(0, min(int(count), self.count))
+        return self.read_window(self.count - count, self.count)
+
+    def read_endpoints(self, count: int = 2) -> TagEndpointReport:
+        """Read the first and last count values with boundary status."""
+        head = self.read_head(count)
+        tail = self.read_tail(count)
+        if tail.tag_complete and tail.complete:
+            available_tail = tail
+        else:
+            available_start = max(0, tail.available_count - count)
+            available_tail = self.read_window(
+                available_start,
+                tail.available_count,
+            )
+        return TagEndpointReport(
+            code=self.code,
+            byteorder=self.parent.tiff.byteorder,
+            declared_count=self.count,
+            head=head,
+            tail=tail,
+            available_tail=available_tail,
+        )
+
     def astuple(self) -> TagTuple:
         """Return tag code, dtype, count, and encoded value.
 
@@ -11454,6 +11866,25 @@ class TiffTag:
         else:
             line += '\n' + value
         return line
+
+
+def read_tag_window(
+    tag: TiffTag,
+    start: int | slice = 0,
+    stop: int | None = None,
+    *,
+    count: int | None = None,
+) -> TagWindow:
+    """Read a bounded window from a TiffTag."""
+    return tag.read_window(start, stop, count=count)
+
+
+def read_tag_endpoints(
+    tag: TiffTag,
+    count: int = 2,
+) -> TagEndpointReport:
+    """Read the head and tail windows of a TiffTag."""
+    return tag.read_endpoints(count)
 
 
 @final
