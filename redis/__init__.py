@@ -1,4 +1,18 @@
 from redis import asyncio  # noqa
+from redis.aof_recovery import (
+    AofRecoveryResult,
+    AofReplayResult,
+    AofTransactionConflictError,
+    AofTransactionError,
+    AofTransactionGroup,
+    AofTransactionReconciler,
+    AofTransactionReport,
+    encode_aof_transaction_group,
+    inspect_aof_transaction,
+    recover_aof_transaction,
+    replay_aof_transaction,
+    transaction_marker_key,
+)
 from redis.backoff import default_backoff
 from redis.client import Redis, StrictRedis
 from redis.driver_info import DriverInfo
@@ -71,11 +85,19 @@ VERSION = tuple(map(int_or_str, __version__.split(".")))
 
 
 __all__ = [
+    "AofRecoveryResult",
+    "AofReplayResult",
+    "AofTransactionConflictError",
+    "AofTransactionError",
+    "AofTransactionGroup",
+    "AofTransactionReconciler",
+    "AofTransactionReport",
     "AuthenticationError",
     "AuthenticationWrongNumberOfArgsError",
     "BlockingConnectionPool",
     "BusyLoadingError",
     "ChannelType",
+    "encode_aof_transaction_group",
     "ChildDeadlockedError",
     "ClusterKeyspaceNotifications",
     "Connection",
@@ -86,6 +108,7 @@ __all__ = [
     "DataError",
     "DriverInfo",
     "EventType",
+    "inspect_aof_transaction",
     "from_url",
     "default_backoff",
     "InvalidPipelineStack",
@@ -105,12 +128,14 @@ __all__ = [
     "MaxConnectionsError",
     "OutOfMemoryError",
     "PubSubError",
+    "recover_aof_transaction",
     "ReadOnlyError",
     "Redis",
     "RedisCluster",
     "RedisClusterException",
     "RedisError",
     "ResponseError",
+    "replay_aof_transaction",
     "Sentinel",
     "SentinelConnectionPool",
     "SentinelManagedConnection",
@@ -120,6 +145,7 @@ __all__ = [
     "StrictRedis",
     "Subscription",
     "TimeoutError",
+    "transaction_marker_key",
     "UnixDomainSocketConnection",
     "WatchError",
 ]

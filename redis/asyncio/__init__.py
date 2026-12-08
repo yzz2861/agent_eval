@@ -1,3 +1,10 @@
+from redis.asyncio.aof_recovery import (
+    AsyncAofTransactionReconciler,
+    inspect_aof_transaction,
+    read_transaction_state,
+    recover_aof_transaction,
+    replay_aof_transaction,
+)
 from redis.asyncio.client import Redis, StrictRedis
 from redis.asyncio.cluster import RedisCluster
 from redis.asyncio.connection import (
@@ -39,6 +46,7 @@ from redis.exceptions import (
 from redis.typing import Subscription
 
 __all__ = [
+    "AsyncAofTransactionReconciler",
     "AsyncClusterKeyspaceNotifications",
     "AsyncKeyspaceNotifications",
     "AsyncKeyspaceNotificationsInterface",
@@ -71,4 +79,8 @@ __all__ = [
     "TimeoutError",
     "UnixDomainSocketConnection",
     "WatchError",
+    "inspect_aof_transaction",
+    "read_transaction_state",
+    "recover_aof_transaction",
+    "replay_aof_transaction",
 ]
