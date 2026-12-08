@@ -1,5 +1,6 @@
 ### RQ 3.0.1 (Unreleased)
 
+* Multi-queue dequeue now hands jobs off through the source queue's intermediate queue, and unfinished handoffs are recovered instead of moved to `FailedJobRegistry`.
 * Workers now fall back to `CLIENT LIST` when redis-py cannot parse a `CLIENT INFO` response. Thanks @anish-yen!
 * Execution heartbeats now restore expired execution records, and `Job.delete()` works even when execution records are missing or incomplete. Thanks @swarnakumar!
 * The worker's scheduler now honors the configured `job_class` and `queue_class`. Thanks @ericdelorefice!

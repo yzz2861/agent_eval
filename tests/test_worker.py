@@ -1178,6 +1178,20 @@ class TestWorker(RQTestCase):
         worker.work(burst=True)
         self.assertIsNone(self.connection.lpos(queue.intermediate_queue_key, job.id))
 
+    def test_multi_queue_work_removes_key_from_intermediate_queue(self):
+        """A successful multi-queue job is not left behind as a stale handoff."""
+        foo = Queue('foo', connection=self.connection)
+        bar = Queue('bar', connection=self.connection)
+        job = bar.enqueue(say_hello)
+
+        worker = Worker([foo, bar], connection=self.connection)
+        worker.work(burst=True)
+
+        self.assertEqual(job.get_status(), JobStatus.FINISHED)
+        self.assertIsNone(self.connection.lpos(bar.intermediate_queue_key, job.id))
+        self.assertIsNone(self.connection.lpos(foo.intermediate_queue_key, job.id))
+        self.assertEqual(bar.intermediate_queue.get_job_ids(), [])
+
     def test_work_unicode_friendly(self):
         """Worker processes work with unicode description, then quits."""
         q = Queue('foo', connection=self.connection)

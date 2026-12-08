@@ -1381,7 +1381,7 @@ class BaseWorker:
 
         self._work_horse_killed_handler(job, retpid, ret_val, rusage)
 
-    def prepare_job_execution(self, job: Job, remove_from_intermediate_queue: bool = False) -> None:
+    def prepare_job_execution(self, job: Job, remove_from_intermediate_queue: bool = True) -> None:
         """Performs misc bookkeeping like updating states prior to
         job execution.
         """
@@ -1393,11 +1393,12 @@ class BaseWorker:
 
             job.prepare_for_execution(self.name, pipeline=pipeline)
             pipeline.persist(job.key)
-            if remove_from_intermediate_queue:
+            if remove_from_intermediate_queue and job.origin:
                 from ..queue import Queue
 
                 queue = Queue(job.origin, connection=self.connection)
                 pipeline.lrem(queue.intermediate_queue_key, 1, job.id)
+                pipeline.delete(queue.intermediate_queue.get_first_seen_key(job.id))
             pipeline.execute()
             self.log.debug('Worker %s: job preparation finished.', self.name)
 
@@ -1666,8 +1667,9 @@ class BaseWorker:
             bool: True after finished.
         """
         try:
-            remove_from_intermediate_queue = len(self.queues) == 1
-            self.prepare_job_execution(job, remove_from_intermediate_queue)
+            # Both single- and multi-queue dequeue hand the job off through its source
+            # queue's intermediate list, so the handoff is cleared for either case.
+            self.prepare_job_execution(job, remove_from_intermediate_queue=True)
 
             job.started_at = now()
             timeout = job.timeout or self.queue_class.DEFAULT_TIMEOUT

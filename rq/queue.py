@@ -44,6 +44,21 @@ from .webhook import Webhook
 logger = logging.getLogger('rq.queue')
 
 
+# Atomically move the first available job from any of the watched queues into that
+# queue's intermediate queue. This gives multi-queue dequeue the same recoverable
+# handoff semantics as single-queue BLMOVE, in a single round trip.
+DEQUEUE_MULTI_SCRIPT = """
+local queue_count = #KEYS / 2
+for i = 1, queue_count do
+    local job_id = redis.call('LMOVE', KEYS[i], KEYS[queue_count + i], 'LEFT', 'RIGHT')
+    if job_id then
+        return {KEYS[i], job_id}
+    end
+end
+return nil
+"""
+
+
 class EnqueueData(
     namedtuple(
         'EnqueueData',
@@ -1730,6 +1745,51 @@ class Queue:
             return None
 
     @classmethod
+    def _dequeue_multiple(cls, connection: Redis, queue_keys: Sequence[str], timeout: int | None):
+        """Dequeue from more than one queue while preserving the handoff.
+
+        The non-blocking path atomically moves the first available job into its source
+        queue's intermediate queue in a single Lua call, so a crash after dequeue can
+        recover the job from the intermediate queue. When an empty queue set is being
+        waited on, BLPOP blocks on all queues and the returned job is immediately
+        appended to the matching intermediate queue before this method returns.
+
+        Args:
+            connection (Redis): The Redis connection
+            queue_keys (Sequence[str]): The queue keys, in priority order
+            timeout (Optional[int]): None for non-blocking, > 0 to block
+
+        Raises:
+            ValueError: If timeout of 0 was passed
+            DequeueTimeout: If no job arrived before the timeout
+
+        Returns:
+            Optional[Tuple[str, Any]]: The source queue key and job id, or None
+        """
+        if timeout == 0:
+            raise ValueError('RQ does not support indefinite timeouts. Please pick a timeout value > 0')
+
+        intermediate_keys = [IntermediateQueue.get_intermediate_queue_key(queue_key) for queue_key in queue_keys]
+        result = connection.eval(DEQUEUE_MULTI_SCRIPT, len(queue_keys) * 2, *queue_keys, *intermediate_keys)
+        if result is not None:
+            return result
+
+        if timeout is None:
+            return None
+
+        colored_queues = ', '.join(map(str, [green(str(queue)) for queue in queue_keys]))
+        logger.debug('Starting BLPOP operation for queues %s with timeout of %d', colored_queues, timeout)
+        result = connection.blpop(queue_keys, timeout)
+        if result is None:
+            logger.debug('BLPOP timeout, no jobs found on queues %s', colored_queues)
+            raise DequeueTimeout(timeout, queue_keys)
+
+        queue_key, job_id = result
+        queue_key = as_text(queue_key)
+        connection.rpush(IntermediateQueue.get_intermediate_queue_key(queue_key), job_id)
+        return queue_key, job_id
+
+    @classmethod
     def dequeue_any(
         cls,
         queues: Iterable[Queue],
@@ -1768,7 +1828,7 @@ class Queue:
             if len(queue_keys) == 1:
                 result = cls.lmove(connection, queue_keys[0], timeout)
             else:
-                result = cls.lpop(queue_keys, timeout, connection=connection)
+                result = cls._dequeue_multiple(connection, queue_keys, timeout)
             if result is None:
                 return None
             queue_key, job_id = map(as_text, result)
