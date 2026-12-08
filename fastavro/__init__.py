@@ -48,6 +48,7 @@ import fastavro.read
 import fastavro.write
 import fastavro.schema
 import fastavro.validation
+import fastavro.projection
 
 reader = fastavro.read.reader
 json_reader = fastavro.json_read.json_reader
@@ -59,5 +60,12 @@ schemaless_writer = fastavro.write.schemaless_writer
 is_avro = fastavro.read.is_avro
 validate = fastavro.validation.validate
 parse_schema = fastavro.schema.parse_schema
+read_projection = fastavro.projection.read_projection
+ProjectionReader = fastavro.projection.ProjectionReader
+BlockProjection = fastavro.projection.BlockProjection
+ProjectionError = fastavro.projection.ProjectionError
+ProjectionTruncated = fastavro.projection.ProjectionTruncated
+ProjectionFormatError = fastavro.projection.ProjectionFormatError
+CompressedBlockError = fastavro.projection.CompressedBlockError
 
 __all__ = [n for n in locals().keys() if not n.startswith("_")] + ["__version__"]

@@ -1183,6 +1183,28 @@ class reader(file_reader[AvroMessage]):
             self._elems = _elems()
 
         else:
+            if self.reader_schema is not None:
+                # Bounded projection fast path: record projections over
+                # container files stream/decompress with a fixed window and
+                # discard skipped fields in chunks instead of materializing
+                # whole blocks/values.  The regular path remains for all
+                # other schema shapes and codecs.
+                from .projection import try_bounded_projection
+
+                bounded_reader = try_bounded_projection(
+                    self.decoder.fo, self.reader_schema, self.options
+                )
+                if bounded_reader is not None:
+                    self._projection_reader = bounded_reader
+                    self._header = bounded_reader._header
+                    self.metadata = bounded_reader.metadata
+                    self.codec = bounded_reader.codec
+                    self.writer_schema = bounded_reader.writer_schema
+                    self.reader_schema = bounded_reader.projection_schema
+                    self._named_schemas = bounded_reader._named_schemas
+                    self._elems = bounded_reader
+                    return
+
             self._read_header()
 
             self._elems = _iter_avro_records(
