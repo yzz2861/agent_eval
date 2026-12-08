@@ -1,0 +1,107 @@
+{
+  "sqlite-utils": {
+    "upstream": "https://github.com/simonw/sqlite-utils",
+    "upstream_commit": "74c0b6cdce3e9234cdbcc0e3fcb339d950f04f19",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/7e091c7fd7714d2c80f28277cd0679a715437d57",
+    "license": "Apache-2.0",
+    "licenses": [
+      "LICENSE"
+    ],
+    "python": "3.12",
+    "setup_command": "python3.12 -m pip install pytest click click-default-group python-dateutil sqlite-fts4 tabulate pluggy pytest-httpx",
+    "test_command": "python3.12 -m pytest -q -o addopts= -p no:cacheprovider tests/test_atomic.py tests/test_foreign_keys.py tests/test_create.py",
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    }
+  },
+  "durus": {
+    "upstream": "https://github.com/nascheme/durus",
+    "upstream_commit": "d0ae46d9a3910de18fed0b229319ef01974bb4e2",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/a75b31d3fb33d62c4893796ece249ab2ced3f986",
+    "license": "MIT and CNRI Durus license",
+    "licenses": [
+      "LICENSE.txt",
+      "doc/LICENSE_CNRI.txt"
+    ],
+    "python": "3.12",
+    "setup_command": "python3.12 -m pip install pytest",
+    "test_command": "python3.12 -m pytest -q -o addopts= -p no:cacheprovider test/test_file_storage.py test/test_shelf.py",
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    }
+  },
+  "construct": {
+    "upstream": "https://github.com/construct/construct",
+    "upstream_commit": "28c6e5779f2b76d55474914607291a3821502000",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/abeac6dc6d0f6ec376cf09ccfa7007f2fa38d1a7",
+    "license": "MIT",
+    "licenses": [
+      "LICENSE"
+    ],
+    "python": "3.12",
+    "setup_command": "python3.12 -m pip install pytest",
+    "test_command": "python3.12 -m pytest -q -o addopts= -p no:cacheprovider tests/test_core.py tests/lib/test_bitstream.py -k 'greedy or prefixed or rawcopy or checksum or pointer or fixedsized or bitstruct or array'",
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    }
+  },
+  "msgpack-python": {
+    "upstream": "https://github.com/msgpack/msgpack-python",
+    "upstream_commit": "e3a7160bfa8b91591dd27d7b2fb1301001876360",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/0df3005a7f9843cfd46946ad7bf4d3ea3025110d",
+    "license": "Apache-2.0",
+    "licenses": [
+      "COPYING"
+    ],
+    "python": "3.12",
+    "setup_command": "python3.12 -m pip install pytest",
+    "test_command": "python3.12 -m pytest -q -o addopts= -p no:cacheprovider test/test_seq.py test/test_read_size.py test/test_timestamp.py test/test_unpack.py",
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+      "MSGPACK_PUREPYTHON": "1"
+    }
+  },
+  "dpkt": {
+    "upstream": "https://github.com/kbandla/dpkt",
+    "upstream_commit": "4f8958eb4b375b38d0ab6ffadf2da9b24395394d",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/86a1363b332fc6d79921f3440e16fe14d75e47c7",
+    "license": "BSD-3-Clause",
+    "licenses": [
+      "LICENSE"
+    ],
+    "python": "3.12",
+    "setup_command": "python3.12 -m pip install pytest",
+    "test_command": "python3.12 -m pytest -q -o addopts= -p no:cacheprovider dpkt/pcap.py dpkt/pcapng.py",
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    }
+  },
+  "zodb": {
+    "upstream": "https://github.com/zopefoundation/ZODB",
+    "upstream_commit": "df6c7546b43d9d00aa95c9add5dc9d7b149543ab",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/3c4e23e0727fefbc9a1b6979728b276eec967dca",
+    "license": "ZPL-2.1",
+    "licenses": [
+      "LICENSE.txt",
+      "COPYRIGHT.txt"
+    ],
+    "python": "3.12",
+    "setup_command": "python3.12 -m pip install pytest transaction persistent BTrees ZConfig zc.lockfile zodbpickle zope.interface zope.deferredimport zope.testing zope.testrunner zope.event",
+    "test_command": "python3.12 -m unittest -q ZODB.tests.testFileStorage.FileStorageTests.test_record_iternext ZODB.tests.testFileStorage.FileStorageTests.test_save_after_load_with_no_index ZODB.tests.testFileStorage.FileStorageTests.testFlushAfterTruncate",
+    "environment": {
+      "PYTHONPATH": "src:python:lib:.",
+      "PYTHONDONTWRITEBYTECODE": "1",
+      "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"
+    }
+  }
+}
