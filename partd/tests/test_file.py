@@ -1,7 +1,11 @@
-from partd.file import File
-
+import pickle
 import shutil
 import os
+import tempfile
+import builtins
+from unittest import mock
+
+from partd.file import File
 
 
 def test_partd():
@@ -78,3 +82,205 @@ def test_del():
 def test_specify_dirname():
     with File(dir=os.getcwd()) as f:
         assert os.getcwd() in f.path
+
+
+def test_recovery_completes_unfinished_batch_without_touching_other_partition():
+    path = tempfile.mkdtemp()
+    batch_id = '0123456789abcdef0123456789abcdef'
+    try:
+        p = File(path)
+        p.append({'east': b'old-east', 'west': b'old-west', 'other': b'kept'})
+
+        p = File(path)
+        metadata = {
+            'batch_id': batch_id,
+            'keys': ['east', 'west'],
+            'offsets': {'east': 8, 'west': 8},
+            'lengths': {'east': 8, 'west': 8},
+        }
+        payload = {
+            'metadata': metadata,
+            'values': {'east': b'new-east', 'west': b'new-west'},
+        }
+        os.makedirs(p._transactions_path(), exist_ok=True)
+        with open(p._journal_path(batch_id), 'wb') as f:
+            pickle.dump(payload, f)
+        with open(p.filename('east'), 'ab') as f:
+            f.write(b'new-east')
+
+        recovered = File(path)
+        assert recovered.get(['east', 'west', 'other']) == [
+            b'old-eastnew-east', b'old-westnew-west', b'kept']
+        assert os.listdir(recovered._transactions_path()) == []
+
+        os.makedirs(recovered._transactions_path(), exist_ok=True)
+        with open(recovered._journal_path(batch_id), 'wb') as f:
+            pickle.dump(payload, f)
+        retried = File(path)
+        assert retried.get(['east', 'west']) == [
+            b'old-eastnew-east', b'old-westnew-west']
+        assert os.listdir(retried._transactions_path()) == []
+
+        reopened = File(path)
+        reopened.append({'east': b'new-east', 'west': b'new-west'})
+        assert reopened.get(['east', 'west', 'other']) == [
+            b'old-eastnew-eastnew-east',
+            b'old-westnew-westnew-west',
+            b'kept',
+        ]
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_recovery_completes_committed_batch_already_applied_to_all_partitions():
+    path = tempfile.mkdtemp()
+    batch_id = 'fedcba9876543210fedcba9876543210'
+    try:
+        p = File(path)
+        p.append({'east': b'old-east', 'west': b'old-west'})
+        metadata = {
+            'batch_id': batch_id,
+            'keys': ['east', 'west'],
+            'offsets': {'east': 8, 'west': 8},
+            'lengths': {'east': 8, 'west': 8},
+        }
+        payload = {
+            'metadata': metadata,
+            'values': {'east': b'new-east', 'west': b'new-west'},
+        }
+        os.makedirs(p._transactions_path(), exist_ok=True)
+        with open(p._journal_path(batch_id), 'wb') as f:
+            pickle.dump(payload, f)
+        with open(p.filename('east'), 'ab') as f:
+            f.write(b'new-east')
+        with open(p.filename('west'), 'ab') as f:
+            f.write(b'new-west')
+
+        recovered = File(path)
+        assert recovered.get(['east', 'west']) == [
+            b'old-eastnew-east', b'old-westnew-west']
+        assert os.listdir(recovered._transactions_path()) == []
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_recovery_only_reads_pending_batch_journal():
+    path = tempfile.mkdtemp()
+    batch_id = 'abcdef0123456789abcdef0123456789'
+    payload_size = 64 * 1024
+    try:
+        p = File(path)
+        p.append({'east': b'old', 'west': b'old', 'other': b'kept'})
+        payload = {
+            'metadata': {
+                'batch_id': batch_id,
+                'keys': ['east', 'west'],
+                'offsets': {'east': 3, 'west': 3},
+                'lengths': {
+                    'east': payload_size,
+                    'west': payload_size,
+                },
+            },
+            'values': {
+                'east': b'e' * payload_size,
+                'west': b'w' * payload_size,
+            },
+        }
+        os.makedirs(p._transactions_path(), exist_ok=True)
+        journal_path = p._journal_path(batch_id)
+        with open(journal_path, 'wb') as f:
+            pickle.dump(payload, f)
+        journal_size = os.path.getsize(journal_path)
+
+        original_open = builtins.open
+        read_sizes = []
+
+        class TrackingFile:
+            def __init__(self, path, *args, **kwargs):
+                self.handle = original_open(path, *args, **kwargs)
+
+            def read(self, *args, **kwargs):
+                data = self.handle.read(*args, **kwargs)
+                read_sizes.append(len(data))
+                return data
+
+            def __getattr__(self, name):
+                return getattr(self.handle, name)
+
+            def __enter__(self):
+                self.handle.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.handle.__exit__(*args)
+
+        with mock.patch('builtins.open', side_effect=TrackingFile) as opened:
+            File(path)
+
+        opened_paths = [call.args[0] for call in opened.call_args_list]
+        assert not any(opened_path.endswith('other') for opened_path in opened_paths)
+        assert journal_size <= 256 * 1024
+        assert sum(read_sizes) <= 256 * 1024
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_successful_append_removes_journal_and_reopens_without_scan():
+    path = tempfile.mkdtemp()
+    try:
+        p = File(path)
+        p.append({'east': b'old', 'west': b'old'})
+        assert os.path.isdir(p._transactions_path())
+        assert os.listdir(p._transactions_path()) == []
+
+        reopened = File(path)
+        assert reopened.get(['east', 'west']) == [b'old', b'old']
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_recovery_removes_pending_journal_without_atomic_commit():
+    path = tempfile.mkdtemp()
+    batch_id = '1234567890abcdef1234567890abcdef'
+    try:
+        p = File(path)
+        p.append({'east': b'old', 'west': b'old'})
+        os.makedirs(p._transactions_path(), exist_ok=True)
+        pending_path = p._pending_journal_path(batch_id)
+        with open(pending_path, 'wb') as f:
+            pickle.dump({'metadata': {}, 'values': {}}, f)
+
+        reopened = File(path)
+        assert not os.path.exists(pending_path)
+        assert reopened.get(['east', 'west']) == [b'old', b'old']
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_recovery_preserves_batch_when_partition_has_partial_value():
+    path = tempfile.mkdtemp()
+    batch_id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    try:
+        p = File(path)
+        p.append({'east': b'old', 'west': b'old'})
+        metadata = {
+            'batch_id': batch_id,
+            'keys': ['east', 'west'],
+            'offsets': {'east': 3, 'west': 3},
+            'lengths': {'east': 8, 'west': 8},
+        }
+        payload = {
+            'metadata': metadata,
+            'values': {'east': b'new-east', 'west': b'new-west'},
+        }
+        os.makedirs(p._transactions_path(), exist_ok=True)
+        with open(p._journal_path(batch_id), 'wb') as f:
+            pickle.dump(payload, f)
+        with open(p.filename('east'), 'ab') as f:
+            f.write(b'par')
+
+        recovered = File(path)
+        assert os.path.exists(recovered._journal_path(batch_id))
+        assert recovered.get(['east', 'west']) == [b'oldpar', b'old']
+    finally:
+        shutil.rmtree(path, ignore_errors=True)

@@ -1,9 +1,11 @@
 import atexit
+import pickle
 from contextlib import suppress
 import os
 import shutil
 import string
 import tempfile
+import uuid
 
 from .core import Interface
 import locket
@@ -22,6 +24,7 @@ class File(Interface):
             with suppress(OSError):
                 os.makedirs(path)
         self.lock = locket.lock_file(self.filename('.lock'))
+        self._recover()
         Interface.__init__(self)
 
     def __getstate__(self):
@@ -32,16 +35,40 @@ class File(Interface):
         File.__init__(self, state['path'])
 
     def append(self, data, lock=True, fsync=False, **kwargs):
-        if lock: self.lock.acquire()
+        if not data:
+            return
+
+        if lock:
+            self.lock.acquire()
         try:
-            for k, v in data.items():
-                fn = self.filename(k)
-                if not os.path.exists(os.path.dirname(fn)):
-                    os.makedirs(os.path.dirname(fn))
-                with open(fn, 'ab') as f:
-                    f.write(v)
-                    if fsync:
-                        os.fsync(f)
+            os.makedirs(self._transactions_path(), exist_ok=True)
+            offsets = {}
+            for key in self._sorted_keys(data):
+                fn = self.filename(key)
+                os.makedirs(os.path.dirname(fn), exist_ok=True)
+                offsets[key] = os.path.getsize(fn) if os.path.exists(fn) else 0
+
+            batch_id = uuid.uuid4().hex
+            journal = self._journal_path(batch_id)
+            pending_journal = self._pending_journal_path(batch_id)
+            metadata = {
+                'batch_id': batch_id,
+                'keys': self._sorted_keys(data),
+                'offsets': offsets,
+                'lengths': {key: len(data[key]) for key in data},
+            }
+            self._write_pending_journal(pending_journal, metadata, data, fsync)
+
+            os.replace(pending_journal, journal)
+            self._fsync_directory(self._transactions_path(), fsync)
+
+            try:
+                self._complete_transaction(metadata, data, fsync)
+            except Exception:
+                self._abort_transaction(metadata, fsync)
+                raise
+            if os.path.exists(journal):
+                os.remove(journal)
         finally:
             if lock: self.lock.release()
 
@@ -70,7 +97,7 @@ class File(Interface):
         if lock:
             self.lock.acquire()
         try:
-            with open(self.filename(key), 'wb') as f:
+            with open(fn, 'wb') as f:
                 f.write(value)
         finally:
             if lock:
@@ -96,6 +123,107 @@ class File(Interface):
 
     def filename(self, key):
         return filename(self.path, key)
+
+    def _transactions_path(self):
+        return os.path.join(self.path, '.transactions')
+
+    def _journal_path(self, batch_id):
+        return os.path.join(self._transactions_path(), f'{batch_id}.wal')
+
+    def _pending_journal_path(self, batch_id):
+        return os.path.join(self._transactions_path(), f'{batch_id}.tmp')
+
+    def _sorted_keys(self, keys):
+        return sorted(keys, key=lambda key: self.filename(key))
+
+    def _write_pending_journal(self, path, metadata, data, fsync):
+        payload = {
+            'metadata': metadata,
+            'values': {key: data[key] for key in metadata['keys']},
+        }
+        with open(path, 'wb') as f:
+            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+            f.flush()
+            if fsync:
+                os.fsync(f.fileno())
+
+    def _read_transaction(self, path):
+        with open(path, 'rb') as f:
+            return pickle.load(f)
+
+    def _complete_transaction(self, metadata, values, fsync):
+        expected_sizes = {}
+        for key in metadata['keys']:
+            fn = self.filename(key)
+            offset = metadata['offsets'][key]
+            length = metadata['lengths'][key]
+            current_size = os.path.getsize(fn) if os.path.exists(fn) else 0
+
+            if current_size < offset:
+                raise ValueError(f'{fn} is shorter than batch watermark {offset}')
+            if current_size not in (offset, offset + length):
+                raise ValueError(f'{fn} contains a partial batch')
+            expected_sizes[key] = offset + length
+
+        for key in metadata['keys']:
+            fn = self.filename(key)
+            offset = metadata['offsets'][key]
+            current_size = os.path.getsize(fn) if os.path.exists(fn) else 0
+            if current_size < expected_sizes[key]:
+                with open(fn, 'ab') as f:
+                    f.write(values[key])
+                    f.flush()
+                    if fsync:
+                        os.fsync(f.fileno())
+
+    def _abort_transaction(self, metadata, fsync):
+        for key in metadata['keys']:
+            fn = self.filename(key)
+            offset = metadata['offsets'][key]
+            if os.path.exists(fn) and os.path.getsize(fn) > offset:
+                with open(fn, 'r+b') as f:
+                    f.truncate(offset)
+                    f.flush()
+                    if fsync:
+                        os.fsync(f.fileno())
+
+    def _fsync_directory(self, path, fsync):
+        if fsync and os.path.isdir(path):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def _recover(self):
+        transactions_path = self._transactions_path()
+        if not os.path.isdir(transactions_path):
+            return
+        self.lock.acquire()
+        try:
+            journal_names = sorted(os.listdir(transactions_path))
+            pending = []
+
+            for name in journal_names:
+                path = os.path.join(transactions_path, name)
+                if name.endswith('.tmp'):
+                    os.remove(path)
+                    continue
+                if not name.endswith('.wal'):
+                    continue
+                pending.append(path)
+
+            for path in pending:
+                transaction = self._read_transaction(path)
+                metadata = transaction['metadata']
+                values = transaction['values']
+                try:
+                    self._complete_transaction(metadata, values, fsync=False)
+                except Exception:
+                    continue
+                os.remove(path)
+        finally:
+            self.lock.release()
 
     def __exit__(self, *args):
         self.drop()
