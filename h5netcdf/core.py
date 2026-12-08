@@ -1702,6 +1702,70 @@ class Group(Mapping):
         """
         self._dimensions[dim]._resize(size)
 
+    def audit_dimensions(self):
+        """Audit shared dimensions for coordinate coverage gaps.
+
+        For every shared dimension of this group, the per-variable lengths
+        along the dimension axis are collected and compared against the
+        coordinate variable's length, yielding a verifiable coordinate
+        correspondence conclusion per dimension. This detects archives
+        where physical coordinates stop before the observations, while the
+        shared dimension still publishes the full record count.
+
+        The audit is read-only and metadata-bound: it reads dataset
+        shapes, chunk layouts and attributes (well below 128 KiB of
+        metadata) plus at most the last two chunks of each short
+        coordinate dataset. Data bodies of the attached variables are
+        never read, so auditing large archives is cheap. Auditing never
+        changes the file; reopening it afterwards reports the same
+        published dimension sizes.
+
+        Returns
+        -------
+        OrderedDict
+            Maps dimension names to :class:`h5netcdf.DimensionAudit`
+            results. Records in `[0, audit.complete_prefix)` have
+            reliable coordinates and read as usual; `audit.gap` locates
+            the incomplete range `[start, stop)`.
+        """
+        return OrderedDict(
+            (name, dimension.audit())
+            for name, dimension in self._dimensions.items()
+            if not dimension._phony
+        )
+
+    def repair_dimension(self, dim, values=None):
+        """Repair a dimension whose coordinate variable is too short.
+
+        Extends the coordinate dataset in place so it covers the full
+        published dimension range and fills the missing tail. Attached
+        (observation) variables are never moved, resized or rewritten, so
+        records keep their original coordinates.
+
+        Parameters
+        ----------
+        dim : str
+            Name of the dimension to repair.
+        values : array-like, optional
+            Coordinate values for the missing tail. Must provide exactly
+            `stop - start` values for the reported `audit.gap`. If not
+            given, values are extrapolated linearly from the last two
+            stored coordinates for numeric dtypes, or filled with NaN for
+            float dtypes with fewer than two stored coordinates.
+
+        Returns
+        -------
+        h5netcdf.DimensionAudit
+            The audit after repair; `consistent` is True on success.
+
+        Notes
+        -----
+        The repair is validated before anything is written. A failed or
+        skipped repair leaves the file untouched, so reopening the
+        archive keeps the previously published dimension range.
+        """
+        return self._dimensions[dim].repair(values=values)
+
     def create_enumtype(self, datatype, datatype_name, enum_dict):
         """Create EnumType.
 

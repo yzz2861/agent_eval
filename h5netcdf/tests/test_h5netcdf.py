@@ -3557,3 +3557,200 @@ def test_group_dimensions_classic(tmp_local_netcdf):
         with raises(CompatibilityError, match=r"Only one unlimited dimension allowed"):
             group.dimensions["z1"] = None
         assert list(group.dimensions) == ["y", "x", "z"]
+
+
+def _write_short_coordinate_file(path, n_obs=16, n_coord=8, chunks=None):
+    """Create an HDF5 archive whose coordinate scale stops before the data.
+
+    Mimics an archive where the physical coordinates only kept n_coord
+    positions while observations were written up to n_obs.
+    """
+    h5py = pytest.importorskip("h5py")
+    with h5py.File(path, "w") as h5:
+        coord = h5.create_dataset(
+            "x",
+            shape=(n_coord,),
+            maxshape=(None,),
+            dtype=">f4",
+            chunks=chunks,
+            data=np.arange(n_coord, dtype=">f4"),
+        )
+        coord.make_scale("x")
+        coord.attrs["_Netcdf4Dimid"] = np.array(0, dtype=np.int32)
+        obs = h5.create_dataset(
+            "obs",
+            shape=(n_obs,),
+            maxshape=(None,),
+            dtype=">f4",
+            chunks=chunks,
+            data=np.arange(n_obs, dtype=">f4"),
+        )
+        obs.dims[0].attach_scale(coord)
+
+
+@requires_h5py
+def test_dimension_audit_short_coordinate(tmp_local_netcdf):
+    _write_short_coordinate_file(tmp_local_netcdf)
+    with h5netcdf.File(tmp_local_netcdf, "r") as ds:
+        # the shared dimension still publishes the full record count
+        assert ds.dimensions["x"].size == 16
+        audits = ds.audit_dimensions()
+        assert list(audits) == ["x"]
+        audit = audits["x"]
+        # verifiable per-variable lengths and correspondence conclusion
+        assert audit.size == 16
+        assert audit.coordinate == "/x"
+        assert audit.coordinate_length == 8
+        assert dict(audit.variables) == {"/obs": 16}
+        assert audit.complete_prefix == 8
+        assert audit.gap == (8, 16)
+        assert not audit.consistent
+        assert "[8, 16)" in audit.conclusion
+        # tail read is bounded by the last two coordinate chunks
+        assert len(audit.coordinate_tail) >= 2
+        assert audit.coordinate_tail[-1] == 7
+        # the prefix with complete coordinates reads as usual
+        np.testing.assert_array_equal(ds.variables["obs"][:8], np.arange(8))
+        np.testing.assert_array_equal(ds.variables["x"][:], np.arange(8))
+    # auditing is read-only: reopening reports the same published range
+    with h5netcdf.File(tmp_local_netcdf, "r") as ds:
+        assert ds.dimensions["x"].size == 16
+        assert ds.audit_dimensions()["x"].gap == (8, 16)
+
+
+@requires_h5py
+def test_dimension_repair_short_coordinate(tmp_local_netcdf):
+    _write_short_coordinate_file(tmp_local_netcdf)
+    with h5netcdf.File(tmp_local_netcdf, "r+") as ds:
+        audit = ds.repair_dimension("x")
+        assert audit.consistent
+        assert audit.gap is None
+        assert audit.coordinate_length == 16
+        # coordinates extrapolated in place, observations not moved
+        np.testing.assert_array_equal(ds.variables["x"][:], np.arange(16))
+        np.testing.assert_array_equal(ds.variables["obs"][:], np.arange(16))
+    # the completed repair persists after reopening
+    with h5netcdf.File(tmp_local_netcdf, "r") as ds:
+        assert ds.dimensions["x"].size == 16
+        assert ds.audit_dimensions()["x"].consistent
+        np.testing.assert_array_equal(ds.variables["x"][:], np.arange(16))
+        np.testing.assert_array_equal(ds.variables["obs"][:], np.arange(16))
+
+
+@requires_h5py
+def test_dimension_repair_explicit_values(tmp_local_netcdf):
+    _write_short_coordinate_file(tmp_local_netcdf)
+    with h5netcdf.File(tmp_local_netcdf, "r+") as ds:
+        audit = ds.repair_dimension("x", values=np.arange(100.0, 108.0))
+        assert audit.consistent
+        np.testing.assert_array_equal(ds.variables["x"][8:], np.arange(100, 108))
+        np.testing.assert_array_equal(ds.variables["obs"][:], np.arange(16))
+        # repairing a consistent dimension is a no-op
+        assert ds.repair_dimension("x").consistent
+    # wrong number of values: fails before anything is written
+    _write_short_coordinate_file(tmp_local_netcdf)
+    with h5netcdf.File(tmp_local_netcdf, "r+") as ds:
+        with raises(ValueError, match="need 8 coordinate value"):
+            ds.repair_dimension("x", values=[1, 2])
+        assert ds.audit_dimensions()["x"].gap == (8, 16)
+    # read-only files cannot be repaired
+    with h5netcdf.File(tmp_local_netcdf, "r") as ds:
+        with raises(RuntimeError, match="Write to read only"):
+            ds.repair_dimension("x")
+    # an unfinished repair attempt did not change the published range
+    with h5netcdf.File(tmp_local_netcdf, "r") as ds:
+        assert ds.dimensions["x"].size == 16
+        assert ds.audit_dimensions()["x"].gap == (8, 16)
+
+
+@requires_h5py
+def test_dimension_audit_fixed_coordinate(tmp_local_netcdf):
+    h5py = pytest.importorskip("h5py")
+    with h5py.File(tmp_local_netcdf, "w") as h5:
+        coord = h5.create_dataset(
+            "x", shape=(8,), dtype=">f4", data=np.arange(8, dtype=">f4")
+        )
+        coord.make_scale("x")
+        coord.attrs["_Netcdf4Dimid"] = np.array(0, dtype=np.int32)
+        obs = h5.create_dataset(
+            "obs", shape=(16,), dtype=">f4", data=np.arange(16, dtype=">f4")
+        )
+        obs.dims[0].attach_scale(coord)
+    with h5netcdf.File(tmp_local_netcdf, "r") as ds:
+        audit = ds.audit_dimensions()["x"]
+        # published size is 8, but per-variable lengths expose the overflow
+        assert audit.size == 8
+        assert dict(audit.variables) == {"/obs": 16}
+        assert audit.gap == (8, 16)
+        assert not audit.consistent
+    with h5netcdf.File(tmp_local_netcdf, "r+") as ds:
+        with raises(ValueError, match="fixed size"):
+            ds.repair_dimension("x")
+
+
+@requires_h5py
+def test_dimension_audit_large_archive(tmp_local_netcdf):
+    # acceptance: 100k records, only one coordinate axis broken at its end
+    h5py = pytest.importorskip("h5py")
+    n_records = 100_000
+    n_coord = n_records - 8
+    n_time = 4
+    chunk = 1000
+    with h5py.File(tmp_local_netcdf, "w") as h5:
+        coord = h5.create_dataset(
+            "x",
+            shape=(n_coord,),
+            maxshape=(None,),
+            dtype=">f4",
+            chunks=(chunk,),
+            data=np.arange(n_coord, dtype=">f4"),
+        )
+        coord.make_scale("x")
+        coord.attrs["_Netcdf4Dimid"] = np.array(0, dtype=np.int32)
+        time = h5.create_dataset(
+            "time",
+            shape=(n_time,),
+            maxshape=(None,),
+            dtype=">f4",
+            data=np.arange(n_time, dtype=">f4"),
+        )
+        time.make_scale("time")
+        time.attrs["_Netcdf4Dimid"] = np.array(1, dtype=np.int32)
+        obs = h5.create_dataset(
+            "obs",
+            shape=(n_records, n_time),
+            maxshape=(None, None),
+            dtype=">f4",
+            chunks=(chunk, n_time),
+        )
+        obs[...] = np.arange(n_records * n_time, dtype=">f4").reshape(n_records, n_time)
+        obs.dims[0].attach_scale(coord)
+        obs.dims[1].attach_scale(time)
+    with h5netcdf.File(tmp_local_netcdf, "r") as ds:
+        audits = ds.audit_dimensions()
+        # the intact axis is reported consistent
+        assert audits["time"].consistent
+        assert audits["time"].complete_prefix == n_time
+        # only the broken axis end is flagged
+        audit = audits["x"]
+        assert audit.size == n_records
+        assert audit.coordinate_length == n_coord
+        assert dict(audit.variables) == {"/obs": n_records}
+        assert audit.complete_prefix == n_coord
+        assert audit.gap == (n_coord, n_records)
+        # the tail read never exceeds the last two coordinate chunks
+        assert len(audit.coordinate_tail) <= 2 * chunk
+        assert audit.coordinate_tail[-1] == n_coord - 1
+    with h5netcdf.File(tmp_local_netcdf, "r+") as ds:
+        audit = ds.repair_dimension("x")
+        assert audit.consistent
+        assert ds.variables["x"].shape == (n_records,)
+        np.testing.assert_array_equal(
+            ds.variables["x"][n_coord - 2 :], np.arange(n_coord - 2, n_records)
+        )
+        # observations were not moved to other coordinates
+        np.testing.assert_array_equal(
+            ds.variables["obs"][n_coord:, 0],
+            np.arange(n_coord, n_records) * n_time,
+        )
+        np.testing.assert_array_equal(ds.variables["obs"][:4, 0], [0, 4, 8, 12])

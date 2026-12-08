@@ -3,6 +3,7 @@ Change Log
 
 Development version (unreleased):
 
+- Add ``Group.audit_dimensions``/``Dimension.audit`` and ``Group.repair_dimension``/``Dimension.repair`` to detect and repair coordinate variables that stop before the records of variables sharing their dimension. The audit reports verifiable per-variable lengths and a coordinate correspondence conclusion without reading variable data bodies (at most the last two coordinate chunks and metadata); the repair extends the coordinate axis in place and never moves observation values to other coordinates.
 - Stop adding ``_Netcdf4Dimid`` to regular variables when they are created. The attribute is now written only for dimension scales, matching latest netCDF-C behavior (https://github.com/Unidata/netcdf-c/pull/3483). (:pull:`342`) by `Kai Mühlbauer <https://github.com/kmuehlbauer>`_
 - Fix legacy API writes with negative indices on unlimited dimensions, which were dropped or written to the wrong record (:issue:`340`, :pull:`341`) by `AryanRG <https://github.com/AryanRG>`_
   Legacy scalar writes accept a full slice (``[:]``) and raise ``IndexError`` for integer indices.
