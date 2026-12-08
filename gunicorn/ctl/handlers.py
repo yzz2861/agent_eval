@@ -13,6 +13,8 @@ import signal
 import socket
 import time
 
+from gunicorn.log_rotation import DEFAULT_ROTATION_TIMEOUT
+
 
 class CommandHandlers:
     """
@@ -427,15 +429,50 @@ class CommandHandlers:
         os.kill(self.arbiter.pid, signal.SIGHUP)
         return {"status": "reloading"}
 
-    def reopen(self) -> dict:
+    def reopen(self, wait: bool = False, timeout: float | None = None) -> dict:
         """
         Reopen log files (equivalent to SIGUSR1).
+
+        With ``wait=True``, run the coordinated barrier and return only after
+        every active worker has switched and acknowledged.
 
         Returns:
             Dictionary with status
         """
+        if wait:
+            return self.arbiter.rotate_logs(
+                wait=True,
+                timeout=timeout or DEFAULT_ROTATION_TIMEOUT,
+                reason="control-reopen",
+            )
         os.kill(self.arbiter.pid, signal.SIGUSR1)
         return {"status": "reopening"}
+
+    def rotate_logs(self, wait: bool = True,
+                    timeout: float | None = None) -> dict:
+        """Start a coordinated log rotation and wait for its completion."""
+        return self.arbiter.rotate_logs(
+            wait=wait,
+            timeout=timeout or DEFAULT_ROTATION_TIMEOUT,
+            reason="control-rotate-logs",
+        )
+
+    def rotation_status(self, rotation_id: str | None = None) -> dict:
+        """Return the status of the latest or named rotation barrier."""
+        return self.arbiter.rotation_status(rotation_id)
+
+    def rotation_wait(
+        self,
+        rotation_id: str | None = None,
+        timeout: float | None = None,
+        after_sequence: int | None = None,
+    ) -> dict:
+        """Block until the latest or named rotation reaches completion."""
+        return self.arbiter.wait_for_log_rotation(
+            rotation_id,
+            timeout=timeout or DEFAULT_ROTATION_TIMEOUT,
+            after_sequence=after_sequence,
+        )
 
     def shutdown(self, mode: str = "graceful") -> dict:
         """
@@ -579,6 +616,14 @@ class CommandHandlers:
             "dirty remove [N]": "Remove N dirty workers (default 1)",
             "reload": "Graceful reload (HUP)",
             "reopen": "Reopen log files (USR1)",
+            "rotate-logs [--wait] [--timeout SECONDS]": (
+                "Coordinate log rotation and wait for worker acknowledgements"
+            ),
+            "rotation-status [ROTATION_ID]": "Show log rotation barrier status",
+            "rotation-wait [ROTATION_ID] [--timeout SECONDS]": (
+                "Wait for a log rotation completion receipt; "
+                "--after-sequence N waits for a newer rotation"
+            ),
             "shutdown [graceful|quick]": "Shutdown server (TERM/INT)",
             "help": "Show this help message",
         }

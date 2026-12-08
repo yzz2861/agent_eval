@@ -394,6 +394,26 @@ Rotate logs with `logrotate` by sending `SIGUSR1`:
 kill -USR1 $(cat /var/run/gunicorn.pid)
 ```
 
+`SIGUSR1` reopens the master and workers asynchronously, so the signal
+command itself only means that rotation was requested.  For an archivist that
+is about to take the old file, use the control socket's completion point after
+the usual rename/create step:
+
+```bash
+gunicornc -s /run/gunicorn/gunicorn.ctl -c "rotate-logs --wait" -j
+```
+
+Wait for the JSON response with `"status": "completed"` and the expected
+worker acknowledgements before moving or deleting the rotated file.  The
+legacy signal path also writes a completion receipt; poll it with
+`gunicornc -c "rotation-wait" -j` after sending `SIGUSR1` or the immediate
+`reopen` command.
+
+Access log lines include a `gunicorn_correlation` JSON trailer with `pid`,
+`request_id`, `log_generation` and `rotation_id`.  Send a unique
+`X-Request-ID` header on each request to correlate a client request with the
+PID and the physical log generation that actually received its record.
+
 !!! note
     If you override the `LOGGING` dictionary, set `disable_existing_loggers` to
     `False` so Gunicorn's loggers remain active.
@@ -403,5 +423,3 @@ kill -USR1 $(cat /var/run/gunicorn.pid)
 !!! warning
     Gunicorn's error log should capture Gunicorn-related messages only. Route your
     application logs separately.
-
-

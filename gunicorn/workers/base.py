@@ -6,6 +6,7 @@ import io
 import os
 import signal
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -13,6 +14,7 @@ from random import randint
 from ssl import SSLError
 
 from gunicorn import util
+from gunicorn.log_rotation import WorkerRotationClient
 from gunicorn.http.errors import (
     ChunkMissingTerminator, ForbiddenProxyRequest,
     InvalidChunkExtension, InvalidChunkSize, InvalidHeader,
@@ -65,6 +67,8 @@ class Worker:
         self.alive = True
         self.log = log
         self.tmp = WorkerTmp(cfg)
+        self._rotation_event = None
+        self._rotation_thread = None
 
     def __str__(self):
         return "<Worker %s>" % self.pid
@@ -117,6 +121,17 @@ class Worker:
         self.wait_fds = self.sockets + [self.PIPE[0]]
 
         self.log.close_on_exec()
+
+        # Perform log reopening outside the request/main execution context.
+        # This keeps a signal handler from closing a stream while the same
+        # thread is inside a logging write and gives the master a receipt.
+        self._rotation_event = threading.Event()
+        self._rotation_thread = threading.Thread(
+            target=self._run_log_rotation_dispatcher,
+            name=f"gunicorn-log-rotation-{os.getpid()}",
+            daemon=True,
+        )
+        self._rotation_thread.start()
 
         self.init_signals()
 
@@ -182,7 +197,26 @@ class Worker:
             signal.set_wakeup_fd(self.PIPE[1])
 
     def handle_usr1(self, sig, frame):
-        self.log.reopen_files()
+        event = getattr(self, "_rotation_event", None)
+        if event is not None:
+            event.set()
+        else:
+            self.process_log_rotation()
+
+    def _run_log_rotation_dispatcher(self):
+        while True:
+            self._rotation_event.wait()
+            self._rotation_event.clear()
+            try:
+                self.process_log_rotation()
+            except Exception:
+                self.log.exception("Log rotation processing failed")
+
+    def process_log_rotation(self):
+        client = WorkerRotationClient(
+            self.log, pid=self.pid, ppid=self.ppid
+        )
+        return client.process_pending()
 
     def handle_exit(self, sig, frame):
         self.alive = False

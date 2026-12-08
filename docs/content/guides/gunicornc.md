@@ -115,8 +115,38 @@ gunicorn> quit
 | Command | Description |
 |---------|-------------|
 | `reload` | Graceful reload (equivalent to SIGHUP) |
-| `reopen` | Reopen log files (equivalent to SIGUSR1) |
+| `reopen` | Reopen log files (equivalent to SIGUSR1); add `--wait` for the completion receipt |
+| `rotate-logs [--wait] [--timeout SECONDS]` | Coordinate a log rotation and wait for all active workers |
+| `rotation-status [ROTATION_ID]` | Show the latest rotation barrier and acknowledgements |
+| `rotation-wait [ROTATION_ID] [--timeout SECONDS]` | Wait for a signal-triggered rotation to complete |
 | `shutdown [graceful\|quick]` | Shutdown server (SIGTERM or SIGINT) |
+
+## Log Rotation Completion
+
+The plain `reopen` command preserves the historical asynchronous behavior and
+returns `{"status": "reopening"}` immediately.  Use `rotate-logs --wait` when
+an external archivist must not collect the old log until every active worker
+has closed the old file and reopened the new one:
+
+```bash
+gunicornc -s /tmp/myapp.ctl -c 'rotate-logs --wait --timeout 20' -j
+```
+
+A completed response contains the rotation id, monotonic sequence, master and
+worker acknowledgements, and the path to `completed.json`.  For a rotation
+started with `kill -USR1` or plain `reopen`, wait for the barrier separately:
+
+```bash
+gunicornc -s /tmp/myapp.ctl -c 'rotation-wait --timeout 20' -j
+```
+
+Use `rotation-wait --after-sequence N` after noting the current sequence from
+`rotation-status` when waiting for a newly signalled rotation rather than an
+already completed earlier barrier.
+
+Each access record carries a `gunicorn_correlation` JSON trailer containing
+`pid`, `request_id`, `log_generation` and `rotation_id`.  The request id is
+taken from the `X-Request-ID` or `X-Correlation-ID` request header when present.
 
 ## Example Session
 

@@ -104,6 +104,58 @@ class ControlSocketServer:
         # Ensure fork handlers are registered
         _register_fork_handlers()
 
+    @staticmethod
+    def _rotation_options(args, default_wait=False):
+        """Parse wait/timeout options for log rotation commands."""
+        wait = default_wait
+        timeout = None
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            if arg in ("--wait", "wait", "-w"):
+                wait = True
+            elif arg in ("--no-wait", "--nowait"):
+                wait = False
+            elif arg == "--timeout":
+                index += 1
+                if index >= len(args):
+                    raise ValueError("--timeout requires a value")
+                timeout = float(args[index])
+            elif arg.startswith("--timeout="):
+                timeout = float(arg.split("=", 1)[1])
+            elif arg.startswith("timeout="):
+                timeout = float(arg.split("=", 1)[1])
+            index += 1
+        return wait, timeout
+
+    @staticmethod
+    def _rotation_wait_args(args):
+        """Parse optional rotation id and timeout for rotation-wait."""
+        rotation_id = None
+        timeout = None
+        after_sequence = None
+        index = 0
+        while index < len(args):
+            arg = args[index]
+            if arg == "--timeout":
+                index += 1
+                if index >= len(args):
+                    raise ValueError("--timeout requires a value")
+                timeout = float(args[index])
+            elif arg.startswith("--timeout="):
+                timeout = float(arg.split("=", 1)[1])
+            elif arg in ("--after-sequence", "--after_sequence"):
+                index += 1
+                if index >= len(args):
+                    raise ValueError("--after-sequence requires a value")
+                after_sequence = int(args[index])
+            elif arg.startswith("--after-sequence="):
+                after_sequence = int(arg.split("=", 1)[1])
+            elif not arg.startswith("-"):
+                rotation_id = arg
+            index += 1
+        return rotation_id, timeout, after_sequence
+
     def start(self):
         """Start server in background thread with asyncio event loop."""
         if self._running:
@@ -348,7 +400,23 @@ class ControlSocketServer:
         elif cmd == "reload":
             return self.handlers.reload()
         elif cmd == "reopen":
-            return self.handlers.reopen()
+            wait, timeout = self._rotation_options(rest)
+            return self.handlers.reopen(wait=wait, timeout=timeout)
+        elif cmd in (
+            "rotate-logs", "rotate_logs", "rotate", "log-rotate", "log_rotate"
+        ):
+            wait, timeout = self._rotation_options(
+                rest, default_wait=True
+            )
+            return self.handlers.rotate_logs(wait=wait, timeout=timeout)
+        elif cmd == "rotation-status":
+            rotation_id = rest[0] if rest else None
+            return self.handlers.rotation_status(rotation_id)
+        elif cmd == "rotation-wait":
+            rotation_id, timeout, after_sequence = self._rotation_wait_args(rest)
+            return self.handlers.rotation_wait(
+                rotation_id, timeout, after_sequence
+            )
         elif cmd == "shutdown":
             mode = rest[0] if rest else "graceful"
             return self.handlers.shutdown(mode)

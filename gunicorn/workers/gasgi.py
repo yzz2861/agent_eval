@@ -137,7 +137,7 @@ class ASGIWorker(base.Worker):
 
     def handle_usr1_signal(self):
         """Handle SIGUSR1 - reopen log files."""
-        self.log.reopen_files()
+        self.handle_usr1(signal.SIGUSR1, None)
 
     def handle_winch_signal(self):
         """Handle SIGWINCH - ignored in worker."""

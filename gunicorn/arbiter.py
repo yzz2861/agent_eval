@@ -9,11 +9,17 @@ import signal
 import sys
 import time
 import traceback
+import threading
 import socket
 
 from gunicorn.errors import HaltServer, AppImportError
 from gunicorn.pidfile import Pidfile
 from gunicorn import sock, systemd, util
+from gunicorn.log_rotation import (
+    DEFAULT_ROTATION_TIMEOUT,
+    ROTATION_DIR_ENV,
+    LogRotationCoordinator,
+)
 
 from gunicorn import __version__, SERVER_SOFTWARE
 
@@ -61,6 +67,9 @@ class Arbiter:
         self.SIG_QUEUE = queue.SimpleQueue()
 
         self.setup(app)
+
+        self.log_rotation = LogRotationCoordinator()
+        os.environ[ROTATION_DIR_ENV] = str(self.log_rotation.root)
 
         self.pidfile = None
         self.systemd = False
@@ -352,11 +361,97 @@ class Arbiter:
         SIGUSR1 handling.
         Kill all workers by sending them a SIGUSR1
         """
-        self.log.reopen_files()
-        self.kill_workers(signal.SIGUSR1)
-        # Forward to dirty arbiter
+        record = self.begin_log_rotation("signal")
+        waiter = threading.Thread(
+            target=self._wait_for_log_rotation,
+            args=(record,),
+            name="gunicorn-log-rotation-wait",
+            daemon=True,
+        )
+        waiter.start()
+
+    def begin_log_rotation(self, reason="signal"):
+        """Create a barrier, reopen the master and signal workers."""
+        worker_pids = list(self.WORKERS.keys())
+        record = self.log_rotation.begin(
+            reason=reason,
+            worker_pids=worker_pids,
+        )
+        master_report = self.log.reopen_files(
+            rotation_id=record.rotation_id,
+            generation=record.sequence,
+        )
+        self.log_rotation.write_ack(
+            record, self.pid, "master", master_report
+        )
+
+        for pid in worker_pids:
+            self.kill_worker(pid, signal.SIGUSR1)
+
         if self.dirty_arbiter_pid:
             self.kill_dirty_arbiter(signal.SIGUSR1)
+
+        self.log.info(
+            "Log rotation %s (%s) requested for %d workers",
+            record.sequence, record.rotation_id, len(worker_pids)
+        )
+        return record
+
+    def rotate_logs(
+        self,
+        wait=True,
+        timeout=DEFAULT_ROTATION_TIMEOUT,
+        reason="control",
+    ):
+        """Start a rotation and optionally wait for its completion point."""
+        record = self.begin_log_rotation(reason)
+        if not wait:
+            return {
+                "status": "reopening",
+                "success": True,
+                "rotation_id": record.rotation_id,
+                "sequence": record.sequence,
+                "rotation_dir": str(record.dir),
+                "completion_file": str(record.completed_path),
+            }
+        return self.log_rotation.wait_for_completion(
+            record, arbiter=self, timeout=timeout
+        )
+
+    def _wait_for_log_rotation(self, record):
+        result = self.log_rotation.wait_for_completion(record, arbiter=self)
+        if result["success"]:
+            self.log.info(
+                "Log rotation %s (%s) completed with %d worker acknowledgements",
+                record.sequence,
+                record.rotation_id,
+                len(result["acknowledged_workers"]),
+            )
+        else:
+            self.log.warning(
+                "Log rotation %s (%s) did not complete; pending PIDs: %s",
+                record.sequence,
+                record.rotation_id,
+                result["pending_pids"],
+            )
+
+    def rotation_status(self, rotation_id=None):
+        """Return the current or requested rotation barrier status."""
+        return self.log_rotation.status(rotation_id)
+
+    def wait_for_log_rotation(
+        self,
+        rotation_id=None,
+        timeout=DEFAULT_ROTATION_TIMEOUT,
+        after_sequence=None,
+    ):
+        """Wait for a signal-triggered or named rotation completion."""
+        return self.log_rotation.wait_for_rotation(
+            rotation_id,
+            arbiter=self,
+            timeout=timeout,
+            after_sequence=after_sequence,
+        )
 
     def handle_usr2(self):
         """\

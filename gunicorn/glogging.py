@@ -115,6 +115,63 @@ class SafeAtoms(dict):
             return '-'
 
 
+def safe_correlation_value(value, limit=128):
+    """Make a client-supplied correlation value safe for a log trailer."""
+    if value is None:
+        return "-"
+    text = str(value)
+    text = "".join(
+        char if 32 <= ord(char) < 127 and not char.isspace() else "_"
+        for char in text
+    )
+    return text[:limit] or "-"
+
+
+class CorrelationFormatter(logging.Formatter):
+    """Append process, request and log-generation correlation data."""
+
+    def format(self, record):
+        line = super().format(record)
+        correlation = {
+            "pid": record.process,
+            "request_id": safe_correlation_value(
+                getattr(record, "gunicorn_request_id", "-")
+            ),
+            "log_generation": getattr(record, "gunicorn_log_generation", 0),
+            "rotation_id": safe_correlation_value(
+                getattr(record, "gunicorn_rotation_id", "-")
+            ),
+        }
+        encoded = json.dumps(correlation, sort_keys=True, separators=(",", ":"))
+        return f"{line} gunicorn_correlation={encoded}"
+
+
+class CorrelationHandlerMixin:
+    """Stamp the handler generation used by the active write."""
+
+    def stamp_correlation(self, record):
+        record.gunicorn_log_generation = getattr(
+            self, "_gunicorn_log_generation", 0
+        )
+        record.gunicorn_rotation_id = getattr(
+            self, "_gunicorn_rotation_id", "-"
+        ) or "-"
+        if not getattr(record, "gunicorn_request_id", None):
+            record.gunicorn_request_id = "-"
+
+    def emit(self, record):
+        self.stamp_correlation(record)
+        super().emit(record)
+
+
+class CorrelatedFileHandler(CorrelationHandlerMixin, logging.FileHandler):
+    pass
+
+
+class CorrelatedStreamHandler(CorrelationHandlerMixin, logging.StreamHandler):
+    pass
+
+
 def parse_syslog_address(addr):
 
     # unix domain socket type depends on backend
@@ -189,6 +246,8 @@ class Logger:
         self.access_handlers = []
         self.logfile = None
         self.lock = threading.Lock()
+        self.log_generation = 0
+        self.rotation_id = None
         self.cfg = cfg
         self.setup(cfg)
 
@@ -225,7 +284,8 @@ class Logger:
         if cfg.accesslog is not None:
             self._set_handler(
                 self.access_log, cfg.accesslog,
-                fmt=logging.Formatter(self.access_fmt), stream=sys.stdout
+                fmt=CorrelationFormatter(self.access_fmt),
+                stream=sys.stdout, correlate=True
             )
 
         # set syslog handler
@@ -326,7 +386,10 @@ class Logger:
             'D': (request_time.seconds * 1000000) + request_time.microseconds,
             'M': (request_time.seconds * 1000) + int(request_time.microseconds / 1000),
             'L': "%d.%06d" % (request_time.seconds, request_time.microseconds),
-            'p': "<%s>" % os.getpid()
+            'p': "<%s>" % os.getpid(),
+            'request_id': self._request_id(environ),
+            'log_generation': self.log_generation,
+            'rotation_id': self.rotation_id or '-'
         }
 
         # add request headers
@@ -388,36 +451,98 @@ class Logger:
         )
 
         try:
-            self.access_log.info(self.cfg.access_log_format, safe_atoms)
+            self.access_log.info(
+                self.cfg.access_log_format,
+                safe_atoms,
+                extra={
+                    "gunicorn_request_id": safe_atoms.get("request_id", "-"),
+                    "gunicorn_log_generation": self.log_generation,
+                    "gunicorn_rotation_id": self.rotation_id or "-",
+                },
+            )
         except Exception:
             self.error(traceback.format_exc())
+
+    @staticmethod
+    def _request_id(environ):
+        return (
+            environ.get("HTTP_X_REQUEST_ID")
+            or environ.get("HTTP_X_CORRELATION_ID")
+            or environ.get("gunicorn.request_id")
+            or "-"
+        )
 
     def now(self):
         """ return date in Apache Common Log Format """
         return time.strftime('[%d/%b/%Y:%H:%M:%S %z]')
 
-    def reopen_files(self):
+    @staticmethod
+    def _inode(stream):
+        try:
+            return os.fstat(stream.fileno()).st_ino
+        except (AttributeError, OSError, ValueError):
+            return None
+
+    def reopen_files(self, rotation_id=None, generation=None):
+        """Reopen handlers and report the old/new file inodes."""
+        if generation is not None:
+            self.log_generation = int(generation)
+        if rotation_id is not None:
+            self.rotation_id = rotation_id
+
+        report = {"rotation_id": rotation_id, "generation": generation,
+                  "handlers": []}
         if self.cfg.capture_output and self.cfg.errorlog != "-":
             for stream in sys.stdout, sys.stderr:
                 stream.flush()
 
             with self.lock:
+                before_inode = self._inode(self.logfile)
                 if self.logfile is not None:
                     self.logfile.close()
                 self.logfile = open(self.cfg.errorlog, 'a+')
                 os.dup2(self.logfile.fileno(), sys.stdout.fileno())
                 os.dup2(self.logfile.fileno(), sys.stderr.fileno())
+                after_inode = self._inode(self.logfile)
+                report["handlers"].append({
+                    "target": "capture_output",
+                    "path": self.cfg.errorlog,
+                    "before_inode": before_inode,
+                    "after_inode": after_inode,
+                })
 
         for log in loggers():
             for handler in log.handlers:
                 if isinstance(handler, logging.FileHandler):
                     handler.acquire()
                     try:
+                        before_inode = self._inode(handler.stream)
                         if handler.stream:
                             handler.close()
                             handler.stream = handler._open()
+                        after_inode = self._inode(handler.stream)
+                        if isinstance(handler, CorrelationHandlerMixin):
+                            handler._gunicorn_log_generation = self.log_generation
+                            handler._gunicorn_rotation_id = self.rotation_id or "-"
+                        report["handlers"].append({
+                            "logger": log.name,
+                            "class": type(handler).__name__,
+                            "path": getattr(handler, "baseFilename", None),
+                            "before_inode": before_inode,
+                            "after_inode": after_inode,
+                        })
                     finally:
                         handler.release()
+
+                elif isinstance(handler, CorrelationHandlerMixin):
+                    handler.acquire()
+                    try:
+                        handler._gunicorn_log_generation = self.log_generation
+                        handler._gunicorn_rotation_id = self.rotation_id or "-"
+                    finally:
+                        handler.release()
+
+        return report
 
     def close_on_exec(self):
         for log in loggers():
@@ -435,7 +560,7 @@ class Logger:
             if getattr(h, "_gunicorn", False):
                 return h
 
-    def _set_handler(self, log, output, fmt, stream=None):
+    def _set_handler(self, log, output, fmt, stream=None, correlate=False):
         # remove previous gunicorn log handler
         h = self._get_gunicorn_handler(log)
         if h:
@@ -443,10 +568,12 @@ class Logger:
 
         if output is not None:
             if output == "-":
-                h = logging.StreamHandler(stream)
+                handler_class = CorrelatedStreamHandler if correlate else logging.StreamHandler
+                h = handler_class(stream)
             else:
                 util.check_is_writable(output)
-                h = logging.FileHandler(output)
+                handler_class = CorrelatedFileHandler if correlate else logging.FileHandler
+                h = handler_class(output)
                 # make sure the user can reopen the file
                 try:
                     os.chown(h.baseFilename, self.cfg.user, self.cfg.group)
@@ -457,6 +584,9 @@ class Logger:
 
             h.setFormatter(fmt)
             h._gunicorn = True
+            if correlate and isinstance(h, CorrelationHandlerMixin):
+                h._gunicorn_log_generation = self.log_generation
+                h._gunicorn_rotation_id = self.rotation_id or "-"
             log.addHandler(h)
 
     def _set_syslog_handler(self, log, cfg, fmt, name):
