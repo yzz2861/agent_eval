@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from typing import Self
 
     from ..construct.lib.container import Container
+    from .partial_archive import ArchiveReport
 
 
 class ELFFile:
@@ -395,6 +396,17 @@ class ELFFile:
         if follow_links:
             dwarfinfo.supplementary_dwarfinfo = self.get_supplementary_dwarfinfo(dwarfinfo)
         return dwarfinfo
+
+    def inspect_partial_archive(self, **kwargs: Any) -> ArchiveReport:
+        """Inspect this ELF and return itemized section/code/DWARF status.
+
+        Unlike get_dwarf_info, a damaged compressed debug section does not
+        discard independently readable code and other sections. The report
+        contains exact file ranges and bounded streaming metrics.
+        """
+        from .partial_archive import inspect_symbol_archive
+
+        return inspect_symbol_archive(self, **kwargs)
 
     def has_dwarf_link(self) -> bool:
         """ Whether the binary's debug info is in an
