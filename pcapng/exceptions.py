@@ -60,6 +60,32 @@ class TruncatedFile(PcapngLoadError):
     pass
 
 
+class TruncatedBlock(TruncatedFile):
+    """
+    Exception used to indicate that a block was only partially read
+    before the stream ended (eg. the block payload was fully received
+    but the trailing block length is missing or incomplete).
+
+    .. attribute:: offset
+
+        Offset, in bytes from the stream start, of the beginning of the
+        incomplete block. This is the last position in the stream that
+        was confirmed to be a block boundary: everything before it was
+        fully delivered, and a reader restarting after an interruption
+        can safely resume from it (see the FileScanner.resume()
+        classmethod in pcapng.scanner).
+
+    .. attribute:: block_type
+
+        The type of the incomplete block, if it could be read.
+    """
+
+    def __init__(self, message, offset=None, block_type=None):
+        super(TruncatedBlock, self).__init__(message)
+        self.offset = offset
+        self.block_type = block_type
+
+
 class BadMagic(PcapngLoadError):
     """
     Exception used to indicate a failure due to some bad magic
