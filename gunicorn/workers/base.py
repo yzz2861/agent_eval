@@ -51,6 +51,7 @@ class Worker:
         self.timeout = timeout
         self.cfg = cfg
         self.booted = False
+        self.ready = False
         self.aborted = False
         self.reloader = None
 
@@ -76,6 +77,22 @@ class Worker:
         this task, the master process will murder your workers.
         """
         self.tmp.notify()
+
+        # The first heartbeat is emitted only after the worker-specific run
+        # loop has loaded the application, completed startup hooks/lifespan,
+        # and installed its listening server.  Publish that fact through the
+        # shared heartbeat inode because the parent's Worker object is a
+        # pre-fork copy and cannot observe this instance attribute.
+        if not self.ready:
+            try:
+                self.mark_ready()
+            except OSError as exc:
+                self.log.debug("Failed to publish worker readiness: %s", exc)
+
+    def mark_ready(self):
+        """Publish that this worker is ready to receive connections."""
+        self.tmp.mark_ready()
+        self.ready = True
 
     def run(self):
         """\

@@ -58,13 +58,14 @@ Connected to gunicorn.ctl
 Type 'help' for available commands, 'quit' to exit.
 
 gunicorn> show workers
-PID        AGE    BOOTED   LAST_BEAT
-----------------------------------------
-12345      1      yes      0.2s ago
-12346      2      yes      0.1s ago
-12347      3      yes      0.3s ago
+PID        AGE    STATE      BOOTED   LAST_BEAT
+------------------------------------------------
+12345      1      STARTING   no       0.12s ago
+12346      2      READY      yes      0.05s ago
+12347      3      READY      yes      0.03s ago
 
 Total: 3 workers
+States: 2 ready, 1 starting, 0 unknown (overall: starting)
 
 gunicorn> worker add 2
 {
@@ -89,6 +90,28 @@ gunicorn> quit
 | `show stats` | Show server statistics |
 | `show listeners` | Show bound sockets |
 | `help` | Show available commands |
+
+### Worker Readiness States
+
+`show workers` reports one of three states for each HTTP worker. The
+`show panel` and `show readiness` commands are aliases for the same panel.
+
+| State | JSON value | Meaning |
+|-------|------------|---------|
+| Starting | `starting` | The worker process exists but has not published that its application and serving loop are ready. Slow application imports, configuration hooks, or ASGI lifespan startup remain in this state. |
+| Ready | `ready` | The worker has published its serving marker and its heartbeat is fresh within the `timeout` setting. The process can accept and process business requests. |
+| Unconfirmed | `unknown` | The panel cannot read trustworthy heartbeat evidence, or the heartbeat is older than `timeout`. This is a temporary observability state, not a claim that the PID has exited. |
+
+Each worker object includes the compatible aliases `status` and `readiness`,
+a boolean `ready`, a corrected parent-side `booted` flag, and non-negative
+`last_heartbeat` / `heartbeat_age` values in seconds. The response includes a
+`summary` with counts and an `overall` state.
+
+Readiness is published from the worker process through its existing local
+heartbeat inode after the worker listener and request loop are installed. The
+control socket runs in the arbiter process and performs only bounded local
+metadata reads for this command; it does not wait on worker application code
+or block HTTP request processing.
 
 ### Worker Management
 
@@ -130,12 +153,13 @@ ARBITER (master)
   PID: 12345
 
 WEB WORKERS (4)
-  PID        AGE    BOOTED   LAST_BEAT
-  --------------------------------------
-  12346      1      yes      0.05s ago
-  12347      2      yes      0.04s ago
-  12348      3      yes      0.03s ago
-  12349      4      yes      0.02s ago
+  PID        AGE    STATE      BOOTED   LAST_BEAT
+  ------------------------------------------------
+  12346      1      READY      yes      0.05s ago
+  12347      2      READY      yes      0.04s ago
+  12348      3      STARTING   no       0.03s ago
+  12349      4      STARTING   no       0.02s ago
+  States: 2 ready, 2 starting
 
 DIRTY ARBITER
   PID: 12350

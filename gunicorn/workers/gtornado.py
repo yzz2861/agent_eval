@@ -121,4 +121,8 @@ class TornadoWorker(Worker):
         server.no_keep_alive = self.cfg.keepalive <= 0
         server.start(num_processes=1)
 
+        # Tornado's periodic watchdog has a one-second initial delay, so publish
+        # readiness explicitly once the listening socket is attached.
+        self.notify()
+
         self.ioloop.start()

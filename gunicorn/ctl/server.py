@@ -341,6 +341,8 @@ class ControlSocketServer:
         # Map commands to handlers
         if cmd == "show":
             return self._handle_show(rest)
+        elif cmd == "status":
+            return self.handlers.show_workers()
         elif cmd == "worker":
             return self._handle_worker(rest)
         elif cmd == "dirty":
@@ -367,6 +369,8 @@ class ControlSocketServer:
         if target == "all":
             return self.handlers.show_all()
         elif target == "workers":
+            return self.handlers.show_workers()
+        elif target in ("panel", "readiness", "status"):
             return self.handlers.show_workers()
         elif target == "dirty":
             return self.handlers.show_dirty()

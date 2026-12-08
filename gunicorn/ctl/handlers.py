@@ -13,6 +13,8 @@ import signal
 import socket
 import time
 
+from gunicorn.ctl.status import build_worker_status, summarize_states
+
 
 class CommandHandlers:
     """
@@ -31,6 +33,26 @@ class CommandHandlers:
         """
         self.arbiter = arbiter
 
+    def _worker_status(self, worker) -> dict:
+        """Build a panel snapshot and reconcile the parent-side boot flag."""
+        timeout = getattr(self.arbiter.cfg, "timeout", 30)
+        status = build_worker_status(worker, timeout=timeout)
+        if status["ready"]:
+            worker.booted = True
+        return status
+
+    def _worker_items(self):
+        """Return a stable ``(pid, worker)`` snapshot of the master map."""
+        for _ in range(3):
+            try:
+                return list(self.arbiter.WORKERS.items())
+            except RuntimeError:
+                # The master thread can spawn or reap workers while the
+                # control thread is reading the panel.  Retry the snapshot;
+                # the next refresh remains cheap and never touches HTTP.
+                time.sleep(0.001)
+        return list(self.arbiter.WORKERS.items())
+
     def show_workers(self) -> dict:
         """
         Return list of HTTP workers.
@@ -41,30 +63,23 @@ class CommandHandlers:
             - age: Worker age (spawn order)
             - requests: Number of requests handled (if available)
             - booted: Whether worker has finished booting
-            - last_heartbeat: Seconds since last heartbeat
+            - state: starting, ready, or unknown
+            - last_heartbeat: Non-negative seconds since last heartbeat
         """
         workers = []
-        now = time.monotonic()
-
-        for pid, worker in self.arbiter.WORKERS.items():
-            try:
-                last_update = worker.tmp.last_update()
-                last_heartbeat = round(now - last_update, 2)
-            except (OSError, ValueError):
-                last_heartbeat = None
-
-            workers.append({
-                "pid": pid,
-                "age": worker.age,
-                "booted": worker.booted,
-                "aborted": worker.aborted,
-                "last_heartbeat": last_heartbeat,
-            })
+        for pid, worker in self._worker_items():
+            status = self._worker_status(worker)
+            status["pid"] = pid
+            workers.append(status)
 
         # Sort by age (oldest first)
         workers.sort(key=lambda w: w["age"])
 
-        return {"workers": workers, "count": len(workers)}
+        return {
+            "workers": workers,
+            "count": len(workers),
+            "summary": summarize_states(workers),
+        }
 
     def show_dirty(self) -> dict:
         """
@@ -461,8 +476,6 @@ class CommandHandlers:
         Returns:
             Dictionary with complete process hierarchy
         """
-        now = time.monotonic()
-
         # Arbiter info
         arbiter_info = {
             "pid": self.arbiter.pid,
@@ -472,20 +485,11 @@ class CommandHandlers:
 
         # Web workers (HTTP workers)
         web_workers = []
-        for pid, worker in self.arbiter.WORKERS.items():
-            try:
-                last_update = worker.tmp.last_update()
-                last_heartbeat = round(now - last_update, 2)
-            except (OSError, ValueError):
-                last_heartbeat = None
-
-            web_workers.append({
-                "pid": pid,
-                "type": "web",
-                "age": worker.age,
-                "booted": worker.booted,
-                "last_heartbeat": last_heartbeat,
-            })
+        for pid, worker in self._worker_items():
+            status = self._worker_status(worker)
+            status["pid"] = pid
+            status["type"] = "web"
+            web_workers.append(status)
 
         # Sort by age
         web_workers.sort(key=lambda w: w["age"])
@@ -508,6 +512,7 @@ class CommandHandlers:
             "arbiter": arbiter_info,
             "web_workers": web_workers,
             "web_worker_count": len(web_workers),
+            "worker_summary": summarize_states(web_workers),
             "dirty_arbiter": dirty_arbiter_info,
             "dirty_workers": dirty_workers,
             "dirty_worker_count": len(dirty_workers),
@@ -568,6 +573,9 @@ class CommandHandlers:
         commands = {
             "show all": "Show all processes (arbiter, web workers, dirty workers)",
             "show workers": "List HTTP workers with their status",
+            "show panel": "Show the HTTP worker readiness panel",
+            "show readiness": "Show starting, ready, and unconfirmed worker states",
+            "status": "Show the HTTP worker readiness panel",
             "show dirty": "List dirty workers and apps",
             "show config": "Show current effective configuration",
             "show stats": "Show server statistics",

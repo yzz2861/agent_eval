@@ -17,6 +17,49 @@ from gunicorn.config import _get_default_control_socket
 from gunicorn.ctl.client import ControlClient, ControlClientError, parse_command
 
 
+WORKER_STATE_LABELS = {
+    "starting": "STARTING",
+    "ready": "READY",
+    "unknown": "UNKNOWN",
+}
+
+
+def worker_state_label(worker: dict) -> str:
+    """Return the display label for a worker's three-state readiness."""
+    state = worker.get("state") or worker.get("status") or worker.get("readiness")
+    if state in WORKER_STATE_LABELS:
+        return WORKER_STATE_LABELS[state]
+    if worker.get("ready") or worker.get("booted"):
+        return WORKER_STATE_LABELS["ready"]
+    return WORKER_STATE_LABELS["starting"]
+
+
+def format_heartbeat(heartbeat) -> str:
+    """Format a heartbeat age without ever showing a negative age."""
+    if heartbeat is None:
+        return "n/a"
+    try:
+        age = float(heartbeat)
+    except (TypeError, ValueError):
+        return str(heartbeat)
+    if age < 0:
+        age = 0.0
+    return f"{age:.2f}s ago"
+
+
+def format_state_summary(data: dict, indent: str = "") -> list:
+    """Format the optional panel-wide state summary."""
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        return []
+    return [
+        f"{indent}States: {summary.get('ready', 0)} ready, "
+        f"{summary.get('starting', 0)} starting, "
+        f"{summary.get('unknown', 0)} unknown "
+        f"(overall: {summary.get('overall', 'unknown')})"
+    ]
+
+
 def format_workers(data: dict) -> str:
     """Format workers output for display."""
     workers = data.get("workers", [])
@@ -24,20 +67,21 @@ def format_workers(data: dict) -> str:
         return "No workers running"
 
     lines = []
-    lines.append(f"{'PID':<10} {'AGE':<6} {'BOOTED':<8} {'LAST_BEAT'}")
-    lines.append("-" * 40)
+    lines.append(f"{'PID':<10} {'AGE':<6} {'STATE':<10} {'BOOTED':<8} {'LAST_BEAT'}")
+    lines.append("-" * 52)
 
     for w in workers:
         pid = w.get("pid", "?")
         age = w.get("age", "?")
         booted = "yes" if w.get("booted") else "no"
-        hb = w.get("last_heartbeat")
-        hb_str = f"{hb}s ago" if hb is not None else "n/a"
 
-        lines.append(f"{pid:<10} {age:<6} {booted:<8} {hb_str}")
+        state = worker_state_label(w)
+        hb_str = format_heartbeat(w.get("last_heartbeat"))
+        lines.append(f"{pid:<10} {age:<6} {state:<10} {booted:<8} {hb_str}")
 
     lines.append("")
     lines.append(f"Total: {data.get('count', len(workers))} workers")
+    lines.extend(format_state_summary(data))
 
     return "\n".join(lines)
 
@@ -62,7 +106,7 @@ def format_dirty(data: dict) -> str:
             age = w.get("age", "?")
             apps = ", ".join(w.get("apps", []))[:30]
             hb = w.get("last_heartbeat")
-            hb_str = f"{hb}s ago" if hb is not None else "n/a"
+            hb_str = format_heartbeat(hb)
 
             lines.append(f"{pid:<10} {age:<6} {apps:<30} {hb_str}")
         lines.append("")
@@ -183,15 +227,16 @@ def format_all(data: dict) -> str:
     web_workers = data.get("web_workers", [])
     lines.append(f"WEB WORKERS ({data.get('web_worker_count', 0)})")
     if web_workers:
-        lines.append(f"  {'PID':<10} {'AGE':<6} {'BOOTED':<8} {'LAST_BEAT'}")
-        lines.append(f"  {'-' * 38}")
+        lines.append(f"  {'PID':<10} {'AGE':<6} {'STATE':<10} {'BOOTED':<8} {'LAST_BEAT'}")
+        lines.append(f"  {'-' * 50}")
         for w in web_workers:
             pid = w.get("pid", "?")
             age = w.get("age", "?")
             booted = "yes" if w.get("booted") else "no"
-            hb = w.get("last_heartbeat")
-            hb_str = f"{hb}s ago" if hb is not None else "n/a"
-            lines.append(f"  {pid:<10} {age:<6} {booted:<8} {hb_str}")
+            state = worker_state_label(w)
+            hb_str = format_heartbeat(w.get("last_heartbeat"))
+            lines.append(f"  {pid:<10} {age:<6} {state:<10} {booted:<8} {hb_str}")
+        lines.extend(format_state_summary(data, indent="  "))
     else:
         lines.append("  (none)")
     lines.append("")
@@ -247,7 +292,13 @@ def format_response(command: str, data: dict) -> str:  # pylint: disable=too-man
     # Route to specific formatters
     if cmd_lower == "show all":
         return format_all(data)
-    elif cmd_lower == "show workers":
+    elif cmd_lower in (
+        "show workers",
+        "show panel",
+        "show readiness",
+        "show status",
+        "status",
+    ):
         return format_workers(data)
     elif cmd_lower == "show dirty":
         return format_dirty(data)
