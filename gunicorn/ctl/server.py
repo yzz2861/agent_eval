@@ -19,6 +19,7 @@ import asyncio
 import os
 import shlex
 import threading
+import uuid
 
 from gunicorn.ctl.handlers import CommandHandlers
 from gunicorn.ctl.protocol import (
@@ -96,6 +97,11 @@ class ControlSocketServer:
         self._thread = None
         self._running = False
         self._was_running_before_fork = False
+        self._stop_event = None
+        self._recover_lock = None
+        self._recovery_seq = 0
+        self._generation = 0
+        self._socket_identity = None
         # Set by the loop thread once self._loop and self._server are live.
         # The stop paths wait on it so a shutdown is never scheduled against a
         # not-yet-initialized loop (which would leak the thread + its fds).
@@ -131,7 +137,11 @@ class ControlSocketServer:
         self._ready.wait(timeout=2.0)
         if self._loop is not None:
             # Schedule server close in the loop
-            self._loop.call_soon_threadsafe(self._shutdown)
+            try:
+                self._loop.call_soon_threadsafe(self._shutdown)
+            except RuntimeError:
+                # A failed start can leave a closed loop behind.
+                pass
 
         if self._thread:
             self._thread.join(timeout=2.0)
@@ -190,6 +200,8 @@ class ControlSocketServer:
         """Shutdown server (called from event loop thread)."""
         if self._server:
             self._server.close()
+        if self._stop_event is not None:
+            self._stop_event.set()
 
     def _run_loop(self):
         """Run the asyncio event loop in background thread."""
@@ -206,6 +218,8 @@ class ControlSocketServer:
     async def _serve(self):
         """Main async server loop."""
         self._loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
+        self._recover_lock = asyncio.Lock()
 
         # Create parent directory if needed (for ~/.gunicorn/)
         socket_dir = os.path.dirname(self.socket_path)
@@ -217,13 +231,9 @@ class ControlSocketServer:
             os.unlink(self.socket_path)
 
         # Create Unix socket server
-        self._server = await asyncio.start_unix_server(
-            self._handle_client,
-            path=self.socket_path
-        )
-
-        # Set socket permissions
-        os.chmod(self.socket_path, self.socket_mode)
+        self._server = await self._create_listener(self.socket_path)
+        self._socket_identity = self._identity(self.socket_path)
+        self._generation += 1
 
         if self.arbiter.log:
             self.arbiter.log.info("Control socket listening at %s",
@@ -233,16 +243,210 @@ class ControlSocketServer:
         self._ready.set()
 
         try:
-            async with self._server:
-                await self._server.serve_forever()
-        except asyncio.CancelledError:
-            pass
+            # The listener created by start_unix_server already accepts
+            # connections. Keep the loop alive so recovery can replace the
+            # listener without dropping established client sessions.
+            await self._stop_event.wait()
         finally:
-            if os.path.exists(self.socket_path):
+            old_server = self._server
+            self._server = None
+            if old_server is not None:
+                # Do not await wait_closed(): it waits for every accepted
+                # connection, including management sessions we must keep.
+                old_server.close()
+            # Only remove the path if it still belongs to this listener.
+            if self._path_identity() == self._socket_identity:
+                self._unlink(self.socket_path)
+            self._socket_identity = None
+
+    async def _create_listener(self, path):
+        """Create and chmod a Unix listener at *path*."""
+        server = await asyncio.start_unix_server(
+            self._handle_client,
+            path=path
+        )
+        try:
+            os.chmod(path, self.socket_mode)
+        except Exception:
+            server.close()
+            await server.wait_closed()
+            self._unlink(path)
+            raise
+        return server
+
+    @staticmethod
+    def _identity(path):
+        """Return (device, inode) for *path*, or None."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def _path_identity(self):
+        """Return (device, inode) for the configured socket path, or None."""
+        return self._identity(self.socket_path)
+
+    @staticmethod
+    def _unlink(path):
+        """Remove *path* if present, ignoring races and absent files."""
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    def socket_status(self):
+        """Return identity and liveness information for the control socket."""
+        identity = self._path_identity()
+        running = self._running and self._server is not None
+        workers = getattr(self.arbiter, "WORKERS", {})
+        return {
+            "enabled": True,
+            "path": self.socket_path,
+            "pid": self.arbiter.pid,
+            "master_pid": self.arbiter.pid,
+            "workers": len(workers),
+            "worker_pids": sorted(workers),
+            "dirty_arbiter_pid": getattr(
+                self.arbiter, "dirty_arbiter_pid", 0) or None,
+            "generation": self._generation,
+            "inode": identity[1] if identity else None,
+            "bound": running and identity == self._socket_identity,
+        }
+
+    async def recover_socket(self, force=False):
+        """Rebind the control socket on the running event loop.
+
+        Established client connections are owned by their own transports, so
+        replacing the listening socket leaves them untouched. The new
+        listener is created at a temporary path and renamed over the configured
+        path, which keeps a valid pathname available even when recovery is run
+        while the socket is healthy.
+        """
+        async with self._recover_lock:
+            if self._server is None:
+                raise RuntimeError("control socket server is not running")
+
+            identity = self._path_identity()
+            if not force and identity == self._socket_identity:
+                status = self.socket_status()
+                status["changed"] = False
+                return status
+
+            self._recovery_seq += 1
+            socket_dir = os.path.dirname(self.socket_path) or "."
+            if socket_dir and not os.path.exists(socket_dir):
+                os.makedirs(socket_dir, mode=0o700)
+            temp_path = os.path.join(
+                socket_dir,
+                ".gunicorn-ctl-%d-%d-%s" % (
+                    os.getpid(), self._recovery_seq,
+                    uuid.uuid4().hex[:8]),
+            )
+
+            new_server = None
+            try:
+                new_server = await self._create_listener(temp_path)
+                new_identity = self._identity(temp_path)
+                os.replace(temp_path, self.socket_path)
+            except Exception:
+                if new_server is not None:
+                    new_server.close()
+                    try:
+                        await new_server.wait_closed()
+                    except Exception:
+                        pass
+                self._unlink(temp_path)
+                raise
+
+            old_server = self._server
+            self._server = new_server
+            self._socket_identity = new_identity
+            self._generation += 1
+
+            # Stop accepting on the old listener only after the replacement
+            # owns the pathname. Existing accepted connections keep running.
+            old_server.close()
+
+            if self.arbiter.log:
+                self.arbiter.log.info(
+                    "Control socket rebound at %s (generation %d)",
+                    self.socket_path, self._generation)
+
+            status = self.socket_status()
+            status["changed"] = True
+            return status
+
+    def recover(self, force=False, timeout=2.0):
+        """Recover the control socket from any thread.
+
+        This is used by the arbiter's signal path, which runs outside the
+        control server's event loop.
+        """
+        if not self._running:
+            return {
+                "enabled": True,
+                "path": self.socket_path,
+                "pid": self.arbiter.pid,
+                "changed": False,
+                "error": "control socket server is not running",
+            }
+
+        self._ready.wait(timeout=timeout)
+        loop = self._loop
+        if loop is None:
+            return {
+                "enabled": True,
+                "path": self.socket_path,
+                "pid": self.arbiter.pid,
+                "changed": False,
+                "error": "control socket event loop is not ready",
+            }
+
+        done = threading.Event()
+        outcome = {}
+
+        def schedule():
+            task = loop.create_task(self.recover_socket(force=force))
+
+            def finished(fut):
                 try:
-                    os.unlink(self.socket_path)
-                except OSError:
-                    pass
+                    outcome["result"] = fut.result()
+                except Exception as exc:  # pragma: no cover - surfaced to caller
+                    outcome["error"] = str(exc)
+                done.set()
+
+            task.add_done_callback(finished)
+
+        try:
+            loop.call_soon_threadsafe(schedule)
+        except RuntimeError as exc:
+            return {
+                "enabled": True,
+                "path": self.socket_path,
+                "pid": self.arbiter.pid,
+                "changed": False,
+                "error": str(exc),
+            }
+
+        if not done.wait(timeout=timeout):
+            return {
+                "enabled": True,
+                "path": self.socket_path,
+                "pid": self.arbiter.pid,
+                "changed": False,
+                "error": "control socket recovery timed out",
+            }
+
+        if "error" in outcome:
+            return {
+                "enabled": True,
+                "path": self.socket_path,
+                "pid": self.arbiter.pid,
+                "changed": False,
+                "error": outcome["error"],
+            }
+        return outcome["result"]
 
     async def _handle_client(self, reader, writer):
         """
@@ -311,8 +515,18 @@ class ControlSocketServer:
             if not parts:
                 return make_error_response(request_id, "Empty command")
 
-            # Route to handler
-            result = self._execute_command(parts)
+            # Route to handler. Commands that change the listener must run on
+            # this event loop rather than through the arbiter signal path.
+            command_name = parts[0].lower()
+            if command_name in ("recover", "rebind"):
+                result = await self._recover_command(parts[1:])
+            elif command_name in ("control", "socket"):
+                result = await self._handle_control(parts[1:])
+            elif command_name == "reopen":
+                result = self.handlers.reopen()
+                result["control_socket"] = await self.recover_socket()
+            else:
+                result = self._execute_command(parts)
             return make_response(request_id, result)
 
         except ValueError as e:
@@ -321,6 +535,25 @@ class ControlSocketServer:
             if self.arbiter.log:
                 self.arbiter.log.exception("Command error")
             return make_error_response(request_id, f"Command failed: {e}")
+
+    async def _recover_command(self, args):
+        """Handle recover/rebind commands."""
+        force = bool(args and args[0].lower() in ("force", "--force", "-f"))
+        result = await self.recover_socket(force=force)
+        result["status"] = "recovered" if result.get("changed") else "unchanged"
+        return result
+
+    async def _handle_control(self, args):
+        """Handle control/socket subcommands."""
+        if not args:
+            raise ValueError("Missing control action (recover|status)")
+
+        action = args[0].lower()
+        if action in ("recover", "rebind"):
+            return await self._recover_command(args[1:])
+        if action in ("status", "show"):
+            return self.socket_status()
+        raise ValueError(f"Unknown control action: {action}")
 
     def _execute_command(self, parts: list) -> dict:  # pylint: disable=too-many-return-statements
         """
@@ -360,12 +593,16 @@ class ControlSocketServer:
     def _handle_show(self, args: list) -> dict:
         """Handle 'show' commands."""
         if not args:
-            raise ValueError("Missing show target (all|workers|dirty|config|stats|listeners)")
+            raise ValueError(
+                "Missing show target "
+                "(all|workers|dirty|config|stats|listeners|control)")
 
         target = args[0].lower()
 
         if target == "all":
             return self.handlers.show_all()
+        elif target in ("control", "socket"):
+            return self.socket_status()
         elif target == "workers":
             return self.handlers.show_workers()
         elif target == "dirty":

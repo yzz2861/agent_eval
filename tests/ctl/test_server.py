@@ -214,6 +214,64 @@ class TestControlSocketServerForkLeak:
             assert not alive, f"{len(alive)} control thread(s) leaked"
 
 
+class TestControlSocketServerRecovery:
+    """The listener can be replaced without restarting the server thread."""
+
+    def test_recover_rebinds_in_place_and_is_idempotent(self, monkeypatch):
+        """A missing path is restored; repeated recovery leaves one listener."""
+        created = []
+
+        class FakeServer:
+            def __init__(self, path):
+                self.path = path
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+            async def wait_closed(self):
+                pass
+
+        async def fake_start_unix_server(handler, path):
+            with open(path, "wb"):
+                pass
+            server = FakeServer(path)
+            created.append(server)
+            return server
+
+        monkeypatch.setattr(
+            "gunicorn.ctl.server.asyncio.start_unix_server",
+            fake_start_unix_server)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            socket_path = os.path.join(tmpdir, "test.sock")
+            server = ControlSocketServer(MockArbiter(), socket_path)
+            server.start()
+            assert server._ready.wait(timeout=2.0)
+
+            try:
+                first_identity = server._socket_identity
+                assert first_identity is not None
+
+                os.unlink(socket_path)
+                result = server.recover()
+                assert result["changed"] is True
+                assert result["generation"] == 2
+                assert os.path.exists(socket_path)
+                assert server._socket_identity != first_identity
+                assert created[0].closed is True
+
+                second = server.recover()
+                assert second["changed"] is False
+                assert second["generation"] == 2
+
+                forced = server.recover(force=True)
+                assert forced["changed"] is True
+                assert forced["generation"] == 3
+            finally:
+                server.stop()
+
+
 class TestControlSocketServerIntegration:
     """Integration tests for server with client."""
 

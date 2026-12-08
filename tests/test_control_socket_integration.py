@@ -15,8 +15,11 @@ import subprocess
 import sys
 import time
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+
+from gunicorn.ctl.client import ControlClient, ControlClientError
 
 
 # Timeout for CI environments
@@ -464,6 +467,105 @@ class TestControlSocketReloadLeak:
                 f"fd leak: warm {warm_fds} -> final {final_fds} over 8 reloads")
 
         finally:
+            cleanup_gunicorn(proc)
+            if os.path.exists(control_socket):
+                os.unlink(control_socket)
+
+
+class TestControlSocketRecovery:
+    """Recover a removed control socket path without restarting anything."""
+
+    def test_unlink_recovery_preserves_sessions_and_processes(
+            self, app_module):
+        app_dir, app_name = app_module
+        port = find_free_port()
+        control_socket = get_short_socket_path("recover")
+
+        proc = start_gunicorn(app_dir, app_name, 'sync', port, control_socket,
+                              workers=4)
+        clients = []
+        try:
+            assert wait_for_server('127.0.0.1', port, timeout=15), \
+                "server failed to start"
+            assert wait_for_socket(control_socket, timeout=5), \
+                "control socket was not created"
+
+            before = ControlClient(control_socket, timeout=5)
+            before.connect()
+            baseline = before.send_command("show all")
+            old_pids = [w["pid"] for w in baseline["web_workers"]]
+            assert baseline["arbiter"]["pid"] == proc.pid
+
+            # Keep management sessions open across recovery.
+            for _ in range(16):
+                client = ControlClient(control_socket, timeout=5)
+                client.connect()
+                clients.append(client)
+
+            os.unlink(control_socket)
+            started = time.monotonic()
+            proc.send_signal(signal.SIGUSR1)
+
+            deadline = started + 0.3
+            recovered = False
+            while time.monotonic() < deadline:
+                try:
+                    with ControlClient(control_socket, timeout=0.05) as probe:
+                        probe.send_command("show control")
+                    recovered = True
+                    break
+                except ControlClientError:
+                    time.sleep(0.005)
+
+            assert recovered, "control socket was not usable within 300 ms"
+            elapsed = time.monotonic() - started
+            assert elapsed < 0.3
+
+            after = before.send_command("show all")
+            assert after["arbiter"]["pid"] == baseline["arbiter"]["pid"]
+            assert [w["pid"] for w in after["web_workers"]] == old_pids
+
+            for client in clients:
+                assert client.send_command("show stats")["pid"] == proc.pid
+
+            # 64 ordinary requests interleaved with the 16 existing
+            # management sessions, with no failures on the foreground run.
+            def http_request(_):
+                return make_request('127.0.0.1', port)
+
+            def control_request(client):
+                return client.send_command("show control")
+
+            with ThreadPoolExecutor(max_workers=32) as pool:
+                http_futures = [pool.submit(http_request, n)
+                                for n in range(64)]
+                control_futures = [pool.submit(control_request, client)
+                                   for client in clients]
+                for future in http_futures:
+                    assert b'Hello, World!' in future.result()
+                for future in control_futures:
+                    status = future.result()
+                    assert status["bound"] is True
+                    assert status["pid"] == proc.pid
+
+            # Repeated recovery keeps one valid path and one generation at a
+            # time while the original sessions continue to work.
+            os.unlink(control_socket)
+            result = clients[0].send_command("recover")
+            assert result["changed"] is True
+            assert result["bound"] is True
+            assert result["worker_pids"] == sorted(old_pids)
+
+            forced = clients[1].send_command("recover force")
+            assert forced["changed"] is True
+            assert forced["generation"] == result["generation"] + 1
+            for client in clients:
+                assert client.send_command("show stats")["pid"] == proc.pid
+        finally:
+            for client in clients:
+                client.close()
+            if 'before' in locals():
+                before.close()
             cleanup_gunicorn(proc)
             if os.path.exists(control_socket):
                 os.unlink(control_socket)

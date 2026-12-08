@@ -350,8 +350,10 @@ class Arbiter:
     def handle_usr1(self):
         """\
         SIGUSR1 handling.
-        Kill all workers by sending them a SIGUSR1
+        Reopen log files and restore the control socket if its path was
+        removed. Existing workers and control sessions are left running.
         """
+        self._recover_control_socket()
         self.log.reopen_files()
         self.kill_workers(signal.SIGUSR1)
         # Forward to dirty arbiter
@@ -1046,3 +1048,20 @@ class Arbiter:
             except Exception as e:
                 self.log.debug("Error stopping control server: %s", e)
             self._control_server = None
+
+    def _recover_control_socket(self):
+        """Rebind the control socket path without restarting workers."""
+        if not self._control_server:
+            self.log.debug("Control socket recovery skipped: server not running")
+            return None
+        try:
+            result = self._control_server.recover()
+        except Exception as e:
+            self.log.warning("Failed to recover control socket: %s", e)
+            return None
+        if result.get("error"):
+            self.log.warning("Failed to recover control socket: %s",
+                             result["error"])
+        elif result.get("changed"):
+            self.log.info("Control socket recovered at %s", result.get("path"))
+        return result

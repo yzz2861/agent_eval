@@ -88,6 +88,7 @@ gunicorn> quit
 | `show config` | Show current effective configuration |
 | `show stats` | Show server statistics |
 | `show listeners` | Show bound sockets |
+| `show control` | Show control socket path, inode, PID and generation |
 | `help` | Show available commands |
 
 ### Worker Management
@@ -115,7 +116,8 @@ gunicorn> quit
 | Command | Description |
 |---------|-------------|
 | `reload` | Graceful reload (equivalent to SIGHUP) |
-| `reopen` | Reopen log files (equivalent to SIGUSR1) |
+| `reopen` | Reopen log files and recover the control socket (equivalent to SIGUSR1) |
+| `recover [force]` | Rebind the control socket path in place |
 | `shutdown [graceful\|quick]` | Shutdown server (SIGTERM or SIGINT) |
 
 ## Example Session
@@ -304,3 +306,26 @@ Error: No such file or directory
 - By default, Gunicorn creates the socket at `$XDG_RUNTIME_DIR/gunicorn.ctl` or falls back to `$HOME/.gunicorn/gunicorn.ctl`.
 - Use an absolute path with `--control-socket /path/to/socket.ctl`
 - Check if `--no-control-socket` was specified
+
+### Socket path was removed while Gunicorn is running
+
+An existing management session can restore the configured path without
+restarting the arbiter or its workers. The command replaces the listener in
+place, so accepted sessions continue to work:
+
+```
+gunicorn> reopen
+```
+
+The same recovery runs on `SIGUSR1`, so an authorized operator can also use:
+
+```bash
+kill -USR1 <master-pid>
+```
+
+`recover` (or `recover force`) performs the rebind directly. The listener is
+created at a temporary path and renamed over the configured path, keeping
+exactly one valid address. `show control` reports the current path, inode,
+serving PID and generation; the generation increases only when the listener
+is replaced. Use `show all` to verify that the arbiter and worker PIDs did not
+change.

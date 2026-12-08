@@ -5,6 +5,10 @@
 
 ### Bug Fixes
 
+- Control interface: restore a removed control socket path in place on
+  `SIGUSR1` or `reopen`, keeping existing sessions and worker processes; a
+  new listener is swapped in atomically so repeated recovery leaves one valid
+  address.
 - ASGI: serve the next request on a kept-alive HTTP/1.1 connection as soon as
   the previous response is complete. It used to wait until the application
   returned, so a background task (Starlette, FastAPI) held up every request

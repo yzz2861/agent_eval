@@ -181,9 +181,10 @@ class CommandHandlers:
         if start_time:
             uptime = round(time.time() - start_time, 2)
 
-        return {
+        result = {
             "uptime": uptime,
             "pid": self.arbiter.pid,
+            "master_pid": self.arbiter.pid,
             "workers_current": len(self.arbiter.WORKERS),
             "workers_target": self.arbiter.num_workers,
             "workers_spawned": stats.get('workers_spawned', 0),
@@ -191,6 +192,15 @@ class CommandHandlers:
             "reloads": stats.get('reloads', 0),
             "dirty_arbiter_pid": self.arbiter.dirty_arbiter_pid or None,
         }
+
+        control_server = getattr(self.arbiter, '_control_server', None)
+        if control_server is not None:
+            control = control_server.socket_status()
+            result["control_socket"] = control
+            result["control_socket_path"] = control["path"]
+            result["control_socket_generation"] = control["generation"]
+            result["control_socket_inode"] = control["inode"]
+        return result
 
     def show_listeners(self) -> dict:
         """
@@ -504,7 +514,7 @@ class CommandHandlers:
             # Query dirty arbiter for worker info via its socket
             dirty_workers = self._query_dirty_workers()
 
-        return {
+        result = {
             "arbiter": arbiter_info,
             "web_workers": web_workers,
             "web_worker_count": len(web_workers),
@@ -512,6 +522,10 @@ class CommandHandlers:
             "dirty_workers": dirty_workers,
             "dirty_worker_count": len(dirty_workers),
         }
+        control_server = getattr(self.arbiter, '_control_server', None)
+        if control_server is not None:
+            result["control_socket"] = control_server.socket_status()
+        return result
 
     def _query_dirty_workers(self) -> list:
         """
@@ -572,13 +586,16 @@ class CommandHandlers:
             "show config": "Show current effective configuration",
             "show stats": "Show server statistics",
             "show listeners": "Show bound sockets",
+            "show control": "Show control socket identity and generation",
             "worker add [N]": "Spawn N workers (default 1)",
             "worker remove [N]": "Remove N workers (default 1)",
             "worker kill <PID>": "Gracefully terminate specific worker",
             "dirty add [N]": "Spawn N dirty workers (default 1)",
             "dirty remove [N]": "Remove N dirty workers (default 1)",
             "reload": "Graceful reload (HUP)",
-            "reopen": "Reopen log files (USR1)",
+            "reopen": "Reopen log files and recover the control socket (USR1)",
+            "recover [force]": "Rebind the control socket path in place",
+            "control status": "Show control socket identity",
             "shutdown [graceful|quick]": "Shutdown server (TERM/INT)",
             "help": "Show this help message",
         }
