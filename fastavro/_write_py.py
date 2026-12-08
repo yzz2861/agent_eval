@@ -21,7 +21,12 @@ from .io.json_encoder import AvroJSONEncoder
 from .validation import _validate
 from .read import HEADER_SCHEMA, SYNC_SIZE, MAGIC, reader
 from .logical_writers import LOGICAL_WRITERS
-from .schema import extract_record_type, extract_logical_type, parse_schema
+from .schema import (
+    extract_record_type,
+    extract_logical_type,
+    parse_schema,
+    to_parsing_canonical_form,
+)
 from ._write_common import _is_appendable
 from .types import Schema, NamedSchemas
 
@@ -500,6 +505,61 @@ class GenericWriter(ABC):
         pass
 
 
+def _schema_wire_identity(schema):
+    """Return a stable wire-compatibility identity for an Avro schema."""
+
+    try:
+        return to_parsing_canonical_form(schema)
+    except Exception:
+        return json.dumps(schema, sort_keys=True, default=str)
+
+
+def _schema_types_compatible(legacy_type, requested_type):
+    try:
+        from ._read_py import match_schemas
+
+        return (
+            match_schemas(
+                legacy_type,
+                requested_type,
+                {"writer": {}, "reader": {}},
+                raise_on_error=False,
+            )
+            is not None
+        )
+    except Exception:
+        return _schema_wire_identity(legacy_type) == _schema_wire_identity(
+            requested_type
+        )
+
+
+def _should_start_schema_generation(requested_schema, legacy_schema):
+    if requested_schema is None:
+        return False
+    if _schema_wire_identity(requested_schema) == _schema_wire_identity(legacy_schema):
+        return False
+    if extract_record_type(requested_schema) != "record":
+        return False
+    if extract_record_type(legacy_schema) != "record":
+        return False
+
+    legacy_fields = {field["name"]: field for field in legacy_schema.get("fields", [])}
+    requested_fields = {
+        field["name"]: field for field in requested_schema.get("fields", [])
+    }
+
+    if set(legacy_fields) - set(requested_fields):
+        return False
+
+    return all(
+        _schema_types_compatible(
+            legacy_fields[name]["type"],
+            requested_fields[name]["type"],
+        )
+        for name in legacy_fields
+    )
+
+
 class Writer(GenericWriter):
     def __init__(
         self,
@@ -531,8 +591,11 @@ class Writer(GenericWriter):
             avro_reader = reader(self.encoder._fo)
             header = avro_reader._header
 
+            requested_schema = self.schema if schema is not None else None
+
             self._named_schemas = {}
-            self.schema = parse_schema(avro_reader.writer_schema, self._named_schemas)
+            legacy_schema = parse_schema(avro_reader.writer_schema, self._named_schemas)
+            self.schema = legacy_schema
 
             codec = avro_reader.metadata.get("avro.codec", "null")
 
@@ -542,8 +605,25 @@ class Writer(GenericWriter):
             self.encoder._fo.seek(0, 2)
 
             self.block_writer = BLOCK_WRITERS[codec]
+
+            if _should_start_schema_generation(requested_schema, legacy_schema):
+                # The existing container's header defines the wire schema for
+                # its blocks.  A changed schema (for example an added
+                # ``origin`` field) cannot be encoded into those blocks without
+                # dropping data.  Append a complete new generation instead and
+                # leave the confirmed prefix byte-for-byte untouched.
+                self._named_schemas = {}
+                self.schema = parse_schema(schema, self._named_schemas)
+                self.metadata["avro.codec"] = codec
+                self.sync_marker = sync_marker or urandom(SYNC_SIZE)
+                self.block_writer = BLOCK_WRITERS[codec]
+                write_header(self.encoder, self.metadata, self.sync_marker)
+                self.generation_boundary = True
+            else:
+                self.generation_boundary = False
         else:
             self.sync_marker = sync_marker or urandom(SYNC_SIZE)
+            self.generation_boundary = False
 
             try:
                 self.block_writer = BLOCK_WRITERS[codec]

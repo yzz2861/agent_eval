@@ -863,10 +863,27 @@ def _iter_avro_records(
 
     block_count = 0
     while True:
+        # A concatenated archive may contain another complete Avro container
+        # generation.  Read its magic before the next block count so the
+        # boundary is not mistaken for a block header.
+        boundary = decoder.fo.read(len(MAGIC))
+        if boundary == MAGIC:
+            if isinstance(decoder.fo, _PushbackReader):
+                decoder.fo.unread(boundary)
+            else:
+                decoder.fo = _PushbackReader(decoder.fo, boundary)
+            return "generation"
+        if boundary:
+            if isinstance(decoder.fo, _PushbackReader):
+                decoder.fo.unread(boundary)
+            else:
+                decoder.fo = _PushbackReader(decoder.fo, boundary)
+        else:
+            return "eof"
         try:
             block_count = decoder.read_long()
         except EOFError:
-            return
+            return "eof"
 
         block_fo = read_block(decoder)
 
@@ -880,6 +897,67 @@ def _iter_avro_records(
             )
 
         skip_sync(decoder.fo, sync_marker)
+    return "eof"
+
+
+class _PushbackReader:
+    """File-like wrapper that returns bytes consumed at a generation boundary."""
+
+    def __init__(self, raw, prefix=b""):
+        self.raw = raw
+        self._buffer = bytearray(prefix)
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            data = bytes(self._buffer) + self.raw.read()
+            self._buffer.clear()
+            return data
+
+        if self._buffer:
+            data = bytes(self._buffer[:n])
+            del self._buffer[: len(data)]
+            if len(data) < n:
+                data += self.raw.read(n - len(data))
+            return data
+
+        return self.raw.read(n)
+
+    def seekable(self):
+        return self.raw.seekable()
+
+    def seek(self, offset, whence=0):
+        self._buffer.clear()
+        return self.raw.seek(offset, whence)
+
+    def tell(self):
+        return self.raw.tell() - len(self._buffer)
+
+    def unread(self, data):
+        self._buffer = bytearray(data) + self._buffer
+
+
+def _iter_multi_generation_records(avro_reader):
+    """Yield records from one or more concatenated Avro container generations."""
+
+    decoder = avro_reader.decoder
+    while True:
+        status = yield from _iter_avro_records(
+            decoder,
+            avro_reader._header,
+            avro_reader.codec,
+            avro_reader.writer_schema,
+            avro_reader._named_schemas,
+            avro_reader.reader_schema,
+            avro_reader.options,
+        )
+
+        if status != "generation":
+            return
+
+        # Each generation has its own writer schema; reader-side named schemas
+        # are retained for schema resolution.
+        avro_reader._named_schemas["writer"].clear()
+        avro_reader._read_header()
 
 
 def _iter_avro_blocks(
@@ -1185,15 +1263,7 @@ class reader(file_reader[AvroMessage]):
         else:
             self._read_header()
 
-            self._elems = _iter_avro_records(
-                self.decoder,
-                self._header,
-                self.codec,
-                self.writer_schema,
-                self._named_schemas,
-                self.reader_schema,
-                self.options,
-            )
+            self._elems = _iter_multi_generation_records(self)
 
 
 class block_reader(file_reader[Block]):

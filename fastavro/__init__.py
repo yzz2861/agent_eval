@@ -48,6 +48,16 @@ import fastavro.read
 import fastavro.write
 import fastavro.schema
 import fastavro.validation
+from .archive import (
+    AppendResult,
+    ArchiveEntry,
+    ArchiveReadResult,
+    VersionedArchive,
+    append_batch,
+    read_archive,
+    read_legacy_prefix,
+    scan_legacy_prefix,
+)
 
 reader = fastavro.read.reader
 json_reader = fastavro.json_read.json_reader
