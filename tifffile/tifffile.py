@@ -1637,7 +1637,7 @@ def memmap(
                     s = tif._get_series(kind, squeeze=squeeze)[series]
                 else:
                     s = tif._get_series(kind)[series]
-                tiffseries = s.levels[level]
+                tiffseries = s._get_level(level)
                 if tiffseries.dataoffset is None:
                     msg = 'image data are not memory-mappable'
                     raise ValueError(msg)
@@ -4823,7 +4823,7 @@ class TiffFile:
             if not isinstance(series, TiffPageSeries):
                 series = self._get_series(kind)[series]
             if level is not None:
-                series = series.levels[level]
+                series = series._get_level(level)
             pages = series
 
         if key is None:
@@ -5029,7 +5029,7 @@ class TiffFile:
                     fillvalue=fillvalue,
                 )
             if level is not None:
-                series = series.levels[level]
+                series = series._get_level(level)
             pages = series
 
         if isinstance(key, int | numpy.integer):
@@ -5103,7 +5103,7 @@ class TiffFile:
             if key is None:
                 return series.aszarr(level=level, squeeze=False, **kwargs)
             if level is not None:
-                series = series.levels[level]
+                series = series._get_level(level)
             pages = series
 
         if isinstance(key, int | numpy.integer):
@@ -5188,6 +5188,9 @@ class TiffFile:
                     sq.__dict__.pop(attr, None)
                 sq_levels = [sq]
                 for level in s.levels[1:]:
+                    if level is None:
+                        sq_levels.append(None)
+                        continue
                     lshape, laxes, _ = squeeze_axes(level._shape, level._axes)
                     if lshape == level._shape:
                         sq_levels.append(level)
@@ -9936,7 +9939,8 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
     """TiffFile instance pages belong to."""
 
     _offsets: list[int]  # file offsets of known IFDs; grows lazily
-    _loaded: dict[int, TiffPage | TiffFrame]  # index -> loaded page/frame
+    _loaded: dict[int, TiffPage | TiffFrame | None]
+    # index -> loaded page/frame, or None if a SubIFD is unavailable
     _keyframe: TiffPage | None
     _tiffpage: type[TiffPage | TiffFrame]  # class used for reading pages
     _indexed: bool
@@ -10681,6 +10685,8 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
 
         if key in self._loaded:
             page = self._loaded[key]
+            if page is None:
+                return None
             if self._cache and not aspage:
                 if validate and validate != page.hash:
                     msg = 'page hash mismatch'
@@ -10696,9 +10702,27 @@ class TiffPages(Sequence[TiffPage | TiffFrame]):
             key if self._index is None else (*self._index, key)
         )
         self._seek(key)
-        page = tiffpage(self.parent, index=pageindex, keyframe=self._keyframe)
-        assert isinstance(page, TiffPage | TiffFrame)
-        if validate and validate != page.hash:
+        try:
+            page = tiffpage(
+                self.parent, index=pageindex, keyframe=self._keyframe
+            )
+        except Exception as exc:
+            if self._index is None:
+                raise
+            logger().warning(
+                f'{self!r} unavailable page {key} @{self._offsets[key]} '
+                f'raised {exc!r:.128}'
+            )
+            page = None
+        else:
+            assert isinstance(page, TiffPage | TiffFrame)
+            if self._index is not None and not _is_page_available(page):
+                logger().warning(
+                    f'{self!r} unavailable page {key} '
+                    f'@{self._offsets[key]}'
+                )
+                page = None
+        if page is not None and validate and validate != page.hash:
             msg = 'page hash mismatch'
             raise RuntimeError(msg)
         if self._cache or cache:
@@ -11946,8 +11970,13 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
 
     """
 
-    levels: list[TiffPageSeries]
-    """Multi-resolution, pyramidal levels. ``levels[0] is self``."""
+    levels: list[TiffPageSeries | None]
+    """Multi-resolution, pyramidal levels. ``levels[0] is self``.
+
+    Unavailable levels, for example because their IFD is damaged or
+    truncated, are ``None``. Their position in the list is preserved.
+
+    """
 
     parent: TiffFile | None
     """TiffFile instance series belongs to."""
@@ -12074,6 +12103,28 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
     def is_pyramidal(self) -> bool:
         """Series contains multiple resolutions."""
         return len(self.levels) > 1
+
+    @property
+    def level_available(self) -> list[bool]:
+        """Availability of each pyramid level, including the base level."""
+        return [level is not None for level in self.levels]
+
+    @property
+    def available_levels(self) -> list[TiffPageSeries]:
+        """Available pyramid levels only."""
+        return [level for level in self.levels if level is not None]
+
+    def _get_level(self, level: int, /) -> TiffPageSeries:
+        """Return specified available pyramid level or raise ValueError."""
+        try:
+            selected = self.levels[int(level)]
+        except IndexError:
+            msg = f'pyramid level {level} is out of range'
+            raise ValueError(msg) from None
+        if selected is None:
+            msg = f'pyramid level {level} is not available'
+            raise ValueError(msg)
+        return selected
 
     @cached_property
     def dataoffset(self) -> int | None:
@@ -12317,7 +12368,7 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
             msg = 'no parent'
             raise ValueError(msg)
         if level is not None:
-            return self.levels[level].asarray(**kwargs)
+            return self._get_level(level).asarray(**kwargs)
         result = self.parent.asarray(series=self, **kwargs)
         if self.transform is not None:
             result = self.transform(result)
@@ -12362,10 +12413,10 @@ class TiffPageSeries(Sequence[TiffPage | TiffFrame | None]):
                 and unsqueezed[self._index] is self
             ):
                 squeezed = self.parent._get_series(squeeze=squeeze)
-                if self._index < len(squeezed):
-                    series = squeezed[self._index]
+        if self._index < len(squeezed):
+            series = squeezed[self._index]
         if level is not None:
-            series = series.levels[level]
+            series = series._get_level(level)
 
         # When squeeze=False, pass it through so asarray returns data
         # matching the unsqueezed series dims.
@@ -18979,6 +19030,22 @@ def series_uniform(tif: TiffFile, /) -> list[TiffPageSeries] | None:
     return [TiffPageSeries(pages, shape, page.dtype, axes, kind='uniform')]
 
 
+def _is_page_available(page: TiffPage | TiffFrame | None, /) -> bool:
+    """Return whether page has enough directory data to read image."""
+    if page is None or page.dtype is None:
+        return False
+    if not page.dataoffsets or not page.databytecounts:
+        return False
+    if len(page.dataoffsets) > len(page.databytecounts):
+        return False
+    return any(
+        offset > 0 and bytecount > 0
+        for offset, bytecount in zip(
+            page.dataoffsets, page.databytecounts, strict=False
+        )
+    )
+
+
 def series_generic(tif: TiffFile, /) -> list[TiffPageSeries] | None:
     """Return image series grouped by page hash."""
     pages = tif.pages
@@ -18989,6 +19056,7 @@ def series_generic(tif: TiffFile, /) -> list[TiffPageSeries] | None:
 
     series: list[TiffPageSeries] = []
     seriesdict: dict[int, list[TiffPage | TiffFrame]] = {}
+    missing_subifds: set[int] = set()
 
     def addpage(page: TiffPage | TiffFrame, /) -> None:
         # if not page.shape:
@@ -19015,11 +19083,19 @@ def series_generic(tif: TiffFile, /) -> list[TiffPageSeries] | None:
                     tif._fh.seek(offset)
                     subifd = TiffPage(tif, (page.index, i))
                 except Exception as exc:
+                    missing_subifds.add(offset)
                     logger().warning(
                         f'{tif!r} generic series raised {exc!r:.128}'
                     )
                 else:
-                    addpage(subifd)
+                    if _is_page_available(subifd):
+                        addpage(subifd)
+                    else:
+                        missing_subifds.add(offset)
+                        logger().warning(
+                            f'{tif!r} generic series subifd @{offset} '
+                            'is incomplete'
+                        )
 
     for pagelist in seriesdict.values():
         page = pagelist[0]
@@ -19035,6 +19111,25 @@ def series_generic(tif: TiffFile, /) -> list[TiffPageSeries] | None:
     tif.is_uniform = len(series) == 1
     if not tif.is_agilent:
         pyramidize_series(series)
+
+    if missing_subifds:
+        for base in series:
+            if base.keyframe.is_subifd or not base.keyframe.subifds:
+                continue
+            offsets = base.keyframe.subifds
+            if not any(offset in missing_subifds for offset in offsets):
+                continue
+            available = {
+                level.keyframe.offset: level
+                for level in base.levels[1:]
+                if level is not None
+            }
+            if not available:
+                continue
+            levels: list[TiffPageSeries | None] = [base]
+            for offset in offsets:
+                levels.append(available.get(offset))
+            base.levels = levels
     return series or None
 
 
@@ -20026,26 +20121,37 @@ def series_ome(tif: TiffFile, /) -> list[TiffPageSeries] | None:
                             levels_pages[level].append(None)
                             continue
 
-                        fh.seek(page.subifds[level])
-                        if (
-                            page.keyframe == page
-                            and levels_keyframes[level] is None
-                        ):
-                            # first keyframe for this level
-                            ifd = TiffPage(
-                                page.parent,
-                                (page.index, level),
+                        try:
+                            fh.seek(page.subifds[level])
+                            if levels_keyframes[level] is None:
+                                # first readable page of this level is keyframe
+                                ifd = TiffPage(
+                                    page.parent,
+                                    (page.index, level),
+                                )
+                                levels_keyframes[level] = ifd
+                            else:
+                                ifd = TiffFrame(
+                                    page.parent,
+                                    (page.index, level),
+                                    keyframe=levels_keyframes[level],
+                                )
+                        except Exception as exc:
+                            logger().warning(
+                                f'{tif!r} OME series level {level + 1} '
+                                f'@{page.subifds[level]} raised {exc!r:.128}'
                             )
-                            levels_keyframes[level] = ifd
-                        elif levels_keyframes[level] is None:
-                            msg = 'no keyframe found'
-                            raise RuntimeError(msg)
-                        else:
-                            ifd = TiffFrame(
-                                page.parent,
-                                (page.index, level),
-                                keyframe=levels_keyframes[level],
+                            levels_pages[level].append(None)
+                            continue
+                        if not _is_page_available(ifd):
+                            logger().warning(
+                                f'{tif!r} OME series level {level + 1} '
+                                f'@{page.subifds[level]} is incomplete'
                             )
+                            if levels_keyframes[level] is ifd:
+                                levels_keyframes[level] = None
+                            levels_pages[level].append(None)
+                            continue
                         levels_pages[level].append(ifd)
                 finally:
                     filecache.close(fh)
@@ -20055,16 +20161,16 @@ def series_ome(tif: TiffFile, /) -> list[TiffPageSeries] | None:
             base_width = aseries.keyframe.imagewidth
             base_length = aseries.keyframe.imagelength
             for level, ifds in enumerate(levels_pages):
-                if all(ifd is None for ifd in ifds):
-                    logger().warning(
-                        f'{tif!r} OME series level {level + 1} is empty'
-                    )
-                    break
-
                 level_keyframe = levels_keyframes[level]
-                if level_keyframe is None:
-                    msg = f'no keyframe found for level {level + 1}'
-                    raise RuntimeError(msg)
+                if level_keyframe is None or all(
+                    ifd is None for ifd in ifds
+                ):
+                    logger().warning(
+                        f'{tif!r} OME series level {level + 1} is not '
+                        'available'
+                    )
+                    aseries.levels.append(None)
+                    continue
 
                 # fix shape
                 shape = list(aseries.shape)
@@ -28812,6 +28918,8 @@ def main(argv: list[str] | None = None) -> int:
         if not s.is_pyramidal:
             return 0
         for lvl, r in enumerate(s.levels):
+            if r is None:
+                continue
             if product(r.shape) < 2**31:
                 return lvl
         return 0

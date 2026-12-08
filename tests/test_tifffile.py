@@ -3675,6 +3675,48 @@ def test_issue_shaped_pyramid() -> None:
         assert len(series.levels) == 8
 
 
+def test_read_pyramid_with_unavailable_level(tmp_path: pathlib.Path) -> None:
+    """Test read pyramidal series with incomplete SubIFD directory."""
+    filename = str(tmp_path / 'pyramid_unavailable.ome.tif')
+    data = numpy.arange(12 * 12, dtype=numpy.uint16).reshape(12, 12)
+    with TiffWriter(filename, bigtiff=True) as tif:
+        tif.write(data, subifds=2, metadata={'axes': 'YX'})
+        tif.write(data[::2, ::2], subfiletype=1, metadata={'axes': 'YX'})
+        tif.write(data[::4, ::4], subfiletype=1, metadata={'axes': 'YX'})
+
+    with TiffFile(filename) as tif:
+        offset = tif.pages.first.subifds[-1]
+    # simulate a directory missing its tag list while leaving other IFDs intact
+    with open(filename, 'r+b') as fh:
+        fh.seek(offset)
+        fh.write((0).to_bytes(8, 'little'))
+
+    with TiffFile(filename) as tif:
+        page = tif.pages.first
+        assert page.treeindex == (0,)
+        assert page.shape == (12, 12)
+        assert page.dtype == numpy.uint16
+        assert page.pages is not None
+        assert len(page.pages) == 2
+        assert page.pages[0].treeindex == (0, 0)
+        assert page.pages[0].dtype == numpy.uint16
+        assert page.pages[1] is None
+
+        series = tif.series[0]
+        assert len(series.levels) == 3
+        assert series.level_available == [True, True, False]
+        assert series.levels[0] is not None
+        assert series.levels[0].keyframe.treeindex == (0,)
+        assert series.levels[0].dtype == numpy.uint16
+        assert series.levels[1] is not None
+        assert series.levels[1].keyframe.treeindex == (0, 0)
+        assert series.levels[1].dtype == numpy.uint16
+        assert series.levels[2] is None
+        assert series.asarray(level=1).shape == (6, 6)
+        with pytest.raises(ValueError, match='not available'):
+            series.asarray(level=2)
+
+
 @pytest.mark.skipif(SKIP_FILE, reason=REASON)
 def test_issue_tvips_pixelsize() -> None:
     """Test read TVIPS PixelSize is nm."""

@@ -691,7 +691,21 @@ class ZarrTiffStore(ZarrStore):
             if multiscales is False:
                 level = 0
             if level is not None:
-                self._data = [self._data[level]]
+                try:
+                    selected = self._data[level]
+                except IndexError:
+                    msg = f'pyramid level {level} is out of range'
+                    raise ValueError(msg) from None
+                if selected is None:
+                    msg = f'pyramid level {level} is not available'
+                    raise ValueError(msg)
+                self._data = [selected]
+            else:
+                self._data = [
+                    level_series
+                    for level_series in self._data
+                    if level_series is not None
+                ]
             name = arg.name
         else:
             self._data = [TiffPageSeries([arg])]
