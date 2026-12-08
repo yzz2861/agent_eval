@@ -141,6 +141,18 @@ Exceptions raised by the source iterable are passed through the `stream_unzip.st
 
                 The stream of bytes ended unexpectedly.
 
+                - **ArchiveTruncatedError**
+
+                    The archive ended before its central directory or end of central directory record was complete. The exception has `central_directory_complete` and `end_of_central_directory_complete` attributes, and a `status` property holding the corresponding `ArchiveStatus`.
+
+                - **TruncatedCentralDirectoryError**
+
+                    The central directory was truncated before it finished. **MissingCentralDirectoryError** is raised when it is absent entirely.
+
+                - **TruncatedEndOfCentralDirectoryError**
+
+                    The end of central directory record, or its declared archive comment, was truncated or missing.
+
             - **UnexpectedSignatureError**
 
                 Each section of a ZIP file starts with a _signature_, and an unexpected one was encountered.

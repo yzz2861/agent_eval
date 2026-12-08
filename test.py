@@ -1,7 +1,9 @@
 import asyncio
 import itertools
 import io
+import hashlib
 import platform
+import tracemalloc
 import unittest
 import uuid
 import random
@@ -38,6 +40,9 @@ from stream_unzip import (
     AES192NotAllowed,
     AES256NotAllowed,
     DeflateError,
+    ArchiveStatus,
+    TruncatedCentralDirectoryError,
+    TruncatedEndOfCentralDirectoryError,
 )
 
 
@@ -347,6 +352,94 @@ class TestStreamUnzip(unittest.TestCase):
                     for name, size, chunks in stream_unzip(yield_input(input_size)):
                         for chunk in chunks:
                             pass
+
+    def test_truncated_end_of_central_directory_keeps_checked_files(self):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+            zf.writestr('second.txt', b'second')
+            zf.comment = b'a comment'
+
+        zip_bytes = file.getvalue()[:-13]
+
+        files = []
+        with self.assertRaises(TruncatedEndOfCentralDirectoryError) as raised:
+            for name, size, chunks in stream_unzip([zip_bytes], chunk_size=7):
+                content = b''.join(chunks)
+                files.append((name, size, hashlib.sha256(content).hexdigest()))
+
+        self.assertEqual(len(files), 2)
+        self.assertEqual(files[0][0], b'first.txt')
+        self.assertEqual(files[1][0], b'second.txt')
+        self.assertEqual(files[0][1], len(b'first'))
+        self.assertEqual(files[1][1], len(b'second'))
+        self.assertEqual(raised.exception.central_directory_complete, True)
+        self.assertEqual(raised.exception.end_of_central_directory_complete, False)
+        self.assertEqual(raised.exception.status.complete, False)
+        self.assertEqual(raised.exception.status.structure, 'end_of_central_directory')
+
+    def test_truncated_end_of_central_directory_as_status_item(self):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+            zf.writestr('second.txt', b'second')
+
+        zip_bytes = file.getvalue()[:-13]
+
+        items = []
+        for item in stream_unzip([zip_bytes], chunk_size=7, yield_archive_status=True):
+            if isinstance(item, ArchiveStatus):
+                items.append(item)
+            else:
+                name, size, chunks = item
+                list(chunks)
+
+        self.assertEqual([item.complete for item in items], [False])
+        self.assertEqual(items[0].structure, 'end_of_central_directory')
+
+    def test_archive_status_complete_with_comment(self):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+            zf.comment = b'a comment'
+
+        statuses = []
+        for item in stream_unzip([file.getvalue()], yield_archive_status=True):
+            if isinstance(item, ArchiveStatus):
+                statuses.append(item)
+            else:
+                list(item[2])
+
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(statuses[0], True)
+        self.assertEqual(statuses[0].central_directory_complete, True)
+        self.assertEqual(statuses[0].end_of_central_directory_complete, True)
+
+    def test_memory_peak_with_many_small_files(self):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_STORED) as zf:
+            for i in range(10000):
+                zf.writestr(f'{i:05d}.txt', f'{i:05d}')
+
+        zip_bytes = file.getvalue()
+
+        def yield_input():
+            for i in range(0, len(zip_bytes), 7):
+                yield zip_bytes[i:i + 7]
+
+        tracemalloc.start()
+        try:
+            num_files = 0
+            for _, _, chunks in stream_unzip(yield_input(), chunk_size=7):
+                for _ in chunks:
+                    pass
+                num_files += 1
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(num_files, 10000)
+        self.assertLess(peak, 1024 * 1024)
 
     def test_streaming(self):
         rnd = random.Random()

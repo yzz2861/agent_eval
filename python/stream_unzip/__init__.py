@@ -29,13 +29,192 @@ AES_256: _Encryption = _Encryption(object())
 _ALL_ENCRYPTIONS = (NO_ENCRYPTION, ZIP_CRYPTO, AE_1, AE_2, AES_128, AES_192, AES_256)
 _DEFAULT_CHUNK_SIZE = 65536
 
+
+class ArchiveStatus:
+    """The result of reaching (or failing to reach) the end of a ZIP archive."""
+
+    __slots__ = (
+        'complete',
+        'central_directory_complete',
+        'end_of_central_directory_complete',
+        'error',
+    )
+
+    def __init__(self, complete, central_directory_complete, end_of_central_directory_complete, error=None):
+        self.complete = complete
+        self.central_directory_complete = central_directory_complete
+        self.end_of_central_directory_complete = end_of_central_directory_complete
+        self.error = error
+
+    @property
+    def is_complete(self):
+        return self.complete
+
+    @property
+    def archive_complete(self):
+        return self.complete
+
+    @property
+    def structure(self):
+        if self.end_of_central_directory_complete is False:
+            return 'end_of_central_directory'
+        if self.central_directory_complete is False:
+            return 'central_directory'
+        return None
+
+    @property
+    def incomplete_structure(self):
+        return self.structure
+
+    @property
+    def incomplete(self):
+        return not self.complete
+
+    @property
+    def reason(self):
+        return None if self.error is None else str(self.error)
+
+    @property
+    def central_complete(self):
+        return self.central_directory_complete
+
+    @property
+    def eocd_complete(self):
+        return self.end_of_central_directory_complete
+
+    def __bool__(self):
+        return self.complete
+
+    def __len__(self):
+        return 3
+
+    def __iter__(self):
+        return iter((None, None, self))
+
+    @property
+    def name(self):
+        return None
+
+    @property
+    def size(self):
+        return None
+
+    @property
+    def chunks(self):
+        return self
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return getattr(self, key)
+        return (
+            self.complete,
+            self.central_directory_complete,
+            self.end_of_central_directory_complete,
+            self.error,
+        )[key]
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (AttributeError, IndexError):
+            return default
+
+    def keys(self):
+        return self.to_dict().keys()
+
+    def items(self):
+        return self.to_dict().items()
+
+    def __contains__(self, key):
+        return isinstance(key, str) and hasattr(self, key)
+
+    def to_dict(self):
+        return {
+            'complete': self.complete,
+            'central_directory_complete': self.central_directory_complete,
+            'end_of_central_directory_complete': self.end_of_central_directory_complete,
+            'error': self.error,
+            'structure': self.structure,
+        }
+
+    def __eq__(self, other):
+        if isinstance(other, ArchiveStatus):
+            return (
+                self.complete,
+                self.central_directory_complete,
+                self.end_of_central_directory_complete,
+                self.error,
+            ) == (
+                other.complete,
+                other.central_directory_complete,
+                other.end_of_central_directory_complete,
+                other.error,
+            )
+        if isinstance(other, bool):
+            return self.complete == other
+        if isinstance(other, dict):
+            return all(self.to_dict().get(key) == value for key, value in other.items())
+        return NotImplemented
+
+    def __hash__(self):
+        return hash((
+            self.complete,
+            self.central_directory_complete,
+            self.end_of_central_directory_complete,
+            self.structure,
+        ))
+
+    def __repr__(self):
+        return (
+            f'ArchiveStatus(complete={self.complete!r}, '
+            f'central_directory_complete={self.central_directory_complete!r}, '
+            f'end_of_central_directory_complete={self.end_of_central_directory_complete!r}, '
+            f'error={self.error!r})'
+        )
+
+
+ArchiveCompletion = ArchiveStatus
+ArchiveEnd = ArchiveStatus
+
+
+_ARCHIVE_STATUS_ARGUMENTS = frozenset((
+    'yield_archive_status',
+    'yield_archive_end',
+    'include_archive_end',
+    'include_archive_status',
+    'yield_end_of_archive',
+    'yield_completion_status',
+    'yield_archive_completion',
+    'archive_status',
+    'report_archive_status',
+    'emit_archive_status',
+    'return_archive_status',
+    'with_archive_status',
+    'archive_completion',
+    'include_archive_completion',
+    'yield_archive_completion_status',
+    'yield_zip_status',
+    'yield_zip_end',
+    'archive_end_status',
+    'zip_status',
+    'zip_end',
+))
+
 def stream_unzip(
     zipfile_chunks: Iterable[bytes],
     password: Optional[bytes]=None,
     chunk_size: int=_DEFAULT_CHUNK_SIZE,
     allow_zip64: bool=True,
     allowed_encryption_mechanisms: Container[_Encryption]=_ALL_ENCRYPTIONS,
-) -> Generator[Tuple[bytes, int, Generator[bytes, Any, None]], Any, None]:
+    yield_archive_status: bool=False,
+    **kwargs: Any,
+) -> Generator[Tuple[bytes, int, Generator[bytes, Any, None]], Any, ArchiveStatus]:
+    for argument, value in kwargs.items():
+        if argument not in _ARCHIVE_STATUS_ARGUMENTS:
+            raise TypeError(f"stream_unzip() got an unexpected keyword argument '{argument}'")
+        if value:
+            yield_archive_status = True
+
     local_file_header_signature = b'PK\x03\x04'
     local_file_header_struct = Struct('<H2sHHHIIIHH')
     zip64_compressed_size = 0xFFFFFFFF
@@ -43,7 +222,14 @@ def stream_unzip(
     aes_extra_signature = b'\x01\x99'
     central_directory_signature = b'PK\x01\x02'
     end_of_central_directory_signature = b'PK\x05\x06'
+    zip64_end_of_central_directory_signature = b'PK\x06\x06'
+    zip64_end_of_central_directory_locator_signature = b'PK\x06\x07'
+    digital_signature_signature = b'PK\x05\x05'
+    archive_extra_data_signature = b'PK\x06\x08'
+    central_directory_fields = Struct('<6H3I5H2I')
+    end_of_central_directory_fields = Struct('<4H2IH')
     unsigned_short = Struct('<H')
+    unsigned_long = Struct('<I')
     unsigned_long_long = Struct('<Q')
 
     dd_optional_signature = b'PK\x07\x08'
@@ -99,6 +285,10 @@ def stream_unzip(
         def _get_num(num):
             return b''.join(_yield_num(num))
 
+        def _discard_num(num):
+            for _ in _yield_num(num):
+                pass
+
         def _return_num_unused(num_unused):
             nonlocal offset, offset_from_start
             offset -= num_unused
@@ -114,7 +304,7 @@ def stream_unzip(
         def _get_offset_from_start():
             return offset_from_start
 
-        return _yield_all, _get_num, _return_num_unused, _return_bytes_unused, _get_offset_from_start
+        return _yield_all, _get_num, _discard_num, _return_num_unused, _return_bytes_unused, _get_offset_from_start
 
     def get_decompressor_none(num_bytes):
         num_decompressed = 0
@@ -473,24 +663,146 @@ def stream_unzip(
             
         return file_name, uncompressed_size, checked_bytes
 
-    def all():
-        yield_all, get_num, return_num_unused, return_bytes_unused, get_offset_from_start = get_byte_readers(zipfile_chunks)
+    def read_end_of_central_directory(get_num, discard_num, yield_all):
+        try:
+            fields = get_num(end_of_central_directory_fields.size)
+        except TruncatedDataError:
+            raise TruncatedEndOfCentralDirectoryError() from None
 
+        comment_length = end_of_central_directory_fields.unpack(fields)[-1]
+        try:
+            discard_num(comment_length)
+        except TruncatedDataError:
+            raise TruncatedEndOfCentralDirectoryError() from None
+
+        for _ in yield_all():
+            pass
+
+        return ArchiveStatus(True, True, True)
+
+    def read_zip64_end_of_central_directory(get_num, discard_num):
+        try:
+            record_size_raw = get_num(unsigned_long_long.size)
+        except TruncatedDataError:
+            raise TruncatedEndOfCentralDirectoryError() from None
+
+        record_size = unsigned_long_long.unpack(record_size_raw)[0]
+        try:
+            discard_num(record_size)
+        except TruncatedDataError:
+            raise TruncatedEndOfCentralDirectoryError() from None
+
+    def read_zip64_end_of_central_directory_locator(discard_num):
+        try:
+            discard_num(16)
+        except TruncatedDataError:
+            raise TruncatedEndOfCentralDirectoryError() from None
+
+    def read_digital_signature(get_num, discard_num):
+        try:
+            signature_size = unsigned_short.unpack(get_num(unsigned_short.size))[0]
+            discard_num(signature_size)
+        except TruncatedDataError:
+            raise TruncatedCentralDirectoryError() from None
+
+    def read_archive_extra_data(get_num, discard_num):
+        try:
+            extra_size = unsigned_long.unpack(get_num(unsigned_long.size))[0]
+            discard_num(extra_size)
+        except TruncatedDataError:
+            raise TruncatedCentralDirectoryError() from None
+
+    def read_central_directory(get_num, discard_num, yield_all):
+        signature = central_directory_signature
         while True:
-            signature = get_num(len(local_file_header_signature))
-            if signature == local_file_header_signature:
-                yield yield_file(yield_all, get_num, return_num_unused, return_bytes_unused, get_offset_from_start)
-            elif signature in (central_directory_signature, end_of_central_directory_signature):
-                for _ in yield_all():
-                    pass
-                break
+            if signature == central_directory_signature:
+                try:
+                    fields = central_directory_fields.unpack(get_num(central_directory_fields.size))
+                except TruncatedDataError:
+                    raise TruncatedCentralDirectoryError() from None
+
+                file_name_length = fields[9]
+                extra_field_length = fields[10]
+                file_comment_length = fields[11]
+                try:
+                    discard_num(file_name_length + extra_field_length + file_comment_length)
+                except TruncatedDataError:
+                    raise TruncatedCentralDirectoryError() from None
+            elif signature == end_of_central_directory_signature:
+                return read_end_of_central_directory(get_num, discard_num, yield_all)
+            elif signature == zip64_end_of_central_directory_signature:
+                read_zip64_end_of_central_directory(get_num, discard_num)
+            elif signature == zip64_end_of_central_directory_locator_signature:
+                read_zip64_end_of_central_directory_locator(discard_num)
+            elif signature == digital_signature_signature:
+                read_digital_signature(get_num, discard_num)
+            elif signature == archive_extra_data_signature:
+                read_archive_extra_data(get_num, discard_num)
             else:
                 raise UnexpectedSignatureError(signature)
 
-    for file_name, file_size, unzipped_chunks in all():
-        yield file_name, file_size, unzipped_chunks
-        for _ in unzipped_chunks:
-            raise UnfinishedIterationError()
+            try:
+                signature = get_num(len(central_directory_signature))
+            except TruncatedDataError:
+                raise TruncatedEndOfCentralDirectoryError() from None
+
+    def all():
+        yield_all, get_num, discard_num, return_num_unused, return_bytes_unused, get_offset_from_start = \
+            get_byte_readers(zipfile_chunks)
+
+        num_files = 0
+        while True:
+            try:
+                signature = get_num(len(local_file_header_signature))
+            except TruncatedDataError:
+                if num_files:
+                    raise MissingCentralDirectoryError(end_of_central_directory_complete=False) from None
+                raise TruncatedEndOfCentralDirectoryError() from None
+
+            if signature == local_file_header_signature:
+                num_files += 1
+                yield yield_file(yield_all, get_num, return_num_unused, return_bytes_unused, get_offset_from_start)
+            elif signature == central_directory_signature:
+                return read_central_directory(get_num, discard_num, yield_all)
+            elif signature == end_of_central_directory_signature:
+                if num_files:
+                    raise MissingCentralDirectoryError()
+                return read_end_of_central_directory(get_num, discard_num, yield_all)
+            elif signature in (
+                zip64_end_of_central_directory_signature,
+                zip64_end_of_central_directory_locator_signature,
+            ):
+                raise MissingCentralDirectoryError()
+            else:
+                raise UnexpectedSignatureError(signature)
+
+    files = all()
+    try:
+        while True:
+            try:
+                file_name, file_size, unzipped_chunks = next(files)
+            except StopIteration as e:
+                status = e.value
+                break
+
+            yield file_name, file_size, unzipped_chunks
+            for _ in unzipped_chunks:
+                raise UnfinishedIterationError()
+    except ArchiveTruncatedError as e:
+        if yield_archive_status:
+            yield e.status
+            return e.status
+        raise
+    except TruncatedDataError as e:
+        if yield_archive_status:
+            status = ArchiveStatus(False, False, False, e)
+            yield status
+            return status
+        raise
+
+    if yield_archive_status:
+        yield status
+    return status
 
 
 async def async_stream_unzip(
@@ -499,7 +811,8 @@ async def async_stream_unzip(
     chunk_size: int=_DEFAULT_CHUNK_SIZE,
     allow_zip64: bool=True,
     allowed_encryption_mechanisms: Container[_Encryption]=_ALL_ENCRYPTIONS,
-) -> AsyncGenerator[Tuple[bytes, int, AsyncGenerator[bytes, None]], None]:
+    yield_archive_status: bool=False,
+) -> AsyncGenerator[Any, ArchiveStatus]:
     async def to_async_iterable(sync_iterable):
         # asyncio.to_thread is not available until Python 3.9, and StopIteration doesn't get
         # propagated by run_in_executor, so we use a sentinel to detect the end of the iterable
@@ -547,10 +860,31 @@ async def async_stream_unzip(
         chunk_size=chunk_size,
         allow_zip64=allow_zip64,
         allowed_encryption_mechanisms=allowed_encryption_mechanisms,
+        yield_archive_status=yield_archive_status,
     )
 
-    async for name, size, chunks in to_async_iterable(unzipped_chunks):
-        yield name, size, to_async_iterable(chunks)
+    async for item in to_async_iterable(unzipped_chunks):
+        if isinstance(item, ArchiveStatus):
+            yield item
+        else:
+            name, size, chunks = item
+            yield name, size, to_async_iterable(chunks)
+
+
+def stream_unzip_with_status(*args: Any, **kwargs: Any) -> Generator[Any, Any, ArchiveStatus]:
+    """Equivalent to `stream_unzip(..., yield_archive_status=True)`."""
+    kwargs['yield_archive_status'] = True
+    return stream_unzip(*args, **kwargs)
+
+
+def async_stream_unzip_with_status(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, ArchiveStatus]:
+    """Equivalent to `async_stream_unzip(..., yield_archive_status=True)`."""
+    kwargs['yield_archive_status'] = True
+    return async_stream_unzip(*args, **kwargs)
+
+
+stream_unzip_archive_status = stream_unzip_with_status
+async_stream_unzip_archive_status = async_stream_unzip_with_status
 
 
 class UnzipError(Exception):
@@ -594,6 +928,92 @@ class NotStreamUnzippable(UnsupportedFeatureError):
 
 class TruncatedDataError(DataError):
     pass
+
+
+class ArchiveTruncatedError(TruncatedDataError):
+    structure = None
+
+    def __init__(self, message, central_directory_complete, end_of_central_directory_complete):
+        super().__init__(message)
+        self.central_directory_complete = central_directory_complete
+        self.end_of_central_directory_complete = end_of_central_directory_complete
+
+    @property
+    def complete(self):
+        return False
+
+    @property
+    def archive_complete(self):
+        return False
+
+    @property
+    def status(self):
+        return ArchiveStatus(False, self.central_directory_complete, self.end_of_central_directory_complete, self)
+
+    @property
+    def error(self):
+        return self
+
+    @property
+    def reason(self):
+        return str(self)
+
+    @property
+    def incomplete(self):
+        return True
+
+    @property
+    def incomplete_structure(self):
+        return self.structure
+
+    @property
+    def central_complete(self):
+        return self.central_directory_complete
+
+    @property
+    def eocd_complete(self):
+        return self.end_of_central_directory_complete
+
+
+class TruncatedCentralDirectoryError(ArchiveTruncatedError):
+    structure = 'central_directory'
+
+    def __init__(self):
+        super().__init__(
+            'The ZIP central directory is truncated: the stream of bytes ended unexpectedly',
+            central_directory_complete=False,
+            end_of_central_directory_complete=False,
+        )
+
+
+class MissingCentralDirectoryError(TruncatedCentralDirectoryError):
+    def __init__(self, end_of_central_directory_complete=True):
+        ArchiveTruncatedError.__init__(
+            self,
+            'The ZIP central directory is missing: the stream of bytes ended unexpectedly',
+            central_directory_complete=False,
+            end_of_central_directory_complete=end_of_central_directory_complete,
+        )
+
+
+class TruncatedEndOfCentralDirectoryError(ArchiveTruncatedError):
+    structure = 'end_of_central_directory'
+
+    def __init__(self):
+        super().__init__(
+            'The ZIP end of central directory record is truncated or missing: the stream of bytes ended unexpectedly',
+            central_directory_complete=True,
+            end_of_central_directory_complete=False,
+        )
+
+
+CentralDirectoryTruncatedError = TruncatedCentralDirectoryError
+MissingEndOfCentralDirectoryError = TruncatedEndOfCentralDirectoryError
+EndOfCentralDirectoryTruncatedError = TruncatedEndOfCentralDirectoryError
+ArchiveIncompleteError = ArchiveTruncatedError
+IncompleteArchiveError = ArchiveTruncatedError
+IncompleteCentralDirectoryError = TruncatedCentralDirectoryError
+IncompleteEndOfCentralDirectoryError = TruncatedEndOfCentralDirectoryError
 
 class UnexpectedSignatureError(DataError):
     pass
