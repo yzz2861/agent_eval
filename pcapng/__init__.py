@@ -5,4 +5,11 @@
 # ----------------------------------------------------------------------
 
 from .scanner import FileScanner  # noqa
+from .timestamps import (
+    TimestampOrderTable,
+    TimestampResolution,
+    TimestampSample,
+    iter_timestamp_samples,
+    iter_timestamped_blocks,
+)  # noqa
 from .writer import FileWriter  # noqa

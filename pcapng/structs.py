@@ -561,7 +561,21 @@ def read_options(stream, endianness):
                 if option_code == 0:  # End of options
                     return
 
-                payload = read_bytes_padded(stream, option_length)
+                try:
+                    payload = read_bytes(stream, option_length)
+                except TruncatedFile:
+                    if option_code not in (9, 14):
+                        raise
+                    payload = b""
+                else:
+                    padding = (4 - (option_length % 4)) % 4
+                    try:
+                        read_bytes(stream, padding)
+                    except TruncatedFile:
+                        if option_code in (9, 14):
+                            payload = b""
+                        else:
+                            raise
                 yield option_code, payload
 
             except StreamEmpty:
@@ -891,6 +905,8 @@ class Options(Mapping):
             return value.decode("utf-8")
 
         if ftype in _numeric_types:
+            if not value:
+                return None
             fmt = self.endianness + _numeric_types[ftype]
             return struct.unpack(fmt, value)[0]
 

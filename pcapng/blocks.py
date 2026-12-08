@@ -28,6 +28,12 @@ from pcapng.structs import (
     write_bytes_padded,
     write_int,
 )
+from pcapng.timestamps import (
+    raw_timestamp_tick,
+    timestamp_offset,
+    timestamp_resolution_info,
+    timestamp_sample,
+)
 from pcapng.utils import unpack_timestamp_resolution
 
 KNOWN_BLOCKS = {}
@@ -309,9 +315,20 @@ class InterfaceDescription(SectionMemberBlock):
         # ------------------------------------------------------------
 
         if "if_tsresol" in self.options:
+            info = self.timestamp_resolution_info
+            if not info.known:
+                return None
             return unpack_timestamp_resolution(self.options["if_tsresol"])
 
         return 1e-6
+
+    @property
+    def timestamp_resolution_info(self):
+        return timestamp_resolution_info(self)
+
+    @property
+    def timestamp_offset(self):
+        return timestamp_offset(self)
 
     @property
     def statistics(self):
@@ -336,14 +353,27 @@ class BlockWithTimestampMixin(object):
 
     @property
     def timestamp(self):
-        # First, get the accuracy from the ts_resol option
-        return (
-            (self.timestamp_high << 32) + self.timestamp_low
-        ) * self.timestamp_resolution
+        info = self.timestamp_info
+        if not info.known:
+            return None
+        return self.timestamp_tick * self.timestamp_resolution + (
+            info.offset or 0
+        )
+
+    @property
+    def timestamp_tick(self):
+        return raw_timestamp_tick(self)
+
+    @property
+    def timestamp_info(self):
+        return timestamp_sample(self)
 
     @property
     def timestamp_resolution(self):
-        return self.interface.timestamp_resolution
+        resolution = self.interface.timestamp_resolution_info
+        if not resolution.known:
+            return None
+        return float(resolution.multiplier)
 
     # todo: add some property returning a datetime() with timezone..
 
