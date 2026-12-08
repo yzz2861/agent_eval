@@ -279,9 +279,10 @@ class DecompressingBufferedReader(BufferedReader):
 
 #=================================================================
 class ChunkedDataException(Exception):
-    def __init__(self, msg, data=b''):
+    def __init__(self, msg, data=b'', header=b''):
         Exception.__init__(self, msg)
         self.data = data
+        self.header = header
 
 
 #=================================================================
@@ -302,91 +303,261 @@ class ChunkedDataReader(BufferedReader):
         # if False, we'll use best-guess fallback for parse errors
         self.raise_chunked_data_exceptions = raise_exceptions
 
+        self._frame_decoder = ChunkedFrameDecoder(
+            self.stream, raise_exceptions=raise_exceptions)
+
     def _fillbuff(self, block_size=None):
         if self.not_chunked:
             return super(ChunkedDataReader, self)._fillbuff(block_size)
 
-        # Loop over chunks until there is some data (not empty())
-        # In particular, gzipped data may require multiple chunks to
-        # return any decompressed result
-        while (self.empty() and
-               not self.all_chunks_read and
-               not self.not_chunked):
+        if self.all_chunks_read or not self.empty():
+            return
 
+        # Loop over chunks until there is some data (not empty()).
+        # In particular, gzipped data may require multiple chunks to
+        # return any decompressed result.
+        while self.empty() and not self.all_chunks_read:
             try:
-                length_header = self.stream.readline(64)
-                self._try_decode(length_header)
-            except ChunkedDataException as e:
+                data = self._frame_decoder.read_payload(self.block_size)
+            except ChunkedDataException as exc:
                 if self.raise_chunked_data_exceptions:
                     raise
 
-                # Can't parse the data as chunked.
-                # It's possible that non-chunked data is served
-                # with a Transfer-Encoding: chunked.
-                # Treat this as non-chunk encoded from here on.
-                self._process_read(length_header + e.data)
+                # Can't parse the data as chunked. It's possible that
+                # non-chunked data is served with Transfer-Encoding: chunked.
+                # Treat the already consumed framing and the remainder as a
+                # plain stream from here on.
                 self.not_chunked = True
+                prefix = exc.header or self._frame_decoder.last_header or b''
+                if exc.data:
+                    prefix += exc.data
+                prefix += self._frame_decoder.drain_buffer()
+                self._process_read(prefix)
 
-                # parse as block as non-chunked
                 return super(ChunkedDataReader, self)._fillbuff(block_size)
 
-    def _try_decode(self, length_header):
-        # decode length header
-        try:
-            # ensure line ends with \r\n
-            assert(length_header[-2:] == b'\r\n')
-            chunk_size = length_header[:-2].split(b';')[0]
-            chunk_size = int(chunk_size, 16)
-            # sanity check chunk size
-            assert(chunk_size <= 2**31)
-        except (ValueError, AssertionError):
-            raise ChunkedDataException(b"Couldn't decode length header " +
-                                       length_header)
+            if data is None:
+                self.all_chunks_read = True
+                self._process_read(b'')
+                return
 
-        if not chunk_size:
-            # chunk_size 0 indicates end of file. read final bytes to compute digest.
-            final_data = self.stream.read(2)
-            try:
-                assert(final_data == b'\r\n')
-            except AssertionError:
-                raise ChunkedDataException(b"Incorrect \r\n after length header of 0")
-            self.all_chunks_read = True
-            self._process_read(b'')
-            return
+            self._process_read(data)
+            if self._frame_decoder.finished:
+                self.all_chunks_read = True
 
-        data_len = 0
-        data = b''
 
-        # read chunk
-        while data_len < chunk_size:
-            new_data = self.stream.read(chunk_size - data_len)
+#=================================================================
+class ChunkedFrameDecoder(object):
+    """Incremental parser for HTTP chunked transfer framing.
 
-            # if we unexpectedly run out of data,
-            # either raise an exception or just stop reading,
-            # assuming file was cut off
-            if not new_data:
-                if self.raise_chunked_data_exceptions:
-                    msg = 'Ran out of data before end of chunk'
-                    raise ChunkedDataException(msg, data)
+    The decoder keeps only a bounded line/read buffer. Chunk payloads are
+    returned in pieces so a multi-megabyte chunk is not accumulated whole.
+    Chunk extensions and trailer fields are consumed as framing and are
+    never returned as payload.
+    """
+
+    READ_SIZE = 4096
+    SMALL_CHUNK_LIMIT = 4096
+
+    STATE_SIZE = 'chunk-size'
+    STATE_DATA = 'chunk-data'
+    STATE_DATA_BUFFER = 'chunk-data-buffered'
+    STATE_CHUNK_END = 'chunk-end'
+    STATE_TRAILER = 'trailer'
+    STATE_DONE = 'done'
+
+    def __init__(self, stream, raise_exceptions=False):
+        self.stream = stream
+        self.raise_exceptions = raise_exceptions
+        self._buffer = bytearray()
+        self.state = self.STATE_SIZE
+        self.chunk_size = 0
+        self.remaining = 0
+        self._chunk_data = None
+        self.last_header = b''
+        self.finished = False
+        self.truncated = False
+        self.trailer_terminated = False
+        self.trailer_truncated = False
+
+    def read_payload(self, max_size=None):
+        if self.state == self.STATE_DONE:
+            return None
+
+        if not max_size or max_size <= 0:
+            max_size = self.READ_SIZE
+
+        while True:
+            if self.state == self.STATE_SIZE:
+                line = self._read_line()
+                if not line:
+                    self._finish(truncated=True)
+                    return None
+
+                self.last_header = line
+                try:
+                    chunk_size = self._parse_size_line(line)
+                except ChunkedDataException as exc:
+                    exc.header = line
+                    raise
+
+                self.chunk_size = chunk_size
+                if chunk_size == 0:
+                    self.state = self.STATE_TRAILER
+                elif chunk_size <= self.SMALL_CHUNK_LIMIT:
+                    self.remaining = chunk_size
+                    self._chunk_data = bytearray()
+                    self.state = self.STATE_DATA_BUFFER
                 else:
-                    chunk_size = data_len
-                    self.all_chunks_read = True
+                    self.remaining = chunk_size
+                    self.state = self.STATE_DATA
 
-            data += new_data
-            data_len = len(data)
+                continue
 
-        # if we successfully read a block without running out,
-        # it should end in \r\n
-        if not self.all_chunks_read:
-            clrf = self.stream.read(2)
-            if clrf != b'\r\n':
-                raise ChunkedDataException(b"Chunk terminator not found.",
-                                           data)
+            if self.state == self.STATE_DATA:
+                wanted = min(self.remaining, max_size, self.READ_SIZE)
+                data = self._read_some(wanted)
+                if not data:
+                    self._finish(truncated=True)
+                    if self.raise_exceptions:
+                        raise ChunkedDataException(
+                            'Ran out of data before end of chunk')
+                    return None
 
-        # hand to base class for further processing
-        self._process_read(data)
+                self.remaining -= len(data)
+                if self.remaining == 0:
+                    self.state = self.STATE_CHUNK_END
+
+                return data
+
+            if self.state == self.STATE_DATA_BUFFER:
+                data = self._read_some(min(self.remaining, self.READ_SIZE))
+                if data:
+                    self._chunk_data.extend(data)
+                    self.remaining -= len(data)
+
+                if self.remaining > 0:
+                    if not data:
+                        self._finish(truncated=True)
+                        chunk_data = bytes(self._chunk_data)
+                        if self.raise_exceptions:
+                            raise ChunkedDataException(
+                                'Ran out of data before end of chunk',
+                                chunk_data)
+                        return chunk_data
+
+                    continue
+
+                ending = self._read_exact(2)
+                if ending != b'\r\n':
+                    raise ChunkedDataException(
+                        b'Chunk terminator not found.',
+                        bytes(self._chunk_data),
+                        self.last_header)
+
+                payload = bytes(self._chunk_data)
+                self._chunk_data = None
+                self.state = self.STATE_SIZE
+                return payload
+
+            if self.state == self.STATE_CHUNK_END:
+                ending = self._read_exact(2)
+                if ending != b'\r\n':
+                    if not ending:
+                        self._finish(truncated=True)
+                        return None
+
+                    raise ChunkedDataException(
+                        b'Chunk terminator not found.',
+                        b'',
+                        self.last_header)
+
+                self.state = self.STATE_SIZE
+                continue
+
+            if self.state == self.STATE_TRAILER:
+                line = self._read_line()
+
+                if line in (b'\r\n', b'\n'):
+                    self.trailer_terminated = True
+                    self._finish()
+                    return None
+
+                if not line or not line.endswith(b'\n'):
+                    self.trailer_truncated = True
+                    self._finish(truncated=True)
+                    return None
+
+                # Trailer fields and continuation lines are framing only.
+                continue
+
+    def _finish(self, truncated=False):
+        self.finished = True
+        self.truncated = truncated
+        self.state = self.STATE_DONE
+
+    def drain_buffer(self):
+        data = bytes(self._buffer)
+        self._buffer.clear()
+        return data
+
+    def _read_line(self):
+        newline = self._buffer.find(b'\n')
+        if newline >= 0:
+            line = bytes(self._buffer[:newline + 1])
+            del self._buffer[:newline + 1]
+            return line
+
+        while True:
+            chunk = self.stream.read(self.READ_SIZE)
+            if not chunk:
+                line = bytes(self._buffer)
+                self._buffer.clear()
+                return line
+
+            self._buffer.extend(chunk)
+            newline = self._buffer.find(b'\n')
+            if newline >= 0:
+                line = bytes(self._buffer[:newline + 1])
+                del self._buffer[:newline + 1]
+                return line
+
+    def _read_some(self, size):
+        if self._buffer:
+            data = bytes(self._buffer[:size])
+            del self._buffer[:len(data)]
+            return data
+
+        data = self.stream.read(size)
+        return data or b''
+
+    def _read_exact(self, size):
+        parts = []
+        remaining = size
+        while remaining:
+            data = self._read_some(remaining)
+            if not data:
+                break
+            parts.append(data)
+            remaining -= len(data)
+        return b''.join(parts)
+
+    @staticmethod
+    def _parse_size_line(line):
+        if not line.endswith(b'\r\n'):
+            raise ChunkedDataException(
+                b"Couldn't decode length header " + line)
+
+        size_text = line[:-2].split(b';', 1)[0]
+        try:
+            chunk_size = int(size_text, 16)
+            assert 0 <= chunk_size <= 2 ** 31
+        except (ValueError, AssertionError):
+            raise ChunkedDataException(
+                b"Couldn't decode length header " + line)
+
+        return chunk_size
 
 
 #=================================================================
 try_brotli_init()
-
