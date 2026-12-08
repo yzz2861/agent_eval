@@ -81,6 +81,15 @@ Output:
 
 ## Storage format
 
+Each export directory is an atomic release pointer. The path supplied to `dump`
+is replaced by a symbolic link pointing at one immutable version under the
+adjacent `<directory>.storage/versions/` directory. Content-addressable files
+under `<directory>.storage/blobs/` are reused by later releases, and a
+`manifest.json` records the exact files and SHA-256 checksums in each published
+version. An interrupted export leaves the previously published symbolic link
+and version untouched; rerunning `dump` resumes or publishes the prepared
+version before starting another export.
+
 Each table is represented as two files. The first, `table_name.metadata.json`, contains metadata describing the structure of the table. For a table called `redirects_redirect` that file might look like this:
 
 ```json
