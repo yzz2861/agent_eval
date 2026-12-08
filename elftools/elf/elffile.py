@@ -14,7 +14,7 @@ import struct
 import zlib
 from functools import cached_property
 from io import BytesIO
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO, TYPE_CHECKING, Any, NamedTuple
 
 from ..common.exceptions import ELFError, ELFParseError
 from ..common.utils import elf_assert, struct_parse
@@ -48,6 +48,43 @@ if TYPE_CHECKING:
     from typing import Self
 
     from ..construct.lib.container import Container
+
+
+class MemoryRange(NamedTuple):
+    """ A contiguous run of bytes in the loaded image of an ELF file,
+        annotated with the provenance of its contents.
+
+        start:
+            Virtual address of the first byte of the range.
+
+        size:
+            Number of bytes in the range.
+
+        source:
+            Where the bytes of the range come from; one of:
+
+            'file' -
+                Backed by contents of the ELF file itself; offset holds
+                the file offset of the first byte.
+            'zero' -
+                Zero-fill mandated by the image definition: the range lies
+                in [p_vaddr + p_filesz, p_vaddr + p_memsz) of a PT_LOAD
+                segment, so the loader materializes it as zeros even
+                though it occupies no space in the file.
+            'unknown' -
+                The contents cannot be determined from this file: either
+                no PT_LOAD segment covers the address, or a segment
+                declares file-backed bytes there but the stream ends
+                before them (e.g. a truncated or incomplete upload).
+
+        offset:
+            File offset of the first byte when source is 'file',
+            otherwise None.
+    """
+    start: int
+    size: int
+    source: str
+    offset: int | None = None
 
 
 class ELFFile:
@@ -273,6 +310,128 @@ class ELFFile:
             if (start >= seg['p_vaddr'] and
                 end <= seg['p_vaddr'] + seg['p_filesz']):
                 yield start - seg['p_vaddr'] + seg['p_offset']
+
+    def address_ranges(self, start: int, size: int = 1) -> Iterator[MemoryRange]:
+        """ Yield MemoryRange pieces that exactly tile [start...start+size).
+
+            Unlike address_offsets, which only resolves regions fully backed
+            by the file (and yields nothing otherwise), this splits the
+            region at every provenance boundary: a range straddling the end
+            of a segment's file-backed part yields a 'file' piece followed
+            by a 'zero' piece, and holes (addresses not covered by any
+            PT_LOAD segment, or file-backed bytes missing because the
+            stream is truncated) are reported as 'unknown' pieces. Pieces
+            that lie wholly within a segment's file-backed part keep the
+            same file offset address_offsets would yield.
+        """
+        end = start + max(size, 0)
+        pieces: list[list[Any]] = []
+        for vaddr, offset, filesz, memsz in self._pt_load_layout:
+            file_end = vaddr + filesz
+            mem_end = vaddr + max(memsz, filesz)
+            lo, hi = max(start, vaddr), min(end, file_end)
+            if lo < hi:
+                pieces.append([lo, hi, 'file', offset + lo - vaddr])
+            lo, hi = max(start, file_end), min(end, mem_end)
+            if lo < hi:
+                pieces.append([lo, hi, 'zero', None])
+        # Clip overlaps (the lowest-addressed piece wins) and fill the gaps
+        # between covered parts with 'unknown' pieces.
+        pieces.sort(key=lambda p: p[0])
+        tiled: list[list[Any]] = []
+        cursor = start
+        for lo, hi, source, offset in pieces:
+            lo = max(lo, cursor)
+            if lo >= hi:
+                continue
+            if lo > cursor:
+                tiled.append([cursor, lo, 'unknown', None])
+            tiled.append([lo, hi, source, offset])
+            cursor = hi
+        if cursor < end:
+            tiled.append([cursor, end, 'unknown', None])
+        # Bytes a segment declares as file-backed but the (possibly
+        # truncated) stream doesn't actually hold are unknown, not file.
+        stream_len = self._stream_size
+        if stream_len is not None:
+            split: list[list[Any]] = []
+            for lo, hi, source, offset in tiled:
+                if source == 'file' and offset + hi - lo > stream_len:
+                    avail = max(stream_len - offset, 0)
+                    if avail:
+                        split.append([lo, lo + avail, 'file', offset])
+                    split.append([lo + avail, hi, 'unknown', None])
+                else:
+                    split.append([lo, hi, source, offset])
+            tiled = split
+        # Merge adjacent pieces of equal provenance; 'file' pieces merge
+        # only when their file offsets are contiguous.
+        merged: list[list[Any]] = []
+        for lo, hi, source, offset in tiled:
+            prev = merged[-1] if merged else None
+            if (prev is not None and prev[2] == source and
+                    (source != 'file' or prev[3] + prev[1] - prev[0] == offset)):
+                prev[1] = hi
+            else:
+                merged.append([lo, hi, source, offset])
+        for lo, hi, source, offset in merged:
+            yield MemoryRange(lo, hi - lo, source, offset)
+
+    def read_memory(self, start: int, size: int = 1) -> list[tuple[MemoryRange, bytes | None]]:
+        """ Read the region [start...start+size) from the loaded image.
+
+            Returns a list of (MemoryRange, data) pairs tiling the region.
+            data holds the bytes of the range for 'file' and 'zero' sources
+            (all zeros for the latter) and is None for 'unknown' ranges,
+            whose contents this file cannot provide. Only the file-backed
+            bytes of the region are read from the stream; zero-fill and
+            unknown ranges cause no reads.
+        """
+        chunks = []
+        for r in self.address_ranges(start, size):
+            if r.source == 'file':
+                self.stream.seek(r.offset)
+                data = self.stream.read(r.size)
+                if len(data) < r.size:
+                    # The stream shrank since it was sized; report the
+                    # unreadable tail as unknown instead of failing.
+                    chunks.append((MemoryRange(r.start, len(data), 'file', r.offset), data))
+                    chunks.append((MemoryRange(r.start + len(data), r.size - len(data), 'unknown'), None))
+                else:
+                    chunks.append((r, data))
+            elif r.source == 'zero':
+                chunks.append((r, b'\x00' * r.size))
+            else:
+                chunks.append((r, None))
+        return chunks
+
+    @cached_property
+    def _pt_load_layout(self) -> list[tuple[int, int, int, int]]:
+        """ (p_vaddr, p_offset, p_filesz, p_memsz) of each PT_LOAD segment.
+
+            Cached so that repeated address_ranges/read_memory queries only
+            parse the program headers once.
+        """
+        return [(seg['p_vaddr'], seg['p_offset'], seg['p_filesz'], seg['p_memsz'])
+                for seg in self.iter_segments(type='PT_LOAD')]
+
+    @cached_property
+    def _stream_size(self) -> int | None:
+        """ Length of the underlying stream, or None if it cannot be
+            determined. Determining the length only seeks, it never reads
+            file contents.
+        """
+        stream = getattr(self, 'stream', None)
+        if stream is None:
+            return None
+        try:
+            pos = stream.tell()
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            stream.seek(pos, os.SEEK_SET)
+        except (AttributeError, OSError, ValueError):
+            return None
+        return size
 
     def has_dwarf_info(self, strict: bool = False) -> bool:
         """ Check whether this file appears to have debugging information.
