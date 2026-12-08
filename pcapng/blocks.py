@@ -12,9 +12,11 @@ better access to decoded information, ...
 
 import io
 import itertools
+import struct
 
 from pcapng import strictness as strictness
 from pcapng.constants import link_types
+from pcapng.exceptions import PcapngDumpError
 from pcapng.structs import (
     IntField,
     ListField,
@@ -667,11 +669,135 @@ class UnknownBlock(Block):
     processing.
     """
 
-    __slots__ = ["block_type", "data"]
+    __slots__ = [
+        "block_type",
+        "section",
+        "_payload",
+        "_raw_stream",
+        "_raw_offset",
+        "_raw_length",
+        "_declared_length",
+        "_missing_items",
+    ]
 
-    def __init__(self, block_type, data):
+    def __init__(
+        self,
+        block_type,
+        data=b"",
+        section=None,
+        raw_stream=None,
+        raw_offset=None,
+        raw_length=None,
+        declared_length=None,
+        missing_items=None,
+    ):
+        self._decoded = {}
         self.block_type = block_type
-        self.data = data
+        self.section = section
+        self._payload = data
+        self._raw_stream = raw_stream
+        self._raw_offset = raw_offset
+        self._raw_length = raw_length
+        self._declared_length = declared_length
+        self._missing_items = tuple() if missing_items is None else tuple(missing_items)
+
+    @property
+    def magic_number(self):
+        return self.block_type
+
+    @property
+    def complete(self):
+        return not self._missing_items
+
+    @property
+    def missing_items(self):
+        return self._missing_items
+
+    @property
+    def declared_length(self):
+        if self._declared_length is not None:
+            return self._declared_length
+        if self._raw_stream is not None or self._missing_items:
+            return None
+        padding = (4 - (len(self._payload) % 4)) % 4
+        return 12 + len(self._payload) + padding
+
+    @property
+    def raw_length(self):
+        if self._raw_length is not None:
+            return self._raw_length
+        return self.declared_length
+
+    @property
+    def missing_bytes(self):
+        if self.declared_length is None:
+            return None
+        return max(0, self.declared_length - self.raw_length)
+
+    @property
+    def data(self):
+        if self._payload is not None:
+            return self._payload
+
+        payload_length = max(0, self._raw_length - 12)
+        self._raw_stream.seek(self._raw_offset + 8)
+        self._payload = self._raw_stream.read(payload_length)
+        return self._payload
+
+    @property
+    def raw_data(self):
+        if self._raw_stream is None:
+            encoded_block = io.BytesIO()
+            self._encode(encoded_block)
+            payload = encoded_block.getvalue()
+            block_length = 12 + len(payload)
+            header = struct.pack(
+                self.section.endianness + "II", self.block_type, block_length
+            )
+            trailer = struct.pack(self.section.endianness + "I", block_length)
+            return header + payload + trailer
+
+        self._raw_stream.seek(self._raw_offset)
+        return self._raw_stream.read(self._raw_length)
+
+    def _write(self, outstream):
+        if not self.complete:
+            raise PcapngDumpError(
+                "cannot write incomplete block of type 0x{0:08X}: missing {1}".format(
+                    self.block_type, ", ".join(self._missing_items)
+                )
+            )
+
+        if self._raw_stream is not None:
+            self._raw_stream.seek(self._raw_offset)
+            remaining = self._raw_length
+            while remaining:
+                chunk = self._raw_stream.read(min(65536, remaining))
+                if not chunk:
+                    raise PcapngDumpError("source stream ended before raw block")
+                outstream.write(chunk)
+                remaining -= len(chunk)
+            return
+
+        super(UnknownBlock, self)._write(outstream)
+
+    def _encode(self, outstream):
+        write_bytes_padded(outstream, self.data)
+
+    def __eq__(self, other):
+        if self.__class__ != other.__class__:
+            return False
+        return (
+            self.block_type == other.block_type
+            and self.data == other.data
+            and self.complete == other.complete
+        )
 
     def __repr__(self):
-        return "UnknownBlock(0x{0:08X}, {1!r})".format(self.block_type, self.data)
+        if not self.complete:
+            state = "incomplete, missing {}".format(", ".join(self._missing_items))
+        elif self._raw_stream is not None:
+            state = "raw stream"
+        else:
+            state = repr(self._payload)
+        return "UnknownBlock(0x{0:08X}, {1})".format(self.block_type, state)

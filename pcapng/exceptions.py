@@ -57,7 +57,9 @@ class TruncatedFile(PcapngLoadError):
     non-zero, indicating a possibly truncated stream.
     """
 
-    pass
+    def __init__(self, *args, **kwargs):
+        self.partial_block = kwargs.pop("partial_block", None)
+        super(TruncatedFile, self).__init__(*args)
 
 
 class BadMagic(PcapngLoadError):
