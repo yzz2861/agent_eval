@@ -13,4 +13,5 @@ except Exception:
     # Disable minimum version checks on downstream libraries.
     __version__ = "999"
 
+from .append import AppendError, AppendTransaction, Transaction  # noqa
 from .core import CompatibilityError, Dimension, File, Group, Variable  # noqa

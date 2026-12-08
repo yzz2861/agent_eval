@@ -15,6 +15,8 @@ _HIDDEN_ATTRS = frozenset(
         "_Netcdf4Coordinates",
         "_nc3_strict",
         "_NCProperties",
+        "_h5netcdf_state_a",
+        "_h5netcdf_state_b",
     ]
 )
 

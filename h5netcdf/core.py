@@ -10,6 +10,13 @@ import numpy as np
 from packaging import version
 
 from . import __version__
+from .append import (
+    AppendError,
+    AppendState,
+    AppendTransaction,
+    STATE_ATTRS,
+    _key_spans,
+)
 from .attrs import Attributes
 from .dimensions import Dimension, Dimensions, _check_classic_unlimited
 from .utils import (
@@ -129,6 +136,80 @@ def _int_to_slice(k, size=None, allow_growth=False):
         raise IndexError(f"index {k} is out of bounds for axis with size {size}")
     # slice(-1, 0) would be empty, so -1 needs an open stop
     return slice(k, None if k == -1 else k + 1)
+
+
+def _expand_key_to_ndim(key, ndim):
+    if isinstance(key, tuple):
+        expanded = key
+    else:
+        expanded = (key,) if key is not Ellipsis else ()
+    ellipsis = [i for i, item in enumerate(expanded) if item is Ellipsis]
+    if len(ellipsis) > 1:
+        raise IndexError("an index can only have a single ellipsis ('...')")
+    if ellipsis:
+        position = ellipsis[0]
+        missing = max(0, ndim - (len(expanded) - 1))
+        expanded = (
+            expanded[:position]
+            + (slice(None),) * missing
+            + expanded[position + 1 :]
+        )
+    else:
+        expanded = expanded + (slice(None),) * (ndim - len(expanded))
+    return expanded
+
+
+def _axis_to_physical(item, logical, physical):
+    if physical == logical:
+        return item
+    if isinstance(item, (int, np.integer)) and not isinstance(item, bool):
+        index = int(item)
+        if index < 0:
+            index += logical
+        if index < 0 or index >= logical:
+            raise IndexError(
+                f"index {int(item)} is out of bounds for axis with size {logical}"
+            )
+        return index
+    if isinstance(item, slice):
+        start, stop, step = item.indices(logical)
+        if step < 0 and stop == -1:
+            stop = None
+        return slice(start, stop, step)
+    if item is None:
+        return item
+    array = np.asanyarray(item)
+    if array.dtype == bool:
+        if array.size == logical:
+            return np.flatnonzero(array)
+        return item
+    if array.dtype.kind in "iu":
+        indices = np.asarray(array, dtype=np.int64)
+        indices = np.where(indices < 0, indices + logical, indices)
+        if np.any(indices < 0) or np.any(indices >= logical):
+            raise IndexError(
+                f"index is out of bounds for axis with size {logical}"
+            )
+        return indices
+    return item
+
+
+def _read_key_for_committed(key, logical_shape, physical_shape, managed_axes):
+    if not managed_axes:
+        return key
+    expanded = _expand_key_to_ndim(key, len(logical_shape))
+    if len(expanded) > len(logical_shape):
+        raise IndexError(
+            f"too many indices for array: array is {len(logical_shape)}-dimensional"
+        )
+    changed = list(expanded)
+    for axis in managed_axes:
+        if axis >= len(changed):
+            continue
+        changed[axis] = _axis_to_physical(
+            changed[axis], logical_shape[axis], physical_shape[axis]
+        )
+    return tuple(changed)
 
 
 def _parse_backend(path, mode, backend, **kwargs):
@@ -591,6 +672,43 @@ class BaseVariable(BaseObject):
         return tuple([self._parent._all_dimensions[d].size for d in self.dimensions])
 
     @property
+    def confirmed_shape(self):
+        return self.shape
+
+    @property
+    def committed_shape(self):
+        return self.shape
+
+    @property
+    def physical_shape(self):
+        """Return the allocated shape of the underlying dataset."""
+        return self._h5ds.shape
+
+    @property
+    def allocated_shape(self):
+        return self.physical_shape
+
+    def _managed_axes(self):
+        logical = self.shape
+        physical = self._h5ds.shape
+        axes = []
+        for axis, dimension in enumerate(self.dimensions):
+            if physical[axis] <= logical[axis]:
+                continue
+            path = self._parent._all_dimensions[dimension]._h5path
+            if self._root._append_dim_state(path) is not None:
+                axes.append(axis)
+        return axes
+
+    def _record_write(self, key):
+        record = getattr(self._root, "_record_variable_write", None)
+        if record is None:
+            return
+        spans = _key_spans(key, self.dimensions, self._h5ds.shape)
+        if spans:
+            record(self, spans)
+
+    @property
     def ndim(self):
         """Return number of variable dimensions."""
         return len(self.shape)
@@ -709,6 +827,12 @@ class BaseVariable(BaseObject):
                 if version.parse("3.0.0") <= h5py_version < version.parse("3.7.0"):
                     key = _transform_1d_boolean_indexers(key)
 
+        managed_axes = self._managed_axes()
+        if managed_axes:
+            key = _read_key_for_committed(
+                key, self.shape, self._h5ds.shape, managed_axes
+            )
+
         if getattr(self._root, "decode_vlen_strings", False):
             string_info = self._root._h5py.check_string_dtype(self._h5ds.dtype)
             if string_info and string_info.length is None:
@@ -784,6 +908,8 @@ class BaseVariable(BaseObject):
                 )
             else:
                 self._h5ds[key] = value
+
+        self._record_write(key)
 
     @property
     def attrs(self):
@@ -1368,7 +1494,9 @@ class Group(Mapping):
             h5name = name
 
         # get shape from all dimensions
-        shape = tuple(self._all_dimensions[d].size for d in dimensions)
+        shape = tuple(
+            self._root._allocation_size(self._all_dimensions[d]) for d in dimensions
+        )
         maxshape = tuple(self._all_dimensions[d]._maxsize for d in dimensions if d)
 
         # If it is passed directly it will change the default compression
@@ -1454,6 +1582,8 @@ class Group(Mapping):
         # add fillvalue attribute to variable
         if fillvalue is not None:
             variable._add_fillvalue(fillvalue)
+
+        self._root._on_variable_created(variable, data)
 
         return variable
 
@@ -1702,6 +1832,79 @@ class Group(Mapping):
         """
         self._dimensions[dim]._resize(size)
 
+    def begin_append(self, dimension, variables=None, end=None):
+        """Start an append batch bound to one unlimited dimension."""
+        return self._root._begin_append(
+            dimension, variables=variables, end=end, group=self
+        )
+
+    def begin_transaction(self, dimension, variables=None, end=None):
+        return self.begin_append(dimension, variables=variables, end=end)
+
+    transaction = begin_append
+    begin_batch = begin_append
+
+    def append_records(self, dimension, data, start=None):
+        """Append one value sequence per variable and commit the batch."""
+        rows = {name: np.asarray(values) for name, values in data.items()}
+        lengths = {len(values) for values in rows.values()}
+        if len(lengths) != 1:
+            raise ValueError("all appended variables must have the same length")
+        length = lengths.pop() if lengths else 0
+        begin = self.committed_size(dimension) if start is None else int(start)
+        target = begin + length
+        if self.physical_size(dimension) < target:
+            self.resize_dimension(dimension, target)
+        tx = self.begin_append(dimension, variables=list(rows), end=target)
+        try:
+            for name, values in rows.items():
+                self[name][begin:target] = values
+            tx.commit()
+        except Exception:
+            tx.abort()
+            raise
+        return target
+
+    write_records = append_records
+
+    def commit(self, dimension=None, size=None):
+        """Commit one pending append batch, or all pending batches."""
+        return self._root._commit_append(dimension, size)
+
+    def abort(self, dimension=None):
+        """Discard pending append coverage without reversing stored bytes."""
+        return self._root._abort_append(dimension)
+
+    rollback = abort
+
+    def committed_size(self, dimension=None):
+        if dimension is None:
+            return {
+                name: dim.size
+                for name, dim in self._all_dimensions.items()
+            }
+        return self._root._dimension_by_name(dimension, self).size
+
+    confirmed_size = committed_size
+
+    def physical_size(self, dimension=None):
+        if dimension is None:
+            return {
+                name: dim.physical_size
+                for name, dim in self._all_dimensions.items()
+            }
+        return self._root._dimension_by_name(dimension, self).physical_size
+
+    allocated_size = physical_size
+
+    def recover(self):
+        """Reload the compact append state without scanning stored records."""
+        return self._root._recover_append()
+
+    @property
+    def append_state(self):
+        return self._root._state_summary()
+
     def create_enumtype(self, datatype, datatype_name, enum_dict):
         """Create EnumType.
 
@@ -1811,6 +2014,8 @@ class File(Group):
         invalid_netcdf=False,
         phony_dims=None,
         backend=None,
+        auto_commit=True,
+        transactional=None,
         **kwargs,
     ):
         """NetCDF4 file constructor.
@@ -1878,6 +2083,9 @@ class File(Group):
 
         """
         self.decode_vlen_strings = kwargs.pop("decode_vlen_strings", None)
+        self._auto_append = bool(auto_commit)
+        if transactional is not None:
+            self._auto_append = bool(transactional)
         self._close_h5file = True
         self._preexisting_file = True
 
@@ -1927,6 +2135,8 @@ class File(Group):
         self._writable = mode != "r"
         self._root_ref = weakref.ref(self)
         self._h5path = "/"
+        self._append_state = AppendState.load(self._h5file)
+        self._pending_writes = {}
         self.invalid_netcdf = invalid_netcdf
 
         # phony dimension handling
@@ -1985,6 +2195,218 @@ class File(Group):
                 create_phony_dimensions(grp[name])
 
         create_phony_dimensions(self)
+
+    def _dimension_by_name(self, dimension, group=None):
+        if isinstance(dimension, Dimension):
+            return dimension
+        group = self if group is None else group
+        try:
+            return group._all_dimensions[dimension]
+        except KeyError:
+            for state_path in self._append_state.dimensions:
+                if state_path == dimension:
+                    for candidate in self._all_dimensions.values():
+                        if candidate._h5path == state_path:
+                            return candidate
+            raise
+
+    def _append_dim_state(self, path):
+        state = getattr(self, "_append_state", None)
+        return None if state is None else state.get(path)
+
+    def _confirmed_dimension_size(self, path):
+        state = self._append_dim_state(path)
+        if state is None:
+            return None
+        return state.candidate()
+
+    def _allocation_size(self, dimension):
+        return dimension._physical_size()
+
+    def _required_variables(self, dimension):
+        required = []
+        try:
+            if dimension.name in dimension._parent.variables:
+                required.append(dimension._h5ds.name)
+        except KeyError:
+            pass
+        for ref, _axis in dimension._scale_refs:
+            required.append(self._h5file[ref].name)
+        return list(dict.fromkeys(required))
+
+    def _resolve_variable_paths(self, variables, group):
+        if variables is None:
+            return None
+        paths = []
+        for variable in variables:
+            if isinstance(variable, BaseVariable):
+                paths.append(variable._h5ds.name)
+            else:
+                paths.append(group[variable]._h5ds.name)
+        return list(dict.fromkeys(paths))
+
+    def _begin_append(self, dimension, variables=None, end=None, group=None):
+        if not self._writable:
+            raise RuntimeError("H5NetCDF: Write to read only")
+        group = self if group is None else group
+        dim = self._dimension_by_name(dimension, group)
+        confirmed = dim.size
+        if end is not None and int(end) > dim.physical_size:
+            dim._parent.resize_dimension(dim.name, int(end))
+        required = self._resolve_variable_paths(variables, group)
+        if required is None:
+            required = self._required_variables(dim)
+        state = self._append_state.ensure(
+            dim._h5path,
+            confirmed=confirmed,
+            allocated=max(dim.physical_size, 0 if end is None else int(end)),
+            required=required,
+        )
+        state.confirmed = min(state.confirmed, dim.physical_size)
+        self._append_state.dirty = True
+        return AppendTransaction(dim._parent, dim.name, required, end)
+
+    def _record_variable_write(self, variable, spans):
+        if not self._writable:
+            return
+        for name, (start, stop) in spans.items():
+            dim = variable._parent._all_dimensions[name]
+            state = self._append_dim_state(dim._h5path)
+            if state is not None:
+                state.mark(variable._h5ds.name, start, stop)
+                self._append_state.dirty = True
+
+    def _on_variable_created(self, variable, data):
+        if not self._writable:
+            return
+        for name in variable.dimensions:
+            dim = variable._parent._all_dimensions[name]
+            state = self._append_dim_state(dim._h5path)
+            if state is None:
+                continue
+            path = variable._h5ds.name
+            if path not in state.required:
+                state.required.append(path)
+            if data is not None:
+                variable._record_write(slice(None))
+            self._append_state.dirty = True
+
+    def _on_dimension_resized(self, dimension, old_size, old_physical, new_size):
+        if not self._writable:
+            return
+        path = dimension._h5path
+        state = self._append_dim_state(path)
+        required = self._required_variables(dimension)
+        if state is None:
+            if not self._auto_append or old_size <= 0 or new_size <= old_size:
+                return
+            state = self._append_state.ensure(
+                path,
+                confirmed=old_size,
+                allocated=new_size,
+                required=required,
+            )
+        else:
+            state.allocated = dimension._physical_size()
+            for name in required:
+                if name not in state.required:
+                    state.required.append(name)
+            if new_size < state.confirmed:
+                state.confirmed = new_size
+                state.writes = {}
+        self._append_state.dirty = True
+
+    def _sync_append_state(self, force=False):
+        if not self._writable:
+            return False
+        changed = self._append_state.dirty
+        for state in self._append_state.dimensions.values():
+            candidate = state.candidate()
+            if candidate > state.confirmed:
+                state.confirmed = candidate
+                changed = True
+            state.prune()
+        if not changed and not force:
+            return False
+        self._h5file.flush()
+        self._append_state.save(self._h5file)
+        self._h5file.flush()
+        return True
+
+    def _commit_append(self, dimension=None, end=None):
+        if not self._writable:
+            raise RuntimeError("H5NetCDF: Write to read only")
+        if dimension is None:
+            return {
+                path: self._commit_append(path, end)
+                for path in list(self._append_state.dimensions)
+            }
+        if isinstance(dimension, str) and dimension in self._append_state.dimensions:
+            path = dimension
+            dim = self._dimension_by_name(dimension)
+        else:
+            dim = self._dimension_by_name(dimension)
+            path = dim._h5path
+        state = self._append_dim_state(path)
+        if state is None:
+            return dim.size
+        candidate = state.candidate(end)
+        if end is not None and candidate < min(int(end), state.allocated):
+            raise AppendError(
+                f"append for {dim.name!r} is incomplete at {candidate}; "
+                f"all required records must reach {end}"
+            )
+        if end is not None and int(end) > state.allocated:
+            raise AppendError(
+                f"append boundary {end} exceeds allocated size {state.allocated}"
+            )
+        state.confirmed = max(state.confirmed, candidate)
+        state.allocated = max(state.allocated, dim.physical_size)
+        state.prune()
+        self._append_state.dirty = True
+        self._sync_append_state(force=True)
+        return state.confirmed
+
+    def _abort_append(self, dimension=None):
+        if not self._writable:
+            raise RuntimeError("H5NetCDF: Write to read only")
+        if dimension is None:
+            for state in self._append_state.dimensions.values():
+                state.writes = {}
+            self._append_state.dirty = True
+            self._sync_append_state(force=True)
+            return {path: state.confirmed for path, state in self._append_state.dimensions.items()}
+        if isinstance(dimension, str) and dimension in self._append_state.dimensions:
+            path = dimension
+        else:
+            path = self._dimension_by_name(dimension)._h5path
+        state = self._append_dim_state(path)
+        if state is not None:
+            state.writes = {}
+            self._append_state.dirty = True
+            self._sync_append_state(force=True)
+            return state.confirmed
+        return None
+
+    def _recover_append(self):
+        self._append_state = AppendState.load(self._h5file)
+        return self._state_summary()
+
+    def _state_summary(self):
+        states = {
+            path: {
+                "confirmed": state.confirmed,
+                "allocated": state.allocated,
+                "pending": state.candidate(),
+                "required": list(state.required),
+            }
+            for path, state in self._append_state.dimensions.items()
+        }
+        return {
+            "dimensions": states,
+            "state_bytes": self._append_state._encoded_size(),
+            "sequence": self._append_state.sequence,
+        }
 
     def _check_valid_netcdf_dtype(self, dtype):
         dtype = np.dtype(dtype)
@@ -2077,6 +2499,8 @@ class File(Group):
                     del self.attrs._h5attrs["_NCProperties"]
                 if "_nc3_strict" in self.attrs._h5attrs:
                     del self.attrs._h5attrs["_nc3_strict"]
+
+            self._sync_append_state()
 
     sync = flush
 

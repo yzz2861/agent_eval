@@ -126,6 +126,12 @@ class Dimension:
     @property
     def size(self):
         """Return dimension size."""
+        confirmed = self._confirmed_size()
+        if confirmed is not None:
+            return min(confirmed, self._physical_size())
+        return self._physical_size()
+
+    def _physical_size(self):
         size = len(self)
         if self.isunlimited():
             # return actual dimensions sizes, this is in line with netcdf4-python
@@ -138,6 +144,32 @@ class Dimension:
                     var = self._parent._h5group["/"][ref]
                     size = max(var.shape[axis], size)
         return size
+
+    def _confirmed_size(self):
+        if self._phony:
+            return None
+        lookup = getattr(self._root, "_confirmed_dimension_size", None)
+        if lookup is None:
+            return None
+        return lookup(self._h5path)
+
+    @property
+    def physical_size(self):
+        """Return the allocated on-disk size of this dimension."""
+        return self._physical_size()
+
+    @property
+    def allocated_size(self):
+        return self.physical_size
+
+    @property
+    def confirmed_size(self):
+        """Return the size visible to ordinary readers."""
+        return self.size
+
+    @property
+    def committed_size(self):
+        return self.size
 
     def group(self):
         """Return parent group."""
@@ -172,6 +204,8 @@ class Dimension:
             raise ValueError(
                 f"Dimension '{self.name}' is not unlimited and thus cannot be resized."
             )
+        old_size = self.size
+        old_physical = self._physical_size()
         self._h5ds.resize((size,))
 
         # resize all referenced datasets for new API
@@ -180,6 +214,22 @@ class Dimension:
             if refs:
                 for var, dim in refs:
                     self._parent._all_h5groups[var].resize(size, dim)
+
+        on_resize = getattr(self._root, "_on_dimension_resized", None)
+        if on_resize is not None:
+            on_resize(self, old_size, old_physical, size)
+
+    def commit(self, size=None):
+        """Commit records up to ``size`` and make them visible to readers."""
+        return self._root._commit_append(self._h5path, size)
+
+    confirm = commit
+
+    def abort(self):
+        """Drop the pending boundary without removing already written bytes."""
+        return self._root._abort_append(self._h5path)
+
+    rollback = abort
 
     @property
     def _scale_refs(self):
