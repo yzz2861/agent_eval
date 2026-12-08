@@ -150,6 +150,65 @@ class TestShowStats:
         assert result["uptime"] is not None
         assert result["uptime"] > 0
 
+    def test_show_stats_reports_scale_stages(self):
+        """Target, prepared and serving workers are visible separately."""
+        arbiter = MockArbiter()
+        arbiter.WORKERS = {
+            1001: MockWorker(1001, 1),
+            1002: MockWorker(1002, 2, booted=False),
+        }
+        # A worker that has not entered its run loop still carries the wall
+        # clock mtime from WorkerTmp(); the child's first notify() makes the
+        # age non-negative and small.
+        arbiter.WORKERS[1002].tmp.last_update.return_value = time.time()
+        handlers = CommandHandlers(arbiter)
+
+        result = handlers.show_stats()
+
+        assert result["workers_target"] == 4
+        assert result["workers_current"] == 2
+        assert result["workers_prepared"] == 1
+        assert result["workers_prepared_pids"] == [1001]
+        assert result["workers_phase"] == "spawning"
+
+
+class TestShowCapacity:
+    """Tests for the capacity stage view."""
+
+    def test_ready_once_all_target_workers_prepared(self):
+        arbiter = MockArbiter()
+        arbiter.num_workers = 2
+        arbiter.WORKERS = {
+            1001: MockWorker(1001, 1),
+            1002: MockWorker(1002, 2),
+        }
+        handlers = CommandHandlers(arbiter)
+
+        result = handlers.show_capacity()
+
+        assert result["phase"] == "ready"
+        assert result["target"] == 2
+        assert result["prepared"] == 2
+        assert result["prepared_pids"] == [1001, 1002]
+        assert result["worker_pids"] == [1001, 1002]
+
+    def test_preparing_after_target_reached(self):
+        arbiter = MockArbiter()
+        arbiter.num_workers = 3
+        arbiter.WORKERS = {
+            1001: MockWorker(1001, 1),
+            1002: MockWorker(1002, 2),
+            1003: MockWorker(1003, 3, booted=False),
+        }
+        arbiter.WORKERS[1003].tmp.last_update.return_value = time.time()
+        handlers = CommandHandlers(arbiter)
+
+        result = handlers.show_capacity()
+
+        assert result["phase"] == "preparing"
+        assert result["prepared"] == 2
+        assert result["pending"] == 0
+
 
 class TestShowConfig:
     """Tests for show config command."""

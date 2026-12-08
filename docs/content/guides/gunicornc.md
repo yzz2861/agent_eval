@@ -84,6 +84,7 @@ gunicorn> quit
 |---------|-------------|
 | `show all` | Overview of all processes (arbiter, web workers, dirty workers) |
 | `show workers` | List HTTP workers with status |
+| `show capacity` | Target, prepared and serving workers during a scale-up |
 | `show dirty` | List dirty workers and apps |
 | `show config` | Show current effective configuration |
 | `show stats` | Show server statistics |
@@ -160,8 +161,20 @@ gunicorn> worker add
 {
   "added": 1,
   "previous": 4,
-  "total": 5
+  "total": 5,
+  "target": 5,
+  "prepared": 4,
+  "phase": "spawning"
 }
+
+gunicorn> show capacity
+Phase:            ready
+Workers target:   5
+Workers current:  5
+Workers prepared: 5
+Workers serving:  5
+Prepared PIDs:    12346, 12347, 12348, 12349, 12353
+Worker PIDs:      12346, 12347, 12348, 12349, 12353
 
 gunicorn> dirty add 1
 {

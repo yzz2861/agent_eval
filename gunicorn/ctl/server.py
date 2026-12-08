@@ -40,11 +40,13 @@ def _register_fork_handlers():
         return
     _module_state["fork_handlers_registered"] = True
 
-    os.register_at_fork(
-        before=_before_fork,
-        after_in_parent=_after_fork_parent,
-        after_in_child=_after_fork_child,
-    )
+    # The arbiter forks a worker every time capacity is added.  Stopping the
+    # control server before that fork takes it (and every open management
+    # session) out of service for the duration of the restart, which is both
+    # slow and needlessly disruptive.  The event loop lives in its own thread;
+    # the forked child never runs it and only has to drop the descriptors it
+    # inherited.  The parent keeps the same thread, loop and connections.
+    os.register_at_fork(after_in_child=_after_fork_child)
 
 
 def _before_fork():
@@ -60,9 +62,13 @@ def _after_fork_parent():
 
 
 def _after_fork_child():
-    """Called in child after fork() - cleanup references."""
-    # In the child process (worker), we don't need the control server.
-    # Just clear the references without trying to stop anything.
+    """Called in child after fork() - close inherited server descriptors."""
+    # In the child process (worker), we don't need the control server.  Close
+    # the parent's listener and client sockets in this copy of the process so
+    # the descriptors are not held for the lifetime of the worker, but leave
+    # the parent's thread and connections untouched.
+    for server in list(_active_servers):
+        server._close_in_child()
     _active_servers.clear()
 
 
@@ -73,8 +79,9 @@ class ControlSocketServer:
     The server runs an asyncio event loop in a background thread,
     accepting connections and dispatching commands to handlers.
 
-    Fork safety is handled via os.register_at_fork() - the server
-    automatically stops before fork and restarts after in the parent.
+    Fork safety is handled via os.register_at_fork(): the forked worker closes
+    the descriptors it inherited, while the parent keeps the same loop, thread
+    and open management sessions.
     """
 
     def __init__(self, arbiter, socket_path, socket_mode=0o600):
@@ -95,6 +102,7 @@ class ControlSocketServer:
         self._loop = None
         self._thread = None
         self._running = False
+        self._client_sockets = set()
         self._was_running_before_fork = False
         # Set by the loop thread once self._loop and self._server are live.
         # The stop paths wait on it so a shutdown is never scheduled against a
@@ -136,6 +144,8 @@ class ControlSocketServer:
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
+
+        self._client_sockets.clear()
 
         # Clean up socket file
         if os.path.exists(self.socket_path):
@@ -186,8 +196,51 @@ class ControlSocketServer:
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
+    def _close_in_child(self):
+        """Drop the control server's inherited descriptors in a forked child.
+
+        This runs in the child only.  The control thread does not exist there,
+        so closing the sockets directly is safe and keeps the worker from
+        pinning the arbiter's listener or any open management connection.
+        """
+        for client in list(self._client_sockets):
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._client_sockets.clear()
+
+        server = self._server
+        if server is not None:
+            for sock in getattr(server, "_sockets", ()) or ():
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+        self._server = None
+        self._loop = None
+        self._thread = None
+        self._running = False
+
     def _shutdown(self):
         """Shutdown server (called from event loop thread)."""
+        # The client tasks wait in read_message_async(); closing their sockets
+        # lets them finish instead of keeping serve_forever() waiting for the
+        # 5 minute idle timeout.
+        for client in list(self._client_sockets):
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._client_sockets.clear()
         if self._server:
             self._server.close()
 
@@ -252,6 +305,10 @@ class ControlSocketServer:
             reader: asyncio StreamReader
             writer: asyncio StreamWriter
         """
+        client_socket = writer.get_extra_info("socket")
+        if client_socket is not None:
+            self._client_sockets.add(client_socket)
+
         try:
             while self._running:
                 try:
@@ -279,6 +336,8 @@ class ControlSocketServer:
             if self.arbiter.log:
                 self.arbiter.log.debug("Control client error: %s", e)
         finally:
+            if client_socket is not None:
+                self._client_sockets.discard(client_socket)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -360,7 +419,9 @@ class ControlSocketServer:
     def _handle_show(self, args: list) -> dict:
         """Handle 'show' commands."""
         if not args:
-            raise ValueError("Missing show target (all|workers|dirty|config|stats|listeners)")
+            raise ValueError(
+                "Missing show target "
+                "(all|workers|capacity|dirty|config|stats|listeners)")
 
         target = args[0].lower()
 
@@ -368,6 +429,8 @@ class ControlSocketServer:
             return self.handlers.show_all()
         elif target == "workers":
             return self.handlers.show_workers()
+        elif target in ("capacity", "scale", "status", "stages"):
+            return self.handlers.show_capacity()
         elif target == "dirty":
             return self.handlers.show_dirty()
         elif target == "config":

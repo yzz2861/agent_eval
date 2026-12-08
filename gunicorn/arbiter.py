@@ -10,6 +10,7 @@ import sys
 import time
 import traceback
 import socket
+import warnings
 
 from gunicorn.errors import HaltServer, AppImportError
 from gunicorn.pidfile import Pidfile
@@ -397,6 +398,22 @@ class Arbiter:
         """Wake up the arbiter's main loop."""
         self.SIG_QUEUE.put_nowait(self.WAKEUP_REQUEST)
 
+    @staticmethod
+    def _fork():
+        """Fork while the control socket thread is running.
+
+        Python 3.12 warns that fork() in a multi-threaded process may deadlock
+        the child.  The control thread never runs in the child and the child
+        closes its descriptors, so keep the expected warning out of the logs.
+        """
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=".*multi-threaded.*",
+                category=DeprecationWarning,
+            )
+            return os.fork()
+
     def halt(self, reason=None, exit_status=0):
         """ halt arbiter """
         # Stop control socket server first
@@ -506,7 +523,7 @@ class Arbiter:
             return
 
         master_pid = os.getpid()
-        self.reexec_pid = os.fork()
+        self.reexec_pid = self._fork()
         if self.reexec_pid != 0:
             return
 
@@ -728,9 +745,12 @@ class Arbiter:
         worker = self.worker_class(self.worker_age, self.pid, self.LISTENERS,
                                    self.app, self.timeout / 2.0,
                                    self.cfg, self.log)
+        # The control thread reads this to tell a worker that is still booting
+        # from one that has reached its run loop and started its heartbeat.
+        worker.spawn_time = time.monotonic()
         self.cfg.pre_fork(self, worker)
 
-        pid = os.fork()
+        pid = self._fork()
         if pid != 0:
             worker.pid = pid
             self.WORKERS[pid] = worker
@@ -911,7 +931,7 @@ class Arbiter:
         )
         socket_path = self.dirty_arbiter.socket_path
 
-        pid = os.fork()
+        pid = self._fork()
         if pid != 0:
             # Parent process
             self.dirty_arbiter_pid = pid

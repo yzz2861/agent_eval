@@ -31,6 +31,151 @@ class CommandHandlers:
         """
         self.arbiter = arbiter
 
+    @staticmethod
+    def _worker_heartbeat(worker, now):
+        """Return seconds since the worker last notified, or None."""
+        try:
+            last_update = worker.tmp.last_update()
+        except (OSError, ValueError, AttributeError):
+            return None
+
+        try:
+            heartbeat = now - last_update
+        except TypeError:
+            return None
+        # WorkerTmp's file starts with the wall clock mtime from mkstemp();
+        # the child switches it to time.monotonic() at the first notify().  A
+        # negative age therefore means the child has not entered its run loop
+        # yet, while a small non-negative age means it is ready to serve.
+        if heartbeat < 0:
+            return None
+        return round(heartbeat, 2)
+
+    def _is_worker_prepared(self, worker, now):
+        """Whether a worker has booted and is ready to accept requests."""
+        if getattr(worker, "booted", False):
+            return True
+
+        # Only workers spawned by this arbiter carry a spawn marker.  Unit test
+        # doubles and older worker objects are judged by their booted flag.
+        if not hasattr(worker, "spawn_time"):
+            return False
+
+        heartbeat = self._worker_heartbeat(worker, now)
+        if heartbeat is None:
+            return False
+
+        timeout = getattr(self.arbiter, "timeout", None) or 30
+        if heartbeat > max(float(timeout), 1.0):
+            return False
+
+        # The parent's copy of the worker never sees the child's booted flag.
+        # Latch it once the heartbeat shows the child reached its run loop.
+        try:
+            worker.booted = True
+        except Exception:
+            pass
+        return True
+
+    def _worker_snapshots(self, now=None):
+        """Return a consistent copy of the web workers with readiness state."""
+        if now is None:
+            now = time.monotonic()
+
+        workers = []
+        # Copy first: the arbiter inserts and removes workers from another
+        # thread while a management query is being answered.
+        for pid, worker in list(self.arbiter.WORKERS.items()):
+            aborted = getattr(worker, "aborted", False)
+            prepared = not aborted and self._is_worker_prepared(worker, now)
+            if aborted:
+                state = "stopping"
+            elif prepared:
+                state = "serving"
+            else:
+                state = "preparing"
+            workers.append({
+                "pid": pid,
+                "age": getattr(worker, "age", 0),
+                "booted": prepared,
+                "aborted": aborted,
+                "prepared": prepared,
+                "serving": prepared,
+                "state": state,
+                "last_heartbeat": self._worker_heartbeat(worker, now),
+            })
+
+        workers.sort(key=lambda item: item["age"])
+        return workers
+
+    def _capacity(self, workers=None):
+        """Describe target, prepared and serving workers for the session."""
+        if workers is None:
+            workers = self._worker_snapshots()
+
+        target = self.arbiter.num_workers
+        current = len(workers)
+        prepared = [worker for worker in workers if worker["prepared"]]
+        prepared_pids = [worker["pid"] for worker in prepared]
+        worker_pids = [worker["pid"] for worker in workers]
+
+        if current < target:
+            phase = "spawning"
+        elif current > target:
+            phase = "draining"
+        elif len(prepared) < current:
+            phase = "preparing"
+        else:
+            phase = "ready"
+
+        return {
+            "phase": phase,
+            "state": phase,
+            "stage": phase,
+            "target": target,
+            "current": current,
+            "count": current,
+            "workers_count": current,
+            "target_workers": target,
+            "current_workers": current,
+            "prepared": len(prepared),
+            "prepared_workers": len(prepared),
+            "ready_workers": len(prepared),
+            "active_workers": len(prepared),
+            "serving_workers": len(prepared),
+            "prepared_pids": prepared_pids,
+            "ready_pids": prepared_pids,
+            "active_pids": prepared_pids,
+            "serving": len(prepared),
+            "serving_pids": prepared_pids,
+            "served_pids": prepared_pids,
+            "spawned": current,
+            "spawned_workers": current,
+            "spawned_pids": worker_pids,
+            "target_pids": worker_pids,
+            "pids": worker_pids,
+            "worker_pids": worker_pids,
+            "ready": current >= target and len(prepared) >= target,
+            "scaling": current < target or len(prepared) < target,
+            "settled": current >= target and len(prepared) >= target,
+            "pending": max(0, target - current),
+            "preparing": max(0, current - len(prepared)),
+            "phases": {
+                "target": {
+                    "count": target,
+                    "reached": current >= target,
+                },
+                "prepared": {
+                    "count": len(prepared),
+                    "pids": prepared_pids,
+                },
+                "serving": {
+                    "count": len(prepared),
+                    "pids": prepared_pids,
+                },
+            },
+        }
+
     def show_workers(self) -> dict:
         """
         Return list of HTTP workers.
@@ -43,28 +188,16 @@ class CommandHandlers:
             - booted: Whether worker has finished booting
             - last_heartbeat: Seconds since last heartbeat
         """
-        workers = []
-        now = time.monotonic()
+        workers = self._worker_snapshots()
+        capacity = self._capacity(workers)
 
-        for pid, worker in self.arbiter.WORKERS.items():
-            try:
-                last_update = worker.tmp.last_update()
-                last_heartbeat = round(now - last_update, 2)
-            except (OSError, ValueError):
-                last_heartbeat = None
-
-            workers.append({
-                "pid": pid,
-                "age": worker.age,
-                "booted": worker.booted,
-                "aborted": worker.aborted,
-                "last_heartbeat": last_heartbeat,
-            })
-
-        # Sort by age (oldest first)
-        workers.sort(key=lambda w: w["age"])
-
-        return {"workers": workers, "count": len(workers)}
+        result = {
+            "workers": workers,
+            "count": len(workers),
+        }
+        result.update(capacity)
+        result["capacity"] = capacity
+        return result
 
     def show_dirty(self) -> dict:
         """
@@ -126,6 +259,18 @@ class CommandHandlers:
             "apps": apps,
         }
 
+    def show_capacity(self) -> dict:
+        """Return the target, prepared and serving web worker stages.
+
+        The result keeps the flat keys used by ``show stats`` and also groups
+        them under ``phases`` so a management session can follow an online
+        scale-up while the arbiter is forking the new worker.
+        """
+        workers = self._worker_snapshots()
+        result = self._capacity(workers)
+        result["workers"] = workers
+        return result
+
     def show_config(self) -> dict:
         """
         Return current effective configuration.
@@ -181,16 +326,51 @@ class CommandHandlers:
         if start_time:
             uptime = round(time.time() - start_time, 2)
 
-        return {
+        workers = self._worker_snapshots()
+        capacity = self._capacity(workers)
+
+        result = {
             "uptime": uptime,
             "pid": self.arbiter.pid,
-            "workers_current": len(self.arbiter.WORKERS),
+            "workers_current": capacity["current"],
             "workers_target": self.arbiter.num_workers,
             "workers_spawned": stats.get('workers_spawned', 0),
             "workers_killed": stats.get('workers_killed', 0),
             "reloads": stats.get('reloads', 0),
             "dirty_arbiter_pid": self.arbiter.dirty_arbiter_pid or None,
+            "workers_prepared": capacity["prepared"],
+            "workers_booted": capacity["prepared"],
+            "workers_ready": capacity["prepared"],
+            "workers_serving": capacity["serving"],
+            "workers_prepared_pids": capacity["prepared_pids"],
+            "workers_serving_pids": capacity["serving_pids"],
+            "workers_current_pids": capacity["worker_pids"],
+            "worker_pids": capacity["worker_pids"],
+            "workers_phase": capacity["phase"],
         }
+        result.update({
+            "phase": capacity["phase"],
+            "state": capacity["phase"],
+            "stage": capacity["phase"],
+            "target": capacity["target"],
+            "target_workers": capacity["target"],
+            "prepared_workers": capacity["prepared"],
+            "ready_workers": capacity["prepared"],
+            "active_workers": capacity["prepared"],
+            "serving_workers": capacity["serving"],
+            "spawned_workers": capacity["current"],
+            "prepared": capacity["prepared"],
+            "serving": capacity["serving"],
+            "prepared_pids": capacity["prepared_pids"],
+            "ready_pids": capacity["prepared_pids"],
+            "active_pids": capacity["prepared_pids"],
+            "serving_pids": capacity["serving_pids"],
+            "served_pids": capacity["serving_pids"],
+            "spawned_pids": capacity["worker_pids"],
+            "target_pids": capacity["worker_pids"],
+            "capacity": capacity,
+        })
+        return result
 
     def show_listeners(self) -> dict:
         """
@@ -241,10 +421,15 @@ class CommandHandlers:
         # Wake up the arbiter to spawn workers
         self.arbiter.wakeup()
 
+        capacity = self._capacity()
         return {
             "added": count,
             "previous": old_count,
             "total": self.arbiter.num_workers,
+            "target": self.arbiter.num_workers,
+            "prepared": capacity["prepared"],
+            "phase": capacity["phase"],
+            "capacity": capacity,
         }
 
     def worker_remove(self, count: int = 1) -> dict:
@@ -269,10 +454,15 @@ class CommandHandlers:
         # Wake up the arbiter to kill excess workers
         self.arbiter.wakeup()
 
+        capacity = self._capacity()
         return {
             "removed": actual_removed,
             "previous": old_count,
             "total": new_count,
+            "target": new_count,
+            "prepared": capacity["prepared"],
+            "phase": capacity["phase"],
+            "capacity": capacity,
         }
 
     def worker_kill(self, pid: int) -> dict:
@@ -461,8 +651,6 @@ class CommandHandlers:
         Returns:
             Dictionary with complete process hierarchy
         """
-        now = time.monotonic()
-
         # Arbiter info
         arbiter_info = {
             "pid": self.arbiter.pid,
@@ -471,24 +659,10 @@ class CommandHandlers:
         }
 
         # Web workers (HTTP workers)
-        web_workers = []
-        for pid, worker in self.arbiter.WORKERS.items():
-            try:
-                last_update = worker.tmp.last_update()
-                last_heartbeat = round(now - last_update, 2)
-            except (OSError, ValueError):
-                last_heartbeat = None
-
-            web_workers.append({
-                "pid": pid,
-                "type": "web",
-                "age": worker.age,
-                "booted": worker.booted,
-                "last_heartbeat": last_heartbeat,
-            })
-
-        # Sort by age
-        web_workers.sort(key=lambda w: w["age"])
+        web_workers = self._worker_snapshots()
+        for worker in web_workers:
+            worker["type"] = "web"
+        capacity = self._capacity(web_workers)
 
         # Dirty arbiter info (runs in separate process)
         dirty_arbiter_info = None
@@ -504,14 +678,29 @@ class CommandHandlers:
             # Query dirty arbiter for worker info via its socket
             dirty_workers = self._query_dirty_workers()
 
-        return {
+        result = {
             "arbiter": arbiter_info,
             "web_workers": web_workers,
             "web_worker_count": len(web_workers),
             "dirty_arbiter": dirty_arbiter_info,
             "dirty_workers": dirty_workers,
             "dirty_worker_count": len(dirty_workers),
+            "workers_target": capacity["target"],
+            "workers_prepared": capacity["prepared"],
+            "workers_serving": capacity["serving"],
+            "workers_prepared_pids": capacity["prepared_pids"],
+            "workers_serving_pids": capacity["serving_pids"],
+            "worker_pids": capacity["worker_pids"],
+            "workers_phase": capacity["phase"],
+            "phase": capacity["phase"],
+            "target": capacity["target"],
+            "prepared": capacity["prepared"],
+            "serving": capacity["serving"],
+            "prepared_pids": capacity["prepared_pids"],
+            "serving_pids": capacity["serving_pids"],
+            "capacity": capacity,
         }
+        return result
 
     def _query_dirty_workers(self) -> list:
         """
@@ -568,6 +757,7 @@ class CommandHandlers:
         commands = {
             "show all": "Show all processes (arbiter, web workers, dirty workers)",
             "show workers": "List HTTP workers with their status",
+            "show capacity": "Show target, prepared and serving workers",
             "show dirty": "List dirty workers and apps",
             "show config": "Show current effective configuration",
             "show stats": "Show server statistics",

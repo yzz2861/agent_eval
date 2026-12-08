@@ -5,6 +5,9 @@
 
 ### Bug Fixes
 
+- Keep the control socket serving open management sessions while the arbiter
+  forks a worker to add capacity, and report the target, prepared and serving
+  worker counts and PIDs during that scale-up.
 - ASGI: serve the next request on a kept-alive HTTP/1.1 connection as soon as
   the previous response is complete. It used to wait until the application
   returned, so a background task (Starlette, FastAPI) held up every request

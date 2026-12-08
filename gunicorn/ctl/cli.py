@@ -38,6 +38,12 @@ def format_workers(data: dict) -> str:
 
     lines.append("")
     lines.append(f"Total: {data.get('count', len(workers))} workers")
+    if "prepared" in data or "target" in data:
+        lines.append(
+            f"Target: {data.get('target', 0)}  "
+            f"Prepared: {data.get('prepared', 0)}  "
+            f"Serving: {data.get('serving', 0)}  "
+            f"Phase: {data.get('phase', 'unknown')}")
 
     return "\n".join(lines)
 
@@ -106,6 +112,11 @@ def format_stats(data: dict) -> str:
     lines.append(f"PID:              {data.get('pid', 'unknown')}")
     lines.append(f"Workers current:  {data.get('workers_current', 0)}")
     lines.append(f"Workers target:   {data.get('workers_target', 0)}")
+    lines.append(f"Workers prepared: {data.get('workers_prepared', 0)}")
+    lines.append(f"Workers serving:  {data.get('workers_serving', 0)}")
+    phase = data.get("workers_phase") or data.get("phase")
+    if phase:
+        lines.append(f"Worker phase:     {phase}")
     lines.append(f"Workers spawned:  {data.get('workers_spawned', 0)}")
     lines.append(f"Workers killed:   {data.get('workers_killed', 0)}")
     lines.append(f"Reloads:          {data.get('reloads', 0)}")
@@ -135,6 +146,27 @@ def format_listeners(data: dict) -> str:
 
     lines.append("")
     lines.append(f"Total: {data.get('count', len(listeners))} listeners")
+
+    return "\n".join(lines)
+
+
+def format_capacity(data: dict) -> str:
+    """Format the target/prepared/serving stages of a scale-up."""
+    lines = [
+        f"Phase:            {data.get('phase', 'unknown')}",
+        f"Workers target:   {data.get('target', 0)}",
+        f"Workers current:  {data.get('current', 0)}",
+        f"Workers prepared: {data.get('prepared', 0)}",
+        f"Workers serving:  {data.get('serving', 0)}",
+    ]
+
+    prepared_pids = data.get("prepared_pids", [])
+    if prepared_pids:
+        lines.append("Prepared PIDs:    " + ", ".join(str(p) for p in prepared_pids))
+
+    worker_pids = data.get("worker_pids", [])
+    if worker_pids:
+        lines.append("Worker PIDs:      " + ", ".join(str(p) for p in worker_pids))
 
     return "\n".join(lines)
 
@@ -182,6 +214,12 @@ def format_all(data: dict) -> str:
     # Web workers
     web_workers = data.get("web_workers", [])
     lines.append(f"WEB WORKERS ({data.get('web_worker_count', 0)})")
+    if data.get("workers_phase"):
+        lines.append(
+            f"  target={data.get('workers_target', 0)} "
+            f"prepared={data.get('workers_prepared', 0)} "
+            f"serving={data.get('workers_serving', 0)} "
+            f"phase={data.get('workers_phase')}")
     if web_workers:
         lines.append(f"  {'PID':<10} {'AGE':<6} {'BOOTED':<8} {'LAST_BEAT'}")
         lines.append(f"  {'-' * 38}")
@@ -249,6 +287,8 @@ def format_response(command: str, data: dict) -> str:  # pylint: disable=too-man
         return format_all(data)
     elif cmd_lower == "show workers":
         return format_workers(data)
+    elif cmd_lower in ("show capacity", "show scale", "show status", "show stages"):
+        return format_capacity(data)
     elif cmd_lower == "show dirty":
         return format_dirty(data)
     elif cmd_lower == "show stats":

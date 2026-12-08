@@ -5,8 +5,10 @@
 """Tests for control socket server."""
 
 import os
+import socket
 import tempfile
 import time
+import types
 from unittest.mock import MagicMock
 
 import pytest
@@ -212,6 +214,33 @@ class TestControlSocketServerForkLeak:
             time.sleep(0.2)
             alive = [t for t in threads if t is not None and t.is_alive()]
             assert not alive, f"{len(alive)} control thread(s) leaked"
+
+
+class TestControlSocketServerAfterFork:
+    """The child drops inherited control sockets; the parent keeps its own."""
+
+    def test_close_in_child_closes_only_inherited_copies(self):
+        client_a, client_b = socket.socketpair()
+        listener_a, listener_b = socket.socketpair()
+        server = ControlSocketServer(MockArbiter(), "/tmp/test.sock")
+        server._client_sockets = {client_b}
+        server._server = types.SimpleNamespace(_sockets=[listener_b])
+        server._thread = "thread"
+        server._running = True
+
+        try:
+            server._close_in_child()
+
+            assert client_b.fileno() == -1
+            assert listener_b.fileno() == -1
+            assert client_a.fileno() != -1
+            assert listener_a.fileno() != -1
+            assert server._server is None
+            assert server._thread is None
+            assert server._running is False
+        finally:
+            for sock in (client_a, client_b, listener_a, listener_b):
+                sock.close()
 
 
 class TestControlSocketServerIntegration:
