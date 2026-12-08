@@ -70,6 +70,14 @@ class WatchError(RedisError):
     pass
 
 
+class DurabilityError(RedisError):
+    """Raised when a durability boundary cannot be confirmed."""
+
+    def __init__(self, message: str, boundary_key: str | bytes | None = None):
+        super().__init__(message)
+        self.boundary_key = boundary_key
+
+
 class NoScriptError(ResponseError):
     pass
 

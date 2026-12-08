@@ -4,6 +4,7 @@ import inspect
 import logging
 import math
 import re
+import secrets
 import time
 import warnings
 from functools import cached_property
@@ -82,6 +83,7 @@ from redis.event import (
 )
 from redis.exceptions import (
     ConnectionError,
+    DurabilityError,
     ExecAbortError,
     PubSubError,
     RedisError,
@@ -112,6 +114,8 @@ from redis.utils import (
     str_if_bytes,
     truncate_text,
 )
+
+_AOF_DURABILITY_PREFIX = "_redis-py:aof-durability:"
 
 if TYPE_CHECKING and SSL_AVAILABLE:
     from ssl import TLSVersion, VerifyFlags, VerifyMode
@@ -2038,6 +2042,13 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         self.command_stack: CommandStackT = []
         self.scripts: Set[Script] = set()
         self.explicit_transaction = False
+        self._aof_durability_enabled = False
+        self._aof_durability_timeout: Optional[int] = None
+        self._aof_durability_num_replicas = 0
+        self._aof_boundary_key: Optional[bytes] = None
+        self._aof_durability_result: Optional[list[int]] = None
+        self._aof_connection: Optional[Connection] = None
+        self._aof_socket = None
 
     async def __aenter__(self: _RedisT) -> _RedisT:
         return self
@@ -2056,6 +2067,15 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
     def __bool__(self):
         """Pipeline instances should always evaluate to True"""
         return True
+
+    @property
+    def last_durability(self) -> Optional[dict[str, Any]]:
+        if self._aof_durability_result is None:
+            return None
+        return {
+            "boundary_key": self._aof_boundary_key,
+            "acknowledgments": self._aof_durability_result,
+        }
 
     async def _async_self(self):
         return self
@@ -2234,6 +2254,95 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         """
         self.command_stack.append((args, options))
         return self
+
+    def enable_aof_durability(
+        self, timeout: int = 0, num_replicas: int = 0
+    ) -> "Pipeline":
+        """Require AOF acknowledgement for the queued write commands.
+
+        A unique boundary marker is sent in the same pipeline as the queued
+        commands. After their responses are read, WAITAOF is sent once on the
+        same connection; it is never retried on another connection.
+
+        Args:
+            timeout: Maximum number of milliseconds to wait for AOF fsync.
+            num_replicas: Number of replicas that must also fsync their AOF.
+        """
+        if timeout < 0 or num_replicas < 0:
+            raise ValueError("Durability timeout and replica count must be >= 0")
+        self._aof_durability_enabled = True
+        self._aof_durability_timeout = timeout
+        self._aof_durability_num_replicas = num_replicas
+        return self
+
+    def _aof_durability_commands(self, commands):
+        boundary = self.get_encoder().encode(
+            _AOF_DURABILITY_PREFIX + secrets.token_hex(16)
+        )
+        self._aof_boundary_key = boundary
+        marker = (("SET", boundary, b"1"), {})
+        if self.is_transaction or self.explicit_transaction:
+            return commands + [marker], marker, len(commands)
+        return [marker] + commands, marker, 0
+
+    def _remove_aof_marker_response(self, responses, marker_index):
+        marker_result = responses.pop(marker_index)
+        if isinstance(marker_result, Exception):
+            raise DurabilityError(
+                "The AOF durability boundary marker was not written",
+                self._aof_boundary_key,
+            ) from marker_result
+
+    def _assert_aof_write_responses(self, responses):
+        for response in responses:
+            if isinstance(response, Exception):
+                raise DurabilityError(
+                    "AOF durability cannot be confirmed because a write failed",
+                    self._aof_boundary_key,
+                ) from response
+
+    def _aof_socket_identity(self, connection):
+        writer = getattr(connection, "_writer", None)
+        return getattr(writer, "transport", None)
+
+    async def _await_aof_durability(self, connection):
+        boundary = self._aof_boundary_key
+        if (
+            self._aof_connection is not connection
+            or self._aof_socket is not self._aof_socket_identity(connection)
+            or not connection.is_connected
+        ):
+            raise DurabilityError(
+                "AOF durability is unconfirmed because the connection changed",
+                boundary,
+            )
+        try:
+            await connection.send_command(
+                "WAITAOF",
+                1,
+                self._aof_durability_num_replicas,
+                self._aof_durability_timeout,
+            )
+            result = await self.parse_response(connection, "WAITAOF")
+        except Exception as error:
+            await connection.disconnect()
+            raise DurabilityError(
+                "AOF durability is unconfirmed; inspect the boundary key on reconnect",
+                boundary,
+            ) from error
+
+        if (
+            not isinstance(result, list)
+            or len(result) != 2
+            or result[0] < 1
+            or result[1] < self._aof_durability_num_replicas
+        ):
+            await connection.disconnect()
+            raise DurabilityError(
+                "AOF durability was not acknowledged before the timeout",
+                boundary,
+            )
+        self._aof_durability_result = result
 
     async def _himport_prepare_pipeline(self, conn, commands):
         """Delegate to the shared async HIMPORT executor."""
@@ -2480,6 +2589,14 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             execute = self._execute_pipeline
             operation_name = "PIPELINE"
 
+        durability_stack = stack
+        marker_index = -1
+        durability_requested = self._aof_durability_enabled and bool(stack)
+        if durability_requested:
+            if any(str_if_bytes(args[0]).upper() == "WAITAOF" for args, _ in stack):
+                raise RedisError("WAITAOF cannot be queued in a durable pipeline")
+            durability_stack, _, marker_index = self._aof_durability_commands(stack)
+
         conn = self.connection
         if not conn:
             conn = await self.connection_pool.get_connection()
@@ -2487,6 +2604,9 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             # back to the pool after we're done
             self.connection = conn
         conn = cast(Connection, conn)
+        if durability_requested:
+            self._aof_connection = conn
+            self._aof_socket = self._aof_socket_identity(conn)
 
         # Start timing for observability
         start_time = time.monotonic()
@@ -2503,11 +2623,18 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             )
 
         try:
-            response = await conn.retry.call_with_retry(
-                lambda: execute(conn, stack, raise_on_error),
-                failure_callback,
-                with_failure_count=True,
-            )
+            if durability_requested:
+                response = await execute(conn, durability_stack, raise_on_error)
+            else:
+                response = await conn.retry.call_with_retry(
+                    lambda: execute(conn, durability_stack, raise_on_error),
+                    failure_callback,
+                    with_failure_count=True,
+                )
+            if durability_requested:
+                self._remove_aof_marker_response(response, marker_index)
+                self._assert_aof_write_responses(response)
+                await self._await_aof_durability(conn)
 
             await record_operation_duration(
                 command_name=operation_name,

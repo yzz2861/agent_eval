@@ -19,6 +19,136 @@ from .conftest import (
 
 
 class TestPipeline:
+    def _durable_pipeline(self, transaction):
+        connection = mock.MagicMock()
+        connection.is_connected = True
+        connection._sock = object()
+        connection.pack_commands.side_effect = lambda commands: list(commands)
+        pipeline = Pipeline(
+            mock.MagicMock(), {}, transaction=transaction, shard_hint=None
+        )
+        pipeline.get_encoder = mock.MagicMock(
+            return_value=mock.MagicMock(encode=lambda value: value.encode())
+        )
+        pipeline.connection_pool.get_connection.return_value = connection
+        return pipeline, connection
+
+    @pytest.mark.parametrize("transaction", [False, True])
+    def test_durable_pipeline_adds_boundary_and_waitaof(self, transaction):
+        pipeline, connection = self._durable_pipeline(transaction)
+        pipeline.set("foo", "bar").enable_aof_durability(timeout=25, num_replicas=1)
+        responses = (
+            [None, True, True, [True, True], [1, 1]]
+            if transaction
+            else [
+                True,
+                True,
+                [1, 1],
+            ]
+        )
+        pipeline.parse_response = mock.MagicMock(side_effect=responses)
+
+        assert pipeline.execute() == [True]
+
+        packed = connection.pack_commands.call_args.args[0]
+        marker = packed[2][1] if transaction else packed[0][1]
+        assert marker.startswith(b"_redis-py:aof-durability:")
+        if transaction:
+            assert [command[0] for command in packed] == [
+                "MULTI",
+                "SET",
+                "SET",
+                "EXEC",
+            ]
+        else:
+            assert [command[0] for command in packed] == ["SET", "SET"]
+        connection.send_command.assert_called_once_with("WAITAOF", 1, 1, 25)
+        assert pipeline.last_durability == {
+            "boundary_key": marker,
+            "acknowledgments": [1, 1],
+        }
+
+    def test_durable_pipeline_timeout_is_unconfirmed(self):
+        pipeline, connection = self._durable_pipeline(False)
+        pipeline.set("foo", "bar").enable_aof_durability(timeout=1)
+        pipeline.parse_response = mock.MagicMock(side_effect=[True, True, [0, 0]])
+
+        with pytest.raises(redis.DurabilityError, match="not acknowledged"):
+            pipeline.execute()
+
+        connection.disconnect.assert_called_once_with()
+
+    def test_durable_pipeline_replica_shortfall_is_unconfirmed(self):
+        pipeline, connection = self._durable_pipeline(False)
+        pipeline.set("foo", "bar").enable_aof_durability(num_replicas=2)
+        pipeline.parse_response = mock.MagicMock(side_effect=[True, True, [1, 1]])
+
+        with pytest.raises(redis.DurabilityError, match="not acknowledged"):
+            pipeline.execute()
+
+        connection.disconnect.assert_called_once_with()
+
+    def test_durable_pipeline_failed_write_is_unconfirmed(self):
+        pipeline, connection = self._durable_pipeline(False)
+        error = redis.ResponseError("write failed")
+        pipeline.set("foo", "bar").enable_aof_durability()
+        pipeline.parse_response = mock.MagicMock(side_effect=[True, error])
+
+        with pytest.raises(redis.DurabilityError, match="write failed"):
+            pipeline.execute(raise_on_error=False)
+
+        connection.send_command.assert_not_called()
+
+    def test_durable_pipeline_reconnect_before_waitaof_is_unconfirmed(self):
+        pipeline, connection = self._durable_pipeline(False)
+        pipeline.set("foo", "bar").enable_aof_durability()
+        pipeline.parse_response = mock.MagicMock()
+
+        def reconnect_after_batch(*args, **kwargs):
+            new_socket = object()
+            connection._sock = new_socket
+            return new_socket
+
+        def parse_response(*args, **kwargs):
+            result = True
+            if pipeline.parse_response.call_count == 2:
+                reconnect_after_batch()
+            return result
+
+        pipeline.parse_response.side_effect = parse_response
+        original_socket = connection._sock
+
+        with pytest.raises(redis.DurabilityError, match="connection changed"):
+            pipeline.execute()
+
+        assert connection._sock is not original_socket
+        connection.send_command.assert_not_called()
+
+    def test_durable_pipeline_other_connection_cannot_confirm(self):
+        pipeline, connection = self._durable_pipeline(False)
+        pipeline.enable_aof_durability()
+        pipeline._aof_connection = connection
+        pipeline._aof_socket = pipeline._aof_socket_identity(connection)
+        replacement = mock.MagicMock()
+        replacement.is_connected = True
+
+        with pytest.raises(redis.DurabilityError, match="connection changed"):
+            pipeline._await_aof_durability(replacement)
+
+        connection.send_command.assert_not_called()
+        replacement.send_command.assert_not_called()
+
+    def test_durable_pipeline_does_not_retry_the_batch(self):
+        pipeline, connection = self._durable_pipeline(False)
+        connection.retry = Retry(NoBackoff(), 3)
+        pipeline.set("foo", "bar").enable_aof_durability()
+        connection.send_packed_command.side_effect = redis.ConnectionError("lost")
+
+        with pytest.raises(redis.ConnectionError, match="lost"):
+            pipeline.execute()
+
+        assert connection.send_packed_command.call_count == 1
+
     def test_pipeline_is_true(self, r):
         "Ensure pipeline instances are not false-y"
         with r.pipeline() as pipe:
