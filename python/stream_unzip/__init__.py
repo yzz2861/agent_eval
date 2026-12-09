@@ -336,6 +336,7 @@ def stream_unzip(
                 (dd_struct_32, b''),
             ) if not must_treat_as_zip64 else ())
 
+            best_dd_struct = checks[0][0]
             dd = get_num(checks[0][0].size)
 
             for dd_struct, expected_signature in checks:
@@ -347,10 +348,19 @@ def stream_unzip(
                     uncompressed_size_dd == uncompressed_size_data,
                     next_signature in (local_file_header_signature, central_directory_signature),
                 )
-                best_matches = max(best_matches, matches, key=lambda t: t.count(True))
+                if matches.count(True) > best_matches.count(True):
+                    best_matches = matches
+                    best_dd_struct = dd_struct
 
                 if best_matches == (True, True, True, True, True):
                     break
+
+            # Return the bytes that were read beyond the data descriptor before any
+            # integrity errors are raised, so the start of the next section is not lost
+            # and a following entry can still be parsed. The next signature matching a
+            # local header or the central directory is the evidence that this boundary
+            # is trustworthy.
+            return_bytes_unused(dd[best_dd_struct.size - 4:])
 
             if not best_matches[0]:
                 raise UnexpectedSignatureError()
@@ -366,8 +376,6 @@ def stream_unzip(
 
             if not best_matches[4]:
                 raise UnexpectedSignatureError(next_signature)
-
-            return_bytes_unused(dd[dd_struct.size - 4:])  # 4 is the length of next signature we have already taken
 
         version, flags, compression_raw, mod_time, mod_date, crc_32_expected, compressed_size_raw, uncompressed_size_raw, file_name_len, extra_field_len = \
             local_file_header_struct.unpack(get_num(local_file_header_struct.size))

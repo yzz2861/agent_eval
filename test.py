@@ -818,6 +818,47 @@ class TestStreamUnzip(unittest.TestCase):
                 for chunk in chunks:
                     pass
 
+    def test_data_descriptor_crc_32_error_does_not_stop_subsequent_files(self):
+        class NonSeekable(io.BytesIO):
+            def seekable(self):
+                return False
+
+            def seek(self, *args, **kwargs):
+                raise io.UnsupportedOperation()
+
+        contents = {
+            'first.txt': b'first' * 1000,
+            'second.txt': b'second' * 1000,
+            'third.txt': b'third' * 1000,
+        }
+
+        file = NonSeekable()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for name, content in contents.items():
+                zf.writestr(name, content)
+        zip_bytes = bytearray(file.getvalue())
+
+        descriptors = [
+            i for i in range(len(zip_bytes) - 4)
+            if zip_bytes[i:i + 4] == b'PK\x07\x08'
+        ]
+        self.assertEqual(3, len(descriptors))
+        zip_bytes[descriptors[1] + 4:descriptors[1] + 8] = b'\xde\xad\xbe\xef'
+
+        def yield_input():
+            for i in range(0, len(zip_bytes), 7):
+                yield bytes(zip_bytes[i:i + 7])
+
+        found = []
+        for name, size, chunks in stream_unzip(yield_input(), chunk_size=3):
+            found.append(name)
+            if name == b'second.txt':
+                with self.assertRaises(CRC32IntegrityError):
+                    b''.join(chunks)
+            else:
+                self.assertEqual(contents[name.decode()], b''.join(chunks))
+        self.assertEqual([b'first.txt', b'second.txt', b'third.txt'], found)
+
     def test_async_stream_unzip(self):
         async def async_bytes():
             file = io.BytesIO()
