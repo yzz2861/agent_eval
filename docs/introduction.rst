@@ -146,6 +146,30 @@ but only if they use the default block size of 512 bytes. (This will
 be fixed if I can find more files to study.)
 
 
+Column Projections and Missing Memos
+------------------------------------
+
+Use fields to read only the columns needed by a scan:
+
+.. code-block:: python
+
+    table = DBF('ledger.dbf', fields=['CODE'])
+    codes = [record['CODE'] for record in table]
+
+When fields contains only ordinary fields, dbfread does not search for
+or open the memo sidecar. Thus a 4,500-row CODE scan remains streaming
+and performs zero memo-file opens even if the DBT or FPT file was not
+synchronized.
+
+If a memo column is also selected and the sidecar is missing, the
+default projection keeps the ordinary columns and places a
+MissingMemoFile (a MemoReadError) in the unreadable memo field. Its
+attributes identify the record, field and memo index. Pass
+memo_errors='raise' to propagate the first contextual error instead.
+The original all-fields behavior remains unchanged unless fields is
+supplied.
+
+
 Record Factories
 ----------------
 

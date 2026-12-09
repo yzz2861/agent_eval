@@ -6,6 +6,7 @@ import sys
 import datetime
 import platform
 import collections
+import contextlib
 
 from .ifiles import ifind
 from .struct_parser import StructParser
@@ -13,7 +14,8 @@ from .field_parser import FieldParser
 from .memo import find_memofile, open_memofile, FakeMemoFile
 from .codepages import guess_encoding
 from .dbversions import get_dbversion_string
-from .exceptions import DBFNotFound, MissingMemoFile
+from .exceptions import (DBFNotFound, MissingMemoFile, MemoReadError,
+                         UnknownFieldError)
 
 _py_version = (sys.version_info.major, sys.version_info.minor)
 _py_impl = platform.python_implementation()
@@ -92,7 +94,9 @@ class DBF(object):
                  load=False,
                  raw=False,
                  ignore_missing_memofile=False,
-                 char_decode_errors='strict'):
+                 char_decode_errors='strict',
+                 fields=None,
+                 memo_errors='isolate'):
 
         self.encoding = encoding
         self.ignorecase = ignorecase
@@ -101,6 +105,15 @@ class DBF(object):
         self.raw = raw
         self.ignore_missing_memofile = ignore_missing_memofile
         self.char_decode_errors = char_decode_errors
+        self.requested_fields = self._normalize_field_selection(fields)
+        self.projection = self.requested_fields is not None
+        if memo_errors not in ('isolate', 'raise'):
+            raise ValueError(
+                "memo_errors must be 'isolate' or 'raise', got {!r}"
+                .format(memo_errors))
+        self.memo_error_policy = memo_errors
+        self.selected_fields = []
+        self._memo_missing_error = None
 
         if recfactory is None:
             self.recfactory = lambda items: items
@@ -130,6 +143,7 @@ class DBF(object):
             self._read_header(infile)
             self._read_field_headers(infile)
             self._check_headers()
+            self.selected_fields = self._resolve_selected_fields()
 
             try:
                 self.date = datetime.date(expand_year(self.header.year),
@@ -139,7 +153,21 @@ class DBF(object):
                 # Invalid date or '\x00\x00\x00'.
                 self.date = None
 
-        self.memofilename = self._get_memofilename()
+        self.memofilename = None
+        if self.projection and (self.raw or not self._selected_memo_fields()):
+            # A projection containing only ordinary fields never parses
+            # memo values, so the sidecar must not be located or opened.
+            pass
+        else:
+            try:
+                self.memofilename = self._get_memofilename()
+            except MissingMemoFile as error:
+                if not self.projection or self.ignore_missing_memofile:
+                    raise
+                # Keep the table usable for selected ordinary columns.
+                # The missing memo value is reported when that field is read.
+                self.memofilename = None
+                self._memo_missing_error = error
 
         if load:
             self.load()
@@ -164,6 +192,86 @@ class DBF(object):
                     self.filename))
         else:
             return path
+
+    @staticmethod
+    def _normalize_field_selection(fields):
+        if fields is None:
+            return None
+        if isinstance(fields, (str, bytes)):
+            fields = [fields]
+        try:
+            selected_fields = list(fields)
+        except TypeError:
+            raise TypeError(
+                'fields must be a field name or an iterable of field names')
+        normalized = []
+        for field_name in selected_fields:
+            if isinstance(field_name, bytes):
+                field_name = field_name.decode('ascii')
+            if not isinstance(field_name, str):
+                raise TypeError(
+                    'field names must be strings, got {!r}'
+                    .format(type(field_name)))
+            normalized.append(field_name)
+        return normalized
+
+    def _field_selection_key(self, field_name):
+        if self.ignorecase or self.lowernames:
+            return field_name.lower()
+        return field_name
+
+    def _resolve_selected_fields(self):
+        if self.requested_fields is None:
+            return list(self.fields)
+        resolved = []
+        for requested_name in self.requested_fields:
+            key = self._field_selection_key(requested_name)
+            matches = [
+                field for field in self.fields
+                if self._field_selection_key(field.name) == key
+            ]
+            if not matches:
+                raise UnknownFieldError(
+                    'Unknown DBF field {!r}; available fields: {}'
+                    .format(requested_name, ', '.join(self.field_names)))
+            if len(matches) > 1:
+                raise UnknownFieldError(
+                    'Field name {!r} matches multiple DBF fields: {}'
+                    .format(requested_name,
+                            ', '.join(field.name for field in matches)))
+            resolved.append(matches[0])
+        return resolved
+
+    def _field_uses_memofile(self, field):
+        if field.type in ('M', 'G', 'P'):
+            return True
+        if field.type == 'B':
+            return self.header.dbversion not in (0x30, 0x31, 0x32)
+        return False
+
+    def _selected_memo_fields(self):
+        return [field for field in self.selected_fields
+                if self._field_uses_memofile(field)]
+
+    def select(self, fields=None, **overrides):
+        # Return a streaming table restricted to the requested columns.
+        if fields is None:
+            fields = [field.name for field in self.selected_fields]
+        elif isinstance(fields, (str, bytes)):
+            fields = [fields]
+        options = {
+            'encoding': self.encoding,
+            'ignorecase': self.ignorecase,
+            'lowernames': self.lowernames,
+            'parserclass': self.parserclass,
+            'recfactory': self.recfactory,
+            'raw': self.raw,
+            'ignore_missing_memofile': self.ignore_missing_memofile,
+            'char_decode_errors': self.char_decode_errors,
+            'memo_errors': self.memo_error_policy,
+        }
+        options.update(overrides)
+        return DBF(self.filename, fields=list(fields), **options)
 
     @property
     def loaded(self):
@@ -297,39 +405,132 @@ class DBF(object):
 
         return count
 
-    def _iter_records(self, record_type=b' '):
-        with open(self.filename, 'rb') as infile, \
-             self._open_memofile() as memofile:
+    def _memo_read_error(self, field, data, field_parser, record_index,
+                         cause, reason=None, error_class=MemoReadError):
+        memo_index = None
+        if field_parser is not None:
+            try:
+                memo_index = field_parser._parse_memo_index(data)
+            except Exception:
+                memo_index = None
 
+        if record_index is None:
+            location = 'an unknown record'
+            record_number = None
+        else:
+            record_number = record_index + 1
+            location = 'record {} (zero-based {})'.format(
+                record_number, record_index)
+
+        message = (
+            'unable to read memo field {!r} at {}; memo index {!r}: {}'
+            .format(field.name, location, memo_index, cause))
+        error = error_class(
+            message,
+            record_index=record_index,
+            record_number=record_number,
+            field_name=field.name,
+            memo_index=memo_index,
+            memo_filename=self.memofilename,
+            reason=reason or type(cause).__name__,
+        )
+        if isinstance(cause, BaseException):
+            error.__cause__ = cause
+        return error
+
+    def _memo_error_value(self, error):
+        if self.memo_error_policy == 'raise':
+            raise error
+        return error
+
+    def _parse_projected_field(self, field, data, field_parser,
+                               record_index):
+        if self.raw or not self._field_uses_memofile(field):
+            if self.raw:
+                return data
+            return field_parser.parse(field, data)
+
+        if self._memo_missing_error is not None:
+            error = self._memo_read_error(
+                field, data, field_parser, record_index,
+                self._memo_missing_error, reason='missing_memo_file',
+                error_class=MissingMemoFile)
+            return self._memo_error_value(error)
+
+        try:
+            return field_parser.parse(field, data)
+        except Exception as exc:
+            error = self._memo_read_error(
+                field, data, field_parser, record_index, exc)
+            return self._memo_error_value(error)
+
+    def _iter_records(self, record_type=b' '):
+        with open(self.filename, 'rb') as infile:
             # Skip to first record.
             infile.seek(self.header.headerlen, 0)
 
-            if self.raw:
-                def parse(_, data):
-                    return data
-            else:
-                field_parser = self.parserclass(self, memofile)
-                parse = field_parser.parse
+            with contextlib.ExitStack() as memo_stack:
+                if self.raw:
+                    field_parser = None
 
-            # Shortcuts for speed.
-            skip_record = self._skip_record
-            read = infile.read
-
-            while True:
-                sep = read(1)
-
-                if sep == record_type:
-                    items = [
-                        (field.name, parse(field, read(field.length)))
-                        for field in self.fields
-                    ]
-                    yield self.recfactory(items)
-
-                elif sep in (b'\x1a', b''):
-                    # End of records.
-                    break
+                    def parse(_, data):
+                        return data
+                elif self.projection and not self._selected_memo_fields():
+                    memofile = None
+                    field_parser = self.parserclass(self, memofile)
+                    parse = field_parser.parse
                 else:
-                    skip_record(infile)
+                    memofile = memo_stack.enter_context(
+                        self._open_memofile())
+                    field_parser = self.parserclass(self, memofile)
+                    parse = field_parser.parse
+
+                # Shortcuts for speed.
+                skip_record = self._skip_record
+                read = infile.read
+                selected_ids = (
+                    {id(field) for field in self.selected_fields}
+                    if self.projection else None)
+                physical_record_index = 0
+
+                while True:
+                    sep = read(1)
+                    if sep in (b' ', b'*'):
+                        record_index = physical_record_index
+                        physical_record_index += 1
+                    else:
+                        record_index = None
+
+                    if sep == record_type:
+                        if self.projection:
+                            values = {}
+                            for field in self.fields:
+                                if id(field) not in selected_ids:
+                                    infile.seek(field.length, os.SEEK_CUR)
+                                    continue
+
+                                data = read(field.length)
+                                parsed_value = self._parse_projected_field(
+                                    field, data, field_parser, record_index)
+                                values[id(field)] = parsed_value
+
+                            items = [
+                                (field.name, values[id(field)])
+                                for field in self.selected_fields
+                            ]
+                            yield self.recfactory(items)
+                        else:
+                            items = [
+                                (field.name, parse(field, read(field.length)))
+                                for field in self.fields
+                            ]
+                            yield self.recfactory(items)
+
+                    elif sep in (b'\x1a', b''):
+                        # End of records.
+                        break
+                    else:
+                        skip_record(infile)
 
     def __iter__(self):
         if self.loaded:

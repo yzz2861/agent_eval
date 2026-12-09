@@ -19,9 +19,12 @@ __license__ = 'MIT'
 
 from .dbf import DBF
 from .deprecated_dbf import open, read
-from .exceptions import DBFNotFound, MissingMemoFile
+from .exceptions import (DBFNotFound, MissingMemoFile, MemoReadError,
+                         UnknownFieldError)
 from .field_parser import FieldParser, InvalidValue
 from .version import version_info, version as __version__
 
 # Prevent star import.
-__all__ = []
+__all__ = ['DBF', 'DBFNotFound', 'MissingMemoFile', 'MemoReadError',
+           'UnknownFieldError', 'FieldParser', 'InvalidValue',
+           'version_info', '__version__']

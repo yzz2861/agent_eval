@@ -22,6 +22,12 @@ Release History
 * tests were broken by incorrect use of fixtures (fix by Stanislav
   Levin, pull request #33.)
 
+* Added the fields projection option and record-level memo read
+  diagnostics. Ordinary-field projections no longer locate or open a
+  missing memo sidecar; selecting a memo field can isolate a
+  MemoReadError/MissingMemoFile value with record and field context
+  while other selected values continue to be returned.
+
 
 2.0.7 - 2016-11-24
 ^^^^^^^^^^^^^^^^^^

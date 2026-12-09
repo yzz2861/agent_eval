@@ -74,6 +74,35 @@ raw=False
   Returns all data values as byte strings. This can be used for
   debugging or for doing your own decoding.
 
+fields=None
+  Optional field name or iterable of field names to include in each
+  record. When None (the default), all fields are returned. Field
+  names are resolved using the same case rules as the table name and
+  lowernames option.
+
+  A projection containing only ordinary fields does not locate or open
+  the memo sidecar, even when unselected memo fields exist in the DBF
+  header. This makes streaming an ID column safe when only the DBF body
+  was synchronized.
+
+  The select() method returns a new streaming DBF table with a different
+  projection while preserving the other parsing options.
+
+memo_errors='isolate'
+  Controls failures for memo-backed fields (M, G, P and memo-form B
+  fields) in an explicit fields projection.
+
+  With the default 'isolate' policy, an unreadable memo value is
+  returned in that field as a MemoReadError (or MissingMemoFile when the
+  sidecar is absent). The exception carries record_index,
+  record_number, field_name and memo_index attributes. Other selected
+  fields in the same record and later records are still delivered.
+
+  With memo_errors='raise', the first memo failure is raised with the
+  same record and field context. The legacy default of reading every
+  field still raises MissingMemoFile while opening the table when the
+  memo sidecar is missing and ignore_missing_memofile is false.
+
 
 Methods
 -------
