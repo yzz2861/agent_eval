@@ -37,6 +37,7 @@ CONCEPT:
 """
 
 import glob
+import heapq
 import os
 import sys
 import threading
@@ -50,6 +51,47 @@ from secondary_index import SecondaryIndex  # type: ignore
 from sstable import SSTableReader, SSTableWriter  # type: ignore
 from storage_engine import StorageEngine  # type: ignore
 from wal import WriteAheadLog  # type: ignore
+
+_SCAN_MAX_KEY = chr(0x10FFFF)
+
+
+class _ScanSource:
+    """One sorted source in a bounded k-way scan merge."""
+
+    __slots__ = ("rank", "iterator", "key", "value")
+
+    def __init__(self, rank: int, iterator: Iterator[tuple[str, str]]):
+        self.rank = rank
+        self.iterator = iterator
+        self.key: str | None = None
+        self.value: str | None = None
+
+    def prime(self, heap: list[tuple[str, int, "_ScanSource"]]) -> bool:
+        try:
+            key, value = next(self.iterator)
+        except StopIteration:
+            return False
+        self.key = key
+        self.value = value
+        heapq.heappush(heap, (key, self.rank, self))
+        return True
+
+    def advance(self, heap: list[tuple[str, int, "_ScanSource"]]) -> bool:
+        try:
+            key, value = next(self.iterator)
+        except StopIteration:
+            self.key = None
+            self.value = None
+            return False
+        self.key = key
+        self.value = value
+        heapq.heappush(heap, (key, self.rank, self))
+        return True
+
+    def close(self) -> None:
+        close_iterator = getattr(self.iterator, "close", None)
+        if callable(close_iterator):
+            close_iterator()
 
 
 class LSMEngine(StorageEngine):
@@ -209,41 +251,48 @@ class LSMEngine(StorageEngine):
         Uses a merge-heap to merge sorted iterators from all sources.
         Returns only live (non-deleted) keys.
         """
-        with self._lock:
-            # MemTable items (sorted)
-            mem_items = [
-                (k, v, 0)  # (key, value, source_priority)
-                for k, v in self._memtable.scan(start_key, end_key)
-            ]
+        sources: list[_ScanSource] = []
+        scan_registered = False
+        try:
+            with self._lock:
+                snapshot_revision = self._memtable.begin_scan_snapshot()
+                scan_registered = True
+                mem_iterator = self._memtable.scan_snapshot(
+                    start_key, end_key, snapshot_revision
+                )
+                iterators: list[Iterator[tuple[str, str]]] = [mem_iterator]
 
-            # Level-0 SSTables (newer = higher priority = lower number)
-            sst_iters = []
-            priority = 1
-            for sst in reversed(self._levels[0]):
-                for k, v in sst.scan(start_key, end_key):
-                    sst_iters.append((k, v, priority))
-                priority += 1
+                for sst in reversed(self._levels[0]):
+                    iterators.append(sst.scan(start_key, end_key))
+                for sst in reversed(self._levels[1]):
+                    iterators.append(sst.scan(start_key, end_key))
 
-            # Level-1 SSTables
-            for sst in reversed(self._levels[1]):
-                for k, v in sst.scan(start_key, end_key):
-                    sst_iters.append((k, v, priority))
-                priority += 1
+                heap: list[tuple[str, int, _ScanSource]] = []
+                for rank, iterator in enumerate(iterators):
+                    source = _ScanSource(rank, iterator)
+                    sources.append(source)
+                    source.prime(heap)
 
-            # Merge all sources: for each key, keep the value from the
-            # source with the lowest priority number (most recent)
-            all_items = mem_items + sst_iters
-            # Group by key, keep lowest priority (most recent)
-            seen: dict[str, tuple[str, int]] = {}
-            for k, v, p in all_items:
-                if k not in seen or p < seen[k][1]:
-                    seen[k] = (v, p)
+            while heap:
+                key, _rank, winner = heapq.heappop(heap)
+                winner_value = winner.value
+                winner.advance(heap)
 
-            # Yield live keys in sorted order
-            for k in sorted(seen.keys()):
-                v, _ = seen[k]
-                if v != TOMBSTONE:
-                    yield k, v
+                while heap and heap[0][0] == key:
+                    _same_key, _same_rank, other = heapq.heappop(heap)
+                    other_value = other.value
+                    if other.rank < winner.rank and other_value is not None:
+                        winner = other
+                        winner_value = other_value
+                    other.advance(heap)
+
+                if winner_value is not None and winner_value != TOMBSTONE:
+                    yield key, winner_value
+        finally:
+            for source in sources:
+                source.close()
+            if scan_registered:
+                self._memtable.end_scan_snapshot()
 
     # ------------------------------------------------------------------ #
     #  Flush: MemTable → SSTable                                          #

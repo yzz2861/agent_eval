@@ -55,6 +55,10 @@ class MemTable:
         self._size_limit = size_limit_bytes
         self._lock = threading.RLock()
         self._write_count = 0
+        self._scan_refs = 0
+        self._revision = 0
+        self._key_revisions: dict[str, int] = {}
+        self._old_versions: dict[str, list[tuple[int, str]]] = {}
 
     # ------------------------------------------------------------------ #
     #  Write operations                                                    #
@@ -62,14 +66,7 @@ class MemTable:
 
     def set(self, key: str, value: str) -> None:
         """Insert or update a key-value pair."""
-        with self._lock:
-            # Subtract old size if key exists
-            if key in self._data:
-                self._size_bytes -= len(key) + len(self._data[key])
-
-            self._data[key] = value
-            self._size_bytes += len(key) + len(value)
-            self._write_count += 1
+        self._store(key, value)
 
     def delete(self, key: str) -> None:
         """
@@ -77,12 +74,23 @@ class MemTable:
         We do NOT remove the key from the dict — the tombstone must
         propagate to SSTables during compaction to shadow older values.
         """
-        with self._lock:
-            if key in self._data:
-                self._size_bytes -= len(key) + len(self._data[key])
+        self._store(key, TOMBSTONE)
 
-            self._data[key] = TOMBSTONE
-            self._size_bytes += len(key) + len(TOMBSTONE)
+    def _store(self, key: str, value: str) -> None:
+        with self._lock:
+            old_value = self._data.get(key)
+            old_revision = self._key_revisions.get(key, 0)
+            if old_value is not None:
+                self._size_bytes -= len(key) + len(old_value)
+                if self._scan_refs:
+                    self._old_versions.setdefault(key, []).insert(
+                        0, (old_revision, old_value)
+                    )
+
+            self._revision += 1
+            self._key_revisions[key] = self._revision
+            self._data[key] = value
+            self._size_bytes += len(key) + len(value)
             self._write_count += 1
 
     # ------------------------------------------------------------------ #
@@ -114,6 +122,42 @@ class MemTable:
                 if key > end_key:
                     break
                 yield key, self._data[key]
+
+    def begin_scan_snapshot(self) -> int:
+        """Register a long-lived scan and return the current revision."""
+        with self._lock:
+            self._scan_refs += 1
+            return self._revision
+
+    def end_scan_snapshot(self) -> None:
+        """Release a scan and clear version history after the last scan."""
+        with self._lock:
+            if self._scan_refs > 0:
+                self._scan_refs -= 1
+            if self._scan_refs == 0:
+                self._old_versions.clear()
+
+    def scan_snapshot(
+        self, start_key: str, end_key: str, snapshot_revision: int
+    ) -> Iterator[tuple[str, str]]:
+        """Yield the record visible at the scan revision for each key."""
+        with self._lock:
+            keys = sorted(key for key in self._data if start_key <= key <= end_key)
+
+        for key in keys:
+            with self._lock:
+                current = self._data.get(key)
+                current_revision = self._key_revisions.get(key, 0)
+                if current is not None and current_revision <= snapshot_revision:
+                    selected = current
+                else:
+                    selected = None
+                    for revision, old_value in self._old_versions.get(key, ()):
+                        if revision <= snapshot_revision:
+                            selected = old_value
+                            break
+            if selected is not None:
+                yield key, selected
 
     def items_sorted(self) -> list[tuple[str, str]]:
         """

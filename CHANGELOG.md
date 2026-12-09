@@ -9,6 +9,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `litedb-python/lsm_engine.py`: range scans now stream a consistent start-of-scan view through a bounded k-way merge instead of materializing every row while holding the engine lock; a paused or early-closed cursor no longer blocks concurrent writes, and scan snapshot history is released on cursor close.
+
 ---
 
 ## [1.0.0] — 2026-05-02
