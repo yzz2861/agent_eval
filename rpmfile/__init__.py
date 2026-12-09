@@ -45,9 +45,18 @@ class RPMInfo(object):
     _new_coder = struct.Struct(b"8s8s8s8s8s8s8s8s8s8s8s8s8s")
 
     def __init__(
-        self, name, file_start, file_size, initial_offset, isdir, issymlink, mode
+        self,
+        name,
+        file_start,
+        file_size,
+        initial_offset,
+        isdir,
+        issymlink,
+        mode,
+        raw_name=None,
     ):
         self.name = name
+        self.raw_name = raw_name
         self.file_start = file_start
         self.size = file_size
         self.initial_offset = initial_offset
@@ -85,7 +94,11 @@ class RPMInfo(object):
         d = coder.unpack_from(fileobj.read(coder.size))
 
         namesize = int(d[11], 16)
-        name = fileobj.read(namesize)[:-1].decode("utf-8")
+        raw_name = fileobj.read(namesize)[:-1]
+        # Old RPM writers may store names that are not valid UTF-8. Decode
+        # with surrogateescape so the original bytes stay recoverable from
+        # the name (and via raw_name) instead of failing the listing.
+        name = raw_name.decode("utf-8", "surrogateescape")
         fileobj.seek(pad(fileobj), 1)
         file_start = fileobj.tell()
         file_size = int(d[6], 16)
@@ -103,6 +116,7 @@ class RPMInfo(object):
             isdir,
             issymlink,
             mode & 0o777,
+            raw_name=raw_name,
         )
 
 
@@ -152,8 +166,11 @@ class RPMFile(object):
         list has the same order as the members in the archive.
         """
         if self._members is None:
-            self._members = _members = []
+            members = []
             g = self.data_file
+            # Rewind so a retry after a failed scan re-reads the archive
+            # from the start and fails (or succeeds) identically.
+            g.seek(0)
             magic = g.read(2)
             while magic:
                 if magic == b"07":
@@ -164,10 +181,12 @@ class RPMFile(object):
                         break
 
                     if not member.isdir:
-                        _members.append(member)
+                        members.append(member)
 
                 magic = g.read(2)
-            return _members
+            # Only cache the listing once the whole archive was scanned;
+            # a partially read directory must not masquerade as complete.
+            self._members = members
         return self._members
 
     def getmember(self, name):
@@ -177,6 +196,9 @@ class RPMFile(object):
         than once in the archive, its last occurrence is assumed to be the
         most up-to-date version.
         """
+        if isinstance(name, bytes):
+            # Allow lookup by the raw name bytes (see RPMInfo.raw_name).
+            name = name.decode("utf-8", "surrogateescape")
         members = self.getmembers()
         for m in members[::-1]:
             if m.name == name:
