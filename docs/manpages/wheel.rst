@@ -29,6 +29,9 @@ Commands
   ``info``
     Show information about a wheel file
 
+  ``record-check``
+    Inspect RECORD diagnostics without extracting the wheel
+
   ``tags``
     Change the tags on a wheel file
 

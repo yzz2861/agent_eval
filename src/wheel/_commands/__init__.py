@@ -58,6 +58,16 @@ def info_f(args: argparse.Namespace) -> None:
         raise WheelError(str(e)) from e
 
 
+def record_check_f(args: argparse.Namespace) -> int:
+    from .record_check import record_check
+
+    return record_check(
+        args.wheelfile,
+        output_format=args.format,
+        verify_members=args.verify,
+    )
+
+
 def version_f(args: argparse.Namespace) -> None:
     from .. import __version__
 
@@ -150,6 +160,28 @@ def parser() -> argparse.ArgumentParser:
     )
     info_parser.set_defaults(func=info_f)
 
+    record_parser = s.add_parser(
+        "record-check",
+        aliases=("inspect-record", "record-inspect"),
+        help="Inspect RECORD diagnostics without extracting the wheel",
+    )
+    record_parser.add_argument("wheelfile", help="Wheel file to inspect")
+    record_parser.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format (default: text)",
+    )
+    record_parser.add_argument(
+        "--verify",
+        action="append",
+        default=[],
+        metavar="MEMBER_OR_ROW_INDEX",
+        help="Verify one RECORD member by path or zero-based row index; "
+        "may be repeated",
+    )
+    record_parser.set_defaults(func=record_check_f)
+
     version_parser = s.add_parser("version", help="Print version and exit")
     version_parser.set_defaults(func=version_f)
 
@@ -166,8 +198,8 @@ def main() -> int:
         p.print_help()
     else:
         try:
-            args.func(args)
-            return 0
+            result = args.func(args)
+            return result if isinstance(result, int) else 0
         except WheelError as e:
             print(e, file=sys.stderr)
 

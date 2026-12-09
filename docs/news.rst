@@ -4,6 +4,10 @@ Release Notes
 **UNRELEASED**
 
 - Dropped support for Python 3.9 and 3.10
+- Added ``wheel record-check`` (with ``inspect-record`` and
+  ``record-inspect`` aliases) for read-only ``RECORD`` diagnostics and
+  selective member verification; incomplete ``RECORD`` rows now raise a clear
+  ``WheelError`` with the row location instead of a CSV unpacking error
 - Fixed ``wheel unpack`` taking the mode of the unpack directory itself from the
   archive when a wheel contains a member whose name is made up entirely of empty,
   ``.`` or ``..`` path components (such as ``../``), which let a malicious wheel

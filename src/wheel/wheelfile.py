@@ -1,6 +1,15 @@
 from __future__ import annotations
 
-__all__ = ["WHEEL_INFO_RE", "WheelError", "WheelFile"]
+__all__ = [
+    "WHEEL_INFO_RE",
+    "RecordInspection",
+    "RecordRowDiagnostic",
+    "RowVerification",
+    "WheelError",
+    "WheelFile",
+    "inspect_record",
+    "verify_record_row",
+]
 
 import base64
 import csv
@@ -10,9 +19,22 @@ import os.path
 import re
 import stat
 import time
-from io import StringIO, TextIOWrapper
+from io import StringIO
 from typing import IO, TYPE_CHECKING, Literal
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+from ._errors import WheelError
+from .record_inspect import (
+    RecordFormatError,
+    RecordInspection,
+    RecordRowDiagnostic,
+    RowVerification,
+    dist_info_path_from_record,
+    find_record_path,
+    inspect_record,
+    record_maps_from_bytes,
+    verify_record_row,
+)
 
 if TYPE_CHECKING:
     from _typeshed import SizedBuffer, StrPath
@@ -28,10 +50,6 @@ WHEEL_INFO_RE = re.compile(
 MINIMUM_TIMESTAMP = 315532800  # 1980-01-01 00:00:00 UTC
 
 log = logging.getLogger("wheel")
-
-
-class WheelError(Exception):
-    pass
 
 
 def urlsafe_b64encode(data: bytes) -> bytes:
@@ -85,13 +103,8 @@ class WheelFile(ZipFile):
             # The .dist-info directory inside the wheel may use normalized
             # (lowercase) naming even when the filename does not. Resolve the
             # actual path case-insensitively.
-            if self.record_path not in self.namelist():
-                lowered = self.dist_info_path.lower() + "/record"
-                for name in self.namelist():
-                    if name.lower() == lowered:
-                        self.dist_info_path = name.rsplit("/RECORD", 1)[0]
-                        self.record_path = name
-                        break
+            self.record_path = find_record_path(self, self.dist_info_path)
+            self.dist_info_path = dist_info_path_from_record(self.record_path)
 
             # Ignore RECORD and any embedded wheel signatures
             self._file_hashes[self.record_path] = None, None
@@ -100,36 +113,20 @@ class WheelFile(ZipFile):
 
             # Fill in the expected hashes by reading them from RECORD
             try:
-                record = self.open(self.record_path)
+                record_data = self.read(self.record_path)
             except KeyError:
                 raise WheelError(f"Missing {self.record_path} file") from None
 
-            with record:
-                for line in csv.reader(
-                    TextIOWrapper(record, newline="", encoding="utf-8")
-                ):
-                    path, hash_sum, _size = line
-                    if not hash_sum:
-                        continue
+            try:
+                record_hashes, record_sizes = record_maps_from_bytes(
+                    record_data, self.record_path
+                )
+            except RecordFormatError:
+                self.close()
+                raise
 
-                    algorithm, hash_sum = hash_sum.split("=")
-                    try:
-                        hashlib.new(algorithm)
-                    except ValueError:
-                        raise WheelError(
-                            f"Unsupported hash algorithm: {algorithm}"
-                        ) from None
-
-                    if algorithm.lower() in {"md5", "sha1"}:
-                        raise WheelError(
-                            f"Weak hash algorithm ({algorithm}) is not permitted by "
-                            f"PEP 427"
-                        )
-
-                    self._file_hashes[path] = (
-                        algorithm,
-                        urlsafe_b64decode(hash_sum.encode("ascii")),
-                    )
+            self._file_hashes.update(record_hashes)
+            self._file_sizes.update(record_sizes)
 
     def open(
         self,
