@@ -169,7 +169,9 @@ class ControlProtocol:
         await writer.drain()
 
 
-def make_request(request_id: int, command: str, args: list = None) -> dict:
+def make_request(request_id: int, command: str, args: list = None,
+                 op_id=None, operation_id=None, authorization=None,
+                 **extra) -> dict:
     """
     Create a request message.
 
@@ -181,11 +183,23 @@ def make_request(request_id: int, command: str, args: list = None) -> dict:
     Returns:
         Request dictionary
     """
-    return {
+    message = {
         "id": request_id,
         "command": command,
         "args": args or [],
     }
+    # Only add identity fields when they are used, so the wire format stays
+    # compatible for callers that do not need idempotent operations.
+    if operation_id is not None:
+        message["operation_id"] = operation_id
+    if op_id is not None:
+        message["op_id"] = op_id
+    if authorization is not None:
+        message["authorization"] = authorization
+    for key, value in extra.items():
+        if value is not None:
+            message[key] = value
+    return message
 
 
 def make_response(request_id: int, data: dict = None) -> dict:
@@ -206,7 +220,8 @@ def make_response(request_id: int, data: dict = None) -> dict:
     }
 
 
-def make_error_response(request_id: int, error: str) -> dict:
+def make_error_response(request_id: int, error: str,
+                        operation_id=None, **extra) -> dict:
     """
     Create an error response message.
 
@@ -217,8 +232,14 @@ def make_error_response(request_id: int, error: str) -> dict:
     Returns:
         Error response dictionary
     """
-    return {
+    response = {
         "id": request_id,
         "status": "error",
         "error": error,
     }
+    if operation_id is not None:
+        response["operation_id"] = operation_id
+    for key, value in extra.items():
+        if value is not None:
+            response[key] = value
+    return response

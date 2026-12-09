@@ -28,6 +28,102 @@ from gunicorn.ctl.protocol import (
 )
 
 
+_OP_KEYS = (
+    "operation_id", "op_id", "op", "operation", "operationId",
+    "idempotency_key", "idempotencyKey", "idempotency-key", "mutation_id",
+    "request_id", "operation-key", "key",
+)
+
+_AUTH_KEYS = (
+    "authorization", "auth", "token", "principal", "actor",
+    "session", "session_id", "client_id", "grant", "permission",
+    "credential", "capability", "ticket",
+)
+
+
+def _message_value(message, keys):
+    """Read one optional identity field, accepting a nested object too."""
+    for key in keys:
+        value = message.get(key)
+        if isinstance(value, dict):
+            for nested in ("id", "operation_id", "op_id", "name"):
+                nested_value = value.get(nested)
+                if nested_value is not None and nested_value != "":
+                    return str(nested_value)
+            continue
+        if value is not None and value != "":
+            return str(value)
+    if keys == _AUTH_KEYS:
+        nested = message.get("operation")
+        if isinstance(nested, dict):
+            for key in keys:
+                value = nested.get(key)
+                if value is not None and value != "":
+                    return str(value)
+    # A caller that already uses a string request id (for example a UUID) can
+    # use that as its operation identity without adding a second field.  The
+    # ordinary integer request id is correlation only and is never reused as
+    # a cross-session operation key.
+    legacy_id = message.get("id")
+    if keys == _OP_KEYS and isinstance(legacy_id, str) and legacy_id:
+        return legacy_id
+    return None
+
+
+_ADD_OP_NAMES = {
+    "op-id", "operation-id", "operation", "op", "idempotency-key",
+    "mutation-id", "request-id", "id", "o",
+}
+
+_ADD_AUTH_NAMES = {
+    "authorization", "auth", "token", "principal", "actor", "grant",
+    "permission", "credential", "capability", "ticket",
+    "session", "session-id", "client-id",
+}
+
+
+def _parse_add_args(args):
+    """Parse ``worker add [N]`` plus optional operation identity flags."""
+    count = None
+    op_id = None
+    authorization = None
+    index = 0
+    while index < len(args):
+        token = str(args[index])
+        name, sep, inline_value = token.partition("=")
+        normalized_name = name.lstrip("-").replace("_", "-").lower()
+
+        if normalized_name in _ADD_OP_NAMES or normalized_name in _ADD_AUTH_NAMES:
+            value = inline_value if sep else None
+            if value is None:
+                index += 1
+                if index >= len(args):
+                    raise ValueError(f"Missing value for {name}")
+                value = str(args[index])
+            if normalized_name in _ADD_OP_NAMES:
+                op_id = value
+            else:
+                authorization = value
+            index += 1
+            continue
+
+        try:
+            numeric = int(token)
+        except ValueError:
+            if op_id is None:
+                op_id = token
+            else:
+                raise ValueError(f"Unexpected worker add argument: {token}")
+        else:
+            if count is None:
+                count = numeric
+            else:
+                raise ValueError(f"Unexpected worker add argument: {token}")
+        index += 1
+
+    return 1 if count is None else count, op_id, authorization
+
+
 # Module-level tracking of active control server instances for fork handling.
 # This is necessary because os.register_at_fork() callbacks are process-level.
 _active_servers = set()
@@ -298,6 +394,8 @@ class ControlSocketServer:
         request_id = message.get("id", 0)
         command = message.get("command", "").strip()
         args = message.get("args", [])
+        operation_id = _message_value(message, _OP_KEYS)
+        authorization = _message_value(message, _AUTH_KEYS)
 
         if not command:
             return make_error_response(request_id, "Empty command")
@@ -312,17 +410,24 @@ class ControlSocketServer:
                 return make_error_response(request_id, "Empty command")
 
             # Route to handler
-            result = self._execute_command(parts)
+            result = self._execute_command(
+                parts, operation_id=operation_id,
+                authorization=authorization)
             return make_response(request_id, result)
 
         except ValueError as e:
-            return make_error_response(request_id, f"Invalid argument: {e}")
+            return make_error_response(
+                request_id, f"Invalid argument: {e}",
+                operation_id=operation_id)
         except Exception as e:
             if self.arbiter.log:
                 self.arbiter.log.exception("Command error")
-            return make_error_response(request_id, f"Command failed: {e}")
+            return make_error_response(
+                request_id, f"Command failed: {e}",
+                operation_id=operation_id)
 
-    def _execute_command(self, parts: list) -> dict:  # pylint: disable=too-many-return-statements
+    def _execute_command(self, parts: list, operation_id=None,
+                         authorization=None) -> dict:  # pylint: disable=too-many-return-statements
         """
         Execute a parsed command.
 
@@ -340,9 +445,11 @@ class ControlSocketServer:
 
         # Map commands to handlers
         if cmd == "show":
-            return self._handle_show(rest)
+            return self._handle_show(rest, operation_id)
         elif cmd == "worker":
-            return self._handle_worker(rest)
+            return self._handle_worker(rest, operation_id, authorization)
+        elif cmd in ("operation", "operations", "op", "status"):
+            return self._handle_operation(cmd, rest, operation_id)
         elif cmd == "dirty":
             return self._handle_dirty(rest)
         elif cmd == "reload":
@@ -357,7 +464,7 @@ class ControlSocketServer:
         else:
             raise ValueError(f"Unknown command: {cmd}")
 
-    def _handle_show(self, args: list) -> dict:
+    def _handle_show(self, args: list, operation_id=None) -> dict:
         """Handle 'show' commands."""
         if not args:
             raise ValueError("Missing show target (all|workers|dirty|config|stats|listeners)")
@@ -376,10 +483,16 @@ class ControlSocketServer:
             return self.handlers.show_stats()
         elif target == "listeners":
             return self.handlers.show_listeners()
+        elif target in ("operation", "operations", "op", "ops", "status"):
+            if target in ("operations", "ops"):
+                return self.handlers.show_operations()
+            target_id = args[1] if len(args) > 1 else operation_id
+            return self.handlers.show_operation(target_id)
         else:
             raise ValueError(f"Unknown show target: {target}")
 
-    def _handle_worker(self, args: list) -> dict:
+    def _handle_worker(self, args: list, operation_id=None,
+                       authorization=None) -> dict:
         """Handle 'worker' commands."""
         if not args:
             raise ValueError("Missing worker action (add|remove|kill)")
@@ -388,8 +501,11 @@ class ControlSocketServer:
         action_args = args[1:]
 
         if action == "add":
-            count = int(action_args[0]) if action_args else 1
-            return self.handlers.worker_add(count)
+            count, target_id, target_auth = _parse_add_args(action_args)
+            return self.handlers.worker_add(
+                count,
+                operation_id=target_id or operation_id,
+                authorization=target_auth or authorization)
         elif action == "remove":
             count = int(action_args[0]) if action_args else 1
             return self.handlers.worker_remove(count)
@@ -398,8 +514,33 @@ class ControlSocketServer:
                 raise ValueError("Missing PID for worker kill")
             pid = int(action_args[0])
             return self.handlers.worker_kill(pid)
+        elif action in ("status", "operation", "operations", "show"):
+            target_id = action_args[0] if action_args else operation_id
+            if action == "operations":
+                return self.handlers.show_operations()
+            return self.handlers.show_operation(target_id)
         else:
             raise ValueError(f"Unknown worker action: {action}")
+
+    def _handle_operation(self, cmd: str, args: list,
+                          operation_id=None) -> dict:
+        """Handle operation status queries."""
+        if cmd == "operations":
+            return self.handlers.show_operations()
+        if cmd == "status" and not args:
+            if operation_id is not None:
+                return self.handlers.show_operation(operation_id)
+            return self.handlers.show_operations()
+        if not args:
+            if operation_id is not None:
+                return self.handlers.show_operation(operation_id)
+            return self.handlers.show_operations()
+        if args[0].lower() in ("list", "ls"):
+            return self.handlers.show_operations()
+        if args[0].lower() in ("show", "status", "get", "query", "result"):
+            target_id = args[1] if len(args) > 1 else operation_id
+            return self.handlers.show_operation(target_id)
+        return self.handlers.show_operation(args[0])
 
     def _handle_dirty(self, args: list) -> dict:
         """Handle 'dirty' commands."""

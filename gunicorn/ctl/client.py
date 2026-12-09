@@ -10,12 +10,15 @@ Client library for connecting to gunicorn control socket.
 
 import shlex
 import socket
+import uuid
 
 from gunicorn.ctl.protocol import (
     ControlProtocol,
     make_request,
 )
 
+
+_IDENTITY_COMMANDS = ("worker add",)
 
 class ControlClientError(Exception):
     """Control client error."""
@@ -71,7 +74,9 @@ class ControlClient:
                 pass
             self._sock = None
 
-    def send_command(self, command: str, args: list = None) -> dict:
+    def send_command(self, command: str, args: list = None,
+                     operation_id=None, op_id=None, authorization=None,
+                     **extra) -> dict:
         """
         Send command and wait for response.
 
@@ -85,23 +90,58 @@ class ControlClient:
         Raises:
             ControlClientError: If communication fails
         """
-        if not self._sock:
-            self.connect()
-
         self._request_id += 1
-        request = make_request(self._request_id, command, args)
+        identity = operation_id if operation_id is not None else op_id
+        if identity is None and self._needs_identity(command):
+            # A generated identity is never shared with another caller, so a
+            # second manager's identical instruction is a separate operation.
+            identity = uuid.uuid4().hex
+        request = make_request(
+            self._request_id, command, args,
+            operation_id=identity, authorization=authorization, **extra)
 
-        try:
-            ControlProtocol.write_message(self._sock, request)
-            response = ControlProtocol.read_message(self._sock)
-        except Exception as e:
-            self.close()
-            raise ControlClientError(f"Communication error: {e}")
+        # One replay is enough: the server has the operation record from the
+        # first attempt, so the retry returns its state instead of applying a
+        # second mutation.  This also bounds recovery to two round trips.
+        attempts = 2 if (identity is not None or
+                         self._retry_safe(command)) else 1
+        last_error = None
+        for attempt in range(attempts):
+            if not self._sock:
+                # A connect failure is reported immediately, as before; only
+                # a failure on an established connection is worth replaying.
+                self.connect()
+            try:
+                ControlProtocol.write_message(self._sock, request)
+                response = ControlProtocol.read_message(self._sock)
+            except Exception as e:
+                last_error = e
+                self.close()
+                if attempt + 1 >= attempts:
+                    raise ControlClientError(f"Communication error: {e}")
+                continue
+            break
+        else:  # pragma: no cover - the loop always raises or breaks
+            raise ControlClientError(f"Communication error: {last_error}")
 
         if response.get("status") == "error":
             raise ControlClientError(response.get("error", "Unknown error"))
 
         return response.get("data", {})
+
+    @staticmethod
+    def _needs_identity(command: str) -> bool:
+        """Return True for commands the server can replay idempotently."""
+        normalized = " ".join(shlex.split(command or "")).lower()
+        return any(normalized.startswith(name)
+                   for name in _IDENTITY_COMMANDS)
+
+    @staticmethod
+    def _retry_safe(command: str) -> bool:
+        """Return True for commands that can be repeated without effect."""
+        normalized = " ".join(shlex.split(command or "")).lower()
+        return any(normalized == name or normalized.startswith(name + " ")
+                   for name in ("show", "help", "operation", "operations"))
 
     def __enter__(self):
         self.connect()

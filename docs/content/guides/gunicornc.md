@@ -88,6 +88,8 @@ gunicorn> quit
 | `show config` | Show current effective configuration |
 | `show stats` | Show server statistics |
 | `show listeners` | Show bound sockets |
+| `show operation <ID>` | Show one operation's accepted/applied/failed state |
+| `show operations` | List retained operations |
 | `help` | Show available commands |
 
 ### Worker Management
@@ -97,6 +99,27 @@ gunicorn> quit
 | `worker add [N]` | Spawn N workers (default 1) |
 | `worker remove [N]` | Remove N workers (default 1) |
 | `worker kill <PID>` | Gracefully terminate specific worker |
+
+An online scale-up can carry an operation identity. Give the same identity to
+a retry after a lost response and the arbiter applies it once; two managers
+using different identities are two operations even when the command text is
+identical. The identity can be sent as the `operation_id` request field or on
+the command line with `--op-id`:
+
+```bash
+gunicornc -c "worker add 1 --op-id scale-42"
+```
+
+The response and every later query report the lifecycle state:
+
+```bash
+gunicornc -c "show operation scale-42"
+```
+
+`accepted` means the arbiter recorded the operation, `applied` means the
+worker target changed, and `failed` means it did not change. `show operations`
+lists all retained records. Existing workers and their requests are never
+replaced by an online scale-up.
 
 ### Dirty Worker Management
 
@@ -251,6 +274,19 @@ The control interface uses a JSON-based protocol with length-prefixed framing:
 {
   "id": 1,
   "command": "show workers"
+}
+```
+
+Mutating requests may add an `operation_id` (or `op_id`, `operation`, or
+`idempotency_key`) field. Replaying the same field value is one operation; a
+different value is a different operation even with the same `command`.
+
+```json
+{
+  "id": 2,
+  "command": "worker add 1",
+  "operation_id": "scale-42",
+  "authorization": "manager-a"
 }
 ```
 

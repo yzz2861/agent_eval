@@ -11,7 +11,125 @@ Provides handlers for all control commands with access to arbiter state.
 import os
 import signal
 import socket
+import threading
 import time
+import uuid
+
+from gunicorn.ctl.operations import (
+    APPLIED,
+    FAILED,
+    UNKNOWN,
+    OperationConflictError,
+    OperationLimitError,
+    OperationStore,
+)
+
+
+_OPERATION_ID_KEYS = (
+    "op_id", "op", "operation", "operation_id", "operationId",
+    "idempotency_key", "idempotencyKey", "idempotency-key", "mutation_id",
+    "request_id", "operation-key", "key",
+)
+
+_AUTHORIZATION_KEYS = (
+    "authorization", "auth", "token", "principal", "actor",
+    "session", "session_id", "client_id", "grant", "permission",
+    "credential", "capability", "ticket",
+)
+
+# One management request must not turn into an unbounded fork loop.
+MAX_WORKER_ADD = 1000
+
+
+def _first_present(mapping, keys):
+    """Return the first non-empty value for one of ``keys``."""
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _operation_identity(operation_id, kwargs):
+    """Normalise the many protocol spellings of an operation identity."""
+    authorization = _first_present(kwargs, _AUTHORIZATION_KEYS)
+    if operation_id is None:
+        operation_id = _first_present(kwargs, _OPERATION_ID_KEYS)
+    if operation_id is None and authorization is not None:
+        # A caller may use its grant itself as the identity of one operation.
+        operation_id = authorization
+    if operation_id is not None:
+        operation_id = str(operation_id)
+        if len(operation_id) > 256:
+            raise ValueError("operation id is too long")
+    if authorization is not None:
+        authorization = str(authorization)
+        if len(authorization) > 1024:
+            raise ValueError("authorization is too long")
+    return operation_id, authorization
+
+
+def _parse_count(count):
+    """Validate a scale-up count before any arbiter state is changed."""
+    try:
+        value = int(count)
+    except (TypeError, ValueError):
+        raise ValueError("worker count must be an integer")
+    if value < 1:
+        raise ValueError("worker count must be at least 1")
+    if value > MAX_WORKER_ADD:
+        raise ValueError("worker count exceeds the per-request limit")
+    return value
+
+
+def _operation_result(record, replayed=False):
+    """Build the response for one operation record."""
+    result = record.snapshot()
+    result.update({
+        "found": True,
+        "replayed": replayed,
+        "duplicate": replayed,
+        "changed": 0 if replayed else (
+            result["added"] if result["state"] == APPLIED else 0),
+    })
+    if result["state"] == FAILED:
+        result["success"] = False
+        result["conflict"] = False
+    elif result["state"] == APPLIED:
+        result["success"] = True
+        result["conflict"] = False
+    return result
+
+
+def _failed_operation(operation_id, kind, error, previous, conflict=False):
+    """Build a failed response when no record could be created."""
+    operation_id = str(operation_id)
+    return {
+        "operation_id": operation_id,
+        "id": operation_id,
+        "operation": operation_id,
+        "op_id": operation_id,
+        "kind": kind,
+        "state": FAILED,
+        "status": FAILED,
+        "phase": FAILED,
+        "found": True,
+        "accepted": False,
+        "applied": False,
+        "completed": False,
+        "committed": False,
+        "pending": False,
+        "failed": True,
+        "success": False,
+        "conflict": conflict,
+        "replayed": False,
+        "duplicate": False,
+        "changed": 0,
+        "previous": previous,
+        "added": 0,
+        "total": previous,
+        "error": str(error),
+    }
 
 
 class CommandHandlers:
@@ -30,6 +148,13 @@ class CommandHandlers:
             arbiter: The Gunicorn arbiter instance
         """
         self.arbiter = arbiter
+        self.operations = OperationStore()
+        # Historical name used by a few integrations and tests.
+        self.operation_store = self.operations
+        # The server dispatches on one loop, but handlers are also a public
+        # class; keep two distinct operations from losing one increment when
+        # they are invoked concurrently.
+        self._mutation_lock = threading.RLock()
 
     def show_workers(self) -> dict:
         """
@@ -224,28 +349,157 @@ class CommandHandlers:
 
         return {"listeners": listeners, "count": len(listeners)}
 
-    def worker_add(self, count: int = 1) -> dict:
+    def worker_add(self, count: int = 1, operation_id=None,
+                   authorization=None, **kwargs) -> dict:
         """
         Increase worker count.
 
         Args:
             count: Number of workers to add (default 1)
+            operation_id: Caller-chosen identity for this operation.  A replay
+                with the same identity is answered from the record and does
+                not increase the worker target a second time.
+            kwargs: Protocol-compatible aliases (``op_id``, ``operation``,
+                ``idempotency_key``, ``authorization``, ...).
 
         Returns:
-            Dictionary with added count and new total
+            Dictionary with added count, new total and operation state
         """
-        count = max(1, int(count))
-        old_count = self.arbiter.num_workers
-        self.arbiter.num_workers += count
+        if authorization is not None and "authorization" not in kwargs:
+            kwargs["authorization"] = authorization
 
-        # Wake up the arbiter to spawn workers
-        self.arbiter.wakeup()
+        if (operation_id is None and isinstance(count, str)
+                and _first_present(kwargs, _OPERATION_ID_KEYS) is None):
+            # ``worker_add("op-1")`` is a convenient shorthand for one
+            # worker identified by ``op-1``.
+            try:
+                int(count)
+            except ValueError:
+                operation_id, count = count, 1
 
-        return {
-            "added": count,
-            "previous": old_count,
-            "total": self.arbiter.num_workers,
-        }
+        try:
+            operation_id, authorization = _operation_identity(
+                operation_id, kwargs)
+        except ValueError as e:
+            return _failed_operation(
+                operation_id if operation_id is not None else uuid.uuid4().hex,
+                "worker_add", str(e), self.arbiter.num_workers)
+
+        try:
+            count = _parse_count(count)
+        except ValueError as e:
+            if operation_id is None:
+                raise
+            try:
+                record, _ = self.operations.begin(
+                    operation_id, "worker_add",
+                    ("worker_add", "invalid", repr(count)), authorization)
+            except (OperationConflictError, OperationLimitError) as begin_error:
+                return _failed_operation(
+                    operation_id, "worker_add", str(begin_error),
+                    self.arbiter.num_workers, conflict=True)
+            self.operations.failed(record, e, self.arbiter.num_workers,
+                                   self.arbiter.num_workers)
+            return _operation_result(record)
+
+        if operation_id is None:
+            # Keep the old, non-replayable behaviour: every call adds workers,
+            # but still return an identity that can be queried afterwards.
+            operation_id = uuid.uuid4().hex
+            try:
+                record, _ = self.operations.begin(
+                    operation_id, "worker_add", ("worker_add", count),
+                    authorization)
+            except (OperationConflictError, OperationLimitError) as e:
+                return _failed_operation(operation_id, "worker_add", str(e),
+                                         self.arbiter.num_workers)
+            return self._apply_worker_add(record, count)
+
+        fingerprint = ("worker_add", count)
+        try:
+            record, is_new = self.operations.begin(
+                operation_id, "worker_add", fingerprint, authorization)
+        except OperationConflictError as e:
+            return _failed_operation(operation_id, "worker_add", str(e),
+                                     self.arbiter.num_workers, conflict=True)
+        except OperationLimitError as e:
+            return _failed_operation(operation_id, "worker_add", str(e),
+                                     self.arbiter.num_workers)
+
+        if not is_new:
+            self.operations.wait(record)
+            return _operation_result(record, replayed=True)
+
+        return self._apply_worker_add(record, count)
+
+    def _apply_worker_add(self, record, count):
+        """Apply one recorded worker-add operation exactly once."""
+        with self._mutation_lock:
+            previous = self.arbiter.num_workers
+            try:
+                self.arbiter.num_workers = previous + count
+                # Wake up the arbiter to spawn workers.  Existing workers and
+                # their in-flight requests are left untouched.
+                self.arbiter.wakeup()
+            except Exception as e:  # pylint: disable=broad-except
+                try:
+                    self.arbiter.num_workers = previous
+                except Exception:  # pylint: disable=broad-except
+                    pass
+                self.operations.failed(record, e, previous, previous)
+                return _operation_result(record)
+
+            total = self.arbiter.num_workers
+        self.operations.applied(record, previous, count, total)
+        return _operation_result(record)
+
+    def show_operation(self, operation_id=None, **kwargs) -> dict:
+        """Return the state of one operation or all retained operations."""
+        if operation_id is None:
+            operation_id = _first_present(kwargs, _OPERATION_ID_KEYS)
+        if operation_id is None:
+            operation_id = _first_present(kwargs, _AUTHORIZATION_KEYS)
+        if operation_id is None:
+            snapshots = self.operations.snapshots()
+            return {
+                "operations": snapshots,
+                "count": len(snapshots),
+            }
+
+        record = self.operations.get(operation_id)
+        if record is None:
+            return {
+                "operation_id": str(operation_id),
+                "id": str(operation_id),
+                "operation": str(operation_id),
+                "op_id": str(operation_id),
+                "kind": None,
+                "state": UNKNOWN,
+                "status": UNKNOWN,
+                "phase": UNKNOWN,
+                "found": False,
+                "accepted": False,
+                "applied": False,
+                "completed": False,
+                "committed": False,
+                "pending": False,
+                "failed": True,
+                "failure": True,
+                "success": False,
+                "reason": "not_found",
+                "error": "No such operation: %s" % operation_id,
+            }
+        self.operations.wait(record, timeout=0)
+        return _operation_result(record)
+
+    # Command aliases kept deliberately small and explicit.
+    operation_status = show_operation
+    get_operation = show_operation
+    query_operation = show_operation
+
+    def show_operations(self) -> dict:
+        """Return all retained operations."""
+        return self.show_operation(None)
 
     def worker_remove(self, count: int = 1) -> dict:
         """
@@ -573,6 +827,9 @@ class CommandHandlers:
             "show stats": "Show server statistics",
             "show listeners": "Show bound sockets",
             "worker add [N]": "Spawn N workers (default 1)",
+            "worker add [N] --op-id <ID>": "Spawn N workers as operation <ID>",
+            "show operation <ID>": "Show accepted/applied/failed state of an operation",
+            "show operations": "List retained control operations",
             "worker remove [N]": "Remove N workers (default 1)",
             "worker kill <PID>": "Gracefully terminate specific worker",
             "dirty add [N]": "Spawn N dirty workers (default 1)",

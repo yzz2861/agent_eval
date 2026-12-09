@@ -266,7 +266,8 @@ def format_response(command: str, data: dict) -> str:  # pylint: disable=too-man
         return "OK"
 
 
-def run_command(socket_path: str, command: str, json_output: bool = False) -> int:
+def run_command(socket_path: str, command: str, json_output: bool = False,
+                operation_id=None) -> int:
     """
     Execute single command and exit.
 
@@ -282,7 +283,8 @@ def run_command(socket_path: str, command: str, json_output: bool = False) -> in
         with ControlClient(socket_path) as client:
             cmd, args = parse_command(command)
             full_command = f"{cmd} {' '.join(args)}".strip() if args else cmd
-            result = client.send_command(full_command)
+            result = client.send_command(
+                full_command, operation_id=operation_id)
 
             if json_output:
                 print(json.dumps(result, indent=2))
@@ -400,6 +402,7 @@ Examples:
   gunicornc -s /tmp/myapp.ctl    # Interactive mode with custom socket
   gunicornc -c "show workers"    # Single command mode
   gunicornc -c "worker add 2"    # Add 2 workers
+  gunicornc -c "worker add 1" --operation-id scale-42
   gunicornc -c "show stats" -j   # Output stats as JSON
         """
     )
@@ -422,6 +425,13 @@ Examples:
     )
 
     parser.add_argument(
+        '-o', '--operation-id',
+        default=None,
+        help='Identity for an idempotent worker add; a replay returns the '
+             'same operation state without adding workers again'
+    )
+
+    parser.add_argument(
         '-v', '--version',
         action='store_true',
         help='Show version and exit'
@@ -441,7 +451,8 @@ Examples:
         socket_path = os.path.join(os.getcwd(), socket_path)
 
     if args.command:
-        return run_command(socket_path, args.command, args.json)
+        return run_command(socket_path, args.command, args.json,
+                           args.operation_id)
     else:
         return run_interactive(socket_path, args.json)
 
