@@ -1,9 +1,9 @@
 import pcapng.blocks as blocks
 from pcapng.constants.block_types import BLK_RESERVED, BLK_RESERVED_CORRUPTED
-from pcapng.exceptions import CorruptedFile, StreamEmpty
+from pcapng.exceptions import CorruptedFile, StreamEmpty, TruncatedFile
 from pcapng.structs import (
     SECTION_HEADER_MAGIC,
-    read_block_data,
+    read_block_data_partial,
     read_int,
     read_section_header,
 )
@@ -33,12 +33,13 @@ class FileScanner(object):
         just wrap it in a :py:class:`io.BytesIO` object.
     """
 
-    __slots__ = ["stream", "current_section", "endianness"]
+    __slots__ = ["stream", "current_section", "endianness", "allow_truncated"]
 
-    def __init__(self, stream):
+    def __init__(self, stream, allow_truncated=True):
         self.stream = stream
         self.current_section = None
         self.endianness = "="
+        self.allow_truncated = allow_truncated
 
     def __iter__(self):
         while True:
@@ -46,6 +47,10 @@ class FileScanner(object):
                 yield self._read_next_block()
             except StreamEmpty:
                 return
+            except TruncatedFile:
+                if self.allow_truncated:
+                    return
+                raise
 
     def _read_next_block(self):
         block_type = self._read_int(32, False)
@@ -82,13 +87,18 @@ class FileScanner(object):
         """
         Read the block payload and pass to the appropriate block constructor
         """
-        data = read_block_data(self.stream, endianness=self.endianness)
+        data, complete = read_block_data_partial(
+            self.stream, endianness=self.endianness
+        )
 
         if block_type in blocks.KNOWN_BLOCKS:
             # This is a known block -- instantiate it
-            return self.current_section.new_member(
+            block = self.current_section.new_member(
                 blocks.KNOWN_BLOCKS[block_type], raw=data
             )
+            if not complete:
+                block.truncated = True
+            return block
 
         if block_type in BLK_RESERVED_CORRUPTED:
             raise CorruptedFile(

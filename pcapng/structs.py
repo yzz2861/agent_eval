@@ -18,6 +18,13 @@ from pcapng.exceptions import (
     TruncatedFile,
 )
 from pcapng.flags import FlagBool, FlagEnum, FlagField, FlagUInt, FlagWord
+from pcapng.statistics import (
+    IncompleteOptionValue,
+    OptionEntry,
+    StatisticRecord,
+    StatisticState,
+    iter_option_entries,
+)
 from pcapng.utils import (
     pack_euiaddr,
     pack_ipv4,
@@ -73,6 +80,31 @@ _numeric_types = {
     TYPE_U64: "Q",
     TYPE_I64: "q",
 }
+
+_fixed_type_lengths = {
+    TYPE_U8: 1,
+    TYPE_I8: 1,
+    TYPE_U16: 2,
+    TYPE_I16: 2,
+    TYPE_U32: 4,
+    TYPE_I32: 4,
+    TYPE_U64: 8,
+    TYPE_I64: 8,
+    TYPE_IPV4: 4,
+    TYPE_IPV4_MASK: 8,
+    TYPE_IPV6: 16,
+    TYPE_IPV6_PREFIX: 17,
+    TYPE_MACADDR: 6,
+    TYPE_EUIADDR: 8,
+    TYPE_EPBFLAGS: 4,
+}
+
+
+def field_length(ftype):
+    """Return the fixed byte length of an option type, or None if variable."""
+
+    return _fixed_type_lengths.get(ftype)
+
 
 NRB_RECORD_END = 0
 NRB_RECORD_IPv4 = 1
@@ -195,15 +227,41 @@ def read_block_data(stream, endianness):
     :param endianness: Endianness marker, one of '<', '>', '!', '='.
     """
 
+    block_data, complete = read_block_data_partial(stream, endianness)
+    if not complete:
+        raise TruncatedFile("Block payload ended before the declared block length")
+    return block_data
+
+
+def read_block_data_partial(stream, endianness):
+    """Read a block payload even when the stream ends early.
+
+    Returns (data, complete).  complete is false when the payload or
+    the closing length was cut off.  A closing length that is present but
+    different from the opening length is still reported as corruption.
+    """
+
     block_length = read_int(stream, 32, signed=False, endianness=endianness)
     payload_length = block_length - 12  # bytes
-    block_data = read_bytes_padded(stream, payload_length)
-    block_length2 = read_int(stream, 32, signed=False, endianness=endianness)
+    if payload_length < 0:
+        raise CorruptedFile("Invalid block length: {0}".format(block_length))
+
+    padding = (4 - (payload_length % 4)) % 4
+    raw_payload = stream.read(payload_length + padding)
+    block_data = raw_payload[:payload_length]
+    if len(raw_payload) != payload_length + padding:
+        return block_data, False
+
+    trailer = stream.read(4)
+    if len(trailer) != 4:
+        return block_data, False
+
+    block_length2 = struct.unpack(endianness + "I", trailer)[0]
     if block_length != block_length2:
         raise CorruptedFile(
             "Mismatching block lengths: {0} and {1}".format(block_length, block_length2)
         )
-    return block_data
+    return block_data, True
 
 
 def read_bytes(stream, size):
@@ -373,8 +431,8 @@ class OptionsField(StructField):
         self.options_schema = options_schema
 
     def load(self, stream, endianness, seen=None):
-        options = read_options(stream, endianness)
-        return Options(schema=self.options_schema, data=options, endianness=endianness)
+        entries = iter_option_entries(stream, endianness)
+        return Options(schema=self.options_schema, data=entries, endianness=endianness)
 
     def encode(self, options, stream, endianness):
         write_options(stream, options)
@@ -552,22 +610,11 @@ def read_options(stream, endianness):
     The end marker is simply an option with code ``0x0000`` and no payload
     """
 
-    def _iter_read_options(stream, endianness):
-        while True:
-            try:
-                option_code = read_int(stream, 16, False, endianness)
-                option_length = read_int(stream, 16, False, endianness)
-
-                if option_code == 0:  # End of options
-                    return
-
-                payload = read_bytes_padded(stream, option_length)
-                yield option_code, payload
-
-            except StreamEmpty:
-                return
-
-    return list(_iter_read_options(stream, endianness))
+    return [
+        (entry.code, entry.data)
+        for entry in iter_option_entries(stream, endianness)
+        if entry.code is not None
+    ]
 
 
 def write_options(stream, options):
@@ -586,10 +633,19 @@ def write_options(stream, options):
         # Options are optional; if there are none we don't need opt_endofopt
         return
 
-    for key in options:
-        code = options._field_names[key]
-        values = options.get_all_raw(key)
-        if len(values) > 1 and not options.schema[code].multiple:
+    for code in options._iter_codes_in_order():
+        ftype = options.schema[code].ftype if code in options.schema else TYPE_BYTES
+        values = []
+        for value in options.data[code]:
+            if isinstance(value, StatisticState):
+                if value == StatisticState.MISSING:
+                    continue
+                if value == StatisticState.ZERO:
+                    value = 0
+            values.append(options._encode_value(value, ftype))
+
+        schema_item = options.schema.get(code)
+        if len(values) > 1 and (schema_item is None or not schema_item.multiple):
             strictness.problem(
                 "writing repeated option {} '{}' not permitted by pcapng spec".format(
                     code, options._get_name_alias(code)
@@ -703,6 +759,9 @@ class Options(Mapping):
         "_field_names",
         "data",
         "endianness",
+        "_entries",
+        "_dirty",
+        "truncated_tail",
     ]
 
     def __init__(self, schema, data, endianness):
@@ -710,6 +769,9 @@ class Options(Mapping):
         self._field_names = {}  # Map names to codes
         self.data = defaultdict(list)  # option data, with numeric option IDs as keys
         self.endianness = endianness  # one of '<>!='
+        self._entries = []  # raw entries, used to preserve option order/unknowns
+        self._dirty = False
+        self.truncated_tail = None
 
         # This is the default schema, common to all objects
         for item in [
@@ -756,6 +818,11 @@ class Options(Mapping):
         # which means that, if value is a string, each character gets added
         # separately. Workaround: wrap the string in [ ], or use ``add()``
         code = self._resolve_name(name)
+        self._dirty = True
+        value = self._normalize_value(code, value)
+        if value is None:
+            self.data.pop(code, None)
+            return
         if isinstance(value, Iterable) and not isinstance(
             value, (str, bytes, bytearray)
         ):
@@ -768,6 +835,7 @@ class Options(Mapping):
 
     def __delitem__(self, name):
         code = self._resolve_name(name)
+        self._dirty = True
         del self.data[code]
 
     def get_all(self, name):
@@ -778,12 +846,14 @@ class Options(Mapping):
     def get_raw(self, name):
         """Get raw value for the given option"""
         code = self._resolve_name(name)
-        return self._encode_value(self.data[code][0], self.schema[code].ftype)
+        ftype = self.schema[code].ftype if code in self.schema else TYPE_BYTES
+        return self._encode_value(self.data[code][0], ftype)
 
     def get_all_raw(self, name):
         """Get all raw values for the given option"""
         code = self._resolve_name(name)
-        return [self._encode_value(x, self.schema[code].ftype) for x in self.data[code]]
+        ftype = self.schema[code].ftype if code in self.schema else TYPE_BYTES
+        return [self._encode_value(x, ftype) for x in self.data[code]]
 
     def iter_all_items(self):
         """
@@ -796,8 +866,147 @@ class Options(Mapping):
     def add(self, name, value):
         """Add a value to the given-named option"""
         code = self._resolve_name(name)
+        self._dirty = True
+        value = self._normalize_value(code, value)
+        if value is None:
+            return
         self.data[code].append(value)
         self._check_multiples(code)
+
+    def _normalize_value(self, code, value):
+        if isinstance(value, StatisticState):
+            if value == StatisticState.MISSING:
+                return None
+            if value == StatisticState.ZERO:
+                return 0
+            if value == StatisticState.INCOMPLETE:
+                ftype = self.schema[code].ftype if code in self.schema else None
+                return IncompleteOptionValue(
+                    code,
+                    b"",
+                    expected_length=field_length(ftype),
+                    reason="set incomplete",
+                )
+        return value
+
+    def get_state(self, name):
+        """Return the tri-state description for the named statistic."""
+
+        return self.get_statistic(name).state
+
+    def get_statistic(self, name):
+        """Return a StatisticRecord for the named option.
+
+        This differs from ordinary mapping access because a missing option
+        and an option whose value could not be decoded are both reported
+        explicitly instead of being collapsed into a default value.
+        """
+
+        code = self._resolve_name(name)
+        option_name = self._get_name_alias(code)
+        ftype = self.schema[code].ftype if code in self.schema else TYPE_BYTES
+        expected = field_length(ftype)
+
+        if code not in self.data:
+            return StatisticRecord(
+                option_name,
+                code,
+                StatisticState.MISSING,
+                expected_length=expected,
+            )
+
+        value = self.data[code][0]
+        if isinstance(value, IncompleteOptionValue):
+            return StatisticRecord(
+                option_name,
+                code,
+                StatisticState.INCOMPLETE,
+                raw=value.raw,
+                expected_length=value.expected_length,
+                actual_length=len(value.raw),
+                reason=value.reason,
+            )
+
+        raw = self._encode_value(value, TYPE_BYTES if ftype is None else ftype)
+        actual = len(raw)
+        if expected is not None and actual != expected:
+            return StatisticRecord(
+                option_name,
+                code,
+                StatisticState.INCOMPLETE,
+                raw=raw,
+                expected_length=expected,
+                actual_length=actual,
+                reason="value length is {} bytes, expected {}".format(actual, expected),
+            )
+
+        if value == 0:
+            state = StatisticState.ZERO
+        else:
+            state = StatisticState.PRESENT
+        return StatisticRecord(
+            option_name,
+            code,
+            state,
+            value=value,
+            raw=raw,
+            expected_length=expected,
+            actual_length=actual,
+        )
+
+    def set_statistic(self, name, value, raw=None):
+        """Set a statistic using its value or one of the three states.
+
+        Passing None or StatisticState.MISSING removes the option.  Passing
+        StatisticState.INCOMPLETE stores raw (empty if not supplied) as an
+        explicitly incomplete value.  Passing an integer writes that value.
+        """
+
+        code = self._resolve_name(name)
+        self._dirty = True
+
+        if value is None or value == StatisticState.MISSING:
+            if code in self.data:
+                del self.data[code]
+            return
+
+        if value == StatisticState.INCOMPLETE:
+            ftype = self.schema[code].ftype if code in self.schema else None
+            self.data[code] = [
+                IncompleteOptionValue(
+                    code,
+                    b"" if raw is None else raw,
+                    expected_length=field_length(ftype),
+                    reason="set incomplete",
+                )
+            ]
+            return
+
+        if value == StatisticState.ZERO:
+            value = 0
+
+        self.data[code] = [value]
+
+    def iter_statistics(self, names=None):
+        """Iterate records for the requested names (or all options)."""
+
+        if names is None:
+            names = [self._get_name_alias(code) for code in self._iter_codes_in_order()]
+        for name in names:
+            yield self.get_statistic(name)
+
+    def _iter_codes_in_order(self):
+        """Yield codes, preserving raw option order where possible."""
+
+        seen = set()
+        for entry in self._entries:
+            code = entry.code
+            if code is not None and code in self.data and code not in seen:
+                seen.add(code)
+                yield code
+        for code in self.data:
+            if code not in seen:
+                yield code
 
     def __repr__(self):
         args = dict(self.iter_all_items())
@@ -810,9 +1019,34 @@ class Options(Mapping):
         if data is None:
             return
 
-        for code, value in data:
-            self.data[code].append(self._decode(code, value))
-            if len(self.data[code]) > 1 and not self.schema[code].multiple:
+        for item in data:
+            if isinstance(item, OptionEntry):
+                entry = item
+                if entry.code is None:
+                    self.truncated_tail = entry
+                    continue
+                self._entries.append(entry)
+                code = entry.code
+                if not entry.complete:
+                    ftype = self.schema[code].ftype if code in self.schema else None
+                    self.data[code].append(
+                        IncompleteOptionValue(
+                            code,
+                            entry.data,
+                            expected_length=field_length(ftype),
+                            reason=entry.error or "incomplete option",
+                        )
+                    )
+                else:
+                    self.data[code].append(self._decode(code, entry.data))
+            else:
+                code, value = item
+                self.data[code].append(self._decode(code, value))
+
+            schema_item = self.schema.get(code)
+            if len(self.data[code]) > 1 and (
+                schema_item is None or not schema_item.multiple
+            ):
                 try:
                     name = "{} '{}'".format(code, self.schema[code].name)
                 except KeyError:
@@ -825,7 +1059,12 @@ class Options(Mapping):
 
     def _check_multiples(self, code):
         """Check if a non-repeatable option is repeated"""
-        if len(self.data[code]) > 1 and not self.schema[code].multiple:
+        schema_item = self.schema.get(code)
+        if (
+            len(self.data[code]) > 1
+            and schema_item is not None
+            and not schema_item.multiple
+        ):
             strictness.problem(
                 "repeated option {} '{}' not permitted by pcapng spec".format(
                     code, self._get_name_alias(code)
@@ -849,7 +1088,26 @@ class Options(Mapping):
     def _decode(self, code, value):
         code = self._resolve_name(code)
         if code in self.schema:
-            return self._decode_value(value, self.schema[code].ftype)
+            ftype = self.schema[code].ftype
+            expected = field_length(ftype)
+            if expected is not None and len(value) != expected:
+                return IncompleteOptionValue(
+                    code,
+                    value,
+                    expected_length=expected,
+                    reason="value length is {} bytes, expected {}".format(
+                        len(value), expected
+                    ),
+                )
+            try:
+                return self._decode_value(value, ftype)
+            except (IndexError, struct.error, UnicodeDecodeError, ValueError) as exc:
+                return IncompleteOptionValue(
+                    code,
+                    value,
+                    expected_length=expected,
+                    reason=str(exc),
+                )
         return value
 
     def _decode_all(self, code, values):
@@ -934,6 +1192,9 @@ class Options(Mapping):
         raise ValueError("Unsupported field type: {0}".format(ftype))
 
     def _encode_value(self, value, ftype):
+        if isinstance(value, IncompleteOptionValue):
+            return value.raw
+
         if ftype is None:
             warnings.warn(
                 DeprecationWarning(

@@ -15,6 +15,14 @@ import itertools
 
 from pcapng import strictness as strictness
 from pcapng.constants import link_types
+from pcapng.statistics import (
+    COUNT_STATISTIC_OPTIONS,
+    IncompleteOptionValue,  # noqa: F401
+    STATISTIC_OPTIONS,
+    StatisticRecord,  # noqa: F401
+    StatisticState,  # noqa: F401
+    Statistics,
+)
 from pcapng.structs import (
     IntField,
     ListField,
@@ -637,6 +645,8 @@ class InterfaceStatistics(
 
     magic_number = 0x00000005
     __slots__ = []
+    statistic_options = STATISTIC_OPTIONS
+    count_options = COUNT_STATISTIC_OPTIONS
     schema = [
         ("interface_id", IntField(32, False), 0),
         ("timestamp_high", IntField(32, False), 0),
@@ -657,6 +667,47 @@ class InterfaceStatistics(
             None,
         ),
     ]
+
+    @property
+    def statistics(self):
+        """Mapping of statistic name to its explicit tri-state record."""
+
+        return Statistics(self.options, self.statistic_options)
+
+    @property
+    def statistic_states(self):
+        return self.statistics.states()
+
+    @property
+    def count_statistics(self):
+        return Statistics(self.options, self.count_options)
+
+    @property
+    def statistics_values(self):
+        return self.statistics.values()
+
+    def get_statistic(self, name):
+        return self.options.get_statistic(name)
+
+    def get_stat(self, name):
+        return self.options.get_statistic(name)
+
+    stat = get_stat
+
+    def statistics_state(self, name):
+        return self.options.get_state(name)
+
+    get_statistic_state = statistics_state
+
+    def set_statistic(self, name, value, raw=None):
+        self.options.set_statistic(name, value, raw=raw)
+
+    def iter_statistics(self, names=None):
+        if names is None:
+            names = self.statistic_options
+        return self.options.iter_statistics(names)
+
+    iter_statistic_records = iter_statistics
 
 
 class UnknownBlock(Block):
