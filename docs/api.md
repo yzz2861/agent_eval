@@ -13,10 +13,11 @@ stream-unzip exposes a single Python module: `stream_unzip`.
 
 ## Functions
 
-The `stream_unzip` module exposes two functions:
+The `stream_unzip` module exposes streaming functions and a composable ZIP boundary consumer:
 
 - [`stream_unzip.stream_unzip`](/api/functions/#stream-unzip-stream-unzip)
 - [`stream_unzip.async_stream_unzip`](/api/functions/#stream-unzip-async-stream-unzip)
+- [`stream_unzip.ZipArchiveConsumer`](/api/functions/#zip-message-boundaries)
 
 
 ## Encryption types

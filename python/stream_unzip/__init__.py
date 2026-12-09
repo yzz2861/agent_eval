@@ -13,6 +13,22 @@ from Crypto.Protocol.KDF import PBKDF2
 from stream_inflate import stream_inflate64
 
 from ._zipcrypto import zipcrypto_decryptor
+from .boundary import (
+    DEFAULT_TAIL_BUFFER_SIZE as DEFAULT_TAIL_BUFFER_SIZE,
+    ZipArchiveConsumer as ZipArchiveConsumer,
+    ZipBoundary as ZipBoundary,
+    ZipBoundaryError as ZipBoundaryError,
+    ZipBoundaryStatus as ZipBoundaryStatus,
+    ZipBoundaryTee as ZipBoundaryTee,
+    ZipConsumptionReport as ZipConsumptionReport,
+    ZipConsumptionStatus as ZipConsumptionStatus,
+    UnrecognizedZipTail as UnrecognizedZipTail,
+    VerifiedZipEntry as VerifiedZipEntry,
+    consume_zip_archive as consume_zip_archive,
+    find_zip_boundary as find_zip_boundary,
+    inspect_zip_boundary as inspect_zip_boundary,
+    zip_archive_end_offset as zip_archive_end_offset,
+)
 
 
 # Type is private to prevent users from inventing new values
