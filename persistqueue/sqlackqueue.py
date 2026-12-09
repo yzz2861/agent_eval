@@ -3,7 +3,7 @@ import sqlite3
 import time as _time
 import threading
 import warnings
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import sqlbase
 from .exceptions import Empty
@@ -19,6 +19,7 @@ class AckStatus:
     inited = '0'
     ready = '1'
     unack = '2'
+    bypass = '3'
     acked = '5'
     ack_failed = '9'
 
@@ -51,6 +52,14 @@ class SQLiteAckQueue(sqlbase.SQLiteBase):
     )
     _SQL_MARK_ACK_UPDATE = (
         'UPDATE {table_name} SET status = ? WHERE {key_column} = ?'
+    )
+    _SQL_CONDITIONAL_MARK_ACK_UPDATE = (
+        'UPDATE {table_name} SET status = ?'
+        ' WHERE {key_column} = ? AND status = ?'
+    )
+    _SQL_CLAIM_UPDATE = (
+        'UPDATE {table_name} SET status = ?'
+        ' WHERE {key_column} = ? AND status < ?'
     )
     _SQL_SELECT_WHERE = (
         'SELECT {key_column}, data, timestamp FROM {table_name}'
@@ -93,10 +102,12 @@ class SQLiteAckQueue(sqlbase.SQLiteBase):
         self.total = self._count()
 
     def _count(self) -> int:
-        sql = 'SELECT COUNT({}) FROM {} WHERE status < ?'.format(
+        sql = 'SELECT COUNT({}) FROM {} WHERE status IN (?, ?)'.format(
             self._key_column, self._table_name
         )
-        row = self._getter.execute(sql, (AckStatus.unack,)).fetchone()
+        row = self._getter.execute(
+            sql, (AckStatus.inited, AckStatus.ready,)
+        ).fetchone()
         return row[0] if row else 0
 
     def _ack_count_via_status(self, status: str) -> int:
@@ -118,8 +129,11 @@ class SQLiteAckQueue(sqlbase.SQLiteBase):
     def ack_failed_count(self) -> int:
         return self._ack_count_via_status(AckStatus.ack_failed)
 
+    def bypass_count(self) -> int:
+        return self._ack_count_via_status(AckStatus.bypass)
+
     @sqlbase.with_conditional_transaction
-    def _mark_ack_status(self, key: int, status: str) -> None:
+    def _mark_ack_status(self, key: int, status: str) -> Optional[int]:
         return self._sql_mark_ack_status, (status, key,)
 
     @sqlbase.with_conditional_transaction
@@ -165,21 +179,163 @@ class SQLiteAckQueue(sqlbase.SQLiteBase):
             table_name=self._table_name, key_column=self._key_column
         )
 
+    @property
+    def _sql_conditional_mark_ack_status(self) -> str:
+        return self._SQL_CONDITIONAL_MARK_ACK_UPDATE.format(
+            table_name=self._table_name, key_column=self._key_column
+        )
+
+    @property
+    def _sql_claim(self) -> str:
+        return self._SQL_CLAIM_UPDATE.format(
+            table_name=self._table_name, key_column=self._key_column
+        )
+
+    def _mark_ack_status_if_current(
+            self, key: int, status: str, current_status: str) -> int:
+        with self.tran_lock:
+            with self._putter as tran:
+                cursor = tran.execute(
+                    self._sql_conditional_mark_ack_status,
+                    (status, key, current_status,),
+                )
+                return cursor.rowcount
+
+    def _claim_ready_task(self, key: int) -> int:
+        with self.tran_lock:
+            with self._putter as tran:
+                cursor = tran.execute(
+                    self._sql_claim,
+                    (AckStatus.unack, key, AckStatus.unack,),
+                )
+                return cursor.rowcount
+
+    def _row_to_raw_item(self, row: Tuple[Any, ...]) -> Dict[str, Any]:
+        return {
+            'pqid': row[0],
+            'data': row[1],
+            'timestamp': row[2],
+            'status': row[3],
+        }
+
+    def _pop_bypass(self) -> Optional[Dict[str, Any]]:
+        bypass_tasks = self.bypass_tasks()
+        return bypass_tasks[0] if bypass_tasks else None
+
+    def bypass_tasks(self) -> List[Dict[str, Any]]:
+        sql = (
+            'SELECT {key_column}, data, timestamp, status FROM {table_name}'
+            ' WHERE status = ? ORDER BY {key_column} ASC'
+        ).format(
+            table_name=self._table_name, key_column=self._key_column
+        )
+        rows = self._getter.execute(
+            sql, (int(AckStatus.bypass),)
+        ).fetchall()
+        return [self._row_to_raw_item(row) for row in rows]
+
+    def get_bypass_nowait(self) -> Dict[str, Any]:
+        item = self._pop_bypass()
+        if item is None:
+            raise Empty
+        return item
+
+    def get_bypassed_nowait(self) -> Dict[str, Any]:
+        return self.get_bypass_nowait()
+
+    def get_bypass(self, block: bool = True,
+                   timeout: Optional[float] = None) -> Dict[str, Any]:
+        if not block:
+            return self.get_bypass_nowait()
+        if timeout is not None and timeout < 0:
+            raise ValueError("'timeout' must be a non-negative number")
+        endtime = None if timeout is None else _time.time() + timeout
+        item = self._pop_bypass()
+        while item is None:
+            self.put_event.clear()
+            remaining = TICK_FOR_WAIT if endtime is None else (
+                endtime - _time.time()
+            )
+            if endtime is not None and remaining <= 0.0:
+                raise Empty
+            self.put_event.wait(
+                TICK_FOR_WAIT if remaining > TICK_FOR_WAIT else remaining
+            )
+            item = self._pop_bypass()
+        return item
+
+    def get_bypassed(self, block: bool = True,
+                     timeout: Optional[float] = None) -> Dict[str, Any]:
+        return self.get_bypass(block=block, timeout=timeout)
+
+    def requeue_bypass(self, item: Any) -> Optional[int]:
+        _id = self._find_item_id(item, search=False)
+        if _id is None:
+            return None
+        requeued = self._mark_ack_status_if_current(
+            _id, AckStatus.ready, AckStatus.bypass
+        )
+        if not requeued:
+            return None
+        self.total += 1
+        self.put_event.set()
+        return _id
+
+    def export_tasks(self) -> Dict[str, Any]:
+        exported = {
+            'bypassed': [],
+            'unacknowledged': [],
+            'failed': [],
+        }
+        for row in self._sql_queue().fetchall():
+            status = str(row[3])
+            item = self._row_to_raw_item(row)
+            if status == AckStatus.bypass:
+                exported['bypassed'].append(item)
+            elif status == AckStatus.unack:
+                exported['unacknowledged'].append(item)
+            elif status == AckStatus.ack_failed:
+                exported['failed'].append(item)
+        return exported
+
     def _pop(self, rowid: Optional[int] = None, next_in_order: bool = False,
              raw: bool = False) -> Optional[Dict[str, Any]]:
         with self.action_lock:
-            row = self._select(next_in_order=next_in_order, rowid=rowid)
-            if row and row[0] is not None:
-                self._mark_ack_status(row[0], AckStatus.unack)
+            skipped_ids = set()
+            while True:
+                row = self._select(next_in_order=next_in_order, rowid=rowid)
+                if not row or row[0] is None:
+                    return None
+                if row[0] in skipped_ids:
+                    return None
+                claimed = self._claim_ready_task(row[0])
+                if not claimed:
+                    return None
                 serialized_data = row[1]
-                item = self._serializer.loads(serialized_data)
+                try:
+                    item = self._serializer.loads(serialized_data)
+                except Exception as exc:
+                    log.warning(
+                        "Failed to deserialize task %s; moving it to "
+                        "bypass: %s",
+                        row[0], exc,
+                    )
+                    bypassed = self._mark_ack_status_if_current(
+                        row[0], AckStatus.bypass, AckStatus.unack
+                    )
+                    if bypassed:
+                        self.total = self._count()
+                    skipped_ids.add(row[0])
+                    self.put_event.set()
+                    if rowid is not None and not next_in_order:
+                        return None
+                    continue
                 self._unack_cache[row[0]] = item
                 self.total -= 1
                 if raw:
-                    return {'pqid': row[0], 'data': item, 'timestamp': row[2]}
-                else:
-                    return item
-            return None
+                    return {'pqid': row[0], 'data': item,
+                            'timestamp': row[2], 'status': row[3]}
+                return item
 
     def _find_item_id(self, item: Any, search: bool = True) -> Optional[int]:
         if item is None:

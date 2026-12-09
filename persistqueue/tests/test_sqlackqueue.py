@@ -14,6 +14,27 @@ from persistqueue.sqlackqueue import (
     UniqueAckQ,
 )
 from persistqueue import Empty
+from persistqueue.serializers import json as json_serializer
+
+
+class VersionedPayloadSerializer(object):
+    def dumps(self, value, sort_keys=False):
+        return json_serializer.dumps(value, sort_keys=sort_keys)
+
+    def dump(self, value, fp, sort_keys=False):
+        json_serializer.dump(value, fp, sort_keys=sort_keys)
+
+    def load(self, fp):
+        return self.loads(fp.readline())
+
+    def loads(self, bytes_value):
+        value = json_serializer.loads(bytes_value)
+        if value.get('version') != 2:
+            raise ValueError('unsupported payload version')
+        return value
+
+
+versioned_payload_serializer = VersionedPayloadSerializer()
 
 
 class SQLite3AckQueueTest(unittest.TestCase):
@@ -385,6 +406,148 @@ class SQLite3AckQueueTest(unittest.TestCase):
         q.nack(item)
         self.assertEqual(item, "val2")
 
+    def test_unparseable_task_bypasses_and_healthy_tasks_continue(self):
+        q = self.queue_class(
+            self.path, serializer=versioned_payload_serializer
+        )
+        q._insert_into(b'{"version": 1}', 0.0)
+        healthy_id = q.put({'version': 2, 'name': 'healthy'})
+
+        item = q.get(raw=True, block=False)
+
+        self.assertEqual(item['pqid'], healthy_id)
+        self.assertEqual(item['data'], {'version': 2, 'name': 'healthy'})
+        self.assertRaises(Empty, q.get, block=False)
+        self.assertEqual(q.bypass_count(), 1)
+        self.assertEqual(q.qsize(), 0)
+        bypassed = q.get_bypass_nowait()
+        self.assertEqual(bypassed['pqid'], 1)
+        self.assertEqual(bypassed['data'], b'{"version": 1}')
+
+    def test_bypassed_task_remains_bypassed_after_restart(self):
+        q = self.queue_class(
+            self.path, serializer=versioned_payload_serializer
+        )
+        q._insert_into(b'{"version": 1}', 0.0)
+        healthy_id = q.put({'version': 2})
+
+        q.get(block=False)
+        del q
+
+        q = self.queue_class(
+            self.path, serializer=versioned_payload_serializer
+        )
+        self.assertEqual(q.get(raw=True, block=False)['pqid'], healthy_id)
+        self.assertRaises(Empty, q.get, block=False)
+        self.assertEqual(q.bypass_count(), 1)
+        self.assertEqual(q.qsize(), 0)
+        bypassed = q.get_bypass_nowait()
+        self.assertEqual(bypassed['data'], b'{"version": 1}')
+
+    def test_export_distinguishes_bypassed_unacknowledged_and_failed(self):
+        q = self.queue_class(
+            self.path, serializer=versioned_payload_serializer
+        )
+        bypassed_id = q._insert_into(b'{"version": 1}', 0.0)
+        unacknowledged_id = q.put({'version': 2})
+        failed_id = q.put({'version': 2})
+        q.get(block=False)
+        if self.queue_class is FILOSQLiteAckQueue:
+            while True:
+                try:
+                    q.get(block=False)
+                except Empty:
+                    break
+        q.ack_failed(id=failed_id)
+
+        exported = q.export_tasks()
+
+        self.assertEqual(
+            [item['pqid'] for item in exported['bypassed']],
+            [bypassed_id],
+        )
+        self.assertEqual(exported['bypassed'][0]['data'], b'{"version": 1}')
+        self.assertEqual(
+            [item['pqid'] for item in exported['unacknowledged']],
+            [unacknowledged_id],
+        )
+        self.assertEqual(
+            [item['pqid'] for item in exported['failed']], [failed_id]
+        )
+
+    def test_bypassed_task_can_requeue_for_compatible_consumer(self):
+        q = self.queue_class(
+            self.path, serializer=versioned_payload_serializer
+        )
+        bypassed_id = q._insert_into(b'{"version": 1}', 0.0)
+        self.assertRaises(Empty, q.get, block=False)
+        self.assertEqual(q.bypass_count(), 1)
+
+        self.assertEqual(q.requeue_bypass(bypassed_id), bypassed_id)
+        self.assertEqual(q.bypass_count(), 0)
+        self.assertEqual(q.ready_count(), 1)
+
+    def test_unacknowledged_task_resumes_after_restart(self):
+        q = self.queue_class(self.path)
+        item_id = q.put({'version': 2})
+        q.get(raw=True, block=False)
+        self.assertEqual(q.unack_count(), 1)
+        del q
+
+        q = self.queue_class(self.path)
+        self.assertEqual(q.unack_count(), 0)
+        self.assertEqual(q.ready_count(), 1)
+        self.assertEqual(q.get(raw=True, block=False)['pqid'], item_id)
+
+    def test_interleaved_legacy_payloads_do_not_block_healthy_queue(self):
+        legacy_count = 128
+        healthy_count = 512
+        q = self.queue_class(
+            self.path,
+            serializer=versioned_payload_serializer,
+            multithreading=True,
+        )
+        expected_healthy_ids = []
+        for index in range(legacy_count + healthy_count):
+            if index % 5 == 0:
+                q._insert_into(b'{"version": 1}', float(index))
+            else:
+                expected_healthy_ids.append(
+                    q.put({'version': 2, 'index': index})
+                )
+
+        select_count = 0
+        original_select = q._select
+
+        def counted_select(*args, **kwargs):
+            nonlocal select_count
+            select_count += 1
+            return original_select(*args, **kwargs)
+
+        q._select = counted_select
+        delivered_ids = []
+        for _ in range(healthy_count):
+            delivered_ids.append(q.get(raw=True, block=False)['pqid'])
+        if self.queue_class is FILOSQLiteAckQueue:
+            self.assertRaises(Empty, q.get, block=False)
+
+        self.assertEqual(
+            sorted(delivered_ids), sorted(expected_healthy_ids)
+        )
+        self.assertEqual(q.bypass_count(), legacy_count)
+        self.assertLessEqual(select_count / healthy_count, 4.0)
+        q._select = original_select
+
+        del q
+        q = self.queue_class(
+            self.path,
+            serializer=versioned_payload_serializer,
+            multithreading=True,
+        )
+        bypassed_ids = [item['pqid'] for item in q.bypass_tasks()]
+        self.assertEqual(len(bypassed_ids), legacy_count)
+        self.assertEqual(len(set(bypassed_ids)), legacy_count)
+
 
 class SQLite3QueueInMemory(SQLite3AckQueueTest):
     def setUp(self):
@@ -420,6 +583,15 @@ class SQLite3QueueInMemory(SQLite3AckQueueTest):
         self.skipTest('In memory queue is always new.')
 
     def test_resume_unack(self):
+        self.skipTest('Memory based sqlite is not persistent.')
+
+    def test_bypassed_task_remains_bypassed_after_restart(self):
+        self.skipTest('Memory based sqlite is not persistent.')
+
+    def test_unacknowledged_task_resumes_after_restart(self):
+        self.skipTest('Memory based sqlite is not persistent.')
+
+    def test_interleaved_legacy_payloads_do_not_block_healthy_queue(self):
         self.skipTest('Memory based sqlite is not persistent.')
 
 
@@ -520,3 +692,18 @@ class SQLite3UniqueAckQueueTest(SQLite3AckQueueTest):
         del q
         q = self.queue_class(self.path)
         self.assertEqual(2, q.size)
+
+    def test_unparseable_task_bypasses_and_healthy_tasks_continue(self):
+        self.skipTest('Unique queue rejects duplicate legacy payloads.')
+
+    def test_bypassed_task_remains_bypassed_after_restart(self):
+        self.skipTest('Unique queue rejects duplicate legacy payloads.')
+
+    def test_export_distinguishes_bypassed_unacknowledged_and_failed(self):
+        self.skipTest('Unique queue rejects duplicate payloads.')
+
+    def test_bypassed_task_can_requeue_for_compatible_consumer(self):
+        self.skipTest('Unique queue rejects duplicate legacy payloads.')
+
+    def test_interleaved_legacy_payloads_do_not_block_healthy_queue(self):
+        self.skipTest('Unique queue rejects duplicate legacy payloads.')

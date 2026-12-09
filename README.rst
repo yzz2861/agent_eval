@@ -268,6 +268,16 @@ Acknowledgment Queue
     >>> ackq.nack(item)  # Mark for retry
     >>> ackq.ack_failed(item)  # Mark as failed
 
+Tasks that cannot be deserialized are moved to a bypass state without ever
+being returned to the current consumer. Their original bytes remain available
+to a compatible consumer:
+
+.. code-block:: python
+
+    >>> ackq.bypass_tasks()
+    >>> ackq.export_tasks()  # bypassed, unacknowledged, and failed tasks
+    >>> ackq.requeue_bypass(item_id)
+
 MySQL Queue
 ^^^^^^^^^^^
 
