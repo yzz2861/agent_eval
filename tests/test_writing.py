@@ -79,6 +79,127 @@ def test_asyncwriter_no_stored():
             assert sorted([int(id) for id in r.lexicon("id")]) == list(range(20))
 
 
+def test_asyncwriter_cancel_states():
+    schema = fields.Schema(id=fields.ID(stored=True))
+    with TempIndex(schema, "asynccancelstate") as ix:
+        # In an idle environment the writer is acquired immediately and
+        # cancel() cancels it directly
+        w = writing.AsyncWriter(ix)
+        w.add_document(id=u"alfa")
+        assert w.cancel() == writing.AsyncWriter.CANCELLED
+        assert w.state == writing.AsyncWriter.CANCELLED
+        # Cancelling is an idempotent terminal state
+        assert w.cancel() == writing.AsyncWriter.CANCELLED
+        with ix.reader() as r:
+            assert b(u"alfa") not in list(r.lexicon("id"))
+
+        # A writer that already committed reports the committed identity
+        w = writing.AsyncWriter(ix)
+        w.add_document(id=u"bravo")
+        w.commit()
+        assert w.state == writing.AsyncWriter.COMMITTED
+        assert w.cancel() == writing.AsyncWriter.COMMITTED
+        with ix.reader() as r:
+            assert b(u"bravo") in list(r.lexicon("id"))
+
+        # A buffered writer that committed in the background also reports
+        # the committed identity
+        lock = ix.lock("WRITELOCK")
+        assert lock.acquire()
+        try:
+            w = writing.AsyncWriter(ix)
+            w.add_document(id=u"charlie")
+            w.commit()
+        finally:
+            lock.release()
+        w.join(5.0)
+        assert not w.is_alive()
+        assert w.cancel() == writing.AsyncWriter.COMMITTED
+        with ix.reader() as r:
+            assert b(u"charlie") in list(r.lexicon("id"))
+
+        # Committing a cancelled writer is an error
+        w = writing.AsyncWriter(ix)
+        w.add_document(id=u"delta")
+        assert w.cancel() == writing.AsyncWriter.CANCELLED
+        with pytest.raises(writing.IndexingError):
+            w.commit()
+
+
+def test_asyncwriter_cancel_contended():
+    schema = fields.Schema(id=fields.ID(stored=True), text=fields.TEXT)
+    with TempIndex(schema, "asynccancel") as ix:
+        # Seed a document so we can verify readers still work while the
+        # write lock is held by another party
+        w = ix.writer()
+        w.add_document(id=u"seed", text=u"seed")
+        w.commit()
+
+        # Simulate another process holding the write lock for 500ms
+        writelock = ix.lock("WRITELOCK")
+        assert writelock.acquire()
+        held_at = time.time()
+        try:
+            cancelled = []
+            keepers = []
+            # 48 requests that wait for the lock and are then cancelled
+            for i in xrange(48):
+                w = writing.AsyncWriter(ix)
+                w.add_document(id=u"cancel-%d" % i, text=u"cancelled")
+                w.commit()
+                cancelled.append(w)
+            # A group of normal commits that must still be published
+            for i in xrange(8):
+                w = writing.AsyncWriter(ix)
+                w.add_document(id=u"keep-%d" % i, text=u"keeper")
+                w.commit()
+                keepers.append(w)
+
+            # Cancelling a waiting request must return within 100ms
+            for w in cancelled:
+                start = time.time()
+                result = w.cancel()
+                assert time.time() - start < 0.1
+                assert result == writing.AsyncWriter.CANCELLED
+
+            # While the lock is held, the original readers still work and
+            # none of the queued updates are visible yet
+            with ix.reader() as r:
+                ids = list(r.lexicon("id"))
+                assert b(u"seed") in ids
+                assert b(u"cancel-0") not in ids
+                assert b(u"keep-0") not in ids
+        finally:
+            # Hold the lock for 500ms total, then release it
+            remaining = 0.5 - (time.time() - held_at)
+            if remaining > 0:
+                time.sleep(remaining)
+            writelock.release()
+
+        # Within 1s of the lock release, all cancelled requests must have
+        # exited waiting and released their resources
+        for w in cancelled:
+            w.join(1.0)
+            assert not w.is_alive()
+            assert w.events == []
+            assert w.state == writing.AsyncWriter.CANCELLED
+        for w in keepers:
+            w.join(5.0)
+            assert not w.is_alive()
+            assert w.state == writing.AsyncWriter.COMMITTED
+
+        # After the background threads finish, reopen the index: the
+        # cancelled updates must not be in the index, but the normal
+        # commits must be
+        with ix.reader() as r:
+            ids = list(r.lexicon("id"))
+        assert b(u"seed") in ids
+        for i in xrange(48):
+            assert b(u"cancel-%d" % i) not in ids
+        for i in xrange(8):
+            assert b(u"keep-%d" % i) in ids
+
+
 def test_updates():
     schema = fields.Schema(id=fields.ID(unique=True, stored=True))
     ix = RamStorage().create_index(schema)

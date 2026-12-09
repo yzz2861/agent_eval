@@ -26,7 +26,7 @@
 # policies, either expressed or implied, of Matt Chaput.
 
 from __future__ import with_statement
-import threading, time
+import threading
 from bisect import bisect_right
 from contextlib import contextmanager
 
@@ -978,6 +978,15 @@ class AsyncWriter(threading.Thread, IndexWriter):
     >>> writer = AsyncWriter(myindex)
     """
 
+    # Possible states of the writer. The writer starts out OPEN, then moves
+    # to COMMITTING when it enters the non-rollbackable commit phase, and
+    # finally to COMMITTED. Calling cancel() while the writer is still OPEN
+    # moves it to CANCELLED. COMMITTED and CANCELLED are terminal states.
+    OPEN = "open"
+    COMMITTING = "committing"
+    COMMITTED = "committed"
+    CANCELLED = "cancelled"
+
     def __init__(self, index, delay=0.25, writerargs=None):
         """
         :param index: the :class:`whoosh.index.Index` to write to.
@@ -993,10 +1002,22 @@ class AsyncWriter(threading.Thread, IndexWriter):
         self.writerargs = writerargs or {}
         self.delay = delay
         self.events = []
+        self._state_lock = threading.Lock()
+        self._wstate = self.OPEN
+        # Set when the writer reaches a terminal state
+        self._done = threading.Event()
         try:
             self.writer = self.index.writer(**self.writerargs)
         except LockError:
             self.writer = None
+
+    @property
+    def state(self):
+        """The current state of the writer: one of "open", "committing",
+        "committed", or "cancelled".
+        """
+
+        return self._wstate
 
     def reader(self):
         return self.index.reader()
@@ -1006,6 +1027,8 @@ class AsyncWriter(threading.Thread, IndexWriter):
         return Searcher(self.reader(), fromindex=self.index, **kwargs)
 
     def _record(self, method, args, kwargs):
+        if self._wstate == self.CANCELLED:
+            raise IndexingError("This writer has been cancelled")
         if self.writer:
             getattr(self.writer, method)(*args, **kwargs)
         else:
@@ -1013,15 +1036,42 @@ class AsyncWriter(threading.Thread, IndexWriter):
 
     def run(self):
         self.running = True
-        writer = self.writer
-        while writer is None:
-            try:
-                writer = self.index.writer(**self.writerargs)
-            except LockError:
-                time.sleep(self.delay)
-        for method, args, kwargs in self.events:
-            getattr(writer, method)(*args, **kwargs)
-        writer.commit(*self.commitargs, **self.commitkwargs)
+        try:
+            writer = self.writer
+            while writer is None:
+                if self._wstate == self.CANCELLED:
+                    return
+                try:
+                    writer = self.index.writer(**self.writerargs)
+                except LockError:
+                    # Wait to retry the lock, but wake up immediately if the
+                    # writer is cancelled in the meantime
+                    self._done.wait(self.delay)
+
+            # Decide whether to commit or cancel while holding the state
+            # lock, so a racing cancel() call has a stable criterion: if
+            # cancel() runs first, this writer gives up the write lock
+            # without publishing anything; if this writer enters the
+            # non-rollbackable commit phase first, cancel() reports the
+            # committed identity.
+            with self._state_lock:
+                cancelled = self._wstate == self.CANCELLED
+                if not cancelled:
+                    self._wstate = self.COMMITTING
+            if cancelled:
+                # Give up the write lock without publishing the buffered
+                # events
+                writer.cancel()
+                return
+
+            for method, args, kwargs in self.events:
+                getattr(writer, method)(*args, **kwargs)
+            writer.commit(*self.commitargs, **self.commitkwargs)
+            with self._state_lock:
+                self._wstate = self.COMMITTED
+        finally:
+            self.events = []
+            self._done.set()
 
     def delete_document(self, *args, **kwargs):
         self._record("delete_document", args, kwargs)
@@ -1042,15 +1092,54 @@ class AsyncWriter(threading.Thread, IndexWriter):
         self._record("delete_by_term", args, kwargs)
 
     def commit(self, *args, **kwargs):
-        if self.writer:
+        if self.writer is not None:
+            # We got a real writer when this object was created
+            with self._state_lock:
+                if self._wstate != self.OPEN:
+                    raise IndexingError("This writer is closed")
+                self._wstate = self.COMMITTING
             self.writer.commit(*args, **kwargs)
+            with self._state_lock:
+                self._wstate = self.COMMITTED
+            self._done.set()
         else:
-            self.commitargs, self.commitkwargs = args, kwargs
+            with self._state_lock:
+                if self._wstate != self.OPEN:
+                    raise IndexingError("This writer is closed")
+                self.commitargs, self.commitkwargs = args, kwargs
             self.start()
 
     def cancel(self, *args, **kwargs):
-        if self.writer:
-            self.writer.cancel(*args, **kwargs)
+        """Cancels this writer.
+
+        Returns "cancelled" if the cancellation was accepted. This is a
+        terminal state: the buffered changes will never be published, even
+        if the writer later acquires the write lock.
+
+        If the writer already entered the non-rollbackable commit phase,
+        the cancellation is not accepted and this method returns the
+        committed identity "committed" instead.
+        """
+
+        with self._state_lock:
+            state = self._wstate
+            if state == self.OPEN:
+                self._wstate = self.CANCELLED
+                self.events = []
+                writer = self.writer
+            else:
+                writer = None
+
+        if state == self.OPEN:
+            if writer is not None:
+                writer.cancel()
+            self._done.set()
+            return self.CANCELLED
+        if state == self.CANCELLED:
+            # Cancelling is idempotent
+            return self.CANCELLED
+        # COMMITTING or COMMITTED: the commit phase can't be rolled back
+        return self.COMMITTED
 
 
 # Ex post factor functions
