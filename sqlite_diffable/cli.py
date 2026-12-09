@@ -5,6 +5,19 @@ import sqlite_utils
 import sqlite3
 import sys
 
+from .migration import (
+    MISSING,
+    MigrationError,
+    connect_database,
+    load_table_receipts,
+    migrate_database,
+    migrate_snapshot_directory,
+    migration_status,
+    recover_migration,
+    verify_receipts,
+    verify_snapshot_directory,
+)
+
 
 @click.group()
 @click.version_option()
@@ -114,6 +127,207 @@ def load(dbpath, directory, replace):
             if line.strip()
         )
         db[info["name"]].insert_all(rows)
+
+
+@cli.command(name="migrate")
+@click.argument(
+    "dbpath",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    required=True,
+)
+@click.option("--table", required=True, help="Table receiving the added column")
+@click.option("--column", required=True, help="New column name")
+@click.option("--type", "column_type", default="TEXT", show_default=True)
+@click.option(
+    "--default",
+    "default_value",
+    default=None,
+    help="String default for existing rows (use --default-json for other types)",
+)
+@click.option(
+    "--default-json",
+    "default_json",
+    default=None,
+    help='JSON default, such as 0, true, null, or "normal"',
+)
+@click.option("--not-null", is_flag=True, help="Add a NOT NULL column")
+@click.option(
+    "--preserve",
+    multiple=True,
+    default=("manifest",),
+    show_default=True,
+    help="Unchanged tables to fingerprint and verify",
+)
+@click.option(
+    "--receipt",
+    type=click.Path(file_okay=True, dir_okay=False),
+    default=None,
+    help="Write the JSON migration receipt to this path",
+)
+@click.option(
+    "--measure-wal", is_flag=True, help="Include WAL frame metrics in the receipt"
+)
+def migrate_command(
+    dbpath,
+    table,
+    column,
+    column_type,
+    default_value,
+    default_json,
+    not_null,
+    preserve,
+    receipt,
+    measure_wal,
+):
+    """Add one column with ALTER TABLE without rewriting preserved tables."""
+    if default_json is not None:
+        try:
+            default = json.loads(default_json)
+        except json.JSONDecodeError as exc:
+            raise click.ClickException(f"Invalid --default-json: {exc}") from exc
+    elif default_value is not None:
+        default = default_value
+    else:
+        default = MISSING
+    try:
+        result = migrate_database(
+            dbpath,
+            table,
+            column,
+            column_type=column_type,
+            default=default,
+            not_null=not_null,
+            preserve_tables=preserve,
+            receipt_path=receipt,
+            measure_wal=measure_wal,
+        )
+    except MigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise click.ClickException(f"SQLite migration failed: {exc}") from exc
+    except OSError as exc:
+        raise click.ClickException(f"Migration could not access files: {exc}") from exc
+    click.echo(
+        json.dumps(result.to_dict(), ensure_ascii=False, indent=2, sort_keys=True)
+    )
+
+
+@cli.command(name="migration-status")
+@click.argument(
+    "dbpath",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    required=True,
+)
+@click.option("--table", default=None)
+@click.option("--column", default=None)
+def migration_status_command(dbpath, table, column):
+    """Show persisted migration plans and the current column state."""
+    try:
+        payload = migration_status(dbpath, table, column)
+    except MigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+@cli.command(name="recover-migration")
+@click.argument(
+    "dbpath",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    required=True,
+)
+@click.option("--table", default=None)
+@click.option("--column", default=None)
+def recover_migration_command(dbpath, table, column):
+    """Resume a planned additive migration after the process was interrupted."""
+    try:
+        result = recover_migration(dbpath, table, column)
+    except MigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise click.ClickException(f"SQLite recovery failed: {exc}") from exc
+    click.echo(
+        json.dumps(result.to_dict(), ensure_ascii=False, indent=2, sort_keys=True)
+    )
+
+
+@cli.command(name="verify-snapshot")
+@click.argument(
+    "dbpath",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    required=True,
+)
+@click.argument(
+    "directory",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True),
+    required=True,
+)
+def verify_snapshot_command(dbpath, directory):
+    """Verify every metadata/NDJSON table against a SQLite database."""
+    try:
+        report = verify_snapshot_directory(dbpath, directory)
+    except MigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        json.dumps(report.to_dict(), ensure_ascii=False, indent=2, sort_keys=True)
+    )
+    if not report.ok:
+        raise click.ClickException("Snapshot verification failed")
+
+
+@cli.command(name="verify-receipt")
+@click.argument(
+    "dbpath",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    required=True,
+)
+@click.argument(
+    "receipt",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    required=True,
+)
+def verify_receipt_command(dbpath, receipt):
+    """Verify saved row-level receipts after reopening a database."""
+    try:
+        receipts = load_table_receipts(receipt)
+        connection = connect_database(dbpath, read_only=True)
+        try:
+            report = verify_receipts(connection, receipts)
+        finally:
+            connection.close()
+    except (MigrationError, OSError, json.JSONDecodeError, sqlite3.Error) as exc:
+        raise click.ClickException(f"Receipt verification failed: {exc}") from exc
+    click.echo(
+        json.dumps(report.to_dict(), ensure_ascii=False, indent=2, sort_keys=True)
+    )
+    if not report.ok:
+        raise click.ClickException("Row-level receipt verification failed")
+
+
+@cli.command(name="migrate-snapshot")
+@click.argument(
+    "dbpath",
+    type=click.Path(exists=True, file_okay=True, dir_okay=False),
+    required=True,
+)
+@click.argument(
+    "directory",
+    type=click.Path(exists=True, file_okay=False, dir_okay=True),
+    required=True,
+)
+@click.option(
+    "--receipt",
+    type=click.Path(file_okay=True, dir_okay=False),
+    default=None,
+)
+def migrate_snapshot_command(dbpath, directory, receipt):
+    """Apply one additive column described by a diffable snapshot directory."""
+    try:
+        payload = migrate_snapshot_directory(dbpath, directory, receipt_path=receipt)
+    except MigrationError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except sqlite3.Error as exc:
+        raise click.ClickException(f"SQLite snapshot migration failed: {exc}") from exc
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
 
 
 @cli.command()

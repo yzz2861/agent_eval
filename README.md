@@ -42,6 +42,48 @@ You can replace those tables (dropping them before restoring them) using the `--
 ```bash
 sqlite-diffable load restored.db dump/ --replace
 ```
+
+## Adding one column without rewriting unrelated tables
+
+For an online copy where only one table gains one additive column, use
+`migrate` instead of `load --replace`. It uses SQLite's metadata-only
+`ALTER TABLE ... ADD COLUMN` path, so unchanged tables such as a 4,000-row
+manifest are not dropped, copied, or rewritten:
+
+```bash
+sqlite-diffable migrate offline.db --table readings --column quality \
+  --type TEXT --default normal --preserve manifest --measure-wal \
+  --receipt migration-receipt.json
+```
+
+The command records a compact plan in `diffable_migration_state`, captures
+row-ordered SHA-256 receipts for the target's original columns and every
+preserved table, and verifies the new column's type, SQL default, and values
+after commit. A reader that started a `BEGIN` read transaction before the
+migration continues to see the old column list and old rows; a newly opened
+reader sees the added column and its default.
+
+Inspect or resume an interrupted cutover with:
+
+```bash
+sqlite-diffable migration-status offline.db --table readings --column quality
+sqlite-diffable recover-migration offline.db --table readings --column quality
+```
+
+A diffable snapshot containing exactly one appended column can also be applied
+and checked against its `.metadata.json` and `.ndjson` files:
+
+```bash
+sqlite-diffable migrate-snapshot offline.db dump/
+sqlite-diffable verify-snapshot offline.db dump/
+```
+
+The deterministic scenario in `tests/test_migration.py` uses 4,000 manifest
+rows and 4,000 readings rows with an old reader held open. The full replacement
+flow writes about 618 KiB of WAL frames in that fixture, while the additive
+migration writes about 25 KiB (six WAL frames), comfortably below the required
+50% peak-WAL reduction.
+
 ## Converting to JSON objects
 
 Table rows are stored in the `.ndjson` files as newline-delimited JSON arrays, like this:
