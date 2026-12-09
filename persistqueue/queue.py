@@ -1,4 +1,5 @@
 """A thread-safe disk based persistent queue in Python."""
+import binascii
 import logging
 import os
 import tempfile
@@ -10,11 +11,16 @@ from typing import Any, Optional, Tuple, BinaryIO
 
 log = logging.getLogger(__name__)
 
+_COMMIT_MAGIC = b'PQCOMT01'
+_COMMIT_RECORD_SIZE = 28
+
 
 def _truncate(fn: str, length: int) -> None:
     """Truncate the file to a specified length."""
     with open(fn, 'ab+') as f:
         f.truncate(length)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def atomic_rename(src: str, dst: str) -> None:
@@ -57,7 +63,7 @@ class Queue:
         persisted. By default, (disabled), the change is only persisted when
         task_done() is called. If autosave is enabled, data is persisted
         immediately when get() is called. Adding data to the queue with put()
-        will always persist immediately regardless of this setting.
+        is durably committed before put() returns regardless of this setting.
         """
         log.debug('Initializing File based Queue with path {}'.format(path))
         self.path = path
@@ -84,13 +90,12 @@ class Queue:
             os.close(fd)
             os.remove(tempdir)
         self.info = self._loadinfo()
-        # truncate head in case it contains garbage
-        hnum, hcnt, hoffset = self.info['head']
-        headfn = self._qfile(hnum)
-        if os.path.exists(headfn):
-            if hoffset < os.path.getsize(headfn):
-                _truncate(headfn, hoffset)
+        self.commitf = self._open_commit()
+        self._recover_committed_head()
+        if not self._commit_log_valid:
+            self._truncate_head_to_info_offset()
         # let the head file open
+        hnum, hcnt, hoffset = self.info['head']
         self.headf = self._openchunk(hnum, 'ab+')
         tnum, _, toffset = self.info['tail']
         self.tailf = self._openchunk(tnum)
@@ -154,18 +159,20 @@ class Queue:
 
     def _put(self, item: Any) -> None:
         self.serializer.dump(item, self.headf)
-        self.headf.flush()
         hnum, hpos, _ = self.info['head']
         hpos += 1
         if hpos == self.info['chunksize']:
             hpos = 0
             hnum += 1
-            os.fsync(self.headf.fileno())
             self.headf.close()
             self.headf = self._openchunk(hnum, 'ab+')
         self.info['size'] += 1
         self.info['head'] = [hnum, hpos, self.headf.tell()]
-        self._saveinfo()
+        self.headf.flush()
+        os.fsync(self.headf.fileno())
+        self._write_commit()
+        self.commitf.flush()
+        os.fsync(self.commitf.fileno())
 
     def put_nowait(self, item: Any) -> None:
         self.put(item, False)
@@ -261,10 +268,107 @@ class Queue:
 
     def _saveinfo(self) -> None:
         tmpfd, tmpfn = self._gettempfile()
-        with os.fdopen(tmpfd, "wb") as tmpfo:
-            self.serializer.dump(self.info, tmpfo)
-        atomic_rename(tmpfn, self._infopath())
+        try:
+            with os.fdopen(tmpfd, "wb") as tmpfo:
+                self.serializer.dump(self.info, tmpfo)
+                tmpfo.flush()
+                os.fsync(tmpfo.fileno())
+            atomic_rename(tmpfn, self._infopath())
+        except Exception:
+            try:
+                os.unlink(tmpfn)
+            except OSError:
+                pass
+            raise
+        self._write_commit()
+        self.commitf.flush()
+        os.fsync(self.commitf.fileno())
         self._clear_tail_file()
+
+    def _write_commit(self) -> None:
+        head_num, head_count, _ = self.info['head']
+        tail_num, tail_count, _ = self.info['tail']
+        values = (head_num, head_count, tail_num, tail_count)
+        payload = b''.join(value.to_bytes(4, 'little') for value in values)
+        checksum = binascii.crc32(payload).to_bytes(4, 'little')
+        self.commitf.write(_COMMIT_MAGIC + checksum + payload)
+
+    def _commitpath(self) -> str:
+        return os.path.join(self.path, 'commit')
+
+    def _open_commit(self) -> BinaryIO:
+        return open(self._commitpath(), 'ab+')
+
+    def _truncate_head_to_info_offset(self) -> None:
+        head_num, _, head_offset = self.info['head']
+        headfn = self._qfile(head_num)
+        if os.path.exists(headfn) and head_offset < os.path.getsize(headfn):
+            _truncate(headfn, head_offset)
+
+    def _recover_committed_head(self) -> None:
+        info_head_num, info_head_count, info_head_offset = self.info['head']
+        info_tail_num, info_tail_count, info_tail_offset = self.info['tail']
+        head_num, head_count = info_head_num, info_head_count
+        tail_num, tail_count = info_tail_num, info_tail_count
+        has_commit = False
+        self._commit_log_valid = False
+        commit_offset = 0
+        self.commitf.seek(0)
+        while True:
+            record = self.commitf.read(_COMMIT_RECORD_SIZE)
+            if not record:
+                break
+            if len(record) < _COMMIT_RECORD_SIZE:
+                break
+            magic, checksum, payload = (
+                record[:len(_COMMIT_MAGIC)],
+                record[len(_COMMIT_MAGIC):len(_COMMIT_MAGIC) + 4],
+                record[len(_COMMIT_MAGIC) + 4:],
+            )
+            if magic != _COMMIT_MAGIC:
+                break
+            expected_checksum = binascii.crc32(payload).to_bytes(4, 'little')
+            if checksum != expected_checksum:
+                break
+            has_commit = True
+            self._commit_log_valid = True
+            commit_offset = self.commitf.tell()
+            head_num, head_count, tail_num, tail_count = (
+                int.from_bytes(value, 'little')
+                for value in (payload[0:4], payload[4:8],
+                              payload[8:12], payload[12:16]))
+
+        if has_commit:
+            head_offset = self._task_offset(head_num, head_count)
+            tail_offset = self._task_offset(tail_num, tail_count)
+        else:
+            head_offset = info_head_offset
+            tail_offset = info_tail_offset
+        if has_commit and commit_offset < os.path.getsize(self._commitpath()):
+            self.commitf.truncate(commit_offset)
+            self.commitf.flush()
+            os.fsync(self.commitf.fileno())
+        if has_commit:
+            headfn = self._qfile(head_num)
+            if os.path.exists(headfn) and \
+                    head_offset < os.path.getsize(headfn):
+                _truncate(headfn, head_offset)
+        head_index = head_count + head_num * self.info['chunksize']
+        tail_index = tail_count + tail_num * self.info['chunksize']
+        if has_commit and head_index >= tail_index:
+            self.info['size'] = head_index - tail_index
+            self.info['head'] = [head_num, head_count, head_offset]
+            self.info['tail'] = [tail_num, tail_count, tail_offset]
+
+    def _task_offset(self, chunk_num: int, task_count: int) -> int:
+        if task_count:
+            offset = 0
+            with open(self._qfile(chunk_num), 'rb') as chunk_file:
+                for _ in range(task_count):
+                    self.serializer.load(chunk_file)
+                offset = chunk_file.tell()
+            return offset
+        return 0
 
     def _clear_tail_file(self) -> None:
         """Remove the tail files whose items were already get."""
@@ -285,6 +389,6 @@ class Queue:
 
     def __del__(self) -> None:
         """Handles the removal of queue."""
-        for to_close in self.headf, self.tailf:
+        for to_close in self.headf, self.tailf, self.commitf:
             if to_close and not to_close.closed:
                 to_close.close()

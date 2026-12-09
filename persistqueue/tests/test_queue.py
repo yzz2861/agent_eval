@@ -7,25 +7,38 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 import pytest
 from collections import namedtuple
 from threading import Thread
 
+from persistqueue import Queue, Empty, Full
 from persistqueue.serializers import json as serializers_json
 from persistqueue.serializers import pickle as serializers_pickle
-from persistqueue.serializers import msgpack as serializers_msgpack
-from persistqueue.serializers import cbor2 as serializers_cbor2
-
-from persistqueue import Queue, Empty, Full
+try:
+    from persistqueue.serializers import msgpack as serializers_msgpack
+except ModuleNotFoundError:
+    serializers_msgpack = None
+try:
+    from persistqueue.serializers import cbor2 as serializers_cbor2
+except ModuleNotFoundError:
+    serializers_cbor2 = None
 
 # map keys as params for readable errors from pytest
 serializer_params = [
     pytest.param({}, id="serializer=default"),
     pytest.param({"serializer": serializers_json}, id="serializer=json"),
-    pytest.param({"serializer": serializers_msgpack}, id="serializer=msgpack"),
-    pytest.param({"serializer": serializers_cbor2}, id="serializer=cbor2"),
     pytest.param({"serializer": serializers_pickle}, id="serializer=pickle"),
 ]
+if serializers_msgpack is not None:
+    serializer_params.append(
+        pytest.param(
+            {"serializer": serializers_msgpack}, id="serializer=msgpack"))
+if serializers_cbor2 is not None:
+    serializer_params.append(
+        pytest.param(
+            {"serializer": serializers_cbor2}, id="serializer=cbor2"))
 
 
 @pytest.fixture(autouse=True)
@@ -50,6 +63,7 @@ class TestPersist:
 
     @pytest.mark.parametrize('name', ['pickle', 'json', 'msgpack', 'cbor2'])
     def test_documented_serializer_import(self, queue_path, name):
+        pytest.importorskip(name)
         code = textwrap.dedent('''
             import importlib
             import sys
@@ -210,6 +224,202 @@ class TestPersist:
         q.join()
         with pytest.raises(Empty):
             q.get_nowait()
+
+    def test_put_commit_order_and_no_old_chunk_fsync(
+            self, queue_path, monkeypatch):
+        chunk_paths = {}
+        events = []
+        original_openchunk = Queue._openchunk
+        original_open_commit = Queue._open_commit
+        original_fsync = os.fsync
+
+        def track_openchunk(self, number, mode='rb'):
+            chunk = original_openchunk(self, number, mode)
+            chunk_paths[chunk.fileno()] = self._qfile(number)
+            return chunk
+
+        def track_fsync(fd):
+            events.append(chunk_paths.get(fd, 'metadata'))
+            return original_fsync(fd)
+
+        def track_open_commit(self):
+            commit = original_open_commit(self)
+            chunk_paths[commit.fileno()] = 'commit'
+            return commit
+
+        monkeypatch.setattr(Queue, '_openchunk', track_openchunk)
+        monkeypatch.setattr(os, 'fsync', track_fsync)
+        monkeypatch.setattr(Queue, '_open_commit', track_open_commit)
+
+        q = Queue(queue_path, chunksize=3)
+        q.put('var0')
+        q.put('var1')
+        q.put('var2')
+        events.clear()
+        q.put('var3')
+
+        assert events == [
+            os.path.join(queue_path, 'q00001'),
+            'commit',
+        ]
+
+    @pytest.mark.parametrize('confirmed_count', [1, 3])
+    def test_unconfirmed_data_fsync_failure_keeps_committed_boundary(
+            self, queue_path, monkeypatch, confirmed_count):
+        q = Queue(queue_path, chunksize=3)
+        for index in range(confirmed_count):
+            q.put('var%d' % index)
+        del q
+
+        q = Queue(queue_path, chunksize=3)
+        head_num, _, head_offset = q.info['head']
+        headfn = q._qfile(head_num)
+        original_fsync = os.fsync
+
+        def fail_head_fsync(fd):
+            if fd == q.headf.fileno():
+                raise OSError('simulated data fsync failure')
+            return original_fsync(fd)
+
+        monkeypatch.setattr(os, 'fsync', fail_head_fsync)
+        with pytest.raises(OSError):
+            q.put('uncommitted')
+        assert os.path.getsize(headfn) > head_offset
+
+        monkeypatch.undo()
+        del q
+        recovered = Queue(queue_path, chunksize=3)
+        assert recovered.qsize() == confirmed_count
+        assert os.path.getsize(headfn) == head_offset
+        for index in range(confirmed_count):
+            assert recovered.get() == 'var%d' % index
+        recovered.put('next-valid')
+        assert recovered.get() == 'next-valid'
+
+    def test_corrupted_commit_frame_keeps_committed_boundary(
+            self, queue_path):
+        q = Queue(queue_path, chunksize=3)
+        for index in range(3):
+            q.put('var%d' % index)
+        del q
+
+        q = Queue(queue_path, chunksize=3)
+        head_num, _, head_offset = q.info['head']
+        headfn = q._qfile(head_num)
+        commit_path = q._commitpath()
+        q.put('uncommitted')
+        assert os.path.getsize(headfn) > head_offset
+
+        del q
+        with open(commit_path, 'r+b') as commit_file:
+            commit_file.seek(-16, os.SEEK_END)
+            commit_file.write(b'\0')
+        recovered = Queue(queue_path, chunksize=3)
+        assert recovered.qsize() == 3
+        assert os.path.getsize(headfn) == head_offset
+        assert [recovered.get() for _ in range(3)] == [
+            'var0', 'var1', 'var2']
+        recovered.put('next-valid')
+        assert recovered.get() == 'next-valid'
+
+    def test_commit_failure_after_task_done_keeps_consumed_boundary(
+            self, queue_path, monkeypatch):
+        q = Queue(queue_path, chunksize=3)
+        for index in range(3):
+            q.put('var%d' % index)
+        assert q.get() == 'var0'
+        q.task_done()
+        del q
+
+        q = Queue(queue_path, chunksize=3)
+        head_num, _, head_offset = q.info['head']
+        headfn = q._qfile(head_num)
+        original_fsync = os.fsync
+
+        def fail_commit_fsync(fd):
+            if fd == q.headf.fileno():
+                return original_fsync(fd)
+            if fd == q.commitf.fileno():
+                raise OSError('simulated commit fsync failure')
+            return original_fsync(fd)
+
+        monkeypatch.setattr(os, 'fsync', fail_commit_fsync)
+        with pytest.raises(OSError):
+            q.put('uncommitted')
+
+        monkeypatch.undo()
+        del q
+        commit_path = os.path.join(queue_path, 'commit')
+        with open(commit_path, 'r+b') as commit_file:
+            commit_file.seek(-28, os.SEEK_END)
+            commit_file.truncate()
+        with open(headfn, 'r+b') as head_file:
+            head_file.truncate(head_offset)
+        recovered = Queue(queue_path, chunksize=3)
+        assert recovered.qsize() == 2
+        assert os.path.getsize(headfn) == head_offset
+        assert [recovered.get() for _ in range(2)] == ['var1', 'var2']
+
+    def test_four_producers_1024_tasks_are_durable(self, queue_path):
+        q = Queue(queue_path, chunksize=37)
+        errors = []
+
+        def producer(worker_id):
+            try:
+                for index in range(256):
+                    q.put('%02d-%03d' % (worker_id, index))
+            except Exception as error:
+                errors.append(error)
+
+        threads = [Thread(target=producer, args=(worker_id,))
+                   for worker_id in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert not errors
+        assert q.qsize() == 1024
+        del q
+
+        recovered = Queue(queue_path, chunksize=37)
+        assert recovered.qsize() == 1024
+        items = [recovered.get_nowait() for _ in range(1024)]
+        expected = ['%02d-%03d' % (worker_id, index)
+                    for worker_id in range(4)
+                    for index in range(256)]
+        assert sorted(items) == expected
+
+    @pytest.mark.slow
+    def test_single_commit_p95_latency_with_four_producers(
+            self, queue_path):
+        q = Queue(queue_path, chunksize=37)
+        latencies = []
+        latency_lock = threading.Lock()
+        errors = []
+
+        def producer(worker_id):
+            try:
+                for index in range(256):
+                    start = time.perf_counter()
+                    q.put('%02d-%03d' % (worker_id, index))
+                    elapsed_ms = (time.perf_counter() - start) * 1000
+                    with latency_lock:
+                        latencies.append(elapsed_ms)
+            except Exception as error:
+                errors.append(error)
+
+        threads = [Thread(target=producer, args=(worker_id,))
+                   for worker_id in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert not errors
+        assert len(latencies) == 1024
+        p95_index = int(len(latencies) * 0.95) - 1
+        assert sorted(latencies)[p95_index] <= 30.0
 
     @pytest.mark.parametrize("serializer", serializer_params)
     def test_garbage_on_head(self, queue_path, serializer):

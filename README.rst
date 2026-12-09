@@ -196,6 +196,11 @@ Examples
 File-based Queue
 ^^^^^^^^^^^^^^^^
 
+``Queue.put()`` flushes and fsyncs the data and fixed-size commit record
+before it returns. If a process or system failure occurs before the call
+returns, reopening the queue truncates uncommitted trailing bytes back to the
+last committed offset.
+
 .. code-block:: python
 
     >>> from persistqueue import Queue
