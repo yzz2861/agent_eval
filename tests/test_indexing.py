@@ -413,6 +413,163 @@ def test_reindex():
         assert ix.doc_count() == 3
 
 
+def test_update_replaces_pending_revision():
+    # Repeated update_document calls in one writer must leave only the last
+    # revision visible (no duplicate documents for the same unique key).
+    schema = fields.Schema(key=fields.ID(unique=True, stored=True),
+                           text=fields.TEXT(stored=True))
+    ix = RamStorage().create_index(schema)
+
+    with ix.writer() as w:
+        w.add_document(key=u("k1"), text=u("old"))
+
+    with ix.writer() as w:
+        w.update_document(key=u("k1"), text=u("alpha"))
+        w.update_document(key=u("k1"), text=u("beta"))
+
+    with ix.searcher() as s:
+        assert s.doc_count() == 1
+        assert s.document(key=u("k1")) == {"key": u("k1"),
+                                           "text": u("beta")}
+        assert not s.search(query.Term("text", u("alpha")))
+        assert s.search(query.Term("text", u("beta"))).scored_length() == 1
+
+
+def test_update_three_pending_revisions():
+    schema = fields.Schema(key=fields.ID(unique=True, stored=True),
+                           text=fields.TEXT(stored=True))
+    ix = RamStorage().create_index(schema)
+
+    with ix.writer() as w:
+        w.update_document(key=u("k1"), text=u("v1"))
+        w.update_document(key=u("k1"), text=u("v2"))
+        w.update_document(key=u("k1"), text=u("v3"))
+        # A different key keeps its own single revision
+        w.update_document(key=u("k2"), text=u("other"))
+
+    with ix.searcher() as s:
+        assert s.doc_count() == 2
+        assert s.document(key=u("k1"))["text"] == u("v3")
+        for word in (u("v1"), u("v2")):
+            assert not s.search(query.Term("text", word))
+        assert s.document(key=u("k2"))["text"] == u("other")
+
+
+def test_update_pending_cancel_keeps_old():
+    # Cancelling a batch of revisions must leave the old content untouched.
+    schema = fields.Schema(key=fields.ID(unique=True, stored=True),
+                           text=fields.TEXT(stored=True))
+    ix = RamStorage().create_index(schema)
+
+    with ix.writer() as w:
+        w.add_document(key=u("k1"), text=u("old"))
+
+    w = ix.writer()
+    w.update_document(key=u("k1"), text=u("alpha"))
+    w.update_document(key=u("k1"), text=u("beta"))
+    w.cancel()
+
+    with ix.searcher() as s:
+        assert s.doc_count() == 1
+        assert s.document(key=u("k1"))["text"] == u("old")
+
+
+def test_update_pending_survives_reopen_and_optimize():
+    schema = fields.Schema(key=fields.ID(unique=True, stored=True),
+                           text=fields.TEXT(stored=True))
+    with TempIndex(schema, "pendingreopen") as ix:
+        with ix.writer() as w:
+            w.add_document(key=u("k1"), text=u("old"))
+
+        with ix.writer() as w:
+            w.update_document(key=u("k1"), text=u("alpha"))
+            w.update_document(key=u("k1"), text=u("beta"))
+
+        # Reopening the index must still show only the final revision
+        reopened = ix.storage.open_index(ix.indexname)
+        with reopened.searcher() as s:
+            # Old segment (1 doc) plus the new segment with alpha + beta,
+            # where alpha is marked deleted
+            assert s.doc_count_all() == 3
+            assert s.doc_count() == 1
+            assert s.document(key=u("k1"))["text"] == u("beta")
+
+        # Optimizing must compact the deleted intermediate revisions away
+        ix.optimize()
+        with ix.searcher() as s:
+            assert s.doc_count_all() == 1
+            assert s.doc_count() == 1
+            assert s.document(key=u("k1"))["text"] == u("beta")
+            assert not s.search(query.Term("text", u("alpha")))
+
+
+def test_update_pending_numeric_unique():
+    schema = fields.Schema(num=fields.NUMERIC(unique=True, stored=True),
+                           text=fields.TEXT(stored=True))
+    ix = RamStorage().create_index(schema)
+
+    with ix.writer() as w:
+        w.update_document(num=7, text=u("alpha"))
+        w.update_document(num=7, text=u("beta"))
+
+    with ix.searcher() as s:
+        assert s.doc_count() == 1
+        assert s.document(num=7)["text"] == u("beta")
+
+
+def test_update_pending_multiple_unique_fields():
+    schema = fields.Schema(id=fields.ID(unique=True, stored=True),
+                           path=fields.ID(unique=True, stored=True),
+                           text=fields.TEXT(stored=True))
+    ix = RamStorage().create_index(schema)
+
+    with ix.writer() as w:
+        w.update_document(id=u("a"), path=u("/1"), text=u("one"))
+        w.update_document(id=u("a"), path=u("/1"), text=u("two"))
+        # A second document sharing no unique value is unaffected
+        w.update_document(id=u("b"), path=u("/2"), text=u("three"))
+
+    with ix.searcher() as s:
+        assert s.doc_count() == 2
+        assert s.document(id=u("a"))["text"] == u("two")
+        assert s.document(path=u("/1"))["text"] == u("two")
+
+
+def test_update_pending_searcher_generation_visibility():
+    # A searcher opened before the commit keeps the old results; a searcher
+    # opened after the commit sees only the final revision, and the batch
+    # publishes exactly one new generation.
+    schema = fields.Schema(key=fields.ID(unique=True, stored=True),
+                           text=fields.TEXT(stored=True))
+    with TempIndex(schema, "pendingvisibility") as ix:
+        with ix.writer() as w:
+            w.add_document(key=u("k1"), text=u("old"))
+
+        old_ix = ix.storage.open_index(ix.indexname)
+        old_searcher = old_ix.searcher()
+        old_generation = old_ix.latest_generation()
+        assert old_searcher.document(key=u("k1"))["text"] == u("old")
+
+        with ix.writer() as w:
+            w.update_document(key=u("k1"), text=u("alpha"))
+            w.update_document(key=u("k1"), text=u("beta"))
+
+        # The already-open view is unaffected by the commit
+        assert old_searcher.document(key=u("k1"))["text"] == u("old")
+        assert old_searcher.reader().generation() == old_generation
+
+        # The new view is exactly one generation newer and has no draft
+        new_ix = ix.storage.open_index(ix.indexname)
+        assert new_ix.latest_generation() == old_generation + 1
+        with new_ix.searcher() as s:
+            assert s.doc_count() == 1
+            assert s.document(key=u("k1"))["text"] == u("beta")
+            assert not s.search(query.Term("text", u("alpha")))
+            assert not s.search(query.Term("text", u("old")))
+
+        old_searcher.close()
+
+
 def test_noscorables1():
     values = [u("alfa"), u("bravo"), u("charlie"), u("delta"), u("echo"),
               u("foxtrot"), u("golf"), u("hotel"), u("india"), u("juliet"),

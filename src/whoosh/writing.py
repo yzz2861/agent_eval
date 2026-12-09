@@ -423,6 +423,12 @@ class IndexWriter(object):
                          if name in fields and field.unique]
         return unique_fields
 
+    def _delete_pending_documents(self, unique_fields, fields):
+        # Deletes documents added to this writer (but not yet committed) whose
+        # unique field values match the supplied fields. The default
+        # implementation has no way of tracking pending documents.
+        pass
+
     def update_document(self, **fields):
         """The keyword arguments map field names to the values to index/store.
 
@@ -461,15 +467,14 @@ class IndexWriter(object):
           delete all changed documents and then use ``add_document`` to add
           the replacements instead of using ``update_document``.
 
-        Note that this method will only replace a *committed* document;
-        currently it cannot replace documents you've added to the IndexWriter
-        but haven't yet committed. For example, if you do this:
+        Documents added by this writer but not yet committed are replaced as
+        well. For example, if you do this:
 
         >>> writer.update_document(unique_id=u"1", content=u"Replace me")
         >>> writer.update_document(unique_id=u"1", content=u"Replacement")
 
-        ...this will add two documents with the same value of ``unique_id``,
-        instead of the second document replacing the first.
+        ...only the second document is visible when the writer is committed;
+        the pending document added by the first call is deleted.
 
         See :meth:`Writer.add_document` for information on
         ``_stored_<fieldname>``, ``_<fieldname>_boost``, and ``_boost`` keyword
@@ -484,6 +489,9 @@ class IndexWriter(object):
                 docs = s._find_unique(uniqueterms)
                 for docnum in docs:
                     self.delete_document(docnum)
+            # Also delete earlier revisions of the same unique key that were
+            # added by this writer but are not visible to the searcher yet
+            self._delete_pending_documents(unique_fields, fields)
 
         # Add the given fields
         self.add_document(**fields)
@@ -535,6 +543,11 @@ class SegmentWriter(IndexWriter):
         self.compound = compound and newsegment.should_assemble()
         self.is_closed = False
         self._added = False
+        # Maps (fieldname, indexed term bytes) of unique fields on documents
+        # added by this writer to the docnum of the most recent document
+        # carrying that unique value. Used to replace pending (uncommitted)
+        # documents when update_document() is called repeatedly.
+        self._pending_uniques = {}
         self.pool = PostingPool(self._tempstorage, self.newsegment,
                                 limitmb=limitmb)
 
@@ -722,6 +735,37 @@ class SegmentWriter(IndexWriter):
                 raise UnknownFieldError("No field named %r in %s"
                                         % (name, schema))
 
+    def _track_pending_uniques(self, fields, docnum):
+        # Record the unique field values of a document added by this writer so
+        # a later update_document() can delete the pending revision.
+        for fieldname in self._unique_fields(fields):
+            value = fields.get(fieldname)
+            if value is None:
+                continue
+            field = self.schema[fieldname]
+            if not field.indexed:
+                continue
+            termbytes = field.to_bytes(value)
+            self._pending_uniques[(fieldname, termbytes)] = docnum
+
+    def _delete_pending_documents(self, unique_fields, fields):
+        pending = self._pending_uniques
+        newsegment = self.newsegment
+        for fieldname in unique_fields:
+            value = fields.get(fieldname)
+            if value is None:
+                continue
+            field = self.schema[fieldname]
+            if not field.indexed:
+                continue
+            termbytes = field.to_bytes(value)
+            docnum = pending.get((fieldname, termbytes))
+            if docnum is not None and not newsegment.is_deleted(docnum):
+                # The docnums of documents added by this writer are local to
+                # the segment being written, so mark them on that segment
+                # directly -- delete_document() only covers old segments.
+                newsegment.delete_document(docnum)
+
     def add_document(self, **fields):
         self._check_state()
         perdocwriter = self.perdocwriter
@@ -794,6 +838,7 @@ class SegmentWriter(IndexWriter):
 
         perdocwriter.finish_doc()
         self._added = True
+        self._track_pending_uniques(fields, docnum)
         self.docnum += 1
 
     def doc_count(self):
