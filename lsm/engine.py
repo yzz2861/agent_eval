@@ -170,17 +170,17 @@ class LSMTree:
         self, start: Optional[bytes] = None, end: Optional[bytes] = None
     ) -> Iterator[tuple[bytes, bytes]]:
         """Yield (key, value) pairs for live keys in [start, end), ascending."""
+        if start is not None and end is not None and start >= end:
+            return
 
-        def bounded(raw: Iterator[tuple[bytes, Optional[bytes]]]):
-            for key, value in raw:
-                if start is not None and key < start:
-                    continue
-                yield key, value
-
-        sources = [iter(self.memtable.items_from(start))] + [
-            bounded(self._open_sstables[name].iter_entries())
-            for name in self.manifest.sstables
-        ]
+        sources = [iter(self.memtable.items_from(start))]
+        for name in self.manifest.sstables:
+            table = self._open_sstables[name]
+            if start is not None and table.max_key < start:
+                continue
+            if end is not None and table.min_key >= end:
+                continue
+            sources.append(table.iter_entries(start, end))
         heap: list[tuple[bytes, int, Optional[bytes]]] = []
 
         def advance(rank: int) -> None:
@@ -195,12 +195,12 @@ class LSMTree:
 
         while heap:
             key, rank, value = heapq.heappop(heap)
+            if end is not None and key >= end:
+                break
             advance(rank)
             while heap and heap[0][0] == key:
                 _, older_rank, _ = heapq.heappop(heap)
                 advance(older_rank)
-            if end is not None and key >= end:
-                break
             if value is not None:
                 yield key, value
 

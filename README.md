@@ -107,6 +107,12 @@ uses the Kirsch-Mitzenmacher trick (two 64-bit hashes from one
 `blake2b` digest, combined as `h1 + i·h2`) instead of running `k`
 separate hash functions.
 
+A bounded `scan(start, end)` uses the same sparse index to seek directly
+to the first block that can contain `start`, and derives an exclusive
+byte offset for `end`. Tail windows therefore decode only the index
+blocks they overlap instead of replaying every SSTable from its first
+entry.
+
 ## Crash safety
 
 Every write is durable the moment `put()`/`delete()` returns: the
@@ -215,7 +221,7 @@ reproducible, architecturally-explained curve, not noise.
 
 ```
 pytest -q
-# 100 passed in ~1s
+# 102 passed
 ```
 
 | File | Covers |
@@ -223,8 +229,8 @@ pytest -q
 | `test_bloom.py` | False-positive rate, no false negatives, serialization |
 | `test_skiplist.py` | Ordering, overwrites, tombstones, matches a dict under randomized ops |
 | `test_wal.py` | Append/replay round trip, truncated-tail and corrupted-checksum tolerance |
-| `test_sstable.py` | Multi-block sparse index, bloom pruning, tombstone reads |
-| `test_engine.py` | put/get/delete, flush, scan with bounds, memtable-shadows-SSTable ordering |
+| `test_sstable.py` | Multi-block sparse index, bounded seeks, bloom pruning, tombstone reads |
+| `test_engine.py` | put/get/delete, flush, bounded scan merging, memtable-shadows-SSTable ordering |
 | `test_crash_recovery.py` | Unflushed and flushed data surviving a restart, orphaned-file sweep, torn WAL writes |
 | `test_compaction.py` | Automatic triggering, overlapping-key correctness, tombstone GC, survives a restart |
 | `test_fuzz.py` | 50 randomized trials (put/delete/get/flush/compact/restart) vs. a dict reference model |
@@ -257,7 +263,7 @@ lsm/                   the engine (zero third-party dependencies)
   manifest.py                crash-safe pointer to current on-disk state
   compaction.py              k-way merge + tombstone GC
   engine.py                  LSMTree: put/get/delete/scan/flush/compact
-tests/                  100 tests (unit + engine + crash recovery + compaction + fuzz)
+tests/                  102 tests (unit + engine + crash recovery + compaction + fuzz)
 scripts/
   benchmark.py               write latency + read-amplification measurements
   fuzz_campaign.py           the 2,000-trial verification campaign above

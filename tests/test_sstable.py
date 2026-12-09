@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import lsm.sstable as sstable_module
 from lsm.sstable import SSTable, write_sstable
 
 
@@ -93,5 +94,26 @@ def test_single_entry_table(tmp_path: Path):
         assert table.get(b"only") == b"value"
         with pytest.raises(KeyError):
             table.get(b"other")
+    finally:
+        table.close()
+
+
+def test_bounded_iteration_seeks_to_tail_window(tmp_path: Path, monkeypatch):
+    entries = [(f"{i:04d}".encode(), f"old-{i}".encode()) for i in range(1200)]
+    table = _write(tmp_path, entries)
+
+    decoded = 0
+    original = sstable_module._read_entry
+
+    def counted(handle):
+        nonlocal decoded
+        decoded += 1
+        return original(handle)
+
+    monkeypatch.setattr(sstable_module, "_read_entry", counted)
+    try:
+        assert list(table.iter_entries(start=b"1196", end=b"1200")) == entries[1196:]
+        assert decoded <= 64
+        assert list(table.iter_entries(start=b"1195", end=b"1201")) == entries[1195:]
     finally:
         table.close()

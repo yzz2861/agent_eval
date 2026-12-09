@@ -92,6 +92,29 @@ def test_scan_respects_start_and_end_bounds(tmp_path: Path):
         assert result == [f"{i:03d}".encode() for i in range(5, 10)]
 
 
+def test_bounded_scan_merges_latest_versions_and_deletes(tmp_path: Path):
+    with LSMTree(tmp_path, memtable_max_bytes=1 << 30) as db:
+        for i in range(1200):
+            db.put(f"{i:04d}".encode(), f"old-{i}".encode())
+        db.flush()
+
+        db.put(b"1197", b"new-1197")
+        db.put(b"1198", b"new-1198")
+        db.delete(b"1199")
+        db.flush()
+
+        result = list(db.scan(start=b"1196", end=b"1200"))
+        assert result == [
+            (b"1196", b"old-1196"),
+            (b"1197", b"new-1197"),
+            (b"1198", b"new-1198"),
+        ]
+
+        db.put(b"1195", b"outside-low")
+        db.put(b"1201", b"outside-high")
+        assert list(db.scan(start=b"1196", end=b"1200")) == result
+
+
 def test_put_rejects_none_value(tmp_path: Path):
     with LSMTree(tmp_path) as db:
         with pytest.raises(ValueError):

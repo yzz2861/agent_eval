@@ -184,13 +184,53 @@ class SSTable:
                 break
         raise KeyError(key)
 
-    def iter_entries(self) -> Iterator[tuple[bytes, Optional[bytes]]]:
-        self._handle.seek(0)
-        while self._handle.tell() < self._index_offset:
+    def iter_entries(
+        self,
+        start: Optional[bytes] = None,
+        end: Optional[bytes] = None,
+    ) -> Iterator[tuple[bytes, Optional[bytes]]]:
+        """Yield entries in the half-open key range ``[start, end)``.
+
+        The sparse index lets a bounded scan seek into the block that can
+        contain ``start`` instead of walking the data block from offset 0.
+        ``end`` is likewise converted to an exclusive byte offset so an
+        iterator never needs to enter a later index block once the window
+        has been exhausted.
+        """
+        if not self._index or (start is not None and end is not None and start >= end):
+            return
+        if end is not None and end <= self.min_key:
+            return
+        if start is not None and start > self.max_key:
+            return
+
+        if start is None or start <= self.min_key:
+            start_position = 0
+        else:
+            start_position = max(bisect.bisect_right(self._index_keys, start) - 1, 0)
+        start_offset = self._index[start_position][1]
+
+        if end is None:
+            end_offset = self._index_offset
+        else:
+            end_position = bisect.bisect_left(self._index_keys, end)
+            end_offset = (
+                self._index[end_position][1]
+                if end_position < len(self._index)
+                else self._index_offset
+            )
+
+        self._handle.seek(start_offset)
+        while self._handle.tell() < end_offset:
             entry = _read_entry(self._handle)
             if entry is None:
                 return
-            yield entry
+            key, value = entry
+            if end is not None and key >= end:
+                return
+            if start is not None and key < start:
+                continue
+            yield key, value
 
     def close(self) -> None:
         self._handle.close()
