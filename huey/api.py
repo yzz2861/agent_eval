@@ -733,6 +733,11 @@ class Huey(object):
     def pending_count(self):
         return self.storage.queue_size()
 
+    def move_to_queue(self, queue, limit=None):
+        return self.storage.move_to_queue(queue, limit)
+
+    move_queue = move_to_queue
+
     def scheduled(self, limit=None):
         return self._deserialize_all(self.storage.scheduled_items(limit))
 

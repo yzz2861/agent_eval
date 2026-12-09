@@ -581,6 +581,74 @@ class TestSqliteStorage(StorageTests, BaseTestCase):
         finally:
             other.close()
 
+    def test_move_to_queue_batches_and_order(self):
+        other = SqliteHuey(name='archive', filename='huey_storage.db',
+                           timeout=3).storage
+        try:
+            priorities = ((b'p9', 9), (b'p1', 1), (b'p5', 5),
+                          (b'p5b', 5), (b'p0', 0), (b'p8', 8))
+            for data, priority in priorities:
+                self.s.enqueue(data, priority)
+            for i in range(74):
+                self.s.enqueue(b'n%03d' % i)
+
+            expected = [b'p9', b'p8', b'p5', b'p5b', b'p1', b'p0',
+                        b'n000', b'n001', b'n002', b'n003']
+            moved = self.s.move_to_queue('archive')
+            self.assertEqual(len(moved), 70)
+            self.assertEqual(moved[:10], expected)
+            self.assertEqual(self.s.queue_size(), 10)
+            self.assertEqual(other.queue_size(), 70)
+            self.assertEqual(other.enqueued_items(10), expected)
+
+            # A second batch picks up exactly where the first left off.
+            moved = self.s.move_to_queue(other, limit=200)
+            self.assertEqual(len(moved), 10)
+            self.assertEqual(self.s.queue_size(), 0)
+            self.assertEqual(other.queue_size(), 80)
+            self.assertEqual(
+                other.enqueued_items(),
+                expected + [b'n%03d' % i for i in range(4, 74)])
+        finally:
+            other.close()
+
+    def test_move_to_queue_concurrent_enqueue(self):
+        other = SqliteHuey(name='archive', filename='huey_storage.db',
+                           timeout=3).storage
+        try:
+            for i in range(70):
+                self.s.enqueue(b'src-%03d' % i)
+
+            barrier = threading.Barrier(2)
+
+            def move_tasks():
+                barrier.wait()
+                while self.s.queue_size():
+                    self.s.move_to_queue('archive', limit=5)
+
+            def enqueue_tasks():
+                barrier.wait()
+                for i in range(30):
+                    other.enqueue(b'dst-%03d' % i)
+
+            threads = [threading.Thread(target=move_tasks),
+                       threading.Thread(target=enqueue_tasks)]
+            for t in threads: t.start()
+            for t in threads: t.join(timeout=10.)
+            self.assertFalse(any(t.is_alive() for t in threads))
+
+            items = other.enqueued_items()
+            self.assertEqual(len(items), 100)
+            self.assertEqual(
+                [item for item in items if item.startswith(b'src-')],
+                [b'src-%03d' % i for i in range(70)])
+            self.assertEqual(
+                [item for item in items if item.startswith(b'dst-')],
+                [b'dst-%03d' % i for i in range(30)])
+            self.assertEqual(self.s.queue_size(), 0)
+        finally:
+            other.close()
+
     def test_dequeue_multithreaded(self):
         nthreads, ntasks = 8, 50
         for i in range(nthreads * ntasks):

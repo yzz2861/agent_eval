@@ -3,6 +3,10 @@ Changelog
 
 ## Master
 
+* Add atomic, crash-safe `move_to_queue()` for SQLite storage. Moves up to 70
+  tasks to another named queue in the same WAL database while preserving
+  priority/FIFO ordering.
+
 [View commits](https://github.com/coleifer/huey/compare/3.5.4...master)
 
 ## 3.5.4

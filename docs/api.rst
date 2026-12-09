@@ -1127,6 +1127,20 @@ Huey object
         :returns: the number of tasks currently in the queue, without
             deserializing them.
 
+    .. py:method:: move_to_queue(queue, limit=None)
+
+        :param str queue: name of the destination queue.
+        :param int limit: maximum number of tasks to move (default and maximum
+            is 70).
+        :returns: a list of the opaque binary task payloads that were moved.
+
+        Atomically move pending tasks into another named queue stored in the
+        same database. This is supported by :py:class:`SqliteHuey`. If the
+        process is interrupted, the transaction is rolled back and the tasks
+        remain in the source queue, so a later call resumes the move without
+        duplicating or losing tasks. Destination rows are appended in source
+        order, preserving same-priority FIFO ordering under concurrent writes.
+
     .. py:method:: scheduled(limit=None)
 
         :param int limit: optionally limit the number of tasks returned.
@@ -2543,4 +2557,3 @@ Huey comes with several built-in storage implementations:
 
 .. autoclass:: huey.storage.BaseStorage
    :members:
-

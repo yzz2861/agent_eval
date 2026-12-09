@@ -104,6 +104,17 @@ class BaseStorage(object):
         """
         raise NotImplementedError
 
+    def move_to_queue(self, queue, limit=None):
+        """
+        Atomically move up to ``limit`` tasks from this queue into another
+        named queue.  The default (and maximum) batch size is 70 items.
+
+        :param str queue: Name of the destination queue.
+        :param int limit: Maximum number of tasks to move.
+        :return: A list containing the opaque binary task data that was moved.
+        """
+        raise NotImplementedError
+
     def add_to_schedule(self, data, ts):
         """
         Add the given task data to the schedule, to be executed at the given
@@ -849,6 +860,7 @@ class BaseSqlStorage(BaseStorage):
 
 
 class SqliteStorage(BaseSqlStorage):
+    move_batch_limit = 70
     begin_sql = 'begin exclusive'
     integrity_error = getattr(sqlite3, 'IntegrityError', None)
     operational_error = getattr(sqlite3, 'OperationalError', None)
@@ -964,6 +976,57 @@ class SqliteStorage(BaseSqlStorage):
 
     def flush_queue(self):
         self.sql('delete from task where queue=?', (self.name,), commit=True)
+
+    def move_to_queue(self, queue, limit=None):
+        """Move up to ``limit`` tasks to another queue in the same database.
+
+        The select/delete/insert steps run in a single exclusive transaction,
+        so a process that dies mid-move leaves the tasks in the source queue
+        for the next attempt.  Destination rows are inserted in source order
+        and receive new ids, preserving same-priority FIFO ordering even when
+        other writers are enqueuing into the destination concurrently.
+        """
+        if not isinstance(queue, str):
+            storage = getattr(queue, 'storage', queue)
+            queue = getattr(storage, 'name', queue)
+        if not isinstance(queue, str):
+            raise TypeError('destination queue must be a string or storage.')
+        if queue == self.name:
+            return []
+
+        if limit is None:
+            limit = self.move_batch_limit
+        else:
+            limit = min(int(limit), self.move_batch_limit)
+        if limit <= 0:
+            return []
+
+        with self.db(commit=True) as curs:
+            curs.execute('select id, data, priority from task where queue = ? '
+                         'order by priority desc, id limit ?',
+                         (self.name, limit))
+            rows = curs.fetchall()
+            if not rows:
+                return []
+            if len(rows) == 1:
+                curs.execute('delete from task where id = ?', (rows[0][0],))
+                curs.execute('insert into task (queue, data, priority) '
+                             'values (?, ?, ?)',
+                             (queue, rows[0][1], rows[0][2]))
+            else:
+                curs.executemany('delete from task where id = ?',
+                                 [(row[0],) for row in rows])
+                curs.executemany('insert into task (queue, data, priority) '
+                                 'values (?, ?, ?)',
+                                 [(queue, row[1], row[2]) for row in rows])
+        return [row[1] for row in rows]
+
+    # Shorter aliases for the same atomic operation.
+    move_queue = move_to_queue
+    move_tasks = move_to_queue
+    transfer_to = move_to_queue
+    move = move_to_queue
+    transfer = move_to_queue
 
     def add_to_schedule(self, data, ts):
         params = (self.name, self.to_blob(data), ts.timestamp())
