@@ -65,10 +65,19 @@ class WALWriter:
 
 
 class WALReader:
-    """Replay a WAL segment, stopping cleanly at a torn/corrupt tail."""
+    """Replay a WAL segment, stopping cleanly at a torn/corrupt tail.
+
+    Frames are read one at a time so replaying a long log does not require
+    holding the whole file in memory.  ``torn`` distinguishes a clean EOF from
+    an incomplete trailing frame; ``good_offset`` is the byte offset just past
+    the last complete frame.
+    """
 
     def __init__(self, path):
         self.path = path
+        self.good_offset = 0
+        self.torn = False
+        self.frames = 0
 
     def __iter__(self):
         """Yield (op, seqno, key, value) for each good frame.
@@ -80,28 +89,42 @@ class WALReader:
         from .record import decode
 
         self.good_offset = 0
+        self.torn = False
+        self.frames = 0
         with open(self.path, "rb") as f:
-            data = f.read()
-        pos = 0
-        n = len(data)
-        while pos < n:
-            if pos + FRAME_HEADER_SIZE > n:
-                break  # torn header
-            crc, rlen = _FRAME.unpack_from(data, pos)
-            body_start = pos + FRAME_HEADER_SIZE
-            body_end = body_start + rlen
-            if body_end > n:
-                break  # torn body
-            payload = data[body_start:body_end]
-            if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
-                break  # corruption / torn write that happened to be full length
-            try:
-                op, seqno, key, value, _ = decode(payload, 0)
-            except ValueError:
-                break
-            self.good_offset = body_end
-            pos = body_end
-            yield op, seqno, key, value
+            n = os.fstat(f.fileno()).st_size
+            pos = 0
+            while pos < n:
+                if pos + FRAME_HEADER_SIZE > n:
+                    self.torn = True
+                    break  # torn header
+                f.seek(pos)
+                header = f.read(FRAME_HEADER_SIZE)
+                if len(header) != FRAME_HEADER_SIZE:
+                    self.torn = True
+                    break
+                crc, rlen = _FRAME.unpack(header)
+                body_start = pos + FRAME_HEADER_SIZE
+                body_end = body_start + rlen
+                if body_end > n:
+                    self.torn = True
+                    break  # torn body
+                payload = f.read(rlen)
+                if len(payload) != rlen:
+                    self.torn = True
+                    break
+                if (zlib.crc32(payload) & 0xFFFFFFFF) != crc:
+                    self.torn = True
+                    break  # corruption / torn write of full length
+                try:
+                    op, seqno, key, value, _ = decode(payload, 0)
+                except ValueError:
+                    self.torn = True
+                    break
+                self.good_offset = body_end
+                self.frames += 1
+                pos = body_end
+                yield op, seqno, key, value
 
     @staticmethod
     def truncate(path, offset):

@@ -13,11 +13,17 @@ from .errors import ClosedError, CorruptionError, DatabaseLockedError
 from .manifest import SSTMeta, Manifest
 from .memtable import MemTable
 from .merge import kway_merge
-from .record import OP_DELETE, OP_PUT, encode
+from .record import OP_DELETE, OP_PUT, encode, encoded_size
 from .sstable import SSTableReader, SSTableWriter, _fsync_dir
 from .wal import WALReader, WALWriter, _full_fsync
 
 LOCK_NAME = "lsmdb.LOCK"
+
+# Recovery sorts records in bounded chunks and writes each chunk as a sorted
+# L0 run.  Keeping this small bounds the peak Python heap during open(), even
+# when the WAL contains millions of bytes of acknowledged data.
+DEFAULT_RECOVERY_BUFFER_BYTES = 256 << 10
+_RECOVERY_ENTRY_OVERHEAD = 64
 
 
 class Options:
@@ -34,6 +40,7 @@ class Options:
         compaction="hybrid",      # "leveled" | "size_tiered" | "hybrid"
         memtable_impl="auto",     # "auto" | "skiplist" | "sorteddict"
         avg_record_bytes=64,
+        recovery_buffer_bytes=DEFAULT_RECOVERY_BUFFER_BYTES,
     ):
         self.memtable_max_bytes = memtable_max_bytes
         self.block_size = block_size
@@ -46,9 +53,76 @@ class Options:
         self.compaction = compaction
         self.memtable_impl = memtable_impl
         self.avg_record_bytes = avg_record_bytes
+        self.recovery_buffer_bytes = recovery_buffer_bytes
 
 
 _MISSING = object()
+
+
+class _RecoveryRunWriter:
+    """Turn a stream of WAL records into bounded-memory sorted L0 runs.
+
+    The WAL is append-ordered, while an SSTable must be key-ordered.  Records
+    are collected into a small dict (newest version per key wins), sorted, and
+    flushed as an immutable SSTable once the buffer reaches its byte budget.
+    Each run is a valid L0 file: L0 files may overlap, and the normal read/merge
+    path resolves versions by sequence number.
+    """
+
+    def __init__(self, db, max_bytes):
+        self.db = db
+        self.max_bytes = max(4096, int(max_bytes))
+        self._records = {}
+        self._bytes = 0
+        self.records = 0
+        self.runs = 0
+
+    def add(self, op, seqno, key, value):
+        prev = self._records.get(key)
+        cost = encoded_size(key, value) + _RECOVERY_ENTRY_OVERHEAD
+        if prev is None:
+            if self._records and self._bytes + cost > self.max_bytes:
+                self.flush()
+            self._bytes += cost
+        else:
+            self._bytes += len(value) - len(prev[2])
+        self._records[key] = (seqno, op, value)
+        self.records += 1
+        if self._records and self._bytes >= self.max_bytes:
+            self.flush()
+
+    def flush(self):
+        if not self._records:
+            return
+        fid = self.db._manifest.alloc_file_id()
+        path = os.path.join(self.db.path, "sst_%06d.sst" % fid)
+        writer = SSTableWriter(path, block_size=self.db.opt.block_size)
+        bloom = BloomFilter.create(len(self._records), self.db.opt.bloom_fp_rate)
+        seqlo = seqhi = None
+        min_key = max_key = None
+        try:
+            for key in sorted(self._records):
+                seqno, op, value = self._records[key]
+                writer.add(op, seqno, key, value)
+                bloom.add(key)
+                if min_key is None:
+                    min_key = key
+                max_key = key
+                if seqlo is None or seqno < seqlo:
+                    seqlo = seqno
+                if seqhi is None or seqno > seqhi:
+                    seqhi = seqno
+            writer.finalize(bloom)
+        except BaseException:
+            writer.abort()
+            raise
+        meta = SSTMeta(fid, min_key, max_key, seqlo, seqhi, len(self._records))
+        # Runs are produced oldest -> newest, so insert newest-first.
+        self.db._manifest.levels[0].insert(0, meta)
+        self.db._readers[fid] = SSTableReader(path)
+        self._records = {}
+        self._bytes = 0
+        self.runs += 1
 
 
 class DB:
@@ -64,13 +138,30 @@ class DB:
         self._wal_id = 0
         self._manifest = None
         self._readers = {}           # file_id -> SSTableReader
+        self.recovery_report = None
         os.makedirs(path, exist_ok=True)
         self._acquire_lock()
         try:
             self._open()
         except Exception:
+            self._abort_open()
             self._release_lock()
             raise
+
+    def _abort_open(self):
+        """Release partially constructed resources after a failed open."""
+        if self._wal is not None:
+            try:
+                self._wal.close()
+            except Exception:
+                pass
+            self._wal = None
+        for r in self._readers.values():
+            try:
+                r.close()
+            except Exception:
+                pass
+        self._readers.clear()
 
     # ---- directory lock -------------------------------------------------
     def _acquire_lock(self):
@@ -110,9 +201,24 @@ class DB:
 
     def _open(self):
         manifest = Manifest.load(self.path)
-        if manifest is None:
+        reconstructed = manifest is None
+        if reconstructed:
             manifest = self._reconstruct_manifest_from_files()
         self._manifest = manifest
+
+        # A crash during recovery may leave finalized but unreferenced SSTs.
+        # Never reuse their ids: the orphan will be GC'd after the next
+        # successful manifest commit, and a fresh attempt writes new files.
+        self._manifest.next_file_id = max(
+            self._manifest.next_file_id, self._max_existing_sst_id() + 1
+        )
+
+        # If the catalog was missing, publish the reconstructed (or empty)
+        # manifest before replay.  A crash during replay then leaves recovery
+        # SSTs as visible orphans instead of letting a later catalog
+        # reconstruction mistake a partially replayed prefix for live data.
+        if reconstructed:
+            self._manifest.save()
 
         # open readers for all live SSTables; drop & log unreadable files
         for level in self._manifest.levels:
@@ -188,10 +294,24 @@ class DB:
                     max_id = max(max_id, int(name[4:-4]))
                 except ValueError:
                     pass
-        return max_id + 1
+        # A fresh WAL must never sort below the manifest log floor, otherwise
+        # the next recovery would mistake newly acknowledged writes for
+        # obsolete pre-flush data.
+        return max(self._manifest.log_number, max_id + 1)
+
+    def _max_existing_sst_id(self):
+        max_id = -1
+        for name in os.listdir(self.path):
+            if not (name.startswith("sst_") and name.endswith(".sst")):
+                continue
+            try:
+                max_id = max(max_id, int(name[4:-4]))
+            except ValueError:
+                pass
+        return max_id
 
     def _recover_wal(self):
-        """Replay WAL segments into one memtable, truncate torn tails.
+        """Replay WAL segments into bounded sorted L0 runs, truncate torn tails.
 
         WAL segments with id < manifest.log_number are OBSOLETE: their data is
         already durable in SSTables referenced by the manifest (the flush that
@@ -221,38 +341,64 @@ class DB:
                 live_wals.append((wid, name))
 
         max_seq = self._manifest.next_seqno - 1
-        recovered = MemTable(impl=self.opt.memtable_impl)
-        any_records = False
+        runs = _RecoveryRunWriter(self, self.opt.recovery_buffer_bytes)
+        report = {
+            "wal_segments": len(live_wals),
+            "complete_records": 0,
+            "torn_tail": False,
+            "truncated_bytes": 0,
+            "sstables": 0,
+            "replayed": False,
+        }
         for wid, name in live_wals:  # oldest -> newest live WAL
             path = os.path.join(self.path, name)
+            try:
+                file_size = os.path.getsize(path)
+            except OSError:
+                file_size = 0
+            if file_size == 0:
+                continue
             reader = WALReader(path)
             for op, seqno, key, value in reader:
-                any_records = True
-                recovered.put(key, seqno, op, value)
+                runs.add(op, seqno, key, value)
+                report["complete_records"] += 1
                 if seqno > max_seq:
                     max_seq = seqno
             # truncate torn tail so future appends stay clean
-            try:
-                file_size = os.path.getsize(path)
-                if reader.good_offset < file_size:
+            if reader.good_offset < file_size:
+                report["torn_tail"] = True
+                report["truncated_bytes"] += file_size - reader.good_offset
+                try:
                     WALReader.truncate(path, reader.good_offset)
-            except OSError:
-                pass
+                except OSError:
+                    pass
+            if reader.torn:
+                report["torn_tail"] = True
 
         self._manifest.next_seqno = max(self._manifest.next_seqno, max_seq + 1)
 
-        if any_records and len(recovered) > 0:
-            # flush the recovered memtable to an SSTable so re-replay is bounded
-            self._flush_memtable_to_sst(recovered)
-            # recovered data is now durable in an SSTable; advance log_number
-            # past every live WAL and drop them.
-            self._manifest.log_number = (live_wals[-1][0] + 1) if live_wals else log_floor
+        runs.flush()
+        report["sstables"] = runs.runs
+        report["replayed"] = runs.records > 0
+
+        if runs.records > 0 or live_wals:
+            if live_wals:
+                # Commit point: the recovered runs are now referenced by the
+                # manifest and every live WAL is declared obsolete.
+                # Save BEFORE deleting the WALs.  A crash after this save
+                # simply skips/deletes stale WALs on the next open; a crash
+                # before it replays the WALs and discards the orphan runs.
+                self._manifest.log_number = max(
+                    log_floor, live_wals[-1][0] + 1
+                )
+            self._manifest.save()
             for wid, name in live_wals:
                 try:
                     os.remove(os.path.join(self.path, name))
                 except OSError:
                     pass
-            self._manifest.save()
+
+        self.recovery_report = report
 
     # ---- GC -------------------------------------------------------------
     def _gc(self):
@@ -636,6 +782,7 @@ class DB:
                 "memtable_bytes": self._active.approx_bytes,
                 "levels": levels,
                 "memtable_impl": self._active.impl,
+                "recovery": dict(self.recovery_report or {}),
             }
 
     def _check_open(self):

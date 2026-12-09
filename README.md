@@ -128,6 +128,14 @@ record (the newest) per key.
   earlier WAL segments are obsolete *before* deleting them. If the process dies
   between the manifest save and the WAL delete, recovery **skips** the stale WAL
   instead of replaying its old, low-seqno records over the newer SSTables.
+- **Bounded recovery.** WAL replay streams frames one at a time and sorts them
+  into small immutable L0 runs (256 KiB by default), so opening a long WAL does
+  not require materializing the whole log in a memtable. A torn or CRC-bad tail
+  is truncated; complete records before it are kept. The recovered runs and the
+  advanced `log_number` are committed to the manifest *before* the WAL segments
+  are deleted, so a crash during recovery can be retried: the next open either
+  replays the still-live WALs over fresh runs, or skips already-committed WALs.
+  Each WAL segment is consumed exactly once after a successful recovery.
 
 The crash test models this exactly: a child process applies a deterministic op
 sequence with `sync=True`, recording each acknowledged op, and is `SIGKILL`'d at
@@ -150,6 +158,7 @@ db = lsmdb.open(path, options=lsmdb.Options(
         sync               = True,      # fsync WAL on every write
         compaction         = "hybrid",  # "leveled" | "size_tiered" | "hybrid"
         memtable_impl      = "auto",    # "auto" | "skiplist" | "sorteddict"
+        recovery_buffer_bytes = 256 << 10,  # bounded WAL-sort run size
 ))
 
 db.put(key, value)        # bytes -> bytes, durable on return
@@ -162,6 +171,7 @@ db[key]; db[key] = v; del db[key]; key in db   # Mapping sugar
 db.flush()                # force memtable -> SSTable (test/ops hook)
 db.compact()              # force full compaction
 db.stats()                # level sizes, file counts, memtable usage
+db.recovery_report        # last open's WAL replay summary (torn tail, runs)
 db.close()                # flush + fsync + release directory lock
 
 with lsmdb.open(path) as db:   # context manager
@@ -201,6 +211,7 @@ make test          # full suite: unit + oracle battery + crash tests
 make crash         # just the SIGKILL / torn-tail durability proof
 make stress        # large 200k-op oracle battery
 make bench         # throughput / latency smoke
+make recovery-mem  # WAL-only recovery heap at 2,800 x 1 KiB (<= 2 MiB)
 
 # or directly:
 python demo.py

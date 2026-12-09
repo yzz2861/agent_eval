@@ -3,7 +3,7 @@ VENV   ?= .venv
 PY      = $(VENV)/bin/python
 PIP     = $(VENV)/bin/pip
 
-.PHONY: help venv test test-fast stress crash demo bench clean lint
+.PHONY: help venv test test-fast stress crash demo bench recovery-mem clean lint
 
 help:
 	@echo "lsmdb — make targets"
@@ -14,6 +14,7 @@ help:
 	@echo "  make stress     run the large 200k-op oracle battery"
 	@echo "  make demo       run the end-to-end demo"
 	@echo "  make bench      run the throughput/latency benchmark"
+	@echo "  make recovery-mem  measure WAL-only startup heap (2800 x 1 KiB)"
 	@echo "  make clean      remove caches + venv"
 
 venv:
@@ -38,6 +39,9 @@ demo:
 
 bench:
 	$(PY) bench/bench.py --n 100000 --keyspace 50000
+
+recovery-mem:
+	$(PY) bench/recovery_memory.py
 
 clean:
 	rm -rf $(VENV) .pytest_cache **/__pycache__ __pycache__ lsmdb/__pycache__ tests/__pycache__
