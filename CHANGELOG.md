@@ -9,6 +9,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- MVCC garbage collection now uses each active transaction's fixed snapshot instead of a caller
+  water mark or transaction id, preventing long-lived readers from losing their visible first
+  version; after readers end, older non-floor versions become eligible for the next vacuum.
+
 ---
 
 ## [1.0.0] — 2026-05-02

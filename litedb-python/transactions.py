@@ -69,6 +69,7 @@ CONCEPT:
 
 import threading
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -234,6 +235,7 @@ class MVCCStore:
         self._next_txid = 1
         self._committed_txids: set[int] = {0}  # txid 0 = initial state
         self._active_txids: set[int] = set()
+        self._active_snapshots: dict[int, int] = {}
 
         # Lock manager for pessimistic transactions
         self._lock_manager = LockManager()
@@ -256,6 +258,7 @@ class MVCCStore:
             self._next_txid += 1
             snapshot_txid = max(self._committed_txids) if self._committed_txids else 0
             self._active_txids.add(txid)
+            self._active_snapshots[txid] = snapshot_txid
             return Transaction(txid, snapshot_txid, self, mode)
 
     def _commit(self, tx: "Transaction") -> bool:
@@ -292,6 +295,7 @@ class MVCCStore:
 
             self._committed_txids.add(tx.txid)
             self._active_txids.discard(tx.txid)
+            self._active_snapshots.pop(tx.txid, None)
             return True
 
     def _abort(self, tx: "Transaction"):
@@ -308,6 +312,7 @@ class MVCCStore:
                     if not self._versions[key]:
                         del self._versions[key]
             self._active_txids.discard(tx.txid)
+            self._active_snapshots.pop(tx.txid, None)
 
     # ------------------------------------------------------------------ #
     #  Read / Write (called by Transaction)                               #
@@ -362,35 +367,40 @@ class MVCCStore:
         """
         Remove old versions that no active transaction can see.
 
-        Safe to delete version V if:
+        A transaction's snapshot is the committed txid captured at begin; its own
+        transaction id can be larger (especially for read-only transactions).
+        For every active snapshot, keep the newest committed version at or below
+        that snapshot.  Always keep the newest committed version for new readers.
+        Uncommitted versions belong to active writers and are never swept.
+
+        Safe to delete a committed version V if:
           - V is committed
           - There is a newer committed version of the same key
-          - V.txid < min(active_txids)  (no active tx can see it)
+          - V is not the newest version visible to any active snapshot
 
         Returns number of versions deleted.
         """
         with self._lock:
-            if not self._active_txids:
-                min_active = max(self._committed_txids) + 1
-            else:
-                min_active = min(self._active_txids)
+            snapshots = sorted(set(self._active_snapshots.values()))
 
             deleted = 0
             for key in list(self._versions.keys()):
                 versions = self._versions[key]
                 committed_versions = [v for v in versions if v.committed]
 
-                if len(committed_versions) <= 1:
+                if not committed_versions:
                     continue  # nothing to GC
 
-                # Keep the newest committed version always
-                # Delete older committed versions that are below min_active
-                newest_committed_txid = max(v.txid for v in committed_versions)
+                protected_txids = {committed_versions[-1].txid}
+                committed_txids = [v.txid for v in committed_versions]
+                for snapshot in snapshots:
+                    visible_index = bisect_right(committed_txids, snapshot) - 1
+                    if visible_index >= 0:
+                        protected_txids.add(committed_txids[visible_index])
+
                 new_versions = []
                 for v in versions:
-                    if (v.committed and
-                            v.txid < newest_committed_txid and
-                            v.txid < min_active):
+                    if v.committed and v.txid not in protected_txids:
                         deleted += 1  # GC this version
                     else:
                         new_versions.append(v)

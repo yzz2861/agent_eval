@@ -18,6 +18,7 @@ conflict check (snapshot isolation, first-committer-wins).
 import os
 import sys
 import threading
+from bisect import bisect_left
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from storage_engine import WriteOp  # type: ignore
@@ -70,12 +71,41 @@ class MVCCEngine:
         self._oracle = TimestampOracle(max_ts)
         self._last_commit_ts = max_ts
         self._commit_lock = threading.Lock()
+        self._readers_lock = threading.Lock()
+        self._active_readers: dict[int, int] = {}
+        self._next_reader_id = 1
+        self._gc_lock = threading.Lock()
 
     def begin(self) -> "Transaction":
-        return Transaction(self, self._last_commit_ts)
+        read_ts = self._last_commit_ts
+        with self._readers_lock:
+            reader_id = self._next_reader_id
+            self._next_reader_id += 1
+            self._active_readers[reader_id] = read_ts
+        return Transaction(self, read_ts, reader_id)
 
     def last_commit_ts(self) -> int:
         return self._last_commit_ts
+
+    def active_reader_count(self) -> int:
+        with self._readers_lock:
+            return len(self._active_readers)
+
+    def _release_reader(self, reader_id: int | None) -> None:
+        if reader_id is None:
+            return
+        with self._readers_lock:
+            self._active_readers.pop(reader_id, None)
+
+    def _active_reader_timestamps(self) -> list[int]:
+        with self._readers_lock:
+            return sorted(set(self._active_readers.values()))
+
+    @staticmethod
+    def _required_by_snapshot(ts: int, newer_ts: int, snapshots: list[int]) -> bool:
+        # A version at ts is the newest visible version for R when ts <= R < newer_ts.
+        index = bisect_left(snapshots, ts)
+        return index < len(snapshots) and snapshots[index] < newer_ts
 
     # ---- snapshot reads ---------------------------------------------------
 
@@ -126,25 +156,51 @@ class MVCCEngine:
 
     # ---- GC ---------------------------------------------------------------
 
-    def vacuum(self, low_water_ts: int) -> int:
-        to_delete = []
-        prev = None
-        kept_floor = False
-        for k, _v in self._engine.scan("", _HI_CHAR):
-            uk = _user_key_from_version_key(k)
-            ts = _ts_from_version_key(k)
-            if uk != prev:
-                prev = uk
-                kept_floor = False
-            if ts > low_water_ts:
-                continue
-            if not kept_floor:
-                kept_floor = True
-            else:
-                to_delete.append(k)
-        for k in to_delete:
-            self._engine.delete(k)
-        return len(to_delete)
+    def vacuum(self, low_water_ts: int | None = None) -> int:
+        """Collect versions no active snapshot can read.
+
+        Active transactions contribute their fixed start timestamp.  For each user
+        key, the newest physical version remains for new readers, and the newest
+        version visible to each active snapshot remains for that transaction.
+        An explicit low water mark keeps the historical sweep boundary: versions
+        above it and the newest version at or below it are retained.
+        """
+        with self._gc_lock:
+            snapshots = self._active_reader_timestamps()
+            entries = list(self._engine.scan("", _HI_CHAR))
+            to_delete: list[str] = []
+            prev_user_key: str | None = None
+            newer_ts = _MAX_TS + 1
+            kept_low_floor = False
+
+            for version_key, _value in entries:
+                user_key = _user_key_from_version_key(version_key)
+                ts = _ts_from_version_key(version_key)
+
+                if user_key != prev_user_key:
+                    prev_user_key = user_key
+                    newer_ts = _MAX_TS + 1
+                    kept_low_floor = False
+                    keep = True  # Newest version of this user key.
+                else:
+                    keep = self._required_by_snapshot(ts, newer_ts, snapshots)
+
+                if low_water_ts is not None:
+                    if ts > low_water_ts:
+                        keep = True
+                    elif not kept_low_floor:
+                        keep = True
+                        kept_low_floor = True
+
+                if not keep:
+                    to_delete.append(version_key)
+                newer_ts = ts
+
+            deleted = 0
+            for version_key in to_delete:
+                self._engine.delete(version_key)
+                deleted += 1
+            return deleted
 
     def version_count(self) -> int:
         return sum(1 for _ in self._engine.scan("", _HI_CHAR))
@@ -159,12 +215,13 @@ class MVCCEngine:
 
 
 class Transaction:
-    def __init__(self, mvcc: MVCCEngine, read_ts: int):
+    def __init__(self, mvcc: MVCCEngine, read_ts: int, reader_id: int | None = None):
         self._mvcc = mvcc
         self._read_ts = read_ts
         self._writes = {}          # key -> value | TOMBSTONE (insertion-ordered)
         self._finished = False
         self._commit_ts = -1
+        self._reader_id = reader_id
 
     @property
     def read_ts(self) -> int:
@@ -208,12 +265,24 @@ class Transaction:
     def commit(self) -> int:
         self._ensure_active()
         self._finished = True
-        self._commit_ts = self._mvcc._commit(self._read_ts, self._writes)
-        return self._commit_ts
+        try:
+            self._commit_ts = self._mvcc._commit(self._read_ts, self._writes)
+            return self._commit_ts
+        finally:
+            self._mvcc._release_reader(self._reader_id)
 
     def rollback(self):
         self._finished = True
         self._writes = {}
+        self._mvcc._release_reader(self._reader_id)
+
+    def __del__(self):
+        # Unreferenced one-shot read handles release their snapshot on collection.
+        try:
+            if not self._finished and self._reader_id is not None:
+                self._mvcc._release_reader(self._reader_id)
+        except Exception:
+            pass
 
     def _ensure_active(self):
         if self._finished:

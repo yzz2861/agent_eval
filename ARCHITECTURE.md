@@ -84,7 +84,9 @@ Two subtleties worth being able to explain:
 - A transaction reads at a fixed `read_ts` → it sees a stable snapshot even as others commit.
 - On commit, an **optimistic** write-write conflict check: if any written key has a committed
   version newer than `read_ts`, abort (first-committer-wins). No locks on the read path.
-- `vacuum(low_water_ts)` garbage-collects versions no live snapshot can still see.
+- `vacuum(low_water_ts=None)` tracks open transactions and garbage-collects versions no live
+  snapshot can still see: the newest version per key and the visible floor for every active
+  snapshot are retained until that transaction commits or rolls back.
 
 ---
 
