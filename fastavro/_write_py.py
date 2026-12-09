@@ -18,6 +18,7 @@ from warnings import warn
 from .const import NAMED_TYPES
 from .io.binary_encoder import BinaryEncoder
 from .io.json_encoder import AvroJSONEncoder
+from .io.short_write import ShortWriteOutput
 from .validation import _validate
 from .read import HEADER_SCHEMA, SYNC_SIZE, MAGIC, reader
 from .logical_writers import LOGICAL_WRITERS
@@ -745,6 +746,8 @@ def writer(
             },
         )
     else:
+        if not isinstance(fo, ShortWriteOutput):
+            fo = ShortWriteOutput(fo)
         output = Writer(
             BinaryEncoder(fo),
             schema,
@@ -808,6 +811,8 @@ def schemaless_writer(
     named_schemas: NamedSchemas = {}
     schema = parse_schema(schema, named_schemas)
 
+    if not isinstance(fo, ShortWriteOutput):
+        fo = ShortWriteOutput(fo)
     encoder = BinaryEncoder(fo)
     write_data(
         encoder,

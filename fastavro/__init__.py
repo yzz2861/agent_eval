@@ -48,6 +48,18 @@ import fastavro.read
 import fastavro.write
 import fastavro.schema
 import fastavro.validation
+from .storage import (
+    BlockRange,
+    ControlledShortWriteOutput,
+    PrefixVerification,
+    ShortWriteError,
+    ShortWriteOutput,
+    VerifiedBlockRange,
+    WriteCheckpoint,
+    inspect_failed_delivery,
+    verify_avro_prefix,
+    write_resilient_avro,
+)
 
 reader = fastavro.read.reader
 json_reader = fastavro.json_read.json_reader
@@ -56,6 +68,8 @@ schemaless_reader = fastavro.read.schemaless_reader
 writer = fastavro.write.writer
 json_writer = fastavro.json_write.json_writer
 schemaless_writer = fastavro.write.schemaless_writer
+write_checked_avro = write_resilient_avro
+deliver_avro_archive = write_resilient_avro
 is_avro = fastavro.read.is_avro
 validate = fastavro.validation.validate
 parse_schema = fastavro.schema.parse_schema

@@ -88,6 +88,7 @@ fastavro
 
    reader
    writer
+   storage
    json_reader
    json_writer
    schema
@@ -115,4 +116,3 @@ fastavro.repository
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-

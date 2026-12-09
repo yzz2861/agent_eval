@@ -24,6 +24,7 @@ from ._validation import _validate
 from ._read import HEADER_SCHEMA, SYNC_SIZE, MAGIC, reader
 from ._schema import extract_record_type, extract_logical_type, parse_schema
 from ._write_common import _is_appendable
+from .io.short_write import ShortWriteOutput
 
 CYTHON_MODULE = 1  # Tests check this to confirm whether using the Cython code.
 
@@ -783,6 +784,9 @@ def writer(
     if isinstance(records, dict):
         raise ValueError('"records" argument should be an iterable, not dict')
 
+    if not isinstance(fo, ShortWriteOutput):
+        fo = ShortWriteOutput(fo)
+
     output = Writer(
         fo,
         schema,
@@ -827,4 +831,6 @@ def schemaless_writer(
             "disable_tuple_notation": disable_tuple_notation,
         },
     )
+    if not isinstance(fo, ShortWriteOutput):
+        fo = ShortWriteOutput(fo)
     fo.write(tmp)
