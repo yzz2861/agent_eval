@@ -45,9 +45,9 @@ from typing import Iterator
 # Register numbered source files under short module names
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _loader  # noqa: F401, E402
-from memtable import TOMBSTONE, MemTable  # type: ignore
+from memtable import MemTable  # type: ignore
 from secondary_index import SecondaryIndex  # type: ignore
-from sstable import SSTableReader, SSTableWriter  # type: ignore
+from sstable import SSTableReader, SSTableWriter, SSTRecord  # type: ignore
 from storage_engine import StorageEngine  # type: ignore
 from wal import WriteAheadLog  # type: ignore
 
@@ -71,7 +71,7 @@ class LSMEngine(StorageEngine):
         os.makedirs(data_dir, exist_ok=True)
 
         self._lock = threading.RLock()
-        self._flush_lock = threading.Lock()  # only one flush at a time
+        self._flush_lock = threading.RLock()
 
         # WAL for durability
         wal_path = os.path.join(data_dir, "wal.log")
@@ -185,21 +185,21 @@ class LSMEngine(StorageEngine):
         """
         with self._lock:
             # 1. Check MemTable (most recent writes)
-            result = self._memtable.get(key)
-            if result is not None:
-                return None if result == TOMBSTONE else result
+            mem_record = self._memtable.get_record(key)
+            if mem_record is not None:
+                return None if mem_record.deleted else mem_record.value
 
             # 2. Check Level-0 SSTables (newest first — reverse order)
             for sst in reversed(self._levels[0]):
-                result = sst.get(key)
-                if result is not None:
-                    return None if result == TOMBSTONE else result
+                record = sst.get_record(key)
+                if record is not None:
+                    return None if record.deleted else record.value
 
             # 3. Check Level-1 SSTables (newest first)
             for sst in reversed(self._levels[1]):
-                result = sst.get(key)
-                if result is not None:
-                    return None if result == TOMBSTONE else result
+                record = sst.get_record(key)
+                if record is not None:
+                    return None if record.deleted else record.value
 
         return None  # key not found anywhere
 
@@ -210,40 +210,38 @@ class LSMEngine(StorageEngine):
         Returns only live (non-deleted) keys.
         """
         with self._lock:
-            # MemTable items (sorted)
-            mem_items = [
-                (k, v, 0)  # (key, value, source_priority)
-                for k, v in self._memtable.scan(start_key, end_key)
-            ]
+            candidates: list[tuple[int, SSTRecord]] = []
 
-            # Level-0 SSTables (newer = higher priority = lower number)
-            sst_iters = []
+            # MemTable is the newest source and has priority zero.
+            for record in self._memtable.scan_records(start_key, end_key):
+                candidates.append((
+                    0,
+                    SSTRecord(key=record.key, value=record.value, deleted=record.deleted),
+                ))
+
             priority = 1
             for sst in reversed(self._levels[0]):
-                for k, v in sst.scan(start_key, end_key):
-                    sst_iters.append((k, v, priority))
+                for record in sst.scan_records(start_key, end_key):
+                    candidates.append((priority, record))
                 priority += 1
 
             # Level-1 SSTables
             for sst in reversed(self._levels[1]):
-                for k, v in sst.scan(start_key, end_key):
-                    sst_iters.append((k, v, priority))
+                for record in sst.scan_records(start_key, end_key):
+                    candidates.append((priority, record))
                 priority += 1
 
-            # Merge all sources: for each key, keep the value from the
-            # source with the lowest priority number (most recent)
-            all_items = mem_items + sst_iters
-            # Group by key, keep lowest priority (most recent)
-            seen: dict[str, tuple[str, int]] = {}
-            for k, v, p in all_items:
-                if k not in seen or p < seen[k][1]:
-                    seen[k] = (v, p)
+            latest: dict[str, tuple[int, SSTRecord]] = {}
+            for source_priority, record in candidates:
+                current = latest.get(record.key)
+                if current is None or source_priority < current[0]:
+                    latest[record.key] = (source_priority, record)
 
             # Yield live keys in sorted order
-            for k in sorted(seen.keys()):
-                v, _ = seen[k]
-                if v != TOMBSTONE:
-                    yield k, v
+            for key in sorted(latest.keys()):
+                _, record = latest[key]
+                if not record.deleted:
+                    yield key, record.value
 
     # ------------------------------------------------------------------ #
     #  Flush: MemTable → SSTable                                          #
@@ -265,15 +263,19 @@ class LSMEngine(StorageEngine):
                 if not self._memtable.should_flush():
                     return  # another thread already flushed
 
-                # Snapshot sorted items
-                items = self._memtable.items_sorted()
-                if not items:
+                # Snapshot sorted typed records
+                mem_records = self._memtable.items_records()
+                if not mem_records:
                     return
 
             # Write SSTable (outside main lock — this is the slow I/O part)
             sst_path = self._new_sst_path(level=0)
             writer = SSTableWriter(sst_path)
-            reader = writer.write(items)
+            records = [
+                SSTRecord(key=record.key, value=record.value, deleted=record.deleted)
+                for record in mem_records
+            ]
+            reader = writer.write_records(records)
 
             with self._lock:
                 # Add to Level-0
@@ -283,7 +285,7 @@ class LSMEngine(StorageEngine):
                 # Truncate WAL — data is now safely in SSTable
                 self._wal.truncate()
 
-            print(f"[LSM] Flushed MemTable → {sst_path!r} ({len(items)} entries)")
+            print(f"[LSM] Flushed MemTable → {sst_path!r} ({len(records)} entries)")
 
             # Trigger compaction if needed
             if len(self._levels[0]) >= self.L0_COMPACTION_THRESHOLD:
@@ -315,32 +317,32 @@ class LSMEngine(StorageEngine):
 
             print(f"[LSM] Compacting {len(l0_sstables)} L0 + {len(l1_sstables)} L1 SSTables...")
 
-            # Collect all entries from all SSTables
-            # Priority: lower index = newer (L0 is newer than L1)
-            # Within L0: higher index = newer
-            all_entries: dict[str, str] = {}
+            # Collect typed records from all SSTables. Processing oldest first makes the
+            # newest version overwrite earlier versions for the same key.
+            all_records: dict[str, SSTRecord] = {}
 
             # Process oldest first (L1, then L0 oldest to newest)
             # Later entries overwrite earlier ones → newest wins
             for sst in l1_sstables:
-                for k, v in sst.iter_all():
-                    all_entries[k] = v
+                for record in sst.iter_records():
+                    all_records[record.key] = record
 
             for sst in l0_sstables:  # L0 oldest to newest
-                for k, v in sst.iter_all():
-                    all_entries[k] = v
+                for record in sst.iter_records():
+                    all_records[record.key] = record
 
-            # Sort and filter tombstones
+            # Sort live records. Explicit tombstones are safe to drop because every input
+            # level is merged into this replacement L1.
             merged = sorted(
-                (k, v) for k, v in all_entries.items()
-                if v != TOMBSTONE  # drop tombstones in final compaction
+                (record for record in all_records.values() if not record.deleted),
+                key=lambda record: record.key,
             )
 
             if merged:
                 # Write new Level-1 SSTable
                 sst_path = self._new_sst_path(level=1)
                 writer = SSTableWriter(sst_path)
-                new_l1 = writer.write(merged)
+                new_l1 = writer.write_records(merged)
 
                 with self._lock:
                     # Replace all L0 and L1 with the new compacted L1
@@ -454,6 +456,10 @@ class LSMEngine(StorageEngine):
                 # Temporarily lower the threshold to force flush
                 self._memtable._size_limit = 0
         self._flush_memtable()
+
+    def compact(self) -> None:
+        """Merge current L0 and L1 segments into a compacted L1 segment."""
+        self._compact_l0_to_l1()
 
     def close(self) -> None:
         """Graceful shutdown: flush and close WAL."""

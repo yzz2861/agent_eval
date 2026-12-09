@@ -34,7 +34,7 @@ from memtable import TOMBSTONE, MemTable  # type: ignore
 from query_parser import QueryParser  # type: ignore
 from replication import ReplicationPublisher, ReplicationSubscriber  # type: ignore
 from rpc import RPCClient, RPCServer  # type: ignore
-from sstable import SSTableWriter  # type: ignore
+from sstable import SSTableWriter, SSTRecord  # type: ignore
 from wal import WALEntry, WriteAheadLog  # type: ignore
 
 
@@ -140,35 +140,36 @@ def demo_sstable(data_dir: str):
 
     section("Writing SSTable")
     data = [
-        ("apple", "red fruit"),
-        ("banana", TOMBSTONE),
-        ("cherry", "red berry"),
-        ("date", "brown fruit"),
-        ("elderberry", "dark berry"),
-        ("fig", "purple fruit"),
-        ("grape", "green or purple"),
-        ("honeydew", "green melon"),
-        ("kiwi", "brown outside green inside"),
-        ("lemon", "yellow citrus"),
+        SSTRecord("apple", "red fruit"),
+        SSTRecord("banana", TOMBSTONE, deleted=True),
+        SSTRecord("cherry", "red berry"),
+        SSTRecord("date", "brown fruit"),
+        SSTRecord("elderberry", "dark berry"),
+        SSTRecord("fig", "purple fruit"),
+        SSTRecord("grape", "green or purple"),
+        SSTRecord("honeydew", "green melon"),
+        SSTRecord("kiwi", "brown outside green inside"),
+        SSTRecord("lemon", "yellow citrus"),
+        SSTRecord("imported:status", TOMBSTONE, deleted=False),
     ]
     writer = SSTableWriter(sst_path)
-    reader = writer.write(data)
+    reader = writer.write_records(sorted(data, key=lambda record: record.key))
     print(f"  Written {reader.entry_count} entries to {os.path.getsize(sst_path)} bytes")
 
     section("Point lookups (with Bloom filter)")
-    for key in ["apple", "cherry", "mango", "banana"]:
-        result = reader.get(key)
-        if result is None:
+    for key in ["apple", "cherry", "mango", "banana", "imported:status"]:
+        record = reader.get_record(key)
+        if record is None:
             print(f"  GET {key!r:12} → NOT FOUND  (Bloom filter saved a disk read)")
-        elif result == TOMBSTONE:
+        elif record.deleted:
             print(f"  GET {key!r:12} → TOMBSTONE  (deleted)")
         else:
-            print(f"  GET {key!r:12} → {result!r}")
+            print(f"  GET {key!r:12} → {record.value!r}  (actual value)")
 
     section("Range scan: 'c' to 'g'")
-    for k, v in reader.scan("c", "g"):
-        marker = " ← TOMBSTONE" if v == TOMBSTONE else ""
-        print(f"  {k!r:12} → {v!r}{marker}")
+    for record in reader.scan_records("c", "g"):
+        marker = " ← TOMBSTONE" if record.deleted else ""
+        print(f"  {record.key!r:12} → {record.value!r}{marker}")
 
 
 # ======================================================================= #

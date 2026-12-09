@@ -296,6 +296,11 @@ for exactly what is built vs. what remains.
 6. **LSM-Tree** — the full algorithm combining WAL + MemTable + SSTable + Compaction
 7. **B+ Tree** — all data in leaves, linked for range scans, O(log n) all operations
 
+The LSM SSTable format is backward-compatible: version 1 treats a raw `__DELETED__` value as the
+legacy tombstone encoding, while version 2 stores an explicit record kind. Thus the literal text
+`__DELETED__` can be saved and queried as an ordinary value, and `delete()` still records a
+separate tombstone that compaction removes.
+
 ### Transactions
 8. **MVCC** — each write creates a new version; readers see a consistent snapshot
 9. **Snapshot Isolation** — transactions read from a point-in-time snapshot

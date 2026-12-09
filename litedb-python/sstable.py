@@ -31,6 +31,12 @@ CONCEPT:
   │  [8 bytes: magic number 0xLITEDB01]                 │
   └─────────────────────────────────────────────────────┘
 
+  Format versions:
+    LITEDB01: raw [key][value] entries. A value exactly equal to "__DELETED__" is the
+              legacy tombstone encoding and is read as deleted for backward compatibility.
+    LITEDB02: each entry begins with [1 byte record kind] (0 = value, 1 = tombstone).
+              The text "__DELETED__" is therefore an ordinary stored value when kind is 0.
+
   Bloom Filter:
     Before reading the SSTable, check a Bloom filter.
     If the Bloom filter says "definitely not here" → skip the file.
@@ -41,11 +47,24 @@ import json
 import os
 import struct
 import zlib
+from dataclasses import dataclass
 from typing import Iterator
 
 TOMBSTONE = "__DELETED__"
-MAGIC = b"LITEDB01"  # 8-byte magic number to identify our files
+MAGIC_V1 = b"LITEDB01"  # 8-byte legacy magic number; raw marker values mean tombstones
+MAGIC_V2 = b"LITEDB02"  # 8-byte current magic number; entries carry an explicit record kind
+MAGIC = MAGIC_V1
+CURRENT_MAGIC = MAGIC_V2
+RECORD_KIND_VALUE = 0
+RECORD_KIND_TOMBSTONE = 1
 INDEX_INTERVAL = 16  # write an index entry every 16 data entries
+
+
+@dataclass(frozen=True)
+class SSTRecord:
+    key: str
+    value: str = ""
+    deleted: bool = False
 
 
 class BloomFilter:
@@ -118,12 +137,24 @@ class SSTableWriter:
         Write sorted_items to disk as an SSTable.
         Returns an SSTableReader for the newly created file.
         """
+        records = [SSTRecord(key=key, value=value) for key, value in sorted_items]
+        return self.write_records(records)
+
+    def write_records(self, sorted_records: list[SSTRecord]) -> "SSTableReader":
+        """
+        Write typed records to disk as a version-2 SSTable.
+
+        A normal record may contain the literal text ``__DELETED__``; only records with
+        ``deleted=True`` are encoded as tombstones.
+        """
         bloom = BloomFilter()
         index: list[tuple[str, int]] = []  # (key, byte_offset) sparse index
         entry_count = 0
 
         with open(self.path, "wb") as f:
-            for i, (key, value) in enumerate(sorted_items):
+            for i, record in enumerate(sorted_records):
+                key = record.key
+                value = TOMBSTONE if record.deleted and not record.value else record.value
                 # Record byte offset for sparse index (every INDEX_INTERVAL entries)
                 if i % INDEX_INTERVAL == 0:
                     offset = f.tell()
@@ -132,10 +163,12 @@ class SSTableWriter:
                 # Add key to bloom filter
                 bloom.add(key)
 
-                # Encode entry: [2B key_len][key][4B val_len][value]
+                # Encode v2 entry: [1B kind][2B key_len][key][4B val_len][value]
                 key_bytes = key.encode("utf-8")
                 val_bytes = value.encode("utf-8")
+                kind = RECORD_KIND_TOMBSTONE if record.deleted else RECORD_KIND_VALUE
                 entry = (
+                    struct.pack(">B", kind) +
                     struct.pack(">H", len(key_bytes)) +  # 2-byte key length
                     key_bytes +
                     struct.pack(">I", len(val_bytes)) +  # 4-byte value length
@@ -162,7 +195,7 @@ class SSTableWriter:
             f.write(struct.pack(">I", len(index_data)))        # 4 bytes
             f.write(struct.pack(">I", entry_count))            # 4 bytes
             f.write(struct.pack(">Q", bloom_offset))           # 8 bytes
-            f.write(MAGIC)                                     # 8 bytes
+            f.write(CURRENT_MAGIC)                             # 8 bytes
 
         size = os.path.getsize(self.path)
         print(f"[SSTable] Written {self.path!r}: {entry_count} entries, {size} bytes")
@@ -186,6 +219,7 @@ class SSTableReader:
         self._entry_count: int = 0
         self._index_offset: int = 0
         self._bloom_offset: int = 0
+        self._format_version: int = 1
         self._load_metadata()
 
     def _load_metadata(self):
@@ -196,7 +230,11 @@ class SSTableReader:
             footer = f.read(self.FOOTER_SIZE)
 
             magic = footer[-8:]
-            if magic != MAGIC:
+            if magic == MAGIC_V1:
+                self._format_version = 1
+            elif magic == MAGIC_V2:
+                self._format_version = 2
+            else:
                 raise ValueError(f"Not a valid SSTable file: {self.path}")
 
             self._index_offset = struct.unpack(">Q", footer[0:8])[0]
@@ -216,68 +254,68 @@ class SSTableReader:
             bloom_data = f.read(bloom_len)
             self._bloom = BloomFilter.from_bytes(bloom_data)
 
-    def get(self, key: str) -> str | None:
-        """
-        Point lookup for a key.
-        1. Check Bloom filter — if definitely absent, return None immediately
-        2. Use sparse index to find approximate position in file
-        3. Scan forward from that position until key found or passed
-        """
-        # Step 1: Bloom filter check
-        if self._bloom and not self._bloom.might_contain(key):
-            return None  # definitely not in this SSTable
-
-        # Step 2: Find best starting offset from sparse index
+    def _index_start_offset(self, key: str) -> int:
         start_offset = 0
         for idx_key, idx_offset in self._index:
             if idx_key <= key:
                 start_offset = idx_offset
             else:
                 break
+        return start_offset
 
-        # Step 3: Scan forward from start_offset
+    def get_record(self, key: str) -> SSTRecord | None:
+        """Point lookup returning the explicit record type stored on disk."""
+        if self._bloom and not self._bloom.might_contain(key):
+            return None
+
+        start_offset = self._index_start_offset(key)
         with open(self.path, "rb") as f:
             f.seek(start_offset)
             while f.tell() < self._index_offset:
-                entry = self._read_entry(f)
-                if entry is None:
+                record = self._read_record(f)
+                if record is None:
                     break
-                k, v = entry
-                if k == key:
-                    return v
-                if k > key:
-                    break  # passed it, key not here
+                if record.key == key:
+                    return record
+                if record.key > key:
+                    break
 
         return None
 
-    def scan(self, start_key: str, end_key: str) -> Iterator[tuple[str, str]]:
+    def get(self, key: str) -> str | None:
         """
-        Range scan: yield all (key, value) pairs in [start_key, end_key].
-        Uses sparse index to find start position.
+        Point lookup for a key.
+        Returns the raw value for ordinary records and TOMBSTONE for delete records.
         """
-        # Find best starting offset
-        start_offset = 0
-        for idx_key, idx_offset in self._index:
-            if idx_key <= start_key:
-                start_offset = idx_offset
-            else:
-                break
+        record = self.get_record(key)
+        if record is None:
+            return None
+        return TOMBSTONE if record.deleted else record.value
+
+    def scan_records(self, start_key: str, end_key: str) -> Iterator[SSTRecord]:
+        """Range scan typed records in [start_key, end_key], including tombstones."""
+        start_offset = self._index_start_offset(start_key)
 
         with open(self.path, "rb") as f:
             f.seek(start_offset)
             while f.tell() < self._index_offset:
-                entry = self._read_entry(f)
-                if entry is None:
+                record = self._read_record(f)
+                if record is None:
                     break
-                k, v = entry
-                if k < start_key:
+                if record.key < start_key:
                     continue
-                if k > end_key:
+                if record.key > end_key:
                     break
-                yield k, v
+                yield record
 
-    def _read_entry(self, f) -> tuple[str, str] | None:
-        """Read one entry from the current file position."""
+    def scan(self, start_key: str, end_key: str) -> Iterator[tuple[str, str]]:
+        """Range scan legacy tuples; tombstones are represented by TOMBSTONE."""
+        for record in self.scan_records(start_key, end_key):
+            value = TOMBSTONE if record.deleted else record.value
+            yield record.key, value
+
+    def _read_legacy_entry(self, f) -> tuple[str, str] | None:
+        """Read one version-1 entry: [2B key_len][key][4B val_len][value]."""
         key_len_bytes = f.read(2)
         if len(key_len_bytes) < 2:
             return None
@@ -292,15 +330,51 @@ class SSTableReader:
 
         return key, value
 
-    def iter_all(self) -> Iterator[tuple[str, str]]:
-        """Iterate all entries in sorted order. Used during compaction."""
+    def _read_record(self, f) -> SSTRecord | None:
+        if self._format_version == 2:
+            kind_bytes = f.read(1)
+            if len(kind_bytes) < 1:
+                return None
+            kind = struct.unpack(">B", kind_bytes)[0]
+            key_len_bytes = f.read(2)
+            if len(key_len_bytes) < 2:
+                return None
+            key_len = struct.unpack(">H", key_len_bytes)[0]
+            key = f.read(key_len).decode("utf-8")
+
+            val_len_bytes = f.read(4)
+            if len(val_len_bytes) < 4:
+                return None
+            val_len = struct.unpack(">I", val_len_bytes)[0]
+            value = f.read(val_len).decode("utf-8")
+
+            return SSTRecord(
+                key=key,
+                value=value,
+                deleted=kind == RECORD_KIND_TOMBSTONE,
+            )
+
+        entry = self._read_legacy_entry(f)
+        if entry is None:
+            return None
+        key, value = entry
+        return SSTRecord(key=key, value=value, deleted=value == TOMBSTONE)
+
+    def iter_records(self) -> Iterator[SSTRecord]:
+        """Iterate all typed records in sorted order. Used during compaction."""
         with open(self.path, "rb") as f:
             f.seek(0)
             while f.tell() < self._index_offset:
-                entry = self._read_entry(f)
-                if entry is None:
+                record = self._read_record(f)
+                if record is None:
                     break
-                yield entry
+                yield record
+
+    def iter_all(self) -> Iterator[tuple[str, str]]:
+        """Iterate all legacy (key, value) pairs in sorted order."""
+        for record in self.iter_records():
+            value = TOMBSTONE if record.deleted else record.value
+            yield record.key, value
 
     @property
     def entry_count(self) -> int:
@@ -327,37 +401,38 @@ if __name__ == "__main__":
 
     # --- Step 1: Write an SSTable ---
     print("\n[Step 1] Writing SSTable from sorted data...")
-    sorted_data = [
-        ("apple", "red fruit"),
-        ("banana", TOMBSTONE),       # deleted key
-        ("cherry", "red berry"),
-        ("date", "brown fruit"),
-        ("elderberry", "dark berry"),
-        ("fig", "purple fruit"),
-        ("grape", "green or purple"),
-        ("honeydew", "green melon"),
+    sorted_records = [
+        SSTRecord("apple", "red fruit"),
+        SSTRecord("banana", TOMBSTONE, deleted=True),
+        SSTRecord("cherry", "red berry"),
+        SSTRecord("date", "brown fruit"),
+        SSTRecord("elderberry", "dark berry"),
+        SSTRecord("fig", "purple fruit"),
+        SSTRecord("grape", "green or purple"),
+        SSTRecord("honeydew", "green melon"),
+        SSTRecord("status:imported-text", TOMBSTONE, deleted=False),
     ]
 
     writer = SSTableWriter(sstable_path)
-    reader = writer.write(sorted_data)
+    reader = writer.write_records(sorted_records)
     print(f"  Created: {reader}")
 
     # --- Step 2: Point lookups ---
     print("\n[Step 2] Point lookups...")
-    for key in ["apple", "cherry", "mango", "banana"]:
-        result = reader.get(key)
-        if result is None:
+    for key in ["apple", "cherry", "mango", "banana", "status:imported-text"]:
+        record = reader.get_record(key)
+        if record is None:
             print(f"  GET {key!r:12} → NOT FOUND (bloom filter or scan)")
-        elif result == TOMBSTONE:
+        elif record.deleted:
             print(f"  GET {key!r:12} → TOMBSTONE (deleted)")
         else:
-            print(f"  GET {key!r:12} → {result!r}")
+            print(f"  GET {key!r:12} → VALUE {record.value!r}")
 
     # --- Step 3: Range scan ---
-    print("\n[Step 3] Range scan: 'c' to 'f'...")
-    for key, value in reader.scan("c", "f"):
-        marker = " ← TOMBSTONE" if value == TOMBSTONE else ""
-        print(f"  {key!r}: {value!r}{marker}")
+    print("\n[Step 3] Range scan: 'b' to 't'...")
+    for record in reader.scan_records("b", "t"):
+        state = "TOMBSTONE" if record.deleted else "VALUE"
+        print(f"  {record.key!r}: {record.value!r} [{state}]")
 
     # --- Step 4: Bloom filter demo ---
     print("\n[Step 4] Bloom filter check...")
@@ -378,3 +453,4 @@ if __name__ == "__main__":
     print("  2. Keys are sorted — enables binary search via sparse index")
     print("  3. Bloom filter avoids disk reads for missing keys")
     print("  4. Tombstones propagate deletes through the LSM levels")
+    print("  5. Version-2 records keep the literal text '__DELETED__' distinct from deletion")

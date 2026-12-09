@@ -27,10 +27,24 @@ CONCEPT:
 """
 
 import threading
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 # Tombstone marker — represents a deleted key
 TOMBSTONE = "__DELETED__"
+
+
+class MemRecord(NamedTuple):
+    key: str
+    value: str
+    deleted: bool
+
+
+class _MemEntry:
+    __slots__ = ("value", "deleted")
+
+    def __init__(self, value: str, deleted: bool = False):
+        self.value = value
+        self.deleted = deleted
 
 
 class MemTable:
@@ -38,7 +52,7 @@ class MemTable:
     In-memory sorted write buffer.
 
     Stores the most recent value for each key.
-    Deleted keys are stored with value=TOMBSTONE (not actually removed).
+    Deleted keys are stored with an explicit tombstone state (not actually removed).
     This is critical: we must propagate deletes to SSTables during compaction.
 
     Thread-safe via a read-write lock pattern (RLock for simplicity here).
@@ -50,7 +64,7 @@ class MemTable:
         Production default: 64MB (RocksDB), 4MB (LevelDB).
         We use 4MB for demo purposes.
         """
-        self._data: dict[str, str] = {}   # key → value (or TOMBSTONE)
+        self._data: dict[str, _MemEntry] = {}   # key → ordinary value or explicit tombstone
         self._size_bytes: int = 0
         self._size_limit = size_limit_bytes
         self._lock = threading.RLock()
@@ -65,9 +79,9 @@ class MemTable:
         with self._lock:
             # Subtract old size if key exists
             if key in self._data:
-                self._size_bytes -= len(key) + len(self._data[key])
+                self._size_bytes -= len(key) + len(self._data[key].value)
 
-            self._data[key] = value
+            self._data[key] = _MemEntry(value, False)
             self._size_bytes += len(key) + len(value)
             self._write_count += 1
 
@@ -79,9 +93,9 @@ class MemTable:
         """
         with self._lock:
             if key in self._data:
-                self._size_bytes -= len(key) + len(self._data[key])
+                self._size_bytes -= len(key) + len(self._data[key].value)
 
-            self._data[key] = TOMBSTONE
+            self._data[key] = _MemEntry(TOMBSTONE, True)
             self._size_bytes += len(key) + len(TOMBSTONE)
             self._write_count += 1
 
@@ -98,7 +112,18 @@ class MemTable:
           - None if key was never written to this MemTable
         """
         with self._lock:
-            return self._data.get(key)  # None if not present
+            entry = self._data.get(key)
+            if entry is None:
+                return None  # None if not present
+            return TOMBSTONE if entry.deleted else entry.value
+
+    def get_record(self, key: str) -> MemRecord | None:
+        """Return the latest typed record, including an explicit tombstone state."""
+        with self._lock:
+            entry = self._data.get(key)
+            if entry is None:
+                return None
+            return MemRecord(key=key, value=entry.value, deleted=entry.deleted)
 
     def scan(self, start_key: str, end_key: str) -> Iterator[tuple[str, str]]:
         """
@@ -113,7 +138,19 @@ class MemTable:
                     continue
                 if key > end_key:
                     break
-                yield key, self._data[key]
+                entry = self._data[key]
+                yield key, TOMBSTONE if entry.deleted else entry.value
+
+    def scan_records(self, start_key: str, end_key: str) -> Iterator[MemRecord]:
+        """Yield typed records in sorted key order, including explicit tombstones."""
+        with self._lock:
+            for key in sorted(self._data.keys()):
+                if key < start_key:
+                    continue
+                if key > end_key:
+                    break
+                entry = self._data[key]
+                yield MemRecord(key=key, value=entry.value, deleted=entry.deleted)
 
     def items_sorted(self) -> list[tuple[str, str]]:
         """
@@ -121,7 +158,18 @@ class MemTable:
         Used when flushing to SSTable.
         """
         with self._lock:
-            return sorted(self._data.items())
+            return [
+                (key, TOMBSTONE if entry.deleted else entry.value)
+                for key, entry in sorted(self._data.items())
+            ]
+
+    def items_records(self) -> list[MemRecord]:
+        """Return all typed records sorted by key for a version-2 SSTable flush."""
+        with self._lock:
+            return [
+                MemRecord(key=key, value=entry.value, deleted=entry.deleted)
+                for key, entry in sorted(self._data.items())
+            ]
 
     # ------------------------------------------------------------------ #
     #  Size / flush threshold                                              #
