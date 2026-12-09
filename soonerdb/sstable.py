@@ -1,7 +1,14 @@
 from datetime import datetime
 from pathlib import Path
 
-from .io import write_pair, read_pairs, write_index, read_index
+from .io import (
+    TOMBSTONE,
+    write_pair,
+    write_tombstone,
+    read_records,
+    write_index,
+    read_index,
+)
 from .memtable import MemTable
 from .merge import merge_iterables
 
@@ -46,9 +53,12 @@ class SSTable:
         with open(self.path, 'ab+') as ss_file:
             write_fn = ss_file.write
             position_fn = ss_file.tell
-            for key, value in memtable.items():
+            for key, record in memtable.items():
                 position = position_fn()
-                write_pair(write_fn, key, value)
+                if record is TOMBSTONE:
+                    write_tombstone(write_fn, key)
+                else:
+                    write_pair(write_fn, key, record)
                 search_index[key] = position
 
         with open(self.index_path, 'ab+') as index_file:
@@ -62,14 +72,13 @@ class SSTable:
             return default
         with open(self.path, 'rb') as f:
             f.seek(position)
-            read_fn = read_pairs(f.read)
-            _, value = next(read_fn)
-            return value
+            _, record = next(read_records(f.read))
+            return record
 
     def __iter__(self):
         with open(self.path, 'rb') as f:
-            for key, value in read_pairs(f.read):
-                yield key, value
+            for key, record in read_records(f.read):
+                yield key, record
 
     def delete(self):
         self.path.unlink()

@@ -48,7 +48,7 @@ Features
 
 📝 TODO List
 -------------
-- [ ] Deletion of keys.
+- [x] Deletion of keys.
 
 
 Installation

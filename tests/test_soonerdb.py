@@ -1,4 +1,8 @@
+import time
+
 import pytest
+
+from soonerdb.io import TOMBSTONE
 
 
 class TestMemtable:
@@ -113,6 +117,98 @@ class TestWAL:
             b'\x01\x00\x00\x00a\x05\x00\x00\x00Frodo\x01\x00\x00\x00b\x07\x00\x00\x00Ganda'
             b'lf\x01\x00\x00\x00a\x03\x00\x00\x00Sam'
         )
+
+
+class TestDeletion:
+
+    def test_deleted_new_value_does_not_fall_back_to_old_sstable(
+            self, SoonerDB, tmpdir):
+        db = SoonerDB(tmpdir, memtable_items_limit=3)
+        db.set("record", "old")
+        db.set("a", "a")
+        db.set("b", "b")
+        assert len(db._sstables) == 1
+
+        db.set("record", "new")
+        db.delete("record")
+
+        assert db.get("record", None) is None
+        with pytest.raises(KeyError, match="not found"):
+            db.get("record")
+        assert "record" not in db
+        assert list(db.items()) == [("a", "a"), ("b", "b")]
+        assert db._memtable["record"] is TOMBSTONE
+
+        del db
+
+        reopened = SoonerDB(tmpdir, memtable_items_limit=3)
+        assert reopened.get("record", None) is None
+        assert "record" not in reopened
+        assert list(reopened.items()) == [("a", "a"), ("b", "b")]
+        reopened.close()
+
+    def test_deletion_survives_compaction_and_later_rewrite(
+            self, SoonerDB, tmpdir):
+        db = SoonerDB(tmpdir, memtable_items_limit=4)
+        for index in range(12):
+            db.set(f"k{index:02d}", str(index))
+        assert len(db._sstables) == 3
+
+        expected = [
+            (f"k{index:02d}", str(index))
+            for index in range(12)
+            if index != 5
+        ]
+        db.delete("k05")
+        assert db.get("k05", None) is None
+        assert list(db.items()) == expected
+
+        db._merge_sstables()
+        assert len(db._sstables) == 1
+        assert db.get("k05", None) is None
+        assert list(db.items()) == expected
+
+        db._dump_to_sstable()
+        db._merge_sstables()
+        assert len(db._sstables) == 1
+        assert db.get("k05", None) is None
+
+        db.set("k05", "revived")
+        assert db.get("k05") == "revived"
+        db._dump_to_sstable()
+        db._merge_sstables()
+        assert db.get("k05") == "revived"
+        assert any(item == ("k05", "revived") for item in db.items())
+
+        del db
+
+        reopened = SoonerDB(tmpdir, memtable_items_limit=4)
+        assert reopened.get("k05") == "revived"
+        assert list(reopened.items()) == [
+            (f"k{index:02d}", "revived" if index == 5 else str(index))
+            for index in range(12)
+        ]
+        reopened.close()
+
+    def test_reopen_and_neighbor_query_after_two_flush_cycles(
+            self, SoonerDB, tmpdir):
+        db = SoonerDB(tmpdir, memtable_items_limit=100)
+        for index in range(220):
+            db.set(f"k{index:03d}", f"v{index}")
+        assert len(db._sstables) == 2
+
+        db.delete("k150")
+        del db
+
+        started = time.perf_counter()
+        reopened = SoonerDB(tmpdir, memtable_items_limit=100)
+        neighbor = reopened.get("k151")
+        elapsed = time.perf_counter() - started
+
+        assert neighbor == "v151"
+        assert reopened.get("k150", None) is None
+        assert elapsed < 0.075
+        reopened.close()
 
 
 class TestSSTable:

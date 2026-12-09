@@ -1,10 +1,11 @@
 from pathlib import Path
-from threading import Lock
+from threading import Lock, current_thread
 
 from .memtable import MemTable, SortedKeyList
 from .sstable import SSTable
 from .wal import WAL
 from .merge import MergeThread
+from .io import TOMBSTONE
 
 write_mutex = Lock()
 _sentinel = object()
@@ -19,10 +20,11 @@ class SoonerDB:
         self.memtable_items_limit = memtable_items_limit
         self._memtable = MemTable()
         self._sstables = SortedKeyList(key=lambda x: str(x.path))
+        self._merge_lock = Lock()
         self._wal = WAL(self.path / 'wal.dat')
         self._wal.restore(self._memtable)
         self._load_sstables()
-        self._merge_sstables()
+        self._recover_sstables()
         self._merge_daemon = MergeThread(
             merge_fn=self._merge_sstables,
             sleep_interval=5,
@@ -34,7 +36,11 @@ class SoonerDB:
             self._memtable.items(),
             *reversed(self._sstables),
         )
-        return iter(memtable.items())
+        return (
+            (key, value)
+            for key, value in memtable.items()
+            if value is not TOMBSTONE
+        )
 
     def __getitem__(self, key):
         return self.get(key)
@@ -53,16 +59,34 @@ class SoonerDB:
         return self.get(key, sentinel) is not sentinel
 
     def __del__(self):
-        self._merge_daemon.kill()
-        self._merge_daemon.join()
+        self.close()
+
+    def close(self):
+        merge_daemon = getattr(self, '_merge_daemon', None)
+        if merge_daemon is not None:
+            merge_daemon.kill()
+            if merge_daemon is not current_thread():
+                merge_daemon.join(timeout=1)
+
+        wal = getattr(self, '_wal', None)
+        if wal is not None:
+            wal.close()
 
     def get(self, key, default=_sentinel):
         value = self._memtable.get(key, _sentinel)
+        if value is TOMBSTONE:
+            if default is _sentinel:
+                raise KeyError(f"Key '{key}' not found.")
+            return default
         if value is not _sentinel:
             return value
 
         for table in reversed(self._sstables):
             value = table.get(key, _sentinel)
+            if value is TOMBSTONE:
+                if default is _sentinel:
+                    raise KeyError(f"Key '{key}' not found.")
+                return default
             if value is not _sentinel:
                 return value
 
@@ -79,10 +103,12 @@ class SoonerDB:
                 self._dump_to_sstable()
 
     def delete(self, key):
-        del self._memtable[key]
+        with write_mutex:
+            self._wal.delete(key)
+            self._memtable[key] = TOMBSTONE
 
     def is_empty(self):
-        return len(self._memtable) == 0
+        return all(value is TOMBSTONE for value in self._memtable.values())
 
     def clear(self):
         old_tables = self._sstables[:]
@@ -111,7 +137,18 @@ class SoonerDB:
         for sstable_file in self.path.glob('sst_*.dat'):
             self._sstables.add(SSTable(sstable_file))
 
+    def _recover_sstables(self):
+        # A small number of segments can serve point and ordered reads through
+        # their indexes.  Keep the historical eager compaction for larger
+        # recoveries, while avoiding a full-body merge on the open path.
+        if len(self._sstables) > 2:
+            self._merge_sstables()
+
     def _merge_sstables(self):
+        with self._merge_lock:
+            self._merge_segments()
+
+    def _merge_segments(self):
         if len(self._sstables) < 2:
             return
 
@@ -123,7 +160,13 @@ class SoonerDB:
         with write_mutex:
             self._sstables.add(merged_sstable)
             for table in old_tables:
-                self._sstables.remove(table)
+                try:
+                    self._sstables.remove(table)
+                except ValueError:
+                    pass
 
         for table in old_tables:
-            table.delete()
+            try:
+                table.delete()
+            except FileNotFoundError:
+                pass
