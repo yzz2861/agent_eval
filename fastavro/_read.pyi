@@ -42,6 +42,7 @@ class reader(file_reader[AvroMessage]):
         handle_unicode_errors: str = ...,
         return_named_type: bool = ...,
         return_named_type_override: bool = ...,
+        window: Optional[int] = ...,
     ): ...
 
 class block_reader(file_reader[Block]):
@@ -54,14 +55,15 @@ class block_reader(file_reader[Block]):
         handle_unicode_errors: str = ...,
         return_named_type: bool = ...,
         return_named_type_override: bool = ...,
+        window: Optional[int] = ...,
     ): ...
 
 class Block:
     num_records: int
     writer_schema: Dict
     reader_schema: Dict
-    offset: int
-    size: int
+    offset: Optional[int]
+    size: Optional[int]
     def __init__(
         self,
         bytes_: bytes,
@@ -70,8 +72,8 @@ class Block:
         reader_schema: Dict,
         writer_schema: Dict,
         offset: int,
-        size: int,
         options: Dict,
+        size: Optional[int] = ...,
     ): ...
     def __iter__(self) -> Iterator[AvroMessage]: ...
     def __str__(self) -> str: ...

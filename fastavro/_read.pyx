@@ -33,6 +33,7 @@ from ._read_common import (
     HEADER_SCHEMA,
     missing_codec_lib,
 )
+from .io.block_stream import EagerBlockStream, WindowedBlockStream
 from .const import NAMED_TYPES, AVRO_TYPES
 
 CYTHON_MODULE = 1  # Tests check this to confirm whether using the Cython code.
@@ -1019,6 +1020,24 @@ else:
     BLOCK_READERS["lz4"] = lz4_read_block
 
 
+WINDOWED_CODECS = ("null", "deflate")
+
+
+def _open_block_stream(fo, codec, sync_marker, window):
+    if window is not None and codec in WINDOWED_CODECS:
+        compressed_size = read_long(fo)
+        return WindowedBlockStream(
+            fo, compressed_size, codec, sync_marker, window
+        )
+
+    read_block = BLOCK_READERS.get(codec)
+    if not read_block:
+        raise ValueError(f"Unrecognized codec: {codec}")
+    block_bytes = read_block(fo)
+    skip_sync(fo, sync_marker)
+    return EagerBlockStream(block_bytes.getvalue())
+
+
 def _iter_avro_records(
     fo,
     header,
@@ -1027,14 +1046,11 @@ def _iter_avro_records(
     named_schemas,
     reader_schema,
     options,
+    window=None,
 ):
     cdef int32 i
 
     sync_marker = header["sync"]
-
-    read_block = BLOCK_READERS.get(codec)
-    if not read_block:
-        raise ValueError(f"Unrecognized codec: {codec}")
 
     block_count = 0
     while True:
@@ -1043,7 +1059,7 @@ def _iter_avro_records(
         except EOFError:
             return
 
-        block_fo = read_block(fo)
+        block_fo = _open_block_stream(fo, codec, sync_marker, window)
 
         for i in range(block_count):
             yield _read_data(
@@ -1054,7 +1070,7 @@ def _iter_avro_records(
                 options,
             )
 
-        skip_sync(fo, sync_marker)
+        block_fo.verify_end()
 
 
 def _iter_avro_blocks(
@@ -1065,30 +1081,47 @@ def _iter_avro_blocks(
     named_schemas,
     reader_schema,
     options,
+    window=None,
 ):
     sync_marker = header["sync"]
 
-    read_block = BLOCK_READERS.get(codec)
-    if not read_block:
-        raise ValueError(f"Unrecognized codec: {codec}")
+    active_block = None
 
     while True:
-        offset = fo.tell()
+        active_is_windowed = (
+            active_block is not None
+            and isinstance(active_block.bytes_, WindowedBlockStream)
+        )
+        if active_is_windowed and not active_block._consumed:
+            raise RuntimeError(
+                "the previous block must be fully consumed before the next "
+                "block can be read when a window is configured"
+            )
+
+        try:
+            offset = fo.tell()
+        except (AttributeError, OSError):
+            offset = None
         try:
             num_block_records = read_long(fo)
         except EOFError:
             return
 
-        block_bytes = read_block(fo)
+        block_bytes = _open_block_stream(fo, codec, sync_marker, window)
 
-        skip_sync(fo, sync_marker)
+        size = None
+        if (
+            not isinstance(block_bytes, WindowedBlockStream)
+            and offset is not None
+        ):
+            size = fo.tell() - offset
 
-        size = fo.tell() - offset
-
-        yield Block(
+        block = Block(
             block_bytes, num_block_records, codec, reader_schema,
-            writer_schema, named_schemas, offset, size, options,
+            writer_schema, named_schemas, offset, options, size=size,
         )
+        active_block = block
+        yield block
 
 
 class Block:
@@ -1101,8 +1134,8 @@ class Block:
         writer_schema,
         named_schemas,
         offset,
-        size,
         options,
+        size=None,
     ):
         self.bytes_ = bytes_
         self.num_records = num_records
@@ -1113,20 +1146,40 @@ class Block:
         self.offset = offset
         self.size = size
         self.options = options
+        self._consumed = size is not None
 
     def __iter__(self):
-        for i in range(self.num_records):
-            yield _read_data(
-                self.bytes_,
-                self.writer_schema,
-                self._named_schemas,
-                self.reader_schema,
-                self.options,
+        is_windowed = isinstance(self.bytes_, WindowedBlockStream)
+        if is_windowed and self._consumed:
+            raise RuntimeError(
+                "a windowed block can only be iterated over once"
             )
+        block_fo = self.bytes_
+        if not is_windowed:
+            block_fo.reset()
+
+        def records():
+            for i in range(self.num_records):
+                yield _read_data(
+                    block_fo,
+                    self.writer_schema,
+                    self._named_schemas,
+                    self.reader_schema,
+                    self.options,
+                )
+            if is_windowed:
+                block_fo.verify_end()
+                if self.offset is None:
+                    self.size = None
+                else:
+                    self.size = block_fo.tell_source() - self.offset
+                self._consumed = True
+
+        return records()
 
     def __str__(self):
         return (
-            f"Avro block: {len(self.bytes_)} bytes, {self.num_records} records, "
+            f"Avro block: {self.num_records} records, "
             + f"codec: {self.codec}, position {self.offset}+{self.size}"
         )
 
@@ -1201,6 +1254,7 @@ class reader(file_reader):
         handle_unicode_errors="strict",
         return_named_type=False,
         return_named_type_override=False,
+        window=None,
     ):
         options = {
             "return_record_name": return_record_name,
@@ -1217,7 +1271,8 @@ class reader(file_reader):
                                          self.writer_schema,
                                          self._named_schemas,
                                          self.reader_schema,
-                                         self.options)
+                                         self.options,
+                                         window)
 
 
 class block_reader(file_reader):
@@ -1230,6 +1285,7 @@ class block_reader(file_reader):
         handle_unicode_errors="strict",
         return_named_type=False,
         return_named_type_override=False,
+        window=None,
     ):
         options = {
             "return_record_name": return_record_name,
@@ -1246,7 +1302,8 @@ class block_reader(file_reader):
                                         self.writer_schema,
                                         self._named_schemas,
                                         self.reader_schema,
-                                        self.options)
+                                        self.options,
+                                        window)
 
 
 cpdef schemaless_reader(
