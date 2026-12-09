@@ -34,6 +34,7 @@ if typing.TYPE_CHECKING:
         Optional,
         SupportsInt,
         Text,
+        Set,
         Tuple,
         Union,
     )
@@ -41,16 +42,20 @@ if typing.TYPE_CHECKING:
     from .info import RawInfo
     from .subfs import SubFS
 
+    _MemberIndex = Dict[Text, List[zipfile.ZipInfo]]
+    _PhysicalMemberIndex = Dict[Text, zipfile.ZipInfo]
     R = typing.TypeVar("R", bound="ReadZipFS")
 
 
 class _ZipExtFile(RawWrapper):
-    def __init__(self, fs, name):  # noqa: D107
-        # type: (ReadZipFS, Text) -> None
+    def __init__(self, fs, zip_info):  # noqa: D107
+        # type: (ReadZipFS, zipfile.ZipInfo) -> None
         self._zip = _zip = fs._zip
-        self._end = _zip.getinfo(name).file_size
+        self._end = zip_info.file_size
         self._pos = 0
-        super(_ZipExtFile, self).__init__(_zip.open(name), "r", name)
+        super(_ZipExtFile, self).__init__(
+            _zip.open(zip_info), "r", zip_info.filename
+        )
 
     # NOTE(@althonos): Starting from Python 3.7, files inside a Zip archive are
     #                  seekable provided they were opened from a seekable file
@@ -352,6 +357,10 @@ class ReadZipFS(FS):
         self.encoding = encoding
         self._zip = zipfile.ZipFile(file, "r")
         self._directory_fs = None  # type: Optional[MemoryFS]
+        self._member_index = None  # type: Optional[_MemberIndex]
+        self._path_index = None  # type: Optional[Dict[Text, Text]]
+        self._physical_members = None  # type: Optional[_PhysicalMemberIndex]
+        self._ambiguous_paths = None  # type: Optional[Set[Text]]
 
     def __repr__(self):
         # type: () -> Text
@@ -361,15 +370,120 @@ class ReadZipFS(FS):
         # type: () -> Text
         return "<zipfs '{}'>".format(self._file)
 
-    def _path_to_zip_name(self, path):
-        # type: (Text) -> str
-        """Convert a path to a zip file name."""
-        path = relpath(normpath(path))
-        if self._directory.isdir(path):
-            path = forcedir(path)
-        if six.PY2:
-            return path.encode(self.encoding)
-        return path
+    def _normalize_zip_name(self, zip_name):
+        # type: (Text) -> Text
+        """Normalize the name stored in a ZIP member to an FS path."""
+        resource_name = relpath(normpath(zip_name))
+        if zip_name.endswith("/") and resource_name:
+            resource_name = forcedir(resource_name)
+        return resource_name
+
+    def _build_member_index(self):
+        # type: () -> None
+        member_index = {}  # type: Dict[Text, List[zipfile.ZipInfo]]
+        path_index = {}  # type: Dict[Text, Text]
+        physical_members = {}  # type: Dict[Text, zipfile.ZipInfo]
+        ambiguous_paths = set()  # type: Set[Text]
+
+        for zip_info in self._zip.infolist():
+            zip_name = zip_info.filename
+            if six.PY2 and isinstance(zip_name, bytes):
+                zip_name = zip_name.decode(self.encoding, "replace")
+                zip_info.filename = zip_name
+
+            resource_name = self._normalize_zip_name(zip_name)
+            if not resource_name:
+                continue
+
+            members = member_index.setdefault(resource_name, [])
+            path_index[resource_name.rstrip("/")] = resource_name
+            physical_members[zip_name] = zip_info
+            if any(
+                member.file_size != zip_info.file_size or member.CRC != zip_info.CRC
+                for member in members
+            ):
+                ambiguous_paths.add(resource_name.rstrip("/"))
+            members.append(zip_info)
+
+        self._member_index = member_index
+        self._path_index = path_index
+        self._physical_members = physical_members
+        self._ambiguous_paths = ambiguous_paths
+
+    def _require_member_index(self):
+        # type: () -> Dict[Text, List[zipfile.ZipInfo]]
+        self.check()
+        with self._lock:
+            if self._member_index is None:
+                self._build_member_index()
+            return self._member_index  # type: ignore
+
+    def _display_path(self, path):
+        # type: (Text) -> Text
+        resource_name = relpath(normpath(self.validatepath(path)))
+        self._require_member_index()
+        return self._path_index.get(resource_name, resource_name)  # type: ignore
+
+    def _check_ambiguous_path(self, path):
+        # type: (Text) -> None
+        self._require_member_index()
+        if path.rstrip("/") in self._ambiguous_paths:  # type: ignore
+            members = self._require_member_index()[path.rstrip("/")]
+            original_names = ", ".join(member.filename for member in members)
+            raise errors.ResourceInvalid(
+                "{} maps to multiple ZIP members: {}".format(path, original_names)
+            )
+
+    def _get_zip_info(self, path):
+        # type: (Text) -> zipfile.ZipInfo
+        resource_name = self._display_path(path)
+        self._check_ambiguous_path(resource_name)
+        members = self._require_member_index()
+        try:
+            return members[resource_name][0]
+        except KeyError:
+            raise errors.ResourceNotFound(path)
+
+    def _get_physical_zip_info(self, original_name):
+        # type: (Text) -> zipfile.ZipInfo
+        if six.PY2 and isinstance(original_name, bytes):
+            original_name = original_name.decode(self.encoding, "replace")
+        self._require_member_index()
+        zip_info = self._physical_members.get(original_name)  # type: ignore
+        if zip_info is None:
+            raise errors.ResourceNotFound(original_name)
+        return zip_info
+
+    def get_physical_members(self, path):
+        # type: (Text) -> List[zipfile.ZipInfo]
+        """Get all physical ZIP members displayed at a path.
+
+        Arguments:
+            path (str): A normalized FS path.
+
+        Returns:
+            list: Every `zipfile.ZipInfo` stored at the display path.
+
+        """
+        resource_name = self._display_path(path)
+        members = self._require_member_index().get(resource_name)
+        if members is None:
+            raise errors.ResourceNotFound(path)
+        return list(members)
+
+    def open_physical_member(self, original_name, mode="r", buffering=-1, **kwargs):
+        # type: (Text, Text, int, **Any) -> BinaryIO
+        """Open a ZIP member using the exact name stored in the archive."""
+        self.check()
+        if "w" in mode or "+" in mode or "a" in mode:
+            raise errors.ResourceReadOnly(original_name)
+        return _ZipExtFile(self, self._get_physical_zip_info(original_name))
+
+    def read_physical_member(self, original_name):
+        # type: (Text) -> bytes
+        """Read a ZIP member using the exact name stored in the archive."""
+        self.check()
+        return self._zip.read(self._get_physical_zip_info(original_name))
 
     @property
     def _directory(self):
@@ -379,10 +493,7 @@ class ReadZipFS(FS):
         with self._lock:
             if self._directory_fs is None:
                 self._directory_fs = _fs = MemoryFS()
-                for zip_name in self._zip.namelist():
-                    resource_name = zip_name
-                    if six.PY2:
-                        resource_name = resource_name.decode(self.encoding, "replace")
+                for resource_name in self._require_member_index():
                     if resource_name.endswith("/"):
                         _fs.makedirs(resource_name, recreate=True)
                     else:
@@ -406,10 +517,9 @@ class ReadZipFS(FS):
             raw_info["basic"] = {"name": basic_info.name, "is_dir": basic_info.is_dir}
 
             if not {"details", "access", "zip"}.isdisjoint(namespaces):
-                zip_name = self._path_to_zip_name(path)
                 try:
-                    zip_info = self._zip.getinfo(zip_name)
-                except KeyError:
+                    zip_info = self._get_zip_info(path)
+                except errors.ResourceNotFound:
                     # Can occur if there is an implied directory in the zip
                     pass
                 else:
@@ -431,6 +541,10 @@ class ReadZipFS(FS):
                             for k in zip_info.__slots__  # type: ignore
                             if not k.startswith("_")
                         }
+                        raw_info["zip"]["physical_names"] = [
+                            member.filename
+                            for member in self.get_physical_members(path)
+                        ]
                     if "access" in namespaces:
                         # check the zip was created on UNIX to get permissions
                         if zip_info.external_attr and zip_info.create_system == 3:
@@ -473,8 +587,7 @@ class ReadZipFS(FS):
         elif self._directory.isdir(path):
             raise errors.FileExpected(path)
 
-        zip_name = self._path_to_zip_name(path)
-        return _ZipExtFile(self, zip_name)  # type: ignore
+        return _ZipExtFile(self, self._get_zip_info(path))  # type: ignore
 
     def remove(self, path):
         # type: (Text) -> None
@@ -497,9 +610,7 @@ class ReadZipFS(FS):
         self.check()
         if not self._directory.isfile(path):
             raise errors.ResourceNotFound(path)
-        zip_name = self._path_to_zip_name(path)
-        zip_bytes = self._zip.read(zip_name)
-        return zip_bytes
+        return self._zip.read(self._get_zip_info(path))
 
     def geturl(self, path, purpose="download"):
         # type: (Text, Text) -> Text

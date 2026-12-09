@@ -9,9 +9,15 @@ import tempfile
 import unittest
 import zipfile
 
+try:
+    from unittest import mock
+except ImportError:
+    import mock
+
 from fs import zipfs
 from fs.compress import write_zip
 from fs.enums import Seek
+from fs import errors
 from fs.errors import NoURL
 from fs.opener import open_fs
 from fs.opener.errors import NotWriteable
@@ -218,6 +224,188 @@ class TestDirsZipFS(unittest.TestCase):
                 self.assertTrue(zip_fs.isfile("foo/bar/baz/egg"))
         finally:
             os.remove(path)
+
+
+class TestPrefixedZipFS(unittest.TestCase):
+    def make_zip(self, members):
+        fd, path = tempfile.mkstemp("testzip.zip")
+        os.close(fd)
+        with zipfile.ZipFile(path, mode="w") as archive:
+            for name, content in members:
+                archive.writestr(name, content)
+        self.addCleanup(os.remove, path)
+        return path
+
+    def test_dot_slash_member_uses_one_display_path(self):
+        path = self.make_zip([("./data.txt", b"prefixed data")])
+
+        with zipfs.ReadZipFS(path) as archive_fs:
+            self.assertEqual(archive_fs.listdir("/"), ["data.txt"])
+            self.assertTrue(archive_fs.isfile("data.txt"))
+            self.assertEqual(archive_fs.readbytes("data.txt"), b"prefixed data")
+
+            info = archive_fs.getinfo("data.txt", ["details", "zip"])
+            self.assertEqual(info.name, "data.txt")
+            self.assertEqual(info.size, len(b"prefixed data"))
+            self.assertEqual(info.get("zip", "physical_names"), ["./data.txt"])
+            self.assertEqual(
+                archive_fs.read_physical_member("./data.txt"), b"prefixed data"
+            )
+            with self.assertRaises(errors.ResourceReadOnly):
+                archive_fs.open_physical_member("./data.txt", mode="w")
+
+    def test_prefixed_and_unprefixed_same_member_remain_accessible(self):
+        path = self.make_zip(
+            [
+                ("./data.txt", b"same data"),
+                ("data.txt", b"same data"),
+            ]
+        )
+
+        with zipfs.ReadZipFS(path) as archive_fs:
+            members = archive_fs.get_physical_members("data.txt")
+            self.assertEqual(
+                [member.filename for member in members],
+                ["./data.txt", "data.txt"],
+            )
+            self.assertEqual(archive_fs._ambiguous_paths, set())
+            info = archive_fs.getinfo("data.txt", ["zip"])
+            self.assertEqual(
+                info.get("zip", "physical_names"), ["./data.txt", "data.txt"]
+            )
+            self.assertEqual(archive_fs.readbytes("data.txt"), b"same data")
+            self.assertEqual(
+                archive_fs.read_physical_member("./data.txt"), b"same data"
+            )
+            self.assertEqual(
+                archive_fs.read_physical_member("data.txt"), b"same data"
+            )
+
+    def test_prefixed_directory_keeps_display_path(self):
+        path = self.make_zip(
+            [
+                ("./dir/", b""),
+                ("./dir/child.txt", b"child"),
+                ("other/file.txt", b"other"),
+            ]
+        )
+
+        with zipfs.ReadZipFS(path) as archive_fs:
+            self.assertEqual(archive_fs.listdir("/"), ["dir", "other"])
+            self.assertTrue(archive_fs.isdir("dir"))
+            self.assertEqual(archive_fs.listdir("dir"), ["child.txt"])
+            self.assertEqual(
+                [
+                    member.filename
+                    for member in archive_fs.get_physical_members("dir/")
+                ],
+                ["./dir/"],
+            )
+            self.assertEqual(archive_fs.readbytes("dir/child.txt"), b"child")
+            self.assertEqual(archive_fs.readbytes("other/file.txt"), b"other")
+
+    def test_prefixed_and_unprefixed_conflict_is_locatable(self):
+        path = self.make_zip(
+            [
+                ("./data.txt", b"prefixed data"),
+                ("data.txt", b"plain data"),
+            ]
+        )
+
+        with zipfs.ReadZipFS(path) as archive_fs:
+            self.assertTrue(archive_fs.isfile("data.txt"))
+            basic_info = archive_fs.getinfo("data.txt")
+            self.assertEqual(basic_info.name, "data.txt")
+
+            members = archive_fs.get_physical_members("data.txt")
+            self.assertEqual(
+                [member.filename for member in members],
+                ["./data.txt", "data.txt"],
+            )
+            with self.assertRaises(errors.ResourceInvalid):
+                archive_fs.readbytes("data.txt")
+            with self.assertRaises(errors.ResourceInvalid):
+                archive_fs.openbin("data.txt")
+            with self.assertRaises(errors.ResourceInvalid):
+                archive_fs.getinfo("data.txt", ["zip"])
+            with self.assertRaises(errors.ResourceInvalid) as raised:
+                archive_fs.readbytes("data.txt")
+            self.assertIn("./data.txt", str(raised.exception))
+            self.assertIn("data.txt", str(raised.exception))
+
+            self.assertEqual(
+                archive_fs.read_physical_member("./data.txt"), b"prefixed data"
+            )
+            self.assertEqual(
+                archive_fs.read_physical_member("data.txt"), b"plain data"
+            )
+
+            with archive_fs.open_physical_member("./data.txt") as member_file:
+                self.assertEqual(member_file.read(), b"prefixed data")
+            with archive_fs.open_physical_member("data.txt") as member_file:
+                self.assertEqual(member_file.read(), b"plain data")
+
+    def test_large_index_and_lookup_cache(self):
+        members = []
+        for index in range(2000):
+            plain_name = "files/{:04d}.txt".format(index)
+            members.append((plain_name, "plain {}".format(index).encode("ascii")))
+            members.append(
+                ("./" + plain_name, "prefixed {}".format(index).encode("ascii"))
+            )
+
+        path = self.make_zip(members)
+
+        with zipfs.ReadZipFS(path) as archive_fs:
+            with mock.patch.object(
+                archive_fs._zip, "infolist", wraps=archive_fs._zip.infolist
+            ) as infolist:
+                archive_fs.listdir("/")
+                self.assertEqual(infolist.call_count, 1)
+
+                target = "files/1999.txt"
+                for _ in range(100):
+                    archive_fs.get_physical_members(target)
+                    archive_fs._display_path(target)
+                self.assertEqual(infolist.call_count, 1)
+
+            self.assertEqual(len(archive_fs.listdir("files")), 2000)
+            self.assertEqual(
+                archive_fs.read_physical_member("./files/0000.txt"), b"prefixed 0"
+            )
+
+    def test_single_member_lookup_does_not_decode_unrequested_members(self):
+        path = self.make_zip(
+            [
+                ("./requested.txt", b"requested"),
+                ("other.txt", b"other"),
+            ]
+        )
+
+        with zipfs.ReadZipFS(path) as archive_fs:
+            with mock.patch.object(
+                archive_fs._zip, "read", wraps=archive_fs._zip.read
+            ) as read_member, mock.patch.object(
+                archive_fs._zip, "open", wraps=archive_fs._zip.open
+            ) as open_member:
+                self.assertEqual(
+                    archive_fs.read_physical_member("./requested.txt"), b"requested"
+                )
+                read_member.assert_called_once()
+                self.assertEqual(
+                    read_member.call_args[0][0].filename, "./requested.txt"
+                )
+                self.assertEqual(
+                    open_member.call_args[0][0].filename, "./requested.txt"
+                )
+
+                with archive_fs.open_physical_member("other.txt") as member_file:
+                    self.assertEqual(
+                        open_member.call_args[0][0].filename, "other.txt"
+                    )
+                    read_member.reset_mock()
+                    self.assertEqual(member_file.read(), b"other")
+                    read_member.assert_not_called()
 
 
 class TestOpener(unittest.TestCase):
