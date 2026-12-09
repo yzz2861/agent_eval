@@ -128,7 +128,8 @@ class SQLiteAckQueue(sqlbase.SQLiteBase):
         clear_ack_failed: bool = False
     ) -> None:
         acked_clear_all = ''
-        acked_to_delete = ''
+        # SQLite requires LIMIT when OFFSET is present.
+        acked_to_delete = 'LIMIT -1'
         acked_to_keep = ''
         if self._MAX_ACKED_LENGTH != 1000 and not max_delete:
             # Added for backward compatibility for

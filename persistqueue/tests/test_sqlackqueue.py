@@ -230,6 +230,41 @@ class SQLite3AckQueueTest(unittest.TestCase):
         self.assertEqual(q.acked_count(), 10)
         q.shrink_disk_usage()
 
+    def test_ack_and_clear_without_delete_limit(self):
+        q = self.queue_class(path=self.path)
+        for _ in range(20):
+            q.put("val%s" % _)
+        for _ in range(20):
+            q.ack(q.get())
+
+        q.clear_acked_data(keep_latest=7, max_delete=None)
+
+        self.assertEqual(q.acked_count(), 7)
+        self.assertEqual(
+            [row["id"] for row in q.queue()], list(range(14, 21))
+        )
+
+    def test_clear_ack_failed_is_explicit(self):
+        q = self.queue_class(path=self.path)
+        for _ in range(20):
+            q.put("acked%s" % _)
+        for _ in range(20):
+            q.ack(q.get())
+        for _ in range(5):
+            q.put("failed%s" % _)
+        for _ in range(5):
+            q.ack_failed(q.get())
+
+        q.clear_acked_data(keep_latest=7, max_delete=None)
+        self.assertEqual(q.acked_count(), 7)
+        self.assertEqual(q.ack_failed_count(), 5)
+
+        q.clear_acked_data(
+            keep_latest=7, max_delete=None, clear_ack_failed=True
+        )
+        self.assertEqual(q.acked_count(), 2)
+        self.assertEqual(q.ack_failed_count(), 5)
+
     def test_ack_unknown_item(self):
         q = self.queue_class(path=self.path)
         q.put("val1")
