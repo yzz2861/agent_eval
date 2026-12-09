@@ -1,0 +1,134 @@
+[
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-001",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "WAL/LSM 并发与崩溃恢复",
+    "difficulty": "地狱",
+    "task_type": "功能开发",
+    "language_framework": "Python, DiskCache, SQLite",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ddd7d29052db0cc525d9841e4733b3f951c3167e",
+    "prompt_sha256": "cac9bdb10bcb82d9a629101b5171997c87008aa500f238f9bc8cecc7f1312418",
+    "prompt": "同一笔库存调拨在 DiskCache 里从一个分片扣出 12 件，再给另一个分片加 12 件。正常结束时两个数都能对上，但盘点进程在提交途中曾读到 100 和 36，恰好在那一刻写进程退出，重开以后还是这组数。给盘点进程一个可以成对核对的结果。读进程查询同一笔调拨时，要么一起见到 100 和 24，要么一起见到 88 和 36。分别在任一分片落盘之前、两处落盘之间、写方确认之后打断服务，重开两次都要给出相同结论，已确认的调拨必须保留，同一业务请求恢复后重试最多生效一次。用 2,048 个无关键保持原有单键流量，在 200 笔转移与 8 个并发读进程下，普通读取的 P95 控制在同机初始快照的两倍以内。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-002",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "WAL/LSM 并发与崩溃恢复",
+    "difficulty": "地狱",
+    "task_type": "Bugfix",
+    "language_framework": "Python, Durus, SQLite",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/9c5e44dcd3852d8589122ae3275e3784dc802377",
+    "prompt_sha256": "98dd742e91c8cbdd721531db6aef775cbe68fbf4a4383828817cde27587af21c",
+    "prompt": "仓口的两个写进程同时重开 Durus 的 SQLite 对象库，分别登记新托盘，两边都报告落库。回头按编号查，两张回执指向同一件托盘。把两个写入错开后，两张回执也有可能看着正常，可前一天最后入库的托盘已经被覆盖。给独立进程可并行使用的持久对象身份。正在写入时，已经开始的读事务仍须读到原快照，新打开的读事务能找到所有已确认托盘及其引用。让一个写进程在登记一半时退出，再重开数据库并做检查点，旧记录、已确认的新记录及编号归属都要能逐个核对。在 2,048 条已有对象上跑 8 个独立写进程，每个登记 64 个对象。正常完成的写进程中，每次登记的 P95 延迟应小于 10 毫秒。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-003",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "WAL/LSM 并发与崩溃恢复",
+    "difficulty": "地狱",
+    "task_type": "功能开发",
+    "language_framework": "Python, ZODB",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/d74645e8f9de8d6ec5dd01765bc35ff8bf78998e",
+    "prompt_sha256": "ef791c17d4acf183c73b3c48562780031825d445b08fe13917b619ec5a644c0e",
+    "prompt": "停电前，采集器只改了一条 ZODB 记录并上传新的二进制包。恢复后的界面还是旧版本，附件目录却多了一个按版本号命名、带完整内容的文件。正常提交也会留下两个外观一样的版本文件，因为审计还要打开历史版本。让存储在恢复后能说明哪些文件从未随事务提交，并安全清理这些遗留；若提交已经完成，即使客户端没收到返回，最新值和包也得一起可读。停电前打开的历史视图及重开后的历史查询都要保留，清理连续被打断两次时也不能删错已提交的包。以 128 个已提交附件、每个 32 KiB，加上 10 个中断样本验收。恢复到首次可读之前读取的旧附件正文为零，正常提交只触碰本次写入涉及的附件路径。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-004",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "WAL/LSM 并发与崩溃恢复",
+    "difficulty": "地狱",
+    "task_type": "功能优化",
+    "language_framework": "Python, SqliteDict, SQLite",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/a9b7ddcf184ca284e670a221067f6d7d325d5c4a",
+    "prompt_sha256": "2053f79f5a88c48668a04ab1c46069633ef4747910f600bfa01ac7d8a807ea87",
+    "prompt": "巡检导出通过 SqliteDict 打开一个正在写入的 WAL 字典。迭代刚拿到第一条，进程就已经为这一页之外的所有值分配了内存；巡检脚本每条停一下，工作进程越慢，持有这份结果的时间越长。小版本里开着导出也要继续收新的索引更新。导出开始后覆盖旧键、增加新键和删除旧条目，导出的结果应严格对应开始读取时的版本。客户端读到一半断开，下一次数据库检查点可以正常推进。用 1,024 条每条 8 KiB 的记录，每读 32 条暂停，额外 Python 堆内存不超过 512 KiB。暂停期间前台小事务仍能独立确认，P95 不超过 20 毫秒。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-005",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "WAL/LSM 并发与崩溃恢复",
+    "difficulty": "地狱",
+    "task_type": "Bugfix",
+    "language_framework": "Python, SqliteDict, SQLite",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/a9b7ddcf184ca284e670a221067f6d7d325d5c4a",
+    "prompt_sha256": "e7f62bab9b70f69b71136380e4161b6d2d6b38c8482ee75688a4d73200e457b5",
+    "prompt": "值班员把 SqliteDict 写入结果跟夜间事件流水对了一遍。一批三项校正里第二项报无法入库，批处理已经抛了错，另一个进程重开却能读到第一项和第三项。请保留坏批次前后独立请求的成功回执，坏批次的前缀和尾部都不能变成有效记录。并发提交、调用方先取消等待、工作进程在确认边界退出这三种情况下，都按请求身份给出可核对的结果。两组调用方并发排入 512 个小批次时，最先可执行的健康批次必须在 250 毫秒内收到自己的提交结果；重新打开后逐批核对，已确认的健康批次不能消失。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-006",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "WAL/LSM 并发与崩溃恢复",
+    "difficulty": "地狱",
+    "task_type": "功能开发",
+    "language_framework": "Python, SqliteDict, SQLite",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/a9b7ddcf184ca284e670a221067f6d7d325d5c4a",
+    "prompt_sha256": "3a6e68f1b54763e938fd4103718439cd7242a3deec17e7bc2b4da82c3a4b67e8",
+    "prompt": "仓储服务有一个 SqliteDict 文件放活动表和仅供审计的冷归档，交班时要换掉活动卷。重新打开后只有新库能读，先前手里的写句柄现在报表不存在，另有一个旧句柄在只清表时竟又把旧数据写回了新表。需要能对包含多个命名表的 WAL 数据库做显式换代。换代前已打开的读端可以把旧表读完，旧写端收到可区分的拒绝，新的写入只出现在正确的新版本。切换前后中断各一次，重开时都能辨别哪一份卷生效、哪些表仍在旧卷。在旧卷 8,000 条数据、活动写表 20 条的夹具上，新卷收到首条确认前累计写盘不超过 1 MiB，已打开的旧读连接重读归档末尾仍然成功。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-007",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "WAL/LSM 并发与崩溃恢复",
+    "difficulty": "困难",
+    "task_type": "Bugfix",
+    "language_framework": "Python, SqliteDict, SQLite",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/a9b7ddcf184ca284e670a221067f6d7d325d5c4a",
+    "prompt_sha256": "8cd94a0483e452e361f4d0ae3146bcc60670563cd8814ddf1156519ea4d43c7a",
+    "prompt": "临时统计脚本按默认方式只读打开一个正在写入的 SqliteDict，后台报 database is locked，脚本一直没收到可处理的结果。同一份库改用现行日志模式能马上读出两条已确认的数据。只读打开期间保留正常 WAL 和 DELETE 文件的现有日志模式，不因读者尝试创建或重写一份库。前后两个读连接分别在追加事务之前与之后建立，旧连接的读结果须保持一致，新连接能看到已经确认的追加值。碰上无法建立读快照的文件时，报告可区分的失败并能重新尝试。以一个持有长事务的进程和四个独立读进程验收。建立连接并读取首键或给出忙状态的 P95 上限为 250 毫秒，读进程退出后检查点能够正常完成。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-008",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "畸形字节流对抗编解码",
+    "difficulty": "地狱",
+    "task_type": "Bugfix",
+    "language_framework": "Python, Kaitai Struct",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ec09a8f90cce700dbc1a0fe689062ca14b1e25b8",
+    "prompt_sha256": "d8bfbe7563ae8c5f383ca31d142d22af71ac77c12c686eb48cfeec0ae12cde86",
+    "prompt": "一个旧版仪表数据只有最后一个字节，长字段报过一次截断，再改读短记录，剩下 5 位也丢了。现场的另一份低位序样本在相同位置还能读出剩余值。让读端能在试读失败时准确指出未完成字段，恢复到读之前的位位置，然后按正确的短布局读完同一记录。高位序和低位序都要覆盖，合法的下一条记录保持原值；如果流不支持回到此前范围，必须明确告诉调用方何时已不可重试。验收流有 4 MiB 无关正文和一个 4 KiB 的候选记录。前后两次试读产生的累计额外 Python 堆占用最多 16 KiB，未触及的正文不应被预先读取。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-009",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "畸形字节流对抗编解码",
+    "difficulty": "困难",
+    "task_type": "Bugfix",
+    "language_framework": "Python, Kaitai Struct",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ec09a8f90cce700dbc1a0fe689062ca14b1e25b8",
+    "prompt_sha256": "49b2d99cb03b81e24a4aeed1a24ff7d0029d24916e2a6a2ff89d5aef0baf05ac",
+    "prompt": "旧固件的 UTF 双字节记录由 Kaitai 解码，字段末尾是专用的双字节标记。采集端直接读文件能得到完整的设备名，换成每次只返回一个字节的读端，刚读第一个字节就报缺结束符，后面的同一份数据还在。相同内容切成不同短块时，字节内容、结束符的位置和后续字段读取结果一致。物理文件真在结束符的一半处中断时，报告已经收到几个字节，保留前面的完整记录供调用方处理。用一段 256 KiB 的正常字段与末端截断的副本验收。可连续读的输入上单次内部读取请求不能超过 16 KiB，返回值以外的额外堆内存不超过 32 KiB。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-010",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "畸形字节流对抗编解码",
+    "difficulty": "地狱",
+    "task_type": "Bugfix",
+    "language_framework": "Python, Kaitai Struct",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/ec09a8f90cce700dbc1a0fe689062ca14b1e25b8",
+    "prompt_sha256": "bd9e2e51036f1b1ef6a43019f5efd661af0f53c827361c4c3b0f7cbd66f78232",
+    "prompt": "一个能正常生成的二进制帧只换了末尾一个子记录的值，打包报字段放不下。没写完的版本里，第一个子记录已经变成了新值，父级位置也跳到了文件尾附近。同一次打包只要有一个下层记录不完整或越过父记录边界，调用方修正后仍可原位重试。失败时父级字节和既有位置保持一致，成功时全部更新写入一次；有重叠范围的两条有效子记录按既定次序输出，未涉及的相邻部分逐字节相同。用 4 MiB 的父记录、深度 3 和总共不到 64 KiB 的局部改写验收。包含一次失败和一次重试时，额外 Python 堆占用不得超过 128 KiB。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-011",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "畸形字节流对抗编解码",
+    "difficulty": "地狱",
+    "task_type": "Bugfix",
+    "language_framework": "Python, PyCdlib",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/4772407f7c5a3c8cef633f97acc941a233e94b9e",
+    "prompt_sha256": "5e635b0997f34c8e42089d250aea7eb3ecfb9197ac51b6ff03aa6e31c70849d9",
+    "prompt": "盘点系统从历史 ISO 镜像里取库存二进制记录，读到一份中途截断的镜像副本。目录列出 DATA.BIN 长 131,072 字节，后端把它从较短的镜像里取出时一路返回成功，但落到磁盘上的文件少了 123 字节，原来审核过的那份也被覆盖。支持从本地镜像提取时对照目录声明和实际读完的字节数。成员不足时保住已经存在的目标文件，并让错误带上成员、声明大小与实际可用字节；同一镜像中其他完整成员仍可逐一取出。保留两种命名视图下对共享数据成员的读取结果。用含 4 MiB 完整成员和一条近尾故障成员的镜像验收，除了正常输出文件外，提取过程额外 Python 堆内存最多 1 MiB。"
+  },
+  {
+    "question_id": "ds-20261209-agent-eval-python-storage130-012",
+    "focus_domain": "系统与存储",
+    "focus_subdomain": "畸形字节流对抗编解码",
+    "difficulty": "地狱",
+    "task_type": "Bugfix",
+    "language_framework": "Python, PyCdlib",
+    "initial_snapshot_url": "https://github.com/yzz2861/agent_eval/commit/4772407f7c5a3c8cef633f97acc941a233e94b9e",
+    "prompt_sha256": "8e3563c36bd5b6620152b25183fe04cfe1ad09d1dcb6b7ef08bdd566962b6592",
+    "prompt": "内部的光盘镜像落地到普通文件能读回来，接到一个每次只能接收几十个字节的归档写端后，制作过程也说完成，产物却连卷信息都打不开。写端返回少于请求的字节时，完成的镜像必须和普通一次写完的镜像完全一致，卷信息、目录和文件内容都要单独读回。短写过程中报告的进度只能反映已接受的字节数。写端连续不再接收数据时明确结束并指出停在哪里。用 64 KiB 的合成镜像、三种短写大小和一次零进度验收。额外堆内存上限 64 KiB，停滞样本必须在首次连续零进度后的 250 毫秒内返回。"
+  }
+]
