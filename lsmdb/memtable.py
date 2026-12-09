@@ -11,6 +11,7 @@ Two backends:
 """
 
 import random
+import threading
 
 from .record import OP_DELETE, OP_PUT, encoded_size  # noqa: F401
 
@@ -164,9 +165,27 @@ class MemTable:
             self._d = SortedDict()
             self.impl = "sorteddict"
         self.approx_bytes = 0
+        self._scan_refs = 0
+        self._old_versions = {}
+        self._version_lock = threading.Lock()
+
+    def add_scan_ref(self):
+        with self._version_lock:
+            self._scan_refs += 1
+
+    def release_scan_ref(self):
+        with self._version_lock:
+            if self._scan_refs > 0:
+                self._scan_refs -= 1
+            if self._scan_refs == 0:
+                self._old_versions.clear()
 
     def put(self, key, seqno, op, value):
-        prev = self._d.get(key)
+        with self._version_lock:
+            prev = self._d.get(key)
+            if prev is not None and self._scan_refs > 0:
+                self._old_versions.setdefault(key, []).insert(0, prev)
+            self._d[key] = (seqno, op, value)
         new_cost = encoded_size(key, value) + _ENTRY_OVERHEAD
         if prev is None:
             self.approx_bytes += new_cost
@@ -174,7 +193,31 @@ class MemTable:
             # replace: adjust accounting by value-size delta
             _, _, old_value = prev
             self.approx_bytes += len(value) - len(old_value)
-        self._d[key] = (seqno, op, value)
+
+    def scan_at(self, lo=None, hi=None, snapshot_seqno=None):
+        """Yield records visible at ``snapshot_seqno`` in sorted key order."""
+        if lo is None and hi is None:
+            items = iter(self)
+        else:
+            items = self.range(
+                lo if lo is not None else b"",
+                hi if hi is not None else None,
+            )
+        for key, current in items:
+            record = current
+            if snapshot_seqno is not None and current[0] > snapshot_seqno:
+                selected = None
+                with self._version_lock:
+                    versions = tuple(self._old_versions.get(key, ()))
+                for old in versions:
+                    if old[0] <= snapshot_seqno:
+                        selected = old
+                        break
+                if selected is None:
+                    continue
+                record = selected
+            seqno, op, value = record
+            yield op, seqno, key, value
 
     def get(self, key):
         """Return (seqno, op, value) or None."""

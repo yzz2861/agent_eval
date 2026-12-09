@@ -155,7 +155,7 @@ db = lsmdb.open(path, options=lsmdb.Options(
 db.put(key, value)        # bytes -> bytes, durable on return
 db.get(key, default=None) # -> value | default
 db.delete(key)            # tombstone
-db.scan(lo, hi)           # yields (key, value), sorted, [lo, hi), streaming
+db.scan(lo, hi)           # yields (key, value), sorted, [lo, hi), snapshot streaming
 db.items() / db.keys()    # full iteration
 
 db[key]; db[key] = v; del db[key]; key in db   # Mapping sugar
@@ -170,6 +170,15 @@ with lsmdb.open(path) as db:   # context manager
 
 A directory lock (`flock` on `lsmdb.LOCK`) prevents two processes opening the
 same database at once.
+
+A scan captures the latest committed sequence when its first item is requested.
+The complete cursor—rows already returned and rows read later—therefore sees one
+point-in-time commit view, even if writers update or insert keys while the
+iterator is paused. A scan started after those writes captures a newer sequence
+and sees the acknowledged changes. Scans remain lazy and O(number of sources)
+on the merge heap; an open cursor pins immutable SSTable readers and retains the
+small memtable versions needed by its cutoff, but it never holds the write lock
+while streaming and does not require writers to wait for the cursor to drain.
 
 ## Module layout
 
@@ -224,8 +233,8 @@ LSMDB_BATTERY_N=200000 python tests/oracle_test.py
 
 ## Limitations (engineer honesty)
 
-- Single machine, single writer process. Not distributed, not MVCC, no
-  snapshots-across-transactions.
+- Single machine, single writer process. Not distributed, and scan cursors are
+  point-in-time reads rather than multi-statement transaction snapshots.
 - Pure-Python performance is modest by design — the project optimizes for
   correctness and readability. Block size, bloom filter, and sparse index are
   the tuning levers; the block reader is a clean seam for a future C/Cython swap.

@@ -51,6 +51,22 @@ class Options:
 _MISSING = object()
 
 
+class _ScanSnapshot:
+    __slots__ = ("seqno", "mems", "l0", "levels", "readers")
+
+    def __init__(self, seqno, mems, l0, levels, readers):
+        self.seqno = seqno
+        self.mems = mems
+        self.l0 = l0
+        self.levels = levels
+        self.readers = readers
+
+    def close(self):
+        DB._release_readers(self.readers)
+        for mem in self.mems:
+            mem.release_scan_ref()
+
+
 class DB:
     def __init__(self, path, options=None):
         self.path = path
@@ -494,6 +510,20 @@ class DB:
             self._maybe_flush()
 
     # ---- reads ----------------------------------------------------------
+    def _capture_sources_locked(self):
+        """Capture ordered read sources and pin their SSTable readers."""
+        mems = [self._active] + [m for m, _ in reversed(self._frozen)]
+        l0 = list(self._manifest.levels[0])  # already newest-first
+        levels = [list(self._manifest.levels[i])
+                  for i in range(1, len(self._manifest.levels))]
+        # Pin every reader we hand out. acquire() is taken under the DB lock
+        # (held here), so it cannot race a retire/close on the same reader.
+        readers = {}
+        for fid, r in self._readers.items():
+            if r.acquire():
+                readers[fid] = r
+        return mems, l0, levels, readers
+
     def _snapshot_sources(self):
         """Under lock, snapshot the ordered source list for reads and PIN the
         readers so a concurrent compaction cannot close their file handles
@@ -502,17 +532,16 @@ class DB:
         """
         with self._lock:
             self._check_open()
-            mems = [self._active] + [m for m, _ in reversed(self._frozen)]
-            l0 = list(self._manifest.levels[0])  # already newest-first
-            levels = [list(self._manifest.levels[i])
-                      for i in range(1, len(self._manifest.levels))]
-            # Pin every reader we hand out. acquire() is taken under the DB lock
-            # (held here), so it cannot race a retire/close on the same reader.
-            readers = {}
-            for fid, r in self._readers.items():
-                if r.acquire():
-                    readers[fid] = r
-            return mems, l0, levels, readers
+            return self._capture_sources_locked()
+
+    def _begin_scan_snapshot(self):
+        with self._lock:
+            self._check_open()
+            seqno = self._manifest.next_seqno - 1
+            mems, l0, levels, readers = self._capture_sources_locked()
+            for mem in mems:
+                mem.add_scan_ref()
+            return _ScanSnapshot(seqno, mems, l0, levels, readers)
 
     @staticmethod
     def _release_readers(readers):
@@ -577,38 +606,40 @@ class DB:
 
     def scan(self, lo=None, hi=None):
         """Yield (key, value) for keys in [lo, hi), sorted, deduped, no
-        tombstones. Streaming."""
+        tombstones. Every record in one iteration is visible at the committed
+        sequence captured when iteration starts; later writes do not change
+        that cursor. New scans capture a newer committed view. Streaming."""
         if lo is not None:
             lo = bytes(lo)
         if hi is not None:
             hi = bytes(hi)
-        mems, l0, levels, readers = self._snapshot_sources()
-        # Pins taken in _snapshot_sources are held for the whole lazy iteration
-        # and released in the finally below (on exhaustion, .close(), or GC of
-        # the generator), so an overlapping compaction cannot close a reader
-        # this scan is still streaming from.
+        snapshot = self._begin_scan_snapshot()
+        # Reader pins and MemTable version pins are held for the whole lazy
+        # iteration and released in the finally below (on exhaustion,
+        # .close(), or GC of the generator).
         try:
             iterators = []
-            for mem in mems:
-                iterators.append(_mem_scan(mem, lo, hi))
-            for meta in l0:
-                r = readers.get(meta.id)
+            for mem in snapshot.mems:
+                iterators.append(mem.scan_at(lo, hi, snapshot.seqno))
+            for meta in snapshot.l0:
+                r = snapshot.readers.get(meta.id)
                 if r is not None and (lo is None or meta.max_key >= lo) and \
                    (hi is None or meta.min_key < hi):
-                    iterators.append(r.scan(lo, hi))
-            for level in levels:
+                    iterators.append(_seq_filter(r.scan(lo, hi), snapshot.seqno))
+            for level in snapshot.levels:
                 for meta in level:
                     if (lo is None or meta.max_key >= lo) and \
                        (hi is None or meta.min_key < hi):
-                        r = readers.get(meta.id)
+                        r = snapshot.readers.get(meta.id)
                         if r is not None:
-                            iterators.append(r.scan(lo, hi))
+                            iterators.append(_seq_filter(
+                                r.scan(lo, hi), snapshot.seqno))
 
             for op, seqno, key, value in kway_merge(iterators,
                                                     drop_tombstones=True):
                 yield key, value
         finally:
-            self._release_readers(readers)
+            snapshot.close()
 
     def items(self):
         return self.scan(None, None)
@@ -665,17 +696,10 @@ class DB:
         self.close()
 
 
-# ---- module helpers -----------------------------------------------------
-def _mem_scan(mem, lo, hi):
-    """Yield (op, seqno, key, value) from a memtable in [lo, hi)."""
-    if lo is None and hi is None:
-        for key, (seqno, op, value) in mem:
-            yield op, seqno, key, value
-    else:
-        for key, (seqno, op, value) in mem.range(
-            lo if lo is not None else b"",
-            hi if hi is not None else None,
-        ):
+def _seq_filter(records, snapshot_seqno):
+    """Restrict a source iterator to records committed at the scan cutoff."""
+    for op, seqno, key, value in records:
+        if seqno <= snapshot_seqno:
             yield op, seqno, key, value
 
 
