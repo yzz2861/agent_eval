@@ -14,6 +14,9 @@ Release Notes
 - Fixed the macOS platform-tag warning always using the plural "these files"
   wording, even when only a single library required a higher deployment target
   (`#697 <https://github.com/pypa/wheel/pull/697>`_)
+- Fixed wheels written through streaming member handles missing ``RECORD`` hashes;
+  output is now published through a temporary file so interrupted builds leave the
+  previously published wheel untouched
 
 **0.48.0 (2026-08-12)**
 

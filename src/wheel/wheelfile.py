@@ -10,7 +10,7 @@ import os.path
 import re
 import stat
 import time
-from io import StringIO, TextIOWrapper
+from io import IOBase, StringIO, TextIOWrapper
 from typing import IO, TYPE_CHECKING, Literal
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -61,6 +61,7 @@ class WheelFile(ZipFile):
     """
 
     _default_algorithm = hashlib.sha256
+    _write_chunk_size = 64 * 1024
 
     def __init__(
         self,
@@ -68,12 +69,40 @@ class WheelFile(ZipFile):
         mode: Literal["r", "w", "x", "a"] = "r",
         compression: int = ZIP_DEFLATED,
     ):
+        self._target_filename = os.fspath(file)
+        self._temporary_filename: str | None = None
+        self._wheel_build_aborted = False
         basename = os.path.basename(file)
         self.parsed_filename = WHEEL_INFO_RE.match(basename)
         if not basename.endswith(".whl") or self.parsed_filename is None:
             raise WheelError(f"Bad wheel filename {basename!r}")
 
-        ZipFile.__init__(self, file, mode, compression=compression, allowZip64=True)
+        if mode in {"w", "x"}:
+            temporary_filename = (
+                f".{basename}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+            )
+            temporary_path = os.path.join(
+                os.path.dirname(self._target_filename), temporary_filename
+            )
+            try:
+                ZipFile.__init__(
+                    self,
+                    temporary_path,
+                    mode,
+                    compression=compression,
+                    allowZip64=True,
+                )
+            except BaseException:
+                if os.path.lexists(temporary_path):
+                    os.unlink(temporary_path)
+                raise
+
+            self._temporary_filename = temporary_path
+            self.filename = self._target_filename
+        else:
+            ZipFile.__init__(
+                self, file, mode, compression=compression, allowZip64=True
+            )
 
         self.dist_info_path = "{}.dist-info".format(
             self.parsed_filename.group("namever")
@@ -136,6 +165,8 @@ class WheelFile(ZipFile):
         name_or_info: str | ZipInfo,
         mode: Literal["r", "w"] = "r",
         pwd: bytes | None = None,
+        *,
+        force_zip64: bool = False,
     ) -> IO[bytes]:
         def _update_crc(newdata: bytes) -> None:
             eof = ef._eof
@@ -154,7 +185,17 @@ class WheelFile(ZipFile):
         ):
             raise WheelError(f"No hash found for file '{ef_name}'")
 
-        ef = ZipFile.open(self, name_or_info, mode, pwd)
+        if mode == "w" and isinstance(name_or_info, str):
+            zinfo = ZipInfo(
+                name_or_info, date_time=get_zipinfo_datetime()
+            )
+            zinfo.compress_type = self.compression
+            zinfo.external_attr = (0o664 | stat.S_IFREG) << 16
+            name_or_info = zinfo
+
+        ef = ZipFile.open(
+            self, name_or_info, mode, pwd, force_zip64=force_zip64
+        )
         if mode == "r" and not ef_name.endswith("/"):
             algorithm, expected_hash = self._file_hashes[ef_name]
             if expected_hash is not None:
@@ -162,6 +203,8 @@ class WheelFile(ZipFile):
                 # RECORD
                 running_hash = hashlib.new(algorithm)
                 update_crc_orig, ef._update_crc = ef._update_crc, _update_crc
+        elif mode == "w" and not ef_name.endswith("/"):
+            return _WheelWriteFile(self, ef, ef_name)
 
         return ef
 
@@ -195,14 +238,16 @@ class WheelFile(ZipFile):
     ) -> None:
         with open(filename, "rb") as f:
             st = os.fstat(f.fileno())
-            data = f.read()
-
-        zinfo = ZipInfo(
-            arcname or filename, date_time=get_zipinfo_datetime(st.st_mtime)
-        )
-        zinfo.external_attr = (stat.S_IMODE(st.st_mode) | stat.S_IFMT(st.st_mode)) << 16
-        zinfo.compress_type = compress_type or self.compression
-        self.writestr(zinfo, data, compress_type)
+            zinfo = ZipInfo(
+                arcname or filename, date_time=get_zipinfo_datetime(st.st_mtime)
+            )
+            zinfo.external_attr = (
+                stat.S_IMODE(st.st_mode) | stat.S_IFMT(st.st_mode)
+            ) << 16
+            zinfo.compress_type = compress_type or self.compression
+            with self.open(zinfo, "w") as wheel_member:
+                while chunk := f.read(self._write_chunk_size):
+                    wheel_member.write(chunk)
 
     def writestr(
         self,
@@ -236,8 +281,23 @@ class WheelFile(ZipFile):
             self._file_sizes[fname] = len(data)
 
     def close(self) -> None:
+        if self._temporary_filename and self._wheel_build_aborted:
+            if self.fp is not None:
+                try:
+                    fp = self.fp
+                    self.fp = None
+                    fp.close()
+                finally:
+                    if os.path.lexists(self._temporary_filename):
+                        os.unlink(self._temporary_filename)
+                        self._temporary_filename = None
+            else:
+                os.unlink(self._temporary_filename)
+                self._temporary_filename = None
+            return
+
         # Write RECORD
-        if self.fp is not None and self.mode == "w" and self._file_hashes:
+        if self.fp is not None and self.mode in {"w", "x"}:
             data = StringIO()
             writer = csv.writer(data, delimiter=",", quotechar='"', lineterminator="\n")
             writer.writerows(
@@ -247,6 +307,77 @@ class WheelFile(ZipFile):
                 )
             )
             writer.writerow((format(self.record_path), "", ""))
-            self.writestr(self.record_path, data.getvalue())
+            try:
+                self.writestr(self.record_path, data.getvalue())
+            except BaseException:
+                if self._temporary_filename and os.path.lexists(
+                    self._temporary_filename
+                ):
+                    os.unlink(self._temporary_filename)
+                raise
 
-        ZipFile.close(self)
+        try:
+            ZipFile.close(self)
+        except BaseException:
+            if self._temporary_filename and os.path.lexists(
+                self._temporary_filename
+            ):
+                os.unlink(self._temporary_filename)
+            raise
+
+        if self._temporary_filename:
+            try:
+                os.replace(self._temporary_filename, self._target_filename)
+            except BaseException:
+                if os.path.lexists(self._temporary_filename):
+                    os.unlink(self._temporary_filename)
+                raise
+
+            self._temporary_filename = None
+
+
+class _WheelWriteFile(IOBase):
+    def __init__(self, wheel_file: WheelFile, write_file: IO[bytes], name: str):
+        self._wheel_file = wheel_file
+        self._write_file = write_file
+        self._name = name
+        self._hash = wheel_file._default_algorithm()
+        self._size = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: SizedBuffer | str) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+
+        view = memoryview(data)
+        try:
+            written = self._write_file.write(view)
+        except BaseException:
+            self._wheel_file._wheel_build_aborted = True
+            raise
+
+        self._hash.update(view[:written])
+        self._size += written
+        return written
+
+    def close(self) -> None:
+        if self.closed:
+            return
+
+        try:
+            try:
+                self._write_file.close()
+            except BaseException:
+                self._wheel_file._wheel_build_aborted = True
+                raise
+
+            digest = urlsafe_b64encode(self._hash.digest()).decode("ascii")
+            self._wheel_file._file_hashes[self._name] = (self._hash.name, digest)
+            self._wheel_file._file_sizes[self._name] = self._size
+        finally:
+            super().close()

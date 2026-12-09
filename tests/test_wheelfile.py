@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import csv
+import hashlib
+import os
 import stat
 import sys
+import tracemalloc
+from io import StringIO
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 from pytest import MonkeyPatch, TempPathFactory
 
-from wheel.wheelfile import WheelError, WheelFile
+from wheel.wheelfile import WheelError, WheelFile, urlsafe_b64decode
 
 
 @pytest.fixture
@@ -229,3 +234,134 @@ def test_attributes(tmp_path_factory: TempPathFactory, wheel_path: Path) -> None
 
         info = zf.getinfo("test-1.0.dist-info/RECORD")
         assert info.external_attr == (0o664 | stat.S_IFREG) << 16
+
+
+def test_streaming_wheel_matches_one_shot_wheel(
+    tmp_path: Path, wheel_path: Path
+) -> None:
+    large_data = bytes((index * 7 + 13) & 0xFF for index in range(4 * 1024 * 1024))
+    attachments = (b"a" * 1024, b"b" * 1024)
+    expected_files = {
+        "large.bin": large_data,
+        "attachments/one.bin": attachments[0],
+        "attachments/two.bin": attachments[1],
+    }
+
+    tracemalloc.start()
+    _, baseline_peak = tracemalloc.get_traced_memory()
+    with WheelFile(wheel_path, "w") as wf:
+        with wf.open("large.bin", "w") as member:
+            half = len(large_data) // 2
+            member.write(memoryview(large_data)[:half])
+            member.write(memoryview(large_data)[half:])
+            member.write(b"")
+
+        wf.writestr("attachments/one.bin", attachments[0])
+        wf.writestr("attachments/two.bin", attachments[1])
+        _, build_peak = tracemalloc.get_traced_memory()
+
+    tracemalloc.stop()
+    assert build_peak - baseline_peak <= 512 * 1024
+
+    direct_path = tmp_path / "direct-1.0-py3-none-any.whl"
+    with WheelFile(direct_path, "w") as wf:
+        for name, data in expected_files.items():
+            wf.writestr(name, data)
+
+    with ZipFile(wheel_path) as zf:
+        streamed_record = zf.read("test-1.0.dist-info/RECORD").decode("utf-8")
+        for name, data in expected_files.items():
+            assert zf.read(name) == data
+
+    with ZipFile(direct_path) as zf:
+        direct_record = zf.read("direct-1.0.dist-info/RECORD").decode("utf-8")
+
+    streamed_rows = [
+        row for row in csv.reader(StringIO(streamed_record)) if row[1]
+    ]
+    direct_rows = [row for row in csv.reader(StringIO(direct_record)) if row[1]]
+    assert [row[0] for row in streamed_rows] == [row[0] for row in direct_rows]
+    for streamed_row, direct_row in zip(streamed_rows, direct_rows, strict=True):
+        if streamed_row[1]:
+            assert streamed_row[1:] == direct_row[1:]
+
+    with WheelFile(wheel_path) as wf:
+        record_rows = {
+            row[0]: row
+            for row in csv.reader(StringIO(wf.read(wf.record_path).decode("utf-8")))
+        }
+        for name, data in expected_files.items():
+            info = wf.getinfo(name)
+            assert info.file_size == len(data)
+            assert wf.read(name) == data
+
+            row = record_rows[name]
+            assert int(row[2]) == len(data)
+            algorithm, digest = row[1].split("=", 1)
+            digest_bytes = urlsafe_b64decode(digest.encode("ascii"))
+            assert hashlib.new(algorithm, data).digest() == digest_bytes
+
+
+def test_write_streams_large_file_without_buffering(
+    tmp_path: Path, wheel_path: Path
+) -> None:
+    source_path = tmp_path / "large.bin"
+    data = bytes(index & 0xFF for index in range(4 * 1024 * 1024))
+    source_path.write_bytes(data)
+
+    tracemalloc.start()
+    _, baseline_peak = tracemalloc.get_traced_memory()
+    with WheelFile(wheel_path, "w") as wf:
+        wf.write(str(source_path), "large.bin")
+        _, build_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert build_peak - baseline_peak <= 512 * 1024
+    with WheelFile(wheel_path) as wf:
+        assert wf.getinfo("large.bin").file_size == len(data)
+        assert wf.read("large.bin") == data
+
+
+def test_failed_streaming_wheel_keeps_existing_output(
+    tmp_path: Path, wheel_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    original_data = b"published wheel\n"
+    with WheelFile(wheel_path, "w") as wf:
+        wf.writestr("package/existing.py", original_data)
+
+    with pytest.raises(OSError, match="interrupted"):
+        with WheelFile(wheel_path, "w") as wf:
+            with wf.open("package/new.py", "w") as member:
+                member.write(b"first chunk\n")
+
+                def fail_write(data: object) -> int:
+                    raise OSError("interrupted")
+
+                monkeypatch.setattr(member._write_file, "write", fail_write)
+                member.write(b"second chunk\n")
+
+    assert wheel_path.exists()
+    assert not list(tmp_path.glob(".*.tmp"))
+    with WheelFile(wheel_path) as wf:
+        assert wf.namelist() == [
+            "package/existing.py",
+            "test-1.0.dist-info/RECORD",
+        ]
+        assert wf.read("package/existing.py") == original_data
+
+
+def test_legacy_wheel_remains_readable() -> None:
+    root = Path(os.environ.get("WHEEL_PROJECT_ROOT", Path(__file__).parents[1]))
+    wheel_path = root.joinpath(
+        "tests", "testdata", "test-1.0-py2.py3-none-any.whl"
+    )
+    with WheelFile(wheel_path) as wf:
+        record_rows = csv.reader(StringIO(wf.read(wf.record_path).decode("utf-8")))
+        declared_sizes = {}
+        for row in record_rows:
+            if row[2]:
+                declared_sizes[row[0]] = int(row[2])
+        for info in wf.infolist():
+            if not info.is_dir() and info.filename in declared_sizes:
+                assert info.file_size == declared_sizes[info.filename]
+                assert len(wf.read(info.filename)) == info.file_size
