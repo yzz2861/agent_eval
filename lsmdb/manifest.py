@@ -93,6 +93,12 @@ class Manifest:
         # ignored on recovery instead of being replayed over newer SSTables.
         self.log_number = 0
         self.levels = [[]]  # at least L0 exists
+        # Segments still committed by the manifest but whose bytes could not be
+        # opened.  They are not part of any level (so compaction never reads
+        # them), but they stay in the commit catalog so recovery can report the
+        # exact key interval that is no longer provable and GC cannot discard
+        # the evidence.
+        self.unavailable = []  # list of (level_index, SSTMeta)
 
     # ---- construction helpers ------------------------------------------
     def alloc_file_id(self):
@@ -115,7 +121,19 @@ class Manifest:
                 yield m
 
     def live_filenames(self):
-        return {m.filename() for m in self.all_metas()}
+        names = {m.filename() for m in self.all_metas()}
+        names.update(m.filename() for _, m in self.unavailable)
+        return names
+
+    def add_unavailable(self, level_index, meta):
+        entry = (level_index, meta)
+        if entry not in self.unavailable:
+            self.unavailable.append(entry)
+
+    def discard_unavailable(self, file_id):
+        self.unavailable = [
+            (level, m) for level, m in self.unavailable if m.id != file_id
+        ]
 
     def level_bytes_estimate(self, n, avg_record_bytes=64):
         if n >= len(self.levels):
@@ -130,6 +148,10 @@ class Manifest:
             "next_file_id": self.next_file_id,
             "log_number": self.log_number,
             "levels": [[m.to_dict() for m in level] for level in self.levels],
+            "unavailable": [
+                {"level": level, "meta": m.to_dict()}
+                for level, m in self.unavailable
+            ],
         }
 
     def save(self):
@@ -180,6 +202,16 @@ class Manifest:
             ]
             if not m.levels:
                 m.levels = [[]]
+            unavailable = []
+            for item in d.get("unavailable", []):
+                if isinstance(item, dict) and "meta" in item:
+                    level = int(item.get("level", 0))
+                    meta = SSTMeta.from_dict(item["meta"])
+                else:  # forward-compatible with a bare SSTMeta dict
+                    level = 0
+                    meta = SSTMeta.from_dict(item)
+                unavailable.append((level, meta))
+            m.unavailable = unavailable
             return m
         return None
 

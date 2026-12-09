@@ -15,12 +15,19 @@ Quick start::
     db.close()
 """
 
-from .db import DB, Options, open
+from .db import DB, Options, UnavailableRange, open
 from .errors import (
     ClosedError,
     CorruptionError,
+    DataUnavailableError,
     DatabaseLockedError,
+    IncompleteDataError,
     LSMDBError,
+    SegmentUnavailableError,
+    UncertainReadError,
+    UnavailableDataError,
+    UnavailableError,
+    UnprovenReadError,
 )
 
 __version__ = "0.1.0"
@@ -34,5 +41,13 @@ __all__ = [
     "CorruptionError",
     "DatabaseLockedError",
     "ClosedError",
+    "UnavailableDataError",
+    "UnavailableError",
+    "UncertainReadError",
+    "UnprovenReadError",
+    "SegmentUnavailableError",
+    "DataUnavailableError",
+    "IncompleteDataError",
+    "UnavailableRange",
     "__version__",
 ]

@@ -136,6 +136,28 @@ oracle after applying ops `[0, k)` for some `k ≥ acked` — i.e. every
 acknowledged op survives, and the recovered state is a valid prefix of history
 (no invented, dropped-from-the-middle, or reordered data).
 
+### Unavailable segments (degraded open)
+
+Opening successfully does not by itself prove every key is available. If an
+SSTable committed by the manifest cannot be opened (missing file, torn footer,
+bad index/bloom), recovery keeps its committed key/seqno range as a quarantined
+segment. The file is not silently removed or GC'd, because it may hold the only
+tombstone for a key or a newer version that shadows healthy files.
+
+- `db.unavailable_ranges()` (aliases: `uncertain_ranges`, `missing_ranges`)
+  lists the affected key intervals.
+- `db.get(key)` raises `lsmdb.UnavailableDataError` when the key falls in such
+  an interval and no strictly newer healthy record proves the answer. If a
+  healthy record has a higher seqno than the quarantined segment's `seqhi`, the
+  value (or tombstone) is provably current and is returned normally.
+- `db.scan(lo, hi)` raises the same structured error if `[lo, hi)` overlaps a
+  quarantined interval; a wholly unaffected range still streams exact results.
+  The exception exposes `key`/`lo`/`hi` and `ranges`.
+- `db.stats()` reports `degraded`, `unavailable_segments`, and the ranges.
+
+Narrow reads of unaffected ranges remain point/block reads; recovery does not
+scan every healthy SSTable just to answer them.
+
 ## Public API
 
 ```python

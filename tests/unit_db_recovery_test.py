@@ -161,6 +161,72 @@ def test_empty_value_and_binary_keys():
         shutil.rmtree(path, ignore_errors=True)
 
 
+def test_unreadable_tombstone_segment_fails_closed():
+    """A lost newest segment must not resurrect explicitly deleted keys.
+
+    Healthy intervals outside the quarantined segment still return exact data;
+    a point/range that the missing segment could have affected raises an
+    UnavailableDataError with the offending interval.
+    """
+    path = tempfile.mkdtemp(prefix="lsm-degraded-")
+    try:
+        opt = lsmdb.Options(
+            memtable_max_bytes=1 << 20, block_size=128, sync=False,
+            l0_compaction_trigger=1000,
+        )
+        db = lsmdb.open(path, options=opt)
+        for i in range(160):
+            db.put(b"k%04d" % i, b"v%02d" % i)
+        db.flush()
+        for i in range(40, 80):
+            db.delete(b"k%04d" % i)
+        db.flush()
+        db.close()
+
+        bad = max(f for f in os.listdir(path) if f.endswith(".sst"))
+        bad_path = os.path.join(path, bad)
+        with open(bad_path, "wb") as f:
+            f.write(b"broken")  # shorter than a footer
+
+        db = lsmdb.open(path, options=opt)
+        assert db.stats()["degraded"] is True
+        ranges = db.unavailable_ranges()
+        assert len(ranges) == 1
+        assert ranges[0].min_key == b"k0040"
+        assert ranges[0].max_key == b"k0079"
+
+        # Outside the bad interval: exact, ordinary reads.
+        assert db.get(b"k0010") == b"v10"
+        assert len(list(db.scan(b"k0010", b"k0020"))) == 10
+        assert len(list(db.scan(b"k0100", b"k0110"))) == 10
+
+        # Inside the bad interval the answer is unprovable, not "missing".
+        try:
+            db.get(b"k0050")
+            assert False, "expected unavailable-data failure"
+        except lsmdb.UnavailableDataError as exc:
+            assert exc.key == b"k0050"
+            assert exc.ranges
+        try:
+            list(db.scan(b"k0050", b"k0060"))
+            assert False, "expected unavailable-data failure"
+        except lsmdb.UnavailableDataError as exc:
+            assert exc.lo == b"k0050" and exc.hi == b"k0060"
+
+        # A newer healthy record can still be proven against the bad seqno.
+        db.put(b"k0050", b"new")
+        assert db.get(b"k0050") == b"new"
+
+        # The damaged file is evidence: GC must not delete it on open/close.
+        assert os.path.exists(bad_path)
+        db.close()
+        db = lsmdb.open(path, options=opt)
+        assert len(db.unavailable_ranges()) == 1
+        db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

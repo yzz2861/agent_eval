@@ -9,7 +9,12 @@ import threading
 
 from . import compaction as _compaction
 from .bloom import BloomFilter
-from .errors import ClosedError, CorruptionError, DatabaseLockedError
+from .errors import (
+    ClosedError,
+    CorruptionError,
+    DatabaseLockedError,
+    UnavailableDataError,
+)
 from .manifest import SSTMeta, Manifest
 from .memtable import MemTable
 from .merge import kway_merge
@@ -51,6 +56,117 @@ class Options:
 _MISSING = object()
 
 
+class UnavailableRange:
+    """Key interval that can no longer be proven because a segment is missing.
+
+    The interval is inclusive on both ends (the unavailable file could have
+    contained the boundary keys).  ``None`` means "unbounded", which is used
+    when even the segment's key range is unknown.
+    """
+
+    __slots__ = ("min_key", "max_key", "seqlo", "seqhi", "file_id", "reason")
+
+    def __init__(self, meta, reason="segment could not be opened"):
+        self.min_key = meta.min_key
+        self.max_key = meta.max_key
+        self.seqlo = meta.seqlo
+        self.seqhi = meta.seqhi
+        self.file_id = meta.id
+        self.reason = reason
+
+    # Friendly aliases for half-open/introspection code.
+    @property
+    def lo(self):
+        return self.min_key
+
+    @property
+    def hi(self):
+        return self.max_key
+
+    @property
+    def min(self):
+        return self.min_key
+
+    @property
+    def max(self):
+        return self.max_key
+
+    @property
+    def id(self):
+        return self.file_id
+
+    def contains(self, key):
+        if self.min_key is None or self.max_key is None:
+            return True
+        return self.min_key <= key <= self.max_key
+
+    def overlaps(self, lo, hi):
+        """Does this inclusive segment interval overlap the half-open [lo, hi)?
+        ``None`` bounds are open-ended.
+        """
+        if self.min_key is None or self.max_key is None:
+            return True
+        if hi is not None and self.min_key >= hi:
+            return False
+        if lo is not None and self.max_key < lo:
+            return False
+        return True
+
+    def as_dict(self):
+        return {
+            "min": self.min_key,
+            "max": self.max_key,
+            "file_id": self.file_id,
+            "seqlo": self.seqlo,
+            "seqhi": self.seqhi,
+            "reason": self.reason,
+        }
+
+    def __iter__(self):
+        return iter((self.min_key, self.max_key))
+
+    def __eq__(self, other):
+        if isinstance(other, UnavailableRange):
+            return (self.min_key, self.max_key, self.file_id) == (
+                other.min_key, other.max_key, other.file_id
+            )
+        if isinstance(other, (tuple, list)):
+            if len(other) == 2:
+                return (self.min_key, self.max_key) == tuple(other)
+            if len(other) == 3:
+                return (self.min_key, self.max_key, self.file_id) == tuple(other)
+            if len(other) == 4:
+                return (self.min_key, self.max_key, self.file_id,
+                        self.reason) == tuple(other)
+        return NotImplemented
+
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, item):
+        if isinstance(item, int):
+            return (self.min_key, self.max_key)[item]
+        names = {
+            "min": self.min_key,
+            "max": self.max_key,
+            "lo": self.min_key,
+            "hi": self.max_key,
+            "min_key": self.min_key,
+            "max_key": self.max_key,
+            "file_id": self.file_id,
+            "id": self.file_id,
+            "seqlo": self.seqlo,
+            "seqhi": self.seqhi,
+            "reason": self.reason,
+        }
+        return names[item]
+
+    def __repr__(self):
+        return "UnavailableRange(file_id=%r, min=%r, max=%r, reason=%r)" % (
+            self.file_id, self.min_key, self.max_key, self.reason
+        )
+
+
 class DB:
     def __init__(self, path, options=None):
         self.path = path
@@ -64,6 +180,7 @@ class DB:
         self._wal_id = 0
         self._manifest = None
         self._readers = {}           # file_id -> SSTableReader
+        self._unavailable = []       # UnavailableRange, newest metadata first
         os.makedirs(path, exist_ok=True)
         self._acquire_lock()
         try:
@@ -114,14 +231,54 @@ class DB:
             manifest = self._reconstruct_manifest_from_files()
         self._manifest = manifest
 
-        # open readers for all live SSTables; drop & log unreadable files
-        for level in self._manifest.levels:
+        # Open every live SSTable.  An unreadable file must NOT simply vanish:
+        # it may contain tombstones (deletes) or newer versions that shadow the
+        # healthy files.  Keep its committed metadata as an unavailable range so
+        # reads can fail closed instead of resurrecting deleted keys.  The file
+        # itself stays in the manifest/GC set as evidence and for later repair.
+        unavailable = []
+
+        # A previous open may already have quarantined a file.  Retry it: if the
+        # operator has repaired/replaced the bytes we can fold it back into its
+        # original level; otherwise it remains explicitly unavailable.
+        for level_index, meta in list(self._manifest.unavailable):
+            path = os.path.join(self.path, meta.filename())
+            try:
+                reader = SSTableReader(path)
+            except (OSError, CorruptionError):
+                unavailable.append((level_index, meta))
+            else:
+                self._manifest.ensure_level(level_index)
+                level = self._manifest.levels[level_index]
+                level.append(meta)
+                if level_index == 0:
+                    level.sort(key=lambda m: m.id, reverse=True)
+                else:
+                    level.sort(key=lambda m: (m.min_key or b""))
+                self._readers[meta.id] = reader
+        self._manifest.unavailable = []
+
+        for level_index, level in enumerate(self._manifest.levels):
             for m in list(level):
                 path = os.path.join(self.path, m.filename())
                 try:
                     self._readers[m.id] = SSTableReader(path)
-                except (OSError, CorruptionError):
+                except (OSError, CorruptionError) as exc:
                     level.remove(m)
+                    # Keep the error for diagnostics; never let a failed
+                    # segment silently turn into "key absent".
+                    unavailable.append((level_index, m, str(exc)))
+
+        # Normalize and publish the quarantine list.
+        self._unavailable = []
+        for item in unavailable:
+            level_index, meta = item[0], item[1]
+            reason = item[2] if len(item) > 2 else "segment could not be opened"
+            self._manifest.add_unavailable(level_index, meta)
+            self._unavailable.append(UnavailableRange(meta, reason))
+        self._unavailable.sort(
+            key=lambda r: (r.min_key is None, r.min_key or b"", r.file_id)
+        )
 
         # recover from WAL segments (oldest -> newest)
         self._recover_wal()
@@ -147,9 +304,14 @@ class DB:
                 fid = int(name[4:-4])
             except ValueError:
                 continue
+            max_id = max(max_id, fid)
             try:
                 r = SSTableReader(os.path.join(self.path, name))
             except (OSError, CorruptionError):
+                # With no manifest we cannot know this file's key range.  Keep
+                # it as an unbounded unknown rather than pretending its data is
+                # absent; callers will get an explicit unavailable result.
+                m.add_unavailable(0, SSTMeta(fid, None, None, None, None, 0))
                 continue
             meta = SSTMeta(
                 fid, r.min_key, r.max_key,
@@ -170,7 +332,6 @@ class DB:
             meta.n = n
             r.close()
             metas.append(meta)
-            max_id = max(max_id, fid)
             if seqhi is not None:
                 max_seq = max(max_seq, seqhi)
         # put everything in L0 (safe: L0 allows overlap); newest (highest id) first
@@ -520,12 +681,100 @@ class DB:
         for r in readers.values():
             r.release()
 
+    def absent_ranges(self):
+        """Public inventory of key intervals whose data cannot be proven."""
+        return list(self._unavailable)
+
+    @property
+    def unavailable_segments(self):
+        return list(self._unavailable)
+
+    @property
+    def degraded(self):
+        return bool(self._unavailable)
+
+    # Common aliases; all return the same immutable-ish snapshot of ranges.
+    def unavailable_ranges(self, lo=None, hi=None):
+        """Ranges that may affect a query over [lo, hi), or all if omitted."""
+        if lo is None and hi is None:
+            return list(self._unavailable)
+        return [r for r in self._unavailable if r.overlaps(lo, hi)]
+
+    def uncertain_ranges(self, lo=None, hi=None):
+        return self.unavailable_ranges(lo, hi)
+
+    def missing_ranges(self, lo=None, hi=None):
+        return self.unavailable_ranges(lo, hi)
+
+    def _covering_unavailable(self, key):
+        return [r for r in self._unavailable if r.contains(key)]
+
+    def _overlapping_unavailable(self, lo, hi):
+        return [r for r in self._unavailable if r.overlaps(lo, hi)]
+
+    def _collect_best(self, key, mems, l0, levels, readers):
+        """Return the highest-seqno record for ``key`` across every healthy
+        source.  Unlike the normal fast path this does not stop at the first
+        hit: proof against a quarantined segment requires knowing the newest
+        surviving version.
+        """
+        best = None
+        for mem in mems:
+            hit = mem.get(key)
+            if hit is not None and (best is None or hit[0] > best[0]):
+                best = hit
+        for meta in l0:
+            r = readers.get(meta.id)
+            if r is None:
+                continue
+            hit = r.get(key)
+            if hit is not None and (best is None or hit[0] > best[0]):
+                best = hit
+        for level in levels:
+            meta = _level_find(level, key)
+            if meta is None:
+                continue
+            r = readers.get(meta.id)
+            if r is None:
+                continue
+            hit = r.get(key)
+            if hit is not None and (best is None or hit[0] > best[0]):
+                best = hit
+        return best
+
+    @staticmethod
+    def _unavailable_error(message, key=None, lo=None, hi=None, ranges=None,
+                           reason=None):
+        return UnavailableDataError(
+            message, key=key, lo=lo, hi=hi, ranges=ranges, reason=reason
+        )
+
     def get(self, key, default=None):
         if not isinstance(key, (bytes, bytearray)):
             raise TypeError("key must be bytes")
         key = bytes(key)
         mems, l0, levels, readers = self._snapshot_sources()
         try:
+            unavailable = self._covering_unavailable(key)
+            if unavailable:
+                # A missing segment in this key's interval may contain a newer
+                # value or a tombstone.  We can still answer if the newest
+                # healthy record is strictly newer than every record that
+                # segment could contain (its committed seqhi).
+                best = self._collect_best(key, mems, l0, levels, readers)
+                blocked = []
+                for r in unavailable:
+                    if best is None or r.seqhi is None or best[0] <= r.seqhi:
+                        blocked.append(r)
+                if blocked:
+                    raise self._unavailable_error(
+                        "cannot prove key %r: unavailable segment(s) may contain "
+                        "a newer value or tombstone" % (key,),
+                        key=key, ranges=blocked,
+                    )
+                seqno, op, value = best
+                return default if op == OP_DELETE else value
+
             # 1) memtables newest -> oldest
             for mem in mems:
                 hit = mem.get(key)
@@ -576,12 +825,31 @@ class DB:
         self.delete(key)
 
     def scan(self, lo=None, hi=None):
-        """Yield (key, value) for keys in [lo, hi), sorted, deduped, no
-        tombstones. Streaming."""
+        """Return an exact iterator for [lo, hi), or raise if not provable.
+
+        A scan that overlaps a quarantined segment cannot establish
+        completeness (the missing segment may contain a newer value, a
+        tombstone, or keys we would otherwise return).  Rather than silently
+        emitting an incomplete or stale result, fail closed with the offending
+        key interval(s).  A scan wholly outside those intervals is unaffected
+        and still streams only the blocks it needs.
+        """
         if lo is not None:
             lo = bytes(lo)
         if hi is not None:
             hi = bytes(hi)
+        self._check_open()
+        unavailable = self._overlapping_unavailable(lo, hi)
+        if unavailable:
+            raise self._unavailable_error(
+                "cannot prove scan [%r, %r): unavailable segment(s) may contain "
+                "a newer value, tombstone, or additional key" % (lo, hi),
+                lo=lo, hi=hi, ranges=unavailable,
+            )
+        return self._scan_iter(lo, hi)
+
+    def _scan_iter(self, lo, hi):
+        """Streaming scan for a range already known to be provable."""
         mems, l0, levels, readers = self._snapshot_sources()
         # Pins taken in _snapshot_sources are held for the whole lazy iteration
         # and released in the finally below (on exhaustion, .close(), or GC of
@@ -636,6 +904,9 @@ class DB:
                 "memtable_bytes": self._active.approx_bytes,
                 "levels": levels,
                 "memtable_impl": self._active.impl,
+                "degraded": bool(self._unavailable),
+                "unavailable_segments": len(self._unavailable),
+                "unavailable_ranges": [r.as_dict() for r in self._unavailable],
             }
 
     def _check_open(self):
