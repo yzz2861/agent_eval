@@ -1,3 +1,5 @@
+import os
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -12,7 +14,8 @@ class SSTable:
         self.path = Path(path)
         if self.path.is_dir():
             when = datetime.utcnow().isoformat().replace(':', '_')
-            self.path = self.path / f'sst_{when}.dat'
+            unique = f'{os.getpid()}_{uuid.uuid4().hex[:8]}'
+            self.path = self.path / f'sst_{when}_{unique}.dat'
 
         self.index_path = self.path.with_name(self.path.name + '.index')
         self.search_index = MemTable()

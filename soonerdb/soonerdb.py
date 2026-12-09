@@ -5,6 +5,7 @@ from .memtable import MemTable, SortedKeyList
 from .sstable import SSTable
 from .wal import WAL
 from .merge import MergeThread
+from .locking import DirectoryLock
 
 write_mutex = Lock()
 _sentinel = object()
@@ -19,10 +20,17 @@ class SoonerDB:
         self.memtable_items_limit = memtable_items_limit
         self._memtable = MemTable()
         self._sstables = SortedKeyList(key=lambda x: str(x.path))
-        self._wal = WAL(self.path / 'wal.dat')
-        self._wal.restore(self._memtable)
-        self._load_sstables()
-        self._merge_sstables()
+        self._wal = None
+        self._merge_daemon = None
+        self._closed = False
+        self._directory_lock = DirectoryLock(self.path)
+
+        with self._directory_lock:
+            self._wal = WAL(self.path / 'wal.dat')
+            self._wal.restore(self._memtable)
+            self._load_sstables()
+            self._merge_sstables()
+
         self._merge_daemon = MergeThread(
             merge_fn=self._merge_sstables,
             sleep_interval=5,
@@ -53,8 +61,16 @@ class SoonerDB:
         return self.get(key, sentinel) is not sentinel
 
     def __del__(self):
-        self._merge_daemon.kill()
-        self._merge_daemon.join()
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
 
     def get(self, key, default=_sentinel):
         value = self._memtable.get(key, _sentinel)
@@ -73,10 +89,11 @@ class SoonerDB:
 
     def set(self, key, value):
         with write_mutex:
-            self._wal.set(key, value)
-            self._memtable[key] = value
-            if self._memtable_limit_reached():
-                self._dump_to_sstable()
+            with self._directory_lock:
+                self._wal.set(key, value)
+                self._memtable[key] = value
+                if self._memtable_limit_reached():
+                    self._dump_to_sstable()
 
     def delete(self, key):
         del self._memtable[key]
@@ -87,11 +104,28 @@ class SoonerDB:
     def clear(self):
         old_tables = self._sstables[:]
         with write_mutex:
-            self._memtable.clear()
-            self._wal.clear()
-            self._sstables.clear()
+            with self._directory_lock:
+                self._memtable.clear()
+                self._wal.clear()
+                self._sstables.clear()
         for table in old_tables:
             table.delete()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+
+        if self._merge_daemon is not None:
+            self._merge_daemon.kill()
+            self._merge_daemon.join(timeout=1.0)
+
+        if self._wal is not None:
+            self._wal.close()
+
+        directory_lock = getattr(self, '_directory_lock', None)
+        if directory_lock is not None:
+            directory_lock.close()
 
     def items(self):
         return iter(self)
@@ -102,10 +136,8 @@ class SoonerDB:
     def _dump_to_sstable(self):
         # dump memtable to sstable
         # add sstable to the list
-        # clear memtable and wal log
         self._sstables.add(SSTable(self.path, self._memtable))
         self._memtable = MemTable()
-        self._wal.clear()
 
     def _load_sstables(self):
         for sstable_file in self.path.glob('sst_*.dat'):

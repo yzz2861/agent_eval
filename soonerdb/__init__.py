@@ -5,3 +5,6 @@ __email__ = 'fgmacedo@gmail.com'
 __version__ = '0.1.2'
 
 from .soonerdb import SoonerDB
+from .locking import DatabaseLockedError, DirectoryLock
+
+__all__ = ["SoonerDB", "DatabaseLockedError", "DirectoryLock"]
