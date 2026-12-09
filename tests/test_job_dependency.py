@@ -5,7 +5,9 @@ from unittest import mock
 from redis import WatchError
 
 from rq.connections import get_connection_kwargs
+from rq.dependency import DependencyRecovery, DependencyState
 from rq.job import Dependency, Job, JobStatus, cancel_job
+from rq.job_status import JobStatus as CanonicalJobStatus
 from rq.queue import Queue
 from rq.registry import (
     CanceledJobRegistry,
@@ -17,6 +19,213 @@ from tests import RQTestCase, fixtures
 
 
 class TestJobDependency(RQTestCase):
+    def test_job_status_enum_remains_canonical(self):
+        self.assertIs(JobStatus, CanonicalJobStatus)
+
+    def test_dependency_states_distinguish_pending_canceled_and_finished(self):
+        queue = Queue(connection=self.connection)
+        pending = queue.enqueue(fixtures.say_hello, job_id='pending')
+        finished = queue.enqueue(fixtures.say_hello, job_id='finished')
+        canceled = queue.enqueue(fixtures.say_hello, job_id='canceled')
+        dependent = queue.enqueue(
+            fixtures.say_hello,
+            job_id='dependent',
+            depends_on=[pending, finished, canceled],
+        )
+
+        finished.mark_terminal_status(JobStatus.FINISHED)
+        canceled.cancel()
+
+        states = dependent.get_dependency_states()
+        self.assertEqual(states[pending.id], DependencyState.PENDING)
+        self.assertEqual(states[finished.id], DependencyState.FINISHED)
+        self.assertEqual(states[canceled.id], DependencyState.CANCELED)
+        self.assertIn(canceled.id, self.connection.smembers(DependencyRecovery.recovery_key))
+
+    def test_dependency_state_backfills_legacy_edges(self):
+        queue = Queue(connection=self.connection)
+        parent = queue.enqueue(fixtures.say_hello, job_id='legacy-parent')
+        dependent = queue.enqueue(fixtures.say_hello, job_id='legacy-dependent', depends_on=parent)
+        self.connection.delete(dependent.dependency_states_key)
+        parent.set_status(JobStatus.FINISHED)
+
+        dependent.backfill_dependency_states()
+
+        self.assertEqual(
+            self.connection.hget(dependent.dependency_states_key, parent.id).decode(),
+            DependencyState.FINISHED.value,
+        )
+
+    def test_recovery_traverses_only_affected_chain(self):
+        queue = Queue(connection=self.connection)
+        chain = [queue.enqueue(fixtures.say_hello, job_id=f'chain-{index}') for index in range(32)]
+        dependents = []
+        for index in range(1, len(chain)):
+            dependents.append(
+                queue.enqueue(fixtures.say_hello, job_id=f'chain-{index}', depends_on=chain[index - 1])
+            )
+
+        unrelated = [
+            queue.enqueue(fixtures.say_hello, job_id=f'unrelated-{index}', depends_on=chain[-1])
+            for index in range(5)
+        ]
+        commands = []
+        original_execute_command = self.connection.execute_command
+
+        def recording_execute_command(command, *args, **options):
+            commands.append((command, args))
+            return original_execute_command(command, *args, **options)
+
+        with mock.patch.object(self.connection, 'execute_command', recording_execute_command):
+            chain[0].cancel()
+            DependencyRecovery.recover(self.connection)
+
+        self.assertEqual(chain[0].get_status(), JobStatus.CANCELED)
+        self.assertEqual([job.get_status() for job in dependents], [JobStatus.DEFERRED] * len(dependents))
+        self.assertEqual([job.get_status() for job in unrelated], [JobStatus.DEFERRED] * len(unrelated))
+        self.assertEqual(self.connection.smembers(DependencyRecovery.recovery_key), set())
+        touched_keys = [arg for command, args in commands for arg in args if isinstance(arg, str)]
+        self.assertNotIn(queue.deferred_job_registry.key, touched_keys)
+        for job in unrelated:
+            self.assertNotIn(job.key, touched_keys)
+        canceled_edges = [job.get_dependency_states()[chain[0].id] for job in dependents[:1]]
+        self.assertEqual(canceled_edges, [DependencyState.CANCELED])
+
+    def test_recovery_enqueues_ready_chain_layers_in_creation_order(self):
+        queue = Queue(connection=self.connection)
+        root = queue.enqueue(fixtures.say_hello, job_id='ready-root')
+        middle = queue.enqueue(fixtures.say_hello, job_id='ready-middle', depends_on=root)
+        leaf = queue.enqueue(fixtures.say_hello, job_id='ready-leaf', depends_on=middle)
+        root.cancel(enqueue_dependents=True)
+        self.connection.sadd(DependencyRecovery.recovery_key, root.id)
+        queue.ready_job_registry.cleanup()
+
+        self.assertEqual(queue.get_job_ids(), [middle.id])
+        self.assertEqual(leaf.get_status(), JobStatus.DEFERRED)
+
+        queue.ready_job_registry.cleanup()
+        self.assertEqual(queue.get_job_ids(), [middle.id])
+
+        worker = Worker([queue], connection=self.connection)
+        worker.work(burst=True)
+        self.assertEqual(leaf.get_status(), JobStatus.FINISHED)
+
+    def test_explicit_cancel_recovers_full_32_node_chain(self):
+        queue = Queue(connection=self.connection)
+        jobs = [queue.enqueue(fixtures.say_hello, job_id=f'long-chain-{index}') for index in range(32)]
+        for index in range(1, len(jobs)):
+            jobs[index] = queue.enqueue(
+                fixtures.say_hello,
+                job_id=f'long-chain-{index}',
+                depends_on=jobs[index - 1],
+            )
+
+        jobs[0].cancel(enqueue_dependents=True)
+        self.connection.sadd(DependencyRecovery.recovery_key, jobs[0].id)
+        DependencyRecovery.recover(self.connection)
+        worker = Worker([queue], connection=self.connection)
+        worker.work(burst=True)
+
+        self.assertEqual([job.get_status() for job in jobs], [JobStatus.CANCELED] + [JobStatus.FINISHED] * 31)
+
+    def test_fan_out_preserves_creation_order_and_records_reason_once(self):
+        queue = Queue(connection=self.connection)
+        root = queue.enqueue(fixtures.say_hello, job_id='fan-root')
+        first = queue.enqueue(fixtures.say_hello, job_id='fan-first', depends_on=root)
+        second = queue.enqueue(fixtures.say_hello, job_id='fan-second', depends_on=root)
+
+        root.cancel(enqueue_dependents=True)
+
+        self.assertEqual(queue.get_job_ids(), [first.id, second.id])
+        for dependent in (first, second):
+            self.assertEqual(
+                self.connection.hgetall(dependent.dependency_states_key),
+                {root.id.encode(): DependencyState.CANCELED.value.encode()},
+            )
+            self.assertEqual(dependent.get_status(), JobStatus.QUEUED)
+
+    def test_ready_edge_is_replaced_by_finished_terminal_state(self):
+        queue = Queue(connection=self.connection)
+        parent = queue.enqueue(fixtures.say_hello, job_id='state-parent')
+        dependent = queue.enqueue(fixtures.say_hello, job_id='state-dependent', depends_on=parent)
+        self.connection.hset(dependent.dependency_states_key, parent.id, DependencyState.READY.value)
+
+        parent.mark_terminal_status(JobStatus.FINISHED)
+
+        self.assertEqual(dependent.get_dependency_states()[parent.id], DependencyState.FINISHED)
+
+    def test_diamond_dependency_processes_shared_dependent_once(self):
+        queue = Queue(connection=self.connection)
+        root = queue.enqueue(fixtures.say_hello, job_id='diamond-root')
+        left = queue.enqueue(fixtures.say_hello, job_id='diamond-left', depends_on=root)
+        right = queue.enqueue(fixtures.say_hello, job_id='diamond-right', depends_on=root)
+        join = queue.enqueue(fixtures.say_hello, job_id='diamond-join', depends_on=[left, right])
+
+        root.cancel(enqueue_dependents=True)
+
+        self.assertEqual(queue.get_job_ids(), [left.id, right.id])
+        self.assertEqual(join.get_status(), JobStatus.DEFERRED)
+        self.assertEqual(queue.get_job_ids().count(left.id), 1)
+        self.assertEqual(queue.get_job_ids().count(right.id), 1)
+
+    def test_concurrent_recovery_changes_each_dependent_once(self):
+        queue = Queue(connection=self.connection)
+        root = queue.enqueue(fixtures.say_hello, job_id='concurrent-root')
+        first = queue.enqueue(fixtures.say_hello, job_id='concurrent-first', depends_on=root)
+        second = queue.enqueue(fixtures.say_hello, job_id='concurrent-second', depends_on=first)
+        root.cancel()
+
+        DependencyRecovery.recover(self.connection)
+        duplicate = DependencyRecovery.recover(self.connection)
+
+        self.assertEqual(duplicate, 0)
+        self.assertEqual(first.get_status(), JobStatus.DEFERRED)
+        self.assertEqual(second.get_status(), JobStatus.DEFERRED)
+        self.assertEqual(queue.get_job_ids(), [])
+        self.assertEqual(first.get_dependency_states()[root.id], DependencyState.CANCELED)
+
+    def test_recovery_ignores_fifty_thousand_unrelated_pending_jobs(self):
+        queue = Queue(connection=self.connection)
+        root = queue.enqueue(fixtures.say_hello, job_id='large-root')
+        dependent = queue.enqueue(fixtures.say_hello, job_id='large-dependent', depends_on=root)
+        unrelated_ids = [f'pending-{index}' for index in range(50_000)]
+        unrelated_key = 'test:unrelated-pending-jobs'
+        self.connection.sadd(unrelated_key, *unrelated_ids)
+
+        read_bytes = 0
+        original_execute_command = self.connection.execute_command
+
+        def counting_execute_command(command, *args, **options):
+            if command in {'SMEMBERS', 'HGETALL', 'HGET', 'SRANDMEMBER'}:
+                read_bytes += sum(len(arg.encode()) for arg in args if isinstance(arg, str))
+            return original_execute_command(command, *args, **options)
+
+        root.cancel()
+        with mock.patch.object(self.connection, 'execute_command', counting_execute_command):
+            DependencyRecovery.recover(self.connection)
+
+        self.assertLess(read_bytes, 256 * 1024)
+        self.assertEqual(dependent.get_status(), JobStatus.DEFERRED)
+        self.assertEqual(dependent.get_dependency_states()[root.id], DependencyState.CANCELED)
+        self.assertEqual(self.connection.scard(unrelated_key), len(unrelated_ids))
+
+    def test_independent_enqueue_has_constant_dependency_overhead(self):
+        queue = Queue(connection=self.connection)
+        baseline_commands = []
+        original_execute_command = self.connection.execute_command
+
+        def counting_execute_command(command, *args, **options):
+            baseline_commands.append(command)
+            return original_execute_command(command, *args, **options)
+
+        with mock.patch.object(self.connection, 'execute_command', counting_execute_command):
+            queue.enqueue(fixtures.say_hello, job_id='independent-job')
+
+        dependency_commands = [
+            command for command in baseline_commands if 'DEPENDEN' in command or command in {'SMEMBERS', 'HGETALL'}
+        ]
+        self.assertEqual(dependency_commands, [])
+
     def test_dependency_parameter_constraints(self):
         """Ensures the proper constraints are in place for values passed in as job references."""
         dep_job = Job.create(func=fixtures.say_hello, connection=self.connection)

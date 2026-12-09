@@ -11,6 +11,7 @@
 * Fixed typos in the documentation and docstrings. Thanks @sarankumar1325!
 * Ensure jobs that are rate limited in the same second are enqueued in the right order. Thanks @anish-yen!
 * Fixed Redis connection leak in `get_unique_enqueue_script()`. Thanks @ericdelorefice!
+* Dependency edges now persist pending, terminal, and recovery states so canceled chains can be recovered without scanning unrelated deferred jobs.
 
 ### RQ 3.0 (2026-10-28)
 

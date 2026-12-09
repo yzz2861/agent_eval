@@ -9,13 +9,14 @@ import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import datetime, timedelta
-from enum import Enum
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from redis import WatchError
 
 from .defaults import CALLBACK_TIMEOUT, RQ_KEY_PREFIX, UNSERIALIZABLE_RETURN_VALUE_PAYLOAD
+from .dependency import DependencyRecovery, DependencyState
+from .job_status import JobStatus
 from .types import FailureCallbackType, SuccessCallbackType
 
 if TYPE_CHECKING:
@@ -53,22 +54,6 @@ from .webhook import Webhook
 logger = logging.getLogger('rq.job')
 
 JOB_ID_PATTERN = re.compile(r'[A-Za-z0-9_-]+')
-
-
-class JobStatus(str, Enum):
-    """The Status of Job within its lifecycle at any given time."""
-
-    CREATED = 'created'
-    QUEUED = 'queued'
-    FINISHED = 'finished'
-    FAILED = 'failed'
-    STARTED = 'started'
-    DEFERRED = 'deferred'
-    SCHEDULED = 'scheduled'
-    STOPPED = 'stopped'
-    CANCELED = 'canceled'
-    RATE_LIMITED = 'rate_limited'
-    READY_TO_ENQUEUE = 'ready_to_enqueue'
 
 
 def parse_job_id(job_or_execution_id: str) -> str:
@@ -218,6 +203,7 @@ class Job:
         self.worker_name: str | None = None
         self._status: JobStatus = JobStatus.CREATED
         self._dependency_ids: list[str] = []
+        self._dependency_state_snapshot: dict[str, DependencyState] | None = None
         self.meta: dict[str, Any] = {}
         # Stored meta that could not be deserialized here, kept so a save writes it back unchanged.
         self._unreadable_meta: bytes | None = None
@@ -449,6 +435,56 @@ class Job:
         self._status = status
         connection: Redis = pipeline if pipeline is not None else self.connection
         connection.hset(self.key, 'status', self._status)
+
+    def mark_terminal_status(self, status: JobStatus, pipeline: Pipeline | None = None) -> None:
+        if status not in (
+            JobStatus.FINISHED,
+            JobStatus.FAILED,
+            JobStatus.STOPPED,
+            JobStatus.CANCELED,
+        ):
+            raise InvalidJobOperation(f'{status} is not a terminal dependency status')
+
+        self._write_terminal_status(status, self.dependent_ids, pipeline=pipeline)
+
+    def _write_terminal_status(
+        self, status: JobStatus, dependent_ids: list[str], pipeline: Pipeline | None = None
+    ) -> None:
+        connection = pipeline if pipeline is not None else self.connection
+        self.set_status(status, pipeline=connection)
+        state = DependencyState(status.value)
+        for dependent_id in dependent_ids:
+            states_key = Job.dependency_states_key_for(dependent_id)
+            if pipeline is not None and pipeline.explicit_transaction:
+                snapshot = self._dependency_state_snapshot or {}
+                current_state_value = snapshot.get(self.id, DependencyState.PENDING).value
+                if self._should_write_dependency_state(current_state_value, state):
+                    connection.hset(states_key, self.id, state.value)
+                continue
+
+            if pipeline is not None:
+                pipeline.watch(states_key)
+            current_state = connection.hget(states_key, self.id)
+            current_state_value = as_text(current_state)
+            if self._should_write_dependency_state(current_state_value, state):
+                connection.hset(states_key, self.id, state.value)
+        if status == JobStatus.CANCELED and dependent_ids:
+            DependencyRecovery.mark_canceled(self, connection)
+
+    @staticmethod
+    def _should_write_dependency_state(current_state: str | None, state: DependencyState) -> bool:
+        if current_state is None:
+            return True
+        if current_state in (DependencyState.CANCELED.value, DependencyState.STOPPED.value):
+            return False
+        if current_state == DependencyState.READY.value:
+            return True
+        return current_state in (
+            DependencyState.PENDING.value,
+            DependencyState.FINISHED.value,
+            DependencyState.FAILED.value,
+            state.value,
+        )
 
     def get_meta(self, refresh: bool = True) -> dict:
         """Gets the metadata for a Job, an arbitrary dictionary.
@@ -839,6 +875,14 @@ class Job:
     @property
     def dependencies_key(self):
         return f'{self.redis_job_namespace_prefix}:{self.id}:dependencies'
+
+    @classmethod
+    def dependency_states_key_for(cls, job_id: str) -> str:
+        return f'{cls.redis_job_namespace_prefix}{job_id}:dependency-states'
+
+    @property
+    def dependency_states_key(self):
+        return self.dependency_states_key_for(self.id)
 
     def fetch_dependencies(self, watch: bool = False, pipeline: Pipeline | None = None) -> list[Job]:
         """Fetch all of a job's dependencies. If a pipeline is supplied, and
@@ -1267,6 +1311,9 @@ class Job:
                 q = Queue(
                     name=self.origin, connection=self.connection, job_class=self.__class__, serializer=self.serializer
                 )
+                if pipeline is not None:
+                    pipe.watch(self.dependents_key)
+                terminal_dependent_ids = self.dependent_ids
 
                 if enqueue_dependents:
                     # Only WATCH if no pipeline passed, otherwise caller is responsible
@@ -1283,7 +1330,7 @@ class Job:
                 if pipeline is None and not pipe.explicit_transaction:
                     pipe.multi()
 
-                self.set_status(JobStatus.CANCELED, pipeline=pipe)
+                self._write_terminal_status(JobStatus.CANCELED, terminal_dependent_ids, pipeline=pipe)
 
                 if remove_from_dependencies:
                     # Go through all dependencies and remove the current job from each dependency's dependents_key
@@ -1299,6 +1346,7 @@ class Job:
 
                 if pipeline is None:
                     pipe.execute()
+                    self._dependency_state_snapshot = None
                 break
             except WatchError:
                 if pipeline is None:
@@ -1442,7 +1490,13 @@ class Job:
             group = Group.fetch(self.group_id, self.connection)
             group.delete_job(self.id, pipeline=pipeline)
 
-        connection.delete(self.key, self.dependents_key, self.dependencies_key, Result.get_key(self.id))
+        connection.delete(
+            self.key,
+            self.dependents_key,
+            self.dependencies_key,
+            self.dependency_states_key,
+            Result.get_key(self.id),
+        )
 
         if self.has_rate_limit:
             from .rate_limit import RateLimitRegistry
@@ -1603,6 +1657,7 @@ class Job:
             connection.expire(self.key, ttl)
             connection.expire(self.dependents_key, ttl)
             connection.expire(self.dependencies_key, ttl)
+            connection.expire(self.dependency_states_key, ttl)
 
     @property
     def started_job_registry(self):
@@ -1641,6 +1696,7 @@ class Job:
         self,
         result_ttl,
         pipeline: Pipeline,
+        dependent_ids: list[str] | None = None,
         worker_name: str = '',
         execution_id: str | None = None,
         execution_started_at: datetime | None = None,
@@ -1649,7 +1705,7 @@ class Job:
         """Saves and cleanup job after successful execution"""
         self.log.debug('Job %s: handling success...', self.id)
 
-        self.set_status(JobStatus.FINISHED, pipeline=pipeline)
+        self._write_terminal_status(JobStatus.FINISHED, dependent_ids or [], pipeline=pipeline)
         # Don't clobber user's meta dictionary!
         self.save(pipeline=pipeline, include_meta=False, include_result=False)
         from .results import Result
@@ -1804,7 +1860,9 @@ class Job:
             queue._enqueue_job(self, pipeline=pipeline, at_front=self.enqueue_at_front_on_retry)
             self.log.info('Job %s: enqueued for retry, %s remaining', self.id, self.retries_left)
 
-    def register_dependency(self, pipeline: Pipeline | None = None):
+    def register_dependency(
+        self, pipeline: Pipeline | None = None, dependencies: list[Job] | None = None
+    ):
         """Jobs may have dependencies. Jobs are enqueued only if the jobs they
         depend on are successfully performed. We record this relation as
         a reverse dependency (a Redis set), with a key that looks something
@@ -1829,16 +1887,68 @@ class Job:
         registry.add(self, pipeline=pipeline, ttl=self.ttl)
 
         connection = pipeline if pipeline is not None else self.connection
+        dependency_jobs = dependencies if dependencies is not None else self.fetch_dependencies()
+        dependency_states = {}
+        for dependency in dependency_jobs:
+            status = dependency.get_status(refresh=False)
+            if status in (JobStatus.FINISHED, JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED):
+                dependency_states[dependency.id] = DependencyState(status.value)
+            else:
+                dependency_states[dependency.id] = DependencyState.PENDING
 
         for dependency_id in self._dependency_ids:
             dependents_key = self.dependents_key_for(dependency_id)
             connection.sadd(dependents_key, self.id)
             connection.sadd(self.dependencies_key, dependency_id)
+            connection.hsetnx(
+                self.dependency_states_key,
+                dependency_id,
+                dependency_states.get(dependency_id, DependencyState.PENDING).value,
+            )
 
     @property
     def dependency_ids(self) -> list[str]:
         dependencies = self.connection.smembers(self.dependencies_key)
         return [_id.decode() for _id in dependencies]
+
+    def backfill_dependency_states(self) -> None:
+        dependency_ids = self.dependency_ids
+        if not dependency_ids:
+            return
+
+        states_key = self.dependency_states_key
+        existing = {as_text(key): as_text(value) for key, value in self.connection.hgetall(states_key).items()}
+        missing_ids = [dependency_id for dependency_id in dependency_ids if dependency_id not in existing]
+        if not missing_ids:
+            return
+
+        dependencies = self.fetch_many(missing_ids, connection=self.connection, serializer=self.serializer)
+        mapping = {}
+        for dependency_id, dependency in zip(missing_ids, dependencies):
+            if dependency is None:
+                state = DependencyState.FINISHED
+            elif dependency.get_status(refresh=False) in (
+                JobStatus.FINISHED,
+                JobStatus.FAILED,
+                JobStatus.STOPPED,
+                JobStatus.CANCELED,
+            ):
+                state = DependencyState(dependency.get_status(refresh=False).value)
+            else:
+                state = DependencyState.PENDING
+            mapping[dependency_id] = state.value
+
+        if mapping:
+            self.connection.hset(states_key, mapping=mapping)
+
+    def get_dependency_states(self) -> dict[str, DependencyState]:
+        if self._dependency_state_snapshot is not None:
+            return dict(self._dependency_state_snapshot)
+        self.backfill_dependency_states()
+        return {
+            as_text(key): DependencyState(as_text(value))
+            for key, value in self.connection.hgetall(self.dependency_states_key).items()
+        }
 
     def dependencies_are_met(
         self,
@@ -1866,6 +1976,7 @@ class Job:
             are_met (bool): Whether the dependencies were met.
         """
         connection = pipeline if pipeline is not None else self.connection
+        excluded_parent_id = exclude_job_id if parent_job and parent_job.id == exclude_job_id else None
 
         if pipeline is not None:
             connection.watch(*[self.key_for(dependency_id) for dependency_id in self._dependency_ids])
@@ -1874,8 +1985,6 @@ class Job:
 
         if exclude_job_id:
             dependencies_ids.discard(exclude_job_id)
-            if parent_job and parent_job.id == exclude_job_id:
-                parent_job = None
 
         if parent_job:
             # If parent job is canceled, treat dependency as failed
@@ -1892,25 +2001,42 @@ class Job:
             )
 
             if parent_status in (JobStatus.CANCELED, JobStatus.STOPPED):
-                return False
+                explicitly_allowed = (
+                    parent_status == JobStatus.CANCELED and excluded_parent_id == parent_job.id
+                )
+                if not explicitly_allowed and (pipeline is None or not pipeline.explicit_transaction):
+                    connection.hset(
+                        self.dependency_states_key, parent_job.id, DependencyState(parent_status.value).value
+                    )
+                if not explicitly_allowed:
+                    return False
             elif parent_status == JobStatus.FAILED and not self.allow_dependency_failures:
+                if pipeline is not None and not pipeline.explicit_transaction:
+                    connection.hset(self.dependency_states_key, parent_job.id, DependencyState.FAILED.value)
                 return False
+            if pipeline is not None and not pipeline.explicit_transaction and parent_status == JobStatus.FAILED:
+                connection.hset(self.dependency_states_key, parent_job.id, DependencyState.FAILED.value)
 
             # If the only dependency is parent job, dependency has been met
             if not dependencies_ids:
                 return True
 
-        with connection.pipeline() as pipeline:
-            for key in dependencies_ids:
-                pipeline.hget(self.key_for(key), 'status')
+        self.backfill_dependency_states()
+        dependency_states = self.get_dependency_states()
+        if any(dependency_id not in dependency_states for dependency_id in dependencies_ids):
+            return False
+        dependencies_statuses = [
+            dependency_states[dependency_id].value.encode()
+            for dependency_id in dependencies_ids
+            if dependency_id in dependency_states
+        ]
 
-            dependencies_statuses = pipeline.execute()
-
-        allowed_statuses = [JobStatus.FINISHED]
+        allowed_states = [DependencyState.FINISHED, DependencyState.READY]
         if self.allow_dependency_failures:
-            allowed_statuses.append(JobStatus.FAILED)
+            allowed_states.append(DependencyState.FAILED)
 
-        return all(status.decode() in allowed_statuses for status in dependencies_statuses if status)
+        allowed_values = [state.value for state in allowed_states]
+        return all(status.decode() in allowed_values for status in dependencies_statuses if status)
 
 
 _current_job: ContextVar[Job | None] = ContextVar('current_job', default=None)

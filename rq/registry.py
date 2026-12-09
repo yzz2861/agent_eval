@@ -14,9 +14,10 @@ from rq.serializers import resolve_serializer
 from .callbacks import execute_failure_callback
 from .connections import get_connection_kwargs
 from .defaults import DEFAULT_FAILURE_TTL, FORMAT_KEY_PREFIX, RQ_KEY_PREFIX
+from .dependency import DependencyRecovery, DependencyState
 from .exceptions import AbandonedJobError, InvalidJobOperation, NoSuchJobError
 from .job import Job, JobStatus
-from .job_lifecycle import call_exception_handlers, record_job_failure
+from .job_lifecycle import call_exception_handlers
 from .queue import Queue
 from .rate_limit import RateLimitRegistry, release_slot
 from .timeouts import BaseDeathPenalty, UnixSignalDeathPenalty
@@ -313,6 +314,8 @@ class StartedJobRegistry(BaseRegistry):
                     # jobs. Only STARTED still means the worker died mid-request.
                     if job.get_status(refresh=False) != JobStatus.STARTED:
                         continue
+                    dependent_ids = job.dependent_ids
+                    job._dependency_state_snapshot = None
 
                     # The work-horse died in another process, so there is no traceback to pass.
                     # A raising callback must not abort the batch, so log and swallow it.
@@ -337,7 +340,8 @@ class StartedJobRegistry(BaseRegistry):
                             f'Moved to {FailedJobRegistry.__name__}, due to {AbandonedJobError.__name__}, at {now()}'
                         )
                         logger.warning('%s cleanup: %s %s', self.__class__.__name__, job.id, exc_string)
-                        record_job_failure(job, exc_string, pipeline)
+                        job._write_terminal_status(JobStatus.FAILED, dependent_ids, pipeline=pipeline)
+                        job._handle_failure(exc_string, pipeline)
                         # Use the cached status: FAILED is still buffered in the pipeline.
                         queue.enqueue_dependents(job, refresh_job_status=False)
                         failed_jobs.append((job, exc_string))
@@ -586,9 +590,22 @@ class ReadyJobRegistry(BaseRegistry):
             name=self.name, connection=self.connection, job_class=self.job_class, serializer=self.serializer
         )
         for job in jobs:
+            if not pipeline.explicit_transaction:
+                job.backfill_dependency_states()
+                states = job.get_dependency_states()
+            else:
+                states = job._dependency_state_snapshot or {}
             deferred_registry.remove(job, pipeline=pipeline)
             job.set_status(JobStatus.READY_TO_ENQUEUE, pipeline=pipeline)
-            self.add(job, pipeline=pipeline)
+            score = DependencyRecovery.timestamp(job)
+            pipeline.zadd(self.key, {job.id: score}, xx=False)
+            for dependency_id in job._dependency_ids:
+                state = states.get(dependency_id, DependencyState.PENDING)
+                if state in (DependencyState.FINISHED, DependencyState.READY) or (
+                    state == DependencyState.FAILED and job.allow_dependency_failures
+                ):
+                    pipeline.hset(job.dependency_states_key, dependency_id, DependencyState.READY.value)
+            job._dependency_state_snapshot = None
 
     def enqueue_jobs(self, job_ids: list[str]) -> list[Job]:
         """Move jobs from the ready registry onto the queue list.
@@ -649,6 +666,8 @@ class ReadyJobRegistry(BaseRegistry):
                 logger.exception('Failed to enqueue ready job %s; leaving in ReadyJobRegistry', job_id)
                 continue
             enqueued.append(job)
+        if enqueued:
+            queue.enqueue_dependents_many(enqueued)
         return enqueued
 
 
@@ -739,11 +758,13 @@ class CanceledJobRegistry(BaseRegistry):
 
 
 def clean_registries(queue: Queue, exception_handlers: list | None = None):
-    """Cleans StartedJobRegistry, FinishedJobRegistry, FailedJobRegistry, DeferredJobRegistry, and ReadyJobRegistry.
+    """Cleans job registries and recovers dependency chains left by canceled jobs.
 
     Args:
         queue (Queue): The queue to clean
     """
+    DependencyRecovery.recover(queue.connection, job_class=queue.job_class, serializer=queue.serializer)
+
     FinishedJobRegistry(
         name=queue.name, connection=queue.connection, job_class=queue.job_class, serializer=queue.serializer
     ).cleanup()

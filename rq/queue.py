@@ -27,11 +27,11 @@ if TYPE_CHECKING:
 
 from .callbacks import Callback, execute_failure_callback, execute_success_callback
 from .defaults import DEFAULT_RESULT_TTL, RQ_KEY_PREFIX
-from .dependency import Dependency
+from .dependency import Dependency, DependencyRecovery
 from .exceptions import DequeueTimeout, NoSuchJobError
 from .intermediate_queue import IntermediateQueue
 from .job import Job, JobStatus
-from .job_lifecycle import format_exc_info, record_job_failure
+from .job_lifecycle import format_exc_info
 from .logutils import blue, green
 from .rate_limit import RateLimit, RateLimitRegistry
 from .repeat import Repeat
@@ -690,7 +690,7 @@ class Queue:
                             # NOTE: If the following code changes local variables, those values probably have
                             # to be set back to their original values in the handling of WatchError below!
                             job.set_status(JobStatus.DEFERRED, pipeline=pipe)
-                            job.register_dependency(pipeline=pipe)
+                            job.register_dependency(pipeline=pipe, dependencies=dependencies)
                             job.save(pipeline=pipe)
                             job.cleanup(ttl=job.ttl, pipeline=pipe)
                             if pipeline is None:
@@ -989,10 +989,15 @@ class Queue:
         job.perform()
         job.ended_at = now()
         result_ttl = job.get_result_ttl(default_ttl=DEFAULT_RESULT_TTL)
+        dependent_ids = job.dependent_ids
+        job._dependency_state_snapshot = {job.id: DependencyState.READY} if dependent_ids else None
         with self.connection.pipeline() as pipeline:
-            job._handle_success(result_ttl=result_ttl, pipeline=pipeline, worker_name='')
+            job._handle_success(
+                result_ttl=result_ttl, pipeline=pipeline, dependent_ids=dependent_ids, worker_name=''
+            )
             job.cleanup(result_ttl, pipeline=pipeline)
             pipeline.execute()
+            job._dependency_state_snapshot = None
         return job
 
     @classmethod
@@ -1481,8 +1486,12 @@ class Queue:
         except:  # noqa
             with self.connection.pipeline() as pipeline:
                 exc_string = format_exc_info(sys.exc_info())
-                record_job_failure(job, exc_string, pipeline)
+                dependent_ids = job.dependent_ids
+                job._dependency_state_snapshot = None
+                job._write_terminal_status(JobStatus.FAILED, dependent_ids, pipeline=pipeline)
+                job._handle_failure(exc_string, pipeline)
                 pipeline.execute()
+                job._dependency_state_snapshot = None
 
             execute_failure_callback(job, self.death_penalty_class, *sys.exc_info())
             job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
@@ -1555,6 +1564,13 @@ class Queue:
                     )
                     and dependent_job.get_status(refresh=False) != JobStatus.CANCELED
                 ]
+                for dependent in jobs_to_mark_ready:
+                    dependent.backfill_dependency_states()
+                    snapshot = dependent.get_dependency_states()
+                    if job.get_status(refresh=False) == JobStatus.CANCELED:
+                        snapshot[job.id] = DependencyState.READY
+                    dependent._dependency_state_snapshot = snapshot
+                    pipe.watch(dependent.dependency_states_key)
 
                 pipe.multi()
 
@@ -1586,11 +1602,8 @@ class Queue:
                     target_registry.register_jobs(group, pipeline=pipe)
                     job_ids_by_queue_name[queue_name] = [j.id for j in group]
 
-                # Only delete dependents_key if all dependents have been moved to ready
-                if len(jobs_to_mark_ready) == len(dependent_job_ids):
-                    pipe.delete(dependents_key)
-                else:
-                    ready_job_ids = [j.id for j in jobs_to_mark_ready]
+                ready_job_ids = [j.id for j in jobs_to_mark_ready]
+                if ready_job_ids:
                     pipe.srem(dependents_key, *ready_job_ids)
 
                 if pipeline is None:
@@ -1650,6 +1663,71 @@ class Queue:
         )
         self.enqueue_ready_jobs_by_queue(job_ids_by_queue_name)
         return job_ids_by_queue_name
+
+    def enqueue_dependents_many(self, jobs: list[Job]) -> dict[str, list[str]]:
+        """Move and enqueue the ready dependents reachable from the supplied jobs."""
+        from .registry import ReadyJobRegistry
+
+        ready_by_queue: dict[str, list[Job]] = defaultdict(list)
+        frontier = sorted(jobs, key=DependencyRecovery.timestamp)
+        visited: set[str] = {job.id for job in jobs}
+
+        while frontier:
+            next_frontier: list[Job] = []
+            for parent in frontier:
+                dependent_ids = [
+                    dependent_id for dependent_id in parent.dependent_ids if dependent_id not in visited
+                ]
+                if not dependent_ids:
+                    continue
+
+                dependents = [
+                    dependent
+                    for dependent in self.job_class.fetch_many(
+                        dependent_ids, connection=self.connection, serializer=self.serializer
+                    )
+                if dependent
+                and dependent.get_status(refresh=False) in (JobStatus.DEFERRED, JobStatus.READY_TO_ENQUEUE)
+                ]
+                visited.update(dependent.id for dependent in dependents)
+                ready_dependents = [dependent for dependent in dependents if dependent.dependencies_are_met()]
+                ready_dependents = [
+                    dependent
+                    for dependent in ready_dependents
+                    if dependent.get_status(refresh=False) == JobStatus.DEFERRED
+                ]
+                for dependent in ready_dependents:
+                    ready_by_queue[dependent.origin].append(dependent)
+                next_frontier.extend(dependents)
+            frontier = sorted(next_frontier, key=DependencyRecovery.timestamp)
+
+        job_ids_by_queue: dict[str, list[str]] = {}
+        for queue_name, unsorted_jobs in ready_by_queue.items():
+            ready_jobs = sorted(unsorted_jobs, key=DependencyRecovery.timestamp)
+            target_queue = self.__class__(
+                name=queue_name, connection=self.connection, job_class=self.job_class, serializer=self.serializer
+            )
+            registry = ReadyJobRegistry(queue=target_queue)
+            registered = True
+            with self.connection.pipeline() as pipe:
+                try:
+                    pipe.watch(registry.key)
+                    for job in ready_jobs:
+                        pipe.watch(job.key)
+                        pipe.watch(job.dependency_states_key)
+                        job._dependency_state_snapshot = job.get_dependency_states()
+                    pipe.multi()
+                    registry.register_jobs(ready_jobs, pipeline=pipe)
+                    pipe.execute()
+                except WatchError:
+                    registered = False
+            if not registered:
+                continue
+            ids = [job.id for job in ready_jobs]
+            job_ids_by_queue[queue_name] = ids
+            target_queue.ready_job_registry.enqueue_jobs(ids)
+
+        return job_ids_by_queue
 
     def pop_job_id(self) -> str | None:
         """Pops a given job ID from this Redis queue.

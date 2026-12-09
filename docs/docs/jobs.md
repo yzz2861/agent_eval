@@ -40,6 +40,18 @@ The status of a job can be one of the following:
 
 These statuses can also be accessed from the job object using boolean properties, such as `job.is_finished`.
 
+#### Dependency States
+
+Each dependency edge stores a state separately from the dependent job's own status:
+
+* `pending`: the prerequisite has not reached a terminal state, so the dependent is still waiting.
+* `finished`: the prerequisite completed successfully.
+* `failed`: the prerequisite failed. This satisfies a dependent created with `Dependency(allow_failure=True)`.
+* `stopped` and `canceled`: the prerequisite reached a terminal state that does not satisfy a normal dependent.
+* `ready_to_enqueue`: the edge is satisfied and the dependent is moving through the recovery registry.
+
+Inspect `job.get_dependency_states()` to distinguish a dependent that is still waiting for work from one that can never receive a normal prerequisite result. Canceled jobs are recorded in `DependencyRecovery.recovery_key`; maintenance traverses only that job's reverse-dependency edges and never scans unrelated deferred jobs.
+
 
 ### Job Creation
 

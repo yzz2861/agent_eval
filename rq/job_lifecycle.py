@@ -37,5 +37,6 @@ def record_job_failure(job: Job, exc_string: str, pipeline: Pipeline) -> None:
     This is the worker-less failure path — used by synchronous execution and abandoned-job
     cleanup. No worker is involved, so the failure Result is recorded with an empty worker name.
     """
-    job.set_status(JobStatus.FAILED, pipeline=pipeline)
+    dependent_ids = job.dependent_ids
+    job._write_terminal_status(JobStatus.FAILED, dependent_ids, pipeline=pipeline)
     job._handle_failure(exc_string, pipeline)

@@ -40,6 +40,7 @@ from ..defaults import (
     DEFAULT_WORKER_TTL,
     RQ_KEY_PREFIX,
 )
+from ..dependency import DependencyState
 from ..exceptions import DequeueTimeout, DeserializationError, StopRequested
 from ..executions import WORKER_EXECUTIONS_KEY_TEMPLATE, Execution, cleanup_execution, prepare_execution
 from ..group import Group
@@ -752,14 +753,16 @@ class BaseWorker:
             # A job stopped on request is marked STOPPED rather than FAILED and is never retried.
             job_is_stopped = self._stopped_job_id == job.id
             retry = job.should_retry and not job_is_stopped
+            dependent_ids = job.dependent_ids
+            job._dependency_state_snapshot = None
 
             if job_is_stopped:
-                job.set_status(JobStatus.STOPPED, pipeline=pipeline)
+                job._write_terminal_status(JobStatus.STOPPED, dependent_ids, pipeline=pipeline)
                 self._stopped_job_id = None
             else:
                 # A retried job gets its status from job.retry() below.
                 if not retry:
-                    job.set_status(JobStatus.FAILED, pipeline=pipeline)
+                    job._write_terminal_status(JobStatus.FAILED, dependent_ids, pipeline=pipeline)
 
             execution_id = execution.id if execution else None
             execution_started_at = execution.created_at if execution else None
@@ -793,6 +796,7 @@ class BaseWorker:
                 # Log instead of raising; the failure may not be persisted, so skip follow-up actions.
                 self.log.exception('Worker %s: failed to persist failure of job %s', self.name, job.id)
             else:
+                job._dependency_state_snapshot = None
                 # Send webhooks once the failure is persisted. send_webhooks never raises.
                 if not retry and not job_is_stopped:
                     job.send_webhooks(JobStatus.FAILED, exc_string=exc_string)
@@ -1435,7 +1439,9 @@ class BaseWorker:
             # Fail the job, but record a distinct result type so callers can tell it apart from a raised error.
             self.log.warning('Worker %s: job %s has exceeded maximum retry attempts (%d)', self.name, job.id, retry.max)
             with self.connection.pipeline() as pipeline:
-                job.set_status(JobStatus.FAILED, pipeline=pipeline)
+                dependent_ids = job.dependent_ids
+                job._dependency_state_snapshot = None
+                job._write_terminal_status(JobStatus.FAILED, dependent_ids, pipeline=pipeline)
                 self.cleanup_execution(job, pipeline=pipeline, execution=execution)
                 job.failed_job_registry.add(job, ttl=job.failure_ttl, exc_string='', pipeline=pipeline)
 
@@ -1512,6 +1518,10 @@ class BaseWorker:
                     # execute() raises WatchError if a dependent is added after
                     # move_dependents_to_ready reads them; the loop then retries.
                     pipeline.watch(job.dependents_key)
+                    dependent_ids = job.dependent_ids
+                    job._dependency_state_snapshot = (
+                        {job.id: DependencyState.READY} if dependent_job_ids_by_queue else None
+                    )
                     self.log.debug('Worker %s: moving dependents of job %s to ready', self.name, job.id)
                     dependent_job_ids_by_queue = queue.move_dependents_to_ready(job, pipeline=pipeline)
 
@@ -1530,6 +1540,7 @@ class BaseWorker:
                         job._handle_success(
                             result_ttl,
                             pipeline=pipeline,
+                            dependent_ids=dependent_ids,
                             worker_name=self.name,
                             execution_id=execution.id,
                             execution_started_at=execution.created_at,
@@ -1552,6 +1563,7 @@ class BaseWorker:
                     self.cleanup_execution(job, pipeline=pipeline, execution=execution)
 
                     pipeline.execute()
+                    job._dependency_state_snapshot = None
 
                     # Enqueue the dependents that the commit moved to ready. Per-queue failures
                     # are logged and left for ReadyJobRegistry.cleanup() to recover.
