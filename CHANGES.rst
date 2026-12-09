@@ -5,6 +5,13 @@
 6.5 (unreleased)
 ================
 
+- Blob storage now stages new blob data in a ``.pending`` file and only
+  gives it its final, versioned name after the transaction commits.  On
+  startup, committed pending files are promoted, while pending and final
+  files with no committed blob record can be reported with
+  ``findOrphanedBlobs``/``recoverBlobs`` and removed safely.  Committed
+  historical revisions are preserved.
+
 - Fix ``fsrecover`` skipping the intact transaction that follows a
   transaction whose data records could not be copied.
 

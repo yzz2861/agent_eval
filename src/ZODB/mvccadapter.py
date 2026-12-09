@@ -22,7 +22,8 @@ class Base:
 
     _copy_methods = (
         'getName', 'getSize', 'history', 'lastTransaction', 'sortKey',
-        'loadBlob', 'openCommittedBlobFile',
+        'loadBlob', 'openCommittedBlobFile', 'recoverBlobs',
+        'findOrphanedBlobs', 'cleanupOrphanedBlobs',
         'isReadOnly', 'supportsUndo', 'undoLog', 'undoInfo',
         'temporaryDirectory',
     )

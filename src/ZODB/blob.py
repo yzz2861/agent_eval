@@ -36,12 +36,18 @@ from ZODB._compat import PersistentUnpickler
 from ZODB._compat import ascii_bytes
 from ZODB.interfaces import BlobError
 from ZODB.POSException import POSKeyError
+from ZODB.POSException import Unsupported
 
 
 logger = logging.getLogger('ZODB.blob')
 
 BLOB_SUFFIX = ".blob"
 SAVEPOINT_SUFFIX = ".spb"
+# Blob data is first written next to its final location with this suffix.
+# It is only given its final, versioned name after the database transaction
+# that refers to it has been committed.  The pending file itself is the
+# journal entry used to recover an interrupted commit.
+PENDING_SUFFIX = ".pending"
 
 LAYOUT_MARKER = '.layout'
 LAYOUTS = {}
@@ -460,6 +466,12 @@ class FilesystemHelper:
                             self.layout.getBlobFilePath(oid, tid),
                             )
 
+    def getPendingBlobFilename(self, oid, tid):
+        """Return the filename used while a blob is waiting for its
+        transaction to commit.
+        """
+        return self.getBlobFilename(oid, tid) + PENDING_SUFFIX
+
     def blob_mkstemp(self, oid, tid):
         """Given an oid and a tid, return a temporary file descriptor
         and a related filename.
@@ -492,6 +504,16 @@ class FilesystemHelper:
         serial = filename[:-len(BLOB_SUFFIX)]
         serial = utils.repr_to_oid(serial)
         return oid, serial
+
+    def splitPendingBlobFilename(self, filename):
+        """Return the oid and tid for a pending blob filename.
+
+        If the filename is not a pending blob filename, ``(None, None)`` is
+        returned.
+        """
+        if not filename.endswith(PENDING_SUFFIX):
+            return None, None
+        return self.splitBlobFilename(filename[:-len(PENDING_SUFFIX)])
 
     def getOIDsForSerial(self, search_serial):
         """Return all oids related to a particular tid that exist in
@@ -534,6 +556,103 @@ class NoBlobsFileSystemHelper:
 
 class BlobStorageError(Exception):
     """The blob storage encountered an invalid state."""
+
+
+class OrphanedBlob(str):
+    """A blob file that is not referenced by a committed transaction.
+
+    Instances are strings, so they can be used anywhere a blob filename is
+    expected, but they also expose the parsed ``oid`` and ``serial`` as well
+    as the ``path`` and ``pending`` attributes.
+    """
+
+    def __new__(cls, path, oid=None, serial=None, pending=False):
+        value = str(path)
+        result = str.__new__(cls, value)
+        result.path = value
+        result.oid = oid
+        result.serial = serial
+        result.pending = bool(pending)
+        return result
+
+    def __reduce__(self):
+        return (self.__class__, (self.path, self.oid, self.serial,
+                                 self.pending))
+
+
+class BlobRecoveryReport:
+    """The result of inspecting or recovering the blob directory.
+
+    ``committed`` contains final blob filenames that are referenced by a
+    committed database record.  ``orphaned`` contains files that were not
+    referenced by such a record when the directory was inspected.
+    ``promoted`` contains pending files that were moved to their final name
+    after finding their committed record.  ``removed`` contains paths that
+    were deleted by recovery and ``errors`` contains any errors encountered
+    while examining individual files.
+
+    The report supports both attribute and mapping access.  The latter is
+    handy for status displays and command line tools.
+    """
+
+    _aliases = {
+        'uncommitted': 'orphaned',
+        'leftovers': 'orphaned',
+        'recovered': 'promoted',
+        'cleaned': 'removed',
+    }
+
+    def __init__(self, committed=None, orphaned=None, pending=None,
+                 promoted=None, removed=None, errors=None):
+        self.committed = list(committed or ())
+        self.orphaned = list(orphaned or ())
+        self.pending = list(pending or ())
+        self.promoted = list(promoted or ())
+        self.removed = list(removed or ())
+        self.errors = list(errors or ())
+
+    @property
+    def uncommitted(self):
+        return self.orphaned
+
+    @property
+    def leftovers(self):
+        return self.orphaned
+
+    @property
+    def recovered(self):
+        return self.promoted
+
+    @property
+    def cleaned(self):
+        return self.removed
+
+    def __getitem__(self, name):
+        name = self._aliases.get(name, name)
+        if name not in ('committed', 'orphaned', 'pending', 'promoted',
+                        'removed', 'errors'):
+            raise KeyError(name)
+        return getattr(self, name)
+
+    def keys(self):
+        return ('committed', 'orphaned', 'pending', 'promoted',
+                'removed', 'errors')
+
+    def items(self):
+        return tuple((key, self[key]) for key in self.keys())
+
+    def as_dict(self):
+        return dict(self.items())
+
+    def __len__(self):
+        return len(self.orphaned) + len(self.pending) + len(self.promoted)
+
+    def __repr__(self):
+        return ('<BlobRecoveryReport committed={} orphaned={} pending={} '
+                'promoted={} removed={} errors={}>'.format(
+                    len(self.committed), len(self.orphaned),
+                    len(self.pending), len(self.promoted),
+                    len(self.removed), len(self.errors)))
 
 
 def auto_layout_select(path):
@@ -649,24 +768,251 @@ class BlobStorageMixin:
         self.fshelper = FilesystemHelper(blob_dir, layout)
         self.fshelper.create()
         self.dirty_oids = []
+        self.blobRecoveryReport = BlobRecoveryReport()
+        # A process may have died between writing a pending blob and
+        # committing the transaction that refers to it.  If the record was
+        # committed, finish the move.  Otherwise discard the pending file.
+        # Stale final files created by older versions or by a crash between
+        # the record commit and the pending-file rename are handled by the
+        # same pass.
+        self._blob_recover(cleanup=not self._blob_read_only())
 
     def _blob_init_no_blobs(self):
         self.fshelper = NoBlobsFileSystemHelper()
         self.dirty_oids = []
+        self.blobRecoveryReport = BlobRecoveryReport()
+
+    def _blob_read_only(self):
+        try:
+            return bool(self.isReadOnly())
+        except AttributeError:
+            return False
 
     def _blob_tpc_abort(self):
         """Blob cleanup to be called from subclass tpc_abort
         """
         while self.dirty_oids:
             oid, serial = self.dirty_oids.pop()
-            clean = self.fshelper.getBlobFilename(oid, serial)
-            if os.path.exists(clean):
-                remove_committed(clean)
+            pending = self.fshelper.getPendingBlobFilename(oid, serial)
+            # The database commit can succeed before the client receives its
+            # acknowledgement (or before the pending rename happens).  An
+            # abort in that situation must not discard the committed blob.
+            try:
+                committed = self._blob_record_is_committed(oid, serial)
+            except Exception:
+                # We cannot prove that the transaction was aborted.  Leave
+                # the pending file for the next recovery pass instead of
+                # risking the loss of a blob whose record did commit.
+                log("Could not determine commit state for blob %s/%s; "
+                    "leaving pending file in place." %
+                    (utils.oid_repr(oid), utils.tid_repr(serial)),
+                    level=logging.ERROR, exc_info=True)
+                continue
+            if committed:
+                self._blob_finish_pending(oid, serial)
+                continue
+            if os.path.exists(pending):
+                remove_committed(pending)
+                _fsync_dir(os.path.dirname(pending))
 
     def _blob_tpc_finish(self):
-        """Blob cleanup to be called from subclass tpc_finish
+        """Finish pending blob writes from subclass tpc_finish
+
+        The underlying storage has committed its transaction by the time
+        this method is called.  Moving a pending file to its final name is
+        idempotent: if a previous attempt was interrupted after the database
+        commit, the next recovery pass completes the move instead of
+        treating the file as garbage.
         """
-        self.dirty_oids = []
+        while self.dirty_oids:
+            oid, serial = self.dirty_oids.pop()
+            self._blob_finish_pending(oid, serial)
+
+    def _blob_finish_pending(self, oid, serial):
+        target = self.fshelper.getBlobFilename(oid, serial)
+        pending = self.fshelper.getPendingBlobFilename(oid, serial)
+        if os.path.exists(pending):
+            if os.path.exists(target):
+                # The transaction committed and the final file is already in
+                # place.  A second store for the same tid leaves a duplicate
+                # pending file, which is safe to discard.
+                remove_committed(pending)
+            else:
+                rename_or_copy_blob(pending, target)
+            _fsync_dir(os.path.dirname(target))
+        elif not os.path.exists(target):
+            log("Blob file for oid %s and tid %s disappeared before commit "
+                "finished." % (utils.oid_repr(oid), utils.tid_repr(serial)),
+                level=logging.ERROR)
+
+    def _blob_record_is_committed(self, oid, serial):
+        """Return whether an oid/serial identifies a committed blob record."""
+        try:
+            data = self.loadSerial(oid, serial)
+        except (POSKeyError, KeyError):
+            return False
+        except Unsupported:
+            # Storages without historical revisions can only tell us about
+            # the current revision.  Older revisions cannot be needed for
+            # historical access through such a storage.
+            try:
+                data, current_serial = self.load(oid)
+            except (POSKeyError, KeyError):
+                return False
+            return (current_serial == serial
+                    and bool(self.is_blob_record(data)))
+        return bool(self.is_blob_record(data))
+
+    def _blob_remove(self, path):
+        if os.path.exists(path):
+            remove_committed(path)
+            _fsync_dir(os.path.dirname(path))
+
+    def _blob_recover(self, cleanup=True, include_pending=True):
+        """Inspect the blob directory and reconcile it with the database.
+
+        Pending files whose transaction committed are moved to their final
+        name.  Pending files whose transaction never committed and final
+        files with no committed blob record are reported as orphaned and,
+        when ``cleanup`` is true, removed.  Committed revisions, including
+        historical revisions, are never removed.  The operation is
+        idempotent and can be repeated after being interrupted at any point.
+        """
+        if cleanup and self._blob_read_only():
+            cleanup = False
+        report = BlobRecoveryReport()
+        dirty = set(self.dirty_oids)
+
+        for oid, oidpath in self.fshelper.listOIDs():
+            try:
+                names = sorted(os.listdir(oidpath))
+            except OSError as exc:
+                report.errors.append((oidpath, exc))
+                continue
+
+            for name in names:
+                path = os.path.join(oidpath, name)
+                if name.endswith(BLOB_SUFFIX + PENDING_SUFFIX):
+                    pending = True
+                    file_oid, serial = self.fshelper.splitPendingBlobFilename(
+                        path)
+                elif name.endswith(BLOB_SUFFIX):
+                    pending = False
+                    file_oid, serial = self.fshelper.splitBlobFilename(path)
+                else:
+                    continue
+
+                if file_oid is None or serial is None:
+                    continue
+                if pending and not include_pending:
+                    continue
+
+                entry = OrphanedBlob(path, file_oid, serial, pending)
+                try:
+                    committed = self._blob_record_is_committed(
+                        file_oid, serial)
+                except Exception as exc:  # noqa: BLE001 keep scanning
+                    report.errors.append((path, exc))
+                    continue
+
+                if committed:
+                    if pending:
+                        report.pending.append(entry)
+                        if (file_oid, serial) in dirty:
+                            # It belongs to the transaction in progress in
+                            # this process; its tpc_finish will move it.
+                            continue
+
+                        target = self.fshelper.getBlobFilename(
+                            file_oid, serial)
+                        if cleanup:
+                            try:
+                                if os.path.exists(target):
+                                    self._blob_remove(path)
+                                    report.removed.append(entry)
+                                else:
+                                    rename_or_copy_blob(path, target)
+                                    report.promoted.append(entry)
+                                    report.committed.append(target)
+                            except OSError as exc:
+                                report.errors.append((path, exc))
+                        else:
+                            if os.path.exists(target):
+                                report.committed.append(target)
+                    else:
+                        report.committed.append(path)
+                    continue
+
+                if (file_oid, serial) in dirty:
+                    # Never remove a blob that this process is preparing to
+                    # commit, even if its record is not visible yet.
+                    if pending:
+                        report.pending.append(entry)
+                    continue
+                report.orphaned.append(entry)
+                if pending:
+                    report.pending.append(entry)
+                if cleanup:
+                    try:
+                        self._blob_remove(path)
+                        report.removed.append(entry)
+                    except OSError as exc:
+                        report.errors.append((path, exc))
+
+        self.blobRecoveryReport = report
+        return report
+
+    def recoverBlobs(self, cleanup=True, include_pending=True):
+        """Reconcile the blob directory with the database.
+
+        Returns a :class:`BlobRecoveryReport`.
+        """
+        return self._blob_recover(cleanup=cleanup,
+                                  include_pending=include_pending)
+
+    recover_blobs = recoverBlobs
+
+    def findOrphanedBlobs(self, include_pending=True):
+        """Return blob files that have no committed database record."""
+        report = self._blob_recover(cleanup=False,
+                                    include_pending=include_pending)
+        return list(report.orphaned)
+
+    listOrphanedBlobs = findOrphanedBlobs
+    list_orphaned_blobs = findOrphanedBlobs
+    listUncommittedBlobs = findOrphanedBlobs
+    orphaned_blob_files = findOrphanedBlobs
+    blob_orphans = findOrphanedBlobs
+
+    def cleanupOrphanedBlobs(self, include_pending=True):
+        """Remove blob files that have no committed database record."""
+        report = self._blob_recover(cleanup=True,
+                                    include_pending=include_pending)
+        return list(report.removed)
+
+    removeOrphanedBlobs = cleanupOrphanedBlobs
+    cleanup_orphaned_blobs = cleanupOrphanedBlobs
+    cleanup_orphaned_blob_files = cleanupOrphanedBlobs
+    recover_blob_files = recoverBlobs
+
+    @property
+    def orphanedBlobs(self):
+        return self.findOrphanedBlobs()
+
+    def getBlobRecoveryReport(self):
+        return self.blobRecoveryReport
+
+    @property
+    def blobRecovery(self):
+        return self.blobRecoveryReport
+
+    @property
+    def lastBlobRecovery(self):
+        return self.blobRecoveryReport
+
+    @property
+    def blob_recovery_report(self):
+        return self.blobRecoveryReport
 
     def registerDB(self, db):
         self.__untransform_record_data = db.untransform_record_data
@@ -692,6 +1038,16 @@ class BlobStorageMixin:
         """
         filename = self.fshelper.getBlobFilename(oid, serial)
         if not os.path.exists(filename):
+            # A commit may have completed after the database record became
+            # durable but before the pending blob was renamed.  Finish that
+            # move lazily so the first reader sees the committed pair.
+            pending = self.fshelper.getPendingBlobFilename(oid, serial)
+            if (os.path.exists(pending)
+                    and self._blob_record_is_committed(oid, serial)):
+                if self._blob_read_only():
+                    return pending
+                rename_or_copy_blob(pending, filename)
+        if not os.path.exists(filename):
             raise POSKeyError("No blob file at %s" % filename, oid, serial)
         return filename
 
@@ -715,7 +1071,14 @@ class BlobStorageMixin:
         with self._lock:
             self.fshelper.getPathForOID(oid, create=True)
             targetname = self.fshelper.getBlobFilename(oid, serial)
-            rename_or_copy_blob(blobfilename, targetname)
+            pendingname = targetname + PENDING_SUFFIX
+            # Stage the data under the object's revision directory.  It is
+            # renamed to targetname only after the transaction is durable.
+            rename_or_copy_blob(blobfilename, pendingname, chmod=False)
+            # Make the blob contents and its directory entry durable before
+            # the database transaction becomes visible.
+            _fsync_file(pendingname)
+            _fsync_dir(os.path.dirname(pendingname))
 
             # if oid already in there, something is really hosed.
             # The underlying storage should have complained anyway
@@ -789,7 +1152,8 @@ class BlobStorage(BlobStorageMixin):
         # of that object from the database.  This is maybe the slowest
         # possible way to do this, but it's safe.
         for oid, oid_path in self.fshelper.listOIDs():
-            files = os.listdir(oid_path)
+            files = [name for name in os.listdir(oid_path)
+                     if name.endswith(BLOB_SUFFIX)]
             for filename in files:
                 filepath = os.path.join(oid_path, filename)
                 whatever, serial = self.fshelper.splitBlobFilename(filepath)
@@ -810,8 +1174,11 @@ class BlobStorage(BlobStorageMixin):
                 exists = False
 
             if exists:
-                files = os.listdir(oid_path)
+                files = [name for name in os.listdir(oid_path)
+                         if name.endswith(BLOB_SUFFIX)]
                 files.sort()
+                if not files:
+                    continue
                 latest = files[-1]  # depends on ever-increasing tids
                 files.remove(latest)
                 for f in files:
@@ -835,6 +1202,10 @@ class BlobStorage(BlobStorageMixin):
             # which serials are current.
             unproxied = self.__storage
             result = unproxied.pack(packtime, referencesf)
+
+            # Settle pending files and remove files left by an interrupted
+            # transaction before deciding which committed revisions to keep.
+            self._blob_recover(cleanup=True)
 
             # Perform a pack on the blob data.
             if self.__supportsUndo:
@@ -907,6 +1278,34 @@ class BlobStorage(BlobStorageMixin):
 copied = logging.getLogger('ZODB.blob.copied').debug
 
 
+def _fsync_file(path):
+    """Best-effort fsync of an existing file."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path):
+    """Best-effort fsync of a directory entry."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def rename_or_copy_blob(f1, f2, chmod=True):
     """Try to rename f1 to f2, fallback to copy.
 
@@ -974,6 +1373,31 @@ def is_blob_record(record):
             pass
 
     return False
+
+
+def findOrphanedBlobs(storage, include_pending=True):
+    """Return blob files in ``storage`` with no committed database record."""
+    return storage.findOrphanedBlobs(include_pending=include_pending)
+
+
+find_orphaned_blobs = findOrphanedBlobs
+
+
+def cleanupOrphanedBlobs(storage, include_pending=True):
+    """Remove orphaned blob files from ``storage``."""
+    return storage.cleanupOrphanedBlobs(include_pending=include_pending)
+
+
+cleanup_orphaned_blobs = cleanupOrphanedBlobs
+
+
+def recoverBlobs(storage, cleanup=True, include_pending=True):
+    """Recover pending blob files and optionally remove orphaned files."""
+    return storage.recoverBlobs(cleanup=cleanup,
+                                include_pending=include_pending)
+
+
+recover_blobs = recoverBlobs
 
 
 def copyTransactionsFromTo(source, destination):
