@@ -20,6 +20,108 @@ import warnings
 import zlib
 
 
+class _OpenFile:
+    """Bookkeeping for a file referenced by one or more open readers."""
+
+    __slots__ = ('key', 'filename', 'disk', 'size', 'count', 'pending')
+
+    def __init__(self, key, filename, disk, size):
+        self.key = key
+        self.filename = filename
+        self.disk = disk
+        self.size = size
+        self.count = 1
+        self.pending = False
+
+
+_OPEN_FILES = {}
+_ORPHAN_FILES = {}
+_FILES_LOCK = threading.Lock()
+
+
+class _TrackedReader(io.BufferedReader):
+    """Buffered binary reader that releases file bookkeeping on close."""
+
+    def __init__(self, raw, entry):
+        super().__init__(raw)
+        self._entry = entry
+        self._released = False
+
+    def _release(self):
+        if self._released:
+            return
+        self._released = True
+        _release_reader(self._entry)
+
+    def close(self):
+        if self.closed:
+            self._release()
+            return
+
+        try:
+            super().close()
+        finally:
+            self._release()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+def _track_reader(full_path, filename, disk, size):
+    key = op.abspath(full_path)
+
+    with _FILES_LOCK:
+        entry = _OPEN_FILES.get(key)
+
+        if entry is None:
+            _ORPHAN_FILES.pop(key, None)
+            entry = _OpenFile(key, filename, disk, size)
+            _OPEN_FILES[key] = entry
+        else:
+            entry.count += 1
+            if size is not None:
+                entry.size = size
+
+    return entry
+
+
+def _release_reader(entry):
+    remove = False
+
+    with _FILES_LOCK:
+        if entry.count > 0:
+            entry.count -= 1
+
+        if entry.count == 0:
+            if _OPEN_FILES.get(entry.key) is entry:
+                del _OPEN_FILES[entry.key]
+
+            if entry.pending:
+                _ORPHAN_FILES.pop(entry.key, None)
+                remove = True
+
+    if remove:
+        entry.disk.remove(entry.filename)
+
+
+def _forget_orphan(directory, filename):
+    if filename is None:
+        return
+
+    key = op.abspath(op.join(directory, filename))
+
+    with _FILES_LOCK:
+        _ORPHAN_FILES.pop(key, None)
+
+
+def _directory_contains(directory, full_path):
+    root = op.abspath(directory)
+    return full_path == root or full_path.startswith(root + os.sep)
+
+
 def full_name(func):
     """Return full name of `func` by adding the module and function name."""
     return func.__module__ + '.' + func.__qualname__
@@ -268,7 +370,21 @@ class Disk:
             return bytes(value) if type(value) is sqlite3.Binary else value
         elif mode == MODE_BINARY:
             if read:
-                return open(op.join(self._directory, filename), 'rb')
+                full_path = op.join(self._directory, filename)
+                reader = open(full_path, 'rb', buffering=0)
+                entry = None
+
+                try:
+                    size = os.fstat(reader.fileno()).st_size
+                    entry = _track_reader(
+                        full_path, filename, self, size
+                    )
+                    return _TrackedReader(reader, entry)
+                except BaseException:
+                    if entry is not None:
+                        _release_reader(entry)
+                    reader.close()
+                    raise
             else:
                 with open(op.join(self._directory, filename), 'rb') as reader:
                     return reader.read()
@@ -584,6 +700,10 @@ class Cache:
         else:
             self.drop_tag_index()
 
+        # Account for files left behind by earlier runs and keep files with
+        # live readers visible until the last reader is closed.
+        self._reconcile_files()
+
         # Close and re-open database connection with given timeout.
 
         self.close()
@@ -709,7 +829,6 @@ class Cache:
     def _transact(self, retry=False, filename=None):
         sql = self._sql
         filenames = []
-        _disk_remove = self._disk.remove
         tid = threading.get_ident()
         txn_id = self._txn_id
 
@@ -726,7 +845,7 @@ class Cache:
                     if retry:
                         continue
                     if filename is not None:
-                        _disk_remove(filename)
+                        self._remove_file(filename)
                     raise Timeout from None
 
         try:
@@ -744,7 +863,32 @@ class Cache:
                 sql('COMMIT')
             for name in filenames:
                 if name is not None:
-                    _disk_remove(name)
+                    self._remove_file(name)
+
+    def _remove_file(self, filename):
+        full_path = op.join(self._directory, filename)
+        key = op.abspath(full_path)
+        deferred = False
+
+        with _FILES_LOCK:
+            entry = _OPEN_FILES.get(key)
+
+            if entry is not None and entry.count > 0:
+                entry.pending = True
+
+                if entry.size is None:
+                    try:
+                        entry.size = op.getsize(full_path)
+                    except OSError:
+                        entry.size = 0
+
+                _ORPHAN_FILES[key] = entry.size
+                deferred = True
+            else:
+                _ORPHAN_FILES.pop(key, None)
+
+        if not deferred:
+            self._disk.remove(filename)
 
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.
@@ -825,6 +969,7 @@ class Cache:
     def _row_update(self, rowid, now, columns):
         sql = self._sql
         expire_time, tag, size, mode, filename, value = columns
+        _forget_orphan(self._directory, filename)
         sql(
             'UPDATE Cache SET'
             ' store_time = ?,'
@@ -854,6 +999,7 @@ class Cache:
     def _row_insert(self, key, raw, now, columns):
         sql = self._sql
         expire_time, tag, size, mode, filename, value = columns
+        _forget_orphan(self._directory, filename)
         sql(
             'INSERT INTO Cache('
             ' key, raw, store_time, expire_time, access_time,'
@@ -1936,7 +2082,7 @@ class Cache:
 
                 for rowid, size, filename in rows:
                     full_path = op.join(self._directory, filename)
-                    filenames.add(full_path)
+                    filenames.add(op.abspath(full_path))
 
                     if op.exists(full_path):
                         real_size = op.getsize(full_path)
@@ -1962,8 +2108,21 @@ class Cache:
 
                 # Check file system against Cache.filename.
 
+                with _FILES_LOCK:
+                    for key in _ORPHAN_FILES:
+                        if not _directory_contains(self._directory, key):
+                            continue
+
+                        entry = _OPEN_FILES.get(key)
+
+                        if entry is not None and entry.count > 0:
+                            filenames.add(key)
+
                 for dirpath, _, files in os.walk(self._directory):
-                    paths = [op.join(dirpath, filename) for filename in files]
+                    paths = [
+                        op.abspath(op.join(dirpath, filename))
+                        for filename in files
+                    ]
                     error = set(paths) - filenames
 
                     for full_path in error:
@@ -1975,6 +2134,9 @@ class Cache:
 
                         if fix:
                             os.remove(full_path)
+
+                            with _FILES_LOCK:
+                                _ORPHAN_FILES.pop(full_path, None)
 
                 # Check for empty directories.
 
@@ -2327,6 +2489,48 @@ class Cache:
 
         return result
 
+    def _reconcile_files(self):
+        sql = self._sql
+        rows = sql(
+            'SELECT filename FROM Cache WHERE filename IS NOT NULL'
+        ).fetchall()
+        referenced = {
+            op.abspath(op.join(self._directory, filename))
+            for (filename,) in rows
+        }
+        scanned = set(referenced)
+
+        for dirpath, _, filenames in os.walk(self._directory):
+            for name in filenames:
+                full_path = op.abspath(op.join(dirpath, name))
+
+                if DBNAME in full_path:
+                    continue
+
+                scanned.add(full_path)
+
+                if full_path in referenced:
+                    continue
+
+                try:
+                    size = op.getsize(full_path)
+                except OSError:
+                    continue
+
+                with _FILES_LOCK:
+                    entry = _OPEN_FILES.get(full_path)
+
+                    if entry is not None and entry.count > 0:
+                        _ORPHAN_FILES[full_path] = entry.size or size
+                    else:
+                        _ORPHAN_FILES[full_path] = size
+
+        with _FILES_LOCK:
+            for key in list(_ORPHAN_FILES):
+                if _directory_contains(self._directory, key):
+                    if key not in scanned:
+                        del _ORPHAN_FILES[key]
+
     def volume(self):
         """Return estimated total size of cache on disk.
 
@@ -2335,6 +2539,29 @@ class Cache:
         """
         ((page_count,),) = self._sql('PRAGMA page_count').fetchall()
         total_size = self._page_size * page_count + self.reset('size')
+
+        with _FILES_LOCK:
+            orphans = [
+                (key, _ORPHAN_FILES[key])
+                for key in _ORPHAN_FILES
+                if _directory_contains(self._directory, key)
+            ]
+
+        stale = []
+
+        for key, size in orphans:
+            try:
+                size = op.getsize(key)
+            except OSError:
+                stale.append(key)
+            else:
+                total_size += size
+
+        if stale:
+            with _FILES_LOCK:
+                for key in stale:
+                    _ORPHAN_FILES.pop(key, None)
+
         return total_size
 
     def close(self):
