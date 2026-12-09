@@ -6,6 +6,7 @@ because SSTables are immutable and the manifest swap is an atomic reference.
 
 import os
 import threading
+from collections import deque
 
 from . import compaction as _compaction
 from .bloom import BloomFilter
@@ -51,6 +52,34 @@ class Options:
 _MISSING = object()
 
 
+class _FlushJob:
+    """One immutable memtable segment moving through flush publication.
+
+    A job owns the memtable and WAL segment that contain its acknowledged
+    records. The source stays in the read path and its WAL stays on disk until
+    the new SSTable has been durably published in the manifest. A failed
+    publication therefore neither removes the old data from the live process
+    nor advances the recovery log floor past the still-needed WAL.
+    """
+
+    __slots__ = (
+        "serial", "memtable", "wal_id", "wal_path", "state", "error",
+        "file_id", "meta", "reader", "attempts",
+    )
+
+    def __init__(self, serial, memtable, wal_id, wal_path):
+        self.serial = serial
+        self.memtable = memtable
+        self.wal_id = wal_id
+        self.wal_path = wal_path
+        self.state = "queued"  # queued | running | succeeded | failed
+        self.error = None
+        self.file_id = None
+        self.meta = None
+        self.reader = None
+        self.attempts = 0
+
+
 class DB:
     def __init__(self, path, options=None):
         self.path = path
@@ -59,11 +88,21 @@ class DB:
         self._closed = False
         self._lock_fd = None
         self._active = None          # active MemTable
-        self._frozen = []            # list of (MemTable, wal_path), newest last
+        self._frozen = []            # _FlushJob objects, oldest first
         self._wal = None             # WALWriter for active memtable
         self._wal_id = 0
         self._manifest = None
         self._readers = {}           # file_id -> SSTableReader
+        self._flush_queue = deque()
+        self._flush_condition = threading.Condition(self._lock)
+        self._flush_worker = None
+        self._flush_running = None
+        self._flush_paused = False
+        self._flush_shutdown = False
+        self._flush_serial = 0
+        self._close_lock = threading.Lock()
+        self._manifest_commit_lock = threading.Lock()
+        self._background_error = None
         os.makedirs(path, exist_ok=True)
         self._acquire_lock()
         try:
@@ -188,7 +227,11 @@ class DB:
                     max_id = max(max_id, int(name[4:-4]))
                 except ValueError:
                     pass
-        return max_id + 1
+        # WAL numbering is monotonic across recovery epochs. Recovery may have
+        # deleted the old segments after replay and raised manifest.log_number;
+        # reusing low ids would make recovery treat the new active WAL as
+        # obsolete. The log floor itself is the lower bound for a live segment.
+        return max(max_id + 1, self._manifest.log_number)
 
     def _recover_wal(self):
         """Replay WAL segments into one memtable, truncate torn tails.
@@ -304,45 +347,266 @@ class DB:
         self._readers[fid] = SSTableReader(path)
         return meta
 
+    def _build_flush_sst(self, memtable, fid):
+        """Write one memtable segment to a finalized SSTable file."""
+        path = os.path.join(self.path, "sst_%06d.sst" % fid)
+        writer = SSTableWriter(path, block_size=self.opt.block_size)
+        bloom = BloomFilter.create(len(memtable), self.opt.bloom_fp_rate)
+        seqlo = seqhi = None
+        min_key = max_key = None
+        n = 0
+        for op, seqno, key, value in memtable.scan_all():
+            writer.add(op, seqno, key, value)
+            bloom.add(key)
+            if min_key is None:
+                min_key = key
+            max_key = key
+            if seqlo is None or seqno < seqlo:
+                seqlo = seqno
+            if seqhi is None or seqno > seqhi:
+                seqhi = seqno
+            n += 1
+        try:
+            writer.finalize(bloom)
+        except Exception:
+            writer.abort()
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            raise
+        meta = SSTMeta(fid, min_key, max_key, seqlo, seqhi, n)
+        return meta, path
+
+    def _flush_memtable_to_sst(self, memtable):
+        """Write a recovered memtable to an L0 SSTable and register it."""
+        if len(memtable) == 0:
+            return None
+        fid = self._manifest.alloc_file_id()
+        meta, path = self._build_flush_sst(memtable, fid)
+        # L0 ordered newest-first
+        self._manifest.levels[0].insert(0, meta)
+        self._readers[fid] = SSTableReader(path)
+        return meta
+
+    def _rotate_active_locked(self):
+        """Rotate the active memtable/WAL into a retained flush job.
+
+        The caller must hold self._lock. The old segment remains visible
+        through _frozen while its SSTable is being written and published.
+        """
+        old_mem = self._active
+        if old_mem is None or len(old_mem) == 0:
+            return None
+        old_wal = self._wal
+        old_wal_id = self._wal_id
+        old_wal_path = self._wal_path(old_wal_id)
+
+        new_wal_id = old_wal_id + 1
+        new_wal = WALWriter(self._wal_path(new_wal_id), sync=self.opt.sync)
+        new_mem = MemTable(impl=self.opt.memtable_impl)
+
+        self._flush_serial += 1
+        job = _FlushJob(
+            self._flush_serial, old_mem, old_wal_id, old_wal_path
+        )
+        self._frozen.append(job)
+        self._flush_queue.append(job)
+
+        self._wal_id = new_wal_id
+        self._active = new_mem
+        self._wal = new_wal
+        if old_wal is not None:
+            old_wal.close()
+
+        self._ensure_flush_worker_locked()
+        self._flush_condition.notify_all()
+        return job
+
+    def _ensure_flush_worker_locked(self):
+        if self._flush_worker is None or not self._flush_worker.is_alive():
+            self._flush_shutdown = False
+            worker = threading.Thread(
+                target=self._flush_worker_main,
+                name="lsmdb-flush",
+                daemon=True,
+            )
+            self._flush_worker = worker
+            worker.start()
+
+    def _resume_failed_jobs_locked(self):
+        failed = [job for job in self._frozen if job.state == "failed"]
+        for job in sorted(failed, key=lambda item: item.serial, reverse=True):
+            job.state = "queued"
+            job.error = None
+            self._flush_queue.appendleft(job)
+        if failed:
+            self._flush_paused = False
+            self._flush_condition.notify_all()
+
+    def _wait_flush_settled(self):
+        """Wait until the worker is idle or stopped on a failed head job."""
+        with self._flush_condition:
+            while True:
+                if self._flush_running is None and not self._flush_queue:
+                    return
+                if self._flush_paused and self._flush_running is None:
+                    return
+                self._flush_condition.wait()
+
+    def _flush_worker_main(self):
+        while True:
+            with self._flush_condition:
+                while not self._flush_shutdown and (
+                    not self._flush_queue or self._flush_paused
+                ):
+                    self._flush_condition.wait()
+                if self._flush_shutdown:
+                    return
+                job = self._flush_queue.popleft()
+                self._flush_running = job
+                job.state = "running"
+
+            error = self._publish_flush_job(job)
+
+            if error is None and not self._flush_shutdown:
+                # Preserve the synchronous engine's maintenance cadence: keep
+                # tiny L0 segments from piling up between explicit flush calls.
+                try:
+                    with self._lock:
+                        self._maybe_compact()
+                except Exception as exc:  # noqa: BLE001
+                    self._background_error = exc
+
+            with self._flush_condition:
+                self._flush_running = None
+                if error is not None:
+                    self._flush_paused = True
+                self._flush_condition.notify_all()
+
+    def _publish_flush_job(self, job):
+        """Write and atomically publish one flush job. Returns an error."""
+        job.attempts += 1
+        job.state = "running"
+        with self._lock:
+            if job.file_id is None:
+                job.file_id = self._manifest.alloc_file_id()
+            fid = job.file_id
+
+        try:
+            meta, _path = self._build_flush_sst(job.memtable, fid)
+        except Exception as exc:
+            job.state = "failed"
+            job.error = exc
+            return exc
+
+        try:
+            reader = SSTableReader(os.path.join(self.path, meta.filename()))
+        except Exception as exc:
+            job.state = "failed"
+            job.error = exc
+            return exc
+
+        try:
+            with self._manifest_commit_lock:
+                with self._lock:
+                    previous_floor = self._manifest.log_number
+                    self._manifest.levels[0].insert(0, meta)
+                    self._readers[fid] = reader
+                    job.meta = meta
+                    job.reader = reader
+
+                    # The recovery floor may pass a WAL id only after every
+                    # older source segment has a committed SST. A failed or
+                    # queued job keeps its WAL reachable after reopen.
+                    unresolved = [
+                        candidate for candidate in self._frozen
+                        if candidate is not job
+                        and candidate.state != "succeeded"
+                    ]
+                    needed_wal_ids = [self._wal_id] + [
+                        candidate.wal_id for candidate in unresolved
+                    ]
+                    safe_floor = max(previous_floor, min(needed_wal_ids))
+                    self._manifest.log_number = safe_floor
+
+                # Do not hold the DB state lock across manifest file I/O or a
+                # fault-injected publication stall: new single-key writes must
+                # remain able to proceed while this segment is publishing.
+                self._manifest.save()
+
+                with self._lock:
+                    try:
+                        self._frozen.remove(job)
+                    except ValueError:
+                        pass
+                    job.state = "succeeded"
+                    job.error = None
+
+            # The SST and manifest commit are durable; the source WAL is now
+            # obsolete. A missing delete is harmless because log_number
+            # already tells recovery to skip this segment.
+            try:
+                os.remove(job.wal_path)
+            except OSError:
+                pass
+            return None
+        except Exception as exc:
+            with self._lock:
+                try:
+                    self._manifest.levels[0].remove(meta)
+                except ValueError:
+                    pass
+                retired_reader = self._readers.pop(fid, None)
+                if retired_reader is not None:
+                    retired_reader.close()
+                elif reader is not None:
+                    reader.close()
+                self._manifest.log_number = previous_floor
+                if job not in self._frozen:
+                    self._frozen.append(job)
+                job.meta = None
+                job.reader = None
+                job.state = "failed"
+                job.error = exc
+            return exc
+
     def flush(self):
-        """Force the active memtable -> SSTable (test hook)."""
+        """Flush all current and retained pending memtables to SSTables.
+
+        Returns after publication settles. If a segment failed, the first
+        failure is re-raised; its acknowledged records remain readable from
+        the retained frozen memtable and WAL.
+        """
         with self._lock:
             self._check_open()
-            self._do_flush_active()
+            if self._active is not None and len(self._active) > 0:
+                self._rotate_active_locked()
+            self._resume_failed_jobs_locked()
+            self._ensure_flush_worker_locked()
+
+        self._wait_flush_settled()
+
+        with self._lock:
+            self._check_open()
+            failed = next(
+                (job for job in self._frozen if job.state == "failed"),
+                None,
+            )
+            if failed is not None:
+                raise failed.error
             self._maybe_compact()
 
     def _do_flush_active(self):
-        if self._active is None or len(self._active) == 0:
-            return
-        old_wal = self._wal
-        old_wal_path = self._wal_path(self._wal_id)
-        old_mem = self._active
-
-        # rotate to a fresh active memtable + WAL BEFORE flushing so writes can
-        # continue; here we flush synchronously under the lock.
-        self._wal_id += 1
-        self._active = MemTable(impl=self.opt.memtable_impl)
-        self._wal = WALWriter(self._wal_path(self._wal_id), sync=self.opt.sync)
-
-        old_wal.close()
-        self._flush_memtable_to_sst(old_mem)
-        # Record that all WAL segments before the new active one are obsolete:
-        # their data is now durable in the SSTable we just flushed + saved. If
-        # we crash after this save() but before deleting old_wal_path, recovery
-        # will SKIP the stale WAL (id < log_number) instead of replaying it over
-        # the newer SSTables. This is the commit point for WAL obsolescence.
-        self._manifest.log_number = self._wal_id
-        self._manifest.save()
-        # flushed memtable now durable in an SSTable -> drop its WAL segment
-        try:
-            os.remove(old_wal_path)
-        except OSError:
-            pass
+        # Compatibility hook for callers/tests using the old internal name.
+        self.flush()
 
     def _maybe_flush(self):
-        if self._active.approx_bytes >= self.opt.memtable_max_bytes:
-            self._do_flush_active()
-            self._maybe_compact()
+        if (
+            self._active is not None
+            and self._active.approx_bytes >= self.opt.memtable_max_bytes
+        ):
+            self._rotate_active_locked()
 
     # ---- compaction -----------------------------------------------------
     def _maybe_compact(self):
@@ -437,9 +701,9 @@ class DB:
     def compact(self):
         """Force a full compaction: collapse everything into the lowest level
         possible (test hook). Idempotent."""
+        self.flush()
         with self._lock:
             self._check_open()
-            self._do_flush_active()
             # repeatedly run L0 and level compactions until nothing triggers
             for _ in range(256):
                 before = self._snapshot_signature()
@@ -502,7 +766,9 @@ class DB:
         """
         with self._lock:
             self._check_open()
-            mems = [self._active] + [m for m, _ in reversed(self._frozen)]
+            mems = [self._active] + [
+                job.memtable for job in reversed(self._frozen)
+            ]
             l0 = list(self._manifest.levels[0])  # already newest-first
             levels = [list(self._manifest.levels[i])
                       for i in range(1, len(self._manifest.levels))]
@@ -643,20 +909,47 @@ class DB:
             raise ClosedError("database is closed")
 
     def close(self):
-        with self._lock:
-            if self._closed:
-                return
-            # flush active memtable so all acknowledged writes are in SSTables
-            self._do_flush_active()
-            if self._wal is not None:
-                self._wal.close()
-            for r in self._readers.values():
-                r.close()
-            self._readers.clear()
-            self._manifest.save()
-            _fsync_dir(self.path)
-            self._closed = True
-        self._release_lock()
+        with self._close_lock:
+            with self._lock:
+                if self._closed:
+                    return
+
+            try:
+                # Drain normal and retryable flush work. If a segment still
+                # fails, its frozen memtable and WAL preserve the records;
+                # closing the handles still leaves a recoverable database.
+                try:
+                    self.flush()
+                except Exception:
+                    pass
+
+                with self._flush_condition:
+                    self._flush_shutdown = True
+                    self._flush_condition.notify_all()
+                worker = self._flush_worker
+                if (
+                    worker is not None
+                    and worker.is_alive()
+                    and worker is not threading.current_thread()
+                ):
+                    # Wait for any in-flight publication/maintenance to finish
+                    # before closing readers and the manifest. A failed head
+                    # job is woken by _flush_shutdown above and exits promptly.
+                    worker.join()
+
+                with self._lock:
+                    try:
+                        if self._wal is not None:
+                            self._wal.close()
+                        for reader in list(self._readers.values()):
+                            reader.close()
+                        self._readers.clear()
+                        self._manifest.save()
+                        _fsync_dir(self.path)
+                    finally:
+                        self._closed = True
+            finally:
+                self._release_lock()
 
     def __enter__(self):
         return self

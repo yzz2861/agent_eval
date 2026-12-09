@@ -129,6 +129,17 @@ record (the newest) per key.
   between the manifest save and the WAL delete, recovery **skips** the stale WAL
   instead of replaying its old, low-seqno records over the newer SSTables.
 
+- **Failed publication keeps acknowledged data live.** A flush rotates the
+  active memtable and WAL into an immutable frozen job before writing the
+  SSTable. Reads continue to consult that frozen memtable until the SSTable and
+  manifest commit succeed; new writes use an independent active segment and
+  WAL. If SST writing or manifest publication fails, the job remains in the
+  read path, its WAL is retained, and the recovery floor does not advance past
+  it. flush() reports the failure, but the confirmed values remain readable in
+  the same process and are recovered after reopen; a later flush() retries the
+  segment. Threshold-triggered flushes run on a small daemon worker, while an
+  explicit flush() waits for the pending queue to settle.
+
 The crash test models this exactly: a child process applies a deterministic op
 sequence with `sync=True`, recording each acknowledged op, and is `SIGKILL`'d at
 a random point. The parent reopens and asserts the recovered state equals the
