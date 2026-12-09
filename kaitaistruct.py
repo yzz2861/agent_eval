@@ -485,6 +485,20 @@ class KaitaiStream:
         if is_satisfiable:
             r = self._io.read(n)
             num_bytes_available = len(r)
+            if num_bytes_available < n:
+                # A short read (less data returned than requested) does not
+                # necessarily mean end of stream: some streams (e.g. raw
+                # sockets or unbuffered readers) return data in smaller
+                # pieces than requested. Keep reading until the request is
+                # satisfied; only an empty read signals end of stream.
+                chunks = [r]
+                while num_bytes_available < n:
+                    c = self._io.read(n - num_bytes_available)
+                    if not c:
+                        break
+                    chunks.append(c)
+                    num_bytes_available += len(c)
+                r = b"".join(chunks)
             is_satisfiable = n <= num_bytes_available
 
         if not is_satisfiable:
@@ -523,24 +537,67 @@ class KaitaiStream:
     def read_bytes_term_multi(self, term, include_term, consume_term, eos_error):
         self.align_to_byte()
         unit_size = len(term)
+        if unit_size == 0:
+            # Degenerate case: an empty terminator matches immediately.
+            return b""
+
+        find_aligned_term = KaitaiStream._find_aligned_term
         r = bytearray()
+        # Bytes read from the stream but not yet processed. All complete
+        # terminator units are processed (and removed) after every read, so
+        # this never holds more than one chunk, and at end of stream it
+        # contains at most (unit_size - 1) bytes of an incomplete final unit.
+        buf = bytearray()
+        # On seekable streams, read in chunks of up to 16 KiB (a whole number
+        # of terminator units) to keep the number of read requests low even
+        # for large fields; any data read past the terminator is put back
+        # with seek(). On non-seekable streams, read one unit at a time to
+        # never read past the terminator.
+        #
+        # Note that a short read (less data returned than requested) does not
+        # necessarily mean end of stream: some streams (e.g. raw sockets or
+        # unbuffered readers) return data in smaller pieces than requested.
+        # Only an empty read signals end of stream, so reading continues
+        # until the current unit is complete.
+        if self._io.seekable():
+            read_size = max(unit_size, (16 * 1024) // unit_size * unit_size)
+        else:
+            read_size = unit_size
         while True:
-            c = self._io.read(unit_size)
-            if len(c) < unit_size:
+            c = self._io.read(read_size - len(buf))
+            if not c:
                 if eos_error:
-                    raise NoTerminatorFoundError(term, len(c))
+                    raise NoTerminatorFoundError(term, len(buf))
 
-                r += c
+                r += buf
                 return bytes(r)
 
-            if c == term:
+            buf += c
+            del c
+
+            # Look for the terminator among the complete units in buf
+            # (same alignment rule as bytes_terminate_multi).
+            term_index = find_aligned_term(buf, term, unit_size)
+            if term_index != -1:
+                r += buf[:term_index]
                 if include_term:
-                    r += c
+                    r += term
+                # Put back everything read past the terminator (and the
+                # terminator itself if it must not be consumed), so that
+                # subsequent reads see the same stream position regardless
+                # of how the input was chunked.
+                put_back = len(buf) - term_index - unit_size
                 if not consume_term:
-                    self._io.seek(-unit_size, SEEK_CUR)
+                    put_back += unit_size
+                if put_back:
+                    self._io.seek(-put_back, SEEK_CUR)
                 return bytes(r)
 
-            r += c
+            # No terminator yet: move all complete units to the result and
+            # keep only the incomplete final unit (if any) in buf.
+            num_complete = len(buf) // unit_size * unit_size
+            r += buf[:num_complete]
+            del buf[:num_complete]
 
     def ensure_fixed_contents(self, expected):
         """Check that the `expected` bytes follow in the stream.
@@ -590,6 +647,20 @@ class KaitaiStream:
             if mod == 0:
                 return data[: search_index + (unit_size if include_term else 0)]
             search_index = data.find(term, search_index + (unit_size - mod))
+
+    @staticmethod
+    def _find_aligned_term(buf, term, unit_size):
+        """Find the first occurrence of `term` in `buf` at a whole-unit offset.
+
+        Returns the index of the occurrence, or -1 if there is none. Used to
+        locate a multi-byte terminator, which is only valid at offsets that
+        are a multiple of the terminator unit size (same alignment rule as
+        `bytes_terminate_multi`).
+        """
+        index = buf.find(term)
+        while index != -1 and index % unit_size != 0:
+            index = buf.find(term, index + (unit_size - index % unit_size))
+        return index
 
     # endregion
 
