@@ -285,6 +285,24 @@ class BaseStorage(UndoLogCompatible):
         """
         copy(other, self, verbose)
 
+    def replicateTransactionsFrom(
+        self, other, checkpoint_path=None, **options
+    ):
+        """Replicate from ``other`` with a resumable content checkpoint.
+
+        Unlike :meth:`copyTransactionsFrom`, repeated calls do not append
+        another copy of the confirmed prefix.  See
+        :mod:`ZODB.replication` for checkpoint and conflict semantics.
+        """
+        from .replication import replicate_transactions
+
+        return replicate_transactions(
+            other,
+            self,
+            checkpoint_path=checkpoint_path,
+            **options,
+        )
+
 
 def copy(source, dest, verbose=0):
     """Copy transactions from a source to a destination storage

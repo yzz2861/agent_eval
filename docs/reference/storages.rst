@@ -83,6 +83,31 @@ which accepts the following options:
 
 .. zconfigsectionkeys:: ZODB component.xml filestorage
 
+Resumable transaction replication
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use :func:`ZODB.replication.replicate_transactions` when a transaction log
+may be copied repeatedly after a disconnect.  It stores a durable source
+cursor in a JSON checkpoint, applies complete transaction segments, and
+compares logical transaction fingerprints before reusing an overlapping
+transaction.  A same transaction number with different content raises
+:class:`ZODB.replication.TransactionContentConflict` before that segment is
+written.
+
+.. code-block:: python
+
+    from ZODB.FileStorage import FileStorage
+    from ZODB.replication import ReplicationCheckpoint, replicate_transactions
+
+    source = FileStorage("source.fs")
+    replica = FileStorage("replica.fs")
+    checkpoint = ReplicationCheckpoint("replica.checkpoint.json")
+    report = replicate_transactions(source, replica, checkpoint)
+
+The same operation is available as
+:meth:`ZODB.BaseStorage.BaseStorage.replicateTransactionsFrom` on a
+destination storage.
+
 MappingStorage
 --------------
 

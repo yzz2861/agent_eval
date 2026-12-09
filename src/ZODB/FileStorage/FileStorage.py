@@ -1388,8 +1388,8 @@ class FileStorage(
                     os.makedirs(dest)
                 link_or_copy(file_path, old + file_path[lblob_dir:])
 
-    def iterator(self, start=None, stop=None):
-        return FileIterator(self._file_name, start, stop)
+    def iterator(self, start=None, stop=None, position=4):
+        return FileIterator(self._file_name, start, stop, pos=position)
 
     def lastInvalidations(self, count):
         file = self._file

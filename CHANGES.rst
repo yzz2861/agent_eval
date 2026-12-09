@@ -5,6 +5,12 @@
 6.5 (unreleased)
 ================
 
+- Add ``ZODB.replication.replicate_transactions`` for resumable,
+  content-checked transaction-log replication.  Repeated runs skip the
+  confirmed prefix instead of appending duplicate transactions, resume from
+  a durable byte/TID cursor, and reject overlapping transaction numbers with
+  different content.
+
 - Fix ``fsrecover`` skipping the intact transaction that follows a
   transaction whose data records could not be copied.
 
