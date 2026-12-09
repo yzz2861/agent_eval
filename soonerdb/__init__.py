@@ -5,3 +5,13 @@ __email__ = 'fgmacedo@gmail.com'
 __version__ = '0.1.2'
 
 from .soonerdb import SoonerDB
+from .sstable import (
+    IndexNotReady,
+    RecoveryInProgress,
+    SSTable,
+    SSTableError,
+    SSTableNotReadable,
+    SSTableRecoveryError,
+    SSTableStatus,
+    SegmentNotReady,
+)

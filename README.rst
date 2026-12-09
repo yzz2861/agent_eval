@@ -42,6 +42,9 @@ Features
 - Support in-order traversal of all stored keys.
 - On-disk database persistence.
 - Data is durable in the face of application or power failure.
+- Rebuilds missing or damaged derived indexes from intact segment data in a
+  single sequential pass, and reports segments that are readable vs. still
+  pending recovery.
 - Background merge of segment files.
 - **Python 3.6+**.
 
