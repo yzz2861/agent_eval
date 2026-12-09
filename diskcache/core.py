@@ -19,6 +19,13 @@ import time
 import warnings
 import zlib
 
+from .snapshot import (
+    DEFAULT_SNAPSHOT_TTL,
+    create_key_snapshot,
+    purge_expired_key_snapshots,
+    resume_key_snapshot,
+)
+
 
 def full_name(func):
     """Return full name of `func` by adding the module and function name."""
@@ -2262,6 +2269,54 @@ class Cache:
 
             for key, raw in rows:
                 yield _disk_get(key, raw)
+
+    def create_key_snapshot(
+        self,
+        ttl=DEFAULT_SNAPSHOT_TTL,
+        *,
+        expires_at=None,
+        reverse=False,
+    ):
+        """Create a durable, time-bounded snapshot of current cache keys.
+
+        The returned KeySnapshotCursor checkpoints its position in the cache
+        database. It can be serialized with its token and resumed after the
+        cache is closed and reopened. Concurrent inserts and deletes do not
+        change the materialized snapshot.
+
+        :param ttl: validity duration in seconds (default one hour)
+        :param float expires_at: absolute Unix expiry timestamp
+        :param bool reverse: use descending key order
+        :return: resumable KeySnapshotCursor
+        """
+        return create_key_snapshot(
+            self,
+            ttl,
+            expires_at=expires_at,
+            reverse=reverse,
+        )
+
+    def resume_key_snapshot(self, checkpoint):
+        """Resume a key snapshot cursor from its token or compact state."""
+        return resume_key_snapshot(self, checkpoint)
+
+    def purge_expired_key_snapshots(self):
+        """Remove all expired key snapshot materializations and cursors."""
+        return purge_expired_key_snapshots(self)
+
+    key_snapshot = create_key_snapshot
+    create_key_cursor = create_key_snapshot
+    snapshot_keys = create_key_snapshot
+    snapshot_key_cursor = create_key_snapshot
+    iter_snapshot_keys = create_key_snapshot
+    snapshot = create_key_snapshot
+    create_resumable_key_cursor = create_key_snapshot
+    resume_key_cursor = resume_key_snapshot
+    restore_key_snapshot = resume_key_snapshot
+    load_key_snapshot = resume_key_snapshot
+    open_key_snapshot = resume_key_snapshot
+    resume_snapshot = resume_key_snapshot
+    resume_resumable_key_cursor = resume_key_snapshot
 
     def _iter(self, ascending=True):
         sql = self._sql

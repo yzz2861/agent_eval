@@ -13,6 +13,43 @@ Read the :ref:`Cache tutorial <tutorial-cache>` for example usage.
    :special-members:
    :exclude-members: __weakref__
 
+Resumable Key Snapshots
+-----------------------
+
+Interruptible inventory scans can create a materialized, time-bounded
+snapshot with Cache.create_key_snapshot. Each batch returned by
+KeySnapshotCursor.take is checkpointed in the cache database. The compact
+KeySnapshotCursor.token value can be stored by the worker and passed to
+Cache.resume_key_snapshot after the process is restarted.
+
+The snapshot is independent of later inserts and deletes. A paused cursor does
+not hold a SQLite read transaction, so it does not prevent WAL truncation
+checkpoints. Expired snapshots raise SnapshotExpired; unknown tokens or
+missing snapshot data raise SnapshotCursorInvalid.
+
+.. code-block:: python
+
+    cursor = cache.create_key_snapshot(ttl=3600)
+    batch = cursor.take(10)
+    token = cursor.token
+
+    # After an interruption and reopening the same cache directory:
+    cursor = cache.resume_key_snapshot(token)
+    while True:
+        batch = cursor.take(10)
+        if not batch:
+            break
+        process(batch)
+
+.. autoclass:: diskcache.KeySnapshotCursor
+   :members:
+
+.. autoexception:: diskcache.SnapshotCursorError
+
+.. autoexception:: diskcache.SnapshotExpired
+
+.. autoexception:: diskcache.SnapshotCursorInvalid
+
 FanoutCache
 -----------
 
