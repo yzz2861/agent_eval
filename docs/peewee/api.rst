@@ -7079,6 +7079,8 @@ Playhouse Reference
 +---------------------------------------+---------------------------+
 | playhouse.sqliteq                     | :ref:`sqliteq`            |
 +---------------------------------------+---------------------------+
+| playhouse.durable_notifications       | :ref:`durable-notif`      |
++---------------------------------------+---------------------------+
 | playhouse.sqlite_udf                  | :ref:`sqlite-udf`         |
 +---------------------------------------+---------------------------+
 | playhouse.sqlite_vec                  | :ref:`sqlite-vec`         |

@@ -11,6 +11,8 @@ MODULES = []
 # Core modules.
 from . import db_tests
 MODULES.append(db_tests)
+from . import durable_notifications
+MODULES.append(durable_notifications)
 from . import fields
 MODULES.append(fields)
 from . import manytomany

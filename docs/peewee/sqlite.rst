@@ -913,9 +913,67 @@ disconnected, and writes submitted through the queue raise ``WriterPaused``.
       ``WriterPaused``. Must be followed by a call to
       :meth:`~SqliteQueueDatabase.unpause`.
 
-   .. method:: unpause()
+.. method:: unpause()
 
       Resume the writer thread and reconnect the queue.
+
+
+.. _durable-notif:
+
+Durable Notifications
+---------------------
+
+.. module:: playhouse.durable_notifications
+
+:class:`~playhouse.durable_notifications.DurableNotificationBus` implements a
+transactional outbox with one independent delivery state per named receiver.
+Notification rows are inserted in the same Peewee transaction as the business
+changes, so a rollback also removes the notifications. A handler exception is
+recorded as a failed delivery and retried after restart; a successful delivery
+is not dispatched again.
+
+.. code-block:: python
+
+   from peewee import SqliteDatabase
+   from playhouse.durable_notifications import DurableNotificationBus
+
+   db = SqliteDatabase('app.db', pragmas={'journal_mode': 'wal'})
+   bus = DurableNotificationBus(db)
+
+   def update_search_index(notification):
+       # Use notification.id as the stable replay identity.
+       index.upsert(notification.payload)
+
+   bus.register_handler(update_search_index, name='search-index')
+
+   with db.atomic():
+       record = Record.create(name='example')
+       bus.publish(
+           'record.changed',
+           {'id': record.id, 'name': record.name},
+           notification_id='record-%s' % record.id,
+           batch_id='transaction-1',
+           change_id='record-change-%s' % record.id,
+           entity_table='record',
+           operation='insert',
+           record_key=record.id)
+
+   bus.dispatch()
+
+When the consumer process is restarted, create a new bus with the same database
+path and register the same receiver names. The bus reclaims interrupted claims
+and delivers only pending or failed receipts:
+
+.. code-block:: python
+
+   db = SqliteDatabase('app.db', pragmas={'journal_mode': 'wal'})
+   bus = DurableNotificationBus(db)
+   bus.register_handler(update_search_index, name='search-index')
+   report = bus.dispatch()
+
+Pull-oriented consumers can also use :meth:`~DurableNotificationBus.pending`,
+:meth:`~DurableNotificationBus.claim`, :meth:`~DurableNotificationBus.ack`, and
+:meth:`~DurableNotificationBus.nack` instead of registering a handler.
 
 
 .. _sqlite-fields:
@@ -2828,4 +2886,3 @@ STRING
    SequenceMatcher's algorithm.
 
    .. note:: Only available if you compiled the ``_sqlite_udf`` extension.
-
