@@ -41,7 +41,7 @@ flowchart TD
 
 **The flow of a write.** Every `insert` appends a `START` record to the WAL and `fsync`s it, changes the B-Tree pages **in memory only**, then appends and `fsync`s a `COMMIT`. The insert is acknowledged after that second `fsync`.
 
-**Checkpoints.** Data files are never modified in place. At a checkpoint (clean shutdown, or the end of recovery) the pager writes every page to a new file, `fsync`s it, and renames it over the old one; only after both trees are on disk is the WAL truncated. So the files on disk are always a complete tree from *some* checkpoint, never a half-written mix.
+**Checkpoints.** The pager tracks dirty pages and writes only those pages in place. Before either tree changes, a single rollback journal stores the previous image of every dirty existing page from both files. If the process stops before the checkpoint completes, the next open restores both trees to the previous checkpoint; after the checkpoint commits, the WAL is truncated.
 
 **Recovery.** After a crash the data files hold the last checkpoint and the WAL holds everything since. On startup PyDB redoes every transaction that has a `COMMIT` record, in order, and drops any `START` without one. Replay is idempotent (inserting an existing key replaces it), so a crash in the middle of a checkpoint or in the middle of recovery is handled by simply doing it again.
 
@@ -49,7 +49,7 @@ flowchart TD
 
 | Component | What it does |
 | :-- | :-- |
-| **Pager** (`pydb/pager.py`) | Splits the file into strict **8192-byte pages**, keeps them in an in-memory page cache, and is the *only* component that talks to the data files. Checkpoints by write-new-file + atomic rename. |
+| **Pager** (`pydb/pager.py`) | Splits the file into strict **8192-byte pages**, keeps them in an in-memory page cache, tracks dirty pages, and is the *only* component that talks to the data files. Checkpoints write only changed pages under a rollback journal. |
 | **B-Tree** (`pydb/btree.py`) | 4-byte integer keys, fixed-size values. Leaf splits with root promotion; the root stays on page 0. |
 | **Primary tree** | Clustered index: `ID` → the full 291-byte row (`ID(4) + username(32) + email(255)`). |
 | **Secondary index** | A second B-Tree mapping `CRC32(email)` → primary `ID`, turning an O(N) scan over emails into an **O(log N)** lookup. Lookups re-check the email on the row, because the index stores a hash. |
@@ -63,7 +63,7 @@ pip install pytest
 pytest
 ```
 
-20 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
+23 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
 
 - **`kill -9` mid-workload** (`tests/test_crash_recovery.py`): a child process inserts rows and acknowledges each on stdout; the test sends `SIGKILL` after 1, 40 and 250 acknowledgements, reopens the database and asserts that every acknowledged insert is present through both trees, and that at most the one in-flight insert exists beyond that — whole or absent, never partial.
 - **Crash inside a checkpoint**: the process is killed between checkpointing the two trees, and again after both but before the WAL is truncated. All 300 rows must come back.
@@ -125,7 +125,7 @@ PyDB/
 ## Design decisions & tradeoffs
 
 - **fsync per transaction** caps write throughput on purpose — I chose *durability over speed*. Group commit would multiply throughput at the cost of a small window of acknowledged-but-lost work.
-- **No in-place page writes.** Writing pages into the live file means a crash can leave a torn page or half of a split on disk, and then the WAL has nothing sound to replay onto. Write-new-then-rename costs a full file rewrite per checkpoint but makes that failure impossible.
+- **In-place page writes protected by a rollback journal.** Changed pages are written directly, but their previous images and the original file sizes are first made durable in a journal covering both trees. A crash can therefore be rolled back to the complete previous version instead of rewriting the entire database on every checkpoint.
 - **Logical WAL records** (the inserted row, not page images) keep the log small and make replay idempotent through replace-on-duplicate.
 - **Hash-based secondary index** keeps keys a fixed 4 bytes at the cost of range scans on email and of collision handling (see below).
 - **Pager owns all data-file I/O**, so the B-Tree logic stays pure in-memory byte manipulation.
@@ -134,7 +134,7 @@ PyDB/
 
 Being honest about scope is part of the exercise:
 
-- [ ] **Checkpoint rewrites the whole file** and the page cache never evicts, so the database has to fit in memory (capped at 5,000 pages ≈ 40 MB per file). Next: dirty-page tracking and a double-write buffer.
+- [ ] The page cache never evicts, so the database still has to fit in memory (capped at 5,000 pages ≈ 40 MB per file). Checkpoints themselves now write only dirty pages.
 - [ ] **Checkpoints only happen on clean shutdown and after recovery**, so the WAL grows for the life of the process.
 - [ ] **Secondary-index hash collisions**: two emails with the same CRC32 share one index slot, so the older row is no longer reachable by email (lookups detect the mismatch and report "not found" rather than returning the wrong row). Next: collision chaining.
 - [ ] **Internal-node splitting** is not implemented; the tree is two levels deep and raises when the root is full.

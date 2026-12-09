@@ -22,7 +22,9 @@ class BTree:
 
         self.pager = Pager(filename)
         if self.pager.file_length == 0:
-            self._init_leaf(self.pager.get_page(0), is_root=True)
+            root = self.pager.get_page(0)
+            self._init_leaf(root, is_root=True)
+            self.pager.mark_dirty(0)
 
     def _init_leaf(self, node, is_root=False):
         struct.pack_into("BBII", node, 0, NODE_LEAF, 1 if is_root else 0, 0, 0)
@@ -39,12 +41,14 @@ class BTree:
             cells.append((struct.unpack_from("I", node, off)[0], node[off + 4:off + self.leaf_cell_size]))
         return cells
 
-    def _write_leaf(self, node, cells):
+    def _write_leaf(self, node, cells, page_num=None):
         struct.pack_into("I", node, self.OFF_CELLS, len(cells))
         for i, (k, v) in enumerate(cells):
             off = self.header_size + i * self.leaf_cell_size
             struct.pack_into("I", node, off, k)
             node[off + 4:off + self.leaf_cell_size] = v
+        if page_num is not None:
+            self.pager.mark_dirty(page_num)
 
     def _read_internal(self, node):
         cells = []
@@ -53,12 +57,14 @@ class BTree:
             cells.append({"key": struct.unpack_from("I", node, off)[0], "ptr": struct.unpack_from("I", node, off + 4)[0]})
         return cells
 
-    def _write_internal(self, node, cells):
+    def _write_internal(self, node, cells, page_num=None):
         struct.pack_into("I", node, self.OFF_CELLS, len(cells))
         for i, c in enumerate(cells):
             off = self.header_size + i * self.internal_cell_size
             struct.pack_into("I", node, off, c["key"])
             struct.pack_into("I", node, off + 4, c["ptr"])
+        if page_num is not None:
+            self.pager.mark_dirty(page_num)
 
     # --- core ---
     def find_leaf_page(self, key):
@@ -87,24 +93,24 @@ class BTree:
         for i, (k, _) in enumerate(cells):
             if k == key:
                 cells[i] = (key, val_bytes)
-                self._write_leaf(node, cells)
+                self._write_leaf(node, cells, page_num)
                 return
 
         cells.append((key, val_bytes))
         cells.sort(key=lambda x: x[0])
 
         if len(cells) <= self.max_leaf_cells:
-            self._write_leaf(node, cells)
+            self._write_leaf(node, cells, page_num)
             return
 
         # split the leaf
         split_idx = len(cells) // 2
-        self._write_leaf(node, cells[:split_idx])
+        self._write_leaf(node, cells[:split_idx], page_num)
 
         new_page_num = self.pager.num_pages
         new_node = self.pager.get_page(new_page_num)
         self._init_leaf(new_node)
-        self._write_leaf(new_node, cells[split_idx:])
+        self._write_leaf(new_node, cells[split_idx:], new_page_num)
 
         struct.pack_into("I", new_node, self.OFF_NEXT, struct.unpack_from("I", node, self.OFF_NEXT)[0])
         struct.pack_into("I", node, self.OFF_NEXT, new_page_num)
@@ -116,9 +122,10 @@ class BTree:
             left_node = self.pager.get_page(left_page_num)
             left_node[:] = node[:]
             struct.pack_into("B", left_node, self.OFF_ROOT, 0)
+            self.pager.mark_dirty(left_page_num)
 
             self._init_internal(node, is_root=True)
-            self._write_internal(node, [{"key": left_max_key, "ptr": left_page_num}, {"key": MAX_INT_KEY, "ptr": new_page_num}])
+            self._write_internal(node, [{"key": left_max_key, "ptr": left_page_num}, {"key": MAX_INT_KEY, "ptr": new_page_num}], 0)
             struct.pack_into("I", left_node, self.OFF_PARENT, 0)
             struct.pack_into("I", new_node, self.OFF_PARENT, 0)
         else:
@@ -139,7 +146,7 @@ class BTree:
 
         if len(cells) > self.max_internal_cells:
             raise RuntimeError("internal node is full: splitting internal nodes is not implemented")
-        self._write_internal(node, cells)
+        self._write_internal(node, cells, page_num)
 
     def close(self):
         self.pager.close()

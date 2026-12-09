@@ -4,6 +4,7 @@ import struct
 import zlib
 
 from .btree import BTree, MAX_INT_KEY
+from .pager import RollbackJournal
 from .wal import WAL
 
 DB_FILE_NAME = "mydb.db"
@@ -38,6 +39,7 @@ def _failpoint(name):
 
 class Database:
     def __init__(self, directory="."):
+        RollbackJournal.recover(os.path.abspath(directory))
         self.rows = BTree(os.path.join(directory, DB_FILE_NAME), ROW_SIZE)
         self.index = BTree(os.path.join(directory, IDX_FILE_NAME), 4)
         self.wal = WAL(os.path.join(directory, WAL_FILE_NAME))
@@ -85,14 +87,14 @@ class Database:
         return row if row and row[2] == email else None
 
     def checkpoint(self):
-        """Write both trees to disk, then drop the WAL.
-
-        A crash anywhere in here is safe: the WAL is still intact and replay is
-        idempotent, so recovery just redoes it on top of whichever files made it.
-        """
-        self.rows.pager.checkpoint()
+        """Atomically persist the dirty pages from both trees, then drop the WAL."""
+        directory = os.path.abspath(os.path.dirname(self.wal.filename))
+        journal = RollbackJournal(directory)
+        journal.begin([(DB_FILE_NAME, self.rows.pager), (IDX_FILE_NAME, self.index.pager)])
+        self.rows.pager.apply_checkpoint()
         _failpoint("between_checkpoints")
-        self.index.pager.checkpoint()
+        self.index.pager.apply_checkpoint()
+        journal.commit()
         _failpoint("before_wal_truncate")
         self.wal.truncate()
 
