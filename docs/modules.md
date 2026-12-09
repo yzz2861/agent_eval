@@ -76,6 +76,7 @@ url
 s3
 lazy_wheel
 package_streaming
+audit
 extract
 transmute
 create
