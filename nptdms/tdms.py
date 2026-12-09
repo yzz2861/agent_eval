@@ -141,6 +141,7 @@ class TdmsFile(object):
         self._channel_data = {}
         self._tdms_version = 0
         self.data_read = False
+        self._metadata_audit_cache = None
 
         self._reader = TdmsReader(file)
         try:
@@ -211,7 +212,33 @@ class TdmsFile(object):
                     for obj in last_segment.ordered_objects
                     if obj.has_data)
 
-        return FileStatus(incomplete_final_segment, channel_statuses)
+        audit_report = self.metadata_audit()
+        return FileStatus(incomplete_final_segment, channel_statuses, audit_report)
+
+    def metadata_audit(self):
+        """ Return a read-only audit of segment declarations and landed tail counts
+
+        The audit is built from metadata already read by this TdmsFile and
+        does not read or decode sample data.
+
+        :rtype: nptdms.metadata_audit.MetadataAudit
+        """
+        if self._metadata_audit_cache is None:
+            from nptdms.metadata_audit import MetadataAudit
+            self._metadata_audit_cache = MetadataAudit.from_tdms_file(self)
+        return self._metadata_audit_cache
+
+    audit = metadata_audit
+    audit_metadata = metadata_audit
+    metadata_report = metadata_audit
+
+    def reading_list(self):
+        """ Return flat per-segment, per-channel metadata reading rows """
+        return self.metadata_audit().reading_rows()
+
+    def metadata_reading_list(self):
+        """ Return flat per-segment, per-channel metadata reading rows """
+        return self.reading_list()
 
     def as_dataframe(self, time_index=False, absolute_time=False, scaled_data=True,
                      arrow_dtypes=False, align_time=False):
@@ -1057,13 +1084,32 @@ class FileStatus:
     """
     Contains status information about a read TDMS file
     """
-    def __init__(self, incomplete_final_segment, channel_statuses):
+    def __init__(self, incomplete_final_segment, channel_statuses, metadata_audit=None):
         #: Boolean indicating whether the last data segment was not written completely,
         #: meaning it may contain less data than expected
         self.incomplete_final_segment = incomplete_final_segment
         #: Dictionary mapping from channel paths to ChannelSegmentStatus objects
         #: when the last segment is incomplete or had an unexpected length
         self.channel_statuses = channel_statuses
+        #: Detailed read-only metadata audit, when available
+        self.metadata_audit = metadata_audit
+
+    @property
+    def segment_count(self):
+        """ Number of segments represented by the metadata audit """
+        return None if self.metadata_audit is None else self.metadata_audit.segment_count
+
+    @property
+    def complete_segment_count(self):
+        """ Number of segments before the incomplete final segment """
+        return None if self.metadata_audit is None else self.metadata_audit.complete_segment_count
+
+    @property
+    def complete_channel_counts(self):
+        """ Readable sample counts in complete segments before the tail """
+        if self.metadata_audit is None:
+            return None
+        return dict(self.metadata_audit.complete_channel_counts)
 
 
 class ChannelSegmentStatus:

@@ -33,6 +33,17 @@ Reading TDMS Files
 .. autoclass:: nptdms.tdms.ChannelSegmentStatus()
   :members:
 
+.. autoclass:: nptdms.metadata_audit.MetadataAudit()
+  :members:
+
+.. autoclass:: nptdms.metadata_audit.SegmentMetadataAudit()
+  :members:
+
+.. autoclass:: nptdms.metadata_audit.ChannelSegmentAudit()
+  :members:
+
+.. autofunction:: nptdms.metadata_audit.audit_tdms_metadata
+
 .. autofunction:: merge_byte_ranges
 
 .. autofunction:: extract_segments

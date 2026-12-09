@@ -52,9 +52,12 @@ class TdmsSegment(object):
         'list_source',
         'index_dependencies',
         'dependencies',
+        'declared_next_segment_pos',
     ]
 
-    def __init__(self, position, toc_mask, next_segment_pos, data_position, segment_incomplete, index=0):
+    def __init__(
+            self, position, toc_mask, next_segment_pos, data_position,
+            segment_incomplete, index=0, declared_next_segment_pos=None):
         self.position = position
         self.toc_mask = toc_mask
         self.next_segment_pos = next_segment_pos
@@ -76,6 +79,8 @@ class TdmsSegment(object):
         self.index_dependencies = None
         # Indexes of the earlier segments required to read this segment, when recording byte ranges
         self.dependencies = ()
+        # Segment end implied by the lead-in before clamping an offset beyond EOF
+        self.declared_next_segment_pos = declared_next_segment_pos
 
     def __repr__(self):
         return "<TdmsSegment at position %d>" % self.position

@@ -274,11 +274,14 @@ class TdmsReader(object):
 
     def _read_segment_metadata(
             self, file, segment_position, index_cache, previous_segment, is_index_file):
-        (position, toc_mask, data_position, next_segment_pos, segment_incomplete) = self._read_lead_in(
-            file, segment_position, is_index_file)
+        (
+            position, toc_mask, data_position, next_segment_pos, segment_incomplete,
+            declared_next_segment_pos,
+        ) = self._read_lead_in(file, segment_position, is_index_file)
 
         segment = TdmsSegment(
-            position, toc_mask, next_segment_pos, data_position, segment_incomplete, len(self._segments))
+            position, toc_mask, next_segment_pos, data_position, segment_incomplete,
+            len(self._segments), declared_next_segment_pos=declared_next_segment_pos)
 
         properties = segment.read_segment_objects(
             file, self._prev_segment_objects, index_cache, previous_segment)
@@ -320,12 +323,14 @@ class TdmsReader(object):
         lead_size = 7 * 4
         data_position = segment_position + lead_size + raw_data_offset
         segment_incomplete = next_segment_offset == 0xFFFFFFFFFFFFFFFF
+        declared_next_segment_pos = None
         if segment_incomplete:
             # Segment size is unknown. This can happen if LabVIEW crashes.
             next_segment_pos = self._data_file_size
         else:
             next_segment_pos = (
                     segment_position + next_segment_offset + lead_size)
+            declared_next_segment_pos = next_segment_pos
             if self._data_file_size is not None and next_segment_pos > self._data_file_size:
                 # The raw data offset is incorrect, and there is less data than expected in this segment
                 next_segment_pos = self._data_file_size
@@ -348,7 +353,10 @@ class TdmsReader(object):
                   next_segment_offset - raw_data_offset,
                   next_segment_pos - data_position)
 
-        return segment_position, toc_mask, data_position, next_segment_pos, segment_incomplete
+        return (
+            segment_position, toc_mask, data_position, next_segment_pos,
+            segment_incomplete, declared_next_segment_pos,
+        )
 
     def _verify_segment_start(self, segment):
         """ When reading data for a segment, check for the TDSm tag at the start of the segment in an attempt
