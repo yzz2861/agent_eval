@@ -1,0 +1,81 @@
+[
+  {
+    "upstream": "https://github.com/grantjenks/python-diskcache",
+    "commit": "ebfa37cd99d7ef716ec452ad8af4b4276a8e2233",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/ddd7d29052db0cc525d9841e4733b3f951c3167e",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE"
+    ],
+    "baseline": "PYTHONPATH=. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -o addopts= -p no:cacheprovider tests/test_fanout.py -k \"test_set_get_delete or test_init_path\"",
+    "setup": "python3.12 -m pip install pytest"
+  },
+  {
+    "upstream": "https://github.com/nascheme/durus",
+    "commit": "d0ae46d9a3910de18fed0b229319ef01974bb4e2",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/9c5e44dcd3852d8589122ae3275e3784dc802377",
+    "license": "MIT and CNRI Durus license",
+    "license_files": [
+      "LICENSE.txt",
+      "doc/LICENSE_CNRI.txt"
+    ],
+    "baseline": "python3.12 -m pytest -q -o addopts= -p no:cacheprovider test/test_file_storage.py test/test_shelf.py",
+    "setup": "python3.12 -m pip install pytest"
+  },
+  {
+    "upstream": "https://github.com/zopefoundation/ZODB",
+    "commit": "df6c7546b43d9d00aa95c9add5dc9d7b149543ab",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/d74645e8f9de8d6ec5dd01765bc35ff8bf78998e",
+    "license": "ZPL-2.1",
+    "license_files": [
+      "LICENSE.txt",
+      "COPYRIGHT.txt"
+    ],
+    "baseline": "python3.12 -m unittest -q ZODB.tests.testFileStorage.FileStorageTests.test_record_iternext ZODB.tests.testFileStorage.FileStorageTests.test_save_after_load_with_no_index ZODB.tests.testFileStorage.FileStorageTests.testFlushAfterTruncate",
+    "setup": "python3.12 -m pip install pytest transaction persistent BTrees ZConfig zc.lockfile zodbpickle zope.interface zope.deferredimport zope.testing zope.testrunner zope.event"
+  },
+  {
+    "upstream": "https://github.com/piskvorky/sqlitedict",
+    "commit": "96e81621fd6ab094efdd86e70fd57efe9d40ca12",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/a9b7ddcf184ca284e670a221067f6d7d325d5c4a",
+    "license": "Apache-2.0",
+    "license_files": [
+      "LICENSE.md"
+    ],
+    "baseline": "python3 -m unittest discover -q -s tests -p test_core.py",
+    "setup": "Python 3.12, 无运行时包安装"
+  },
+  {
+    "upstream": "https://github.com/kaitai-io/kaitai_struct_python_runtime",
+    "commit": "54076c90b5c81348c0d4d005d769247d0497a007",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/ec09a8f90cce700dbc1a0fe689062ca14b1e25b8",
+    "license": "MIT",
+    "license_files": [
+      "LICENSE"
+    ],
+    "baseline": "PYTHONPATH=. python3 -c 'from io import BytesIO; from kaitaistruct import KaitaiStream; assert KaitaiStream(BytesIO(b\"hi\")).read_bytes(2) == b\"hi\"'",
+    "setup": "Python 3.12, 无运行时包安装"
+  },
+  {
+    "upstream": "https://github.com/clalancette/pycdlib",
+    "commit": "1cec573925f1a1f5d7f8ab91134538ef46cae15f",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/4772407f7c5a3c8cef633f97acc941a233e94b9e",
+    "license": "LGPL-2.1",
+    "license_files": [
+      "COPYING"
+    ],
+    "baseline": "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q -o addopts= -p no:cacheprovider tests/unit/test_dr.py tests/unit/test_inode.py",
+    "setup": "python3.12 -m pip install pytest"
+  },
+  {
+    "upstream": "https://github.com/conda/conda-package-streaming",
+    "commit": "7fceb64475e8817b00a934477b0e1db60967c91a",
+    "snapshot": "https://github.com/yzz2861/agent_eval/commit/70a9792e89982fdc2174fb106e4bfef3403e666e",
+    "license": "BSD-3-Clause",
+    "license_files": [
+      "LICENSE"
+    ],
+    "baseline": "PYTHONPATH=. PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q -o addopts= -p no:cacheprovider tests/test_streaming.py -k test_chmod_error",
+    "setup": "python -m pip install backports.zstd requests pytest bottle"
+  }
+]
