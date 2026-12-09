@@ -111,8 +111,12 @@ class LSMEngine(StorageEngine):
         2. MemTable insert (fast)
         3. Trigger flush if MemTable is full
         """
-        old = self.get(key)  # prior value, to maintain the secondary index
         with self._lock:
+            # Read the prior value and apply the new value in the same critical
+            # section. Otherwise two concurrent writers can both observe the
+            # same old value and each leave an entry for its own new value in
+            # the secondary index, even though only one value is live.
+            old = self.get(key)
             self._wal.append("SET", key, value)
             self._memtable.set(key, value)
             self._value_index.update(key, old, value)
@@ -125,8 +129,8 @@ class LSMEngine(StorageEngine):
         """
         Delete a key by writing a tombstone.
         """
-        old = self.get(key)
         with self._lock:
+            old = self.get(key)
             self._wal.append("DELETE", key)
             self._memtable.delete(key)
             if old is not None:
@@ -473,7 +477,10 @@ class LSMEngine(StorageEngine):
 
     def find_by_value_range(self, low_value: str, high_value: str) -> list[str]:
         """Reverse lookup via the secondary index: primary keys with value in [low, high]."""
-        return self._value_index.keys_in_value_range(low_value, high_value)
+        # Serialize with writers so a range scan never observes a B+Tree in the
+        # middle of an index update.
+        with self._lock:
+            return self._value_index.keys_in_value_range(low_value, high_value)
 
     def _rebuild_index(self) -> None:
         """Rebuild the in-memory secondary index from all live data (after recovery)."""
