@@ -357,6 +357,37 @@ class CTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             pack_into('u1', b'\x00', 0, 0)
 
+        backing = bytearray(b'\x00\x00\x00')
+        packed_view = memoryview(backing)
+        packed_native = bytearray(backing)
+        pack_into('u13', packed_view, 9, (1 << 13) - 1)
+        pack_into('u13', packed_native, 9, (1 << 13) - 1)
+        self.assertEqual(backing, packed_native)
+        self.assertEqual(backing, b'\x00\x7f\xfc')
+
+        sliced_backing = bytearray(b'\x00\xab\xcd\xef\x01')
+        sliced_view = memoryview(sliced_backing)[1:]
+        pack_into('u13', sliced_view, 3, 0x1234)
+        self.assertEqual(sliced_backing, b'\x00\xb2\x34\xef\x01')
+
+    def test_pack_into_invalid_value_is_atomic(self):
+        if not is_cpython_3():
+            return
+
+        for fmt, args, options in [
+            ('u1u1', (1, 2), {}),
+            ('p4u4p4u4', (1, 17), {}),
+            ('p4u4p4u4', (1, 17), {'fill_padding': False}),
+            ('u8u8', (1, 256), {}),
+        ]:
+            original = bytearray(b'\xf0\x0f\x5a')
+            expected = bytearray(original)
+            for packed in (bytearray(original), memoryview(original)):
+                with self.assertRaises(OverflowError):
+                    pack_into(fmt, packed, 2, *args, **options)
+
+                self.assertEqual(original, expected)
+
     def test_unpack_from(self):
         """Unpack values at given bit offset.
 

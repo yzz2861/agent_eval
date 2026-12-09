@@ -253,7 +253,7 @@ class _CompiledFormat:
         self._byte_order = byte_order
         self._number_of_bits_to_unpack = sum([info.size for info in infos])
 
-    def pack_value(self, info, value, bits):
+    def pack_value(self, info, value, bits, start_bit=None):
         value_bits = info.pack(value)
 
         # Reverse the bit order in little endian values.
@@ -264,7 +264,10 @@ class _CompiledFormat:
         if self._byte_order == ">" or isinstance(info, (_Raw, _Text)):
             bits += value_bits
         else:
-            aligned_offset = len(value_bits) - (8 - (len(bits) % 8))
+            if start_bit is None:
+                start_bit = len(bits)
+
+            aligned_offset = len(value_bits) - (8 - (start_bit % 8))
 
             while aligned_offset > 0:
                 bits += value_bits[aligned_offset:]
@@ -341,25 +344,57 @@ class _CompiledFormat:
 
     def pack_into_any(self, buf, offset, data, **kwargs):
         fill_padding = kwargs.get('fill_padding', True)
-        buf_bits = _pack_bytearray(8 * len(buf), buf)
-        bits = buf_bits[0:offset]
+        if offset < 0:
+            raise Error('pack_into requires a non-negative bit offset')
+
+        if self._number_of_bits_to_unpack and (
+                offset + self._number_of_bits_to_unpack > 8 * len(buf)):
+            raise Error(
+                f'pack_into requires a buffer of at least '
+                f'{offset + self._number_of_bits_to_unpack} bits')
+
+        bits = ''
+        field_offset = offset
+        padding_ranges = []
 
         for info in self._infos:
             if isinstance(info, _Padding):
                 if fill_padding:
                     bits += info.pack()
                 else:
-                    bits += buf_bits[len(bits):len(bits) + info.size]
+                    padding_ranges.append((len(bits), len(bits) + info.size))
+                    bits += '0' * info.size
             else:
-                bits = self.pack_value(info, data[info.name], bits)
+                bits = self.pack_value(
+                    info, data[info.name], bits, field_offset)
 
-        bits += buf_bits[len(bits):]
+            field_offset += info.size
 
-        if len(bits) > len(buf_bits):
-            raise Error(
-                f'pack_into requires a buffer of at least {len(bits)} bits')
+        padded_size = len(bits) + (8 - len(bits) % 8) % 8
 
-        buf[:] = _unpack_bytearray(len(bits), bits)
+        first_byte = offset // 8
+        bit_offset = offset % 8
+        last_byte = (offset + padded_size - 1) // 8
+        window = memoryview(buf)[first_byte:last_byte + 1].cast('B')
+        window_bits = _pack_bytearray(8 * len(window), window)
+
+        if not fill_padding:
+            for padding_start, padding_end in padding_ranges:
+                bits = (
+                    bits[:padding_start]
+                    + window_bits[bit_offset + padding_start:
+                                  bit_offset + padding_end]
+                    + bits[padding_end:])
+
+        window_bits = (
+            window_bits[:bit_offset]
+            + bits
+            + window_bits[bit_offset + self._number_of_bits_to_unpack:])
+        updated_window = bytearray(
+            _unpack_bytearray(len(window_bits), window_bits))
+
+        for index, value in enumerate(updated_window):
+            window[index] = value
 
     def calcsize(self):
         """Return the number of bits in the compiled format string.

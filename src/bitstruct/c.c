@@ -40,6 +40,13 @@ struct info_t {
     struct field_info_t fields[1];
 };
 
+struct pack_into_commit_t {
+    Py_buffer view;
+    uint8_t *snapshot_p;
+    Py_ssize_t snapshot_size;
+    Py_ssize_t first_byte_offset;
+};
+
 struct compiled_format_t {
     PyObject_HEAD
     struct info_t *info_p;
@@ -1046,7 +1053,7 @@ static PyObject *unpack(struct info_t *info_p,
     struct bitstream_reader_t reader;
     PyObject *unpacked_p = NULL;
     PyObject *value_p;
-    Py_buffer view = {NULL, NULL};
+    Py_buffer view = {0};
     int i;
     int tmp;
     int produced_args;
@@ -1187,11 +1194,15 @@ static int pack_into_prepare(struct info_t *info_p,
                              PyObject *buf_p,
                              PyObject *offset_p,
                              struct bitstream_writer_t *writer_p,
-                             struct bitstream_writer_bounds_t *bounds_p)
+                             struct bitstream_writer_bounds_t *bounds_p,
+                             struct pack_into_commit_t *commit_p)
 {
     uint8_t *packed_p;
-    Py_ssize_t size;
+    Py_buffer view = {0};
+    Py_ssize_t snapshot_size;
+    Py_ssize_t first_byte_offset;
     long offset;
+    int res;
 
     offset = parse_offset(offset_p);
 
@@ -1199,24 +1210,22 @@ static int pack_into_prepare(struct info_t *info_p,
         return (-1);
     }
 
-    if (!PyByteArray_Check(buf_p)) {
-        PyErr_SetString(PyExc_TypeError, "Bytearray needed.");
+    res = PyObject_GetBuffer(buf_p,
+                             &view,
+                             PyBUF_C_CONTIGUOUS | PyBUF_WRITABLE);
+
+    if (res == -1) {
 
         return (-1);
     }
 
-    packed_p = (uint8_t *)PyByteArray_AsString(buf_p);
+    packed_p = (uint8_t *)view.buf;
 
-    if (packed_p == NULL) {
-        return (-1);
-    }
-
-    size = PyByteArray_GET_SIZE(buf_p);
-
-    if (size < ((info_p->number_of_bits + offset + 7) / 8)) {
+    if ((view.len * 8) < (info_p->number_of_bits + offset)) {
         PyErr_Format(PyExc_ValueError,
                      "pack_into requires a buffer of at least %ld bits",
                      info_p->number_of_bits + offset);
+        PyBuffer_Release(&view);
 
         return (-1);
     }
@@ -1228,16 +1237,61 @@ static int pack_into_prepare(struct info_t *info_p,
                                  info_p->number_of_bits);
     bitstream_writer_seek(writer_p, offset);
 
+    first_byte_offset = (offset / 8);
+
+    if (info_p->number_of_bits == 0) {
+        snapshot_size = 0;
+    } else {
+        snapshot_size = (
+            ((offset + info_p->number_of_bits - 1) / 8)
+            - first_byte_offset
+            + 1);
+    }
+
+    commit_p->snapshot_p = PyMem_Malloc(sizeof(uint8_t) * snapshot_size);
+
+    if ((snapshot_size > 0) && (commit_p->snapshot_p == NULL)) {
+        PyErr_NoMemory();
+        PyBuffer_Release(&view);
+
+        return (-1);
+    }
+
+    if (snapshot_size > 0) {
+        memcpy(commit_p->snapshot_p,
+               &packed_p[first_byte_offset],
+               sizeof(uint8_t) * snapshot_size);
+    }
+
+    commit_p->view = view;
+    commit_p->first_byte_offset = first_byte_offset;
+    commit_p->snapshot_size = snapshot_size;
+
     return (0);
 }
 
-static PyObject *pack_into_finalize(struct bitstream_writer_bounds_t *bounds_p)
+static PyObject *pack_into_finalize(
+    struct bitstream_writer_bounds_t *bounds_p,
+    struct pack_into_commit_t *commit_p)
 {
     bitstream_writer_bounds_restore(bounds_p);
 
     if (PyErr_Occurred() != NULL) {
+        if (commit_p->snapshot_p != NULL) {
+            memcpy(
+                &((uint8_t *)commit_p->view.buf)[commit_p->first_byte_offset],
+                commit_p->snapshot_p,
+                sizeof(uint8_t) * commit_p->snapshot_size);
+        }
+
+        PyBuffer_Release(&commit_p->view);
+        PyMem_Free(commit_p->snapshot_p);
+
         return (NULL);
     }
+
+    PyBuffer_Release(&commit_p->view);
+    PyMem_Free(commit_p->snapshot_p);
 
     Py_RETURN_NONE;
 }
@@ -1251,6 +1305,7 @@ static PyObject *pack_into(struct info_t *info_p,
 {
     struct bitstream_writer_t writer;
     struct bitstream_writer_bounds_t bounds;
+    struct pack_into_commit_t commit = { {0}, NULL, 0, 0 };
     int res;
 
     if ((number_of_args - consumed_args) < info_p->number_of_non_padding_fields) {
@@ -1259,7 +1314,12 @@ static PyObject *pack_into(struct info_t *info_p,
         return (NULL);
     }
 
-    res = pack_into_prepare(info_p, buf_p, offset_p, &writer, &bounds);
+    res = pack_into_prepare(info_p,
+                            buf_p,
+                            offset_p,
+                            &writer,
+                            &bounds,
+                            &commit);
 
     if (res != 0) {
         return (NULL);
@@ -1267,7 +1327,7 @@ static PyObject *pack_into(struct info_t *info_p,
 
     pack_pack(info_p, args_p, consumed_args, &writer);
 
-    return (pack_into_finalize(&bounds));
+    return (pack_into_finalize(&bounds, &commit));
 }
 
 static PyObject *m_pack_into(PyObject *module_p,
@@ -1615,9 +1675,15 @@ static PyObject *pack_into_dict(struct info_t *info_p,
 {
     struct bitstream_writer_t writer;
     struct bitstream_writer_bounds_t bounds;
+    struct pack_into_commit_t commit = { {0}, NULL, 0, 0 };
     int res;
 
-    res = pack_into_prepare(info_p, buf_p, offset_p, &writer, &bounds);
+    res = pack_into_prepare(info_p,
+                            buf_p,
+                            offset_p,
+                            &writer,
+                            &bounds,
+                            &commit);
 
     if (res != 0) {
         return (NULL);
@@ -1625,7 +1691,7 @@ static PyObject *pack_into_dict(struct info_t *info_p,
 
     pack_dict_pack(info_p, names_p, data_p, &writer);
 
-    return (pack_into_finalize(&bounds));
+    return (pack_into_finalize(&bounds, &commit));
 }
 
 PyDoc_STRVAR(pack_into_dict___doc__,

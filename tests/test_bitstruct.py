@@ -1,6 +1,7 @@
 from __future__ import print_function
 import sys
 import timeit
+import tracemalloc
 import unittest
 from bitstruct import *
 import bitstruct
@@ -545,6 +546,80 @@ class BitStructTest(unittest.TestCase):
 
         self.assertEqual(str(cm.exception),
                          'pack expected 2 item(s) for packing (got 1)')
+
+    def test_pack_into_preserves_bits_outside_fields(self):
+        original = bytearray(3)
+        packed = bytearray(original)
+
+        pack_into('u13', packed, 9, (1 << 13) - 1)
+
+        expected = bytearray(original)
+        expected[1] = 0x7f
+        expected[2] = 0xfc
+        self.assertEqual(packed, expected)
+
+        expected_bits = ''.join(f'{byte:08b}' for byte in expected)
+        original_bits = ''.join(f'{byte:08b}' for byte in original)
+        changed = [
+            index for index, (left, right)
+            in enumerate(zip(original_bits, expected_bits))
+            if left != right
+        ]
+        self.assertEqual(changed, list(range(9, 22)))
+
+    def test_pack_into_invalid_value_is_atomic(self):
+        for fmt, args, options in [
+            ('u1u1', (1, 2), {}),
+            ('p4u4p4u4', (1, 17), {}),
+            ('p4u4p4u4', (1, 17), {'fill_padding': False}),
+        ]:
+            original = bytearray(b'\xf0\x0f\x5a')
+            expected = bytearray(original)
+            for packed in (bytearray(original), memoryview(original)):
+                with self.assertRaises(Error):
+                    pack_into(fmt, packed, 2, *args, **options)
+
+                self.assertEqual(original, expected)
+
+    def test_pack_into_memoryview_matches_native_buffer(self):
+        size = 128
+        offset = 33
+        native = bytearray(range(size))
+        view_backing = bytearray(range(size))
+        view = memoryview(view_backing)
+
+        pack_into('u13', native, offset, 0x1abc)
+        pack_into('u13', view, offset, 0x1abc)
+
+        self.assertEqual(view_backing, native)
+        self.assertEqual(view[offset // 8:offset // 8 + 3],
+                         native[offset // 8:offset // 8 + 3])
+
+        sliced_backing = bytearray(b'\x00\xab\xcd\xef\x01')
+        sliced_view = memoryview(sliced_backing)[1:]
+        pack_into('u13', sliced_view, 3, 0x1234)
+        self.assertEqual(sliced_backing, b'\x00\xb2\x34\xef\x01')
+
+    def test_pack_into_large_buffer_has_small_python_peak(self):
+        size = 400_000
+        offset = size * 4
+        packed = bytearray(size)
+
+        tracemalloc.start()
+        _, peak_before = tracemalloc.get_traced_memory()
+        pack_into('u13', packed, offset, 123)
+        _, peak_after = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        self.assertLess(peak_after - peak_before, 192 * 1024)
+
+    def test_pack_into_bit_exact_buffer_bounds(self):
+        packed = bytearray(1)
+        pack_into('u1', packed, 7, 1)
+        self.assertEqual(packed, b'\x01')
+
+        with self.assertRaises(Error):
+            pack_into('u1', bytearray(1), 8, 1)
 
     def test_unpack_from(self):
         """Unpack values at given bit offset.
