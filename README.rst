@@ -16,6 +16,11 @@ Operations
 
 PartD has two main operations, ``append`` and ``get``.
 
+Reads are lock-free snapshots.  They expose only bytes up to the last
+committed watermark for each key, so a slow or interrupted append does not
+block readers of other keys.  A multi-key append becomes visible as a single
+batch only after every key in the batch has been written.
+
 
 Example
 -------
