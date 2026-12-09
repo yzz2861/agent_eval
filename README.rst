@@ -685,6 +685,40 @@ Access image levels in the pyramidal OME-TIFF file:
     ...     number_levels = len(series.levels)  # includes base level
     ...
 
+Inspect an OME-TIFF archive with a locally damaged plane without reading
+or stacking the complete series. The report retains the original T/C
+coordinates and canonical plane indices:
+
+.. code-block:: python
+
+    from tifffile import (
+        TiffFile,
+        export_ome_plane,
+        inspect_ome_archive,
+        locate_ome_plane,
+    )
+
+    report = inspect_ome_archive('experiment.ome.tif')
+    for plane in report.planes:
+        print(plane.index, plane.coordinates, plane.status)
+
+    report = locate_ome_plane(
+        'experiment.ome.tif', coordinate={'T': 2, 'C': 0}
+    )
+    print(report.damaged_indices, report.planes[4].error)
+
+    healthy_plane = export_ome_plane(
+        'experiment.ome.tif', coordinate={'T': 2, 'C': 1}
+    )
+
+    with TiffFile('experiment.ome.tif') as tif:
+        report = tif.inspect_ome_partial(
+            coordinate={'T': 2, 'C': 0}, neighbors=True
+        )
+
+Use inspect_ome_archive with verify=True to check every mapped plane
+individually; the full series array is never constructed.
+
 Read image data from a generic kind of series, ignoring OME metadata:
 
 .. code-block:: python

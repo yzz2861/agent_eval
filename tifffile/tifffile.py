@@ -5132,6 +5132,35 @@ class TiffFile:
         """
         return TiffSeries(self)
 
+    def inspect_ome_partial(
+        self,
+        *,
+        index: int | None = None,
+        coordinate: Mapping[str, int] | None = None,
+        neighbors: bool = True,
+        verify: bool = False,
+    ) -> Any:
+        """Return coordinate-preserving report for partial OME planes.
+
+        Without an index or coordinate, only OME and IFD metadata are
+        inventoried. With a candidate, that plane and its neighbors are
+        verified. With verify true, every mapped plane is checked
+        individually without constructing the complete series array.
+        """
+        from .ome_partial import OMEPartialArchive
+
+        archive = OMEPartialArchive(self)
+        if index is not None or coordinate is not None:
+            return archive.verify_candidate(
+                index=index,
+                coordinate=coordinate,
+                neighbors=neighbors,
+            )
+        if verify:
+            for plane_index in range(len(archive.planes)):
+                archive.verify_plane(plane_index)
+        return archive.report()
+
     def _get_series(
         self,
         kind: str | None = None,
