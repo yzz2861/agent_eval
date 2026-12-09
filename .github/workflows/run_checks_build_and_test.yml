@@ -1,0 +1,159 @@
+# This workflow will run the pre-commit hooks (including linters), and the tests with a variety of Python versions
+
+name: Run pre-commit hooks and tests
+
+on:
+  push:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Install the latest version of uv and set the python version
+      uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      with:
+        version: 0.13.6 # uv version
+        python-version: "3.15"
+
+    - name: uv Sync project, asserting locked with dev dependency group
+      run: uv sync --frozen --group lint
+    - run: uv run pre-commit run --all-files --show-diff-on-failure --color=always ${{ inputs.extra_args }}
+      shell: bash
+
+
+  mypy-strict:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - name: Install the latest version of uv and set the python version
+      uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      with:
+        version: 0.13.6 # uv version
+        python-version: "3.15"
+
+    - name: Run mypy --strict
+      run: uvx mypy --strict ./src/shapefile.py
+
+
+  matrix-extras:
+    # There is limited availability of Mac OS ARM runners so only
+    # test on that OS on the parent project on main
+    runs-on: ubuntu-latest
+
+    env:
+      INCLUDE_MAC_OS: ${{ github.repository == 'GeospatialPython/pyshp' && (github.ref_name == 'master' || github.base_ref == 'master') }}
+
+    outputs:
+      property_tests: ${{ steps.property_tests.outputs.include }}
+      pytest_and_doctests: ${{ steps.pytest_and_doctests.outputs.include }}
+
+    steps:
+      - name: Only run property tests on MacOS, on GeospatialPython/pyshp main branch
+        id: property_tests
+        run: |
+          if [[ "$INCLUDE_MAC_OS" == "true" ]]; then
+            echo 'include=[{"python-version": "3.15", "os": "macos-latest"}, {"python-version": "3.15", "os": "windows-latest"}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'include=[{"python-version": "3.15", "os": "windows-latest"}]' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Only run Doctests and PyTest tests on MacOS, on GeospatialPython/pyshp main branch
+        id: pytest_and_doctests
+        run: |
+          if [[ "$INCLUDE_MAC_OS" == "true" ]]; then
+            echo 'include=[{"python-version": "3.15", "os": "macos-latest"}]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'include=[]' >> "$GITHUB_OUTPUT"
+          fi
+
+  build_wheel_and_sdist:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.15"
+    - name: Build wheel from the project repo
+      uses: ./.github/actions/build_wheel_and_sdist
+
+  property-based_tests:
+    needs: [build_wheel_and_sdist, matrix-extras]
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [
+          "3.15",
+          "3.14",
+          "3.13",
+          "3.12",
+          "3.11",
+          "3.10",
+        ]
+        os: [
+          "ubuntu-latest",
+        ]
+        include: ${{ fromJSON(needs.matrix-extras.outputs.property_tests) }}
+
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - uses: actions/checkout@v6
+      with:
+        path: ./Pyshp
+
+    - name: "Hypothesis tests"
+      uses: ./Pyshp/.github/actions/test
+      with:
+        extra_args: '-W error -m hypothesis'
+        run_doctests: 'no'
+        pyshp_repo_directory: ./Pyshp
+
+  Pytest_and_doctests:
+    needs: [build_wheel_and_sdist, matrix-extras]
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [
+          "3.15",
+          "3.14",
+          "3.13",
+          "3.12",
+          "3.11",
+          "3.10",
+        ]
+        os: [
+          "ubuntu-latest",
+          "windows-latest",
+        ]
+        include: ${{ fromJSON(needs.matrix-extras.outputs.pytest_and_doctests) }}
+
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - uses: actions/checkout@v6
+      with:
+        path: ./Pyshp
+
+    - name: Non-network tests
+      uses: ./Pyshp/.github/actions/test
+      with:
+        pyshp_repo_directory: ./Pyshp
+
+    - name: "Network tests (on Localhost ${{ !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.15') }})"
+      uses: ./Pyshp/.github/actions/test
+      with:
+        extra_args: '-m network'
+        replace_remote_urls_with_localhost: ${{ !(matrix.os == 'ubuntu-latest' && matrix.python-version == '3.15') }}
+        # Checkout to ./PyShp, as the test job also needs to check out the artefact repo
+        pyshp_repo_directory: ./Pyshp
