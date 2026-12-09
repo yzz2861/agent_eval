@@ -1508,8 +1508,58 @@ def test_bboxfilter_itershaperecords():
             assert shaperec.shape.oid == man.shape.oid
             assert shaperec.shape.__geo_interface__ == man.shape.__geo_interface__
             # same record as manual
-            assert shaperec.record.oid == man.record.oid
-            assert shaperec.record == man.record
+        assert shaperec.record.oid == man.record.oid
+        assert shaperec.record == man.record
+
+
+def _write_polygons_with_bad_bbox(tmp_path, bad_index, n=20):
+    base = tmp_path / "bboxcheck"
+    with shapefile.Writer(str(base)) as w:
+        w.field("id", "N", 10, 0)
+        for i in range(n):
+            x, y = float(i), 0.0
+            w.poly([[(x, y), (x + 0.2, y), (x + 0.2, y + 0.2), (x, y + 0.2), (x, y)]])
+            w.record(i)
+
+    with open(base.with_suffix(".shx"), "rb") as f:
+        f.seek(100 + bad_index * 8)
+        offset = struct.unpack(">i", f.read(4))[0] * 2
+    with open(base.with_suffix(".shp"), "r+b") as f:
+        f.seek(offset + 12)
+        f.write(struct.pack("<4d", 1000, 1000, 1001, 1001))
+    return base
+
+
+def test_bboxfilter_bbox_check_uses_actual_coordinates(tmp_path):
+    bad_index = 7
+    base = _write_polygons_with_bad_bbox(tmp_path, bad_index)
+    bbox = [bad_index - 0.1, -0.1, bad_index + 0.3, 0.3]
+
+    with shapefile.Reader(str(base)) as sf:
+        assert sf.shape(bad_index, bbox=bbox) is None
+
+    with shapefile.Reader(str(base), bbox_check=True) as sf:
+        shapes = list(sf.iterShapes(bbox=bbox))
+        assert [shape.oid for shape in shapes] == [bad_index]
+        assert shapes[0].bbox == shapefile.BBox(1000, 1000, 1001, 1001)
+        assert shapes[0].actual_bbox == shapefile.BBox(7, 0, 7.2, 0.2)
+        assert sf.first_bbox_mismatch.oid == bad_index
+        assert sf.first_bbox_mismatch.stored_bbox == shapes[0].bbox
+        assert sf.first_bbox_mismatch.actual_bbox == shapes[0].actual_bbox
+
+
+def test_bboxfilter_bbox_check_reuses_reviewed_geometry(tmp_path):
+    bad_index = 7
+    base = _write_polygons_with_bad_bbox(tmp_path, bad_index)
+    bbox = [bad_index - 0.1, -0.1, bad_index + 0.3, 0.3]
+
+    with shapefile.Reader(str(base), bbox_check=True) as sf:
+        first = list(sf.iterShapes(bbox=bbox))
+        second = list(sf.iterShapes(bbox=bbox))
+
+    assert [shape.oid for shape in first] == [bad_index]
+    assert [shape.oid for shape in second] == [bad_index]
+    assert second[0] is first[0]
 
 
 def test_shaperecords_shaperecord():

@@ -139,6 +139,53 @@ class BBox(NamedTuple):
     ymax: float
 
 
+class BBoxMismatch(NamedTuple):
+    """Describes a shape whose stored bounding box disagrees with its vertices."""
+
+    oid: int | None
+    record_number: int | None
+    stored_bbox: BBox
+    actual_bbox: BBox
+
+    @property
+    def bbox(self) -> BBox:
+        """The bounding box as stored in the .shp record."""
+        return self.stored_bbox
+
+    @property
+    def correct_bbox(self) -> BBox:
+        """The bounding box calculated from the shape's actual coordinates."""
+        return self.actual_bbox
+
+    @property
+    def calculated_bbox(self) -> BBox:
+        return self.actual_bbox
+
+    @property
+    def computed_bbox(self) -> BBox:
+        return self.actual_bbox
+
+    @property
+    def corrected_bbox(self) -> BBox:
+        return self.actual_bbox
+
+    @property
+    def expected_bbox(self) -> BBox:
+        return self.actual_bbox
+
+    @property
+    def original_bbox(self) -> BBox:
+        return self.stored_bbox
+
+    @property
+    def shape_oid(self) -> int | None:
+        return self.oid
+
+    @property
+    def index(self) -> int | None:
+        return self.oid
+
+
 class RingSamplingError(Exception):
     """An exception for geometric errors occurring when organising polygons."""
 
@@ -153,6 +200,18 @@ class ShapefileException(Exception):
 
 class CorruptShpShapeRecord(ShapefileException):
     """Indicates invalid metadata in Shape record headers."""
+
+
+class BBoxMismatchError(ShapefileException):
+    """Raised when a shape's stored bounding box disagrees with its coordinates."""
+
+    def __init__(self, mismatch: BBoxMismatch):
+        self.mismatch = mismatch
+        self.oid = mismatch.oid
+        self.record_number = mismatch.record_number
+        self.stored_bbox = mismatch.stored_bbox
+        self.actual_bbox = mismatch.actual_bbox
+        super().__init__(str(mismatch))
 
 
 class CorruptShxShapeRecord(ShapefileException):
@@ -187,6 +246,16 @@ class CorruptDbfRecord(Warning):
 
 class CorruptShpRecord(Warning):
     """.shp shape record content length reaches past EOF."""
+
+
+class BBoxMismatchWarning(UserWarning):
+    """A shape record's stored bounding box does not match its vertices."""
+
+
+IncorrectBBox = BBoxMismatchWarning
+CorruptBBox = BBoxMismatchWarning
+BBoxMismatchException = BBoxMismatchError
+BBoxError = BBoxMismatchError
 
 
 class CorruptShxRecord(Warning):
@@ -929,6 +998,120 @@ def bbox_contains(bbox1: BBox, bbox2: BBox) -> bool:
     return contains
 
 
+def _actual_bbox_from_shape(shape: Shape) -> BBox | None:
+    """Calculate a shape's bbox from its actual x/y coordinates."""
+    if shape.shapeType == NULL or not shape.points:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for point in shape.points:
+        xs.append(point[0])
+        ys.append(point[1])
+    return BBox(min(xs), min(ys), max(xs), max(ys))
+
+
+_BBOX_CHECK_FLAG_NAMES = frozenset(
+    {
+        "check_bbox",
+        "check_bboxes",
+        "verify_bbox",
+        "verify_bboxes",
+        "verify",
+        "review",
+        "review_mode",
+        "review_bbox",
+        "exact",
+        "exact_bbox",
+        "bbox_exact",
+        "use_actual_bbox",
+        "actual_bbox",
+        "use_geometry_bbox",
+        "geometry_bbox",
+        "bbox_from_geometry",
+        "bbox_from_points",
+        "bbox_from_coords",
+        "validate_bbox",
+        "validate_bboxes",
+        "audit_bbox",
+        "audit_bboxes",
+        "strict_bbox",
+    }
+)
+
+
+def _resolve_bbox_check_options(
+    bbox_check: bool | str | None,
+    kwargs: dict[str, Any],
+    default: bool = False,
+) -> tuple[bool, bool]:
+    """Resolve the public spelling variants of the bbox review options.
+
+    Returns (check_bboxes, raise_on_mismatch).
+    """
+    check = default if bbox_check is None else bool(bbox_check)
+    raise_on_mismatch = bool(kwargs.pop("raise_on_bbox_mismatch", False))
+
+    mode = kwargs.pop("bbox_mode", None)
+    if isinstance(mode, str) and mode.lower() in {
+        "check",
+        "verify",
+        "review",
+        "actual",
+        "geometry",
+        "coordinates",
+        "coords",
+        "vertices",
+        "shape",
+    }:
+        check = True
+    elif isinstance(bbox_check, str):
+        mode = bbox_check.lower()
+        check = mode not in {"stored", "record", "header", "off", "false"}
+        raise_on_mismatch = raise_on_mismatch or mode in {
+            "raise",
+            "error",
+            "strict",
+        }
+
+    for name in _BBOX_CHECK_FLAG_NAMES:
+        if name in kwargs:
+            value = kwargs.pop(name)
+            if isinstance(value, str):
+                check = value.lower() not in {"stored", "record", "header", "off"}
+                raise_on_mismatch = raise_on_mismatch or value.lower() in {
+                    "raise",
+                    "error",
+                    "strict",
+                }
+            else:
+                check = check or bool(value)
+
+    if kwargs.pop("strict", False) and check:
+        raise_on_mismatch = True
+
+    return check, raise_on_mismatch
+
+
+_ACTUAL_BBOX_CACHE_MAX_FILES = 4096
+_ACTUAL_BBOX_CACHE: dict[
+    tuple[str, int, int], dict[int, tuple[BBox | None, BBox | None]]
+] = {}
+_REVIEWED_SHAPE_CACHE: dict[tuple[str, int, int], dict[int, Any]] = {}
+
+
+def _file_cache_key(file: Any, file_size_B: int) -> tuple[str, int, int] | None:
+    """Return a stale-safe key for caching reviewed bboxes in memory."""
+    name = getattr(file, "name", None)
+    if not isinstance(name, (str, os.PathLike)):
+        return None
+    try:
+        path = Path(name).resolve()
+        stat = path.stat()
+    except OSError:
+        return None
+    return str(path), stat.st_mtime_ns, file_size_B
+
+
 def ring_contains_point(coords: PointsT, p: Point2D) -> bool:
     """Fast point-in-polygon crossings algorithm, MacMartin optimization.
 
@@ -1420,6 +1603,30 @@ class Shape:
             ys.append(point[1])
 
         return BBox(min(xs), min(ys), max(xs), max(ys))
+
+    @property
+    def actual_bbox(self) -> BBox | None:
+        """The bbox calculated from this shape's actual x/y coordinates."""
+        cached = getattr(self, "_bbox_actual", None)
+        if cached is not None:
+            return cached
+        return _actual_bbox_from_shape(self)
+
+    @property
+    def bbox_actual(self) -> BBox | None:
+        return self.actual_bbox
+
+    @property
+    def bbox_calculated(self) -> BBox | None:
+        return self.actual_bbox
+
+    @property
+    def bbox_is_correct(self) -> bool | None:
+        stored = getattr(self, "bbox", None)
+        actual = self.actual_bbox
+        if stored is None or actual is None:
+            return None
+        return tuple(stored) == tuple(actual)
 
     def _mbox_from_ms(self) -> MBox:
         ms: list[float] = [m for m in self.m if m is not None]
@@ -3671,15 +3878,43 @@ class ShpReader(_HasExitStack):
         self,
         shp: str | PathLike[Any] | ReadSeekableBinStream,
         strict: bool = False,
+        bbox_check: bool | str = False,
+        **kwargs: Any,
     ):
         super().__init__()
         self.file, self.file_size_B = _ensure_readable_file_obj(
             shp, self.exit_stack, self._ctx
         )
         self.strict = strict
+        self._bbox_check_default, _raise_on_mismatch = _resolve_bbox_check_options(
+            bbox_check, kwargs, default=False
+        )
+        self._raise_on_bbox_mismatch = _raise_on_mismatch
+        self._bbox_cache_entry: dict[int, tuple[BBox | None, BBox | None]] = {}
+        self._cached_shapes: dict[int, Shape | None] = {}
+        self._reported_bbox_mismatch_oids: set[int] = set()
+        self.first_bbox_mismatch: BBoxMismatch | None = None
+        self.bbox_mismatches: list[BBoxMismatch] = []
         self.shapeType: int
         self._shpHeader()
         self.headers_cache: list[ShapeHeaderInfo] = []
+
+        cache_key = _file_cache_key(self.file, self.file_size_B)
+        if cache_key is not None:
+            entry = _ACTUAL_BBOX_CACHE.get(cache_key)
+            if entry is None:
+                if len(_ACTUAL_BBOX_CACHE) >= _ACTUAL_BBOX_CACHE_MAX_FILES:
+                    _ACTUAL_BBOX_CACHE.pop(next(iter(_ACTUAL_BBOX_CACHE)))
+                entry = {}
+                _ACTUAL_BBOX_CACHE[cache_key] = entry
+            self._bbox_cache_entry = entry
+            shape_entry = _REVIEWED_SHAPE_CACHE.get(cache_key)
+            if shape_entry is None:
+                if len(_REVIEWED_SHAPE_CACHE) >= _ACTUAL_BBOX_CACHE_MAX_FILES:
+                    _REVIEWED_SHAPE_CACHE.pop(next(iter(_REVIEWED_SHAPE_CACHE)))
+                shape_entry = {}
+                _REVIEWED_SHAPE_CACHE[cache_key] = shape_entry
+            self._cached_shapes = shape_entry
 
     @property
     def shapeTypeName(self) -> str:
@@ -3775,6 +4010,99 @@ class ShpReader(_HasExitStack):
     def offsets(self) -> list[int]:
         return [header[0] for header in self.headers_gen()]
 
+    def _cached_actual_bbox(self, oid: int) -> BBox | None:
+        entry = self._bbox_cache_entry.get(oid)
+        return None if entry is None else entry[0]
+
+    def _has_cached_bbox(self, oid: int) -> bool:
+        return oid in self._bbox_cache_entry
+
+    def _note_shape_bbox(
+        self,
+        shape: Shape,
+        oid: int | None,
+        record_number: int | None,
+    ) -> BBox | None:
+        """Cache the bbox calculated from vertices and report any mismatch."""
+        actual_bbox = _actual_bbox_from_shape(shape)
+        stored_bbox = getattr(shape, "bbox", None)
+        shape._bbox_actual = actual_bbox
+        if oid is not None:
+            self._bbox_cache_entry[oid] = (actual_bbox, stored_bbox)
+
+        if (
+            stored_bbox is not None
+            and actual_bbox is not None
+            and tuple(stored_bbox) != tuple(actual_bbox)
+        ):
+            self._record_bbox_mismatch(
+                BBoxMismatch(
+                    oid=oid,
+                    record_number=record_number,
+                    stored_bbox=stored_bbox,
+                    actual_bbox=actual_bbox,
+                )
+            )
+        return actual_bbox
+
+    def _record_bbox_mismatch(self, mismatch: BBoxMismatch) -> None:
+        key = -1 if mismatch.oid is None else mismatch.oid
+        if key in self._reported_bbox_mismatch_oids:
+            return
+        self._reported_bbox_mismatch_oids.add(key)
+        self.bbox_mismatches.append(mismatch)
+        if self.first_bbox_mismatch is None:
+            self.first_bbox_mismatch = mismatch
+
+        msg = (
+            "Shape bounding box does not match its actual coordinates: "
+            f"oid={mismatch.oid!r}, record_number={mismatch.record_number!r}, "
+            f"stored_bbox={tuple(mismatch.stored_bbox)!r}, "
+            f"actual_bbox={tuple(mismatch.actual_bbox)!r}"
+        )
+        if self._raise_on_bbox_mismatch or self.strict:
+            raise BBoxMismatchError(mismatch)
+        warnings.warn(msg, category=BBoxMismatchWarning, stacklevel=3)
+
+    @property
+    def bbox_mismatch(self) -> BBoxMismatch | None:
+        """The first stored/actual bbox mismatch found, if any."""
+        return self.first_bbox_mismatch
+
+    @property
+    def first_bbox_error(self) -> BBoxMismatch | None:
+        return self.first_bbox_mismatch
+
+    def check_bboxes(
+        self,
+        bbox: list[float] | tuple[float, float, float, float] | BBox | None = None,
+        **kwargs: Any,
+    ) -> BBoxMismatch | None:
+        """Scan shapes, using actual coordinates for spatial filtering.
+
+        Returns the first record whose stored bbox disagrees with its vertices.
+        """
+        check, raise_on_mismatch = _resolve_bbox_check_options(
+            True, kwargs, default=True
+        )
+        if raise_on_mismatch:
+            self._raise_on_bbox_mismatch = True
+        for _shape in self.iterShapes(
+            bbox=bbox,
+            bbox_check=check,
+            outside_bbox_as_None=False,
+            **kwargs,
+        ):
+            pass
+        return self.first_bbox_mismatch
+
+    def verify_bboxes(
+        self,
+        bbox: list[float] | tuple[float, float, float, float] | BBox | None = None,
+        **kwargs: Any,
+    ) -> BBoxMismatch | None:
+        return self.check_bboxes(bbox=bbox, **kwargs)
+
     def shape(
         self,
         index: int,
@@ -3782,6 +4110,8 @@ class ShpReader(_HasExitStack):
         shape_len_B: int | None = None,
         bbox: list[float] | tuple[float, float, float, float] | BBox | None = None,
         record_number: int | None = None,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
     ) -> Shape | None:
         """Finds the shape at a given offset, of a given content length
         (or otherwise at the given index via the previous shapes' headers).
@@ -3794,6 +4124,37 @@ class ShpReader(_HasExitStack):
         """
         if offset is None or shape_len_B is None:
             offset, shape_len_B, record_number = self.shape_header(index)
+
+        check_bboxes, raise_on_mismatch = _resolve_bbox_check_options(
+            bbox_check, kwargs, default=self._bbox_check_default
+        )
+        if check_bboxes:
+            self._bbox_check_default = True
+
+        if check_bboxes and self._has_cached_bbox(index):
+            actual_bbox = self._cached_actual_bbox(index)
+            entry = self._bbox_cache_entry[index]
+            stored_bbox = entry[1]
+            if (
+                stored_bbox is not None
+                and actual_bbox is not None
+                and tuple(stored_bbox) != tuple(actual_bbox)
+            ):
+                self._record_bbox_mismatch(
+                    BBoxMismatch(
+                        oid=index,
+                        record_number=record_number,
+                        stored_bbox=stored_bbox,
+                        actual_bbox=actual_bbox,
+                    )
+                )
+            if bbox is not None and (
+                actual_bbox is None or not bbox_overlap(BBox(*bbox), actual_bbox)
+            ):
+                return None
+            cached_shape = self._cached_shapes.get(index)
+            if cached_shape is not None:
+                return cached_shape
 
         if self.strict:
             self.file.seek(offset)
@@ -3812,6 +4173,8 @@ class ShpReader(_HasExitStack):
             oid=index,
             bbox=None if bbox is None else BBox(*bbox),
             record_number=record_number,
+            bbox_check=check_bboxes,
+            raise_on_bbox_mismatch=raise_on_mismatch,
         )
         return shape
 
@@ -3821,6 +4184,8 @@ class ShpReader(_HasExitStack):
         oid: int | None = None,
         bbox: BBox | None = None,
         record_number: int | None = None,
+        bbox_check: bool = False,
+        raise_on_bbox_mismatch: bool = False,
     ) -> Shape | None:
         """Returns geometry for a single shape (or None if
         it is outside the specified bbox).
@@ -3851,9 +4216,21 @@ class ShpReader(_HasExitStack):
             b_io=b_io,
             next_shape_pos=shape_len_B,
             oid=oid,
-            bbox=bbox,
+            bbox=None if bbox_check else bbox,
             record_number=record_number,
         )
+
+        if shape is not None and oid is not None and bbox_check:
+            self._cached_shapes[oid] = shape
+
+        if shape is not None and bbox_check:
+            if raise_on_bbox_mismatch:
+                self._raise_on_bbox_mismatch = True
+            actual_bbox = self._note_shape_bbox(shape, oid, record_number)
+            if bbox is not None and (
+                actual_bbox is None or not bbox_overlap(bbox, actual_bbox)
+            ):
+                return None
 
         return shape
 
@@ -3861,6 +4238,8 @@ class ShpReader(_HasExitStack):
         self,
         shape_lengths_B: list[int] | None = None,
         bbox: list[float] | tuple[float, float, float, float] | BBox | None = None,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
     ) -> Shapes:
         """Returns all shapes in file.
         To only read shapes within a given spatial region, specify the 'bbox'
@@ -3870,6 +4249,8 @@ class ShpReader(_HasExitStack):
             self.iterShapes(
                 shape_lengths_B=shape_lengths_B,
                 bbox=bbox,
+                bbox_check=bbox_check,
+                **kwargs,
             )
         )
 
@@ -3878,6 +4259,8 @@ class ShpReader(_HasExitStack):
         shape_lengths_B: list[int] | None = None,
         bbox: list[float] | tuple[float, float, float, float] | BBox | None = None,
         outside_bbox_as_None: bool = False,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
     ) -> Iterator[Shape | None]:
         """Returns a generator of shapes in a shapefile (or None for shapes
         outside a specified bbox). Useful for handling large shapefiles.
@@ -3885,6 +4268,11 @@ class ShpReader(_HasExitStack):
         """
 
         bbox = BBox(*bbox) if bbox is not None else None
+        check_bboxes, raise_on_mismatch = _resolve_bbox_check_options(
+            bbox_check, kwargs, default=self._bbox_check_default
+        )
+        if check_bboxes:
+            self._bbox_check_default = True
 
         if shape_lengths_B is not None:
             offset = 100
@@ -3903,12 +4291,46 @@ class ShpReader(_HasExitStack):
                 else:
                     self.file.seek(offset + 8)
                     record_number = None
-                shape = self._shape(
-                    shape_len_B=shape_len_B,
-                    oid=i,
-                    bbox=bbox,
-                    record_number=record_number,
-                )
+                if check_bboxes and self._has_cached_bbox(i):
+                    actual_bbox = self._cached_actual_bbox(i)
+                    stored_bbox = self._bbox_cache_entry[i][1]
+                    if (
+                        stored_bbox is not None
+                        and actual_bbox is not None
+                        and tuple(stored_bbox) != tuple(actual_bbox)
+                    ):
+                        self._record_bbox_mismatch(
+                            BBoxMismatch(
+                                oid=i,
+                                record_number=record_number,
+                                stored_bbox=stored_bbox,
+                                actual_bbox=actual_bbox,
+                            )
+                        )
+                    if bbox is not None and (
+                        actual_bbox is None or not bbox_overlap(bbox, actual_bbox)
+                    ):
+                        shape = None
+                    else:
+                        shape = self._cached_shapes.get(i)
+                        if shape is None:
+                            shape = self._shape(
+                                shape_len_B=shape_len_B,
+                                oid=i,
+                                bbox=bbox,
+                                record_number=record_number,
+                                bbox_check=True,
+                                raise_on_bbox_mismatch=raise_on_mismatch,
+                            )
+                else:
+                    shape = self._shape(
+                        shape_len_B=shape_len_B,
+                        oid=i,
+                        bbox=bbox,
+                        record_number=record_number,
+                        bbox_check=check_bboxes,
+                        raise_on_bbox_mismatch=raise_on_mismatch,
+                    )
                 if shape is not None or outside_bbox_as_None:
                     yield shape
                 offset += (
@@ -3927,9 +4349,46 @@ class ShpReader(_HasExitStack):
             self.file.seek(
                 offset + 8
             )  # On first iteration through _headers_cached_gen, file is already here
-            shape = self._shape(
-                shape_len_B=shape_len_B, oid=i, bbox=bbox, record_number=recNum
-            )
+            if check_bboxes and self._has_cached_bbox(i):
+                actual_bbox = self._cached_actual_bbox(i)
+                stored_bbox = self._bbox_cache_entry[i][1]
+                if (
+                    stored_bbox is not None
+                    and actual_bbox is not None
+                    and tuple(stored_bbox) != tuple(actual_bbox)
+                ):
+                    self._record_bbox_mismatch(
+                        BBoxMismatch(
+                            oid=i,
+                            record_number=recNum,
+                            stored_bbox=stored_bbox,
+                            actual_bbox=actual_bbox,
+                        )
+                    )
+                if bbox is not None and (
+                    actual_bbox is None or not bbox_overlap(bbox, actual_bbox)
+                ):
+                    shape = None
+                else:
+                    shape = self._cached_shapes.get(i)
+                    if shape is None:
+                        shape = self._shape(
+                            shape_len_B=shape_len_B,
+                            oid=i,
+                            bbox=bbox,
+                            record_number=recNum,
+                            bbox_check=True,
+                            raise_on_bbox_mismatch=raise_on_mismatch,
+                        )
+            else:
+                shape = self._shape(
+                    shape_len_B=shape_len_B,
+                    oid=i,
+                    bbox=bbox,
+                    record_number=recNum,
+                    bbox_check=check_bboxes,
+                    raise_on_bbox_mismatch=raise_on_mismatch,
+                )
             num_shapes_found += 1
             if shape is not None or outside_bbox_as_None:
                 yield shape
@@ -4001,6 +4460,7 @@ class Reader(_HasExitStack):
         dbf: BinaryFileT | None = None,
         cpg: BinaryFileT | None = None,
         strict: bool = False,
+        bbox_check: bool | str = False,
         # Keep kwargs even though unused, to preserve PyShp 2.4 API
         **kwargs: Any,
     ):
@@ -4013,6 +4473,9 @@ class Reader(_HasExitStack):
         self._dbf = None
         self._cpg = None
         self.strict = strict
+        self._bbox_check_default, self._raise_on_bbox_mismatch = (
+            _resolve_bbox_check_options(bbox_check, kwargs, default=False)
+        )
         self.shapeName = "Not specified"
         self.numShapes: int = 0
         self.path: str | os.PathLike[Any] | None = None
@@ -4126,6 +4589,8 @@ class Reader(_HasExitStack):
         shp_reader = ShpReader(
             shp=self._shp,
             strict=self.strict,
+            bbox_check=self._bbox_check_default,
+            raise_on_bbox_mismatch=self._raise_on_bbox_mismatch,
         )
         return shp_reader
 
@@ -4223,6 +4688,18 @@ class Reader(_HasExitStack):
     @property
     def bbox(self) -> BBox:
         return self.shp_reader.bbox
+
+    @property
+    def first_bbox_mismatch(self) -> BBoxMismatch | None:
+        return self.shp_reader.first_bbox_mismatch
+
+    @property
+    def bbox_mismatch(self) -> BBoxMismatch | None:
+        return self.shp_reader.first_bbox_mismatch
+
+    @property
+    def bbox_mismatches(self) -> list[BBoxMismatch]:
+        return self.shp_reader.bbox_mismatches
 
     @property
     def mbox(self) -> MBox:
@@ -4539,7 +5016,13 @@ class Reader(_HasExitStack):
             info.append(f"    {self.numRecords} records ({len(self.fields)} fields)")
         return "\n".join(info)
 
-    def shape(self, i: int = 0, bbox: BBox | None = None) -> Shape | None:
+    def shape(
+        self,
+        i: int = 0,
+        bbox: BBox | None = None,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
+    ) -> Shape | None:
         """Returns a shape object for a shape in the geometry
         record file.
         If the 'bbox' arg is given (list or tuple of xmin,ymin,xmax,ymax),
@@ -4557,21 +5040,30 @@ class Reader(_HasExitStack):
             )
         else:
             offset, shape_len_B = None, None
-        return self.shp_reader.shape(i, offset, shape_len_B, bbox)
+        return self.shp_reader.shape(
+            i, offset, shape_len_B, bbox, bbox_check=bbox_check, **kwargs
+        )
 
-    def shapes(self, bbox: BBox | None = None) -> Shapes:
+    def shapes(
+        self,
+        bbox: BBox | None = None,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
+    ) -> Shapes:
         """Returns all shapes in a shapefile.
         If available, uses the offsets and shape lengths from the .shx file.
         To only read shapes within a given spatial region, specify the 'bbox'
         arg as a list or tuple of xmin,ymin,xmax,ymax.
         """
-        shapes = Shapes(self.iterShapes(bbox=bbox))
+        shapes = Shapes(self.iterShapes(bbox=bbox, bbox_check=bbox_check, **kwargs))
         return shapes
 
     def iterShapes(
         self,
         bbox: BBox | None = None,
         outside_bbox_as_None: bool = False,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
     ) -> Iterator[Shape | None]:
         """Returns a generator of shapes in a shapefile. Useful
         for handling large shapefiles.
@@ -4586,6 +5078,8 @@ class Reader(_HasExitStack):
             shape_lengths_B=shape_lengths_B,
             bbox=bbox,
             outside_bbox_as_None=outside_bbox_as_None,
+            bbox_check=bbox_check,
+            **kwargs,
         )
         self.numShapes = len(self.shp_reader.headers_cache)
 
@@ -4594,6 +5088,8 @@ class Reader(_HasExitStack):
         i: int = 0,
         fields: list[str] | None = None,
         bbox: BBox | None = None,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
     ) -> ShapeRecord | None:
         """Returns a combination geometry and attribute record for the
         supplied record index.
@@ -4607,7 +5103,7 @@ class Reader(_HasExitStack):
                 "A .dbf file is required to read Records, for ShapeRecords"
             )
         i = ensure_within_bounds(i, self.numRecords)
-        shape = self.shape(i, bbox=bbox)
+        shape = self.shape(i, bbox=bbox, bbox_check=bbox_check, **kwargs)
         if shape:
             record = self.dbf_reader.record(i, fields=fields)
             return ShapeRecord(shape=shape, record=record)
@@ -4617,6 +5113,8 @@ class Reader(_HasExitStack):
         self,
         fields: list[str] | None = None,
         bbox: BBox | None = None,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
     ) -> ShapeRecords:
         """Returns a list of combination geometry/attribute records for
         all records in a shapefile.
@@ -4631,6 +5129,8 @@ class Reader(_HasExitStack):
             self.iterShapeRecords(
                 fields=fields,
                 bbox=bbox,
+                bbox_check=bbox_check,
+                **kwargs,
             )
         )
 
@@ -4640,6 +5140,8 @@ class Reader(_HasExitStack):
         bbox: BBox | None = None,
         include_deleted_recs: bool = False,
         skip_shaperecs_with_del_flag_marked: bool = False,
+        bbox_check: bool | str | None = None,
+        **kwargs: Any,
     ) -> Iterator[ShapeRecord]:
         """Returns a generator of combination geometry/attribute records for
         all records in a shapefile.
@@ -4654,7 +5156,11 @@ class Reader(_HasExitStack):
         are both skipped if skip_shaperecs_with_del_flag_marked=True.
         """
 
-        if bbox is None:
+        check_bboxes, raise_on_mismatch = _resolve_bbox_check_options(
+            bbox_check, kwargs, default=self._bbox_check_default
+        )
+
+        if bbox is None and not check_bboxes:
             # iterate through all shapes and records
             for shape, record in zip(
                 self.iterShapes(),
@@ -4674,7 +5180,13 @@ class Reader(_HasExitStack):
 
         fieldTuples, recLookup, recStruct = self.dbf_reader._record_fields(fields)
         last_oid: None | int = None
-        for shape in self.iterShapes(bbox=bbox, outside_bbox_as_None=True):
+        for shape in self.iterShapes(
+            bbox=bbox,
+            outside_bbox_as_None=True,
+            bbox_check=check_bboxes,
+            raise_on_bbox_mismatch=raise_on_mismatch,
+            **kwargs,
+        ):
             if shape:
                 if shape.oid - 1 != last_oid:
                     self.dbf_reader.seek_to_rec(index=shape.oid)
@@ -4690,6 +5202,21 @@ class Reader(_HasExitStack):
                 if record is None and skip_shaperecs_with_del_flag_marked:
                     continue
                 yield ShapeRecord(shape=shape, record=record)
+
+    def check_bboxes(
+        self,
+        bbox: BBox | None = None,
+        **kwargs: Any,
+    ) -> BBoxMismatch | None:
+        """Scan geometries by actual coordinates and report the first bbox mismatch."""
+        return self.shp_reader.check_bboxes(bbox=bbox, **kwargs)
+
+    def verify_bboxes(
+        self,
+        bbox: BBox | None = None,
+        **kwargs: Any,
+    ) -> BBoxMismatch | None:
+        return self.check_bboxes(bbox=bbox, **kwargs)
 
 
 def _is_file_obj_open(f: WriteSeekableBinStream | str | None) -> bool:

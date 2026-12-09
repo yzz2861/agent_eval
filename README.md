@@ -1235,6 +1235,8 @@ This functionality means that shapefiles can be used as a bare-bones spatially i
 
 ## Writing large shapefiles
 
+If a shapefile contains records whose stored bounding boxes do not agree with their actual vertices, a spatial query can miss shapes that are visible on the map.  Pass `bbox_check=True` to `shape`, `shapes`, `iterShapes`, `shapeRecord`, `shapeRecords`, or `iterShapeRecords` to select hits using each shape's actual coordinates instead of the stored bbox.  Review mode keeps the original geometry and stored bbox intact, reports the first inconsistent record (via a `BBoxMismatchWarning`, `Reader.first_bbox_mismatch`, and `Reader.bbox_mismatches`), and caches the reviewed geometries so repeating the same window does not reread the full geometry bodies.  `Reader.check_bboxes()` performs a scan and returns the first mismatch directly.
+
 Similar to the Reader class, the shapefile Writer class uses a streaming approach to keep memory
 usage at a minimum and allow writing shapefiles of arbitrarily large sizes. The library takes care of this under-the-hood by immediately
 writing each geometry and record to disk the moment they
