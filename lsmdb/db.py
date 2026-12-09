@@ -404,27 +404,59 @@ class DB:
             drop_tombstones,
             block_size=self.opt.block_size,
         )
-        # build the new manifest: remove inputs from their levels, add new files
+        # Open readers for the new files BEFORE committing: this validates the
+        # files are readable and lets the post-commit view serve reads
+        # immediately. The files are provably unreferenced until the manifest
+        # publish below succeeds, so on failure here they are safe to remove.
+        new_readers = {}
+        try:
+            for meta in new_metas:
+                new_readers[meta.id] = SSTableReader(
+                    os.path.join(self.path, meta.filename())
+                )
+        except Exception:
+            for r in new_readers.values():
+                r.close()
+            for fid in new_ids:
+                try:
+                    os.remove(os.path.join(self.path, "sst_%06d.sst" % fid))
+                except OSError:
+                    pass
+            raise
+
+        # Build the post-compaction manifest as a CLONE and publish it. The
+        # live in-memory manifest is only swapped in AFTER the publish
+        # succeeds, so a failed commit leaves this instance's committed view
+        # identical to what an independent reopen would see on disk.
         input_ids = {m.id for m in inputs}
-        for level in self._manifest.levels:
+        committed = self._manifest.clone()
+        for level in committed.levels:
             level[:] = [m for m in level if m.id not in input_ids]
-        self._manifest.ensure_level(dest_level)
-        self._manifest.levels[dest_level].extend(new_metas)
+        committed.ensure_level(dest_level)
+        committed.levels[dest_level].extend(new_metas)
         # keep dest level sorted by key range (levels >=1 are non-overlapping)
         if dest_level >= 1:
-            self._manifest.levels[dest_level].sort(
+            committed.levels[dest_level].sort(
                 key=lambda m: (m.min_key if m.min_key is not None else b"")
             )
 
         # ATOMIC COMMIT POINT
-        self._manifest.save()
+        try:
+            committed.save()
+        except Exception:
+            # Publish failed: the in-memory manifest still describes the last
+            # committed generation, so in-service reads and an independent
+            # reopen observe the same committed view. The new files are LEFT
+            # on disk: depending on where the publish failed they may already
+            # be referenced by the on-disk manifest, so only GC (which deletes
+            # strictly unreferenced files) may reclaim them.
+            for r in new_readers.values():
+                r.close()
+            raise
+        self._manifest = committed
+        self._readers.update(new_readers)
 
-        # open readers for new files, close+delete obsolete inputs
-        for meta in new_metas:
-            if meta.id not in self._readers:
-                self._readers[meta.id] = SSTableReader(
-                    os.path.join(self.path, meta.filename())
-                )
+        # commit succeeded -> inputs are now unreferenced; close+delete them
         for old_id in input_ids:
             r = self._readers.pop(old_id, None)
             if r is not None:
