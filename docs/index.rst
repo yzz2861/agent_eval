@@ -24,6 +24,7 @@ Functions
 .. autofunction:: bitstruct.unpack_from_dict
 .. autofunction:: bitstruct.calcsize
 .. autofunction:: bitstruct.byteswap
+.. autofunction:: bitstruct.byteswap_groups
 .. autofunction:: bitstruct.compile
 
 Classes
@@ -42,3 +43,8 @@ Classes
    .. automethod:: bitstruct.CompiledFormatDict.unpack
    .. automethod:: bitstruct.CompiledFormatDict.pack_into
    .. automethod:: bitstruct.CompiledFormatDict.unpack_from
+
+.. autoclass:: bitstruct.ByteSwapper
+
+   .. automethod:: bitstruct.ByteSwapper.feed
+   .. automethod:: bitstruct.ByteSwapper.finalize

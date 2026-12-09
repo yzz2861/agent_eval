@@ -277,6 +277,180 @@ class BitStructTest(unittest.TestCase):
         unpacked = unpack('u1u5u2u16', byteswap('12', packed))
         self.assertEqual(unpacked, (1, 2, 3, 1024))
 
+    def test_byteswapper_stream(self):
+        """Stream 2900 bytes in segments of at most 13 bytes.
+
+        """
+
+        data = bytes((3 * i + 5) % 256 for i in range(2900))
+        fmt = '12142'
+        sizes = [1, 2, 1, 4, 2]
+
+        swapper = ByteSwapper(fmt)
+        segments = []
+        position = 0
+        segment_size = 1
+
+        while position < len(data):
+            size = min(segment_size, len(data) - position)
+            segments.append(swapper.feed(data[position:position + size]))
+            position += size
+            segment_size = segment_size % 13 + 1
+
+            # Temporary state stays far below the 128 KiB limit.
+            self.assertLess(swapper.buffered_size, max(sizes))
+            self.assertLess(swapper.buffered_size,
+                            ByteSwapper.MAX_BUFFERED_SIZE)
+
+        segments.append(swapper.finalize())
+        swapped = b''.join(segments)
+
+        # Reference: reverse each group of the cycling pattern once.
+        reference = bytearray()
+        position = 0
+        group = 0
+
+        while position < len(data):
+            size = sizes[group % len(sizes)]
+            reference += data[position:position + size][::-1]
+            position += size
+            group += 1
+
+        self.assertEqual(swapped, bytes(reference))
+        self.assertEqual(len(swapped), len(data))
+        self.assertEqual(swapper.groups_completed, group)
+        self.assertEqual(swapper.position, len(data))
+        self.assertEqual(swapper.fragment, b'')
+        self.assertIsNone(swapper.fragment_offset)
+        self.assertIsNone(swapper.fragment_group_size)
+
+    def test_byteswapper_fragment(self):
+        """Truncated last group: report, then complete and continue.
+
+        """
+
+        data = bytes(range(256)) * 12
+
+        swapper = ByteSwapper('4')
+        swapped = swapper.feed(data[:2900])
+        self.assertEqual(swapped[:4], data[3::-1])
+        self.assertEqual(swapper.groups_completed, 725)
+
+        # Three bytes of the next group arrive; nothing is delivered.
+        self.assertEqual(swapper.feed(data[2900:2903]), b'')
+        self.assertEqual(swapper.fragment, data[2900:2903])
+        self.assertEqual(swapper.fragment_offset, 2900)
+        self.assertEqual(swapper.fragment_group_size, 4)
+
+        # The default tail policy raises and keeps the state.
+        with self.assertRaises(Error):
+            swapper.finalize()
+
+        self.assertEqual(swapper.fragment, data[2900:2903])
+
+        # Feeding the missing byte completes the group in place.
+        self.assertEqual(swapper.feed(data[2903:2904]),
+                         data[2900:2904][::-1])
+        self.assertEqual(swapper.fragment, b'')
+        self.assertEqual(swapper.finalize(), b'')
+
+    def test_byteswapper_tail_policies(self):
+        """Explicit tail fragment policies.
+
+        """
+
+        fragment = b'\x01\x02\x03'
+
+        swapper = ByteSwapper('4')
+        swapper.feed(b'\xaa\xbb\xcc\xdd' + fragment)
+        self.assertEqual(swapper.finalize('swap'), fragment[::-1])
+        self.assertEqual(swapper.fragment, b'')
+
+        swapper = ByteSwapper('4')
+        swapper.feed(b'\xaa\xbb\xcc\xdd' + fragment)
+        self.assertEqual(swapper.finalize('passthrough'), fragment)
+        self.assertEqual(swapper.fragment, b'')
+
+        swapper = ByteSwapper('4')
+        swapper.feed(fragment)
+        self.assertEqual(swapper.finalize('keep'), b'')
+        self.assertEqual(swapper.fragment, fragment)
+        self.assertEqual(swapper.feed(b'\x04'), (fragment + b'\x04')[::-1])
+
+        swapper = ByteSwapper('4')
+        swapper.feed(fragment)
+
+        with self.assertRaises(Error):
+            swapper.finalize('bogus')
+
+    def test_byteswapper_offset_prefix(self):
+        """Confirmed prefix passes through in its original format.
+
+        """
+
+        swapper = ByteSwapper('2', offset=3)
+        self.assertEqual(swapper.feed(b'\x01\x02\x03\x04\x05'),
+                         b'\x01\x02\x03\x05\x04')
+        self.assertEqual(swapper.fragment_offset, None)
+
+        # The prefix may also arrive split across segments.
+        swapper = ByteSwapper('2', offset=3)
+        self.assertEqual(swapper.feed(b'\x01\x02'), b'\x01\x02')
+        self.assertEqual(swapper.feed(b'\x03\x04'), b'\x03')
+        self.assertEqual(swapper.feed(b'\x05'), b'\x05\x04')
+
+    def test_byteswapper_bad_args(self):
+        """Invalid swapper arguments raise.
+
+        """
+
+        with self.assertRaises(Error):
+            ByteSwapper('')
+
+        with self.assertRaises(Error):
+            ByteSwapper([0])
+
+        with self.assertRaises(Error):
+            ByteSwapper([ByteSwapper.MAX_BUFFERED_SIZE + 1])
+
+        with self.assertRaises(Error):
+            ByteSwapper('2', offset=-1)
+
+    def test_byteswap_groups(self):
+        """Batch swap with explicit tail fragment policy.
+
+        """
+
+        data = bytes(range(256)) * 12
+
+        # Complete groups only, matching the legacy one-pass format.
+        swapped, swapper = byteswap_groups('12142', data[:10])
+        self.assertEqual(swapped, byteswap('12142', data[:10]))
+        self.assertEqual(swapper.groups_completed, 5)
+
+        # A truncated tail raises by default instead of silently
+        # returning a same-length result.
+        with self.assertRaises(Error):
+            byteswap_groups('4', data[:2903])
+
+        # Keep the fragment, report it, then continue after补齐.
+        swapped, swapper = byteswap_groups('4', data[:2903], tail='keep')
+        self.assertEqual(len(swapped), 2900)
+        self.assertEqual(swapper.groups_completed, 725)
+        self.assertEqual(swapper.fragment_offset, 2900)
+        self.assertEqual(swapper.fragment, data[2900:2903])
+        self.assertEqual(swapper.feed(data[2903:2904]),
+                         data[2900:2904][::-1])
+
+        # Legacy look-alike behaviour is available explicitly.
+        swapped, swapper = byteswap_groups('4', data[:2903], tail='swap')
+        self.assertEqual(len(swapped), 2903)
+        self.assertEqual(swapped[2900:], data[2900:2903][::-1])
+
+        swapped, swapper = byteswap_groups('4', data[:2903],
+                                           tail='passthrough')
+        self.assertEqual(swapped[2900:], data[2900:2903])
+
     def test_endianness(self):
         """Test pack/unpack with endianness information in the format string.
 

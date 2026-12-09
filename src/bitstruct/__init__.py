@@ -676,6 +676,218 @@ def byteswap(fmt, data, offset=0):
     return data_swapped.getvalue()
 
 
+class ByteSwapper(object):
+    """Swap bytes of a stream in repeating groups, segment by segment.
+
+    `fmt` is an iterable of group sizes in bytes (just like for
+    :func:`~bitstruct.byteswap()`), cycled over the stream. The first
+    `offset` bytes are a confirmed prefix and pass through unchanged,
+    then group swapping begins.
+
+    Feed data with :meth:`feed()` in segments of any size. Each
+    complete group is delivered swapped as soon as its last byte
+    arrives (edge-to-edge), so already delivered output never changes
+    when more data is fed. A trailing incomplete group is buffered as
+    a fragment; inspect :attr:`fragment`, :attr:`fragment_offset`
+    and :attr:`fragment_group_size` to locate it, feed the missing
+    bytes to complete it, or close the stream with
+    :meth:`finalize()` and an explicit tail policy.
+
+    Temporary state never exceeds one group (at most
+    :attr:`MAX_BUFFERED_SIZE` bytes), and every byte enters the
+    conversion at most twice: once into the fragment buffer and once
+    out through the swap.
+
+    """
+
+    MAX_BUFFERED_SIZE = 128 * 1024
+
+    TAIL_POLICIES = ('error', 'swap', 'passthrough', 'keep')
+
+    def __init__(self, fmt, offset=0):
+        sizes = [int(f) for f in fmt]
+
+        if not sizes:
+            raise Error('fmt must give at least one group size')
+
+        for size in sizes:
+            if size < 1:
+                raise Error(
+                    'group sizes must be at least 1 byte (got {})'.format(
+                        size))
+
+            if size > self.MAX_BUFFERED_SIZE:
+                raise Error(
+                    'group size {} exceeds the {} byte temporary state '
+                    'limit'.format(size, self.MAX_BUFFERED_SIZE))
+
+        if offset < 0:
+            raise Error('offset must be >= 0 (got {})'.format(offset))
+
+        self._sizes = sizes
+        self._offset = offset
+        self._position = 0
+        self._group = 0
+        self._pending = bytearray()
+        self._groups_completed = 0
+
+    def feed(self, data):
+        """Feed the next segment of the stream and return the bytes
+        that become deliverable right now: any remaining confirmed
+        prefix bytes unchanged, followed by every group completed by
+        this segment, swapped. Bytes of an incomplete tail group stay
+        buffered as the fragment and are not delivered yet.
+
+        """
+
+        data = bytes(data)
+        delivered = bytearray()
+
+        if self._position < self._offset:
+            size = min(self._offset - self._position, len(data))
+            delivered += data[:size]
+            self._position += size
+            data = data[size:]
+
+        while data:
+            size = self._sizes[self._group]
+            take = min(size - len(self._pending), len(data))
+            self._pending += data[:take]
+            self._position += take
+            data = data[take:]
+
+            if len(self._pending) == size:
+                delivered += self._pending[::-1]
+                del self._pending[:]
+                self._group = (self._group + 1) % len(self._sizes)
+                self._groups_completed += 1
+
+        return bytes(delivered)
+
+    def finalize(self, tail='error'):
+        """Close the stream and resolve a buffered tail fragment
+        according to `tail`:
+
+        - ``'error'`` (default): raise :class:`~bitstruct.Error`
+          reporting the fragment position. The fragment stays
+          buffered, so the missing bytes can still be fed afterwards.
+        - ``'swap'``: deliver the fragment swapped, mirroring the
+          legacy one-pass behaviour for a truncated last group.
+        - ``'passthrough'``: deliver the fragment unchanged.
+        - ``'keep'``: deliver nothing and keep the fragment
+          buffered for later completion.
+
+        Returns the delivered bytes (empty for ``'keep'`` and when
+        there is no fragment).
+
+        """
+
+        if tail not in self.TAIL_POLICIES:
+            raise Error(
+                'tail must be one of {} (got {!r})'.format(
+                    ', '.join(repr(policy) for policy in self.TAIL_POLICIES),
+                    tail))
+
+        if not self._pending:
+            return b''
+
+        if tail == 'error':
+            raise Error(
+                'incomplete swap group at offset {}: {} of {} bytes'.format(
+                    self.fragment_offset,
+                    len(self._pending),
+                    self._sizes[self._group]))
+
+        if tail == 'keep':
+            return b''
+
+        fragment = bytes(self._pending)
+        del self._pending[:]
+        self._group = (self._group + 1) % len(self._sizes)
+
+        if tail == 'swap':
+            return fragment[::-1]
+        else:
+            return fragment
+
+    @property
+    def groups_completed(self):
+        """Number of complete groups swapped so far."""
+
+        return self._groups_completed
+
+    @property
+    def position(self):
+        """Absolute offset of the next input byte in the stream."""
+
+        return self._position
+
+    @property
+    def fragment(self):
+        """The buffered tail fragment, or ``b''`` if none."""
+
+        return bytes(self._pending)
+
+    @property
+    def fragment_offset(self):
+        """Absolute stream offset where the fragment starts, or
+        ``None`` if there is no fragment.
+
+        """
+
+        if self._pending:
+            return self._position - len(self._pending)
+        else:
+            return None
+
+    @property
+    def fragment_group_size(self):
+        """Full size of the group the fragment belongs to, or
+        ``None`` if there is no fragment.
+
+        """
+
+        if self._pending:
+            return self._sizes[self._group]
+        else:
+            return None
+
+    @property
+    def buffered_size(self):
+        """Number of bytes currently held as temporary state."""
+
+        return len(self._pending)
+
+
+def byteswap_groups(fmt, data, offset=0, tail='error'):
+    """Swap bytes in `data` in groups of sizes `fmt`, cycling the
+    pattern over all of `data`, and return a ``(swapped, swapper)`
+    tuple. The first `offset` bytes are a confirmed prefix and pass
+    through unchanged.
+
+    Unlike :func:`~bitstruct.byteswap()`, a truncated last group is
+    never swapped silently: `tail` selects the fragment policy (see
+    :meth:`ByteSwapper.finalize()`). The returned
+    :class:`ByteSwapper` reports the number of complete groups and
+    the fragment position, and can be fed the missing bytes to
+    continue the same stream.
+
+    >>> swapped, swapper = byteswap_groups('2', b'\\x01\\x02\\x03', tail='keep')
+    >>> swapped
+    b'\\x02\\x01'
+    >>> swapper.fragment_offset
+    2
+    >>> swapper.feed(b'\\x04')
+    b'\\x04\\x03'
+
+    """
+
+    swapper = ByteSwapper(fmt, offset=offset)
+    swapped = swapper.feed(data) + swapper.finalize(tail=tail)
+
+    return swapped, swapper
+
+
 def compile(fmt,
             names=None,
             text_encoding='utf-8',
