@@ -109,8 +109,32 @@ class SubIO(BufferedIOBase):
 
     def writable(self):
         self._checkClosed()
-        # NOTE: `SubIO` only supports reading for now
-        return False
+        return True
+
+    def write(self, b, /):
+        self._checkClosed()
+
+        n = len(b)
+        if n == 0:
+            return 0
+
+        left = self.size - self._pos
+        if n > left:
+            msg = (
+                f"requested to write {n} bytes, but only "
+                f"{left} bytes left in the stream"
+            )
+            raise EndOfStreamError(msg, n, left)
+
+        old_pos = self.parent_io.tell()
+        self.parent_io.seek(self.parent_start + self._pos)
+        try:
+            written = self.parent_io.write(b)
+        finally:
+            self.parent_io.seek(old_pos)
+
+        self._pos += written
+        return written
 
     def seek(self, offset, whence=SEEK_SET, /):
         if not isinstance(offset, int):
@@ -1022,13 +1046,94 @@ class KaitaiStream:
 
     def write_back_child_streams(self, parent=None):
         _pos = self.pos()
-        for child in self.child_streams:
-            child.write_back_child_streams(self)
+        num_children = len(self.child_streams)
+        try:
+            # First, recursively render all child streams in memory, without
+            # modifying this stream's underlying IO. If any child stream
+            # cannot be rendered (e.g. a value does not fit into its
+            # fixed-size field, or a child stream crosses this stream's
+            # boundary), an exception is raised before anything is written,
+            # so this stream's contents and position are left untouched and
+            # the caller can fix the problem and retry the whole operation.
+            rendered = []
+            for child in self.child_streams:
+                pos = child.write_back_handler.pos
+                data = child._render_write_back()  # noqa: SLF001
+                self._ensure_bytes_left_to_write(len(data), pos)
+                rendered.append((pos, data))
+        except Exception:
+            # Roll back any child streams that were registered by the failed
+            # attempt, so that a retry starts from the same state.
+            del self.child_streams[num_children:]
+            raise
 
+        # All child streams have been rendered successfully, so now write
+        # everything to the underlying IO in a single pass, in the order in
+        # which the child streams were registered.
+        for pos, data in rendered:
+            self.seek(pos)
+            self.write_bytes(data)
+
+        for child in self.child_streams:
+            child._clear_child_streams()  # noqa: SLF001
         self.child_streams.clear()
         self.seek(_pos)
         if parent is not None:
             self._write_back(parent)
+
+    def _render_write_back(self):
+        """Render this stream's pending write-back into an in-memory buffer.
+
+        Returns a buffer (supporting the buffer protocol) with the new
+        contents of this stream's region, i.e. the current contents with
+        all registered child streams and this stream's own write-back
+        handler applied. The underlying IO is only read, never written, so
+        a failure leaves the whole stream hierarchy unchanged.
+        """
+        pos = self.pos()
+        try:
+            size = self.size()
+            buf = BytesIO()
+            # Seed the buffer with the current contents of this stream's
+            # region, so that parts not rewritten below keep their original
+            # contents. Read in chunks to bound the memory needed for the
+            # copy regardless of the region size.
+            self.seek(0)
+            remaining = size
+            while remaining > 0:
+                chunk = self.read_bytes(min(remaining, 8192))
+                if not chunk:
+                    break
+                buf.write(chunk)
+                remaining -= len(chunk)
+
+            tmp = KaitaiStream(buf)
+            # Flush this stream's pending child streams into the buffer
+            # first, in the same order as write_back_child_streams() would.
+            for child in self.child_streams:
+                data = child._render_write_back()  # noqa: SLF001
+                tmp.seek(child.write_back_handler.pos)
+                tmp.write_bytes(data)
+
+            tmp.seek(0)
+            self.write_back_handler.handler(tmp)
+
+            # The handler may have registered new child streams on the
+            # temporary stream; flush them as well.
+            while tmp.child_streams:
+                child = tmp.child_streams.pop(0)
+                data = child._render_write_back()  # noqa: SLF001
+                tmp.seek(child.write_back_handler.pos)
+                tmp.write_bytes(data)
+
+            return buf.getbuffer()
+        finally:
+            self.seek(pos)
+
+    def _clear_child_streams(self):
+        for child in self.child_streams:
+            child._clear_child_streams()  # noqa: SLF001
+        self.child_streams.clear()
 
     def _write_back(self, parent):
         self.write_back_handler.write_back(parent)
