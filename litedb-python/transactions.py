@@ -89,9 +89,14 @@ class TransactionMode(Enum):
     PESSIMISTIC — shared/exclusive locks acquired before each read/write;
                   conflicts surface immediately (LockTimeoutError). Best for
                   high-contention workloads where retrying is expensive.
+
+    SERIALIZABLE — optimistic snapshot reads plus read-set validation at
+                   commit. Catches write skew and phantoms, at the cost of
+                   aborting transactions whose read set changed.
     """
     OPTIMISTIC  = "optimistic"
     PESSIMISTIC = "pessimistic"
+    SERIALIZABLE = "serializable"
 
 
 class LockType(Enum):
@@ -243,20 +248,40 @@ class MVCCStore:
     # ------------------------------------------------------------------ #
 
     def begin_transaction(self,
-                          mode: TransactionMode = TransactionMode.OPTIMISTIC
+                          mode: TransactionMode = TransactionMode.OPTIMISTIC,
+                          serializable: Optional[bool] = None,
+                          isolation: Optional[str] = None
                           ) -> "Transaction":
         """
         Start a new transaction.
 
-        mode=OPTIMISTIC  — no locks; conflict detected at commit (default)
+        mode=OPTIMISTIC  — no locks; write-write conflict detected at commit (default)
         mode=PESSIMISTIC — shared/exclusive locks acquired on every access
+        mode=SERIALIZABLE — snapshot reads + read-set validation (write skew/phantom safe)
         """
+        if serializable is None and isolation is not None:
+            serializable = str(isolation).strip().lower() in (
+                "serializable", "ssi", "serializable_snapshot_isolation")
+        if serializable is None:
+            serializable = str(getattr(mode, "value", mode)).lower() == "serializable"
+        if serializable:
+            mode = TransactionMode.SERIALIZABLE
+        elif not isinstance(mode, TransactionMode):
+            mode = TransactionMode(str(mode).lower())
         with self._lock:
             txid = self._next_txid
             self._next_txid += 1
             snapshot_txid = max(self._committed_txids) if self._committed_txids else 0
             self._active_txids.add(txid)
             return Transaction(txid, snapshot_txid, self, mode)
+
+    def begin_snapshot(self) -> "Transaction":
+        """Explicit snapshot-isolation transaction (default optimistic mode)."""
+        return self.begin_transaction(mode=TransactionMode.OPTIMISTIC)
+
+    def begin_serializable(self) -> "Transaction":
+        """Serializable transaction: snapshot reads plus read-set validation."""
+        return self.begin_transaction(mode=TransactionMode.SERIALIZABLE)
 
     def _commit(self, tx: "Transaction") -> bool:
         """
@@ -283,6 +308,15 @@ class MVCCStore:
                             self._abort(tx)
                             return False
 
+            # Serializable validation: did anything in our read set change after the
+            # snapshot? This is what catches write skew (different keys written) and
+            # phantoms (keys inserted into a scanned range, or a missing key created).
+            if tx._mode == TransactionMode.SERIALIZABLE:
+                conflict = self._find_read_conflict(tx)
+                if conflict is not None:
+                    self._abort(tx)
+                    return False
+
             # No conflicts — commit all written versions
             for key in tx._write_set:
                 if key in self._versions:
@@ -293,6 +327,28 @@ class MVCCStore:
             self._committed_txids.add(tx.txid)
             self._active_txids.discard(tx.txid)
             return True
+
+    def _find_read_conflict(self, tx: "Transaction") -> Optional[str]:
+        """Return a key from the transaction's read set changed after its snapshot."""
+        checked = set()
+
+        def changed(key: str) -> bool:
+            if key in checked:
+                return False
+            checked.add(key)
+            for v in self._versions.get(key, ()):
+                if (v.txid != tx.txid and v.committed and v.txid > tx.snapshot_txid):
+                    return True
+            return False
+
+        for key in tx._read_set:
+            if changed(key):
+                return key
+        for lo_key, hi_key in tx._read_ranges:
+            for key in self._versions:
+                if lo_key <= key <= hi_key and changed(key):
+                    return key
+        return None
 
     def _abort(self, tx: "Transaction"):
         """
@@ -338,6 +394,26 @@ class MVCCStore:
             if best is None:
                 return None
             return None if best.value == TOMBSTONE else best.value
+
+    def _scan(self, lo_key: str, hi_key: str, snapshot_txid: int,
+              own_txid: int) -> list[tuple[str, str]]:
+        """Snapshot range scan: newest visible committed version per key in [lo_key, hi_key]."""
+        out: list[tuple[str, str]] = []
+        with self._lock:
+            for key in sorted(self._versions):
+                if key < lo_key or key > hi_key:
+                    continue
+                best: Optional[Version] = None
+                for v in self._versions[key]:
+                    visible = (
+                        (v.committed and v.txid <= snapshot_txid) or
+                        (v.txid == own_txid)
+                    )
+                    if visible and (best is None or v.txid > best.txid):
+                        best = v
+                if best is not None and best.value != TOMBSTONE:
+                    out.append((key, best.value))
+        return out
 
     def _write(self, key: str, value: str, txid: int):
         """
@@ -442,6 +518,9 @@ class Transaction:
         self._store = store
         self._mode = mode
         self._write_set: set[str] = set()
+        self._read_set: set[str] = set()
+        self._read_ranges: list[tuple[str, str]] = []
+        self._read_ranges_seen: set[tuple[str, str]] = set()
         self._committed = False
         self._aborted = False
         self.stats = TxStats()
@@ -459,9 +538,30 @@ class Transaction:
         """
         self._check_active()
         self.stats.reads += 1
+        self._read_set.add(key)
         if self._mode == TransactionMode.PESSIMISTIC:
             self._store._lock_manager.acquire(key, LockType.SHARED, self.txid)
         return self._store._read(key, self.snapshot_txid, self.txid)
+
+    @property
+    def serializable(self) -> bool:
+        return self._mode == TransactionMode.SERIALIZABLE
+
+    @property
+    def read_set(self) -> set[str]:
+        return self._read_set
+
+    def scan(self, lo_key: str, hi_key: str) -> list[tuple[str, str]]:
+        """Snapshot range scan at this transaction's snapshot timestamp."""
+        self._check_active()
+        self.stats.reads += 1
+        if hi_key >= lo_key:
+            pair = (lo_key, hi_key)
+            if pair not in self._read_ranges_seen:
+                self._read_ranges_seen.add(pair)
+                self._read_ranges.append(pair)
+        out = self._store._scan(lo_key, hi_key, self.snapshot_txid, self.txid)
+        return sorted(out)
 
     def get_for_update(self, key: str) -> Optional[str]:
         """
@@ -475,6 +575,7 @@ class Transaction:
         """
         self._check_active()
         self.stats.reads += 1
+        self._read_set.add(key)
         # Always acquire X lock — this is the whole point of FOR UPDATE
         self._store._lock_manager.acquire(key, LockType.EXCLUSIVE, self.txid)
         return self._store._read(key, self.snapshot_txid, self.txid)
@@ -519,9 +620,8 @@ class Transaction:
         self._committed = result
         if not result:
             self._aborted = True
-        # Release all pessimistic locks regardless of outcome
-        if self._mode == TransactionMode.PESSIMISTIC:
-            self._store._lock_manager.release_all(self.txid)
+        # Release all locks regardless of mode/outcome (get_for_update works in any mode)
+        self._store._lock_manager.release_all(self.txid)
         return result
 
     def abort(self) -> None:
@@ -529,8 +629,7 @@ class Transaction:
         if not self._committed and not self._aborted:
             self._store._abort(self)
             self._aborted = True
-            if self._mode == TransactionMode.PESSIMISTIC:
-                self._store._lock_manager.release_all(self.txid)
+            self._store._lock_manager.release_all(self.txid)
 
     def _check_active(self):
         if self._committed:

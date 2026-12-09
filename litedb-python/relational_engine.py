@@ -47,10 +47,13 @@ class RelationalEngine:
 
     def execute(self, sql: str) -> str:
         kw = re.sub(r";\s*$", "", sql.strip()).upper()
-        if kw == "BEGIN":
+        if kw == "BEGIN" or kw.startswith("BEGIN ") or kw.startswith("START TRANSACTION"):
             if self._current is not None:
                 return "ERROR: already in a transaction"
-            self._current = self._mvcc.begin()
+            serializable = "SERIALIZABLE" in kw
+            self._current = self._mvcc.begin(serializable=serializable)
+            if serializable:
+                return f"OK: BEGIN SERIALIZABLE (snapshot ts={self._current.read_ts})"
             return f"OK: BEGIN (snapshot ts={self._current.read_ts})"
         if kw == "COMMIT":
             if self._current is None:

@@ -21,7 +21,7 @@ production-grade database.
 | Layer | What | Real-world analogue |
 |-------|------|---------------------|
 | Storage | WAL, MemTable, SSTable, LSM-Tree, B+ Tree | LevelDB, RocksDB, PostgreSQL |
-| Transactions | MVCC, snapshot isolation, VACUUM | PostgreSQL, MySQL InnoDB |
+| Transactions | MVCC, snapshot + opt-in serializable isolation, VACUUM | PostgreSQL, MySQL InnoDB |
 | Query | SQL parser, query planner, executor | SQLite, DuckDB |
 | Distribution | Consistent hashing, async replication, Raft, gossip discovery | Cassandra, etcd, CockroachDB |
 | Operations | PBKDF2 auth, RBAC, connection pool, rate limiter | PgBouncer, ProxySQL |

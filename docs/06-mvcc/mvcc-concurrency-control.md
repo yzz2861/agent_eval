@@ -201,6 +201,25 @@ COMMIT;
 
 Or use `SERIALIZABLE` isolation level (PostgreSQL SSI detects this).
 
+In this codebase snapshot isolation is still the default; serializable validation is explicit:
+
+```python
+# mvcc.py: snapshot by default, read-set validation when requested
+t1 = mvcc.begin(serializable=True)
+t2 = mvcc.begin(serializable=True)
+
+t1.get("alice")          # point reads are tracked, including missing keys
+t1.get("bob")
+t2.scan("doctors/", "doctors0")   # range reads track phantom inserts
+
+t1.put("alice", "off-call")
+t2.put("bob", "off-call")
+# first commits; the second sees a change in its read set and aborts
+```
+
+The relational layer exposes the same mode with `BEGIN SERIALIZABLE`. Ordinary `BEGIN` keeps
+the historical snapshot behaviour unchanged.
+
 ---
 
 ## MVCC in MySQL InnoDB: Undo Log

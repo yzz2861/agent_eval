@@ -9,6 +9,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- `mvcc.py` — opt-in serializable transactions (`begin(serializable=True)`): read-set validation
+  covers point reads of missing keys and phantom inserts/deletes inside scanned ranges.
+- `transactions.py` — `TransactionMode.SERIALIZABLE` with the same read-set/range validation.
+
 ---
 
 ## [1.0.0] — 2026-05-02

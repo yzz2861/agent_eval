@@ -280,7 +280,7 @@ leave shards leaderless.
 |---|---|---|
 | LSM **and** B+Tree, pluggable | write- vs read-optimized; swap per workload | LSM read amplification (no bloom filter / block cache yet) |
 | MVCC version-key = `userKey‖(MAX−ts)` | newest version sorts first → snapshot read is one seek; order-preserving | fixed-width suffix needed because keys can contain the separator |
-| Snapshot isolation + OCC | lock-free reads; first-committer-wins | aborts under high write contention; not serializable |
+| Snapshot isolation + OCC | lock-free reads; first-committer-wins; opt-in read-set validation gives serializable | aborts under high write contention (serializable also aborts on read/range conflicts) |
 | SQL = KV keys (catalog/rows/indexes) | one storage substrate for everything (the TiKV model) | joins / aggregates are out of scope |
 | Order-preserving typed encoding | numeric range scans work as byte ranges | per-type encoders to maintain |
 | Multi-raft (group per shard) | N leaders → parallel writes, balanced load | more moving parts than single-raft |

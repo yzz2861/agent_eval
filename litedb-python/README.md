@@ -28,7 +28,7 @@ No external dependencies — pure Python stdlib only.
 │      ▼                                                           │
 │  ┌─────────────────────────────────────────────────────────┐    │
 │  │  Transaction Manager — MVCC (transactions)              │    │
-│  │  Snapshot isolation · Write-write conflict · VACUUM     │    │
+│  │  Snapshot isolation · Opt-in serializable · VACUUM      │    │
 │  └─────────────────────────────────────────────────────────┘    │
 │      │                                                           │
 │      ▼                                                           │
@@ -174,7 +174,7 @@ On top of the storage engine sits a small relational database that mirrors the J
 - **DML** — `INSERT` / `SELECT` / `DELETE` with projection, `WHERE` (incl. `AND`/`OR`/`NOT`), `ORDER BY`, `LIMIT`
 - **Multiple secondary indexes** + a **query planner** that uses an index range-scan when the `WHERE` column is indexed, else a full scan (`-- plan:` line shows which)
 - **Typed, order-preserving encoding** (`type_codec.py`) so numeric ranges sort correctly (`10 > 9`, negatives)
-- **MVCC transactions** (`mvcc.py`) — every statement runs in a transaction: snapshot reads, atomic commit with write-write conflict detection; auto-commit or explicit `BEGIN` / `COMMIT` / `ROLLBACK`; catalog, rows, and index entries are all MVCC-versioned
+- **MVCC transactions** (`mvcc.py`) — every statement runs in a transaction: snapshot reads, atomic commit with write-write conflict detection; opt-in **serializable** validation catches write skew and read/range phantoms; auto-commit or explicit `BEGIN` / `COMMIT` / `ROLLBACK`; catalog, rows, and index entries are all MVCC-versioned
 
 ```bash
 python relational_engine.py   # SQL through MVCC + cross-session snapshot isolation
@@ -187,7 +187,7 @@ python atomicity_demo.py       # all-or-nothing write batches
 | `relational_engine.py` | SQL layer (DDL/DML, planner) over MVCC |
 | `catalog.py`, `table_schema.py`, `column.py`, `index_def.py`, `row_codec.py` | schema/catalog + row encoding |
 | `type_codec.py` | order-preserving typed-value encoding |
-| `mvcc.py` | MVCC engine + transactions (snapshot isolation, OCC, GC) |
+| `mvcc.py` | MVCC engine + transactions (snapshot isolation, opt-in serializable, OCC, GC) |
 
 ---
 
@@ -299,8 +299,9 @@ for exactly what is built vs. what remains.
 ### Transactions
 8. **MVCC** — each write creates a new version; readers see a consistent snapshot
 9. **Snapshot Isolation** — transactions read from a point-in-time snapshot
-10. **Write-Write Conflict** — first writer wins; second writer is aborted
-11. **VACUUM** — garbage-collect old versions no active transaction can see
+10. **Serializable Isolation** — opt-in read-set validation prevents write skew and phantoms
+11. **Write-Write Conflict** — first writer wins; second writer is aborted
+12. **VACUUM** — garbage-collect old versions no active transaction can see
 
 ### Query Processing
 12. **SQL Parser** — tokenizer → AST → executor pipeline
@@ -331,6 +332,7 @@ for exactly what is built vs. what remains.
 - Each write creates a new **version** tagged with `txid`
 - Readers see a **snapshot** — never blocked by writers
 - Write-write conflicts detected at commit (first writer wins)
+- `TransactionMode.SERIALIZABLE` validates reads at commit (write skew / phantoms)
 - VACUUM removes old versions no active transaction can see
 - This is exactly how **PostgreSQL MVCC** works
 
