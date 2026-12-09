@@ -1,17 +1,21 @@
 import logging
+from functools import wraps
 from queue import Queue
 from threading import Event
 from threading import Lock
 from threading import Thread
+from threading import local as ThreadLocal
 
 try:
     import gevent
     from gevent import Greenlet as GThread
     from gevent.event import Event as GEvent
     from gevent.queue import Queue as GQueue
+    from gevent.local import local as GLocal
 except ImportError:
-    GThread = GQueue = GEvent = None
+    GThread = GQueue = GEvent = GLocal = None
 
+from peewee import OperationalError
 from peewee import SqliteDatabase
 
 
@@ -111,24 +115,29 @@ class AsyncCursor(object):
 
 SHUTDOWN = StopIteration
 QUERY = object()
+TRANSACTION = object()
 PAUSE = object()
 UNPAUSE = object()
 
 
 class Writer(object):
-    __slots__ = ('database', 'queue')
+    __slots__ = ('database', 'queue', 'paused')
 
     def __init__(self, database, queue):
         self.database = database
         self.queue = queue
+        self.paused = False
 
     def run(self):
-        conn = self.database.connection()
+        conn = None
         try:
             while True:
                 try:
                     if conn is None:  # Paused.
-                        if self.wait_unpause():
+                        if self.paused:
+                            if self.wait_unpause():
+                                conn = self.database.connection()
+                        else:
                             conn = self.database.connection()
                     else:
                         conn = self.loop(conn)
@@ -151,6 +160,8 @@ class Writer(object):
         elif op is PAUSE:
             logger.error('writer received pause, but is already paused.')
             obj.set()
+        elif op == TRANSACTION:
+            obj.set_exception(WriterPaused())
         else:
             obj.set_result(None, WriterPaused())
             logger.warning('writer paused, not handling %s', obj)
@@ -159,14 +170,17 @@ class Writer(object):
         op, obj = self.queue.get()
         if op is QUERY:
             self.execute(obj)
+        elif op is TRANSACTION:
+            obj.run(self.database)
         elif op is PAUSE:
             logger.info('writer paused - closing database connection.')
+            self.paused = True
             self.database._close(conn)
             self.database._state.reset()
             obj.set()
             return
         elif op is UNPAUSE:
-            logger.error('writer received unpause, but is already running.')
+            logger.info('writer unpaused - reconnecting to database.')
             obj.set()
         elif op is SHUTDOWN:
             raise ShutdownException()
@@ -177,13 +191,45 @@ class Writer(object):
     def execute(self, obj):
         logger.debug('received query %s', obj.sql)
         try:
-            cursor = self.database._execute(obj.sql, obj.params)
+            cursor = self.database._execute_on_writer(obj.sql, obj.params)
         except Exception as execute_err:
             cursor = None
             exc = execute_err  # python3 is so fucking lame.
         else:
             exc = None
         return obj.set_result(cursor, exc)
+
+
+class TransactionWork(object):
+    __slots__ = ('_event', 'callback', 'args', 'kwargs', 'result', 'exc')
+
+    def __init__(self, event, callback, args, kwargs):
+        self._event = event
+        self.callback = callback
+        self.args = args
+        self.kwargs = kwargs
+        self.result = None
+        self.exc = None
+
+    def run(self, database):
+        try:
+            self.result = database._run_transaction_work(
+                self.callback, self.args, self.kwargs)
+        except Exception as exc:
+            self.exc = exc
+        finally:
+            self._event.set()
+
+    def set_exception(self, exc):
+        self.exc = exc
+        self._event.set()
+
+    def wait(self, timeout=None):
+        if not self._event.wait(timeout=timeout) and timeout is not None:
+            raise ResultTimeout('transaction not ready, timed out.')
+        if self.exc is not None:
+            raise self.exc
+        return self.result
 
 
 class SqliteQueueDatabase(SqliteDatabase):
@@ -212,6 +258,8 @@ class SqliteQueueDatabase(SqliteDatabase):
 
         # Call the parent class constructor with our modified pragmas.
         Parent.__init__(database, pragmas=pragmas, *args, **kwargs)
+
+        self._transaction_state = self.get_thread_impl(use_gevent).local()
 
         self._autostart = autostart
         self._results_timeout = results_timeout
@@ -247,16 +295,61 @@ class SqliteQueueDatabase(SqliteDatabase):
         return self._write_queue.qsize()
 
     def execute_sql(self, sql, params=None, timeout=None):
-        if sql.lower().startswith('select'):
+        if sql.lower().startswith('select') or self._in_transaction():
             return self._execute(sql, params)
 
-        cursor = AsyncCursor(
-            event=self._thread_helper.event(),
-            sql=sql,
-            params=params,
-            timeout=self._results_timeout if timeout is None else timeout)
-        self._write_queue.put((QUERY, cursor))
+        with self._qlock:
+            cursor = AsyncCursor(
+                event=self._thread_helper.event(),
+                sql=sql,
+                params=params,
+                timeout=(self._results_timeout if timeout is None
+                         else timeout))
+            self._write_queue.put((QUERY, cursor))
         return cursor
+
+    def _execute_on_writer(self, sql, params=None):
+        return self._execute(sql, params)
+
+    def _in_transaction(self):
+        return getattr(self._transaction_state, 'active', False)
+
+    def _run_transaction_work(self, callback, args, kwargs):
+        Parent = super(SqliteQueueDatabase, self)
+        self._transaction_state.active = True
+        try:
+            return Parent.run_transaction(callback, *args, **kwargs)
+        finally:
+            self._transaction_state.active = False
+
+    def run_transaction(self, callback, max_attempts=2, retry_on=None,
+                        *args, **kwargs):
+        if retry_on is None:
+            retry_on = OperationalError
+        elif not callable(retry_on):
+            raise ValueError(
+                'retry_on must be an exception type or callable.')
+        with self._qlock:
+            if self._is_stopped:
+                raise ShutdownException()
+            work = TransactionWork(
+                self._thread_helper.event(),
+                callback,
+                args,
+                dict(kwargs, max_attempts=max_attempts,
+                     retry_on=retry_on))
+            self._write_queue.put((TRANSACTION, work))
+        return work.wait(self._results_timeout)
+
+    def retry_transaction(self, max_attempts=2, retry_on=None,
+                          *args, **kwargs):
+        def decorator(callback):
+            @wraps(callback)
+            def inner():
+                return self.run_transaction(callback, max_attempts,
+                                            retry_on, *args, **kwargs)
+            return inner
+        return decorator
 
     def start(self):
         with self._qlock:
@@ -280,16 +373,19 @@ class SqliteQueueDatabase(SqliteDatabase):
             self._write_queue.put((SHUTDOWN, None))
             writer = self._writer
             self._is_stopped = True
+            queue = self._write_queue
 
         writer.join()
 
         # Empty queue of any remaining tasks.
-        while not self._write_queue.empty():
-            op, obj = self._write_queue.get()
+        while not queue.empty():
+            op, obj = queue.get_nowait()
             if op is PAUSE or op is UNPAUSE:
                 obj.set()
             elif op is QUERY:
                 obj.set_result(None, ShutdownException())
+            elif op is TRANSACTION:
+                obj.set_exception(ShutdownException())
 
         return True
 
@@ -339,6 +435,10 @@ class ThreadHelper(object):
         thread.daemon = True
         return thread
 
+    @staticmethod
+    def local():
+        return ThreadLocal()
+
 
 class GreenletHelper(ThreadHelper):
     __slots__ = ()
@@ -354,3 +454,7 @@ class GreenletHelper(ThreadHelper):
             gevent.sleep()
             return fn(*a, **k)
         return GThread(wrap, *args, **kwargs)
+
+    @staticmethod
+    def local():
+        return GLocal()

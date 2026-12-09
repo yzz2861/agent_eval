@@ -975,6 +975,16 @@ class SqliteDatabase(Database):
     def timeout(self): ...
     @timeout.setter
     def timeout(self, seconds) -> None: ...
+    def run_transaction(
+        self,
+        callback: Callable[[SqliteDatabase], _R],
+        max_attempts: int = 2,
+        retry_on: Any = None,
+        retry_delay: float = 0,
+        on_retry: Callable[[Exception, int], None] | None = None,
+        *args,
+        **kwargs,
+    ) -> _R: ...
 
     def register_aggregate(self, klass, name=None, num_params: int = -1) -> None: ...
     def aggregate(self, name=None, num_params: int = -1): ...

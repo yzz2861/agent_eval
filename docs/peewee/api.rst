@@ -408,6 +408,13 @@ Database
       immediately when no transaction is active. See :ref:`transactions` for
       details.
 
+   .. method:: run_transaction(callback, max_attempts=2, retry_on=None,
+                               retry_delay=0, on_retry=None)
+
+       SQLite-only helper for running replayable transactional work. Lock and
+       busy errors are retried in a fresh transaction/snapshot up to
+       ``max_attempts`` times. Other exceptions propagate unchanged.
+
    .. method:: manual_commit()
 
       Create a context-manager or decorator which disables Peewee's transaction

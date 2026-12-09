@@ -13,6 +13,7 @@ from .base import get_in_memory_db
 from .base import requires_models
 from .base import skip_unless
 from .base import skip_unless_db
+from .base_models import Register
 from .sqlite_helpers import compile_option
 from .sqlite_helpers import json_text_installed
 from .sqlite_helpers import jsonb_installed
@@ -721,6 +722,59 @@ class TestSqliteExtensions(BaseTestCase):
             'CREATE TABLE IF NOT EXISTS "auto_increment" '
             '("id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, '
             '"data" TEXT NOT NULL)'), [])
+
+
+class TestSqliteRunTransaction(ModelTestCase):
+    database = get_in_memory_db()
+    requires = [Register]
+
+    def test_run_transaction_retries_with_fresh_snapshot(self):
+        Register.create(value=0)
+        attempts = []
+        callbacks = []
+
+        class RetryWrite(Exception):
+            pass
+
+        def transaction(db):
+            attempts.append(Register.select().count())
+            if len(attempts) == 1:
+                raise RetryWrite()
+            Register.create(value=2)
+            db.after_commit(lambda: callbacks.append(True))
+
+        def on_retry(exc, attempt):
+            self.assertIsInstance(exc, RetryWrite)
+            self.assertEqual(attempt, 0)
+            Register.create(value=1)
+
+        self.database.run_transaction(
+            transaction,
+            retry_on=RetryWrite,
+            on_retry=on_retry)
+
+        self.assertEqual(attempts, [1, 2])
+        self.assertEqual(callbacks, [True])
+        self.assertEqual(
+            [row.value for row in Register.select().order_by(Register.id)],
+            [0, 1, 2])
+
+    def test_run_transaction_does_not_retry_unexpected_error(self):
+        attempts = []
+        callbacks = []
+
+        def transaction(db):
+            attempts.append(True)
+            Register.create(value=1)
+            db.after_commit(lambda: callbacks.append(True))
+            raise ValueError('expected failure')
+
+        with self.assertRaises(ValueError):
+            self.database.run_transaction(transaction)
+
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(callbacks, [])
+        self.assertEqual(Register.select().count(), 0)
 
 
 class BaseFTSTestCase(object):

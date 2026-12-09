@@ -839,7 +839,7 @@ without conflict or timeout errors.
 
 ``SqliteQueueDatabase`` can be used as a drop-in replacement for the regular
 :class:`SqliteDatabase` if you want simple **read and write** access to a
-SQLite database from multiple threads, and do not need transactions.
+SQLite database from multiple threads.
 
 .. code-block:: python
 
@@ -872,11 +872,23 @@ Stop the writer thread on application shutdown (waits for pending writes):
 Read queries work as normal. Open and close the connection per-request as you
 would with any other database. Only writes are funneled through the queue.
 
-Transactions are not supported. Because writes from different threads
-are interleaved, there is no way to guarantee that the statements in a
-transaction from one thread execute atomically without statements from
-another thread appearing between them. The ``atomic()`` and
-``transaction()`` methods raise a ``ValueError`` if called.
+Transactional work is submitted explicitly with
+:meth:`SqliteQueueDatabase.run_transaction`. The complete callback runs on the
+dedicated writer thread, so statements from other queue clients cannot appear
+between its statements. The callback must be safe to replay: when the first
+attempt encounters a retryable error, it is rolled back and invoked again in a
+new transaction with a fresh snapshot. By default only SQLite lock and busy
+errors are retried, and at most two attempts are made. Other exceptions are
+raised unchanged.
+
+Callbacks registered with :meth:`~Database.after_commit` run once after the
+successful final attempt. Attempts that roll back discard their callbacks and
+database changes. A decorator form is available as
+:meth:`SqliteQueueDatabase.retry_transaction`.
+
+The context-manager based ``atomic()`` and ``transaction()`` methods remain
+unsupported, because ordinary writes from other threads are still queued and
+cannot be associated with a context manager active on another thread.
 
 To write directly, bypassing the queue (for example, a bulk import through
 a separate connection), use :meth:`~SqliteQueueDatabase.pause` and
@@ -915,7 +927,19 @@ disconnected, and writes submitted through the queue raise ``WriterPaused``.
 
    .. method:: unpause()
 
-      Resume the writer thread and reconnect the queue.
+       Resume the writer thread and reconnect the queue.
+
+    .. method:: run_transaction(callback, max_attempts=2, retry_on=None)
+
+        Submit ``callback`` to the writer thread and run it inside a SQLite
+        transaction. ``callback`` receives the database instance, must be safe
+        to call more than once, and should not manage transaction boundaries
+        itself. Retryable exceptions cause a fresh transaction and snapshot to
+        be used. Return the callback's result after the final commit.
+
+    .. method:: retry_transaction(max_attempts=2, retry_on=None)
+
+        Decorator form of :meth:`run_transaction`.
 
 
 .. _sqlite-fields:
@@ -2828,4 +2852,3 @@ STRING
    SequenceMatcher's algorithm.
 
    .. note:: Only available if you compiled the ``_sqlite_udf`` extension.
-

@@ -4418,6 +4418,43 @@ class SqliteDatabase(Database):
         with __exception_wrapper__:
             self.cursor().execute(statement)
 
+    def _retry_transaction(self, exc):
+        message = str(exc).lower()
+        return ('locked' in message or 'busy' in message or
+                'deadlock' in message)
+
+    def run_transaction(self, callback, max_attempts=2, retry_on=None,
+                        retry_delay=0, on_retry=None, *args, **kwargs):
+        if max_attempts < 1:
+            raise ValueError('max_attempts must be at least 1.')
+
+        if retry_on is None:
+            def retry_on(exc):
+                return (isinstance(exc, OperationalError)
+                        and self._retry_transaction(exc))
+        elif isclass(retry_on):
+            exception_type = retry_on
+            retry_on = lambda exc: isinstance(exc, exception_type)
+        elif retry_on is not None and not callable(retry_on):
+            raise ValueError('retry_on must be an exception type or callable.')
+
+        for attempt in range(max_attempts):
+            transaction = _transaction(self, *args, **kwargs)
+            try:
+                transaction.__enter__()
+                result = callback(self)
+                transaction.__exit__(None, None, None)
+                return result
+            except Exception as exc:
+                if self.in_transaction():
+                    transaction.__exit__(type(exc), exc, exc.__traceback__)
+                if attempt == max_attempts - 1 or not retry_on(exc):
+                    raise
+                if on_retry is not None:
+                    on_retry(exc, attempt)
+                if retry_delay:
+                    time.sleep(retry_delay)
+
     def get_tables(self, schema=None):
         schema = qesc(schema or 'main')
         cursor = self.execute_sql('SELECT name FROM "%s".sqlite_master WHERE '

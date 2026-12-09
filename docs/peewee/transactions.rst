@@ -179,6 +179,31 @@ awaited. To schedule one instead:
 
    db.after_commit(lambda: asyncio.get_running_loop().create_task(coro()))
 
+Retrying Transactions
+---------------------
+
+SQLite databases provide :meth:`SqliteDatabase.run_transaction` for work that
+is safe to replay after lock or busy errors. Each attempt runs in a fresh
+transaction and snapshot; failed attempts roll back all changes and discard
+their commit callbacks. The successful attempt commits the callback's result
+and runs registered :meth:`Database.after_commit` callbacks exactly once.
+
+.. code-block:: python
+
+   def transfer_money(db):
+       account = Account.get(Account.id == target_id)
+       account.balance += amount
+       account.save()
+       db.after_commit(lambda: publish_transfer(target_id, amount))
+
+   db.run_transaction(transfer_money, max_attempts=2)
+
+Unexpected exceptions are not retried and are raised unchanged. Pass an
+exception type or predicate as ``retry_on`` to customize the retry policy. The
+``on_retry`` callback receives the exception and zero-based failed-attempt
+index, allowing application code to synchronize external test writers or emit
+retry diagnostics.
+
 Autocommit Mode
 ---------------
 

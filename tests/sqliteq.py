@@ -1,4 +1,5 @@
 import os
+import tempfile
 import threading
 import time
 from functools import partial
@@ -10,7 +11,9 @@ except ImportError:
     gevent = None
 
 from peewee import *
+from peewee import SqliteDatabase
 from playhouse.sqliteq import ResultTimeout
+from playhouse.sqliteq import ShutdownException
 from playhouse.sqliteq import SqliteQueueDatabase
 from playhouse.sqliteq import WriterPaused
 
@@ -225,6 +228,222 @@ class TestThreadedDatabaseThreads(BaseTestQueueDatabase, BaseTestCase):
 
     def create_event(self):
         return threading.Event()
+
+    def create_transaction_database(self):
+        fd, filename = tempfile.mkstemp(suffix='.db')
+        os.close(fd)
+        os.unlink(filename)
+        database = SqliteQueueDatabase(
+            filename,
+            autostart=False,
+            pragmas={'journal_mode': 'wal', 'synchronous': 'NORMAL'},
+            timeout=0,
+            use_gevent=False)
+        database.start()
+        return database, filename
+
+    def test_run_transaction_retries_with_new_snapshot(self):
+        database, filename = self.create_transaction_database()
+        try:
+            database.execute_sql(
+                'CREATE TABLE counter (value INTEGER NOT NULL)').fetchone()
+            database.execute_sql(
+                'INSERT INTO counter (value) VALUES (0)').fetchone()
+
+            other = SqliteDatabase(
+                filename,
+                check_same_thread=False,
+                timeout=0,
+                pragmas={'journal_mode': 'wal'})
+            attempts = []
+            changes = []
+            callbacks = []
+            blocked = threading.Event()
+            can_commit = threading.Event()
+            release = threading.Event()
+
+            def hold_write_lock():
+                other.execute_sql('BEGIN IMMEDIATE')
+                other.execute_sql('INSERT INTO counter (value) VALUES (1)')
+                blocked.set()
+                can_commit.wait(10)
+                other.execute_sql('COMMIT')
+                release.set()
+                other.close()
+
+            def transaction(db):
+                attempts.append(db.execute_sql(
+                    'SELECT COUNT(*) FROM counter').fetchone()[0])
+                if len(attempts) == 1:
+                    blocked.wait(2)
+                    try:
+                        db.execute_sql(
+                            'INSERT INTO counter (value) VALUES (2)')
+                    except OperationalError:
+                        can_commit.set()
+                        raise
+                else:
+                    db.execute_sql('INSERT INTO counter (value) VALUES (2)')
+                changes.append(db.execute_sql(
+                    'SELECT changes()').fetchone()[0])
+                db.after_commit(
+                    lambda: callbacks.append(len(callbacks) + 1))
+
+            holder = self.create_thread(hold_write_lock)
+            holder.start()
+            blocked.wait(2)
+            result = database.run_transaction(
+                transaction,
+                on_retry=lambda exc, attempt: release.wait(2))
+            holder.join()
+
+            self.assertIsNone(result)
+            self.assertEqual(attempts, [1, 2])
+            self.assertEqual(changes, [1])
+            self.assertEqual(callbacks, [1])
+            self.assertEqual(database.execute_sql(
+                'SELECT COUNT(*) FROM counter').fetchone()[0], 3)
+            self.assertEqual(database.execute_sql(
+                'SELECT value FROM counter ORDER BY rowid').fetchall(),
+                [(0,), (1,), (2,)])
+        finally:
+            database.stop()
+            if os.path.exists(filename):
+                os.unlink(filename)
+
+    def test_run_transaction_does_not_retry_unexpected_error(self):
+        database, filename = self.create_transaction_database()
+        try:
+            database.execute_sql(
+                'CREATE TABLE counter (value INTEGER NOT NULL)').fetchone()
+            attempts = []
+            callbacks = []
+
+            def transaction(db):
+                attempts.append(True)
+                db.after_commit(lambda: callbacks.append(True))
+                raise ValueError('expected failure')
+
+            with self.assertRaises(ValueError):
+                database.run_transaction(transaction)
+
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(callbacks, [])
+            self.assertEqual(database.execute_sql(
+                'SELECT COUNT(*) FROM counter').fetchone()[0], 0)
+        finally:
+            database.stop()
+            if os.path.exists(filename):
+                os.unlink(filename)
+
+    def test_retry_transaction_decorator(self):
+        database, filename = self.create_transaction_database()
+        try:
+            database.execute_sql(
+                'CREATE TABLE counter (value INTEGER NOT NULL)').fetchone()
+            attempts = []
+
+            class RetryWrite(Exception):
+                pass
+
+            @database.retry_transaction(retry_on=RetryWrite)
+            def transaction(db):
+                attempts.append(True)
+                if len(attempts) == 1:
+                    raise RetryWrite()
+                db.execute_sql('INSERT INTO counter (value) VALUES (1)')
+
+            self.assertIsNone(transaction())
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(database.execute_sql(
+                'SELECT COUNT(*) FROM counter').fetchone()[0], 1)
+        finally:
+            database.stop()
+            if os.path.exists(filename):
+                os.unlink(filename)
+
+    def test_run_transaction_while_paused(self):
+        database, filename = self.create_transaction_database()
+        try:
+            database.pause()
+            with self.assertRaises(WriterPaused):
+                database.run_transaction(lambda db: None)
+            database.unpause()
+        finally:
+            database.stop()
+            if os.path.exists(filename):
+                os.unlink(filename)
+
+    def test_run_transaction_pending_when_stopped(self):
+        database, filename = self.create_transaction_database()
+        try:
+            database.stop()
+            with self.assertRaises(ShutdownException):
+                database.run_transaction(lambda db: None)
+        finally:
+            if os.path.exists(filename):
+                os.unlink(filename)
+
+    def test_run_transaction_forty_sequential_writers(self):
+        database = SqliteQueueDatabase(
+            'file:pw_sqliteq_txn?mode=memory&cache=shared',
+            autostart=False,
+            pragmas={'journal_mode': 'wal', 'synchronous': 'NORMAL'},
+            timeout=0,
+            uri=True,
+            use_gevent=False)
+        database.start()
+        writer = None
+        try:
+            database.execute_sql(
+                'CREATE TABLE counter (value INTEGER NOT NULL)')
+            database.execute_sql('INSERT INTO counter (value) VALUES (0)')
+
+            attempts = []
+            class RetryWrite(Exception):
+                pass
+            writer = SqliteDatabase(
+                'file:pw_sqliteq_txn?mode=memory&cache=shared',
+                check_same_thread=False,
+                timeout=0,
+                pragmas={'journal_mode': 'wal',
+                         'synchronous': 'NORMAL'},
+                uri=True)
+
+            def transaction(db):
+                attempts.append(db.execute_sql(
+                    'SELECT COUNT(*) FROM counter').fetchone()[0])
+                if len(attempts) % 2 == 1:
+                    raise RetryWrite()
+                db.execute_sql(
+                    'INSERT INTO counter (value) VALUES (1000)')
+
+            transaction_started = time.perf_counter()
+            for index in range(1, 41):
+                def inject_writer(exc, attempt, connection=writer,
+                                  value=index):
+                    self.assertIsInstance(exc, RetryWrite)
+                    self.assertEqual(attempt, 0)
+                    connection.execute_sql(
+                        'INSERT INTO counter (value) VALUES (?)', (value,))
+                database.run_transaction(
+                    transaction,
+                    retry_on=RetryWrite,
+                    on_retry=inject_writer)
+            elapsed = time.perf_counter() - transaction_started
+
+            self.assertLess(elapsed, 0.25)
+            self.assertEqual(len(attempts), 80)
+            self.assertEqual(attempts, list(range(1, 81)))
+            self.assertEqual(database.execute_sql(
+                'SELECT COUNT(*) FROM counter').fetchone()[0], 81)
+            self.assertEqual(database.execute_sql(
+                'SELECT COUNT(*) FROM counter WHERE value = 1000'
+            ).fetchone()[0], 40)
+        finally:
+            database.stop()
+            if writer is not None:
+                writer.close()
 
     def test_timeout(self):
         @self.database.func()
