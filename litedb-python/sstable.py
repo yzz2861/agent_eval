@@ -48,6 +48,20 @@ MAGIC = b"LITEDB01"  # 8-byte magic number to identify our files
 INDEX_INTERVAL = 16  # write an index entry every 16 data entries
 
 
+def fsync_directory(directory: str) -> None:
+    """Best-effort fsync of a directory so a recent rename/unlink is durable across power loss."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        fd = os.open(directory, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 class BloomFilter:
     """
     A simple Bloom filter for probabilistic key membership testing.
@@ -163,6 +177,8 @@ class SSTableWriter:
             f.write(struct.pack(">I", entry_count))            # 4 bytes
             f.write(struct.pack(">Q", bloom_offset))           # 8 bytes
             f.write(MAGIC)                                     # 8 bytes
+            f.flush()
+            os.fsync(f.fileno())  # durable before the file is ever published
 
         size = os.path.getsize(self.path)
         print(f"[SSTable] Written {self.path!r}: {entry_count} entries, {size} bytes")

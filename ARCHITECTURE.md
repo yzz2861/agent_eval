@@ -49,8 +49,13 @@ Read-optimized: leaf nodes are linked, so a range scan is `O(k + log n)` with no
 
 ### Atomic write batches
 `write_batch([WriteOp...])` lands a group of keys all-or-nothing (the LSM frames them between WAL
-`BEGIN`/`COMMIT`; recovery discards an un-committed trailing batch). This is what lets a row and its
-index entries — or a versioned write and its intent deletion — commit together.
+`BEGIN`/`COMMIT`, each frame carrying a restart-safe batch id; recovery discards an un-committed
+trailing batch). On startup the dangling/torn WAL suffix is also physically pruned (temp file +
+`fsync` + atomic rename), so a standalone write confirmed after recovery is appended to a clean WAL
+and can never be swallowed by a stale frame on the next restart. Each live key keeps a write origin
+(standalone WAL sequence, batch id, or SSTable) that survives restarts. This is what lets a row and
+its index entries — or a versioned write and its intent deletion — commit together, and keeps new
+writes independent of a batch whose process died before `COMMIT`.
 
 ---
 

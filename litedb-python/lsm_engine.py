@@ -47,7 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _loader  # noqa: F401, E402
 from memtable import TOMBSTONE, MemTable  # type: ignore
 from secondary_index import SecondaryIndex  # type: ignore
-from sstable import SSTableReader, SSTableWriter  # type: ignore
+from sstable import SSTableReader, SSTableWriter, fsync_directory  # type: ignore
 from storage_engine import StorageEngine  # type: ignore
 from wal import WriteAheadLog  # type: ignore
 
@@ -91,7 +91,14 @@ class LSMEngine(StorageEngine):
         # Secondary value index (value -> primary keys); rebuilt from data after recovery
         self._value_index = SecondaryIndex()
 
+        # Provenance of the most recent write to each live key:
+        #   key -> ("standalone", wal_sequence) or ("batch", batch_id) or ("sstable", None)
+        # Rebuilt during recovery and updated on every write, so after a restart we can still
+        # tell a confirmed standalone write apart from data belonging to an atomic batch.
+        self._provenance: dict[str, tuple[str, int | None]] = {}
+
         # Recover from WAL and load existing SSTables
+        self._cleanup_staging_files()
         self._recover()
         self._rebuild_index()
 
@@ -99,6 +106,15 @@ class LSMEngine(StorageEngine):
         print(f"[LSM] MemTable: {self._memtable}")
         print(f"[LSM] Level-0 SSTables: {len(self._levels[0])}")
         print(f"[LSM] Level-1 SSTables: {len(self._levels[1])}")
+
+    def _cleanup_staging_files(self) -> None:
+        """Remove SSTable staging files left by a crash before their atomic publish."""
+        for path in glob.glob(os.path.join(self.data_dir, "sst_*.tmp")):
+            try:
+                os.remove(path)
+                print(f"[LSM] Removed unpublished staging SSTable: {path!r}")
+            except OSError as e:
+                print(f"[LSM] Warning: could not remove staging file {path!r}: {e}")
 
     # ------------------------------------------------------------------ #
     #  Write operations                                                    #
@@ -113,9 +129,10 @@ class LSMEngine(StorageEngine):
         """
         old = self.get(key)  # prior value, to maintain the secondary index
         with self._lock:
-            self._wal.append("SET", key, value)
+            entry = self._wal.append("SET", key, value)
             self._memtable.set(key, value)
             self._value_index.update(key, old, value)
+            self._provenance[key] = ("standalone", entry.sequence)
 
         # Check if flush needed (outside main lock to reduce contention)
         if self._memtable.should_flush():
@@ -127,10 +144,11 @@ class LSMEngine(StorageEngine):
         """
         old = self.get(key)
         with self._lock:
-            self._wal.append("DELETE", key)
+            entry = self._wal.append("DELETE", key)
             self._memtable.delete(key)
             if old is not None:
                 self._value_index.remove(key, old)
+            self._provenance[key] = ("standalone", entry.sequence)
 
         if self._memtable.should_flush():
             self._flush_memtable()
@@ -143,13 +161,14 @@ class LSMEngine(StorageEngine):
         markers, then applied to the MemTable and value index. On recovery the batch is
         replayed only if its COMMIT is present (a crash mid-batch leaves no partial state)."""
         with self._lock:
-            self._wal.append("BEGIN", "")
+            batch_id = self._wal.next_batch_id()
+            self._wal.append_batch_frame("BEGIN", batch_id)
             for op in ops:
                 if op.is_delete:
                     self._wal.append("DELETE", op.key)
                 else:
                     self._wal.append("SET", op.key, op.value)
-            self._wal.append("COMMIT", "")
+            self._wal.append_batch_frame("COMMIT", batch_id)
             for op in ops:
                 old = self.get(op.key)
                 if op.is_delete:
@@ -159,13 +178,15 @@ class LSMEngine(StorageEngine):
                 else:
                     self._memtable.set(op.key, op.value)
                     self._value_index.update(op.key, old, op.value)
+                self._provenance[op.key] = ("batch", batch_id)
         if self._memtable.should_flush():
             self._flush_memtable()
 
     def write_batch_simulate_crash(self, ops) -> None:
         """TEST ONLY — log BEGIN + ops but never COMMIT and don't apply; recovery must discard."""
         with self._lock:
-            self._wal.append("BEGIN", "")
+            batch_id = self._wal.next_batch_id()
+            self._wal.append_batch_frame("BEGIN", batch_id)
             for op in ops:
                 if op.is_delete:
                     self._wal.append("DELETE", op.key)
@@ -255,10 +276,15 @@ class LSMEngine(StorageEngine):
 
         Steps:
           1. Snapshot the MemTable contents
-          2. Write SSTable to disk
-          3. Clear the MemTable
-          4. Truncate the WAL (data is now safe on disk)
+          2. Write the SSTable to a temp file, fsync it, then atomically publish it
+          3. Add the published SSTable, clear the MemTable
+          4. Truncate the WAL only after the SSTable is durable (data is now safe on disk)
           5. Trigger compaction if Level-0 is too large
+
+        Crash ordering: the WAL still contains every flushed key until step 4, so a crash any
+        time before the WAL is truncated is recovered by replay (the SSTable copy is harmless
+        because the same key/value wins). A crash during the temp-file write leaves only an
+        unpublished temp file that startup ignores.
         """
         with self._flush_lock:
             with self._lock:
@@ -270,10 +296,10 @@ class LSMEngine(StorageEngine):
                 if not items:
                     return
 
-            # Write SSTable (outside main lock — this is the slow I/O part)
+            # Write SSTable (outside main lock — this is the slow I/O part).
+            # Publish via temp file + atomic rename so recovery never observes a partial SSTable.
             sst_path = self._new_sst_path(level=0)
-            writer = SSTableWriter(sst_path)
-            reader = writer.write(items)
+            reader = self._write_sstable_atomic(sst_path, items)
 
             with self._lock:
                 # Add to Level-0
@@ -282,12 +308,26 @@ class LSMEngine(StorageEngine):
                 self._memtable.clear()
                 # Truncate WAL — data is now safely in SSTable
                 self._wal.truncate()
+                # Flushed data is now owned by the SSTable level, not the WAL/MemTable.
+                for key, _value in items:
+                    self._provenance[key] = ("sstable", None)
 
             print(f"[LSM] Flushed MemTable → {sst_path!r} ({len(items)} entries)")
 
             # Trigger compaction if needed
             if len(self._levels[0]) >= self.L0_COMPACTION_THRESHOLD:
                 self._compact_l0_to_l1()
+
+    def _write_sstable_atomic(self, final_path: str, items) -> SSTableReader:
+        """Write an SSTable durably (fsync) and publish it with an atomic rename."""
+        tmp_path = final_path + ".tmp"
+        writer = SSTableWriter(tmp_path)
+        reader = writer.write(items)
+        # writer.write already flushes+fsyncs the file; make the rename durable as well.
+        os.replace(tmp_path, final_path)
+        fsync_directory(os.path.dirname(final_path))
+        reader = SSTableReader(final_path)
+        return reader
 
     # ------------------------------------------------------------------ #
     #  Compaction: merge SSTables, remove duplicates and tombstones       #
@@ -339,8 +379,7 @@ class LSMEngine(StorageEngine):
             if merged:
                 # Write new Level-1 SSTable
                 sst_path = self._new_sst_path(level=1)
-                writer = SSTableWriter(sst_path)
-                new_l1 = writer.write(merged)
+                new_l1 = self._write_sstable_atomic(sst_path, merged)
 
                 with self._lock:
                     # Replace all L0 and L1 with the new compacted L1
@@ -384,7 +423,9 @@ class LSMEngine(StorageEngine):
         """
         On startup:
           1. Load existing SSTable files from disk
-          2. Replay WAL to rebuild MemTable (for writes not yet flushed)
+          2. Replay the committed WAL prefix to rebuild the MemTable (for writes not yet flushed)
+          3. Physically prune any dangling batch / torn suffix so post-recovery writes are
+             appended to a clean WAL and never swallowed by a stale, uncommitted frame
         """
         # Load existing SSTables
         for level in [0, 1]:
@@ -401,30 +442,32 @@ class LSMEngine(StorageEngine):
                 except Exception as e:
                     print(f"[LSM] Warning: could not load SSTable {path!r}: {e}")
 
-        # Replay WAL into MemTable (batch-aware: a batch is applied only if its COMMIT marker
-        # is present; an uncommitted trailing batch — a crash mid-write — is discarded)
+        # Keys already durable in SSTables are attributed to that level; WAL replay below only
+        # carries provenance for the freshest (MemTable) value when it shadows an SSTable key.
+        for level in self._levels:
+            for sst in level:
+                for key, _value in sst.iter_all():
+                    self._provenance.setdefault(key, ("sstable", None))
+
+        # Batch-aware WAL recovery. Only the committed prefix is applied; a dangling BEGIN (a
+        # crash in the middle of write_batch) is discarded and then physically removed.
+        result = self._wal.recover()
         replayed = 0
-        discarded = 0
-        in_batch = False
-        batch: list = []
-        for entry in self._wal.read_all():
-            if entry.operation == "BEGIN":
-                in_batch = True
-                batch = []
-            elif entry.operation == "COMMIT":
-                for b in batch:
-                    self._apply_wal_entry(b)
-                replayed += len(batch)
-                batch = []
-                in_batch = False
+        for recovered in result.committed:
+            entry = recovered.entry
+            self._apply_wal_entry(entry)
+            if recovered.batch_id is not None:
+                self._provenance[entry.key] = ("batch", recovered.batch_id)
             else:
-                if in_batch:
-                    batch.append(entry)
-                else:
-                    self._apply_wal_entry(entry)
-                    replayed += 1
-        if in_batch:
-            discarded = len(batch)
+                self._provenance[entry.key] = ("standalone", entry.sequence)
+            replayed += 1
+        discarded = result.discarded
+
+        # Critical: drop the uncommitted/torn bytes now. Without this, the first standalone write
+        # after restart would be appended after a dangling BEGIN and be wrongly discarded on the
+        # next restart (a confirmed single write silently disappearing).
+        self._wal.prune_suffix(result.valid_end_offset)
+        self._wal.advance_sequence(result.next_sequence)
 
         if replayed or discarded:
             msg = f"[LSM] Recovered {replayed} entries"
@@ -474,6 +517,25 @@ class LSMEngine(StorageEngine):
     def find_by_value_range(self, low_value: str, high_value: str) -> list[str]:
         """Reverse lookup via the secondary index: primary keys with value in [low, high]."""
         return self._value_index.keys_in_value_range(low_value, high_value)
+
+    def write_origin(self, key: str) -> dict | None:
+        """
+        Attribute a live key's latest write across restarts.
+
+        Returns None for an absent/deleted key, otherwise:
+          {"kind": "standalone", "seq": <wal sequence>}  a confirmed single SET/DELETE
+          {"kind": "batch", "batch_id": <id>}          a write applied inside an atomic batch
+          {"kind": "sstable"}                            durable data already flushed to an SSTable
+        """
+        with self._lock:
+            if self.get(key) is None:
+                return None
+            kind, token = self._provenance.get(key, ("sstable", None))
+            if kind == "standalone":
+                return {"kind": "standalone", "seq": token}
+            if kind == "batch":
+                return {"kind": "batch", "batch_id": token}
+            return {"kind": "sstable"}
 
     def _rebuild_index(self) -> None:
         """Rebuild the in-memory secondary index from all live data (after recovery)."""

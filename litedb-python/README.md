@@ -180,6 +180,7 @@ On top of the storage engine sits a small relational database that mirrors the J
 python relational_engine.py   # SQL through MVCC + cross-session snapshot isolation
 python mvcc_demo.py            # snapshot isolation, conflict detection, tombstones, GC
 python atomicity_demo.py       # all-or-nothing write batches
+python crash_recovery_test.py  # WAL crash recovery: dangling batches, restart durability, write origin
 ```
 
 | Module | Role |
