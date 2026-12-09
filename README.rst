@@ -268,6 +268,38 @@ Acknowledgment Queue
     >>> ackq.nack(item)  # Mark for retry
     >>> ackq.ack_failed(item)  # Mark as failed
 
+Failover and leases
+"""""""""""""""""""
+
+``SQLiteAckQueue`` protects every claimed (unack) task with a lease:
+each claim records the owner, an expiry time (``lease_seconds``, default
+60) and a unique token.  This makes it safe to run a standby (backup)
+consumer process against the same SQLite database:
+
+* On startup (or when ``resume_unack_tasks()`` is called) only orphaned
+  claims are recovered -- tasks whose lease is missing (legacy rows) or
+  expired.  Tasks held by a live consumer keep their claim, and acked
+  tasks are never resurrected, no matter how often the queue is
+  restarted.
+* Once the claimer exits, its tasks become claimable by the standby:
+  immediately after a clean ``close()`` (which releases owned claims),
+  or after the lease expires following a crash.  Long-running tasks can
+  extend their lease with ``heartbeat(item)``.
+* A late submission carrying an old claim token (e.g. from a previous
+  owner whose lease expired) is rejected by raising
+  ``persistqueue.StaleTokenError`` from ``ack``/``nack``/``ack_failed``,
+  which is distinguishable from a ``None`` return (unknown item).
+
+.. code-block:: python
+
+    >>> from persistqueue import SQLiteAckQueue, StaleTokenError
+    >>> ackq = SQLiteAckQueue('path', lease_seconds=30)
+    >>> raw = ackq.get(raw=True)  # raw results include the claim token
+    >>> try:
+    ...     ackq.ack(id=raw['pqid'], token=raw['token'])
+    ... except StaleTokenError:
+    ...     pass  # the task was reclaimed by another consumer
+
 MySQL Queue
 ^^^^^^^^^^^
 

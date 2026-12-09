@@ -3,7 +3,7 @@ __license__ = 'BSD'
 __version__ = '1.1.0'
 
 # Relative imports assuming the current package structure
-from .exceptions import Empty, Full  # noqa: F401
+from .exceptions import Empty, Full, StaleTokenError  # noqa: F401
 from .queue import Queue  # noqa: F401
 import logging
 log = logging.getLogger(__name__)
@@ -72,6 +72,7 @@ __all__ = [
     "AsyncUniqueQ",
     "Empty",
     "Full",
+    "StaleTokenError",
     "__author__",
     "__license__",
     "__version__"
