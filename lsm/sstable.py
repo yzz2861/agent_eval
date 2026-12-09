@@ -117,6 +117,11 @@ class SSTable:
     def __init__(self, path: Path):
         self.path = path
         self._handle = open(path, "rb")
+        self._pin_count = 0
+        self._closed = False
+        # Independent data-block handles handed out to snapshot iterators,
+        # which must not disturb each other's (or get()'s) file position.
+        self._iteration_handles: list[BinaryIO] = []
         self._handle.seek(-_FOOTER_SIZE, 2)
         footer = self._handle.read(_FOOTER_SIZE)
         (
@@ -158,6 +163,30 @@ class SSTable:
             return False
         return key in self.bloom
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def pin_count(self) -> int:
+        return self._pin_count
+
+    def pin(self) -> None:
+        """Keep this table's file (and its data) alive across a compaction.
+
+        A snapshot iterator pins every table in its fixed view before the
+        first read. The table stays open and on disk until every pin is
+        released, even if a background compaction supersedes it meanwhile.
+        """
+        if self._closed:
+            raise ValueError(f"cannot pin closed SSTable {self.path.name}")
+        self._pin_count += 1
+
+    def unpin(self) -> None:
+        if self._pin_count <= 0:
+            raise ValueError(f"SSTable {self.path.name} has no pins to release")
+        self._pin_count -= 1
+
     def get(self, key: bytes) -> Optional[bytes]:
         if not self.may_contain(key):
             raise KeyError(key)
@@ -184,13 +213,50 @@ class SSTable:
                 break
         raise KeyError(key)
 
-    def iter_entries(self) -> Iterator[tuple[bytes, Optional[bytes]]]:
-        self._handle.seek(0)
-        while self._handle.tell() < self._index_offset:
-            entry = _read_entry(self._handle)
+    def open_iterator(self) -> BinaryIO:
+        """Open an independent data-block handle at the start of the table.
+
+        Each call gets its own handle so concurrent iterators never share a
+        file position. The handle is tracked and closed by :meth:`close`.
+        """
+        if self._closed:
+            raise ValueError(f"cannot iterate closed SSTable {self.path.name}")
+        handle = open(self.path, "rb")
+        self._iteration_handles.append(handle)
+        handle.seek(0)
+        return handle
+
+    def close_iterator(self, handle: BinaryIO) -> None:
+        handle.close()
+        if handle in self._iteration_handles:
+            self._iteration_handles.remove(handle)
+
+    def entries_from(self, handle: BinaryIO) -> Iterator[tuple[bytes, Optional[bytes]]]:
+        """Stream data entries from a handle previously opened for this table."""
+        while handle.tell() < self._index_offset:
+            entry = _read_entry(handle)
             if entry is None:
                 return
             yield entry
 
+    def iter_entries(self) -> Iterator[tuple[bytes, Optional[bytes]]]:
+        handle = self.open_iterator()
+        try:
+            yield from self.entries_from(handle)
+        finally:
+            self.close_iterator(handle)
+
     def close(self) -> None:
-        self._handle.close()
+        if not self._closed:
+            for handle in list(self._iteration_handles):
+                handle.close()
+            self._iteration_handles.clear()
+            self._handle.close()
+            self._closed = True
+
+    def __del__(self) -> None:
+        # Safety net: an abandoned iterator must never leak the file handle.
+        try:
+            self.close()
+        except Exception:
+            pass

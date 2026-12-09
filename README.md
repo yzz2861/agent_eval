@@ -12,14 +12,14 @@ LevelDB, RocksDB, and Cassandra. The engine itself has **zero third-party
 dependencies** -- only the Python 3.10+ standard library (`heapq`,
 `struct`, `zlib`, `hashlib`, `json`) -- and every core data structure
 (skip list, bloom filter, SSTable format, write-ahead log) is implemented
-from scratch rather than imported. It's validated by 100 tests and a
+from scratch rather than imported. It's validated by 105 tests and a
 2,000-trial randomized fuzz campaign against a reference-dict model,
 covering ordinary reads/writes, crash recovery, and compaction together
 rather than each in isolation.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                        # 100 tests, ~1s
+pytest -q                                        # 105 tests, ~1s
 python3 scripts/crash_demo.py                     # SIGKILLs a real writer process mid-stream, recovers cleanly
 python3 scripts/fuzz_campaign.py --trials 2000     # the larger verification campaign
 python3 scripts/benchmark.py                       # write latency + read-amplification numbers
@@ -167,6 +167,23 @@ immediately, with no separate "is it safe yet" bookkeeping.
 checks this by reading the compacted file directly, not just checking
 that `get()` returns `KeyError`.
 
+## Snapshot reads and compaction pinning
+
+A long-running `scan()` must keep returning a consistent view even when a
+compaction merges the SSTables it is reading out from under it. Each scan
+therefore captures a **snapshot** when it starts: it pins the memtable and
+every SSTable in the current generation before reading the first record.
+Pinned tables are reference-counted (`SSTable.pin()`/`unpin()`): compaction
+still commits the new manifest and switches new readers to the compacted
+generation immediately, but a superseded table is only closed and unlinked
+once its last pin goes away. Compaction therefore never waits for an old
+reader to drain -- at most the tables that reader's fixed view actually
+references stay behind, and they are reclaimed as soon as the iterator
+finishes (including via an exception or garbage collection). Each iterator
+also gets its own read handle (`SSTable.open_iterator()`), so concurrent
+scans and point lookups never share a file position. See
+`tests/test_snapshot_iteration.py` for the 300-key, two-segment interleaving.
+
 ## Verification campaign
 
 `scripts/fuzz_campaign.py` runs a much larger version of the property
@@ -227,6 +244,7 @@ pytest -q
 | `test_engine.py` | put/get/delete, flush, scan with bounds, memtable-shadows-SSTable ordering |
 | `test_crash_recovery.py` | Unflushed and flushed data surviving a restart, orphaned-file sweep, torn WAL writes |
 | `test_compaction.py` | Automatic triggering, overlapping-key correctness, tombstone GC, survives a restart |
+| `test_snapshot_iteration.py` | Snapshot scans surviving mid-iteration compaction, pin-based retention and reclamation of superseded segments |
 | `test_fuzz.py` | 50 randomized trials (put/delete/get/flush/compact/restart) vs. a dict reference model |
 
 ## Model boundaries
@@ -257,7 +275,7 @@ lsm/                   the engine (zero third-party dependencies)
   manifest.py                crash-safe pointer to current on-disk state
   compaction.py              k-way merge + tombstone GC
   engine.py                  LSMTree: put/get/delete/scan/flush/compact
-tests/                  100 tests (unit + engine + crash recovery + compaction + fuzz)
+tests/                  105 tests (unit + engine + crash recovery + compaction + snapshots + fuzz)
 scripts/
   benchmark.py               write latency + read-amplification measurements
   fuzz_campaign.py           the 2,000-trial verification campaign above

@@ -48,6 +48,10 @@ class LSMTree:
         self.manifest = Manifest.load_or_create(self.directory)
         self.manifest.sweep_orphans()
         self._open_sstables: dict[str, SSTable] = {}
+        # Tables superseded by compaction but still pinned by snapshot
+        # iterators. They are closed and unlinked on the last unpin, so
+        # compaction never has to wait for old readers to drain.
+        self._retired_tables: dict[str, SSTable] = {}
         self.memtable = SkipList()
         self._recover()
 
@@ -55,11 +59,51 @@ class LSMTree:
 
     def _recover(self) -> None:
         for name in self.manifest.sstables:
-            self._open_sstables[name] = SSTable(self.directory / name)
+            table = SSTable(self.directory / name)
+            table.pin()  # engine-level pin while the manifest lists it
+            self._open_sstables[name] = table
         wal_path = self.directory / self.manifest.current_wal
         for key, value in WriteAheadLog.replay(wal_path):
             self.memtable.put(key, value)
         self._wal = WriteAheadLog(wal_path)
+
+    def _pin_snapshot_tables(self) -> list[SSTable]:
+        """Pin the tables making up one iterator's fixed, point-in-time view."""
+        pinned = [self._open_sstables[name] for name in self.manifest.sstables]
+        for table in pinned:
+            table.pin()
+        return pinned
+
+    def _retire_table(self, name: str, table: SSTable) -> None:
+        """Drop the engine's pin on a compacted-away table, reclaiming it
+        immediately when no snapshot iterator still references it."""
+        table.unpin()  # release the engine-level pin from the active registry
+        if table.pin_count == 0:
+            table.close()
+            old_path = self.directory / name
+            if old_path.exists():
+                old_path.unlink()
+        else:
+            self._retired_tables[name] = table
+
+    def _release_snapshot_tables(self, pinned: list[SSTable]) -> None:
+        for table in pinned:
+            name = table.path.name
+            table.unpin()
+            if table.pin_count != 0:
+                continue
+            retired = name in self._retired_tables
+            if retired:
+                del self._retired_tables[name]
+            table.close()
+            # Retired tables are already superseded in the manifest and are
+            # reclaimed here; active tables stay on disk because a reopened
+            # engine still expects the manifest to name them.
+            if not retired:
+                continue
+            old_path = self.directory / name
+            if old_path.exists():
+                old_path.unlink()
 
     # -- writes ------------------------------------------------------------
 
@@ -103,7 +147,9 @@ class LSMTree:
         if old_wal_path.exists():
             old_wal_path.unlink()
 
-        self._open_sstables[sstable_name] = SSTable(final_path)
+        table = SSTable(final_path)
+        table.pin()  # engine-level pin while the manifest lists it
+        self._open_sstables[sstable_name] = table
         self.memtable = SkipList()
 
         threshold_kwargs = (
@@ -132,11 +178,11 @@ class LSMTree:
         self.manifest.save()  # commit point: old tables are now superseded
 
         for name in names:
-            self._open_sstables.pop(name).close()
-            old_path = self.directory / name
-            if old_path.exists():
-                old_path.unlink()
-        self._open_sstables[new_name] = SSTable(final_path)
+            old_table = self._open_sstables.pop(name)
+            self._retire_table(name, old_table)
+        new_table = SSTable(final_path)
+        new_table.pin()  # engine-level pin while the manifest lists it
+        self._open_sstables[new_name] = new_table
         return new_name
 
     # -- reads ---------------------------------------------------------------
@@ -169,47 +215,76 @@ class LSMTree:
     def scan(
         self, start: Optional[bytes] = None, end: Optional[bytes] = None
     ) -> Iterator[tuple[bytes, bytes]]:
-        """Yield (key, value) pairs for live keys in [start, end), ascending."""
+        """Yield (key, value) pairs for live keys in [start, end), ascending.
 
-        def bounded(raw: Iterator[tuple[bytes, Optional[bytes]]]):
-            for key, value in raw:
-                if start is not None and key < start:
-                    continue
-                yield key, value
+        The iterator runs against a fixed snapshot: the memtable and the set
+        of SSTables visible when iteration starts are pinned for its whole
+        lifetime, so a compaction that merges those tables away keeps the old
+        files and handles alive until this iterator finishes. New readers
+        opened afterwards see the compacted generation instead.
+        """
+        snapshot_memtable = self.memtable
+        pinned_tables = self._pin_snapshot_tables()
 
-        sources = [iter(self.memtable.items_from(start))] + [
-            bounded(self._open_sstables[name].iter_entries())
-            for name in self.manifest.sstables
-        ]
-        heap: list[tuple[bytes, int, Optional[bytes]]] = []
-
-        def advance(rank: int) -> None:
+        def table_stream(table: SSTable):
+            # Open the data handle eagerly (before the first ``next``) so the
+            # table's pin genuinely guards a live file for the whole scan.
+            handle = table.open_iterator()
             try:
-                key, value = next(sources[rank])
-                heapq.heappush(heap, (key, rank, value))
-            except StopIteration:
-                pass
+                for key, value in table.entries_from(handle):
+                    if start is not None and key < start:
+                        continue
+                    yield key, value
+            finally:
+                table.close_iterator(handle)
 
-        for rank in range(len(sources)):
-            advance(rank)
+        try:
+            sources = [iter(snapshot_memtable.items_from(start))] + [
+                table_stream(table) for table in pinned_tables
+            ]
+            heap: list[tuple[bytes, int, Optional[bytes]]] = []
 
-        while heap:
-            key, rank, value = heapq.heappop(heap)
-            advance(rank)
-            while heap and heap[0][0] == key:
-                _, older_rank, _ = heapq.heappop(heap)
-                advance(older_rank)
-            if end is not None and key >= end:
-                break
-            if value is not None:
-                yield key, value
+            def advance(rank: int) -> None:
+                try:
+                    key, value = next(sources[rank])
+                    heapq.heappush(heap, (key, rank, value))
+                except StopIteration:
+                    pass
+
+            for rank in range(len(sources)):
+                advance(rank)
+
+            while heap:
+                key = heap[0][0]
+                # Pop every source positioned on this key before refilling any
+                # of them: an advance could reveal another copy of the same
+                # key, which must join this group rather than the next round.
+                newest_rank: Optional[int] = None
+                newest_value: Optional[bytes] = None
+                ranks_to_refill: list[int] = []
+                while heap and heap[0][0] == key:
+                    _, rank, value = heapq.heappop(heap)
+                    if newest_rank is None or rank < newest_rank:
+                        newest_rank = rank
+                        newest_value = value
+                    ranks_to_refill.append(rank)
+                for rank in ranks_to_refill:
+                    advance(rank)
+                if end is not None and key >= end:
+                    break
+                if newest_value is not None:
+                    yield key, newest_value
+        finally:
+            self._release_snapshot_tables(pinned_tables)
 
     # -- lifecycle -------------------------------------------------------
 
     def close(self) -> None:
         self._wal.close()
         for table in self._open_sstables.values():
-            table.close()
+            table.unpin()
+            if table.pin_count == 0:
+                table.close()
 
     def __enter__(self) -> "LSMTree":
         return self

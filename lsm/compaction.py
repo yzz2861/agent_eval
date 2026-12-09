@@ -50,13 +50,23 @@ def merge_sstables(
         _advance(rank)
 
     while heap:
-        key, rank, value = heapq.heappop(heap)
-        _advance(rank)
+        key = heap[0][0]
+        # Pop every source positioned on this key before refilling any of
+        # them: an advance could reveal another copy of the same key, which
+        # must join this group rather than the next round.
+        newest_rank: Optional[int] = None
+        newest_value: Optional[bytes] = None
+        ranks_to_refill: list[int] = []
         while heap and heap[0][0] == key:
-            _, older_rank, _ = heapq.heappop(heap)
-            _advance(older_rank)
-        if value is not None or not drop_tombstones:
-            yield key, value
+            _, rank, value = heapq.heappop(heap)
+            if newest_rank is None or rank < newest_rank:
+                newest_rank = rank
+                newest_value = value
+            ranks_to_refill.append(rank)
+        for rank in ranks_to_refill:
+            _advance(rank)
+        if newest_value is not None or not drop_tombstones:
+            yield key, newest_value
 
 
 def compact_all(tables: list[SSTable]) -> list[tuple[bytes, Optional[bytes]]]:
