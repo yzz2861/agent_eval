@@ -1,9 +1,17 @@
 from datetime import datetime
 from pathlib import Path
+from struct import error as StructError, unpack
 
 from .io import write_pair, read_pairs, write_index, read_index
 from .memtable import MemTable
 from .merge import merge_iterables
+
+
+class SSTableIndexError(IndexError, KeyError, ValueError):
+    """Raised when an index entry does not point to its key in the data file."""
+
+    def __str__(self):
+        return str(self.args[0]) if self.args else ""
 
 
 class SSTable:
@@ -61,10 +69,73 @@ class SSTable:
         if position is None:
             return default
         with open(self.path, 'rb') as f:
-            f.seek(position)
-            read_fn = read_pairs(f.read)
-            _, value = next(read_fn)
-            return value
+            pair = self._read_key_at(f, position)
+            if pair is not None and pair[0] == key:
+                value = self._read_value(f, pair[1])
+                if value is not None:
+                    return value
+
+            value = self._recover_pair(f, key)
+            if value is not None:
+                return value
+
+            raise SSTableIndexError(
+                f"SSTable index inconsistency/mismatch: misaligned entry for key "
+                f"{key!r} at offset {position} does not point to that key."
+            )
+
+    @staticmethod
+    def _read_key_at(f, position):
+        f.seek(position)
+        try:
+            key_len_bytes = f.read(4)
+            if len(key_len_bytes) != 4:
+                return None
+            (key_len, ) = unpack('I', key_len_bytes)
+            key_bytes = f.read(key_len)
+            if len(key_bytes) != key_len:
+                return None
+            key = key_bytes.decode('utf-8')
+            value_len_bytes = f.read(4)
+            if len(value_len_bytes) != 4:
+                return None
+            (value_len, ) = unpack('I', value_len_bytes)
+            return key, value_len
+        except (StructError, EOFError, UnicodeDecodeError, ValueError):
+            return None
+
+    @staticmethod
+    def _read_value(f, value_len):
+        try:
+            value_bytes = f.read(value_len)
+            if len(value_bytes) != value_len:
+                return None
+            return value_bytes.decode('utf-8')
+        except (UnicodeDecodeError, ValueError):
+            return None
+
+    def _recover_pair(self, f, key):
+        index = self.search_index.index(key)
+        start = 0 if index == 0 else self.search_index.peekitem(index - 1)[1]
+        if index + 1 < len(self.search_index):
+            end = self.search_index.peekitem(index + 1)[1]
+        else:
+            end = self.path.stat().st_size
+
+        if start >= end:
+            return None
+
+        position = start
+        while position < end:
+            pair = self._read_key_at(f, position)
+            if pair is None:
+                return None
+            candidate_key, value_len = pair
+            value_position = f.tell()
+            if candidate_key == key:
+                return self._read_value(f, value_len)
+            position = value_position + value_len
+        return None
 
     def __iter__(self):
         with open(self.path, 'rb') as f:
