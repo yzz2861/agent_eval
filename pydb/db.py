@@ -56,8 +56,10 @@ class Database:
         pending = self.wal.committed()
         for data in pending:
             self._apply(data["id"], data["user"], data["email"])
-        if os.path.getsize(self.wal.filename):
+        if pending:
             self.checkpoint()
+        elif os.path.getsize(self.wal.filename):
+            self.wal.truncate()
         return len(pending)
 
     def insert(self, row_id, username, email):
@@ -68,9 +70,29 @@ class Database:
         if self.rows.search(row_id) is not None:
             raise KeyError(f"duplicate id {row_id}")
 
-        txn_id = self.wal.log_start(row_id, username, email)  # 1. log first
-        self._apply(row_id, username, email)                  # 2. change pages in memory
-        self.wal.log_commit(txn_id)                           # 3. durable from here
+        start_offset = self.wal.position()
+        txn_id = None
+        rows_savepoint = index_savepoint = False
+        try:
+            txn_id = self.wal.log_start(row_id, username, email)
+            self.rows.pager.begin_savepoint()
+            rows_savepoint = True
+            self.index.pager.begin_savepoint()
+            index_savepoint = True
+            self._apply(row_id, username, email)
+            self.wal.log_commit(txn_id)
+        except BaseException:
+            if index_savepoint:
+                self.index.pager.rollback_savepoint()
+            if rows_savepoint:
+                self.rows.pager.rollback_savepoint()
+            self.wal.rollback(start_offset, txn_id)
+            raise
+        else:
+            if index_savepoint:
+                self.index.pager.release_savepoint()
+            if rows_savepoint:
+                self.rows.pager.release_savepoint()
 
     def get(self, row_id):
         row = self.rows.search(row_id)

@@ -32,15 +32,51 @@ class WAL:
     def log_commit(self, txn_id):
         self._append({"txn_id": txn_id, "status": "COMMIT"})
 
+    def log_abort(self, txn_id):
+        self._append({"txn_id": txn_id, "status": "ABORT"})
+
+    def position(self):
+        """Return the append position, used to remove a failed transaction."""
+        self.file.flush()
+        self.file.seek(0, os.SEEK_END)
+        return self.file.tell()
+
+    def rollback(self, start_offset, txn_id=None):
+        """Remove a transaction that failed before returning success.
+
+        Truncating back to its start also drops a COMMIT record whose fsync
+        failed but whose bytes may already be visible in the file.  If the
+        truncation itself fails, leave an ABORT marker so recovery can still
+        distinguish the transaction from a committed one.
+        """
+        try:
+            self.file.seek(0, os.SEEK_END)
+            if self.file.tell() > start_offset:
+                self.file.truncate(start_offset)
+                self.file.flush()
+                os.fsync(self.file.fileno())
+            self.file.seek(0, os.SEEK_END)
+            return
+        except Exception:
+            pass
+        if txn_id is not None:
+            try:
+                self.log_abort(txn_id)
+            except Exception:
+                pass
+
     def committed(self):
-        """Inserts whose COMMIT record reached disk, in commit order."""
-        started, done = {}, []
+        """Inserts whose COMMIT record reached disk and was not aborted."""
+        state = {}
         for entry in self._entries():
             if entry["status"] == "START":
-                started[entry["txn_id"]] = entry["data"]
-            elif entry["txn_id"] in started:
-                done.append(started.pop(entry["txn_id"]))
-        return done
+                state[entry["txn_id"]] = ("started", entry["data"])
+            elif entry["txn_id"] in state:
+                if entry["status"] == "COMMIT":
+                    state[entry["txn_id"]] = ("committed", state[entry["txn_id"]][1])
+                elif entry["status"] == "ABORT":
+                    state[entry["txn_id"]] = ("aborted", None)
+        return [data for status, data in state.values() if status == "committed"]
 
     def truncate(self):
         """Drop the log. Only safe right after every data file has been checkpointed."""
