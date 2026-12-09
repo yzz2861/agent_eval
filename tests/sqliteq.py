@@ -1,4 +1,6 @@
 import os
+import sqlite3
+import tempfile
 import threading
 import time
 from functools import partial
@@ -10,9 +12,11 @@ except ImportError:
     gevent = None
 
 from peewee import *
+from playhouse.sqliteq import AsyncCursor
 from playhouse.sqliteq import ResultTimeout
 from playhouse.sqliteq import SqliteQueueDatabase
 from playhouse.sqliteq import WriterPaused
+from playhouse.sqliteq import is_read_only_sql
 
 from .base import BaseTestCase
 from .base import TestModel
@@ -258,3 +262,148 @@ class TestThreadedDatabaseGreenlets(BaseTestQueueDatabase, BaseTestCase):
 
     def create_event(self):
         return GreenEvent()
+
+
+class TestCTEReadRouting(BaseTestCase):
+    READ_CTE_SQL = (
+        'WITH report_summary AS ('
+        'SELECT name, value FROM reports WHERE value >= ?'
+        ') '
+        'SELECT COUNT(*), COALESCE(SUM(value), 0) FROM report_summary')
+    UPDATE_CTE_SQL = (
+        'WITH selected AS (SELECT id FROM reports WHERE name = ?) '
+        'UPDATE reports SET name = ? '
+        'WHERE id IN (SELECT id FROM selected)')
+    DELETE_CTE_SQL = (
+        'WITH selected AS (SELECT id FROM reports WHERE value < 5) '
+        'DELETE FROM reports WHERE id IN (SELECT id FROM selected)')
+
+    def setUp(self):
+        super(TestCTEReadRouting, self).setUp()
+        self._tempdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tempdir.name, 'cte-queue.db')
+
+        bootstrap = sqlite3.connect(self.db_path, isolation_level=None)
+        bootstrap.execute('PRAGMA journal_mode=WAL')
+        bootstrap.execute(
+            'CREATE TABLE reports (id INTEGER PRIMARY KEY, '
+            'name TEXT NOT NULL, value INTEGER NOT NULL)')
+        bootstrap.executemany(
+            'INSERT INTO reports (name, value) VALUES (?, ?)',
+            [('r%d' % index, index) for index in range(20)])
+        bootstrap.close()
+
+        self.verifier = sqlite3.connect(self.db_path, isolation_level=None)
+        self.block_started = threading.Event()
+        self.release_block = threading.Event()
+
+        def block_writer():
+            self.block_started.set()
+            self.release_block.wait(5)
+            return 100
+
+        self.database = SqliteQueueDatabase(
+            self.db_path, autostart=False, results_timeout=5)
+        self.database.register_function(block_writer, 'cte_block_writer')
+        self.database.start()
+
+        self.write_queue = self.database._write_queue
+        self.original_queue_put = self.write_queue.put
+        self.queued_read_only_sql = []
+        self.write_queue.put = self._spy_queue_put
+
+        self.addCleanup(self._cleanup)
+
+    def _spy_queue_put(self, item, *args, **kwargs):
+        _, payload = item
+        if (isinstance(payload, AsyncCursor) and
+                self.database.is_read_only_sql(payload.sql)):
+            self.queued_read_only_sql.append(payload.sql)
+        return self.original_queue_put(item, *args, **kwargs)
+
+    def _cleanup(self):
+        self.release_block.set()
+        self.database.stop()
+        self.verifier.close()
+        self._tempdir.cleanup()
+
+    def test_cte_classification(self):
+        self.assertTrue(is_read_only_sql(
+            'WITH reports AS (SELECT id FROM table_name) SELECT * FROM reports'))
+        self.assertTrue(is_read_only_sql(
+            'WITH RECURSIVE numbers(n) AS ('
+            'SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 3) '
+            'SELECT * FROM numbers'))
+        self.assertTrue(is_read_only_sql(
+            "WITH reports AS (SELECT 'UPDATE' AS action) SELECT * FROM reports"))
+        self.assertFalse(is_read_only_sql(
+            'WITH selected AS (SELECT id FROM reports) '
+            'UPDATE reports SET name = ? WHERE id IN (SELECT id FROM selected)'))
+        self.assertFalse(is_read_only_sql(
+            'WITH selected AS (SELECT id FROM reports) '
+            'DELETE FROM reports WHERE id IN (SELECT id FROM selected)'))
+
+    def test_read_only_ctes_serve_while_writer_is_blocked(self):
+        blocking_sql = (
+            "INSERT INTO reports (name, value) "
+            "SELECT 'blocked', cte_block_writer()")
+        blocking_cursor = self.database.execute_sql(blocking_sql)
+        self.assertTrue(self.block_started.wait(2))
+
+        worker_count = 80
+        results = [None] * worker_count
+        errors = []
+        barrier = threading.Barrier(worker_count)
+
+        def read_report(index):
+            try:
+                barrier.wait()
+                cursor = self.database.execute_sql(self.READ_CTE_SQL, (0,))
+                results[index] = cursor.fetchone()
+                cursor.close()
+                self.database.close()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=read_report, args=(index,), daemon=True)
+            for index in range(worker_count)
+        ]
+        started = time.perf_counter()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(2)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+
+        self.assertEqual(errors, [])
+        self.assertEqual(self.queued_read_only_sql, [])
+        self.assertTrue(all(row == (20, 190) for row in results))
+        self.assertLess(elapsed_ms, 100)
+
+        self.release_block.set()
+        self.assertEqual(blocking_cursor.fetchall(), [])
+        self.assertEqual(
+            self.verifier.execute(
+                "SELECT value FROM reports WHERE name = 'blocked'").fetchone(),
+            (100,))
+
+        update_cursor = self.database.execute_sql(
+            self.UPDATE_CTE_SQL, ('r0', 'renamed'))
+        self.assertIsInstance(update_cursor, AsyncCursor)
+        update_cursor.fetchall()
+        self.assertEqual(
+            self.verifier.execute(
+                'SELECT name FROM reports WHERE id = 1').fetchone(),
+            ('renamed',))
+
+        delete_cursor = self.database.execute_sql(self.DELETE_CTE_SQL)
+        self.assertIsInstance(delete_cursor, AsyncCursor)
+        delete_cursor.fetchall()
+        self.assertEqual(
+            self.verifier.execute('SELECT COUNT(*) FROM reports').fetchone()[0],
+            16)
+        self.assertEqual(
+            self.verifier.execute(
+                'SELECT COUNT(*) FROM reports WHERE value < 5').fetchone()[0],
+            0)

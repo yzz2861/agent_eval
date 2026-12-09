@@ -1,4 +1,5 @@
 import logging
+import re
 from queue import Queue
 from threading import Event
 from threading import Lock
@@ -26,6 +27,77 @@ class WriterPaused(Exception):
 
 class ShutdownException(Exception):
     pass
+
+
+_MODIFYING_SQL_KEYWORDS = frozenset((
+    'insert', 'replace', 'update', 'delete',
+    'create', 'drop', 'alter',
+))
+_SQL_WORD_CHARACTER = re.compile(r'[A-Za-z0-9_$]')
+
+
+def _iter_sql_words(sql):
+    index = 0
+    length = len(sql)
+
+    while index < length:
+        character = sql[index]
+
+        if character.isspace():
+            index += 1
+        elif sql.startswith('--', index):
+            index += 2
+            while index < length and sql[index] not in '\r\n':
+                index += 1
+        elif sql.startswith('/*', index):
+            index += 2
+            comment_depth = 1
+            while index < length and comment_depth:
+                if sql.startswith('/*', index):
+                    comment_depth += 1
+                    index += 2
+                elif sql.startswith('*/', index):
+                    comment_depth -= 1
+                    index += 2
+                else:
+                    index += 1
+        elif character in ("'", '"', '`'):
+            quote = character
+            index += 1
+            while index < length:
+                if sql[index] == quote:
+                    if index + 1 < length and sql[index + 1] == quote:
+                        index += 2
+                    else:
+                        index += 1
+                        break
+                else:
+                    index += 1
+        elif character == '[':
+            index += 1
+            while index < length and sql[index] != ']':
+                index += 1
+            index += 1
+        elif character.isalpha() or character == '_':
+            start = index
+            index += 1
+            while index < length and _SQL_WORD_CHARACTER.match(sql[index]):
+                index += 1
+            yield sql[start:index].lower()
+        else:
+            index += 1
+
+
+def is_read_only_sql(sql):
+    lowered_sql = sql.lower()
+    if lowered_sql.startswith('select'):
+        return True
+
+    if not lowered_sql.startswith('with'):
+        return False
+
+    return not any(
+        word in _MODIFYING_SQL_KEYWORDS for word in _iter_sql_words(sql))
 
 
 class AsyncCursor(object):
@@ -246,8 +318,11 @@ class SqliteQueueDatabase(SqliteDatabase):
     def queue_size(self):
         return self._write_queue.qsize()
 
+    def is_read_only_sql(self, sql):
+        return is_read_only_sql(sql)
+
     def execute_sql(self, sql, params=None, timeout=None):
-        if sql.lower().startswith('select'):
+        if self.is_read_only_sql(sql):
             return self._execute(sql, params)
 
         cursor = AsyncCursor(

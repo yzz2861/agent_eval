@@ -872,6 +872,10 @@ Stop the writer thread on application shutdown (waits for pending writes):
 Read queries work as normal. Open and close the connection per-request as you
 would with any other database. Only writes are funneled through the queue.
 
+Read-only ``WITH``/CTE queries are classified by their actual SQL effect:
+``WITH ... SELECT`` runs directly on the calling connection, while a CTE used
+by ``INSERT``, ``UPDATE`` or ``DELETE`` is routed through the writer thread.
+
 Transactions are not supported. Because writes from different threads
 are interleaved, there is no way to guarantee that the statements in a
 transaction from one thread execute atomically without statements from
@@ -2828,4 +2832,3 @@ STRING
    SequenceMatcher's algorithm.
 
    .. note:: Only available if you compiled the ``_sqlite_udf`` extension.
-
