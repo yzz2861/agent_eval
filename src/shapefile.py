@@ -4710,6 +4710,19 @@ def _try_to_flush_file_obj(f: WriteSeekableBinStream | str | None) -> None:
         pass
 
 
+def _truncate_writable_file(
+    f: WriteSeekableBinStream,
+    size_B: int,
+) -> None:
+    truncate = getattr(f, "truncate", None)
+    if truncate is None:
+        raise ShapefileException(
+            "Cannot roll back a shape record because the supplied file object "
+            "does not support truncate(size)."
+        )
+    truncate(size_B)
+
+
 class _WriterBase(_HasExitStack):
     _ctx = _WriteableFileCtx(ext=".shp")
 
@@ -5266,6 +5279,39 @@ class ShpWriter(_WriterBase):
         # Write to file
         return self._shp_record(s)
 
+    def _record_state(
+        self,
+    ) -> tuple[int, int, int | None, BBox | None, ZBox | None, MBox | None]:
+        return (
+            self.shpNum,
+            self._num_bytes_written,
+            self.shapeType,
+            self._bbox,
+            self._zbox,
+            self._mbox,
+        )
+
+    def _restore_record_state(
+        self,
+        state: tuple[int, int, int | None, BBox | None, ZBox | None, MBox | None],
+    ) -> None:
+        (
+            self.shpNum,
+            self._num_bytes_written,
+            self.shapeType,
+            self._bbox,
+            self._zbox,
+            self._mbox,
+        ) = state
+
+    def rollback_shape(
+        self,
+        state: tuple[int, int, int | None, BBox | None, ZBox | None, MBox | None],
+    ) -> None:
+        self._restore_record_state(state)
+        self.file.seek(self._num_bytes_written)
+        _truncate_writable_file(self.file, self._num_bytes_written)
+
     def _shp_record(self, s: Shape) -> tuple[int, int]:
         """Appends s to the file.  Returns shape's offset and length in Bytes"""
         offset = self.file.tell()
@@ -5370,6 +5416,10 @@ class ShxWriter(_WriterBase):
         offset_16bw, length_16bw = offset_B // 2, length_B // 2
         f.write(pack(">2i", offset_16bw, length_16bw))
 
+    def rollback_record(self, file_size_B: int) -> None:
+        self.file.seek(file_size_B)
+        _truncate_writable_file(self.file, file_size_B)
+
     def _header(self) -> None:
         # 100 B were already reserved for the header, with any recs written
         # afterwards, so check file size now when it's already at EOF
@@ -5427,6 +5477,8 @@ class Writer(_HasExitStack):
         self._shp_writer: ShpWriter | None = None
         self._shx_writer: ShxWriter | None = None
         self._dbf_writer: DbfWriter | None = None
+        self._pending_shape_state = None
+        self._pending_shx_size = None
         self.exit_stack = ExitStack()
         if target is not None:
             if shp or shx or dbf:
@@ -5536,9 +5588,22 @@ class Writer(_HasExitStack):
         # Balance if already not balanced
         if self.autoBalance and self.dbf_writer.recNum < self.shp_writer.shpNum:
             self.balance()
-        offset_B, length_B = self.shp_writer.shape(s)
-        if self._shx:
-            self.shx_writer._shx_record(offset_B, length_B)
+        shp_state = None
+        shx_size = None
+        if self._dbf_writer and self.dbf_writer.recNum == self.shp_writer.shpNum:
+            shp_state = self.shp_writer._record_state()
+            if self._shx_writer is not None:
+                shx_size = self.shx_writer.file.tell()
+        try:
+            offset_B, length_B = self.shp_writer.shape(s)
+            if self._shx:
+                self.shx_writer._shx_record(offset_B, length_B)
+        except Exception:
+            self._pending_shape_state = None
+            self._pending_shx_size = None
+            raise
+        self._pending_shape_state = shp_state
+        self._pending_shx_size = shx_size
 
     def record(
         self,
@@ -5548,7 +5613,20 @@ class Writer(_HasExitStack):
         # Balance if already not balanced
         if self.autoBalance and self.dbf_writer.recNum > self.shp_writer.shpNum:
             self.balance()
-        self.dbf_writer.record(*recordList, **recordDict)
+        shp_state = self._pending_shape_state
+        shx_size = self._pending_shx_size
+        try:
+            self.dbf_writer.record(*recordList, **recordDict)
+        except Exception:
+            if shp_state is not None:
+                self.shp_writer.rollback_shape(shp_state)
+                if self._shx_writer is not None and shx_size is not None:
+                    self.shx_writer.rollback_record(shx_size)
+                self._pending_shape_state = None
+                self._pending_shx_size = None
+            raise
+        self._pending_shape_state = None
+        self._pending_shx_size = None
 
     record.__doc__ = DbfWriter.__doc__
 

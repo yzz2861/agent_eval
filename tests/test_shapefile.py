@@ -9,6 +9,7 @@ import json
 import os.path
 import shutil
 import struct
+import tracemalloc
 from pathlib import Path
 
 # third party deps
@@ -1964,6 +1965,107 @@ def test_write_partial_record(tmpdir):
             assert record == expected
 
         assert len(reader.records()) == 4
+
+
+def test_failed_attribute_record_rolls_back_shape_and_can_continue(tmpdir):
+    filename = tmpdir.join("test.shp").strpath
+    writer = shapefile.Writer(filename, encoding="ascii")
+    writer.field("name", "C", size=10)
+
+    for index in range(200):
+        writer.point(index, index)
+        writer.record(f"valid-{index}")
+
+    writer.point(200, 200)
+    with pytest.raises(UnicodeEncodeError):
+        writer.record("\u00e9")
+
+    assert writer.shpNum == 200
+    assert writer.recNum == 200
+
+    writer.point(201, 201)
+    writer.record("recovered")
+    writer.close()
+
+    with shapefile.Reader(filename) as reader:
+        assert reader.numShapes == 201
+        assert reader.numRecords == 201
+        assert reader.record(0)[0] == "valid-0"
+        assert reader.record(199)[0] == "valid-199"
+        assert reader.record(200)[0] == "recovered"
+        assert reader.shape(200).points == [(201.0, 201.0)]
+
+
+def test_failed_attribute_record_uses_truncation_without_rewriting_data(tmpdir):
+    class TrackingStream:
+        def __init__(self):
+            self.stream = io.BytesIO()
+            self.read_calls = 0
+            self.write_sizes = []
+
+        def write(self, data):
+            self.write_sizes.append(len(data))
+            return self.stream.write(data)
+
+        def read(self, size=-1):
+            self.read_calls += 1
+            return self.stream.read(size)
+
+        def seek(self, offset, whence=0):
+            return self.stream.seek(offset, whence)
+
+        def tell(self):
+            return self.stream.tell()
+
+        def truncate(self, size=None):
+            return self.stream.truncate(size)
+
+    shp = TrackingStream()
+    shx = TrackingStream()
+    dbf = TrackingStream()
+    writer = shapefile.Writer(
+        shp=shp,
+        shx=shx,
+        dbf=dbf,
+        encoding="ascii",
+    )
+    writer.field("name", "C", size=10)
+
+    for index in range(200):
+        writer.point(index, index)
+        writer.record(f"valid-{index}")
+
+    writer.point(200, 200)
+    shp.read_calls = 0
+    shx.read_calls = 0
+    dbf.read_calls = 0
+    shp.write_sizes.clear()
+    shx.write_sizes.clear()
+    dbf.write_sizes.clear()
+
+    tracemalloc.start()
+    current_before, peak_before = tracemalloc.get_traced_memory()
+    with pytest.raises(UnicodeEncodeError):
+        writer.record("\u00e9")
+    current_after, peak_after = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert peak_after - peak_before < 256 * 1024
+    assert current_after - current_before < 256 * 1024
+    assert (shp.read_calls, shx.read_calls, dbf.read_calls) == (0, 0, 0)
+    assert shp.write_sizes == []
+    assert shx.write_sizes == []
+    assert sum(dbf.write_sizes) == 0
+    assert writer.shpNum == 200
+    assert writer.recNum == 200
+
+    writer.close()
+    shp.stream.seek(0)
+    shx.stream.seek(0)
+    dbf.stream.seek(0)
+    with shapefile.Reader(shp=shp.stream, shx=shx.stream, dbf=dbf.stream) as reader:
+        assert len(reader) == 200
+        assert reader.record(199)[0] == "valid-199"
 
 
 def test_write_geojson(tmpdir):
