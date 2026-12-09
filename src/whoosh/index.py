@@ -519,13 +519,25 @@ class FileIndex(Index):
             # It removes any readers it reuses from the "reusable" dictionary,
             # so later we can close any readers left in the dictionary.
             def segreader(segment):
-                if segment in reusable:
-                    r = reusable[segment]
-                    del reusable[segment]
-                    return r
-                else:
-                    return SegmentReader(storage, schema, segment,
-                                         generation=generation)
+                old_reader = reusable.pop(segment, None)
+                if old_reader is not None:
+                    old_segment = old_reader.segment()
+                    try:
+                        compatible = (
+                            old_segment is not None
+                            and segment.doc_count_all() == old_segment.doc_count_all()
+                            and frozenset(segment.deleted_docs())
+                            == frozenset(old_segment.deleted_docs())
+                        )
+                    except NotImplementedError:
+                        compatible = False
+
+                    if compatible:
+                        return old_reader
+                    old_reader.close()
+
+                return SegmentReader(storage, schema, segment,
+                                     generation=generation)
 
             if len(segments) == 1:
                 # This index has one segment, so return a SegmentReader object

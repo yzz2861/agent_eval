@@ -56,7 +56,7 @@ class WeightingModel(object):
 
         parent = searcher.get_parent()
         n = parent.doc_frequency(fieldname, text)
-        dc = parent.doc_count_all()
+        dc = parent.doc_count() or 1
         return log(dc / (n + 1)) + 1
 
     def scorer(self, searcher, fieldname, text, qf=1):
@@ -426,7 +426,7 @@ class PL2Scorer(WeightLengthScorer):
         # global statistics, so get them from the top-level searcher
         parent = searcher.get_parent()  # Returns self if no parent
         self.cf = parent.frequency(fieldname, text)
-        self.dc = parent.doc_count_all()
+        self.dc = parent.doc_count() or 1
         self.avgfl = parent.avg_field_length(fieldname) or 1
 
         self.c = c

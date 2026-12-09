@@ -609,6 +609,8 @@ class SegmentReader(IndexReader):
         self._segment = segment
         self._segid = self._segment.segment_id()
         self._gen = generation
+        self._live_term_info_cache = {}
+        self._live_field_stats_cache = {}
 
         # self.files is a storage object from which to load the segment files.
         # This is different from the general storage (which will be used for
@@ -718,16 +720,22 @@ class SegmentReader(IndexReader):
     def field_length(self, fieldname):
         if self.is_closed:
             raise ReaderClosed
+        if self.deleted_docs_set:
+            return self._live_field_stats(fieldname)[0]
         return self._perdoc.field_length(fieldname)
 
     def min_field_length(self, fieldname):
         if self.is_closed:
             raise ReaderClosed
+        if self.deleted_docs_set:
+            return self._live_field_stats(fieldname)[1]
         return self._perdoc.min_field_length(fieldname)
 
     def max_field_length(self, fieldname):
         if self.is_closed:
             raise ReaderClosed
+        if self.deleted_docs_set:
+            return self._live_field_stats(fieldname)[2]
         return self._perdoc.max_field_length(fieldname)
 
     def doc_field_length(self, docnum, fieldname, default=0):
@@ -771,6 +779,8 @@ class SegmentReader(IndexReader):
     def term_info(self, fieldname, text):
         self._test_field(fieldname)
         text = self._text_to_bytes(fieldname, text)
+        if self.deleted_docs_set:
+            return self._live_term_info(fieldname, text)
         try:
             return self._terms.term_info(fieldname, text)
         except KeyError:
@@ -789,6 +799,10 @@ class SegmentReader(IndexReader):
         if self.is_closed:
             raise ReaderClosed
         schema = self.schema
+        if self.deleted_docs_set:
+            return ((term, self.term_info(*term))
+                    for term, _ in self._terms.items()
+                    if term[0] in schema)
         return ((term, terminfo) for term, terminfo in self._terms.items()
                 if term[0] in schema)
 
@@ -796,14 +810,22 @@ class SegmentReader(IndexReader):
         self._test_field(fieldname)
         schema = self.schema
         text = self._text_to_bytes(fieldname, text)
-        for term, terminfo in self._terms.items_from(fieldname, text):
+        for term, raw_info in self._terms.items_from(fieldname, text):
             if term[0] not in schema:
                 continue
-            yield (term, terminfo)
+            if self.deleted_docs_set:
+                yield (term, self.term_info(*term))
+            else:
+                yield (term, raw_info)
 
     def frequency(self, fieldname, text):
         self._test_field(fieldname)
         text = self._text_to_bytes(fieldname, text)
+        if self.deleted_docs_set:
+            try:
+                return self._live_term_info(fieldname, text).weight()
+            except (KeyError, TermNotFound):
+                return 0
         try:
             return self._terms.frequency(fieldname, text)
         except KeyError:
@@ -812,10 +834,60 @@ class SegmentReader(IndexReader):
     def doc_frequency(self, fieldname, text):
         self._test_field(fieldname)
         text = self._text_to_bytes(fieldname, text)
+        if self.deleted_docs_set:
+            try:
+                return self._live_term_info(fieldname, text).doc_frequency()
+            except (KeyError, TermNotFound):
+                return 0
         try:
             return self._terms.doc_frequency(fieldname, text)
         except KeyError:
             return 0
+
+    def _live_term_info(self, fieldname, text):
+        cache = self._live_term_info_cache
+        cache_key = (fieldname, text)
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        live_info = TermInfo()
+        matcher = self.postings(fieldname, text)
+        while matcher.is_active():
+            docnum = matcher.id()
+            length = self.doc_field_length(docnum, fieldname, 0)
+            live_info.add_posting(docnum, matcher.weight(),
+                                  length if length else None)
+            matcher.next()
+
+        if live_info.doc_frequency() == 0:
+            live_info._minlength = 0
+            live_info._maxlength = 0
+
+        cache[cache_key] = live_info
+        return live_info
+
+    def _live_field_stats(self, fieldname):
+        cache = self._live_field_stats_cache
+        if fieldname in cache:
+            return cache[fieldname]
+
+        total = 0
+        minimum = None
+        maximum = 0
+        for docnum in self.all_doc_ids():
+            length = self.doc_field_length(docnum, fieldname, 0) or 0
+            total += length
+            if minimum is None or length < minimum:
+                minimum = length
+            if length > maximum:
+                maximum = length
+
+        if minimum is None:
+            minimum = 0
+        stats = (total, minimum, maximum)
+        cache[fieldname] = stats
+        return stats
 
     @cached_property
     def deleted_docs_set(self):
@@ -1252,9 +1324,10 @@ class MultiReader(IndexReader):
 def combine_terminfos(tis):
     if len(tis) == 1:
         ti, offset = tis[0]
-        ti._minid += offset
-        ti._maxid += offset
-        return ti
+        return TermInfo(ti.weight(), ti.doc_frequency(), ti.min_length(),
+                         ti.max_length(), ti.max_weight(),
+                         None if ti.min_id() is None else ti.min_id() + offset,
+                         None if ti.max_id() is None else ti.max_id() + offset)
 
     # Combine the various statistics
     w = sum(ti.weight() for ti, _ in tis)

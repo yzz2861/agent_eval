@@ -259,7 +259,7 @@ class Searcher(object):
     def avg_field_length(self, fieldname, default=None):
         if not self.schema[fieldname].scorable:
             return default
-        return self.field_length(fieldname) / (self._doccount or 1)
+        return self.field_length(fieldname) / (self.doc_count() or 1)
 
     def reader(self):
         """Returns the underlying :class:`~whoosh.reading.IndexReader`.
