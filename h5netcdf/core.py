@@ -11,6 +11,12 @@ from packaging import version
 
 from . import __version__
 from .attrs import Attributes
+from .dimension_assurance import (
+    DimensionAssociationWarning,
+)
+from .dimension_assurance import (
+    inspect_variable as _inspect_dimension_association,
+)
 from .dimensions import Dimension, Dimensions, _check_classic_unlimited
 from .utils import (
     CompatibilityError,
@@ -393,6 +399,7 @@ class BaseVariable(BaseObject):
     def __init__(self, parent, name, dimensions=None):
         super().__init__(parent, name)
         self._dimensions = dimensions
+        self._dimension_association_report = None
         self._initialized = True
 
     @property
@@ -458,6 +465,13 @@ class BaseVariable(BaseObject):
                     # extract wanted dimension name
                     name = dim_names[phony_dims[dimsize]].split("/")[-1]
                     phony_dims[dimsize] += 1
+                    warnings.warn(
+                        f"variable {self.name!r} axis {axis} has no attached "
+                        f"dimension scale; assigning {name!r} from a matching "
+                        "length is provisional and does not prove the source",
+                        DimensionAssociationWarning,
+                        stacklevel=2,
+                    )
             dims.append(name)
         return tuple(dims)
 
@@ -583,6 +597,18 @@ class BaseVariable(BaseObject):
         if self._dimensions is None:
             self._dimensions = self._lookup_dimensions()
         return self._dimensions
+
+    @property
+    def dimension_association_report(self):
+        """Return evidence-graded dimension association report for this variable."""
+        if self._dimension_association_report is None:
+            self._dimension_association_report = _inspect_dimension_association(self)
+        return self._dimension_association_report
+
+    @property
+    def dimension_evidence(self):
+        """Return per-axis evidence and provisional/verified status."""
+        return self.dimension_association_report.axes
 
     @property
     def shape(self):
@@ -1985,6 +2011,36 @@ class File(Group):
                 create_phony_dimensions(grp[name])
 
         create_phony_dimensions(self)
+
+    def read_coordinate_catalog(self, **kwargs):
+        """Read the independent coordinate/dimension-scale catalog."""
+        from .dimension_assurance import read_coordinate_catalog as _read_catalog
+
+        return _read_catalog(self._h5file, **kwargs)
+
+    def audit_dimension_associations(self, variable=None, **kwargs):
+        """Audit one variable or every variable with evidence grades."""
+        if variable is None:
+            from .dimension_assurance import audit_file as _audit_file
+
+            return _audit_file(self._h5file, **kwargs)
+        return _inspect_dimension_association(self, variable, **kwargs)
+
+    def repair_dimension_association(self, variable, axis=0, coordinate=None, **kwargs):
+        """Repair a proven missing scale link through this file handle."""
+        if not self._writable:
+            raise RuntimeError("H5NetCDF: Write to read only")
+        from .dimension_assurance import (
+            repair_dimension_association as _repair_association,
+        )
+
+        return _repair_association(
+            self._h5file,
+            variable=variable,
+            axis=axis,
+            coordinate=coordinate,
+            **kwargs,
+        )
 
     def _check_valid_netcdf_dtype(self, dtype):
         dtype = np.dtype(dtype)

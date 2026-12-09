@@ -7,6 +7,13 @@ Development version (unreleased):
 - Fix legacy API writes with negative indices on unlimited dimensions, which were dropped or written to the wrong record (:issue:`340`, :pull:`341`) by `AryanRG <https://github.com/AryanRG>`_
   Legacy scalar writes accept a full slice (``[:]``) and raise ``IndexError`` for integer indices.
 
+- Add evidence-graded dimension association inspection and repair in
+  h5netcdf.dimension_assurance. Coordinate scales are read independently;
+  direct scale references and NetCDF dimension IDs are verified, while equal
+  length alone remains provisional and same-length sources are never mixed.
+  Proven associations can be repaired and reopened for verification, with a
+  256 KiB metadata decoding budget for the bounded inspection path.
+
 Version 1.8.3 (November 11th, 2026):
 
 - Fix HDF 1.10 compatibility CI run, which broke with ubuntu-26.04, use GCC 13 in CI (:pull:`336`) by `Kai Mühlbauer <https://github.com/kmuehlbauer>`_

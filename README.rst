@@ -314,6 +314,49 @@ to group access time. The created phony dimension naming will differ from
   f = h5netcdf.File("mydata.h5", mode="r", phony_dims="access")
   ...
 
+.. _dimension assurance:
+
+Evidence-graded dimension associations
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Missing dimension scales can make a length-only fallback ambiguous. The
+h5netcdf.dimension_assurance module separates verified associations from
+provisional same-length candidates and never treats coordinate length as
+proof of source identity.
+
+.. code-block:: python
+
+    from h5netcdf import (
+        inspect_variable,
+        read_coordinate_catalog,
+        repair_dimension_association,
+    )
+
+    catalog = read_coordinate_catalog("merged.nc")
+    report = inspect_variable("merged.nc", "rain")
+    axis = report.axes[0]
+
+    if axis.status == "provisional":
+        print(axis.dimension, axis.tentative_dimensions, axis.warnings)
+    elif axis.repair_required:
+        repaired = repair_dimension_association("merged.nc", "rain")
+        print(repaired.h5netcdf_dimensions)
+
+Verified axes have a direct HDF5 scale reference or a matching NetCDF
+dimension ID. Provisional axes retain one or more same-length coordinate
+sources and are not repaired automatically. When structural evidence is
+complete, repair reattaches the scale, reconciles NetCDF coordinate IDs,
+reopens the file with h5netcdf, and verifies the reported dimensions.
+Inspection reads metadata and dimension links only; the default metadata
+decoding budget is 256 KiB and variable data chunks are not scanned.
+
+The same report and repair workflow are available from the command line:
+
+.. code-block:: console
+
+    python -m h5netcdf.dimension_assurance inspect merged.nc --variable rain
+    python -m h5netcdf.dimension_assurance repair merged.nc --variable rain
+
 .. rubric:: Footnotes
 
 .. [#] Keyword default setting ``phony_dims=None`` for backwards compatibility.

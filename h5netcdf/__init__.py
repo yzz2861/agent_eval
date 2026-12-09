@@ -14,3 +14,25 @@ except Exception:
     __version__ = "999"
 
 from .core import CompatibilityError, Dimension, File, Group, Variable  # noqa
+from .dimension_assurance import (  # noqa: F401
+    CoordinateAxis,
+    CoordinateCatalog,
+    CoordinateCandidate,
+    DimensionAssuranceError,
+    DimensionAuditReport,
+    AxisAssociation,
+    DimensionAssociationWarning,
+    Evidence,
+    MetadataBudgetExceeded,
+    MetadataMeter,
+    RepairReport,
+    RepairVerificationError,
+    UnprovenDimensionError,
+    VariableAssociationReport,
+    audit_file,
+    inspect_dimension_associations,
+    inspect_variable,
+    read_coordinate_catalog,
+    repair_dimension_association,
+    restore_unknown_dim_scale,
+)

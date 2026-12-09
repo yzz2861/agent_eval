@@ -21,3 +21,14 @@ This page provides an auto-generated summary of h5netcdf's new API.
    CompoundType
    EnumType
    VLType
+   read_coordinate_catalog
+   inspect_variable
+   audit_file
+   repair_dimension_association
+   CoordinateCatalog
+   CoordinateAxis
+   DimensionAuditReport
+   VariableAssociationReport
+   AxisAssociation
+   RepairReport
+   DimensionAssociationWarning
