@@ -1,5 +1,6 @@
+import re
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 
 from .memtable import MemTable, SortedKeyList
 from .sstable import SSTable
@@ -17,11 +18,13 @@ class SoonerDB:
         if not self.path.exists():
             self.path.mkdir(parents=True, exist_ok=True)
         self.memtable_items_limit = memtable_items_limit
+        self._generation = self._read_generation()
         self._memtable = MemTable()
         self._sstables = SortedKeyList(key=lambda x: str(x.path))
         self._wal = WAL(self.path / 'wal.dat')
         self._wal.restore(self._memtable)
         self._load_sstables()
+        self._cleanup_stale_sstables()
         self._merge_sstables()
         self._merge_daemon = MergeThread(
             merge_fn=self._merge_sstables,
@@ -85,13 +88,14 @@ class SoonerDB:
         return len(self._memtable) == 0
 
     def clear(self):
-        old_tables = self._sstables[:]
         with write_mutex:
+            self._generation += 1
             self._memtable.clear()
             self._wal.clear()
             self._sstables.clear()
-        for table in old_tables:
-            table.delete()
+            self._write_generation()
+
+        Thread(target=self._cleanup_stale_sstables, daemon=True).start()
 
     def items(self):
         return iter(self)
@@ -103,27 +107,97 @@ class SoonerDB:
         # dump memtable to sstable
         # add sstable to the list
         # clear memtable and wal log
-        self._sstables.add(SSTable(self.path, self._memtable))
+        self._sstables.add(SSTable(
+            self.path,
+            self._memtable,
+            generation=self._generation,
+        ))
         self._memtable = MemTable()
         self._wal.clear()
 
     def _load_sstables(self):
         for sstable_file in self.path.glob('sst_*.dat'):
-            self._sstables.add(SSTable(sstable_file))
+            if self._sstable_generation(sstable_file) == self._generation:
+                self._sstables.add(SSTable(sstable_file))
+
+    @property
+    def _generation_path(self):
+        return self.path / 'generation'
+
+    def _read_generation(self):
+        try:
+            return int(self._generation_path.read_text().strip())
+        except (FileNotFoundError, ValueError):
+            return 0
+
+    def _write_generation(self):
+        temp_path = self._generation_path.with_name('generation.tmp')
+        temp_path.write_text(str(self._generation))
+        temp_path.replace(self._generation_path)
+
+    @staticmethod
+    def _sstable_generation(sstable_file):
+        match = re.match(r'sst_g(\d+)_', sstable_file.name)
+        if match is None:
+            return 0
+        return int(match.group(1))
+
+    def _cleanup_stale_sstables(self):
+        for sstable_file in self.path.glob('sst_*'):
+            try:
+                if self._sstable_generation(sstable_file) != self._generation:
+                    sstable_file.unlink()
+            except OSError:
+                pass
 
     def _merge_sstables(self):
-        if len(self._sstables) < 2:
-            return
+        with write_mutex:
+            if len(self._sstables) < 2:
+                return
+            generation = self._generation
+            old_tables = self._sstables[:]
 
         # all merge can be done without locking
-        old_tables = self._sstables[:]
-        memtable = SSTable.merge_all(*reversed(self._sstables))
-        merged_sstable = SSTable(self.path, memtable)
+        merged_sstable = None
+        stale = False
+        try:
+            memtable = SSTable.merge_all(*reversed(old_tables))
+            merged_sstable = SSTable(
+                self.path,
+                memtable,
+                staged=True,
+                generation=generation,
+            )
 
-        with write_mutex:
-            self._sstables.add(merged_sstable)
-            for table in old_tables:
-                self._sstables.remove(table)
+            if generation != self._generation:
+                stale = True
+            else:
+                merged_sstable.publish()
+
+            if not stale:
+                with write_mutex:
+                    if generation != self._generation:
+                        stale = True
+                    else:
+                        self._sstables.add(merged_sstable)
+                        for table in old_tables:
+                            self._sstables.remove(table)
+
+        except Exception:
+            if merged_sstable is not None:
+                with write_mutex:
+                    self._sstables.discard(merged_sstable)
+                merged_sstable.delete()
+            self._cleanup_stale_sstables()
+            return
+
+        if stale:
+            merged_sstable.delete()
+            self._cleanup_stale_sstables()
+            return
 
         for table in old_tables:
-            table.delete()
+            try:
+                table.delete()
+            except Exception:
+                pass

@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -8,11 +9,25 @@ from .merge import merge_iterables
 
 class SSTable:
 
-    def __init__(self, path, memtable: MemTable = None):
+    def __init__(self, path, memtable: MemTable = None, staged: bool = False,
+                 generation=None):
         self.path = Path(path)
+        self._final_path = None
         if self.path.is_dir():
             when = datetime.utcnow().isoformat().replace(':', '_')
-            self.path = self.path / f'sst_{when}.dat'
+            if generation is None:
+                name = f'sst_{when}.dat'
+            else:
+                name = f'sst_g{generation:08d}_{when}.dat'
+            final_path = self.path / name
+            if staged:
+                self._final_path = final_path
+                self.path = final_path.with_name(f'{final_path.name}.{id(self)}.tmp')
+            else:
+                self.path = final_path
+        elif staged:
+            self._final_path = self.path
+            self.path = self.path.with_name(f'{self.path.name}.{id(self)}.tmp')
 
         self.index_path = self.path.with_name(self.path.name + '.index')
         self.search_index = MemTable()
@@ -25,6 +40,21 @@ class SSTable:
             self._write_sstable_from_memtable(memtable)
         else:
             raise ValueError(f"Cannot initialize SSTable file {self.path}.")
+
+    def publish(self):
+        """Move a staged table to its final on-disk location."""
+        if self._final_path is None:
+            return self
+
+        final_path = self._final_path
+        final_index_path = final_path.with_name(final_path.name + '.index')
+
+        os.replace(str(self.path), str(final_path))
+        self.path = final_path
+        os.replace(str(self.index_path), str(final_index_path))
+        self.index_path = final_index_path
+        self._final_path = None
+        return self
 
     def __repr__(self):
         return f'{self.__class__.__name__}("{self.path}")'
@@ -72,8 +102,11 @@ class SSTable:
                 yield key, value
 
     def delete(self):
-        self.path.unlink()
-        self.index_path.unlink()
+        for path in (self.path, self.index_path):
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
     @staticmethod
     def merge_all(*sstables):
