@@ -19,6 +19,12 @@ from unittest import mock
 import pytest
 
 import diskcache as dc
+from diskcache.core import (
+    MODE_BINARY,
+    PENDING_DIR,
+    _claim_filename,
+    _claim_name,
+)
 
 pytestmark = pytest.mark.filterwarnings('ignore', category=dc.EmptyDirWarning)
 
@@ -110,6 +116,32 @@ class SHA256FilenameDisk(dc.Disk):
         filename = hashlib.sha256(key).hexdigest()[:32]
         full_path = op.join(self._directory, filename)
         return filename, full_path
+
+
+class PendingStoreDisk(dc.Disk):
+    def store(self, value, read, key=dc.UNKNOWN, claim=None):
+        if claim is None or key != 'pending':
+            return super().store(value, read, key=key)
+
+        claim_name = op.basename(claim.name)
+        filename = _claim_filename(claim_name.rsplit('.', 2)[0])
+        full_path = op.join(self._directory, filename)
+        full_dir, _ = op.split(full_path)
+        os.makedirs(full_dir, exist_ok=True)
+
+        claim.seek(0)
+        claim.truncate()
+        claim.write(filename.encode('utf-8'))
+        claim.flush()
+
+        with open(full_path, 'xb') as writer:
+            PENDING_STORE_EVENT.wait(10)
+            writer.write(value)
+
+        return len(value), MODE_BINARY, filename, None
+
+
+PENDING_STORE_EVENT = threading.Event()
 
 
 def test_custom_filename_disk():
@@ -592,6 +624,111 @@ def test_check(cache):
         cache.check(fix=True)
 
     assert len(cache.check()) == 0  # Should display no warnings.
+
+
+def test_check_preserves_active_pending_write():
+    PENDING_STORE_EVENT.clear()
+    value = b'x' * dc.DEFAULT_SETTINGS['disk_min_file_size']
+
+    with dc.Cache(disk=PendingStoreDisk) as cache:
+        for number in range(110):
+            cache[number] = value
+
+        thread_error = []
+
+        def write_pending():
+            try:
+                cache.set('pending', value, retry=True)
+            except BaseException as error:
+                thread_error.append(error)
+
+        thread = threading.Thread(target=write_pending)
+        thread.start()
+
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            pending_dir = op.join(cache.directory, PENDING_DIR)
+            if op.isdir(pending_dir) and os.listdir(pending_dir):
+                claim_path = op.join(
+                    pending_dir, os.listdir(pending_dir)[0]
+                )
+                with open(claim_path, 'rb') as claim:
+                    if claim.read():
+                        break
+            time.sleep(0.001)
+        else:
+            raise AssertionError('pending write was not observed')
+
+        orphan_path = op.join(cache.directory, 'orphan.val')
+        with open(orphan_path, 'wb') as writer:
+            writer.write(b'orphan')
+
+        start = time.perf_counter()
+        result = cache.check(fix=True)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.2
+        assert op.exists(orphan_path) is False
+        assert not any(
+            'stale claim' in str(item.message) for item in result
+        )
+
+        PENDING_STORE_EVENT.set()
+        thread.join(10)
+        assert not thread.is_alive()
+        assert not thread_error
+
+        cache.close()
+        reopened = dc.Cache(cache.directory)
+        assert reopened['pending'] == value
+        reopened.close()
+
+    shutil.rmtree(cache.directory, ignore_errors=True)
+
+
+def test_check_removes_stale_claim():
+    value = b'x' * dc.DEFAULT_SETTINGS['disk_min_file_size']
+
+    with dc.Cache() as cache:
+        cache['committed'] = value
+        claim_dir = op.join(cache.directory, PENDING_DIR)
+        os.makedirs(claim_dir, exist_ok=True)
+        orphan_path = op.join(cache.directory, 'ab', 'orphan.val')
+        os.makedirs(op.dirname(orphan_path), exist_ok=True)
+        with open(orphan_path, 'wb') as writer:
+            writer.write(b'orphan')
+        claim_name = '%s.deadbeef.claim' % _claim_name('ab/orphan.val')
+        claim_path = op.join(claim_dir, claim_name)
+        with open(claim_path, 'wb') as writer:
+            writer.write(
+                op.relpath(orphan_path, cache.directory).encode('utf-8')
+            )
+
+        cache.check(fix=True)
+        assert op.exists(orphan_path) is False
+        assert op.exists(claim_path) is False
+
+        assert cache['committed'] == value
+
+    shutil.rmtree(cache.directory, ignore_errors=True)
+
+
+def test_check_handles_malformed_claim_name():
+    with dc.Cache() as cache:
+        claim_dir = op.join(cache.directory, PENDING_DIR)
+        os.makedirs(claim_dir, exist_ok=True)
+        claim_path = op.join(claim_dir, 'not-hex.claim')
+        with open(claim_path, 'wb') as writer:
+            writer.write(b'ab/orphan.val')
+
+        orphan_path = op.join(cache.directory, 'orphan.val')
+        with open(orphan_path, 'wb') as writer:
+            writer.write(b'orphan')
+
+        cache.check(fix=True)
+        assert not op.exists(claim_path)
+        assert not op.exists(orphan_path)
+
+    shutil.rmtree(cache.directory, ignore_errors=True)
 
 
 def test_integrity_check(cache):

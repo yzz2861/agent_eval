@@ -6,6 +6,7 @@ import contextlib as cl
 import errno
 import functools as ft
 import io
+import inspect
 import json
 import os
 import os.path as op
@@ -18,6 +19,55 @@ import threading
 import time
 import warnings
 import zlib
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
+
+def _lock_file(descriptor):
+    """Acquire an exclusive advisory lock on an open file."""
+    if fcntl is not None:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+    else:
+        msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+
+
+def _try_lock_file(descriptor):
+    """Try to acquire an exclusive advisory lock on an open file."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+    else:
+        try:
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EDEADLK):
+                raise
+            return False
+    return True
+
+
+def _claim_name(filename):
+    """Return a pending claim name encoding a relative value filename."""
+    return codecs.encode(filename.encode('utf-8'), 'hex').decode()
+
+
+def _claim_filename(claim_name):
+    """Return the value filename encoded in a pending claim name."""
+    return bytes.fromhex(claim_name).decode('utf-8')
+
+
+def _within_directory(directory, path):
+    """Return True when path is contained by directory."""
+    try:
+        return op.commonpath([directory, path]) == directory
+    except ValueError:
+        return False
 
 
 def full_name(func):
@@ -44,6 +94,8 @@ MODE_RAW = 1
 MODE_BINARY = 2
 MODE_TEXT = 3
 MODE_PICKLE = 4
+
+PENDING_DIR = 'pending'
 
 DEFAULT_SETTINGS = {
     'statistics': 0,  # False
@@ -176,19 +228,58 @@ class Disk:
         else:
             return pickle.load(io.BytesIO(key))
 
-    def store(self, value, read, key=UNKNOWN):
+    def store(self, value, read, key=UNKNOWN, claim=None):
         """Convert `value` to fields size, mode, filename, and value for Cache
         table.
 
         :param value: value to convert
         :param bool read: True when value is file-like object
         :param key: key for item (default UNKNOWN)
+        :param claim: open claim file for in-progress file storage
         :return: (size, mode, filename, value) tuple for Cache table
 
         """
         # pylint: disable=unidiomatic-typecheck
         type_value = type(value)
         min_file_size = self.min_file_size
+
+        def write(full_path, iterator, mode, encoding=None):
+            if claim is None:
+                return self._write(full_path, iterator, mode, encoding)
+
+            full_dir, _ = op.split(full_path)
+            with cl.suppress(OSError):
+                os.makedirs(full_dir)
+
+            for count in range(1, 11):
+                try:
+                    writer = open(full_path, mode, encoding=encoding)
+                except OSError:
+                    if count == 10:
+                        raise
+                    continue
+
+                with writer:
+                    size = 0
+                    for chunk in iterator:
+                        size += len(chunk)
+                        writer.write(chunk)
+                    claim.flush()
+                    return size
+
+        planned_path = None
+        if claim is not None and hasattr(claim, 'name'):
+            claim_path = claim.name
+            pending_path = op.join(self._directory, PENDING_DIR)
+            if _within_directory(pending_path, claim_path):
+                claim_name = op.basename(claim_path)
+                if claim_name.endswith('.claim'):
+                    try:
+                        planned_path = _claim_filename(
+                            claim_name.rsplit('.', 2)[0]
+                        )
+                    except (ValueError, UnicodeError):
+                        planned_path = None
 
         if (
             (type_value is str and len(value) < min_file_size)
@@ -203,19 +294,34 @@ class Disk:
             if len(value) < min_file_size:
                 return 0, MODE_RAW, None, sqlite3.Binary(value)
             else:
-                filename, full_path = self.filename(key, value)
-                self._write(full_path, io.BytesIO(value), 'xb')
+                if planned_path is None:
+                    filename, full_path = self.filename(key, value)
+                else:
+                    filename, full_path = planned_path, op.join(
+                        self._directory, planned_path
+                    )
+                write(full_path, io.BytesIO(value), 'xb')
                 return len(value), MODE_BINARY, filename, None
         elif type_value is str:
-            filename, full_path = self.filename(key, value)
-            self._write(full_path, io.StringIO(value), 'x', 'UTF-8')
+            if planned_path is None:
+                filename, full_path = self.filename(key, value)
+            else:
+                filename, full_path = planned_path, op.join(
+                    self._directory, planned_path
+                )
+            write(full_path, io.StringIO(value), 'x', 'UTF-8')
             size = op.getsize(full_path)
             return size, MODE_TEXT, filename, None
         elif read:
             reader = ft.partial(value.read, 2**22)
-            filename, full_path = self.filename(key, value)
+            if planned_path is None:
+                filename, full_path = self.filename(key, value)
+            else:
+                filename, full_path = planned_path, op.join(
+                    self._directory, planned_path
+                )
             iterator = iter(reader, b'')
-            size = self._write(full_path, iterator, 'xb')
+            size = write(full_path, iterator, 'xb')
             return size, MODE_BINARY, filename, None
         else:
             result = pickle.dumps(value, protocol=self.pickle_protocol)
@@ -223,9 +329,78 @@ class Disk:
             if len(result) < min_file_size:
                 return 0, MODE_PICKLE, None, sqlite3.Binary(result)
             else:
-                filename, full_path = self.filename(key, value)
-                self._write(full_path, io.BytesIO(result), 'xb')
+                if planned_path is None:
+                    filename, full_path = self.filename(key, value)
+                else:
+                    filename, full_path = planned_path, op.join(
+                        self._directory, planned_path
+                    )
+                write(full_path, io.BytesIO(result), 'xb')
                 return len(result), MODE_PICKLE, filename, None
+
+    def prepare(self, value, read, key=UNKNOWN):
+        """Plan storage and protect a file-backed value before writing."""
+        # pylint: disable=unidiomatic-typecheck
+        type_value = type(value)
+        min_file_size = self.min_file_size
+
+        if (
+            (type_value is str and len(value) < min_file_size)
+            or (
+                type_value is int
+                and -9223372036854775808 <= value <= 9223372036854775807
+            )
+            or (type_value is float)
+        ):
+            return None
+
+        if type_value is bytes and len(value) < min_file_size:
+            return None
+
+        if read:
+            result = None
+        elif type_value not in (bytes, str):
+            result = pickle.dumps(value, protocol=self.pickle_protocol)
+            if not read and len(result) < min_file_size:
+                return None
+        else:
+            result = None
+
+        filename, full_path = self.filename(key, value)
+        full_dir, _ = op.split(full_path)
+        os.makedirs(full_dir, exist_ok=True)
+
+        claim_dir = op.join(self._directory, PENDING_DIR)
+        claim = None
+
+        for count in range(1, 11):
+            with cl.suppress(OSError):
+                os.makedirs(claim_dir)
+
+            claim_name = '%s.%s.claim' % (
+                _claim_name(filename),
+                codecs.encode(os.urandom(8), 'hex').decode(),
+            )
+            claim_path = op.join(claim_dir, claim_name)
+
+            try:
+                claim = open(claim_path, 'x+b')
+                break
+            except FileExistsError:
+                if count == 10:
+                    raise
+                continue
+
+        _lock_file(claim.fileno())
+        claim.write(filename.encode('utf-8'))
+        claim.flush()
+        if read or type_value is bytes:
+            mode = MODE_BINARY
+        elif type_value is str:
+            mode = MODE_TEXT
+        else:
+            mode = MODE_PICKLE
+        return filename, full_path, claim, result, mode
 
     def _write(self, full_path, iterator, mode, encoding=None):
         full_dir, _ = op.split(full_path)
@@ -359,11 +534,17 @@ class JSONDisk(Disk):
         data = super().get(key, raw)
         return json.loads(zlib.decompress(data).decode('utf-8'))
 
-    def store(self, value, read, key=UNKNOWN):
+    def store(self, value, read, key=UNKNOWN, claim=None):
         if not read:
             json_bytes = json.dumps(value).encode('utf-8')
             value = zlib.compress(json_bytes, self.compress_level)
-        return super().store(value, read, key=key)
+        return super().store(value, read, key=key, claim=claim)
+
+    def prepare(self, value, read, key=UNKNOWN):
+        if not read:
+            json_bytes = json.dumps(value).encode('utf-8')
+            value = zlib.compress(json_bytes, self.compress_level)
+        return super().prepare(value, read, key=key)
 
     def fetch(self, mode, filename, value, read):
         data = super().fetch(mode, filename, value, read)
@@ -746,6 +927,57 @@ class Cache:
                 if name is not None:
                     _disk_remove(name)
 
+    @cl.contextmanager
+    def _store(self, value, read, key=UNKNOWN):
+        """Store a file-backed value while keeping a claim until commit."""
+        pending_dir = op.join(self._directory, PENDING_DIR)
+        claim = None
+        filename = None
+
+        try:
+            prepare = getattr(self._disk, 'prepare', None)
+            if prepare is None or not self._disk_accepts_claim():
+                stored = self._disk.store(value, read, key=key)
+                yield stored
+                return
+
+            planned = prepare(value, read, key=key)
+            if planned is None:
+                stored = self._disk.store(value, read, key=key)
+                yield stored
+                return
+
+            filename, full_path, claim, prepared_value, mode = planned
+            stored = self._disk.store(
+                prepared_value if prepared_value is not None else value,
+                False if prepared_value is not None else read,
+                key=key,
+                claim=claim if self._disk_accepts_claim() else None,
+            )
+            if prepared_value is not None:
+                size, _, _, db_value = stored
+                stored = size, mode, filename, db_value
+            yield stored
+        except BaseException:
+            if filename is not None:
+                self._disk.remove(filename)
+            raise
+        finally:
+            if claim is not None:
+                claim.close()
+            if claim is not None and filename is not None:
+                with cl.suppress(OSError):
+                    os.remove(claim.name)
+                with cl.suppress(OSError):
+                    os.rmdir(pending_dir)
+
+    def _disk_accepts_claim(self):
+        parameters = inspect.signature(self._disk.store).parameters
+        return 'claim' in parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.
 
@@ -769,7 +1001,8 @@ class Cache:
         now = time.time()
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
-        size, mode, filename, db_value = self._disk.store(value, read, key=key)
+        with self._store(value, read, key=key) as stored:
+            size, mode, filename, db_value = stored
         columns = (expire_time, tag, size, mode, filename, db_value)
 
         # The order of SELECT, UPDATE, and INSERT is important below.
@@ -989,7 +1222,8 @@ class Cache:
         now = time.time()
         db_key, raw = self._disk.put(key)
         expire_time = None if expire is None else now + expire
-        size, mode, filename, db_value = self._disk.store(value, read, key=key)
+        with self._store(value, read, key=key) as stored:
+            size, mode, filename, db_value = stored
         columns = (expire_time, tag, size, mode, filename, db_value)
 
         with self._transact(retry, filename) as (sql, cleanup):
@@ -1055,9 +1289,8 @@ class Cache:
                     raise KeyError(key)
 
                 value = default + delta
-                columns = (None, None) + self._disk.store(
-                    value, False, key=key
-                )
+                with self._store(value, False, key=key) as stored:
+                    columns = (None, None) + stored
                 self._row_insert(db_key, raw, now, columns)
                 self._cull(now, sql, cleanup)
                 return value
@@ -1069,9 +1302,8 @@ class Cache:
                     raise KeyError(key)
 
                 value = default + delta
-                columns = (None, None) + self._disk.store(
-                    value, False, key=key
-                )
+                with self._store(value, False, key=key) as stored:
+                    columns = (None, None) + stored
                 self._row_update(rowid, now, columns)
                 self._cull(now, sql, cleanup)
                 cleanup(filename)
@@ -1446,7 +1678,8 @@ class Cache:
         now = time.time()
         raw = True
         expire_time = None if expire is None else now + expire
-        size, mode, filename, db_value = self._disk.store(value, read)
+        with self._store(value, read) as stored:
+            size, mode, filename, db_value = stored
         columns = (expire_time, tag, size, mode, filename, db_value)
         order = {'back': 'DESC', 'front': 'ASC'}
         select = (
@@ -1960,14 +2193,94 @@ class Cache:
                     if fix:
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
-                # Check file system against Cache.filename.
+                # Check file system against Cache.filename and pending writes.
 
-                for dirpath, _, files in os.walk(self._directory):
-                    paths = [op.join(dirpath, filename) for filename in files]
-                    error = set(paths) - filenames
+                pending_dir = op.join(self._directory, PENDING_DIR)
+                claimed_files = set()
+                claimed_dirs = set()
+                stale_claims = []
+                pending_dir_exists = op.isdir(pending_dir)
 
-                    for full_path in error:
-                        if DBNAME in full_path:
+                if pending_dir_exists:
+                    for name in os.listdir(pending_dir):
+                        claim_path = op.join(pending_dir, name)
+                        if not op.isfile(claim_path):
+                            continue
+
+                        try:
+                            claim = open(claim_path, 'rb')
+                        except FileNotFoundError:
+                            continue
+
+                        with claim:
+                            try:
+                                active_name = _claim_filename(
+                                    name.rsplit('.', 2)[0]
+                                )
+                            except (ValueError, UnicodeError):
+                                stale_claims.append((claim_path, None))
+                                continue
+
+                            if not _try_lock_file(claim.fileno()):
+                                active_path = op.normpath(
+                                    op.join(
+                                        self._directory,
+                                        active_name,
+                                    )
+                                )
+                                if not _within_directory(
+                                    self._directory, active_path
+                                ):
+                                    continue
+                                claimed_files.add(active_path)
+                                parent_path = op.dirname(active_path)
+                                while parent_path != self._directory:
+                                    claimed_dirs.add(parent_path)
+                                    parent_path = op.dirname(parent_path)
+                                continue
+                            value_path = claim.read().decode('utf-8')
+
+                        stale_message = 'stale claim: %s' % claim_path
+
+                        warnings.warn(stale_message, UnknownFileWarning)
+
+                        full_path = op.normpath(
+                            op.join(self._directory, value_path)
+                        )
+                        if not value_path or not _within_directory(
+                            self._directory, full_path
+                        ):
+                            stale_claims.append((claim_path, None))
+                            continue
+
+                        if full_path in filenames:
+                            stale_claims.append((claim_path, None))
+                        else:
+                            claimed_files.add(full_path)
+                            stale_claims.append((claim_path, full_path))
+
+                for full_path in claimed_files:
+                    parent_path = op.dirname(full_path)
+                    while parent_path != self._directory:
+                        claimed_dirs.add(parent_path)
+                        parent_path = op.dirname(parent_path)
+
+                for dirpath, dirs, files in os.walk(
+                    self._directory, topdown=False
+                ):
+                    if pending_dir_exists:
+                        if _within_directory(pending_dir, dirpath):
+                            dirs[:] = []
+                            continue
+
+                    paths = [op.join(dirpath, name) for name in files]
+
+                    for full_path in set(paths) - filenames:
+                        name = op.basename(full_path)
+                        if name == DBNAME or name.startswith(DBNAME + '-'):
+                            continue
+
+                        if full_path in claimed_files:
                             continue
 
                         message = 'unknown file: %s' % full_path
@@ -1976,15 +2289,24 @@ class Cache:
                         if fix:
                             os.remove(full_path)
 
-                # Check for empty directories.
-
-                for dirpath, dirs, files in os.walk(self._directory):
-                    if not (dirs or files):
+                    if not (dirs or files) and dirpath not in claimed_dirs:
                         message = 'empty directory: %s' % dirpath
                         warnings.warn(message, EmptyDirWarning)
 
                         if fix:
                             os.rmdir(dirpath)
+
+                for claim_path, value_path in stale_claims:
+                    if fix:
+                        with cl.suppress(OSError):
+                            os.remove(claim_path)
+                        if value_path is not None:
+                            with cl.suppress(OSError):
+                                os.remove(value_path)
+
+                if fix:
+                    with cl.suppress(OSError):
+                        os.rmdir(pending_dir)
 
                 # Check Settings.count against count of Cache rows.
 
