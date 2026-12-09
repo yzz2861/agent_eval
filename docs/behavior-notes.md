@@ -13,6 +13,11 @@
 * The MessagePack string format is strictly decoded with UTF-8 — an exception
   is thrown if the string bytes cannot be decoded into a valid UTF-8 string,
   unless the `allow_invalid_utf8` option is enabled
+* The `preserve_invalid_utf8` option unpacks invalid strings into
+  `PreservedInvalidString` objects that retain the original MessagePack string
+  header and raw payload; repacking them reproduces the original field bytes.
+  Default strict decoding and the existing `InvalidString` type returned by
+  `allow_invalid_utf8` remain unchanged
 * The MessagePack array format is unpacked into a Python list, unless it is the
   key of a map, in which case it is unpacked into a Python tuple
 * Python tuples and lists are both packed into the MessagePack array format

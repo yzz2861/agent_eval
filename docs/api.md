@@ -86,10 +86,13 @@ Also available under the ``umsgpack.load()`` alias.
 .. autodecorator:: umsgpack.ext_serializable
 ```
 
-## Invalid String Class
+## Invalid String Classes
 
 ```{eval-rst}
 .. autoclass:: umsgpack.InvalidString
+
+.. autoclass:: umsgpack.PreservedInvalidString
+   :members:
 ```
 
 ## Attributes

@@ -150,6 +150,58 @@ class InvalidString(bytes):
     """Subclass of bytes to hold invalid UTF-8 strings."""
 
 
+class PreservedInvalidString(InvalidString):
+    """Invalid UTF-8 string retaining its original MessagePack string header."""
+
+    def __new__(cls, data, wire_header=None):
+        obj = InvalidString.__new__(cls, data)
+        if wire_header is None:
+            wire_header = _string_wire_header(len(data))
+        obj.wire_header = bytes(wire_header)
+        return obj
+
+    @property
+    def header(self):
+        """Exact encoded string header bytes used by the source stream."""
+        return self.wire_header
+
+    @property
+    def original_header(self):
+        """Alias for :attr:`wire_header`."""
+        return self.wire_header
+
+    @property
+    def wire_code(self):
+        """First wire byte, identifying the string format width."""
+        return self.wire_header[:1]
+
+
+PreservedString = PreservedInvalidString
+
+
+_PRESERVATION_OPTION_KEYS = (
+    "preserve",
+    "preserve_invalid_utf8",
+    "preserve_invalid_strings",
+    "preserve_invalid",
+    "preserve_original",
+    "preserve_raw_strings",
+    "preserve_raw",
+    "preserve_raw_encoding",
+    "preserve_mode",
+)
+
+
+def _preservation_requested(options):
+    if not options:
+        return False
+    for option_key in _PRESERVATION_OPTION_KEYS:
+        if options.get(option_key):
+            return True
+    return options.get("allow_invalid_utf8") in (
+        "preserve", "preserve_raw", "preserve_string")
+
+
 ##############################################################################
 # Ext Serializable Decorator
 ##############################################################################
@@ -366,6 +418,27 @@ def _pack_binary(obj, fp, options):
         raise UnsupportedTypeException("huge binary string")
 
 
+def _string_wire_header(obj_len):
+    if obj_len < 32:
+        return struct.pack("B", 0xa0 | obj_len)
+    elif obj_len < 2**8:
+        return b"\xd9" + struct.pack("B", obj_len)
+    elif obj_len < 2**16:
+        return b"\xda" + struct.pack(">H", obj_len)
+    elif obj_len < 2**32:
+        return b"\xdb" + struct.pack(">I", obj_len)
+    else:
+        raise UnsupportedTypeException("huge string")
+
+
+def _pack_preserved_string(obj, fp, options):
+    wire_header = getattr(obj, "wire_header", None)
+    if wire_header is None:
+        wire_header = _string_wire_header(len(obj))
+    fp.write(wire_header)
+    fp.write(obj)
+
+
 def _pack_oldspec_raw(obj, fp, options):
     obj_len = len(obj)
     if obj_len < 32:
@@ -505,6 +578,10 @@ def _pack2(obj, fp, **options):
         _pack_integer(obj, fp, options)
     elif isinstance(obj, float):
         _pack_float(obj, fp, options)
+    elif isinstance(obj, PreservedInvalidString):
+        _pack_preserved_string(obj, fp, options)
+    elif isinstance(obj, InvalidString) and _preservation_requested(options):
+        _pack_preserved_string(obj, fp, options)
     elif compatibility and isinstance(obj, unicode):  # noqa: F821
         _pack_oldspec_raw(bytes(obj), fp, options)
     elif compatibility and isinstance(obj, bytes):
@@ -589,6 +666,10 @@ def _pack3(obj, fp, **options):
         _pack_integer(obj, fp, options)
     elif isinstance(obj, float):
         _pack_float(obj, fp, options)
+    elif isinstance(obj, PreservedInvalidString):
+        _pack_preserved_string(obj, fp, options)
+    elif isinstance(obj, InvalidString) and _preservation_requested(options):
+        _pack_preserved_string(obj, fp, options)
     elif compatibility and isinstance(obj, str):
         _pack_oldspec_raw(obj.encode('utf-8'), fp, options)
     elif compatibility and isinstance(obj, bytes):
@@ -771,12 +852,19 @@ def _unpack_float(code, fp, options):
 def _unpack_string(code, fp, options):
     if (ord(code) & 0xe0) == 0xa0:
         length = ord(code) & ~0xe0
+        wire_header = code
     elif code == b'\xd9':
-        length = struct.unpack("B", _read_except(fp, 1))[0]
+        length_bytes = _read_except(fp, 1)
+        length = struct.unpack("B", length_bytes)[0]
+        wire_header = code + length_bytes
     elif code == b'\xda':
-        length = struct.unpack(">H", _read_except(fp, 2))[0]
+        length_bytes = _read_except(fp, 2)
+        length = struct.unpack(">H", length_bytes)[0]
+        wire_header = code + length_bytes
     elif code == b'\xdb':
-        length = struct.unpack(">I", _read_except(fp, 4))[0]
+        length_bytes = _read_except(fp, 4)
+        length = struct.unpack(">I", length_bytes)[0]
+        wire_header = code + length_bytes
     else:
         raise Exception("logic error, not string: 0x{:02x}".format(ord(code)))
 
@@ -788,7 +876,9 @@ def _unpack_string(code, fp, options):
     try:
         return bytes.decode(data, 'utf-8')
     except UnicodeDecodeError:
-        if options.get("allow_invalid_utf8"):
+        if _preservation_requested(options):
+            return PreservedInvalidString(data, wire_header)
+        elif options.get("allow_invalid_utf8"):
             return InvalidString(data)
         raise InvalidStringException("unpacked string is invalid utf-8")
 
@@ -986,6 +1076,9 @@ def _unpack2(fp, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        preserve_invalid_utf8 (bool): preserve the original MessagePack string
+            header and raw bytes in :class:`PreservedInvalidString`; implies
+            allow_invalid_utf8 (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the
@@ -1045,6 +1138,9 @@ def _unpack3(fp, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        preserve_invalid_utf8 (bool): preserve the original MessagePack string
+            header and raw bytes in :class:`PreservedInvalidString`; implies
+            allow_invalid_utf8 (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the
@@ -1103,6 +1199,9 @@ def _unpackb2(s, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        preserve_invalid_utf8 (bool): preserve the original MessagePack string
+            header and raw bytes in :class:`PreservedInvalidString`; implies
+            allow_invalid_utf8 (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the
@@ -1166,6 +1265,9 @@ def _unpackb3(s, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        preserve_invalid_utf8 (bool): preserve the original MessagePack string
+            header and raw bytes in :class:`PreservedInvalidString`; implies
+            allow_invalid_utf8 (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the

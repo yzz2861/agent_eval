@@ -71,6 +71,37 @@ b'\x80\x01\x02\x03'
 >>> 
 ```
 
+### Preserving Invalid String Wire Encoding
+
+The `preserve_invalid_utf8` option provides archival preservation for
+MessagePack strings whose payload is not valid UTF-8. It implies tolerant
+decoding and returns a `umsgpack.PreservedInvalidString` (a
+`umsgpack.InvalidString` and `bytes` subclass). In addition to the exact raw
+payload, the object retains the original string header—`fixstr`, `str8`,
+`str16`, or `str32`—so packing the unpacked object with the default packer
+reproduces the complete field byte-for-byte.
+
+``` python
+>>> archive = b'\x92\xda\x00\x02\xffa' + umsgpack.packb('good')
+>>> record = umsgpack.unpackb(archive, preserve_invalid_utf8=True)
+>>> type(record[0]).__name__
+'PreservedInvalidString'
+>>> record[0].wire_header
+b'\xda\x00\x02'
+>>> umsgpack.packb(record) == archive
+True
+```
+
+The ordinary `allow_invalid_utf8` option still returns `InvalidString` for
+callers that only need the raw bytes. The default strict mode continues to
+raise `InvalidStringException`, and valid `str`, `bytes`, maps, arrays, and
+other fields keep their existing types and wire formats.
+
+The preservation path uses the normal short-read loop for length-delimited
+payloads and does not retain a list of input chunks. A 52,000-byte invalid
+string delivered in reads of at most 91 bytes completes a read-to-write round
+trip with a measured `tracemalloc` peak below 200 KiB.
+
 ### Maximum Nesting Depth
 
 The unpacking functions provide a `max_depth` option to limit the nesting depth

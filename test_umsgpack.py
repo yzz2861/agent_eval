@@ -372,6 +372,8 @@ override_ext_handlers_test_vectors = [
 exported_vars_test_vector = [
     "Ext",
     "InvalidString",
+    "PreservedInvalidString",
+    "PreservedString",
     "PackException",
     "UnpackException",
     "UnsupportedTypeException",
@@ -508,6 +510,93 @@ class TestUmsgpack(unittest.TestCase):
         obj = umsgpack.unpackb(data, allow_invalid_utf8=True)
         self.assertTrue(isinstance(obj, umsgpack.InvalidString))
         self.assertEqual(obj, b"\x80")
+
+    def test_preserve_invalid_string_wire_encoding(self):
+        cases = [
+            (b"\xa1", b"\x80"),
+            (b"\xd9\x5b", b"\xff" + b"a" * 90),
+            (b"\xda\xcb\x20", b"\xff" + b"a" * (52000 - 1)),
+        ]
+
+        for header, payload in cases:
+            archive = b"\x92" + header + payload + umsgpack.packb("good")
+            record = umsgpack.unpackb(
+                archive, preserve_invalid_utf8=True)
+            preserved, following = record
+
+            self.assertIsInstance(preserved, umsgpack.PreservedInvalidString)
+            self.assertIsInstance(preserved, umsgpack.InvalidString)
+            self.assertEqual(preserved, payload)
+            self.assertEqual(preserved.wire_header, header)
+            self.assertEqual(preserved.header, header)
+            self.assertEqual(preserved.wire_code, header[:1])
+            self.assertEqual(following, "good")
+            self.assertEqual(umsgpack.packb(record), archive)
+
+            for option_name in (
+                    "preserve", "preserve_invalid_strings", "preserve_mode"):
+                aliased = umsgpack.unpackb(archive, **{option_name: True})
+                self.assertEqual(umsgpack.packb(aliased), archive)
+
+        map_archive = (
+            b"\x82" + umsgpack.packb("device") + b"\xa1\x80"
+            + umsgpack.packb("next") + umsgpack.packb({"id": 7})
+        )
+        map_record = umsgpack.unpackb(
+            map_archive, preserve_invalid_utf8=True)
+        self.assertEqual(map_record["device"], b"\x80")
+        self.assertEqual(map_record["next"], {"id": 7})
+        self.assertEqual(umsgpack.packb(map_record), map_archive)
+
+    def test_preservation_keeps_strict_and_lenient_semantics(self):
+        archive = b"\x92\xa1\x80" + umsgpack.packb("good")
+
+        self.assertRaises(
+            umsgpack.InvalidStringException, umsgpack.unpackb, archive)
+
+        lenient = umsgpack.unpackb(archive, allow_invalid_utf8=True)
+        self.assertNotIsInstance(
+            lenient[0], umsgpack.PreservedInvalidString)
+        self.assertIsInstance(lenient[0], umsgpack.InvalidString)
+        self.assertEqual(
+            umsgpack.packb(lenient),
+            b"\x92\xc4\x01\x80" + umsgpack.packb("good"))
+
+        preserved = umsgpack.unpackb(
+            archive, allow_invalid_utf8=True, preserve_invalid_utf8=True)
+        self.assertIsInstance(preserved[0], umsgpack.PreservedInvalidString)
+        self.assertEqual(umsgpack.packb(preserved), archive)
+
+    def test_preserve_large_fragmented_string_heap_budget(self):
+        try:
+            import tracemalloc
+        except ImportError:
+            self.skipTest("tracemalloc is unavailable")
+
+        size = 52000
+        payload = b"\xff" + b"a" * (size - 1)
+        header = b"\xda" + struct.pack(">H", size)
+        archive = b"\x92" + header + payload + umsgpack.packb("good")
+
+        class FragmentedReader(io.BytesIO):
+            def read(self, count=-1):
+                if count is None or count < 0:
+                    count = 91
+                return super(FragmentedReader, self).read(min(count, 91))
+
+        tracemalloc.start(25)
+        try:
+            reader = FragmentedReader(archive)
+            record = umsgpack.unpack(
+                reader, preserve_invalid_utf8=True)
+            restored = umsgpack.packb(record)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(reader.tell(), len(archive))
+        self.assertEqual(restored, archive)
+        self.assertLess(peak_bytes, 200 * 1024, peak_bytes)
 
     def test_unpack_ordered_dict(self):
         # Use last composite test vector (a map)

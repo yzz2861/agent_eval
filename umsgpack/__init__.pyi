@@ -13,6 +13,7 @@ def pack(
     *,
     ext_handlers: dict[type[Any], Callable[[Any], Ext]] | None = None,
     force_float_precision: str = ...,
+    preserve_invalid_utf8: bool = False,
 ) -> None: ...
 
 
@@ -21,6 +22,7 @@ def packb(
     *,
     ext_handlers: dict[type[Any], Callable[[Any], Ext]] | None = None,
     force_float_precision: str = ...,
+    preserve_invalid_utf8: bool = False,
 ) -> bytes: ...
 
 
@@ -30,6 +32,7 @@ def dump(
     *,
     ext_handlers: dict[type[Any], Callable[[Any], Ext]] | None = None,
     force_float_precision: str = ...,
+    preserve_invalid_utf8: bool = False,
 ) -> None: ...
 
 
@@ -38,6 +41,7 @@ def dumps(
     *,
     ext_handlers: dict[type[Any], Callable[[Any], Ext]] | None = None,
     force_float_precision: str = ...,
+    preserve_invalid_utf8: bool = False,
 ) -> bytes: ...
 
 
@@ -48,6 +52,7 @@ def unpackb(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    preserve_invalid_utf8: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 
@@ -59,6 +64,7 @@ def unpack(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    preserve_invalid_utf8: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 
@@ -70,6 +76,7 @@ def loads(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    preserve_invalid_utf8: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 
@@ -81,6 +88,7 @@ def load(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    preserve_invalid_utf8: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 
@@ -103,6 +111,22 @@ class Ext:
 
 
 class InvalidString(bytes): ...
+
+
+class PreservedInvalidString(InvalidString):
+    wire_header: bytes
+    wire_code: bytes
+
+    @property
+    def header(self) -> bytes: ...
+    @property
+    def original_header(self) -> bytes: ...
+    def __new__(
+        cls, data: bytes, wire_header: bytes | bytearray | memoryview | None = None
+    ) -> "PreservedInvalidString": ...
+
+
+PreservedString = PreservedInvalidString
 
 
 def ext_serializable(ext_type: int) -> Callable[[type[_T]], type[_T]]: ...
