@@ -22,6 +22,7 @@ h5netcdf: A Python interface for the netCDF4 file-format based on h5py
    Feature comparison <feature>
    New API Reference <api>
    Legacy API Reference <legacyapi>
+   Streaming record I/O <recordio>
 
 .. toctree::
    :maxdepth: 2

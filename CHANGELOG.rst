@@ -3,6 +3,7 @@ Change Log
 
 Development version (unreleased):
 
+- Add ``h5netcdf.recordio``, a standard-library streaming projector for netCDF classic, 64-bit offset and CDF-5 record variables. Individual compound fields are read with at most two blocks per low-level read and bounded extra memory; truncated archives report verified fields and affected record ranges while full reads retain their all-or-nothing semantics.
 - Stop adding ``_Netcdf4Dimid`` to regular variables when they are created. The attribute is now written only for dimension scales, matching latest netCDF-C behavior (https://github.com/Unidata/netcdf-c/pull/3483). (:pull:`342`) by `Kai Mühlbauer <https://github.com/kmuehlbauer>`_
 - Fix legacy API writes with negative indices on unlimited dimensions, which were dropped or written to the wrong record (:issue:`340`, :pull:`341`) by `AryanRG <https://github.com/AryanRG>`_
   Legacy scalar writes accept a full slice (``[:]``) and raise ``IndexError`` for integer indices.

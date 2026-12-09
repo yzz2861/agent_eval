@@ -53,7 +53,12 @@ test = ["h5py", "h5pyd>=1.0.0", "hsds>=1.0.0", "netCDF4", "pyfive>=1.2.0", "pyte
 readme = { file = ["README.rst"]}
 
 [tool.setuptools]
-packages = ["h5netcdf", "h5netcdf.tests"]
+packages = [
+    "h5netcdf",
+    "h5netcdf.tests",
+    "h5netcdf.recordio",
+    "h5netcdf.recordio.tests",
+]
 
 [tool.setuptools_scm]
 write_to = "h5netcdf/_version.py"
