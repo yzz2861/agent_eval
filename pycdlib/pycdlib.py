@@ -24,6 +24,7 @@ import io
 import os
 import struct
 import sys
+import tempfile
 import time
 import warnings
 
@@ -1332,21 +1333,51 @@ class PyCdlib:
             new_record.inode = ino
 
         new_end = extent_to_use * self.logical_block_size + len_to_use
-        if new_end > iso_file_length:
-            # The end of the file is beyond the size of the ISO.  Since this
-            # can't be true, truncate the file size.
-            if new_record.inode is not None:
-                truncated_length = iso_file_length - extent_to_use * self.logical_block_size
-                new_record.inode.data_length = truncated_length
-                for rec, _ in new_record.inode.linked_records:
-                    rec.set_data_length(truncated_length)
-        else:
+        if new_end <= iso_file_length:
             # The new end is still within the file size, but the PVD size is
             # wrong.  Set the lastbyte appropriately, which will eventually
             # be used to fix the PVD size.
             lastbyte = max(lastbyte, new_end)
 
         return lastbyte
+
+    @staticmethod
+    def _copy_file_data(data_length, blocksize, data_fp, outfp=None):
+        # type: (int, int, BinaryIO, Optional[BinaryIO]) -> int
+        """
+        Copy at most data_length bytes from the ISO data stream, returning how
+        many bytes were actually read.  A short read means the ISO ended before
+        the member's declared length, which callers must report instead of
+        treating a partial copy as success.
+
+        Args:
+            data_length: The number of bytes to copy.
+            blocksize: The maximum number of bytes to read per iteration.
+            data_fp: The source file object.
+            outfp: The destination file object, or None to discard the data.
+        Returns:
+            The number of bytes actually read from data_fp.
+        """
+        copied = 0
+        while copied < data_length:
+            readsize = min(blocksize, data_length - copied)
+            data = data_fp.read(readsize)
+            if not data:
+                break
+            copied += len(data)
+            if outfp is not None:
+                outfp.write(data)
+        return copied
+
+    @staticmethod
+    def _truncated_member_error(member, declared, available):
+        # type: (Union[str, bytes], int, int) -> pycdlibexception.PyCdlibInvalidISO
+        """Build the error for a member whose data ends before its directory
+        record says it should."""
+        if isinstance(member, bytes):
+            member = member.decode('utf-8', 'replace')
+        return pycdlibexception.PyCdlibInvalidISO(
+            "ISO member '%s' is truncated: declared %d bytes, only %d bytes available" % (member, declared, available))
 
     def _walk_directories(self, vd, extent_to_ptr, extent_to_inode,
                           path_table_records):
@@ -2921,9 +2952,14 @@ class PyCdlib:
         if found_file_entry.inode is None:
             raise pycdlibexception.PyCdlibInvalidInput('Cannot write out an entry without data')
 
-        if found_file_entry.get_data_length() > 0:
-            with inode.InodeOpenData(found_file_entry.inode, self.logical_block_size) as (data_fp, data_len):
-                utils.copy_data(data_len, blocksize, data_fp, outfp)
+        declared_length = found_file_entry.get_data_length()
+        if declared_length > 0:
+            with inode.InodeOpenData(found_file_entry.inode, self.logical_block_size) as (data_fp, data_len_unused):
+                copied = self._copy_file_data(declared_length, blocksize,
+                                              data_fp, outfp)
+            if copied != declared_length:
+                raise self._truncated_member_error(udf_path, declared_length,
+                                                   copied)
 
     def _get_file_from_iso_fp(self, outfp, blocksize, iso_path, rr_path,
                               joliet_path):
@@ -2991,7 +3027,16 @@ class PyCdlib:
         # this covers both the parse-mode case (each chunk has its own
         # per-chunk Inode at offset 0) and the _add_fp case (all chunks
         # share a single Inode with data_extent_offset describing each
-        # chunk's block offset into the run).
+        # chunk's block offset into the run).  Sum the directory record
+        # lengths up front so a short read can report the member's full
+        # declared size, not just the size of the chunk that ran out.
+        declared_length = 0
+        chunk = found_record
+        while chunk is not None and chunk.data_length > 0:
+            declared_length += chunk.data_length
+            chunk = chunk.data_continuation
+
+        available_length = 0
         first_chunk = True
         while found_record.inode is not None and found_record.data_length > 0:
             with inode.InodeOpenData(found_record.inode, self.logical_block_size) as (data_fp, _):
@@ -3006,18 +3051,42 @@ class PyCdlib:
                 # get truncated.
                 if first_chunk and found_record.inode.boot_info_table is not None:
                     header_len = min(data_len, 8)
-                    outfp.write(data_fp.read(header_len))
+                    copied = self._copy_file_data(header_len, blocksize,
+                                                  data_fp, outfp)
+                    available_length += copied
+                    if copied != header_len:
+                        raise self._truncated_member_error(iso_path or rr_path or joliet_path,
+                                                           declared_length,
+                                                           available_length)
                     data_len -= header_len
                     if data_len > 0:
                         bi_rec = found_record.inode.boot_info_table.record()
                         table_len = min(data_len, len(bi_rec))
+                        ignored = self._copy_file_data(table_len, blocksize,
+                                                       data_fp)
+                        available_length += ignored
+                        if ignored != table_len:
+                            raise self._truncated_member_error(iso_path or rr_path or joliet_path,
+                                                               declared_length,
+                                                               available_length)
                         outfp.write(bi_rec[:table_len])
                         data_len -= table_len
                         if data_len > 0:
-                            data_fp.seek(len(bi_rec), os.SEEK_CUR)
-                            utils.copy_data(data_len, blocksize, data_fp, outfp)
+                            copied = self._copy_file_data(data_len, blocksize,
+                                                          data_fp, outfp)
+                            available_length += copied
+                            if copied != data_len:
+                                raise self._truncated_member_error(iso_path or rr_path or joliet_path,
+                                                                   declared_length,
+                                                                   available_length)
                 else:
-                    utils.copy_data(data_len, blocksize, data_fp, outfp)
+                    copied = self._copy_file_data(data_len, blocksize, data_fp,
+                                                  outfp)
+                    available_length += copied
+                    if copied != data_len:
+                        raise self._truncated_member_error(iso_path or rr_path or joliet_path,
+                                                           declared_length,
+                                                           available_length)
 
             first_chunk = False
             if found_record.data_continuation is not None:
@@ -4819,12 +4888,22 @@ class PyCdlib:
         if num_paths != 1:
             raise pycdlibexception.PyCdlibInvalidInput("Exactly one of 'iso_path', 'rr_path', 'joliet_path', or 'udf_path' must be passed")
 
-        with open(local_path, 'wb') as fp:
-            if udf_path is not None:
-                self._udf_get_file_from_iso_fp(fp, blocksize, udf_path)
-            else:
-                self._get_file_from_iso_fp(fp, blocksize, iso_path, rr_path,
-                                           joliet_path)
+        local_dir = os.path.dirname(os.path.abspath(local_path))
+        (fd, temp_path) = tempfile.mkstemp(prefix='.pycdlib-', dir=local_dir)
+        try:
+            with os.fdopen(fd, 'wb') as fp:
+                if udf_path is not None:
+                    self._udf_get_file_from_iso_fp(fp, blocksize, udf_path)
+                else:
+                    self._get_file_from_iso_fp(fp, blocksize, iso_path, rr_path,
+                                               joliet_path)
+            os.replace(temp_path, local_path)
+        except BaseException:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
 
     def get_file_from_iso_fp(self, outfp, **kwargs):
         # type: (BinaryIO, Union[str, int]) -> None

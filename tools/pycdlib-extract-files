@@ -118,6 +118,7 @@ def extract(args):
     extract_root = os.path.realpath(os.path.abspath(args.extract_to))
 
     dirs = collections.deque([root_entry])
+    exit_code = 0
     while dirs:
         dir_record = dirs.popleft()
         ident_to_here = iso.full_path_from_dirrecord(dir_record,
@@ -145,11 +146,15 @@ def extract(args):
                 os.symlink(dir_record.rock_ridge.symlink_path(), local_link_name)
                 os.chdir(old_dir)
             else:
-                iso.get_file_from_iso(safe_output_path(extract_root, relname),
-                                      **{pathname: ident_to_here})
+                try:
+                    iso.get_file_from_iso(safe_output_path(extract_root, relname),
+                                          **{pathname: ident_to_here})
+                except pycdlib.pycdlibexception.PyCdlibException as exc:
+                    print('Error: %s' % (exc), file=sys.stderr)
+                    exit_code = 5
 
     iso.close()
-    return 0
+    return exit_code
 
 
 def main():
