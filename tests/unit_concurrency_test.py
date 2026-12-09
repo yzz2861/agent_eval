@@ -39,6 +39,21 @@ def _seed_l0_files(db, batches=5, per=100):
         db.flush()
 
 
+def _narrow_scan_opt():
+    return lsmdb.Options(
+        memtable_max_bytes=1024, block_size=256, l0_compaction_trigger=100,
+        base_level_bytes=1 << 30, target_file_size=1 << 20, sync=False,
+        compaction="hybrid",
+    )
+
+
+def _seed_disjoint_blocks(db, blocks=60):
+    for block in range(blocks):
+        for item in range(4):
+            db.put(b"block-%02d-key-%d" % (block, item), b"v")
+        db.flush()
+
+
 def test_scan_survives_concurrent_compaction_deterministic():
     """An in-flight scan must finish correctly even if a compaction closes and
     unlinks every SSTable it was streaming from, mid-iteration."""
@@ -92,6 +107,131 @@ def test_get_survives_concurrent_compaction_deterministic():
             db._release_readers(readers)  # last release -> physical close
         assert r._f.closed, "fd must be closed once all pins released"
         assert not r.acquire(), "a closed reader must refuse new pins"
+        db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_narrow_scan_pins_only_overlapping_segments():
+    path = tempfile.mkdtemp(prefix="lsm-conc-narrow-")
+    try:
+        db = lsmdb.open(path, options=_narrow_scan_opt())
+        _seed_disjoint_blocks(db)
+
+        gen = db.scan(b"block-30-key-0", b"block-30-key-4")
+        first = next(gen)
+        active_pins = [r for r in db._readers.values() if r._refs > 0]
+        assert first[0] == b"block-30-key-0"
+        assert len(active_pins) == 1
+        assert sum(r._refs for r in active_pins) == 1
+
+        old_readers = list(db._readers.values())
+        with db._lock:
+            db._force_l0()
+
+        assert list(gen) == [
+            (b"block-30-key-%d" % i, b"v") for i in range(1, 4)
+        ]
+        assert all(r._refs == 0 for r in old_readers)
+        assert all(r._f.closed for r in old_readers)
+        db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_narrow_scan_keeps_start_snapshot_during_compaction():
+    path = tempfile.mkdtemp(prefix="lsm-conc-snapshot-")
+    try:
+        db = lsmdb.open(path, options=_narrow_scan_opt())
+        for block in range(60):
+            for item in range(4):
+                db.put(b"block-%02d-key-%d" % (block, item), b"old")
+            db.flush()
+
+        gen = db.scan(b"block-30-key-0", b"block-30-key-4")
+        next(gen)
+        for item in range(4):
+            db.put(b"block-30-key-%d" % item, b"new")
+        db.flush()
+        db.compact()
+
+        assert list(gen) == [
+            (b"block-30-key-%d" % i, b"old") for i in range(1, 4)
+        ]
+        db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_narrow_scan_snapshots_active_memtable():
+    path = tempfile.mkdtemp(prefix="lsm-conc-mem-snapshot-")
+    try:
+        db = lsmdb.open(path, options=lsmdb.Options(sync=False))
+        for item in range(4):
+            db.put(b"key-%d" % item, b"old")
+
+        gen = db.scan(b"key-0", b"key-4")
+        assert next(gen) == (b"key-0", b"old")
+        for item in range(4):
+            db.put(b"key-%d" % item, b"new")
+
+        assert list(gen) == [
+            (b"key-%d" % item, b"old") for item in range(1, 4)
+        ]
+        db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_narrow_scan_holds_at_most_two_boundary_segments():
+    path = tempfile.mkdtemp(prefix="lsm-conc-boundary-")
+    try:
+        db = lsmdb.open(path, options=_narrow_scan_opt())
+        _seed_disjoint_blocks(db)
+
+        gen = db.scan(b"block-29-key-2", b"block-30-key-2")
+        next(gen)
+        active_pins = [r for r in db._readers.values() if r._refs > 0]
+        assert len(active_pins) == 2
+        assert sum(r._refs for r in active_pins) == 2
+        assert len(list(gen)) == 3
+        assert all(r._refs == 0 for r in db._readers.values())
+        db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_upper_bound_scan_pins_only_overlapping_segments():
+    path = tempfile.mkdtemp(prefix="lsm-conc-upper-")
+    try:
+        db = lsmdb.open(path, options=_narrow_scan_opt())
+        _seed_disjoint_blocks(db)
+
+        gen = db.scan(None, b"block-01-key-0")
+        next(gen)
+        active_pins = [r for r in db._readers.values() if r._refs > 0]
+        assert len(active_pins) == 1
+        assert len(list(gen)) == 3
+        db.close()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_cancelled_narrow_scan_releases_segment_pins():
+    path = tempfile.mkdtemp(prefix="lsm-conc-cancel-")
+    try:
+        db = lsmdb.open(path, options=_narrow_scan_opt())
+        _seed_disjoint_blocks(db)
+
+        old_readers = list(db._readers.values())
+        gen = db.scan(b"block-30-key-0", b"block-30-key-4")
+        next(gen)
+        gen.close()
+
+        assert all(r._refs == 0 for r in db._readers.values())
+        with db._lock:
+            db._force_l0()
+        assert all(r._f.closed for r in old_readers)
         db.close()
     finally:
         shutil.rmtree(path, ignore_errors=True)

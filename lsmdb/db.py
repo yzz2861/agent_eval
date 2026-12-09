@@ -494,24 +494,50 @@ class DB:
             self._maybe_flush()
 
     # ---- reads ----------------------------------------------------------
-    def _snapshot_sources(self):
-        """Under lock, snapshot the ordered source list for reads and PIN the
-        readers so a concurrent compaction cannot close their file handles
-        while this read is still in flight. The caller MUST call
+    def _snapshot_sources(self, lo=None, hi=None, snapshot_mems=False):
+        """Snapshot ordered read sources and pin the readers they will use.
+
+        Point reads pin every live reader because they do not know which file
+        contains the key until the ordered source list is consulted. Range
+        reads pass ``lo``/``hi`` and pin only SSTables whose key range can
+        overlap that half-open range. The caller MUST call
         ``_release_readers(readers)`` exactly once when done.
         """
         with self._lock:
             self._check_open()
-            mems = [self._active] + [m for m, _ in reversed(self._frozen)]
+            if not snapshot_mems:
+                mems = [self._active] + [m for m, _ in reversed(self._frozen)]
+            else:
+                mems = [
+                    self._active.snapshot_range(
+                        lo, hi, self.opt.memtable_impl
+                    )
+                ]
+                mems.extend(
+                    mem.snapshot_range(lo, hi, self.opt.memtable_impl)
+                    for mem, _ in reversed(self._frozen)
+                )
             l0 = list(self._manifest.levels[0])  # already newest-first
             levels = [list(self._manifest.levels[i])
                       for i in range(1, len(self._manifest.levels))]
-            # Pin every reader we hand out. acquire() is taken under the DB lock
-            # (held here), so it cannot race a retire/close on the same reader.
+            if lo is None and hi is None:
+                eligible_ids = set(self._readers)
+            else:
+                eligible_ids = set()
+                for meta in l0:
+                    if _meta_overlaps_scan(meta, lo, hi):
+                        eligible_ids.add(meta.id)
+                for level in levels:
+                    for meta in level:
+                        if _meta_overlaps_scan(meta, lo, hi):
+                            eligible_ids.add(meta.id)
+            # Pin every reader we may hand out. acquire() is taken under the
+            # DB lock (held here), so it cannot race retire/close on a reader.
             readers = {}
             for fid, r in self._readers.items():
-                if r.acquire():
-                    readers[fid] = r
+                if fid in eligible_ids:
+                    if r.acquire():
+                        readers[fid] = r
             return mems, l0, levels, readers
 
     @staticmethod
@@ -582,7 +608,9 @@ class DB:
             lo = bytes(lo)
         if hi is not None:
             hi = bytes(hi)
-        mems, l0, levels, readers = self._snapshot_sources()
+        mems, l0, levels, readers = self._snapshot_sources(
+            lo, hi, snapshot_mems=True
+        )
         # Pins taken in _snapshot_sources are held for the whole lazy iteration
         # and released in the finally below (on exhaustion, .close(), or GC of
         # the generator), so an overlapping compaction cannot close a reader
@@ -677,6 +705,16 @@ def _mem_scan(mem, lo, hi):
             hi if hi is not None else None,
         ):
             yield op, seqno, key, value
+
+
+def _meta_overlaps_scan(meta, lo, hi):
+    if meta.min_key is None:
+        return False
+    if lo is not None and meta.max_key < lo:
+        return False
+    if hi is not None and meta.min_key >= hi:
+        return False
+    return True
 
 
 def _level_find(level, key):

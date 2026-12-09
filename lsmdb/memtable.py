@@ -195,6 +195,20 @@ class MemTable:
         for k in self._d.irange(lo, hi, inclusive=(True, False)):
             yield k, self._d[k]
 
+    def snapshot_range(self, lo=None, hi=None, impl="auto"):
+        """Return an immutable-at-call-time MemTable view of [lo, hi)."""
+        snapshot = MemTable(impl=impl)
+        if lo is None and hi is None:
+            entries = self
+        else:
+            entries = self.range(
+                lo if lo is not None else b"",
+                hi if hi is not None else None,
+            )
+        for key, (seqno, op, value) in entries:
+            snapshot.put(key, seqno, op, value)
+        return snapshot
+
     def scan_all(self):
         """Yield encoded-style tuples (op, seqno, key, value) sorted by key,
         for flushing to an SSTable."""
