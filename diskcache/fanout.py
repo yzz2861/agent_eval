@@ -390,11 +390,15 @@ class FanoutCache:
 
         Intended for use in testing and post-mortem error analysis.
 
-        While checking the cache table for consistency, a writer lock is held
-        on the database. The lock blocks other cache clients from writing to
-        the database. For caches with many file references, the lock may be
-        held for a long time. For example, local benchmarking shows that a
-        cache with 1,000 file references takes ~60ms to check.
+        When fixing inconsistencies, a writer lock is held on each shard while
+        checking its cache table. The lock blocks other cache clients from
+        writing to the shard. For shards with many file references, the lock
+        may be held for a long time. For example, local benchmarking shows
+        that a cache with 1,000 file references takes ~60ms to check.
+
+        When not fixing inconsistencies, no writer lock is held during the
+        filesystem scan. Two brief database snapshots are taken around each
+        shard scan so concurrent writes are not reported as inconsistencies.
 
         If database timeout occurs then fails silently unless `retry` is set to
         `True` (default `False`).

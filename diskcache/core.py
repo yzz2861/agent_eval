@@ -706,7 +706,7 @@ class Cache:
             yield
 
     @cl.contextmanager
-    def _transact(self, retry=False, filename=None):
+    def _transact(self, retry=False, filename=None, read_only=False):
         sql = self._sql
         filenames = []
         _disk_remove = self._disk.remove
@@ -718,9 +718,10 @@ class Cache:
         else:
             while True:
                 try:
-                    sql('BEGIN IMMEDIATE')
+                    sql('BEGIN' if read_only else 'BEGIN IMMEDIATE')
                     begin = True
-                    self._txn_id = tid
+                    if not read_only:
+                        self._txn_id = tid
                     break
                 except sqlite3.OperationalError:
                     if retry:
@@ -733,14 +734,16 @@ class Cache:
             yield sql, filenames.append
         except BaseException:
             if begin:
-                assert self._txn_id == tid
-                self._txn_id = None
+                if not read_only:
+                    assert self._txn_id == tid
+                    self._txn_id = None
                 sql('ROLLBACK')
             raise
         else:
             if begin:
-                assert self._txn_id == tid
-                self._txn_id = None
+                if not read_only:
+                    assert self._txn_id == tid
+                    self._txn_id = None
                 sql('COMMIT')
             for name in filenames:
                 if name is not None:
@@ -1887,16 +1890,122 @@ class Cache:
 
         return decorator
 
+    def _check_snapshot(self, retry):
+        select = (
+            'SELECT rowid, size, filename FROM Cache'
+            ' WHERE filename IS NOT NULL'
+        )
+
+        with self._transact(retry, read_only=True) as (sql, _):
+            rows = sql(select).fetchall()
+            settings_rows = sql(
+                'SELECT key, value FROM Settings'
+                ' WHERE key IN (?, ?)',
+                ('count', 'size'),
+            ).fetchall()
+            settings = dict(settings_rows)
+            ((count,),) = sql('SELECT COUNT(key) FROM Cache').fetchall()
+            ((size,),) = sql(
+                'SELECT COALESCE(SUM(size), 0) FROM Cache'
+            ).fetchall()
+
+        return rows, count, size, settings
+
+    def _check_read_only(self, retry, start_time):
+        rows, count, size, settings = self._check_snapshot(retry)
+
+        expected = {
+            op.join(self._directory, filename): file_size
+            for _, file_size, filename in rows
+        }
+        expected_paths = set(expected)
+
+        found = {}
+        for full_path in expected_paths:
+            if op.exists(full_path):
+                try:
+                    found[full_path] = op.getsize(full_path)
+                except OSError:
+                    pass
+
+        paths = set()
+        empty_dirs = []
+        for dirpath, dirs, files in os.walk(self._directory):
+            paths.update(op.join(dirpath, filename) for filename in files)
+            if not (dirs or files):
+                empty_dirs.append(dirpath)
+
+        end_rows, _, _, _ = self._check_snapshot(retry)
+        end_expected = {
+            op.join(self._directory, filename): file_size
+            for _, file_size, filename in end_rows
+        }
+
+        for full_path, file_size in expected.items():
+            if full_path in found:
+                real_size = found[full_path]
+                if (
+                    file_size != real_size
+                    and end_expected.get(full_path) == file_size
+                ):
+                    message = 'wrong file size: %s, %d != %d'
+                    args = full_path, real_size, file_size
+                    warnings.warn(message % args)
+                continue
+
+            if full_path in end_expected:
+                warnings.warn('file not found: %s' % full_path)
+
+        for full_path in paths - expected_paths:
+            if DBNAME in full_path:
+                continue
+            if full_path in end_expected:
+                continue
+
+            try:
+                modified = op.getmtime(full_path)
+            except OSError:
+                continue
+            if modified >= start_time / 1e9:
+                continue
+
+            message = 'unknown file: %s' % full_path
+            warnings.warn(message, UnknownFileWarning)
+
+        for dirpath in empty_dirs:
+            try:
+                entries = os.listdir(dirpath)
+            except OSError:
+                continue
+            if not entries:
+                message = 'empty directory: %s' % dirpath
+                warnings.warn(message, EmptyDirWarning)
+
+        self.count = settings['count']
+        self.size = settings['size']
+
+        if self.count != count:
+            message = 'Settings.count != COUNT(Cache.key); %d != %d'
+            warnings.warn(message % (self.count, count))
+
+        if self.size != size:
+            message = 'Settings.size != SUM(Cache.size); %d != %d'
+            warnings.warn(message % (self.size, size))
+
     def check(self, fix=False, retry=False):
         """Check database and file system consistency.
 
         Intended for use in testing and post-mortem error analysis.
 
-        While checking the Cache table for consistency, a writer lock is held
-        on the database. The lock blocks other cache clients from writing to
-        the database. For caches with many file references, the lock may be
-        held for a long time. For example, local benchmarking shows that a
-        cache with 1,000 file references takes ~60ms to check.
+        When fixing inconsistencies, a writer lock is held on the database
+        while checking the Cache table. The lock blocks other cache clients
+        from writing to the database. For caches with many file references,
+        the lock may be held for a long time. For example, local benchmarking
+        shows that a cache with 1,000 file references takes ~60ms to check.
+
+        When not fixing inconsistencies, no writer lock is held during the
+        filesystem scan. Two brief database snapshots are taken around the
+        scan so concurrent writes are not reported as inconsistencies.
 
         Raises :exc:`Timeout` error when database timeout occurs and `retry` is
         `False` (default).
@@ -1909,6 +2018,7 @@ class Cache:
         """
         # pylint: disable=access-member-before-definition,W0201
         with warnings.catch_warnings(record=True) as warns:
+            start_time = time.time_ns()
             sql = self._sql
 
             # Check integrity of database.
@@ -1921,6 +2031,10 @@ class Cache:
 
             if fix:
                 sql('VACUUM')
+
+            if not fix:
+                self._check_read_only(retry, start_time)
+                return warns
 
             with self._transact(retry) as (sql, _):
 
@@ -1946,19 +2060,17 @@ class Cache:
                             args = full_path, real_size, size
                             warnings.warn(message % args)
 
-                            if fix:
-                                sql(
-                                    'UPDATE Cache SET size = ?'
-                                    ' WHERE rowid = ?',
-                                    (real_size, rowid),
-                                )
+                            sql(
+                                'UPDATE Cache SET size = ?'
+                                ' WHERE rowid = ?',
+                                (real_size, rowid),
+                            )
 
                         continue
 
                     warnings.warn('file not found: %s' % full_path)
 
-                    if fix:
-                        sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
+                    sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
                 # Check file system against Cache.filename.
 
@@ -1973,8 +2085,7 @@ class Cache:
                         message = 'unknown file: %s' % full_path
                         warnings.warn(message, UnknownFileWarning)
 
-                        if fix:
-                            os.remove(full_path)
+                        os.remove(full_path)
 
                 # Check for empty directories.
 
@@ -1983,8 +2094,7 @@ class Cache:
                         message = 'empty directory: %s' % dirpath
                         warnings.warn(message, EmptyDirWarning)
 
-                        if fix:
-                            os.rmdir(dirpath)
+                        os.rmdir(dirpath)
 
                 # Check Settings.count against count of Cache rows.
 
@@ -1995,11 +2105,10 @@ class Cache:
                     message = 'Settings.count != COUNT(Cache.key); %d != %d'
                     warnings.warn(message % (self.count, count))
 
-                    if fix:
-                        sql(
-                            'UPDATE Settings SET value = ? WHERE key = ?',
-                            (count, 'count'),
-                        )
+                    sql(
+                        'UPDATE Settings SET value = ? WHERE key = ?',
+                        (count, 'count'),
+                    )
 
                 # Check Settings.size against sum of Cache.size column.
 
@@ -2011,11 +2120,10 @@ class Cache:
                     message = 'Settings.size != SUM(Cache.size); %d != %d'
                     warnings.warn(message % (self.size, size))
 
-                    if fix:
-                        sql(
-                            'UPDATE Settings SET value = ? WHERE key =?',
-                            (size, 'size'),
-                        )
+                    sql(
+                        'UPDATE Settings SET value = ? WHERE key =?',
+                        (size, 'size'),
+                    )
 
             return warns
 
