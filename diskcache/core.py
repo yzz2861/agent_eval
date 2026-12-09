@@ -5,6 +5,7 @@ import codecs
 import contextlib as cl
 import errno
 import functools as ft
+import inspect
 import io
 import json
 import os
@@ -251,7 +252,25 @@ class Disk:
                     writer.write(chunk)
                 return size
 
-    def fetch(self, mode, filename, value, read):
+    def _check_file_size(self, full_path, size, fileno=None):
+        if fileno is None:
+            real_size = op.getsize(full_path)
+        else:
+            real_size = os.fstat(fileno).st_size
+
+        if real_size != size:
+            raise IOError(
+                'wrong file size: %s, %d != %d' % (full_path, real_size, size)
+            )
+
+    def file_ok(self, filename, size):
+        try:
+            self._check_file_size(op.join(self._directory, filename), size)
+        except OSError:
+            return False
+        return True
+
+    def fetch(self, mode, filename, value, read, size=None):
         """Convert fields `mode`, `filename`, and `value` from Cache table to
         value.
 
@@ -259,6 +278,7 @@ class Disk:
         :param str filename: filename of corresponding value
         :param value: database value
         :param bool read: when True, return an open file handle
+        :param int size: expected external file size when not None
         :return: corresponding Python value
         :raises: IOError if the value cannot be read
 
@@ -267,18 +287,34 @@ class Disk:
         if mode == MODE_RAW:
             return bytes(value) if type(value) is sqlite3.Binary else value
         elif mode == MODE_BINARY:
+            full_path = op.join(self._directory, filename)
+
             if read:
-                return open(op.join(self._directory, filename), 'rb')
+                reader = open(full_path, 'rb')
+                if size is not None:
+                    try:
+                        self._check_file_size(full_path, size, reader.fileno())
+                    except BaseException:
+                        reader.close()
+                        raise
+                return reader
             else:
-                with open(op.join(self._directory, filename), 'rb') as reader:
+                with open(full_path, 'rb') as reader:
+                    if size is not None:
+                        self._check_file_size(full_path, size, reader.fileno())
                     return reader.read()
         elif mode == MODE_TEXT:
             full_path = op.join(self._directory, filename)
+            if size is not None:
+                self._check_file_size(full_path, size)
             with open(full_path, 'r', encoding='UTF-8') as reader:
                 return reader.read()
         elif mode == MODE_PICKLE:
             if value is None:
-                with open(op.join(self._directory, filename), 'rb') as reader:
+                full_path = op.join(self._directory, filename)
+                with open(full_path, 'rb') as reader:
+                    if size is not None:
+                        self._check_file_size(full_path, size, reader.fileno())
                     return pickle.load(reader)
             else:
                 return pickle.load(io.BytesIO(value))
@@ -365,8 +401,8 @@ class JSONDisk(Disk):
             value = zlib.compress(json_bytes, self.compress_level)
         return super().store(value, read, key=key)
 
-    def fetch(self, mode, filename, value, read):
-        data = super().fetch(mode, filename, value, read)
+    def fetch(self, mode, filename, value, read, size=None):
+        data = super().fetch(mode, filename, value, read, size=size)
         if not read:
             data = json.loads(zlib.decompress(data).decode('utf-8'))
         return data
@@ -491,6 +527,15 @@ class Cache:
             if key.startswith('disk_')
         }
         self._disk = disk(directory, **kwargs)
+        fetch_parameters = inspect.signature(self._disk.fetch).parameters
+        self._disk_fetch_accepts_size = (
+            any(
+                parameter.kind == inspect.Parameter.VAR_POSITIONAL
+                for parameter in fetch_parameters.values()
+            )
+            or 'size' in fetch_parameters
+            or len(fetch_parameters) > 4
+        )
 
         # Set cached attributes: updates settings and sets pragmas.
 
@@ -604,6 +649,12 @@ class Cache:
     def disk(self):
         """Disk used for serialization."""
         return self._disk
+
+    def _disk_fetch(self, mode, filename, value, read, size=None):
+        if size is None or not self._disk_fetch_accepts_size:
+            return self._disk.fetch(mode, filename, value, read)
+
+        return self._disk.fetch(mode, filename, value, read, size)
 
     @property
     def _con(self):
@@ -1149,7 +1200,7 @@ class Cache:
         db_key, raw = self._disk.put(key)
         update_column = EVICTION_POLICY[self.eviction_policy]['get']
         select = (
-            'SELECT rowid, expire_time, tag, mode, filename, value'
+            'SELECT rowid, expire_time, tag, mode, filename, value, size'
             ' FROM Cache WHERE key = ? AND raw = ?'
             ' AND (expire_time IS NULL OR expire_time > ?)'
         )
@@ -1167,10 +1218,25 @@ class Cache:
             if not rows:
                 return default
 
-            ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
+            (
+                (
+                    rowid,
+                    db_expire_time,
+                    db_tag,
+                    mode,
+                    filename,
+                    db_value,
+                    size,
+                ),
+            ) = rows
+
+            if filename is not None and not self._disk.file_ok(filename, size):
+                return default
 
             try:
-                value = self._disk.fetch(mode, filename, db_value, read)
+                value = self._disk_fetch(
+                    mode, filename, db_value, read, size
+                )
             except IOError:
                 # Key was deleted before we could retrieve result.
                 return default
@@ -1192,11 +1258,29 @@ class Cache:
                     return default
 
                 (
-                    (rowid, db_expire_time, db_tag, mode, filename, db_value),
+                    (
+                        rowid,
+                        db_expire_time,
+                        db_tag,
+                        mode,
+                        filename,
+                        db_value,
+                        size,
+                    ),
                 ) = rows  # noqa: E127
 
+                if (
+                    filename is not None
+                    and not self._disk.file_ok(filename, size)
+                ):
+                    if self.statistics:
+                        sql(cache_miss)
+                    return default
+
                 try:
-                    value = self._disk.fetch(mode, filename, db_value, read)
+                    value = self._disk_fetch(
+                        mode, filename, db_value, read, size
+                    )
                 except IOError:
                     # Key was deleted before we could retrieve result.
                     if self.statistics:
@@ -1262,14 +1346,18 @@ class Cache:
         sql = self._sql
         db_key, raw = self._disk.put(key)
         select = (
-            'SELECT rowid FROM Cache'
+            'SELECT rowid, filename, size FROM Cache'
             ' WHERE key = ? AND raw = ?'
             ' AND (expire_time IS NULL OR expire_time > ?)'
         )
 
         rows = sql(select, (db_key, raw, time.time())).fetchall()
 
-        return bool(rows)
+        for _, filename, size in rows:
+            if filename is None or self._disk.file_ok(filename, size):
+                return True
+
+        return False
 
     def pop(
         self, key, default=None, expire_time=False, tag=False, retry=False
@@ -1295,7 +1383,7 @@ class Cache:
         """
         db_key, raw = self._disk.put(key)
         select = (
-            'SELECT rowid, expire_time, tag, mode, filename, value'
+            'SELECT rowid, expire_time, tag, mode, filename, value, size'
             ' FROM Cache WHERE key = ? AND raw = ?'
             ' AND (expire_time IS NULL OR expire_time > ?)'
         )
@@ -1311,12 +1399,28 @@ class Cache:
             if not rows:
                 return default
 
-            ((rowid, db_expire_time, db_tag, mode, filename, db_value),) = rows
+            (
+                (
+                    rowid,
+                    db_expire_time,
+                    db_tag,
+                    mode,
+                    filename,
+                    db_value,
+                    size,
+                ),
+            ) = rows
 
             sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
 
         try:
-            value = self._disk.fetch(mode, filename, db_value, False)
+            if filename is not None and not self._disk.file_ok(
+                filename, size
+            ):
+                return default
+            value = self._disk_fetch(
+                mode, filename, db_value, False, size
+            )
         except IOError:
             # Key was deleted before we could retrieve result.
             return default
@@ -1555,7 +1659,7 @@ class Cache:
 
         order = {'front': 'ASC', 'back': 'DESC'}
         select = (
-            'SELECT rowid, key, expire_time, tag, mode, filename, value'
+            'SELECT rowid, key, expire_time, tag, mode, filename, value, size'
             ' FROM Cache WHERE ? < key AND key < ? AND raw = 1'
             ' ORDER BY key %s LIMIT 1'
         ) % order[side]
@@ -1574,18 +1678,34 @@ class Cache:
                         return default
 
                     (
-                        (rowid, key, db_expire, db_tag, mode, name, db_value),
+                        (
+                            rowid,
+                            key,
+                            db_expire,
+                            db_tag,
+                            mode,
+                            name,
+                            db_value,
+                            db_size,
+                        ),
                     ) = rows
 
-                    sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
-
-                    if db_expire is not None and db_expire < time.time():
+                    if (
+                        db_expire is not None and db_expire < time.time()
+                    ) or (
+                        name is not None
+                        and not self._disk.file_ok(name, db_size)
+                    ):
+                        sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
                         cleanup(name)
                     else:
+                        sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
                         break
 
             try:
-                value = self._disk.fetch(mode, name, db_value, False)
+                value = self._disk_fetch(
+                    mode, name, db_value, False, db_size
+                )
             except IOError:
                 # Key was deleted before we could retrieve result.
                 continue
@@ -1670,7 +1790,7 @@ class Cache:
 
         order = {'front': 'ASC', 'back': 'DESC'}
         select = (
-            'SELECT rowid, key, expire_time, tag, mode, filename, value'
+            'SELECT rowid, key, expire_time, tag, mode, filename, value, size'
             ' FROM Cache WHERE ? < key AND key < ? AND raw = 1'
             ' ORDER BY key %s LIMIT 1'
         ) % order[side]
@@ -1689,17 +1809,33 @@ class Cache:
                         return default
 
                     (
-                        (rowid, key, db_expire, db_tag, mode, name, db_value),
+                        (
+                            rowid,
+                            key,
+                            db_expire,
+                            db_tag,
+                            mode,
+                            name,
+                            db_value,
+                            db_size,
+                        ),
                     ) = rows
 
-                    if db_expire is not None and db_expire < time.time():
+                    if (
+                        db_expire is not None and db_expire < time.time()
+                    ) or (
+                        name is not None
+                        and not self._disk.file_ok(name, db_size)
+                    ):
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
                         cleanup(name)
                     else:
                         break
 
             try:
-                value = self._disk.fetch(mode, name, db_value, False)
+                value = self._disk_fetch(
+                    mode, name, db_value, False, db_size
+                )
             except IOError:
                 # Key was deleted before we could retrieve result.
                 continue
@@ -1743,7 +1879,8 @@ class Cache:
         """
         order = ('ASC', 'DESC')
         select = (
-            'SELECT rowid, key, raw, expire_time, tag, mode, filename, value'
+            'SELECT rowid, key, raw, expire_time, tag, mode, filename,'
+            ' value, size'
             ' FROM Cache ORDER BY rowid %s LIMIT 1'
         ) % order[last]
 
@@ -1765,10 +1902,16 @@ class Cache:
                             mode,
                             name,
                             db_value,
+                            db_size,
                         ),
                     ) = rows
 
-                    if db_expire is not None and db_expire < time.time():
+                    if (
+                        db_expire is not None and db_expire < time.time()
+                    ) or (
+                        name is not None
+                        and not self._disk.file_ok(name, db_size)
+                    ):
                         sql('DELETE FROM Cache WHERE rowid = ?', (rowid,))
                         cleanup(name)
                     else:
@@ -1777,7 +1920,9 @@ class Cache:
             key = self._disk.get(db_key, raw)
 
             try:
-                value = self._disk.fetch(mode, name, db_value, False)
+                value = self._disk_fetch(
+                    mode, name, db_value, False, db_size
+                )
             except IOError:
                 # Key was deleted before we could retrieve result.
                 continue
@@ -1922,11 +2067,12 @@ class Cache:
             if fix:
                 sql('VACUUM')
 
-            with self._transact(retry) as (sql, _):
+            with self._transact(retry) as (sql, cleanup):
 
                 # Check Cache.filename against file system.
 
                 filenames = set()
+                removed_filenames = set()
                 select = (
                     'SELECT rowid, size, filename FROM Cache'
                     ' WHERE filename IS NOT NULL'
@@ -1936,7 +2082,6 @@ class Cache:
 
                 for rowid, size, filename in rows:
                     full_path = op.join(self._directory, filename)
-                    filenames.add(full_path)
 
                     if op.exists(full_path):
                         real_size = op.getsize(full_path)
@@ -1948,11 +2093,14 @@ class Cache:
 
                             if fix:
                                 sql(
-                                    'UPDATE Cache SET size = ?'
-                                    ' WHERE rowid = ?',
-                                    (real_size, rowid),
+                                    'DELETE FROM Cache WHERE rowid = ?',
+                                    (rowid,),
                                 )
+                                cleanup(filename)
+                                removed_filenames.add(full_path)
+                                continue
 
+                        filenames.add(full_path)
                         continue
 
                     warnings.warn('file not found: %s' % full_path)
@@ -1964,7 +2112,7 @@ class Cache:
 
                 for dirpath, _, files in os.walk(self._directory):
                     paths = [op.join(dirpath, filename) for filename in files]
-                    error = set(paths) - filenames
+                    error = set(paths) - filenames - removed_filenames
 
                     for full_path in error:
                         if DBNAME in full_path:

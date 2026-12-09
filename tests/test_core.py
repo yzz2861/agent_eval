@@ -13,6 +13,7 @@ import subprocess as sp
 import tempfile
 import threading
 import time
+import tracemalloc
 import warnings
 from unittest import mock
 
@@ -128,6 +129,81 @@ def test_custom_filename_disk():
             assert content == str(count) * int(1e5)
 
     shutil.rmtree(cache.directory, ignore_errors=True)
+
+
+class LegacyFetchDisk(dc.Disk):
+    def fetch(self, mode, filename, value, read):
+        return super().fetch(mode, filename, value, read)
+
+
+def test_legacy_custom_disk_fetch_signature():
+    with dc.Cache(disk=LegacyFetchDisk) as cache:
+        cache['large'] = b'value' * 2**15
+        assert cache['large'] == b'value' * 2**15
+
+    shutil.rmtree(cache.directory, ignore_errors=True)
+
+
+def test_disk_fetch_rejects_truncated_file():
+    cache_dir = tempfile.mkdtemp()
+    disk = dc.Disk(cache_dir)
+
+    try:
+        text_filename, text_path = disk.filename()
+        os.makedirs(op.dirname(text_path), exist_ok=True)
+        with open(text_path, 'w', encoding='UTF-8') as writer:
+            writer.write('value')
+        with open(text_path, 'r+b') as writer:
+            writer.truncate(3)
+
+        with pytest.raises(IOError):
+            disk.fetch(dc.core.MODE_TEXT, text_filename, None, False, 5)
+
+        pickle_value = pickle.dumps({'key': 'value'})
+        pickle_filename, pickle_path = disk.filename()
+        os.makedirs(op.dirname(pickle_path), exist_ok=True)
+        with open(pickle_path, 'wb') as writer:
+            writer.write(pickle_value)
+        with open(pickle_path, 'r+b') as writer:
+            writer.truncate(3)
+
+        with pytest.raises(IOError):
+            disk.fetch(
+                dc.core.MODE_PICKLE,
+                pickle_filename,
+                None,
+                False,
+                len(pickle_value),
+            )
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def test_truncated_external_file_skipped_by_queue_and_peekitem():
+    cache_dir = tempfile.mkdtemp()
+
+    try:
+        with dc.Cache(cache_dir) as cache:
+            bad_key = cache.push(b'bad' * 2**18)
+            cache.push(1)
+            cache.push(2)
+
+            with cache.read(bad_key) as reader:
+                full_path = reader.name
+
+        with open(full_path, 'r+b') as writer:
+            writer.truncate(2**15)
+
+        with dc.Cache(cache_dir) as cache:
+            assert cache.pull()[1] == 1
+            assert cache.pull()[1] == 2
+            assert cache.peek(default=dc.ENOVAL) is dc.ENOVAL
+            with pytest.raises(KeyError):
+                cache.peekitem()
+            assert len(cache) == 0
+            assert len(cache.check()) == 0
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
 
 
 def test_init_makedirs():
@@ -592,6 +668,7 @@ def test_check(cache):
         cache.check(fix=True)
 
     assert len(cache.check()) == 0  # Should display no warnings.
+    assert set(cache) == set()
 
 
 def test_integrity_check(cache):
@@ -612,6 +689,125 @@ def test_integrity_check(cache):
         cache.check(fix=True)
 
     assert len(cache.check()) == 0
+
+
+def test_check_fix_truncated_external_file():
+    cache_dir = tempfile.mkdtemp()
+    normal_value = b'n' * 2**15
+    big_value = b'x' * (4 * 2**20)
+
+    try:
+        with dc.Cache(cache_dir) as cache:
+            for key in range(500):
+                cache[key] = normal_value
+            cache['truncated'] = big_value
+
+            with cache.get('truncated', read=True) as reader:
+                full_path = reader.name
+
+        with open(full_path, 'r+b') as writer:
+            writer.truncate(2**20)
+
+        with dc.Cache(cache_dir) as cache:
+            assert 'truncated' not in cache
+            assert cache.get('truncated', default=dc.ENOVAL) is dc.ENOVAL
+            with pytest.raises(KeyError):
+                cache.read('truncated')
+
+            with mock.patch.object(
+                dc.core.warnings,
+                'warn',
+                wraps=dc.core.warnings.warn,
+            ) as warn:
+                cache.check(fix=True)
+
+            assert any(
+                'wrong file size' in str(call.args[0])
+                for call in warn.call_args_list
+            )
+            assert 'truncated' not in cache
+            assert len(cache) == 500
+
+        with dc.Cache(cache_dir) as cache:
+            assert len(cache.check()) == 0
+            assert 'truncated' not in cache
+            assert cache.get('truncated', default=dc.ENOVAL) is dc.ENOVAL
+
+            for key in range(500):
+                assert cache[key] == normal_value
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def test_truncated_external_file_diagnostics_memory_and_stats():
+    cache_dir = tempfile.mkdtemp()
+    normal_value = b'n' * 2**15
+    big_value = b'x' * (4 * 2**20)
+
+    try:
+        with dc.Cache(cache_dir) as cache:
+            for key in range(500):
+                cache[key] = normal_value
+            cache['truncated'] = big_value
+
+            with cache.get('truncated', read=True) as reader:
+                full_path = reader.name
+
+        with open(full_path, 'r+b') as writer:
+            writer.truncate(2**20)
+
+        with dc.Cache(cache_dir) as cache:
+            cache.stats(enable=True, reset=True)
+
+            tracemalloc.start()
+            snapshot_before = tracemalloc.take_snapshot()
+            result = cache.get('truncated', default=dc.ENOVAL)
+            snapshot_after = tracemalloc.take_snapshot()
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+
+            assert result is dc.ENOVAL
+            assert peak < 512 * 2**10
+            statistics = snapshot_after.compare_to(snapshot_before, 'lineno')
+            assert sum(stat.size_diff for stat in statistics) < 512 * 2**10
+
+            assert cache.stats() == (0, 1)
+            assert cache.get(0) == normal_value
+            assert cache.stats() == (1, 1)
+
+            def read_normal():
+                local_cache = dc.Cache(cache_dir)
+                try:
+                    local_cache.stats(enable=True, reset=True)
+                    assert local_cache.get(0) == normal_value
+                    assert local_cache.stats() == (1, 0)
+                finally:
+                    local_cache.close()
+
+            def read_truncated():
+                local_cache = dc.Cache(cache_dir)
+                try:
+                    local_cache.stats(enable=True, reset=True)
+                    assert (
+                        local_cache.get(
+                            'truncated', default=dc.ENOVAL
+                        )
+                        is dc.ENOVAL
+                    )
+                    assert local_cache.stats() == (0, 1)
+                finally:
+                    local_cache.close()
+
+            threads = [
+                threading.Thread(target=read_normal),
+                threading.Thread(target=read_truncated),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+    finally:
+        shutil.rmtree(cache_dir, ignore_errors=True)
 
 
 def test_expire(cache):
