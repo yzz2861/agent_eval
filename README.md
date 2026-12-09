@@ -45,6 +45,8 @@ flowchart TD
 
 **Recovery.** After a crash the data files hold the last checkpoint and the WAL holds everything since. On startup PyDB redoes every transaction that has a `COMMIT` record, in order, and drops any `START` without one. Replay is idempotent (inserting an existing key replaces it), so a crash in the middle of a checkpoint or in the middle of recovery is handled by simply doing it again.
 
+**Truncated tails.** The pager records how many bytes of each page actually exist on disk, separately from the zero-padded 8 KB buffer used for B-tree work. A page is complete when the header and all of its declared cells are physically present; unused zero padding that did not reach disk is not treated as data loss. Recovery scans readable leaf pages even when routing is damaged, replays committed WAL records, and reports any index-known row that cannot be recovered as an individual missing entry instead of fabricating a zero row.
+
 ## How it works
 
 | Component | What it does |
@@ -63,11 +65,12 @@ pip install pytest
 pytest
 ```
 
-20 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
+25 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
 
 - **`kill -9` mid-workload** (`tests/test_crash_recovery.py`): a child process inserts rows and acknowledges each on stdout; the test sends `SIGKILL` after 1, 40 and 250 acknowledgements, reopens the database and asserts that every acknowledged insert is present through both trees, and that at most the one in-flight insert exists beyond that — whole or absent, never partial.
 - **Crash inside a checkpoint**: the process is killed between checkpointing the two trees, and again after both but before the WAL is truncated. All 300 rows must come back.
 - **WAL edge cases** (`tests/test_wal.py`): a `START` with no `COMMIT` is discarded; a torn final record is ignored; a second restart after recovery has nothing left to redo.
+- **Truncated data tail** (`tests/test_truncated_recovery.py`): a 500-byte gap inside the last page's zero padding preserves all 540 rows; a gap that cuts cells marks only the lost ids; rows covered by committed WAL records are restored; and a single-page check reads exactly one page without rewriting the file.
 - **B-Tree** (`tests/test_btree.py`): 600 random keys across many leaf splits, replace-on-duplicate, persistence across a checkpoint and reopen.
 
 These tests exist because the first version got this wrong: it flushed pages in place only on a clean exit and replayed only *uncommitted* transactions, so killing the process lost every committed insert since the last clean shutdown. A `kill -9` test exposed it.
@@ -129,6 +132,7 @@ PyDB/
 - **Logical WAL records** (the inserted row, not page images) keep the log small and make replay idempotent through replace-on-duplicate.
 - **Hash-based secondary index** keeps keys a fixed 4 bytes at the cost of range scans on email and of collision handling (see below).
 - **Pager owns all data-file I/O**, so the B-Tree logic stays pure in-memory byte manipulation.
+- **Physical extent is not inferred from content.** Zero bytes are valid data and valid padding; only the file length tells recovery which bytes never reached disk. Per-page diagnosis reads just that page, not a copy of the whole data file.
 
 ## Known limitations & roadmap
 
