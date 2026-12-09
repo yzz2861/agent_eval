@@ -2,13 +2,18 @@ from warcio.archiveiterator import ArchiveIterator
 from warcio.exceptions import ArchiveLoadFailed
 
 from warcio.warcwriter import WARCWriter
-from warcio.bufferedreaders import DecompressingBufferedReader
-from warcio.utils import fsspec_open
+from warcio.streamreaders import StreamingGzipReader
+from warcio.utils import fsspec_open, BUFF_SIZE
 
 import tempfile
-import shutil
 import traceback
 import sys
+
+
+# ============================================================================
+class RecompressingArchiveIterator(ArchiveIterator):
+    def _raise_invalid_gzip_err(self):
+        return
 
 
 # ============================================================================
@@ -17,25 +22,20 @@ class Recompressor(object):
         self.filename = filename
         self.output = output
         self.verbose = verbose
+        self._last_compression_error = False
+        self._last_truncated = False
 
     def recompress(self):
         from warcio.cli import main
         try:
-            count = 0
-            msg = ''
             with fsspec_open(self.filename, 'rb') as stream:
-                try:
-                    count = self.load_and_write(stream, self.output)
-                    msg = 'No Errors Found!'
-                except Exception as e:
-                    if self.verbose:
-                        print('Parsing Error(s) Found:')
-                        print(str(e) if isinstance(e, ArchiveLoadFailed) else repr(e))
-                        print()
-
-                    count = self.decompress_and_recompress(stream, self.output)
+                count = self.recompress_stream(stream, self.output)
+                if self._last_truncated:
+                    msg = 'Truncated source record ignored; verified records retained!'
+                elif self._last_compression_error:
                     msg = 'Compression Errors Found and Fixed!'
-
+                else:
+                    msg = 'No Errors Found!'
                 if self.verbose:
                     print('Records successfully read and compressed:')
                     main(['index', self.output])
@@ -53,32 +53,91 @@ class Recompressor(object):
             print('Recompress Failed: {0} could not be read as a WARC or ARC'.format(self.filename))
             sys.exit(1)
 
-    def load_and_write(self, stream, output):
-        count = 0
+    def recompress_stream(self, stream, output):
+        self._last_compression_error = False
+        self._last_truncated = False
+
+        if not isinstance(stream, StreamingGzipReader):
+            stream = StreamingGzipReader(stream)
+
+        count, self._last_compression_error, self._last_truncated = (
+            self._recompress_stream(stream, output))
+        return count
+
+    def _recompress_stream(self, stream, output):
+        published = 0
         with fsspec_open(output, 'wb') as out:
-            writer = WARCWriter(filebuf=out, gzip=True)
+            records = None
+            pending = None
+            truncated = False
 
-            for record in ArchiveIterator(stream,
-                                          no_record_parse=False,
-                                          arc2warc=True,
-                                          verify_http=False):
+            try:
+                records = RecompressingArchiveIterator(stream,
+                                                       no_record_parse=False,
+                                                       arc2warc=True,
+                                                       verify_http=False)
+                reader = records.reader
+                for record in records:
+                    member = tempfile.SpooledTemporaryFile(max_size=BUFF_SIZE)
+                    try:
+                        WARCWriter(filebuf=member, gzip=True).write_record(record)
+                        remaining = getattr(record.raw_stream, 'limit', None)
+                        if remaining is not None and remaining != 0:
+                            raise EOFError('truncated WARC record')
+                        records.read_to_end()
 
-                writer.write_record(record)
-                count += 1
+                        decompressor = getattr(reader, 'decompressor', None)
+                        if decompressor is None or decompressor.eof:
+                            if pending is not None:
+                                self._copy_pending(pending, out)
+                                published += 1
+                            self._copy_pending(member, out)
+                            published += 1
+                            out.flush()
+                            pending = None
+                        else:
+                            if pending is not None:
+                                self._copy_pending(pending, out)
+                                published += 1
+                                out.flush()
+                            pending = member
+                    except Exception:
+                        member.close()
+                        raise
 
-            return count
+                decompressor = getattr(reader, 'decompressor', None)
+                if decompressor is not None:
+                    stream.finish()
+                if pending is not None:
+                    self._copy_pending(pending, out)
+                    out.flush()
+            except (EOFError, ArchiveLoadFailed):
+                if published == 0:
+                    if pending is not None:
+                        pending.close()
+                    raise
+                truncated = True
+                if pending is not None:
+                    pending.close()
+                    pending = None
+            finally:
+                if records is not None:
+                    records.close()
 
-    def decompress_and_recompress(self, stream, output):
-        with tempfile.TemporaryFile() as tout:
-            decomp = DecompressingBufferedReader(stream, read_all_members=True)
+            out.flush()
 
-            # decompress entire file to temp file
-            stream.seek(0)
-            shutil.copyfileobj(decomp, tout)
+        gzip_members_seen = getattr(stream, 'gzip_members_seen', 0)
+        compression_error = gzip_members_seen not in (0, published)
+        return published, compression_error, truncated
 
-            # attempt to compress and write temp
-            tout.seek(0)
-            return self.load_and_write(tout, output)
+    def _copy_pending(self, pending, out):
+        pending.seek(0)
+        while True:
+            chunk = pending.read(BUFF_SIZE)
+            if not chunk:
+                break
+            out.write(chunk)
+        pending.close()
 
-
-
+    def load_and_write(self, stream, output):
+        return self.recompress_stream(stream, output)
