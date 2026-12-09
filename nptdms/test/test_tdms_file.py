@@ -1,5 +1,6 @@
 """Test reading of example TDMS files"""
 
+import builtins
 import logging
 import os
 import sys
@@ -12,7 +13,7 @@ import numpy as np
 import pytest
 from hypothesis import (HealthCheck, assume, example, given, settings,
                         strategies)
-from nptdms import TdmsFile
+from nptdms import ChannelObject, TdmsFile, TdmsWriter
 from nptdms.log import log_manager
 from nptdms.test import scenarios
 from nptdms.test.util import (BytesIoTestFile, GeneratedFile, basic_segment,
@@ -520,7 +521,7 @@ def test_read_file_passed_as_pathlib_path():
 
 
 def test_read_with_mismatching_index_file():
-    """ Test that reading data when the index file doesn't match the data file raises an error
+    """ Reading data falls back to the data file when the index doesn't match
     """
 
     test_file = GeneratedFile()
@@ -570,12 +571,132 @@ def test_read_with_mismatching_index_file():
             copyfile(tdms_file_with_index_path + '_index', new_index_file)
             try:
                 tdms_file.file.close()
-                with pytest.raises(ValueError) as exc_info:
-                    _ = TdmsFile.read(tdms_file.name)
-                assert 'Check that the tdms_index file matches the tdms data file' in str(exc_info.value)
+                tdms_data = TdmsFile.read(tdms_file.name)
+                compare_arrays(
+                    tdms_data['group']['channel1'].data,
+                    np.array([1, 2, 1, 2], dtype=np.int32))
+                compare_arrays(
+                    tdms_data['group']['channel2'].data,
+                    np.array([3, 4, 3, 4], dtype=np.int32))
             finally:
                 os.remove(new_index_file)
                 os.remove(tdms_file.name)
+
+
+class _TrackingFile:
+    def __init__(self, file):
+        self._file = file
+        self.read_ranges = []
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        return self._file.seek(offset, whence)
+
+    def tell(self):
+        return self._file.tell()
+
+    def read(self, size=-1):
+        start = self._file.tell()
+        data = self._file.read(size)
+        if data:
+            self.read_ranges.append((start, start + len(data)))
+        return data
+
+    def readinto(self, buffer):
+        start = self._file.tell()
+        count = self._file.readinto(buffer)
+        if count:
+            self.read_ranges.append((start, start + count))
+        return count
+
+    def close(self):
+        return self._file.close()
+
+
+def _write_tdms_with_stale_index(
+        path, initial_count, appended_count=1, truncate_appended_bytes=0):
+    with TdmsWriter(path, index_file=True) as writer:
+        for index in range(initial_count):
+            writer.write_segment([
+                ChannelObject('group', 'channel', np.array([index], dtype=np.int32))])
+
+    with TdmsWriter(path, mode='a') as writer:
+        writer.write_segment([
+            ChannelObject('group', 'channel', np.arange(
+                initial_count, initial_count + appended_count, dtype=np.int32))])
+
+    if truncate_appended_bytes:
+        with open(path, 'r+b') as data_file:
+            data_file.seek(0, os.SEEK_END)
+            data_file.truncate(data_file.tell() - truncate_appended_bytes)
+
+
+def test_stale_index_file_falls_back_to_data_file(tmp_path):
+    tdms_path = str(tmp_path / 'sample.tdms')
+    _write_tdms_with_stale_index(tdms_path, 40)
+
+    with TdmsFile.open(tdms_path) as tdms_file:
+        channel = tdms_file['group']['channel']
+        assert len(channel) == 41
+        expected = np.arange(41, dtype=np.int32)
+        np.testing.assert_array_equal(channel.read_data(), expected)
+        np.testing.assert_array_equal(channel.read_data(), expected)
+        expected_new_sample = np.array([40], dtype=np.int32)
+        np.testing.assert_array_equal(channel[-1:], expected_new_sample)
+
+
+def test_stale_index_file_reads_new_sample_without_old_sample_bytes(tmp_path, monkeypatch):
+    tdms_path = str(tmp_path / 'sample.tdms')
+    _write_tdms_with_stale_index(tdms_path, 40)
+
+    original_open = builtins.open
+
+    def tracking_open(file, mode='r', *args, **kwargs):
+        opened_file = original_open(file, mode, *args, **kwargs)
+        if file == tdms_path and 'b' in mode:
+            return _TrackingFile(opened_file)
+        return opened_file
+
+    monkeypatch.setattr(builtins, 'open', tracking_open)
+    old_data_ranges = []
+    with TdmsFile.open(tdms_path) as tdms_file:
+        channel = tdms_file['group']['channel']
+        expected_new_sample = np.array([40], dtype=np.int32)
+        np.testing.assert_array_equal(channel[-1:], expected_new_sample)
+        tracking_file = tdms_file._reader._file
+        old_data_ranges = [
+            (segment.data_position, segment.next_segment_pos)
+            for segment in tdms_file._reader._segments[:-1]
+            if segment.data_position < segment.next_segment_pos]
+
+    for (start, end) in tracking_file.read_ranges:
+        for (data_start, data_end) in old_data_ranges:
+            assert start >= data_end or end <= data_start
+
+
+def test_stale_index_file_ignores_incomplete_appended_segment(tmp_path):
+    tdms_path = str(tmp_path / 'sample.tdms')
+    _write_tdms_with_stale_index(tdms_path, 40, truncate_appended_bytes=2)
+
+    with TdmsFile.open(tdms_path) as tdms_file:
+        channel = tdms_file['group']['channel']
+        assert tdms_file.file_status.incomplete_final_segment
+        assert len(channel) == 40
+        np.testing.assert_array_equal(channel.read_data(), np.arange(40, dtype=np.int32))
+
+
+def test_truncated_index_file_falls_back_to_data_file(tmp_path):
+    tdms_path = str(tmp_path / 'sample.tdms')
+    _write_tdms_with_stale_index(tdms_path, 40)
+
+    with open(tdms_path + '_index', 'r+b') as index_file:
+        index_file.seek(0, os.SEEK_END)
+        index_file.truncate(index_file.tell() - 10)
+
+    with TdmsFile.open(tdms_path) as tdms_file:
+        channel = tdms_file['group']['channel']
+        assert len(tdms_file._reader._segments) == 41
+        assert len(channel) == 41
+        np.testing.assert_array_equal(channel.read_data(), np.arange(41, dtype=np.int32))
 
 
 def test_get_len_of_file():

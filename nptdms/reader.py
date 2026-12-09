@@ -18,6 +18,9 @@ from nptdms.log import log_manager
 log = log_manager.get_logger(__name__)
 _struct_unpack = struct.unpack
 _NEW_OBJECT_LIST = toc_properties['kTocMetaData'] | toc_properties['kTocNewObjList']
+_LEAD_IN_SIZE = 28
+_TOC_AND_VERSION_RANGE = slice(4, 12)
+_RAW_DATA_OFFSET_RANGE = slice(20, 28)
 
 
 class TdmsReader(object):
@@ -100,10 +103,13 @@ class TdmsReader(object):
         :param require_segment_indexes: Whether to create segment object indexes to allow lookup of objects by path.
         :param record_byte_ranges: Whether to record the byte ranges of the file required to read each object.
         """
-        if self._index_file is not None:  # generally try to read metadata from index file because it is faster
+        if self._index_file is not None and (self._file is None or self._index_file_is_current()):
+            # Generally read metadata from the index file because it is faster.
             file = self._index_file
             reading_index_file = True
-        elif self._file is not None:  # fallback if only a data file is supplied
+        elif self._file is not None:
+            # Fall back to the data file if there is no index file, or if the
+            # index is stale after segments were appended to the data file.
             file = self._file
             reading_index_file = False
         else:
@@ -272,6 +278,45 @@ class TdmsReader(object):
         """
         return self._file is None and self._index_file is not None
 
+    def _index_file_is_current(self):
+        if self._file is None:
+            return True
+
+        data_position = 0
+        index_position = 0
+        index_file_size = _get_file_size(self._index_file)
+        while True:
+            data_lead_in = _read_lead_in_bytes(self._file, data_position)
+            index_lead_in = _read_lead_in_bytes(self._index_file, index_position)
+            if data_lead_in is None and index_lead_in is None:
+                return True
+            if data_lead_in is None or index_lead_in is None:
+                return False
+            if data_lead_in[:4] != b'TDSm' or index_lead_in[:4] != b'TDSh':
+                return False
+            if data_lead_in[_TOC_AND_VERSION_RANGE] != index_lead_in[_TOC_AND_VERSION_RANGE]:
+                return False
+
+            (data_next_position, data_data_position, data_incomplete) = _lead_in_positions(
+                data_lead_in, data_position, self._data_file_size, True)
+            (_, index_data_position, index_incomplete) = _lead_in_positions(
+                index_lead_in, index_position, None, False)
+            if index_file_size < index_data_position:
+                return False
+            index_segment_length = index_data_position - index_position
+            if (data_lead_in[_RAW_DATA_OFFSET_RANGE] != index_lead_in[_RAW_DATA_OFFSET_RANGE] or
+                    data_incomplete != index_incomplete or
+                    _read_metadata_bytes(self._file, data_position, data_data_position, data_lead_in) !=
+                    _read_metadata_bytes(
+                        self._index_file, index_position, index_data_position, index_lead_in)):
+                return False
+
+            data_position = data_next_position
+            index_position += index_segment_length
+            if data_incomplete:
+                # An incomplete final segment cannot have another segment after it.
+                return _read_lead_in_bytes(self._index_file, index_position) is None
+
     def _read_segment_metadata(
             self, file, segment_position, index_cache, previous_segment, is_index_file):
         (position, toc_mask, data_position, next_segment_pos, segment_incomplete) = self._read_lead_in(
@@ -285,8 +330,8 @@ class TdmsReader(object):
         return segment, properties
 
     def _read_lead_in(self, file, segment_position, is_index_file=False):
-        lead_in_bytes = file.read(28)
-        if len(lead_in_bytes) < 28:
+        lead_in_bytes = file.read(_LEAD_IN_SIZE)
+        if len(lead_in_bytes) < _LEAD_IN_SIZE:
             raise EOFError
 
         expected_tag = b'TDSh' if is_index_file else b'TDSm'
@@ -307,7 +352,8 @@ class TdmsReader(object):
         endianness = '>' if (toc_mask & toc_properties['kTocBigEndian']) else '<'
 
         # Next four bytes are version number, then 8 bytes each for the offset values
-        (version, next_segment_offset, raw_data_offset) = _struct_unpack(endianness + 'lQQ', lead_in_bytes[8:28])
+        (version, next_segment_offset, raw_data_offset) = _struct_unpack(
+            endianness + 'lQQ', lead_in_bytes[8:_LEAD_IN_SIZE])
 
         if self.tdms_version is None:
             if version not in (4712, 4713):
@@ -589,3 +635,37 @@ def _get_file_size(file):
     end_pos = file.tell()
     file.seek(current_pos, os.SEEK_SET)
     return end_pos
+
+
+def _read_lead_in_bytes(file, position):
+    current_position = file.tell()
+    file.seek(position, os.SEEK_SET)
+    lead_in = file.read(_LEAD_IN_SIZE)
+    file.seek(current_position, os.SEEK_SET)
+    return lead_in if len(lead_in) == _LEAD_IN_SIZE else None
+
+
+def _read_metadata_bytes(file, segment_position, data_position, lead_in):
+    current_position = file.tell()
+    file.seek(segment_position, os.SEEK_SET)
+    segment_bytes = file.read(data_position - segment_position)
+    file.seek(current_position, os.SEEK_SET)
+    return segment_bytes[len(lead_in):]
+
+
+def _lead_in_positions(lead_in, segment_position, file_size, detect_truncation):
+    endianness = '>' if _struct_unpack('<l', lead_in[4:8])[0] & toc_properties['kTocBigEndian'] else '<'
+    (_, next_segment_offset, raw_data_offset) = _struct_unpack(
+        endianness + 'lQQ', lead_in[8:_LEAD_IN_SIZE])
+    data_position = segment_position + _LEAD_IN_SIZE + raw_data_offset
+    incomplete = next_segment_offset == 0xFFFFFFFFFFFFFFFF
+    if incomplete:
+        next_position = (
+            file_size if file_size is not None
+            else segment_position + next_segment_offset + _LEAD_IN_SIZE)
+    else:
+        next_position = segment_position + next_segment_offset + _LEAD_IN_SIZE
+        if detect_truncation and file_size is not None and next_position > file_size:
+            next_position = file_size
+            incomplete = True
+    return next_position, data_position, incomplete
