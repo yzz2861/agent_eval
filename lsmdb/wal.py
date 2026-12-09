@@ -43,19 +43,58 @@ class WALWriter:
         # Open for append; create if missing. Binary.
         self._fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
         self._f = os.fdopen(self._fd, "ab", buffering=0)
+        self._durable_offset = os.fstat(self._fd).st_size
+        self._queued_offset = self._durable_offset
 
-    def append(self, record_bytes):
-        """Write one frame. Returns the number of bytes written."""
+    def _write_frame(self, record_bytes):
         crc = zlib.crc32(record_bytes) & 0xFFFFFFFF
         frame = _FRAME.pack(crc, len(record_bytes)) + record_bytes
         self._f.write(frame)
-        if self.sync:
-            self.flush_sync()
+        self._queued_offset += len(frame)
         return len(frame)
+
+    def append(self, record_bytes):
+        """Write one frame. Returns the number of bytes written."""
+        written = self._write_frame(record_bytes)
+        if self.sync:
+            try:
+                self.flush_sync()
+            except Exception:
+                self.rollback_unsynced()
+                raise
+        return written
+
+    def append_many(self, record_bytes_list, sync=None):
+        """Append multiple frames and perform at most one fsync for the batch."""
+        do_sync = self.sync if sync is None else sync
+        total = 0
+        try:
+            for record_bytes in record_bytes_list:
+                total += self._write_frame(record_bytes)
+            if do_sync:
+                self.flush_sync()
+        except Exception:
+            try:
+                self.rollback_unsynced()
+            except Exception:
+                self.sync = False
+                raise
+            raise
+        return total
+
+    def rollback_unsynced(self):
+        """Remove bytes written after the last confirmed durable offset."""
+        if self._queued_offset <= self._durable_offset:
+            return
+        self._f.flush()
+        os.ftruncate(self._fd, self._durable_offset)
+        self._queued_offset = self._durable_offset
 
     def flush_sync(self):
         self._f.flush()
         _full_fsync(self._f.fileno())
+        self._durable_offset = os.fstat(self._fd).st_size
+        self._queued_offset = self._durable_offset
 
     def close(self):
         try:

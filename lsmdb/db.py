@@ -1,11 +1,14 @@
 """DB orchestrator — open/get/put/delete/scan/flush/compact/close.
 
-The only stateful, locked component. Single writer RLock; reads are lock-light
-because SSTables are immutable and the manifest swap is an atomic reference.
+Writes are serialized by one background writer thread, which performs grouped
+WAL syncs. Reads are lock-light because SSTables are immutable and the manifest
+swap is an atomic reference.
 """
 
 import os
+import queue
 import threading
+import time
 
 from . import compaction as _compaction
 from .bloom import BloomFilter
@@ -13,9 +16,9 @@ from .errors import ClosedError, CorruptionError, DatabaseLockedError
 from .manifest import SSTMeta, Manifest
 from .memtable import MemTable
 from .merge import kway_merge
-from .record import OP_DELETE, OP_PUT, encode
+from .record import OP_DELETE, OP_PUT, decode, encode
 from .sstable import SSTableReader, SSTableWriter, _fsync_dir
-from .wal import WALReader, WALWriter, _full_fsync
+from .wal import WALReader, WALWriter
 
 LOCK_NAME = "lsmdb.LOCK"
 
@@ -34,6 +37,8 @@ class Options:
         compaction="hybrid",      # "leveled" | "size_tiered" | "hybrid"
         memtable_impl="auto",     # "auto" | "skiplist" | "sorteddict"
         avg_record_bytes=64,
+        group_commit_interval=0.001,
+        group_commit_max_records=8,
     ):
         self.memtable_max_bytes = memtable_max_bytes
         self.block_size = block_size
@@ -46,9 +51,36 @@ class Options:
         self.compaction = compaction
         self.memtable_impl = memtable_impl
         self.avg_record_bytes = avg_record_bytes
+        self.group_commit_interval = group_commit_interval
+        self.group_commit_max_records = group_commit_max_records
 
 
 _MISSING = object()
+
+
+class _WriteRequest:
+    __slots__ = ("op", "key", "value", "event", "error")
+
+    def __init__(self, op, key, value=b""):
+        self.op = op
+        self.key = key
+        self.value = value
+        self.event = threading.Event()
+        self.error = None
+
+    def wait(self):
+        self.event.wait()
+        if self.error is not None:
+            raise self.error
+
+
+class _Barrier:
+    __slots__ = ("event", "error", "force_compaction")
+
+    def __init__(self, force_compaction=False):
+        self.event = threading.Event()
+        self.error = None
+        self.force_compaction = force_compaction
 
 
 class DB:
@@ -64,6 +96,12 @@ class DB:
         self._wal_id = 0
         self._manifest = None
         self._readers = {}           # file_id -> SSTableReader
+        self._write_queue = queue.Queue()
+        self._submission_lock = threading.Lock()
+        self._closing = False
+        self._writer_thread = None
+        self._writer_fatal = None
+        self._in_writer_thread = False
         os.makedirs(path, exist_ok=True)
         self._acquire_lock()
         try:
@@ -112,6 +150,7 @@ class DB:
         manifest = Manifest.load(self.path)
         if manifest is None:
             manifest = self._reconstruct_manifest_from_files()
+        manifest.sync = self.opt.sync
         self._manifest = manifest
 
         # open readers for all live SSTables; drop & log unreadable files
@@ -132,11 +171,17 @@ class DB:
         # start a fresh active memtable + WAL for new writes
         self._wal_id = self._next_wal_id()
         self._active = MemTable(impl=self.opt.memtable_impl)
-        self._wal = WALWriter(self._wal_path(self._wal_id), sync=self.opt.sync)
+        self._wal = WALWriter(self._wal_path(self._wal_id), sync=False)
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            name="lsmdb-writer",
+            daemon=True,
+        )
+        self._writer_thread.start()
 
     def _reconstruct_manifest_from_files(self):
         """Best-effort manifest from scanning sst footers (manifest lost)."""
-        m = Manifest(self.path)
+        m = Manifest(self.path, sync=self.opt.sync)
         max_id = -1
         max_seq = -1
         metas = []
@@ -281,7 +326,11 @@ class DB:
             return None
         fid = self._manifest.alloc_file_id()
         path = os.path.join(self.path, "sst_%06d.sst" % fid)
-        writer = SSTableWriter(path, block_size=self.opt.block_size)
+        writer = SSTableWriter(
+            path,
+            block_size=self.opt.block_size,
+            sync=self.opt.sync,
+        )
         bloom = BloomFilter.create(len(memtable), self.opt.bloom_fp_rate)
         seqlo = seqhi = None
         min_key = max_key = None
@@ -306,10 +355,7 @@ class DB:
 
     def flush(self):
         """Force the active memtable -> SSTable (test hook)."""
-        with self._lock:
-            self._check_open()
-            self._do_flush_active()
-            self._maybe_compact()
+        self._submit_barrier()
 
     def _do_flush_active(self):
         if self._active is None or len(self._active) == 0:
@@ -322,7 +368,7 @@ class DB:
         # continue; here we flush synchronously under the lock.
         self._wal_id += 1
         self._active = MemTable(impl=self.opt.memtable_impl)
-        self._wal = WALWriter(self._wal_path(self._wal_id), sync=self.opt.sync)
+        self._wal = WALWriter(self._wal_path(self._wal_id), sync=False)
 
         old_wal.close()
         self._flush_memtable_to_sst(old_mem)
@@ -343,6 +389,218 @@ class DB:
         if self._active.approx_bytes >= self.opt.memtable_max_bytes:
             self._do_flush_active()
             self._maybe_compact()
+
+    # ---- group commit ---------------------------------------------------
+    def _enqueue_write(self, op, key, value=b""):
+        request = _WriteRequest(op, key, value)
+        with self._submission_lock:
+            with self._lock:
+                if self._writer_fatal is not None:
+                    raise self._writer_fatal
+                self._check_open()
+            self._write_queue.put(request)
+        request.wait()
+
+    def _submit_barrier(self, force_compaction=False):
+        barrier = _Barrier(force_compaction=force_compaction)
+        with self._submission_lock:
+            with self._lock:
+                if self._writer_fatal is not None:
+                    raise self._writer_fatal
+                self._check_open()
+            self._write_queue.put(barrier)
+        barrier.event.wait()
+        if barrier.error is not None:
+            raise barrier.error
+
+    def _set_writer_fatal(self, error):
+        self._writer_fatal = error
+        self._closed = True
+
+    def _writer_loop(self):
+        pending = []
+        self._in_writer_thread = True
+        try:
+            while True:
+                command = self._write_queue.get()
+                if isinstance(command, _WriteRequest):
+                    pending.append(command)
+                elif command == "close":
+                    if pending:
+                        self._commit_pending(pending)
+                    self._close_resources()
+                    return
+                else:
+                    if pending:
+                        self._commit_pending(pending)
+                        pending = []
+                    self._run_barrier(command)
+                    continue
+
+                if pending:
+                    pending = self._collect_pending(pending)
+                    if pending == ("close",):
+                        self._close_resources()
+                        return
+                    if pending == ("barrier",):
+                        pending = []
+                        continue
+                    if pending:
+                        self._commit_pending(pending)
+                        pending = []
+        except BaseException as error:
+            self._abort_pending(pending, error)
+            self._set_writer_fatal(error)
+            self._drain_after_fatal()
+            self._close_resources()
+        finally:
+            self._in_writer_thread = False
+
+    def _collect_pending(self, pending):
+        if not self.opt.sync:
+            while len(pending) < self.opt.group_commit_max_records:
+                try:
+                    command = self._write_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(command, _WriteRequest):
+                    pending.append(command)
+                elif command == "close":
+                    self._commit_pending(pending)
+                    return ("close",)
+                else:
+                    self._commit_pending(pending)
+                    self._run_barrier(command)
+                    return ("barrier",)
+            return pending
+
+        if len(pending) == 1:
+            try:
+                command = self._write_queue.get_nowait()
+            except queue.Empty:
+                return pending
+            if isinstance(command, _WriteRequest):
+                pending.append(command)
+            elif command == "close":
+                self._commit_pending(pending)
+                return ("close",)
+            else:
+                self._commit_pending(pending)
+                self._run_barrier(command)
+                return ("barrier",)
+
+        deadline = time.monotonic() + self.opt.group_commit_interval
+        max_records = self.opt.group_commit_max_records
+        while len(pending) < max_records:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
+            try:
+                command = self._write_queue.get(timeout=timeout)
+            except queue.Empty:
+                break
+            if isinstance(command, _WriteRequest):
+                pending.append(command)
+            elif command == "close":
+                self._commit_pending(pending)
+                return ("close",)
+            else:
+                self._commit_pending(pending)
+                self._run_barrier(command)
+                return ("barrier",)
+        return pending
+
+    def _commit_pending(self, pending):
+        self._commit_write_batch(pending)
+
+    def _abort_pending(self, pending, error):
+        for request in pending:
+            request.error = error
+            request.event.set()
+
+    def _drain_after_fatal(self):
+        while True:
+            try:
+                command = self._write_queue.get_nowait()
+            except queue.Empty:
+                return
+            if isinstance(command, _WriteRequest):
+                command.error = self._writer_fatal
+                command.event.set()
+            elif isinstance(command, _Barrier):
+                command.error = self._writer_fatal
+                command.event.set()
+            elif command == "close":
+                return
+
+    def _commit_write_batch(self, requests):
+        records = []
+        with self._lock:
+            if self._in_writer_thread:
+                if self._closed:
+                    raise ClosedError("database is closed")
+            else:
+                self._check_open()
+            for request in requests:
+                seqno = self._manifest.alloc_seqno()
+                records.append(encode(request.op, seqno, request.key, request.value))
+
+        self._wal.append_many(records, sync=self.opt.sync)
+
+        with self._lock:
+            if self._in_writer_thread:
+                if self._closed:
+                    raise ClosedError("database is closed")
+            else:
+                self._check_open()
+            for request, record in zip(requests, records):
+                op, seqno, key, value, _ = decode(record)
+                self._active.put(key, seqno, op, value)
+            for request in requests:
+                request.event.set()
+            self._maybe_flush()
+
+    def _run_barrier(self, barrier):
+        try:
+            with self._lock:
+                if self._in_writer_thread:
+                    if self._closed:
+                        raise ClosedError("database is closed")
+                else:
+                    self._check_open()
+                self._do_flush_active()
+                if barrier.force_compaction:
+                    for _ in range(256):
+                        before = self._snapshot_signature()
+                        self._force_l0()
+                        self._maybe_compact_levels()
+                        if self._snapshot_signature() == before:
+                            break
+                else:
+                    self._maybe_compact()
+        except BaseException as error:
+            barrier.error = error
+        finally:
+            barrier.event.set()
+
+    def _close_resources(self):
+        with self._lock:
+            try:
+                if self._lock_fd is None:
+                    return
+                if self._writer_fatal is None and self._active is not None and len(self._active):
+                    self._do_flush_active()
+                if self._wal is not None:
+                    self._wal.close()
+                for reader in self._readers.values():
+                    reader.close()
+                self._readers.clear()
+                if self._manifest is not None:
+                    self._manifest.save()
+                _fsync_dir(self.path)
+                self._closed = True
+            finally:
+                self._release_lock()
 
     # ---- compaction -----------------------------------------------------
     def _maybe_compact(self):
@@ -403,6 +661,7 @@ class DB:
             self.opt.bloom_fp_rate,
             drop_tombstones,
             block_size=self.opt.block_size,
+            sync=self.opt.sync,
         )
         # build the new manifest: remove inputs from their levels, add new files
         input_ids = {m.id for m in inputs}
@@ -437,19 +696,13 @@ class DB:
     def compact(self):
         """Force a full compaction: collapse everything into the lowest level
         possible (test hook). Idempotent."""
-        with self._lock:
-            self._check_open()
-            self._do_flush_active()
-            # repeatedly run L0 and level compactions until nothing triggers
-            for _ in range(256):
-                before = self._snapshot_signature()
-                self._force_l0()
-                self._maybe_compact_levels()
-                if self._snapshot_signature() == before:
-                    break
+        self._submit_barrier(force_compaction=True)
 
     def _force_l0(self):
         """Compact L0 even below the trigger (used by compact())."""
+        if not self._lock._is_owned() and not self._in_writer_thread:
+            self._submit_barrier(force_compaction=True)
+            return
         l0 = self._manifest.levels[0]
         if not l0:
             return
@@ -473,25 +726,13 @@ class DB:
         if not isinstance(value, (bytes, bytearray)):
             raise TypeError("value must be bytes")
         key, value = bytes(key), bytes(value)
-        with self._lock:
-            self._check_open()
-            seqno = self._manifest.alloc_seqno()
-            rec = encode(OP_PUT, seqno, key, value)
-            self._wal.append(rec)  # durable on return when sync=True
-            self._active.put(key, seqno, OP_PUT, value)
-            self._maybe_flush()
+        self._enqueue_write(OP_PUT, key, value)
 
     def delete(self, key):
         if not isinstance(key, (bytes, bytearray)):
             raise TypeError("key must be bytes")
         key = bytes(key)
-        with self._lock:
-            self._check_open()
-            seqno = self._manifest.alloc_seqno()
-            rec = encode(OP_DELETE, seqno, key, b"")
-            self._wal.append(rec)
-            self._active.put(key, seqno, OP_DELETE, b"")
-            self._maybe_flush()
+        self._enqueue_write(OP_DELETE, key)
 
     # ---- reads ----------------------------------------------------------
     def _snapshot_sources(self):
@@ -639,24 +880,22 @@ class DB:
             }
 
     def _check_open(self):
-        if self._closed:
+        if self._closed or self._closing:
             raise ClosedError("database is closed")
 
     def close(self):
         with self._lock:
             if self._closed:
                 return
-            # flush active memtable so all acknowledged writes are in SSTables
-            self._do_flush_active()
-            if self._wal is not None:
-                self._wal.close()
-            for r in self._readers.values():
-                r.close()
-            self._readers.clear()
-            self._manifest.save()
-            _fsync_dir(self.path)
-            self._closed = True
-        self._release_lock()
+            writer = self._writer_thread
+        with self._submission_lock:
+            with self._lock:
+                if self._closed:
+                    return
+                self._closing = True
+        if writer is not None and writer.is_alive():
+            self._write_queue.put("close")
+            writer.join()
 
     def __enter__(self):
         return self

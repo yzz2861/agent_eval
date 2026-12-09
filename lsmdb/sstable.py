@@ -37,9 +37,10 @@ _INDEX_ENTRY = struct.Struct("<IQI")  # klen, block_offset, block_len
 class SSTableWriter:
     """Write records in strictly increasing key order, then finalize."""
 
-    def __init__(self, path, block_size=4096):
+    def __init__(self, path, block_size=4096, sync=True):
         self.path = path
         self.block_size = block_size
+        self.sync = sync
         self._tmp = path + ".tmp"
         self._f = open(self._tmp, "wb")
         self._offset = 0
@@ -119,10 +120,12 @@ class SSTableWriter:
         self._offset += len(footer)
 
         self._f.flush()
-        _full_fsync(self._f.fileno())
+        if self.sync:
+            _full_fsync(self._f.fileno())
         self._f.close()
         os.replace(self._tmp, self.path)
-        _fsync_dir(os.path.dirname(self.path) or ".")
+        if self.sync:
+            _fsync_dir(os.path.dirname(self.path) or ".")
         self._finalized = True
 
     def abort(self):

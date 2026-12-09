@@ -53,7 +53,7 @@ def pick_leveled(manifest, level, base_level_bytes, fanout, avg_record_bytes=64)
 
 
 def execute_merge(dir_path, input_metas, alloc_id, target_file_size,
-                  bloom_fp_rate, drop_tombstones, block_size=4096):
+                  bloom_fp_rate, drop_tombstones, block_size=4096, sync=True):
     """K-way merge `input_metas` into new files.
 
     Returns (new_metas, new_file_ids). Does NOT touch the manifest or delete
@@ -79,7 +79,7 @@ def execute_merge(dir_path, input_metas, alloc_id, target_file_size,
         nonlocal writer, bloom, cur_id, cur_min, cur_max, cur_seqlo, cur_seqhi, cur_n
         cur_id = alloc_id()
         path = _sst_path(dir_path, cur_id)
-        writer = SSTableWriter(path, block_size=block_size)
+        writer = SSTableWriter(path, block_size=block_size, sync=sync)
         bloom = BloomFilter.create(est_per_file, bloom_fp_rate)
         cur_min = cur_max = None
         cur_seqlo = cur_seqhi = None

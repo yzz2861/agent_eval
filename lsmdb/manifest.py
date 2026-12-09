@@ -82,8 +82,9 @@ class Manifest:
 
     VERSION = 1
 
-    def __init__(self, dir_path):
+    def __init__(self, dir_path, sync=True):
         self.dir = dir_path
+        self.sync = sync
         self.next_seqno = 0
         self.next_file_id = 0
         # WAL segments with id < log_number are obsolete (their data is durable
@@ -146,7 +147,8 @@ class Manifest:
                 with open(bak, "wb") as dst:
                     dst.write(cur)
                     dst.flush()
-                    _full_fsync(dst.fileno())
+                    if self.sync:
+                        _full_fsync(dst.fileno())
             except OSError:
                 pass
 
@@ -154,9 +156,11 @@ class Manifest:
         with open(tmp, "wb") as f:
             f.write(data)
             f.flush()
-            _full_fsync(f.fileno())
+            if self.sync:
+                _full_fsync(f.fileno())
         os.replace(tmp, path)
-        _fsync_dir(self.dir)
+        if self.sync:
+            _fsync_dir(self.dir)
 
     @classmethod
     def load(cls, dir_path):

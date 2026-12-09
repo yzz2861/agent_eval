@@ -10,8 +10,9 @@ power-loss simulation. Keys and values are arbitrary `bytes`.
 - **Zero required dependencies** — runs on the Python 3.8+ standard library
   alone. (`sortedcontainers` is auto-detected for a faster memtable; a built-in
   skip list is the zero-dep fallback.)
-- **Durable** — every acknowledged write hits a write-ahead log and is
-  `fsync`'d (with `F_FULLFSYNC` on macOS) before the call returns.
+- **Durable group commit** — concurrent writes are appended as one WAL batch
+  and share an `fsync` (with `F_FULLFSYNC` on macOS); every call returns only
+  after its own record is included in that durable batch.
 - **Crash-safe** — the set of live SSTables is committed through an atomically
   replaced manifest; a crash mid-flush or mid-compaction never corrupts state.
 - **Real LSM** — immutable SSTables with per-file bloom filters and sparse
@@ -116,9 +117,11 @@ record (the newest) per key.
 
 ## Crash safety, precisely
 
-- **A write is durable iff it was acknowledged.** `put`/`delete` append to the
-  WAL and `fsync` (default `sync=True`) before returning. After `SIGKILL`,
-  replaying the WAL reconstructs the exact pre-crash memtable.
+- **A write is durable iff it was acknowledged.** `put`/`delete` enter a
+  single writer queue, and the writer appends a short group of records to the
+  WAL with one `fsync` (default `sync=True`) before acknowledging any record in
+  that group. A failed batch is rolled back and every call in that batch raises;
+  after `SIGKILL`, replaying the WAL reconstructs a valid prefix of history.
 - **The manifest is the only commit point.** Compaction writes brand-new files,
   then atomically swaps the manifest, then deletes obsolete inputs. A crash
   before the swap leaves orphan files (garbage-collected on next open); a crash
@@ -147,7 +150,10 @@ db = lsmdb.open(path, options=lsmdb.Options(
         base_level_bytes   = 32 << 20,
         target_file_size   = 8 << 20,
         bloom_fp_rate      = 0.01,
-        sync               = True,      # fsync WAL on every write
+        sync               = True,      # fsync each WAL group commit
+                                            # False skips durability fsyncs for tests
+        group_commit_interval = 0.001,  # max wait to gather concurrent writes
+        group_commit_max_records = 8,  # max records per WAL sync batch
         compaction         = "hybrid",  # "leveled" | "size_tiered" | "hybrid"
         memtable_impl      = "auto",    # "auto" | "skiplist" | "sorteddict"
 ))
@@ -178,7 +184,7 @@ lsmdb/
   record.py      logical record encode/decode (single serialization path)
   bloom.py       bloom filter (blake2b + Kirsch-Mitzenmacher double hashing)
   memtable.py    sorted memtable; SortedDict or built-in skip list
-  wal.py         append+fsync writer; replay-and-truncate-torn-tail reader
+  wal.py         batched append+fsync writer; replay-and-truncate-torn-tail reader
   sstable.py     SSTable writer/reader (footer/index/bloom/block scan)
   merge.py       heap-based k-way merge with seqno dedup + tombstone drop
   manifest.py    atomic manifest load/save, SSTMeta, log number
