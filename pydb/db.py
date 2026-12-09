@@ -45,7 +45,21 @@ class Database:
 
     def _apply(self, row_id, username, email):
         self.rows.insert(row_id, serialize_row(row_id, username, email))
-        self.index.insert(hash_email(email), struct.pack("I", row_id))
+        key = hash_email(email)
+        id_bytes = struct.pack("I", row_id)
+
+        # A CRC32 bucket can contain several distinct emails. Drop only an
+        # older mapping for the exact same email, preserving the existing
+        # last-write-wins behaviour for duplicate addresses.
+        for other_id_bytes in self.index.search_all(key):
+            other_id = struct.unpack("I", other_id_bytes)[0]
+            if other_id == row_id:
+                continue
+            other_row = self.rows.search(other_id)
+            if other_row is not None and deserialize_row(other_row)[2] == email:
+                self.index.remove(key, other_id_bytes)
+
+        self.index.insert_duplicate(key, id_bytes)
 
     def _recover(self):
         """Redo every committed insert since the last checkpoint; drop uncommitted ones.
@@ -76,13 +90,19 @@ class Database:
         row = self.rows.search(row_id)
         return deserialize_row(row) if row is not None else None
 
+    def find_all_by_email(self, email):
+        """Return all rows whose real email matches, including hash collisions."""
+        rows = []
+        for id_bytes in self.index.search_all(hash_email(email)):
+            row = self.get(struct.unpack("I", id_bytes)[0])
+            # The index stores a hash, so confirm the row really has this email.
+            if row is not None and row[2] == email:
+                rows.append(row)
+        return rows
+
     def find_by_email(self, email):
-        id_bytes = self.index.search(hash_email(email))
-        if id_bytes is None:
-            return None
-        row = self.get(struct.unpack("I", id_bytes)[0])
-        # The index stores a hash, so confirm the row really has this email.
-        return row if row and row[2] == email else None
+        rows = self.find_all_by_email(email)
+        return rows[-1] if rows else None
 
     def checkpoint(self):
         """Write both trees to disk, then drop the WAL.

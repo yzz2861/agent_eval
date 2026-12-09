@@ -61,18 +61,51 @@ class BTree:
             struct.pack_into("I", node, off + 4, c["ptr"])
 
     # --- core ---
-    def find_leaf_page(self, key):
+    def _find_leaf_node(self, key):
         page_num = 0
         node = self.pager.get_page(page_num)
         while struct.unpack_from("B", node, self.OFF_TYPE)[0] == NODE_INTERNAL:
             cells = self._read_internal(node)
             page_num = next((c["ptr"] for c in cells if key <= c["key"]), cells[-1]["ptr"])
             node = self.pager.get_page(page_num)
-        return page_num
+        return page_num, node
+
+    def find_leaf_page(self, key):
+        return self._find_leaf_node(key)[0]
 
     def search(self, key):
-        node = self.pager.get_page(self.find_leaf_page(key))
-        return next((v for k, v in self._read_leaf(node) if k == key), None)
+        _, node = self._find_leaf_node(key)
+        while True:
+            cells = self._read_leaf(node)
+            for k, v in cells:
+                if k == key:
+                    return v
+            if cells and cells[-1][0] > key:
+                return None
+            next_page = struct.unpack_from("I", node, self.OFF_NEXT)[0]
+            if next_page == 0:
+                return None
+            node = self.pager.get_page(next_page)
+
+    def search_all(self, key):
+        """Return every value stored under ``key``.
+
+        Duplicate keys stay adjacent in key order, but a leaf split can move
+        some of them to the following leaf. The leaf chain is therefore used
+        to collect the rest, stopping as soon as the key range is exhausted.
+        """
+        _, node = self._find_leaf_node(key)
+        values = []
+        while True:
+            cells = self._read_leaf(node)
+            values.extend(v for k, v in cells if k == key)
+            if cells and cells[-1][0] > key:
+                break
+            next_page = struct.unpack_from("I", node, self.OFF_NEXT)[0]
+            if next_page == 0:
+                break
+            node = self.pager.get_page(next_page)
+        return values
 
     def insert(self, key, val_bytes):
         """Insert, or replace the value if the key exists.
@@ -80,8 +113,7 @@ class BTree:
         Replace-on-duplicate is what makes WAL replay idempotent: redoing an
         insert that already reached the data file changes nothing.
         """
-        page_num = self.find_leaf_page(key)
-        node = self.pager.get_page(page_num)
+        page_num, node = self._find_leaf_node(key)
         cells = self._read_leaf(node)
 
         for i, (k, _) in enumerate(cells):
@@ -90,6 +122,24 @@ class BTree:
                 self._write_leaf(node, cells)
                 return
 
+        self._insert_new_cell(page_num, node, cells, key, val_bytes)
+
+    def insert_duplicate(self, key, val_bytes):
+        """Insert a value without replacing existing values for the same key.
+
+        This is used by the secondary index so hash collisions form a bucket
+        instead of overwriting each other. Re-inserting the exact same pair is
+        a no-op, which keeps WAL replay idempotent.
+        """
+        if any(v == val_bytes for v in self.search_all(key)):
+            return
+
+        page_num, node = self._find_leaf_node(key)
+        cells = self._read_leaf(node)
+        self._insert_new_cell(page_num, node, cells, key, val_bytes)
+
+    def _insert_new_cell(self, page_num, node, cells, key, val_bytes):
+        """Append a cell, splitting the leaf when it is full."""
         cells.append((key, val_bytes))
         cells.sort(key=lambda x: x[0])
 
@@ -125,6 +175,23 @@ class BTree:
             parent_page = struct.unpack_from("I", node, self.OFF_PARENT)[0]
             struct.pack_into("I", new_node, self.OFF_PARENT, parent_page)
             self._insert_internal(parent_page, left_max_key, page_num, new_page_num)
+
+    def remove(self, key, val_bytes):
+        """Remove one exact (key, value) pair. Returns whether it was present."""
+        _, node = self._find_leaf_node(key)
+        while True:
+            cells = self._read_leaf(node)
+            for i, (k, v) in enumerate(cells):
+                if k == key and v == val_bytes:
+                    del cells[i]
+                    self._write_leaf(node, cells)
+                    return True
+            if cells and cells[-1][0] > key:
+                return False
+            next_page = struct.unpack_from("I", node, self.OFF_NEXT)[0]
+            if next_page == 0:
+                return False
+            node = self.pager.get_page(next_page)
 
     def _insert_internal(self, page_num, left_max_key, left_child, right_child):
         node = self.pager.get_page(page_num)

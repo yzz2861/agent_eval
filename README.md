@@ -29,7 +29,7 @@ flowchart TD
     CLI["REPL / CLI<br/>insert · where · .exit"] --> DB["Database"]
     DB -->|1. START + fsync| WAL[("Write-Ahead Log<br/>append-only")]
     DB -->|2. change pages in memory| PRI["Primary B-Tree<br/>ID → 291-byte row"]
-    DB -->|2. change pages in memory| SEC["Secondary B-Tree<br/>CRC32(email) → ID"]
+    DB -->|2. change pages in memory| SEC["Secondary B-Tree<br/>CRC32(email) → ID bucket"]
     DB -->|3. COMMIT + fsync| WAL
     PRI --> PG["Pager<br/>8 KB page cache"]
     SEC --> PG
@@ -52,7 +52,7 @@ flowchart TD
 | **Pager** (`pydb/pager.py`) | Splits the file into strict **8192-byte pages**, keeps them in an in-memory page cache, and is the *only* component that talks to the data files. Checkpoints by write-new-file + atomic rename. |
 | **B-Tree** (`pydb/btree.py`) | 4-byte integer keys, fixed-size values. Leaf splits with root promotion; the root stays on page 0. |
 | **Primary tree** | Clustered index: `ID` → the full 291-byte row (`ID(4) + username(32) + email(255)`). |
-| **Secondary index** | A second B-Tree mapping `CRC32(email)` → primary `ID`, turning an O(N) scan over emails into an **O(log N)** lookup. Lookups re-check the email on the row, because the index stores a hash. |
+| **Secondary index** | A second B-Tree mapping `CRC32(email)` to a bucket of primary `ID`s, turning an O(N) scan over emails into an **O(log N)** lookup. Distinct emails that collide in the 32-bit hash coexist in the bucket; duplicate exact emails still keep only the latest row. Lookups re-check the email on the row, because the index stores a hash. |
 | **WAL** (`pydb/wal.py`) | Append-only JSON lines; `START`/`COMMIT` records flushed with `os.fsync()`. A torn final record from a crash mid-append is ignored. |
 | **Database** (`pydb/db.py`) | Ties them together: validation, the write protocol, recovery, checkpoints. |
 
@@ -63,7 +63,7 @@ pip install pytest
 pytest
 ```
 
-20 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
+25 tests, run in CI on Python 3.9 and 3.12. The ones that matter most:
 
 - **`kill -9` mid-workload** (`tests/test_crash_recovery.py`): a child process inserts rows and acknowledges each on stdout; the test sends `SIGKILL` after 1, 40 and 250 acknowledgements, reopens the database and asserts that every acknowledged insert is present through both trees, and that at most the one in-flight insert exists beyond that — whole or absent, never partial.
 - **Crash inside a checkpoint**: the process is killed between checkpointing the two trees, and again after both but before the WAL is truncated. All 300 rows must come back.
@@ -127,7 +127,7 @@ PyDB/
 - **fsync per transaction** caps write throughput on purpose — I chose *durability over speed*. Group commit would multiply throughput at the cost of a small window of acknowledged-but-lost work.
 - **No in-place page writes.** Writing pages into the live file means a crash can leave a torn page or half of a split on disk, and then the WAL has nothing sound to replay onto. Write-new-then-rename costs a full file rewrite per checkpoint but makes that failure impossible.
 - **Logical WAL records** (the inserted row, not page images) keep the log small and make replay idempotent through replace-on-duplicate.
-- **Hash-based secondary index** keeps keys a fixed 4 bytes at the cost of range scans on email and of collision handling (see below).
+- **Hash-based secondary index** keeps keys a fixed 4 bytes at the cost of range scans on email; colliding emails share a bucket and are disambiguated by re-checking the real address on the primary row.
 - **Pager owns all data-file I/O**, so the B-Tree logic stays pure in-memory byte manipulation.
 
 ## Known limitations & roadmap
@@ -136,7 +136,6 @@ Being honest about scope is part of the exercise:
 
 - [ ] **Checkpoint rewrites the whole file** and the page cache never evicts, so the database has to fit in memory (capped at 5,000 pages ≈ 40 MB per file). Next: dirty-page tracking and a double-write buffer.
 - [ ] **Checkpoints only happen on clean shutdown and after recovery**, so the WAL grows for the life of the process.
-- [ ] **Secondary-index hash collisions**: two emails with the same CRC32 share one index slot, so the older row is no longer reachable by email (lookups detect the mismatch and report "not found" rather than returning the wrong row). Next: collision chaining.
 - [ ] **Internal-node splitting** is not implemented; the tree is two levels deep and raises when the root is full.
 - [ ] **`os.fsync` is only as strong as the platform makes it** — on macOS it does not force the drive's write cache (`F_FULLFSYNC` would). Tests cover process death, not power loss.
 - [ ] Single-threaded, single-process; no concurrency control or locking.

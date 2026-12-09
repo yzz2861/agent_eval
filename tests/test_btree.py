@@ -47,3 +47,18 @@ def test_nothing_reaches_the_data_file_before_a_checkpoint(tmp_path):
     tree = BTree(str(path), val_size=4)
     tree.insert(1, val(1))
     assert path.stat().st_size == 0
+
+
+def test_duplicate_keys_span_leaf_splits_and_survive_reopen(tmp_path):
+    path = str(tmp_path / "t.db")
+    tree = BTree(path, val_size=4)
+    for n in range(1200):
+        tree.insert_duplicate(7, val(n))
+
+    assert tree.pager.num_pages > 1
+    assert {bytes(v) for v in tree.search_all(7)} == {val(n) for n in range(1200)}
+    tree.pager.checkpoint()
+    tree.close()
+
+    reopened = BTree(path, val_size=4)
+    assert {bytes(v) for v in reopened.search_all(7)} == {val(n) for n in range(1200)}
