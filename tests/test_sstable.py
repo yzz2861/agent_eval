@@ -1,4 +1,5 @@
 import random
+import threading
 from pathlib import Path
 
 import pytest
@@ -95,3 +96,31 @@ def test_single_entry_table(tmp_path: Path):
             table.get(b"other")
     finally:
         table.close()
+
+
+def test_concurrent_readers_do_not_share_seek_position(tmp_path: Path):
+    entries = [(f"key-{i:04d}".encode(), f"value-{i}".encode()) for i in range(500)]
+    path = tmp_path / "concurrent.sst"
+    write_sstable(path, entries)
+    table = SSTable(path)
+    errors: list[BaseException] = []
+
+    def reader(reader_id: int) -> None:
+        try:
+            for _ in range(5):
+                for index in range(0, len(entries), 13):
+                    key, value = entries[index]
+                    assert table.get(key) == value
+                assert len(list(table.iter_entries())) == len(entries)
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader, args=(reader_id,)) for reader_id in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5.0)
+
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    table.close()

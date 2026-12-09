@@ -2,7 +2,7 @@
 
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Zero dependencies](https://img.shields.io/badge/core%20dependencies-zero-brightgreen)
-![Tests](https://img.shields.io/badge/tests-100%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-104%20passed-brightgreen)
 ![Fuzz campaign](https://img.shields.io/badge/fuzz%20campaign-2%2C000%20trials%2C%200%20violations-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -12,14 +12,14 @@ LevelDB, RocksDB, and Cassandra. The engine itself has **zero third-party
 dependencies** -- only the Python 3.10+ standard library (`heapq`,
 `struct`, `zlib`, `hashlib`, `json`) -- and every core data structure
 (skip list, bloom filter, SSTable format, write-ahead log) is implemented
-from scratch rather than imported. It's validated by 100 tests and a
+from scratch rather than imported. It's validated by 104 tests and a
 2,000-trial randomized fuzz campaign against a reference-dict model,
 covering ordinary reads/writes, crash recovery, and compaction together
 rather than each in isolation.
 
 ```bash
 pip install -r requirements.txt
-pytest -q                                        # 100 tests, ~1s
+pytest -q                                        # full test suite
 python3 scripts/crash_demo.py                     # SIGKILLs a real writer process mid-stream, recovers cleanly
 python3 scripts/fuzz_campaign.py --trials 2000     # the larger verification campaign
 python3 scripts/benchmark.py                       # write latency + read-amplification numbers
@@ -146,6 +146,23 @@ mid-record and confirming the complete record before it survives while
 the incomplete one is silently and safely dropped, via the checksum
 described below.
 
+### Concurrent flush interleaving
+
+A flush isolates the memtable batch it is about to serialize under a
+short barrier: the old `SkipList` becomes an immutable read source, and
+a fresh active memtable takes later writes. The flush then writes the
+SSTable without holding that barrier, so a small write arriving during a
+fixed 100 ms flush pause still acknowledges well under the 50 ms target
+and foreground reads continue from memory. At commit, the WAL records
+after the barrier are copied into the rotated WAL segment, and the
+manifest atomically publishes the new SSTable plus that WAL. If flush
+or manifest commit fails before publication, the post-barrier writes are
+folded back into the old batch and the original WAL remains the
+recoverable position. `tests/test_concurrent_flush.py` pins the 130-key
+pause/50 ms write scenario and failed-flush restart behavior; SSTable
+data reads use independent file handles so concurrent lookups and
+compaction streaming cannot share a seek position.
+
 ## Compaction and tombstone garbage collection
 
 Compaction policy here is deliberately simple -- **major compaction
@@ -215,7 +232,7 @@ reproducible, architecturally-explained curve, not noise.
 
 ```
 pytest -q
-# 100 passed in ~1s
+# 104 passed
 ```
 
 | File | Covers |
@@ -223,18 +240,21 @@ pytest -q
 | `test_bloom.py` | False-positive rate, no false negatives, serialization |
 | `test_skiplist.py` | Ordering, overwrites, tombstones, matches a dict under randomized ops |
 | `test_wal.py` | Append/replay round trip, truncated-tail and corrupted-checksum tolerance |
-| `test_sstable.py` | Multi-block sparse index, bloom pruning, tombstone reads |
+| `test_sstable.py` | Multi-block sparse index, bloom pruning, tombstone reads, concurrent read handles |
 | `test_engine.py` | put/get/delete, flush, scan with bounds, memtable-shadows-SSTable ordering |
 | `test_crash_recovery.py` | Unflushed and flushed data surviving a restart, orphaned-file sweep, torn WAL writes |
 | `test_compaction.py` | Automatic triggering, overlapping-key correctness, tombstone GC, survives a restart |
+| `test_concurrent_flush.py` | Paused 130-key flush, interleaved write budget, reads during pause, failed-flush recovery |
 | `test_fuzz.py` | 50 randomized trials (put/delete/get/flush/compact/restart) vs. a dict reference model |
 
 ## Model boundaries
 
 Honest about what this is *not*: it's a single-process embedded engine
-with no network layer, no concurrent-writer support (one `LSMTree`
-instance per directory, no internal locking), and no leveled compaction
--- the always-major-compaction policy above trades write amplification
+with no network layer and no multi-process file locking; one `LSMTree`
+instance per directory remains the intended deployment. Multiple threads
+using one instance are coordinated by short state/maintenance/read locks
+and isolated flush batches, but there is no leveled compaction -- the
+always-major-compaction policy above trades write amplification
 for a simpler, more obviously correct tombstone story, which is the
 right call for a project this size but not for a system meant to hold
 terabytes. It's also worth being direct about one platform quirk in the
@@ -257,7 +277,7 @@ lsm/                   the engine (zero third-party dependencies)
   manifest.py                crash-safe pointer to current on-disk state
   compaction.py              k-way merge + tombstone GC
   engine.py                  LSMTree: put/get/delete/scan/flush/compact
-tests/                  100 tests (unit + engine + crash recovery + compaction + fuzz)
+tests/                  104 tests (unit + concurrent flush + crash recovery + compaction + fuzz)
 scripts/
   benchmark.py               write latency + read-amplification measurements
   fuzz_campaign.py           the 2,000-trial verification campaign above

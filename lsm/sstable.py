@@ -116,32 +116,37 @@ class SSTable:
 
     def __init__(self, path: Path):
         self.path = path
-        self._handle = open(path, "rb")
-        self._handle.seek(-_FOOTER_SIZE, 2)
-        footer = self._handle.read(_FOOTER_SIZE)
-        (
-            self._index_offset,
-            index_len,
-            self._bloom_offset,
-            bloom_len,
-            self.num_entries,
-        ) = _FOOTER.unpack(footer)
+        # Metadata is immutable and stays in memory.  Data reads open their own
+        # file handle so concurrent point lookups and streaming merges cannot
+        # move one shared seek position underneath each other.
+        with open(path, "rb") as handle:
+            handle.seek(-_FOOTER_SIZE, 2)
+            footer = handle.read(_FOOTER_SIZE)
+            (
+                self._index_offset,
+                index_len,
+                self._bloom_offset,
+                bloom_len,
+                self.num_entries,
+            ) = _FOOTER.unpack(footer)
 
-        self._handle.seek(self._index_offset)
-        index_bytes = self._handle.read(index_len)
-        (count,) = _INDEX_COUNT.unpack_from(index_bytes, len(index_bytes) - _INDEX_COUNT.size)
-        cursor = 0
-        self._index: list[tuple[bytes, int]] = []
-        for _ in range(count):
-            key_len, entry_offset = _INDEX_ENTRY_PREFIX.unpack_from(index_bytes, cursor)
-            cursor += _INDEX_ENTRY_PREFIX.size
-            key = index_bytes[cursor : cursor + key_len]
-            cursor += key_len
-            self._index.append((key, entry_offset))
-        self._index_keys = [key for key, _ in self._index]
+            handle.seek(self._index_offset)
+            index_bytes = handle.read(index_len)
+            (count,) = _INDEX_COUNT.unpack_from(
+                index_bytes, len(index_bytes) - _INDEX_COUNT.size
+            )
+            cursor = 0
+            self._index: list[tuple[bytes, int]] = []
+            for _ in range(count):
+                key_len, entry_offset = _INDEX_ENTRY_PREFIX.unpack_from(index_bytes, cursor)
+                cursor += _INDEX_ENTRY_PREFIX.size
+                key = index_bytes[cursor : cursor + key_len]
+                cursor += key_len
+                self._index.append((key, entry_offset))
+            self._index_keys = [key for key, _ in self._index]
 
-        self._handle.seek(self._bloom_offset)
-        self.bloom, _ = BloomFilter.from_bytes(self._handle.read(bloom_len))
+            handle.seek(self._bloom_offset)
+            self.bloom, _ = BloomFilter.from_bytes(handle.read(bloom_len))
 
     @property
     def min_key(self) -> bytes:
@@ -169,28 +174,32 @@ class SSTable:
             self._index[position + 1][1] if position + 1 < len(self._index) else None
         )
 
-        self._handle.seek(start_offset)
-        while end_offset is None or self._handle.tell() < end_offset:
-            before = self._handle.tell()
-            entry = _read_entry(self._handle)
-            if entry is None:
-                break
-            entry_key, entry_value = entry
-            if entry_key == key:
-                return entry_value
-            if entry_key > key:
-                break
-            if before == self._handle.tell():
-                break
+        with open(self.path, "rb") as handle:
+            handle.seek(start_offset)
+            while end_offset is None or handle.tell() < end_offset:
+                before = handle.tell()
+                entry = _read_entry(handle)
+                if entry is None:
+                    break
+                entry_key, entry_value = entry
+                if entry_key == key:
+                    return entry_value
+                if entry_key > key:
+                    break
+                if before == handle.tell():
+                    break
         raise KeyError(key)
 
     def iter_entries(self) -> Iterator[tuple[bytes, Optional[bytes]]]:
-        self._handle.seek(0)
-        while self._handle.tell() < self._index_offset:
-            entry = _read_entry(self._handle)
-            if entry is None:
-                return
-            yield entry
+        with open(self.path, "rb") as handle:
+            handle.seek(0)
+            while handle.tell() < self._index_offset:
+                entry = _read_entry(handle)
+                if entry is None:
+                    return
+                yield entry
 
     def close(self) -> None:
-        self._handle.close()
+        # Every data operation owns and closes its own handle; metadata was
+        # read during construction.
+        return None
