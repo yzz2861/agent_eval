@@ -48,6 +48,7 @@ def unpackb(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    read_only: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 
@@ -59,6 +60,7 @@ def unpack(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    read_only: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 
@@ -70,6 +72,7 @@ def loads(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    read_only: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 
@@ -81,6 +84,7 @@ def load(
     use_ordered_dict: bool = False,
     use_tuple: bool = False,
     allow_invalid_utf8: bool = False,
+    read_only: bool = False,
     max_depth: int | None = None,
 ) -> Any: ...
 

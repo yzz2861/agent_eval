@@ -26,6 +26,28 @@ Also available under the ``umsgpack.loads()`` alias.
 
 See the [Extension Types](extension.md) section.
 
+### Read-Only Extension Scanning
+
+The unpacking functions provide a `read_only` option for scans that only need
+ordinary MessagePack fields and selected extensions. With `read_only=True`,
+extension types not selected by `ext_handlers`, registered extension classes,
+or the built-in timestamp type are represented as `None`. Their payloads are
+still consumed from the stream in chunks no larger than 1024 bytes so the
+declared MessagePack boundary is validated without retaining the payload.
+
+``` python
+>>> data = umsgpack.packb({"id": 1, "payload": umsgpack.Ext(5, b"x" * 8192)})
+>>> umsgpack.unpackb(data, read_only=True)
+{'id': 1, 'payload': None}
+>>> umsgpack.unpackb(data, read_only=True, ext_handlers={5: lambda ext: len(ext.data)})
+{'id': 1, 'payload': 8192}
+>>>
+```
+
+If an unselected extension ends before its declared length, an
+`InsufficientDataException` identifies the zero-based extension ordinal, type,
+and number of missing bytes.
+
 ### Ordered Dictionaries
 
 The unpacking functions provide a `use_ordered_dict` option to unpack

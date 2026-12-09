@@ -714,6 +714,17 @@ def _read_except(fp, n):
     return data
 
 
+def _skip_except(fp, n, ext_index, ext_type):
+    remaining = n
+    while remaining:
+        chunk = fp.read(min(remaining, 1024))
+        if not chunk:
+            raise InsufficientDataException(
+                "truncated extension {:d} (type {:d}): missing {:d} of {:d} data bytes".format(
+                    ext_index, ext_type, remaining, n))
+        remaining -= len(chunk)
+
+
 def _unpack_integer(code, fp, options):
     if (ord(code) & 0xe0) == 0xe0:
         return struct.unpack("b", code)[0]
@@ -827,10 +838,19 @@ def _unpack_ext(code, fp, options):
         raise Exception("logic error, not ext: 0x{:02x}".format(ord(code)))
 
     ext_type = struct.unpack("b", _read_except(fp, 1))[0]
+
+    ext_handlers = options.get("ext_handlers")
+    if options.get("read_only") and not (
+            (ext_handlers and ext_type in ext_handlers) or
+            ext_type in _ext_type_to_class or ext_type == -1):
+        ext_index = options.setdefault("_ext_index", 0)
+        options["_ext_index"] = ext_index + 1
+        _skip_except(fp, length, ext_index, ext_type)
+        return None
+
     ext_data = _read_except(fp, length)
 
     # Unpack with ext handler, if we have one
-    ext_handlers = options.get("ext_handlers")
     if ext_handlers and ext_type in ext_handlers:
         return ext_handlers[ext_type](Ext(ext_type, ext_data))
 
@@ -986,6 +1006,8 @@ def _unpack2(fp, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        read_only (bool): skip unselected extension payloads while validating
+                          their declared lengths (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the
@@ -1018,6 +1040,7 @@ def _unpack2(fp, **options):
         >>> umsgpack.unpack(f)
         {u'compact': True, u'schema': 0}
     """
+    options['_ext_index'] = 0
     try:
         return _unpack(fp, options) if options.get('max_depth') is None \
             else _unpack_depth(fp, options, 0)
@@ -1045,6 +1068,8 @@ def _unpack3(fp, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        read_only (bool): skip unselected extension payloads while validating
+                          their declared lengths (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the
@@ -1077,6 +1102,7 @@ def _unpack3(fp, **options):
         >>> umsgpack.unpack(f)
         {'compact': True, 'schema': 0}
     """
+    options['_ext_index'] = 0
     try:
         return _unpack(fp, options) if options.get('max_depth') is None \
             else _unpack_depth(fp, options, 0)
@@ -1103,6 +1129,8 @@ def _unpackb2(s, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        read_only (bool): skip unselected extension payloads while validating
+                          their declared lengths (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the
@@ -1138,6 +1166,7 @@ def _unpackb2(s, **options):
     """
     if not isinstance(s, (str, bytearray)):
         raise TypeError("packed data must be type 'str' or 'bytearray'")
+    options['_ext_index'] = 0
     try:
         return _unpack(io.BytesIO(s), options) if options.get('max_depth') is None \
             else _unpack_depth(io.BytesIO(s), options, 0)
@@ -1166,6 +1195,8 @@ def _unpackb3(s, **options):
         allow_invalid_utf8 (bool): unpack invalid strings into instances of
                                    :class:`InvalidString`, for access to the
                                    bytes (default False)
+        read_only (bool): skip unselected extension payloads while validating
+                          their declared lengths (default False)
         max_depth (int): maximum nesting depth of arrays/maps to unpack; when
                          exceeded, :class:`MaximumDepthException` is raised. If
                          None (default), depth is bounded only by the
@@ -1201,6 +1232,7 @@ def _unpackb3(s, **options):
     """
     if not isinstance(s, (bytes, bytearray)):
         raise TypeError("packed data must be type 'bytes' or 'bytearray'")
+    options['_ext_index'] = 0
     try:
         return _unpack(io.BytesIO(s), options) if options.get('max_depth') is None \
             else _unpack_depth(io.BytesIO(s), options, 0)

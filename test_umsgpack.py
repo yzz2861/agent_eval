@@ -15,6 +15,11 @@ import datetime
 import io
 from collections import OrderedDict, namedtuple
 
+try:
+    import tracemalloc
+except ImportError:
+    tracemalloc = None
+
 import umsgpack
 
 single_test_vectors = [
@@ -811,6 +816,111 @@ class TestUmsgpack(unittest.TestCase):
         unpacked = umsgpack.load(f)
 
         self.assertEqual(unpacked, obj)
+
+    def test_read_only_skips_unselected_extensions(self):
+        data = b"\x83\xa1a\xc7\x04\x05abcd\xa1b\xc7\x03\x06xyz\xa1c\x01"
+
+        self.assertEqual(
+            umsgpack.unpackb(data),
+            {"a": umsgpack.Ext(5, b"abcd"), "b": umsgpack.Ext(6, b"xyz"), "c": 1})
+        self.assertEqual(
+            umsgpack.unpackb(data, read_only=True),
+            {"a": None, "b": None, "c": 1})
+        self.assertEqual(
+            umsgpack.unpackb(
+                data,
+                read_only=True,
+                ext_handlers={6: lambda ext: ext.data}),
+            {"a": None, "b": b"xyz", "c": 1})
+
+        class TrackingFile(object):
+            def __init__(self, data):
+                self.data = data
+                self.max_read = 0
+
+            def read(self, n=None):
+                if n is None:
+                    chunk = self.data
+                    self.data = b""
+                else:
+                    self.max_read = max(self.max_read, n)
+                    chunk = self.data[:n]
+                    self.data = self.data[n:]
+                return chunk
+
+        reader = TrackingFile(data)
+        self.assertEqual(
+            umsgpack.load(reader, read_only=True),
+            {"a": None, "b": None, "c": 1})
+        self.assertLessEqual(reader.max_read, 1024)
+
+    def test_read_only_reports_truncated_extension_index(self):
+        data = b"\x92\xd4\x05\x00\xc7\x05\x06abc"
+
+        with self.assertRaises(umsgpack.InsufficientDataException) as context:
+            umsgpack.unpackb(data, read_only=True)
+
+        self.assertIn("extension 1", str(context.exception))
+        self.assertIn("type 6", str(context.exception))
+        self.assertIn("missing 2 of 5", str(context.exception))
+
+    def test_read_only_respects_max_depth(self):
+        data = b"\x91\x91\xc7\x01\x05\x00"
+
+        self.assertEqual(
+            umsgpack.unpackb(data, read_only=True, max_depth=2), [[None]])
+
+    def test_read_only_streaming_memory_usage(self):
+        if tracemalloc is None:
+            self.skipTest("tracemalloc is required for this test")
+
+        extension_count = 240
+        extension_size = 8 * 1024
+
+        class GeneratedStream(object):
+            def __init__(self):
+                self.extension = 0
+                self.remaining_header = b"\xc8\x20\x00\x05"
+                self.remaining_data = extension_size
+
+            def read(self, n=None):
+                if n is None:
+                    raise ValueError("callers must request bounded reads")
+                if self.remaining_header:
+                    chunk = self.remaining_header[:n]
+                    self.remaining_header = self.remaining_header[len(chunk):]
+                    return chunk
+                if self.remaining_data:
+                    size = min(n, self.remaining_data)
+                    self.remaining_data -= size
+                    if self.remaining_data == 0:
+                        self.extension += 1
+                        if self.extension < extension_count:
+                            self.remaining_header = b"\xc8\x20\x00\x05"
+                            self.remaining_data = extension_size
+                    return b"\x00" * size
+                return b""
+
+        data = b"\xdc\x00\xf0"
+        reader = io.BytesIO(data)
+        generated = GeneratedStream()
+
+        class ConcatenatedStream(object):
+            def read(self, n=None):
+                chunk = reader.read(n)
+                if chunk:
+                    return chunk
+                return generated.read(n)
+
+        tracemalloc.start()
+        try:
+            result = umsgpack.load(ConcatenatedStream(), read_only=True)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(result, [None] * extension_count)
+        self.assertLess(peak, 256 * 1024)
 
 
 if __name__ == '__main__':
