@@ -1114,6 +1114,15 @@ PyShp will raise a warning.  Supported situations are listed below under Decodin
 #### Strict mode
 If a Writer (or dbf version) is created with `strict=True` then an exception is raised instead of any of the above warnings
 (hopefully before corrupt data can be written at all).
+#### Repairing a corrupt .shx index
+`Reader(path, repair=True)` validates the `.shx` offsets and, if validation fails, rebuilds a replacement index by
+walking the `.shp` record headers.  Only the 8-byte record headers are scanned, so repairing does not read every
+shape's geometry.  The original `.shp`, `.shx` and `.dbf` files are only read, never modified or moved.
+
+Recovered shapes keep their original record numbers, so each geometry still pairs with the `.dbf` row at the same
+index.  Any original index range that cannot be verified from the `.shp` headers is excluded from normal geometry
+reads and reported by `Reader.bad_regions` (and by the result of `repair_index()`).  `validate_index()` and
+`repair_index()` are also available for callers that want to validate first and opt into repair afterwards.
 #### Decoding
  - PyShp first removes all padding bytes.  If decoding fails, those padding bytes are restored one by one to the data
  until decoding succeeds.  A warning is raised if any padding bytes were required, but an exception is not raised for this

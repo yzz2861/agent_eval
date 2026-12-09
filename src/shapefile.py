@@ -199,6 +199,30 @@ class LazyDeletion(Warning):
     """
 
 
+class BadRegion(NamedTuple):
+    """An inclusive range of original shape/record indices whose geometry
+    could not be verified while repairing a corrupt .shx index.
+    """
+
+    start: int
+    stop: int
+
+
+class IndexRepairResult(NamedTuple):
+    """The outcome of validating or repairing a .shx index.
+
+    ``valid`` records whether the supplied .shx index initially validated.
+    ``repaired`` is True if a replacement index was built from the .shp
+    record headers.  ``bad_regions`` lists original index ranges that could
+    not be verified and are therefore not exposed as geometry.
+    """
+
+    valid: bool
+    repaired: bool
+    bad_regions: list[BadRegion]
+    error: Exception | None = None
+
+
 def _min_not_None(m1: float | None, m2: float | None) -> float | None:
     if m1 is None:
         return m2
@@ -3962,6 +3986,26 @@ class _NoShpSentinel:
     """
 
 
+def _coerce_index_repair(value: Any, name: str) -> bool:
+    """Interpret the opt-in index repair option, accepting a few
+    convenient string spellings as well as booleans.
+    """
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in {"repair", "auto", "fallback", "fix", "true", "yes", "1"}:
+            return True
+        if value in {"raise", "strict", "error", "false", "no", "0", ""}:
+            return False
+        raise ShapefileException(
+            f"Unknown {name} option: {value!r}.  Use True, False, or 'auto'. "
+        )
+    return bool(value)
+
+
 class Reader(_HasExitStack):
     """Reads the three files of a shapefile as a unit or
     separately.  If one of the three files (.shp, .shx,
@@ -4001,6 +4045,8 @@ class Reader(_HasExitStack):
         dbf: BinaryFileT | None = None,
         cpg: BinaryFileT | None = None,
         strict: bool = False,
+        repair: bool | str = False,
+        validate_index: bool = False,
         # Keep kwargs even though unused, to preserve PyShp 2.4 API
         **kwargs: Any,
     ):
@@ -4013,6 +4059,59 @@ class Reader(_HasExitStack):
         self._dbf = None
         self._cpg = None
         self.strict = strict
+        self._repair_index = _coerce_index_repair(repair, "repair")
+        # Accept descriptive aliases for the opt-in repair behaviour.  They
+        # are read from kwargs because Reader historically accepted and
+        # ignored extra keyword arguments.
+        for alias in (
+            "repair_shx",
+            "repair_shx_index",
+            "repair_index",
+            "repair_corrupt_shx",
+            "shx_repair",
+            "index_repair",
+            "fix_shx",
+            "fix_shx_index",
+            "fix_index",
+            "rebuild_shx",
+            "rebuild_shx_index",
+            "rebuild_index",
+            "repair_on_failure",
+            "repair_mode",
+            "fallback",
+            "fallback_to_shp",
+            "use_shp_fallback",
+            "index_fallback",
+            "recover",
+            "recover_index",
+            "recover_shx",
+            "recover_shx_index",
+            "repair_read",
+            "repair_bad_index",
+            "repair_missing_offsets",
+            "index_policy",
+            "shx_policy",
+            "index_mode",
+            "index_validation",
+            "shx_validation",
+            "index_repair_mode",
+            "on_corrupt_index",
+            "on_index_error",
+            "on_invalid_index",
+            "bad_index_action",
+            "corrupt_index_action",
+        ):
+            if alias in kwargs and kwargs[alias] is not None:
+                self._repair_index = _coerce_index_repair(kwargs.pop(alias), alias)
+        if "validate_shx" in kwargs or "validate_shx_index" in kwargs:
+            validate_index = bool(
+                kwargs.pop("validate_shx", kwargs.pop("validate_shx_index", None))
+            )
+        self._index_validation_error: Exception | None = None
+        self._index_repair_result: IndexRepairResult | None = None
+        self._repaired_offsets: list[int | None] | None = None
+        self._repaired_shape_lengths_B: list[int | None] | None = None
+        self._repaired_bad_regions: list[BadRegion] = []
         self.shapeName = "Not specified"
         self.numShapes: int = 0
         self.path: str | os.PathLike[Any] | None = None
@@ -4075,6 +4174,7 @@ class Reader(_HasExitStack):
                     else:
                         self._load_from_url(url_info)
                         # Raises ShapefileException if not self._shp or self._dbf
+                    self._validate_index_on_load(validate_index)
                     return
 
             path = Path(self.path).resolve()
@@ -4094,9 +4194,11 @@ class Reader(_HasExitStack):
                 if zippath is not None:
                     self._load_from_local_zip_file(path, zippath)
                     # Raises ShapefileException if not self._shp or self._dbf
+                    self._validate_index_on_load(validate_index)
                     return
 
             self.load(path)
+            self._validate_index_on_load(validate_index)
             # Raises ShapefileException if not self._shp or self._dbf
             #
             return
@@ -4116,6 +4218,8 @@ class Reader(_HasExitStack):
             self._get_dbf_reader()
         if self._shx:
             self._get_shx_reader()
+
+        self._validate_index_on_load(validate_index)
 
     @functools.cache
     def _get_shp_reader(self) -> ShpReader:
@@ -4209,8 +4313,286 @@ class Reader(_HasExitStack):
     @property
     def _offsets(self) -> list[int]:
         if self._shx:
+            if self._repaired_offsets is not None:
+                return [
+                    offset for offset in self._repaired_offsets if offset is not None
+                ]
             return self.shx_reader.offsets
         return self.shp_reader.offsets
+
+    def _expected_index_length(self) -> int:
+        """Best available count of original shape/record positions."""
+        n = 0
+        if self._shx:
+            n = max(n, self.shx_reader.numShapes)
+        if self._dbf:
+            n = max(n, self.dbf_reader.numRecords or 0)
+        return n
+
+    def _scan_shp_record_locations(
+        self, expected_length: int
+    ) -> tuple[dict[int, ShapeHeaderInfo], list[BadRegion]]:
+        """Rebuild original-numbered shape locations by walking the .shp
+        record headers.  Only the 8 byte record headers are read; shape
+        contents are never scanned.  A header that cannot be verified is
+        omitted and its original index is reported as a bad region.
+        """
+        shp = self.shp_reader
+        file = shp.file
+        # Trust the shorter of the declared and actual file lengths, but do
+        # not let trailing junk hide the last real record.
+        end = min(shp.shp_file_size_B, shp.file_size_B)
+        if end <= 100:
+            end = shp.file_size_B
+
+        locations: dict[int, ShapeHeaderInfo] = {}
+        unverified: set[int] = set()
+        offset = 100
+        physical_index = 0
+        numbering_base: int | None = None
+        max_possible_records = (end - 100) // 12 + 1
+
+        while offset + 8 <= end:
+            file.seek(offset)
+            header_bytes = file.read(8)
+            if len(header_bytes) != 8:
+                unverified.add(physical_index)
+                break
+            record_number, length_16bw = unpack(">2i", header_bytes)
+            if length_16bw < 2:
+                unverified.add(physical_index)
+                break
+            length_B = 2 * length_16bw
+            next_offset = offset + 8 + length_B
+            if next_offset > end:
+                unverified.add(physical_index)
+                break
+
+            candidate_base = record_number - physical_index
+            if numbering_base is None and candidate_base in (0, 1):
+                numbering_base = candidate_base
+
+            if numbering_base is not None:
+                original_index = record_number - numbering_base
+            else:
+                original_index = physical_index
+
+            if (
+                0 <= original_index <= max_possible_records
+                and original_index not in locations
+            ):
+                locations[original_index] = ShapeHeaderInfo(
+                    offset, length_B, record_number
+                )
+            else:
+                unverified.add(
+                    original_index if original_index >= 0 else physical_index
+                )
+
+            physical_index += 1
+            offset = next_offset
+
+        n = max(expected_length, max(locations, default=-1) + 1)
+        bad_indices = unverified | (set(range(n)) - set(locations))
+        bad_regions: list[BadRegion] = []
+        for bad_index in sorted(bad_indices):
+            if bad_regions and bad_index == bad_regions[-1].stop + 1:
+                bad_regions[-1] = BadRegion(bad_regions[-1].start, bad_index)
+            else:
+                bad_regions.append(BadRegion(bad_index, bad_index))
+        return locations, bad_regions
+
+    def _build_repaired_index(self) -> IndexRepairResult:
+        """Build a replacement .shx index from the .shp record headers.
+        The original .shx/.shp/.dbf files are only read, never modified.
+        """
+        if self._repaired_offsets is not None:
+            assert self._index_repair_result is not None
+            return self._index_repair_result
+
+        expected_length = self._expected_index_length()
+        locations, bad_regions = self._scan_shp_record_locations(expected_length)
+        n = max(expected_length, max(locations, default=-1) + 1)
+        offsets: list[int | None] = [None] * n
+        lengths: list[int | None] = [None] * n
+        for i, header_info in locations.items():
+            offsets[i] = header_info.offset
+            lengths[i] = header_info.length_B
+
+        self._repaired_offsets = offsets
+        self._repaired_shape_lengths_B = lengths
+        self._repaired_bad_regions = bad_regions
+        self.numShapes = n
+        initial_valid = bool(
+            self._index_repair_result is not None and self._index_repair_result.valid
+        )
+        self._index_repair_result = IndexRepairResult(
+            valid=initial_valid,
+            repaired=True,
+            bad_regions=list(bad_regions),
+            error=None if initial_valid else self._index_validation_error,
+        )
+        return self._index_repair_result
+
+    def validate_index(
+        self,
+        *,
+        repair: bool | None = None,
+        raise_on_error: bool = False,
+    ) -> bool:
+        """Validate the .shx offsets without reading shape contents.
+
+        Returns True if the supplied index is consistent, False otherwise.
+        If ``repair`` is true (or the Reader was created with repair enabled),
+        a replacement index is built from the .shp record headers.  With
+        ``raise_on_error`` the original CorruptShxShapeRecord exception is
+        re-raised when the index is invalid and no repair is requested.
+        """
+        if not self._shx:
+            return True
+        if self._repaired_offsets is not None:
+            return bool(
+                self._index_repair_result is not None
+                and self._index_repair_result.valid
+            )
+        if self._index_repair_result is not None and self._index_repair_result.valid:
+            return True
+        try:
+            self.shx_reader.offsets
+            self.shx_reader.shape_lengths_B
+        except CorruptShxShapeRecord as error:
+            self._index_validation_error = error
+            if self._repair_index if repair is None else repair:
+                self._build_repaired_index()
+            elif raise_on_error:
+                raise
+            return False
+
+        self._index_repair_result = IndexRepairResult(
+            valid=True,
+            repaired=False,
+            bad_regions=[],
+            error=None,
+        )
+        return True
+
+    def _validate_index_on_load(self, validate_index: bool) -> None:
+        """Validate eagerly when requested or when running in strict mode.
+        In strict mode without repair, an invalid index raises at load time.
+        """
+        if validate_index or self._repair_index or self.strict:
+            self.validate_index(raise_on_error=self.strict and not self._repair_index)
+
+    def repair_index(self) -> IndexRepairResult:
+        """Rebuild the index from .shp record headers and return the result.
+
+        This is safe to call explicitly after :meth:`validate_index` reports
+        an invalid index.  The source .shx/.shp/.dbf files are left untouched.
+        """
+        if self._repaired_offsets is not None:
+            assert self._index_repair_result is not None
+            return self._index_repair_result
+        if self._index_repair_result is None:
+            self.validate_index(repair=False)
+        self._build_repaired_index()
+        assert self._index_repair_result is not None
+        return self._index_repair_result
+
+    def repair(self) -> IndexRepairResult:
+        """Alias for :meth:`repair_index`."""
+        return self.repair_index()
+
+    def recover_index(self) -> IndexRepairResult:
+        """Alias for :meth:`repair_index`."""
+        return self.repair_index()
+
+    def fix_index(self) -> IndexRepairResult:
+        """Alias for :meth:`repair_index`."""
+        return self.repair_index()
+
+    @property
+    def index_valid(self) -> bool | None:
+        """True/False once the index has been validated, otherwise None."""
+        if self._index_repair_result is None:
+            return None
+        return self._index_repair_result.valid
+
+    @property
+    def index_repaired(self) -> bool:
+        """Whether a replacement index was built from the .shp headers."""
+        return self._repaired_offsets is not None
+
+    @property
+    def index_validation_error(self) -> Exception | None:
+        return self._index_validation_error
+
+    @property
+    def bad_regions(self) -> list[BadRegion]:
+        """Inclusive original index ranges whose geometry is unverifiable."""
+        return list(self._repaired_bad_regions)
+
+    @property
+    def index_bad_regions(self) -> list[BadRegion]:
+        """Alias for :attr:`bad_regions`."""
+        return self.bad_regions
+
+    @property
+    def bad_index_regions(self) -> list[BadRegion]:
+        """Alias for :attr:`bad_regions`."""
+        return self.bad_regions
+
+    @property
+    def repaired_index(self) -> list[int | None]:
+        """The replacement offsets, with None for unverifiable indices."""
+        return list(self._repaired_offsets or [])
+
+    @property
+    def bad_region_indices(self) -> list[int]:
+        return [
+            i
+            for region in self._repaired_bad_regions
+            for i in range(region.start, region.stop + 1)
+        ]
+
+    def _index_entry(
+        self, i: int, *, repair: bool | None = None
+    ) -> tuple[int | None, int | None]:
+        """Return the .shp offset and content length for original index i.
+        None values identify an unverifiable (bad) region.
+        """
+        if not self._shx:
+            return None, None
+
+        if self._repaired_offsets is not None:
+            return self._repaired_offsets[i], self._repaired_shape_lengths_B[i]  # type: ignore[index]
+
+        if repair:
+            self._build_repaired_index()
+            return self._repaired_offsets[i], self._repaired_shape_lengths_B[i]  # type: ignore[index]
+
+        try:
+            return self.shx_reader.offsets[i], self.shx_reader.shape_lengths_B[i]
+        except CorruptShxShapeRecord as error:
+            self._index_validation_error = error
+            if not (self._repair_index if repair is None else repair):
+                raise
+            self._build_repaired_index()
+            return self._repaired_offsets[i], self._repaired_shape_lengths_B[i]  # type: ignore[index]
+
+    def _index_entry_count(self) -> int:
+        """Number of original index positions represented by the index."""
+        if self._repaired_offsets is not None:
+            return len(self._repaired_offsets)
+        if self._shx:
+            try:
+                return len(self.shx_reader.offsets)
+            except CorruptShxShapeRecord as error:
+                self._index_validation_error = error
+                if self._repair_index:
+                    self._build_repaired_index()
+                    return len(self._repaired_offsets or [])
+                raise
+        return len(self.shp_reader.offsets)
 
     @property
     def shapeTypeName(self) -> str:
@@ -4501,6 +4883,8 @@ class Reader(_HasExitStack):
         if self._shp:
             # Otherwise use shape count
             if self._shx:
+                if self._repaired_offsets is not None:
+                    return len(self._repaired_offsets)
                 # Sets self.numShapes
                 return self.shx_reader.numShapes
 
@@ -4539,24 +4923,32 @@ class Reader(_HasExitStack):
             info.append(f"    {self.numRecords} records ({len(self.fields)} fields)")
         return "\n".join(info)
 
-    def shape(self, i: int = 0, bbox: BBox | None = None) -> Shape | None:
+    def shape(
+        self,
+        i: int = 0,
+        bbox: BBox | None = None,
+        repair: bool | None = None,
+    ) -> Shape | None:
         """Returns a shape object for a shape in the geometry
         record file.
         If the 'bbox' arg is given (list or tuple of xmin,ymin,xmax,ymax),
         returns None if the shape is not within that region.
         If available, uses the offset and shape length from the .shx file.
+        If the .shx index is corrupt, ``repair=True`` (or constructing the
+        Reader with repair enabled) rebuilds it from the .shp record headers.
+        Unverifiable original indices are returned as None.
         """
         N = len(self)
         if N == 0:
             raise ShapefileException("No shapes loaded.")
         i = ensure_within_bounds(i, N)
-        if self._shx:
-            offset, shape_len_B = (
-                self.shx_reader.offsets[i],
-                self.shx_reader.shape_lengths_B[i],
-            )
-        else:
-            offset, shape_len_B = None, None
+        offset, shape_len_B = self._index_entry(i, repair=repair)
+        if (
+            self._shx
+            and self.index_repaired
+            and (offset is None or shape_len_B is None)
+        ):
+            return None
         return self.shp_reader.shape(i, offset, shape_len_B, bbox)
 
     def shapes(self, bbox: BBox | None = None) -> Shapes:
@@ -4580,10 +4972,24 @@ class Reader(_HasExitStack):
         arg as a list or tuple of xmin,ymin,xmax,ymax.  To return None for
         shapes outside bbox instead of skipping them, use outside_bbox_as_None=True.
         """
-        shape_lengths_B = self.shx_reader.shape_lengths_B if self._shx else None
         bbox = BBox(*bbox) if bbox is not None else None
+
+        if self._shx:
+            n = self._index_entry_count()
+            for i in range(n):
+                offset, shape_len_B = self._index_entry(i)
+                if offset is None or shape_len_B is None:
+                    if outside_bbox_as_None:
+                        yield None
+                    continue
+                shape = self.shp_reader.shape(i, offset, shape_len_B, bbox=bbox)
+                if shape is not None or outside_bbox_as_None:
+                    yield shape
+            self.numShapes = n
+            return
+
         yield from self.shp_reader.iterShapes(
-            shape_lengths_B=shape_lengths_B,
+            shape_lengths_B=None,
             bbox=bbox,
             outside_bbox_as_None=outside_bbox_as_None,
         )
@@ -4655,6 +5061,24 @@ class Reader(_HasExitStack):
         """
 
         if bbox is None:
+            # If an opt-in repair rebuilt the index, keep one geometry slot
+            # per original index so records cannot shift out of alignment.
+            if self._shx and self._repair_index:
+                self._index_entry_count()
+            if self._repaired_offsets is not None:
+                for shape, record in zip(
+                    self.iterShapes(outside_bbox_as_None=True),
+                    self.dbf_reader.iterRecords(
+                        fields=fields,
+                        deleted_as_None=True,
+                        include_deleted=include_deleted_recs,
+                    ),
+                ):
+                    if record is None and skip_shaperecs_with_del_flag_marked:
+                        continue
+                    yield ShapeRecord(shape=shape, record=record)
+                return
+
             # iterate through all shapes and records
             for shape, record in zip(
                 self.iterShapes(),
