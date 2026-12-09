@@ -6181,6 +6181,156 @@ class TestRedisCommands:
         with pytest.raises(redis.DataError, match="XAUTOCLAIM count"):
             await r.xautoclaim(stream, group, consumer, min_idle_time=0, count=-1)
 
+    @pytest.mark.fixed_client
+    async def test_xrecover_pending_iter_batches_pel_without_acking_gaps(self):
+        client = redis.Redis()
+        missing_ids = {2, 7, 19, 230, 49999}
+        calls = []
+
+        async def execute_command(*args, **options):
+            calls.append((args, options))
+            cursor = int(args[5].removeprefix(b"(").split(b"-")[0])
+            next_number = min(cursor + 128, 50000)
+            next_cursor = (
+                b"0-0" if next_number == 50000 else f"({next_number}-0".encode()
+            )
+            entries = [
+                f"{number}-0".encode()
+                for number in range(cursor, next_number)
+                if number not in missing_ids
+            ]
+            missing = [
+                f"{number}-0".encode()
+                for number in range(cursor, next_number)
+                if number in missing_ids
+            ]
+            return [next_cursor, entries, missing]
+
+        try:
+            with patch.object(
+                client,
+                "execute_command",
+                new_callable=AsyncMock,
+                side_effect=execute_command,
+            ):
+                recovered = [
+                    item
+                    async for item in client.xrecover_pending_iter(
+                        "reports", "nightly", "recovery", count=128
+                    )
+                ]
+        finally:
+            await client.aclose()
+
+        assert len(calls) == 391
+        assert len(recovered) == 50000
+        assert [message_id for message_id, exists in recovered if exists] == [
+            f"{number}-0".encode()
+            for number in range(50000)
+            if number not in missing_ids
+        ]
+        assert [message_id for message_id, exists in recovered if not exists] == [
+            f"{number}-0".encode() for number in sorted(missing_ids)
+        ]
+        assert all(args[0] == "XAUTOCLAIM" for args, _ in calls)
+        assert all("XACK" not in args for args, _ in calls)
+        assert all(options["parse_recovery"] is True for _, options in calls)
+        assert [call[0][:7] for call in calls[:2]] == [
+            (
+                "XAUTOCLAIM",
+                "reports",
+                "nightly",
+                "recovery",
+                0,
+                b"0-0",
+                b"COUNT",
+            ),
+            (
+                "XAUTOCLAIM",
+                "reports",
+                "nightly",
+                "recovery",
+                0,
+                b"128-0",
+                b"COUNT",
+            ),
+        ]
+        assert calls[-1][0][5] == b"49920-0"
+        assert all(
+            call[0][:5] == ("XAUTOCLAIM", "reports", "nightly", "recovery", 0)
+            for call in calls
+        )
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("min_idle_time,count", [(-1, 128), (0, 0)])
+    async def test_xrecover_pending_iter_validates_bounds(self, min_idle_time, count):
+        client = redis.Redis()
+        try:
+            with pytest.raises(redis.DataError):
+                async for _ in client.xrecover_pending_iter(
+                    "reports",
+                    "nightly",
+                    "recovery",
+                    min_idle_time=min_idle_time,
+                    count=count,
+                ):
+                    pass
+        finally:
+            await client.aclose()
+
+    @pytest.mark.fixed_client
+    async def test_xrecover_pending_iter_rejects_repeated_cursor(self):
+        client = redis.Redis()
+        response = [b"(1-0", [b"0-0"], []]
+        try:
+            with patch.object(
+                client,
+                "execute_command",
+                new_callable=AsyncMock,
+                return_value=response,
+            ):
+                with pytest.raises(redis.RedisError, match="repeated recovery cursor"):
+                    async for _ in client.xrecover_pending_iter(
+                        "reports", "nightly", "recovery"
+                    ):
+                        pass
+        finally:
+            await client.aclose()
+
+    @skip_if_server_version_lt("7.0.0")
+    async def test_xrecover_pending_iter_reports_trimmed_entries_without_ack(
+        self, r: redis.Redis
+    ):
+        stream = "stream"
+        group = "group"
+        old_consumer = "old-consumer"
+        recovery_consumer = "recovery-consumer"
+        missing_id = await r.xadd(stream, {"body": "missing"})
+        available_id = await r.xadd(stream, {"body": "available"})
+        await r.xgroup_create(stream, group, 0)
+        await r.xreadgroup(group, old_consumer, streams={stream: ">"})
+        await r.xdel(stream, missing_id)
+
+        recovered = [
+            item
+            async for item in r.xrecover_pending_iter(
+                stream, group, recovery_consumer, count=1
+            )
+        ]
+
+        assert recovered == [(missing_id, False), (available_id, True)]
+        pending = await r.xpending_range(stream, group, "-", "+", 2)
+        assert [entry["message_id"] for entry in pending] == [
+            missing_id,
+            available_id,
+        ]
+        assert safe_str(pending[0]["consumer"]) == old_consumer
+        assert safe_str(pending[1]["consumer"]) == recovery_consumer
+        assert (
+            await r.xclaim(stream, group, old_consumer, 0, [missing_id], justid=True)
+            == []
+        )
+
     @skip_if_server_version_lt("5.0.0")
     async def test_xclaim(self, r: redis.Redis):
         stream = "stream"

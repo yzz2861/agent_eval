@@ -80,6 +80,7 @@ GeoSearchResponse = list[GeoSearchItem]
 GeoRadiusResponse = GeoSearchResponse | int
 StreamEntry = tuple[bytes | str | None, dict[bytes | str, bytes | str] | None]
 StreamRangeResponse = list[StreamEntry]
+StreamRecoveryEntry = tuple[bytes | str, bool]
 XClaimResponse = StreamRangeResponse | list[bytes | str]
 XPendingRangeEntry = dict[str, bytes | str | int]
 XPendingRangeResponse = list[XPendingRangeEntry]

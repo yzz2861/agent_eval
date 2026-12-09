@@ -15,6 +15,7 @@ from redis._parsers.helpers import (
     parse_function_stats_unified,
     parse_info,
     parse_memory_stats_unified,
+    parse_xautoclaim,
     parse_sentinel_masters_resp3,
     zmpop_resp3_to_resp2_legacy,
     zpop_score_pairs,
@@ -184,6 +185,22 @@ def test_parse_client_list_shares_guard():
     assert parse_client_list("id=1 addr=/tmp/a  b/r.sock:0 fd=9") == [
         {"id": "1", "addr": "/tmp/a  b/r.sock:0", "fd": "9"}
     ]
+
+
+@pytest.mark.fixed_client
+def test_parse_xautoclaim_justid_keeps_recovery_metadata():
+    response = [b"(2-0", [b"1-0"], [b"0-0"]]
+    legacy_response = [b"0-0", []]
+
+    assert parse_xautoclaim(response, parse_justid=True) == [b"1-0"]
+    assert (
+        parse_xautoclaim(response, parse_justid=True, parse_recovery=True) == response
+    )
+    assert parse_xautoclaim(legacy_response, parse_justid=True) == []
+    assert (
+        parse_xautoclaim(legacy_response, parse_justid=True, parse_recovery=True)
+        == legacy_response
+    )
 
 
 @pytest.mark.fixed_client

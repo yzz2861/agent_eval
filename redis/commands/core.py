@@ -79,6 +79,7 @@ from redis.typing import (
     StralgoResponse,
     StreamIdT,
     StreamRangeResponse,
+    StreamRecoveryEntry,
     SyncClientProtocol,
     TimeoutSecT,
     XClaimResponse,
@@ -8105,6 +8106,91 @@ class StreamCommands(CommandsProtocol):
 
         return self.execute_command("XAUTOCLAIM", *pieces, **kwargs)
 
+    def xrecover_pending_iter(
+        self,
+        name: KeyT,
+        groupname: GroupT,
+        consumername: ConsumerT,
+        min_idle_time: int = 0,
+        count: int = 128,
+    ) -> Iterator[StreamRecoveryEntry]:
+        """
+        Reclaim pending stream entries in bounded, ordered batches.
+
+        Yields each pending entry ID once. Each item is a ``(message_id,
+        exists)`` pair: ``True`` means the entry body is available and its
+        ownership was transferred to ``consumername``; ``False`` means only
+        the consumer group's pending index remains because the stream entry
+        was trimmed or deleted. Missing entries are not acknowledged.
+
+        Args:
+            name: Name of the stream.
+            groupname: Name of the consumer group.
+            consumername: Name of the recovery consumer.
+            min_idle_time: Only reclaim entries idle for at least this many
+                milliseconds.
+            count: Maximum number of pending entries inspected per Redis
+                command.
+        """
+        self._validate_xrecovery_args(min_idle_time, count)
+
+        cursor = b"0-0"
+        while True:
+            response = self.execute_command(
+                "XAUTOCLAIM",
+                name,
+                groupname,
+                consumername,
+                min_idle_time,
+                cursor,
+                b"COUNT",
+                count,
+                b"JUSTID",
+                parse_justid=True,
+                parse_recovery=True,
+                keys=[name],
+            )
+            next_cursor, entries, missing_entries = self._xrecovery_response(response)
+            for message_id in entries:
+                yield message_id, True
+            for message_id in missing_entries:
+                yield message_id, False
+
+            if next_cursor == b"0-0":
+                return
+            if next_cursor == cursor:
+                raise RedisError("XAUTOCLAIM returned a repeated recovery cursor")
+            cursor = next_cursor
+
+    @staticmethod
+    def _xrecovery_response(
+        response: list[Any],
+    ) -> tuple[bytes, list[Any], list[Any]]:
+        if len(response) < 2:
+            raise RedisError("XAUTOCLAIM returned an invalid recovery response")
+        next_cursor = response[0]
+        if isinstance(next_cursor, str):
+            next_cursor = next_cursor.encode()
+        if not isinstance(next_cursor, bytes):
+            raise RedisError("XAUTOCLAIM returned an invalid recovery cursor")
+        if next_cursor.startswith(b"("):
+            next_cursor = next_cursor[1:]
+
+        entries = response[1]
+        missing_entries = response[2] if len(response) > 2 else []
+        if not isinstance(entries, list) or not isinstance(missing_entries, list):
+            raise RedisError("XAUTOCLAIM returned an invalid recovery response")
+        return next_cursor, entries, missing_entries
+
+    @staticmethod
+    def _validate_xrecovery_args(min_idle_time: int, count: int) -> None:
+        if not isinstance(min_idle_time, int) or min_idle_time < 0:
+            raise DataError(
+                "XRECOVER_PENDING min_idle_time must be a nonnegative integer"
+            )
+        if not isinstance(count, int) or count < 1:
+            raise DataError("XRECOVER_PENDING count must be a positive integer")
+
     @overload
     def xclaim(
         self: SyncClientProtocol,
@@ -9107,7 +9193,45 @@ class StreamCommands(CommandsProtocol):
         return self.execute_command("XTRIM", name, *pieces)
 
 
-AsyncStreamCommands = StreamCommands
+class AsyncStreamCommands(StreamCommands):
+    async def xrecover_pending_iter(
+        self,
+        name: KeyT,
+        groupname: GroupT,
+        consumername: ConsumerT,
+        min_idle_time: int = 0,
+        count: int = 128,
+    ) -> AsyncIterator[StreamRecoveryEntry]:
+        """Async variant of :meth:`StreamCommands.xrecover_pending_iter`."""
+        self._validate_xrecovery_args(min_idle_time, count)
+
+        cursor = b"0-0"
+        while True:
+            response = await self.execute_command(
+                "XAUTOCLAIM",
+                name,
+                groupname,
+                consumername,
+                min_idle_time,
+                cursor,
+                b"COUNT",
+                count,
+                b"JUSTID",
+                parse_justid=True,
+                parse_recovery=True,
+                keys=[name],
+            )
+            next_cursor, entries, missing_entries = self._xrecovery_response(response)
+            for message_id in entries:
+                yield message_id, True
+            for message_id in missing_entries:
+                yield message_id, False
+
+            if next_cursor == b"0-0":
+                return
+            if next_cursor == cursor:
+                raise RedisError("XAUTOCLAIM returned a repeated recovery cursor")
+            cursor = next_cursor
 
 
 class SortedSetCommands(CommandsProtocol):
