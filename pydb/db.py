@@ -53,12 +53,12 @@ class Database:
         Data files only change at a checkpoint, so after a crash they hold the last
         checkpointed state and the WAL holds everything committed since.
         """
-        pending = self.wal.committed()
-        for data in pending:
+        recovered = self.wal.committed_count()
+        for data in self.wal.committed():
             self._apply(data["id"], data["user"], data["email"])
         if os.path.getsize(self.wal.filename):
             self.checkpoint()
-        return len(pending)
+        return recovered
 
     def insert(self, row_id, username, email):
         if not 0 <= row_id <= MAX_INT_KEY:

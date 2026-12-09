@@ -7,21 +7,20 @@ class WAL:
     def __init__(self, filename):
         self.filename = filename
         self.file = open(filename, "a+")
-        self.txn_counter = max((e["txn_id"] for e in self._entries()), default=0)
+        self.txn_counter = 0
+        self._committed_txns = None
+        self._start_offsets = None
+        self._load_committed_metadata()
 
-    def _entries(self):
-        """Yield well-formed records, stopping at a torn tail left by a crash mid-append."""
-        self.file.seek(0)
-        for line in self.file:
-            try:
-                yield json.loads(line)
-            except ValueError:
-                return
+    def _readline(self):
+        return self.file.readline()
 
     def _append(self, entry):
         self.file.write(json.dumps(entry) + "\n")
         self.file.flush()
         os.fsync(self.file.fileno())
+        self._committed_txns = None
+        self._start_offsets = None
 
     def log_start(self, row_id, username, email):
         self.txn_counter += 1
@@ -32,15 +31,54 @@ class WAL:
     def log_commit(self, txn_id):
         self._append({"txn_id": txn_id, "status": "COMMIT"})
 
-    def committed(self):
-        """Inserts whose COMMIT record reached disk, in commit order."""
-        started, done = {}, []
-        for entry in self._entries():
+    def _load_committed_metadata(self):
+        """Load COMMIT order and START offsets without retaining record bodies."""
+        started = set()
+        committed = []
+        offsets = {}
+        max_txn_id = 0
+
+        self.file.seek(0)
+        while True:
+            offset = self.file.tell()
+            line = self._readline()
+            if not line:
+                break
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                break
+
+            txn_id = entry["txn_id"]
+            max_txn_id = max(max_txn_id, txn_id)
             if entry["status"] == "START":
-                started[entry["txn_id"]] = entry["data"]
-            elif entry["txn_id"] in started:
-                done.append(started.pop(entry["txn_id"]))
-        return done
+                started.add(txn_id)
+                offsets[txn_id] = offset
+            elif entry["status"] == "COMMIT" and txn_id in started:
+                committed.append(txn_id)
+
+        self.txn_counter = max_txn_id
+        self._committed_txns = committed
+        self._start_offsets = offsets
+
+    def _require_committed_metadata(self):
+        if self._committed_txns is None:
+            self._load_committed_metadata()
+
+    def _read_entry_at(self, offset):
+        self.file.seek(offset)
+        return json.loads(self._readline())
+
+    def committed(self):
+        """Yield committed inserts in COMMIT order without buffering uncommitted bodies."""
+        self._require_committed_metadata()
+        for txn_id in self._committed_txns:
+            yield self._read_entry_at(self._start_offsets[txn_id])["data"]
+
+    def committed_count(self):
+        """Count committed transactions without materializing their row bodies."""
+        self._require_committed_metadata()
+        return len(self._committed_txns)
 
     def truncate(self):
         """Drop the log. Only safe right after every data file has been checkpointed."""
@@ -48,6 +86,8 @@ class WAL:
         self.file.flush()
         os.fsync(self.file.fileno())
         self.txn_counter = 0
+        self._committed_txns = []
+        self._start_offsets = {}
 
     def close(self):
         self.file.close()
