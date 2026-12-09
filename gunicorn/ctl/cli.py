@@ -24,17 +24,25 @@ def format_workers(data: dict) -> str:
         return "No workers running"
 
     lines = []
-    lines.append(f"{'PID':<10} {'AGE':<6} {'BOOTED':<8} {'LAST_BEAT'}")
-    lines.append("-" * 40)
+    lines.append(
+        f"{'PID':<10} {'AGE':<6} {'STATE':<9} {'QUEUED':<7} {'ACTIVE':<7} "
+        f"{'PENDING':<8} {'KEEPALIVE':<10} {'LAST_BEAT'}"
+    )
+    lines.append("-" * 82)
 
     for w in workers:
         pid = w.get("pid", "?")
         age = w.get("age", "?")
-        booted = "yes" if w.get("booted") else "no"
         hb = w.get("last_heartbeat")
         hb_str = f"{hb}s ago" if hb is not None else "n/a"
 
-        lines.append(f"{pid:<10} {age:<6} {booted:<8} {hb_str}")
+        state = w.get("draining")
+        state_str = "drain" if state else ("accept" if state is False else "booting")
+        lines.append(
+            f"{pid:<10} {age:<6} {state_str:<9} "
+            f"{str(w.get('queued')):<7} {str(w.get('active')):<7} "
+            f"{str(w.get('pending')):<8} {str(w.get('keepalive')):<10} {hb_str}"
+        )
 
     lines.append("")
     lines.append(f"Total: {data.get('count', len(workers))} workers")

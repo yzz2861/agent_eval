@@ -59,12 +59,41 @@ class CommandHandlers:
                 "booted": worker.booted,
                 "aborted": worker.aborted,
                 "last_heartbeat": last_heartbeat,
+                **self._worker_runtime(worker),
             })
 
         # Sort by age (oldest first)
         workers.sort(key=lambda w: w["age"])
 
         return {"workers": workers, "count": len(workers)}
+
+    def _worker_runtime(self, worker) -> dict:
+        stats = getattr(worker, "stats", None)
+        if stats is None:
+            return {
+                "accepting": None,
+                "draining": None,
+                "queued": None,
+                "active": None,
+                "pending": None,
+                "keepalive": None,
+                "connections": None,
+                "requests": None,
+            }
+
+        try:
+            return stats.snapshot()
+        except (OSError, ValueError, BufferError):
+            return {
+                "accepting": None,
+                "draining": None,
+                "queued": None,
+                "active": None,
+                "pending": None,
+                "keepalive": None,
+                "connections": None,
+                "requests": None,
+            }
 
     def show_dirty(self) -> dict:
         """
@@ -305,6 +334,41 @@ class CommandHandlers:
                 "error": str(e),
             }
 
+    def worker_drain(self, pid: int) -> dict:
+        return self._worker_signal(pid, signal.SIGWINCH, "draining")
+
+    def worker_resume(self, pid: int) -> dict:
+        return self._worker_signal(pid, signal.SIGURG, "accepting")
+
+    def _worker_signal(self, pid: int, sig: int, state: str) -> dict:
+        pid = int(pid)
+
+        if pid not in self.arbiter.WORKERS:
+            return {
+                "success": False,
+                "error": f"Worker {pid} not found",
+            }
+
+        worker = self.arbiter.WORKERS[pid]
+        if not callable(getattr(worker, "handle_drain", None)):
+            return {
+                "success": False,
+                "error": "Worker class does not support drain and resume",
+            }
+
+        try:
+            os.kill(pid, sig)
+            return {
+                "success": True,
+                "pid": pid,
+                "state": state,
+            }
+        except OSError as e:
+            return {
+                "success": False,
+                "error": str(e),
+            }
+
     def dirty_add(self, count: int = 1) -> dict:
         """
         Spawn additional dirty workers.
@@ -485,6 +549,7 @@ class CommandHandlers:
                 "age": worker.age,
                 "booted": worker.booted,
                 "last_heartbeat": last_heartbeat,
+                **self._worker_runtime(worker),
             })
 
         # Sort by age
@@ -574,6 +639,8 @@ class CommandHandlers:
             "show listeners": "Show bound sockets",
             "worker add [N]": "Spawn N workers (default 1)",
             "worker remove [N]": "Remove N workers (default 1)",
+            "worker drain <PID>": "Stop a worker accepting while it finishes current work",
+            "worker resume <PID>": "Resume accepting on a drained worker",
             "worker kill <PID>": "Gracefully terminate specific worker",
             "dirty add [N]": "Spawn N dirty workers (default 1)",
             "dirty remove [N]": "Remove N dirty workers (default 1)",

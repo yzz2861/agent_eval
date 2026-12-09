@@ -26,6 +26,7 @@ from gunicorn.http.errors import (
 )
 from gunicorn.http.wsgi import Response, default_environ
 from gunicorn.reloader import reloader_engines
+from gunicorn.workers.workerstats import WorkerStats
 from gunicorn.workers.workertmp import WorkerTmp
 
 
@@ -65,6 +66,7 @@ class Worker:
         self.alive = True
         self.log = log
         self.tmp = WorkerTmp(cfg)
+        self.stats = WorkerStats()
 
     def __str__(self):
         return "<Worker %s>" % self.pid
@@ -119,6 +121,8 @@ class Worker:
         self.log.close_on_exec()
 
         self.init_signals()
+        self.stats.set_pid(os.getpid())
+        self.stats.set_accepting(True)
 
         # start the reloader
         if self.cfg.reload:

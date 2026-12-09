@@ -393,6 +393,14 @@ class ControlSocketServer:
         elif action == "remove":
             count = int(action_args[0]) if action_args else 1
             return self.handlers.worker_remove(count)
+        elif action == "drain":
+            if not action_args:
+                raise ValueError("Missing PID for worker drain")
+            return self.handlers.worker_drain(int(action_args[0]))
+        elif action == "resume":
+            if not action_args:
+                raise ValueError("Missing PID for worker resume")
+            return self.handlers.worker_resume(int(action_args[0]))
         elif action == "kill":
             if not action_args:
                 raise ValueError("Missing PID for worker kill")

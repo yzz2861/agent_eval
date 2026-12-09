@@ -308,6 +308,7 @@ class TestThreadWorker:
         worker.tpool.shutdown(wait=False)
         worker.poller.close()
         worker.method_queue.close()
+        worker.stats.close()
 
     def test_worker_get_thread_pool(self):
         """Test thread pool creation."""
@@ -1119,6 +1120,52 @@ class TestSignalHandling:
         assert worker._accepting is False
 
         worker.method_queue.close()
+
+    def test_drain_and_resume_update_worker_stats(self):
+        worker = self.create_worker()
+        worker.method_queue.init()
+        worker.poller = selectors.DefaultSelector()
+        worker.sockets = []
+
+        worker.set_accept_enabled(True)
+        assert worker.stats.snapshot()["draining"] is False
+
+        worker.handle_drain(None, None)
+        worker.method_queue.run_callbacks(None)
+        assert worker._accepting is False
+        assert worker.draining is True
+        assert worker.stats.snapshot()["draining"] is True
+
+        worker.handle_resume(None, None)
+        worker.method_queue.run_callbacks(None)
+        assert worker._accepting is True
+        assert worker.draining is False
+        assert worker.stats.snapshot()["draining"] is False
+
+        worker.handle_drain(None, None)
+        worker.method_queue.run_callbacks(None)
+        worker.nr_conns = 10
+        target_accepting = worker.nr_conns < worker.worker_connections
+        assert (target_accepting and not worker.draining) is False
+        assert worker._accepting is False
+
+        worker.method_queue.close()
+        worker.poller.close()
+        worker.stats.close()
+
+    def test_request_slot_tracks_queue_and_active_stages(self):
+        worker = self.create_worker()
+        worker.stats.increment("queued")
+
+        conn = mock.Mock(queued_at=time.monotonic(), queue_wait=0.0)
+        with worker.request_slot(conn):
+            stats = worker.stats.snapshot()
+            assert stats["queued"] == 0
+            assert stats["active"] == 1
+
+        assert worker.stats.snapshot()["active"] == 0
+        assert conn.queue_wait >= 0
+        worker.stats.close()
 
     def test_graceful_shutdown_drains_connections(self):
         """Test that graceful shutdown waits for connections to drain."""

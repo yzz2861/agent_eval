@@ -15,10 +15,12 @@ import errno
 import os
 import queue
 import selectors
+import signal
 import ssl
 import sys
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 
@@ -264,6 +266,8 @@ class ThreadWorker(base.Worker):
         self.pending_conns = deque()
         self.nr_conns = 0
         self._accepting = False
+        self.draining = False
+        self._last_status_update = 0.0
 
     @classmethod
     def check_config(cls, cfg, log):
@@ -295,22 +299,75 @@ class ThreadWorker(base.Worker):
         self.tpool.shutdown(wait=False)
         super().handle_quit(sig, frame)
 
-    def set_accept_enabled(self, enabled):
-        """Enable or disable accepting new connections."""
-        if enabled == self._accepting:
+    def init_signals(self):
+        super().init_signals()
+        signal.signal(signal.SIGWINCH, self.handle_drain)
+        signal.signal(signal.SIGURG, self.handle_resume)
+        signal.siginterrupt(signal.SIGWINCH, False)
+        signal.siginterrupt(signal.SIGURG, False)
+
+    def handle_drain(self, sig, frame):
+        del sig, frame
+        self.method_queue.defer(self.set_draining, True)
+
+    def handle_resume(self, sig, frame):
+        del sig, frame
+        self.method_queue.defer(self.set_draining, False)
+
+    def set_draining(self, draining):
+        self.draining = bool(draining)
+        self.set_accept_enabled(
+            not self.draining and self.nr_conns < self.worker_connections
+        )
+
+    @contextmanager
+    def request_slot(self, conn):
+        conn.queue_wait = max(0.0, time.monotonic() - conn.queued_at)
+        self.stats.decrement("queued")
+        self.stats.increment("active")
+        try:
+            yield
+        finally:
+            self.stats.decrement("active")
+
+    def update_process_status(self):
+        now = time.monotonic()
+        if now - self._last_status_update < 0.25:
             return
 
-        for listener in self.sockets:
-            if enabled:
-                listener.setblocking(False)
-                self.poller.register(listener, selectors.EVENT_READ, self.accept)
-            else:
-                self.poller.unregister(listener)
+        self._last_status_update = now
+        stats = self.stats.snapshot()
+        state = "draining" if stats["draining"] else "accepting"
+        util._setproctitle(
+            "worker [%s] pid=%s %s queued=%d active=%d pending=%d keepalive=%d"
+            % (
+                self.cfg.proc_name,
+                self.pid,
+                state,
+                stats["queued"],
+                stats["active"],
+                stats["pending"],
+                stats["keepalive"],
+            )
+        )
+
+    def set_accept_enabled(self, enabled):
+        """Enable or disable accepting new connections."""
+        if enabled != self._accepting and self.sockets:
+            for listener in self.sockets:
+                if enabled:
+                    listener.setblocking(False)
+                    self.poller.register(listener, selectors.EVENT_READ, self.accept)
+                else:
+                    self.poller.unregister(listener)
 
         self._accepting = enabled
+        self.stats.set_accepting(enabled)
 
     def enqueue_req(self, conn):
         """Submit connection to thread pool for processing."""
+        conn.queued_at = time.monotonic()
+        self.stats.increment("queued")
         fs = self.tpool.submit(self.handle, conn)
         fs.add_done_callback(
             lambda fut: self.method_queue.defer(self.finish_request, conn, fut))
@@ -320,6 +377,7 @@ class ThreadWorker(base.Worker):
         try:
             client_sock, client_addr = listener.accept()
             self.nr_conns += 1
+            self.stats.increment("connections")
             client_sock.setblocking(True)
 
             conn = TConn(self.cfg, client_sock, client_addr, listener.getsockname())
@@ -334,6 +392,7 @@ class ThreadWorker(base.Worker):
         """Handle a keepalive connection becoming readable."""
         self.poller.unregister(client)
         self.keepalived_conns.remove(conn)
+        self.stats.decrement("keepalive")
 
         # Submit to thread pool for processing
         self.enqueue_req(conn)
@@ -342,6 +401,7 @@ class ThreadWorker(base.Worker):
         """Handle a pending (deferred) connection becoming readable."""
         self.poller.unregister(client)
         self.pending_conns.remove(conn)
+        self.stats.decrement("pending")
 
         # Mark data as ready so we don't wait again in handle()
         conn.data_ready = True
@@ -360,11 +420,13 @@ class ThreadWorker(base.Worker):
 
             # Connection has timed out
             self.keepalived_conns.popleft()
+            self.stats.decrement("keepalive")
             try:
                 self.poller.unregister(conn.sock)
             except (OSError, KeyError, ValueError):
                 pass  # Already unregistered
             self.nr_conns -= 1
+            self.stats.decrement("connections")
             conn.close()
 
     def murder_pending(self):
@@ -378,11 +440,13 @@ class ThreadWorker(base.Worker):
 
             # Connection has timed out waiting for data
             self.pending_conns.popleft()
+            self.stats.decrement("pending")
             try:
                 self.poller.unregister(conn.sock)
             except (OSError, KeyError, ValueError):
                 pass  # Already unregistered
             self.nr_conns -= 1
+            self.stats.decrement("connections")
             conn.close()
 
     def is_parent_alive(self):
@@ -418,8 +482,10 @@ class ThreadWorker(base.Worker):
 
             # Check if we can accept more connections
             can_accept = self.nr_conns < self.worker_connections
-            if can_accept != self._accepting:
-                self.set_accept_enabled(can_accept)
+            target_accepting = can_accept and not self.draining
+            if target_accepting != self._accepting:
+                self.set_accept_enabled(target_accepting)
+            self.update_process_status()
 
             # Wait for events (unified event loop - no futures.wait())
             self.wait_for_and_dispatch_events(timeout=1.0)
@@ -458,6 +524,7 @@ class ThreadWorker(base.Worker):
         self.tpool.shutdown(wait=False)
         self.poller.close()
         self.method_queue.close()
+        self.stats.close()
 
         for s in self.sockets:
             s.close()
@@ -483,6 +550,7 @@ class ThreadWorker(base.Worker):
                 # Use keepalive timeout for pending connections too
                 conn.timeout = time.monotonic() + self.cfg.keepalive
                 self.pending_conns.append(conn)
+                self.stats.increment("pending")
                 self.poller.register(conn.sock, selectors.EVENT_READ,
                                      partial(self.on_pending_socket_readable, conn))
             elif result:
@@ -502,17 +570,24 @@ class ThreadWorker(base.Worker):
                     conn.timeout = min(conn.timeout,
                                        time.monotonic() + STOP_KEEPALIVE_LINGER)
                 self.keepalived_conns.append(conn)
+                self.stats.increment("keepalive")
                 self.poller.register(conn.sock, selectors.EVENT_READ,
                                      partial(self.on_client_socket_readable, conn))
             else:
                 self.nr_conns -= 1
+                self.stats.decrement("connections")
                 conn.close(graceful=True)
         except Exception:
             self.nr_conns -= 1
+            self.stats.decrement("connections")
             conn.close()
 
     def handle(self, conn):
         """Handle a request on a connection. Runs in a worker thread."""
+        with self.request_slot(conn):
+            return self._handle(conn)
+
+    def _handle(self, conn):
         req = None
         try:
             # For new connections (not yet initialized), wait for data with timeout
@@ -706,8 +781,12 @@ class ThreadWorker(base.Worker):
                                         conn.server, self.cfg,
                                         response_class=HTTP2Response,
                                         response_args=(h2_conn, stream_id))
+            environ["gunicorn.pid"] = str(self.pid)
+            environ["gunicorn.queue_stage"] = "active-http2"
+            environ["gunicorn.queue_wait"] = f"{conn.queue_wait:.6f}"
             environ["wsgi.multithread"] = True
             environ["HTTP_VERSION"] = "2"  # Indicate HTTP/2
+            self.stats.increment("requests")
 
             # Replace wsgi.early_hints with HTTP/2-specific version
             def send_early_hints_h2(headers):
@@ -755,7 +834,11 @@ class ThreadWorker(base.Worker):
             request_start = datetime.now()
             resp, environ = wsgi.create(req, conn.sock, conn.client,
                                         conn.server, self.cfg)
+            environ["gunicorn.pid"] = str(self.pid)
+            environ["gunicorn.queue_stage"] = "active"
+            environ["gunicorn.queue_wait"] = f"{conn.queue_wait:.6f}"
             environ["wsgi.multithread"] = True
+            self.stats.increment("requests")
             self.nr += 1
             if self.nr >= self.max_requests:
                 if self.alive:

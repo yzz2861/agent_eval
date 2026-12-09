@@ -21,6 +21,18 @@ class MockWorker:
         self.aborted = aborted
         self.tmp = MagicMock()
         self.tmp.last_update.return_value = time.monotonic()
+        self.stats = MagicMock()
+        self.stats.snapshot.return_value = {
+            "pid": pid,
+            "queued": 0,
+            "active": 0,
+            "pending": 0,
+            "keepalive": 0,
+            "connections": 0,
+            "requests": 0,
+            "accepting": True,
+            "draining": False,
+        }
 
 
 class MockListener:
@@ -118,6 +130,19 @@ class TestShowWorkers:
         # Verify sorted by age
         ages = [w["age"] for w in result["workers"]]
         assert ages == sorted(ages)
+
+    def test_show_workers_includes_queue_runtime(self):
+        arbiter = MockArbiter()
+        arbiter.WORKERS = {1001: MockWorker(1001, 1)}
+        handlers = CommandHandlers(arbiter)
+
+        result = handlers.show_workers()
+
+        worker = result["workers"][0]
+        assert worker["queued"] == 0
+        assert worker["active"] == 0
+        assert worker["accepting"] is True
+        assert worker["draining"] is False
 
         # Verify worker data
         worker = result["workers"][0]
@@ -280,6 +305,65 @@ class TestWorkerKill:
 
         assert result["success"] is False
         assert "not found" in result["error"]
+
+
+class TestWorkerDrain:
+    def test_worker_drain_sends_winch(self):
+        arbiter = MockArbiter()
+        arbiter.WORKERS = {1001: MockWorker(1001, 1)}
+        handlers = CommandHandlers(arbiter)
+
+        with patch('os.kill') as mock_kill:
+            result = handlers.worker_drain(1001)
+
+        assert result == {"success": True, "pid": 1001, "state": "draining"}
+        mock_kill.assert_called_once_with(1001, signal.SIGWINCH)
+
+    def test_worker_resume_sends_urg(self):
+        arbiter = MockArbiter()
+        arbiter.WORKERS = {1001: MockWorker(1001, 1)}
+        handlers = CommandHandlers(arbiter)
+
+        with patch('os.kill') as mock_kill:
+            result = handlers.worker_resume(1001)
+
+        assert result == {"success": True, "pid": 1001, "state": "accepting"}
+        mock_kill.assert_called_once_with(1001, signal.SIGURG)
+
+    def test_worker_drain_unsupported_worker(self):
+        arbiter = MockArbiter()
+        worker = object()
+        arbiter.WORKERS = {1001: worker}
+        handlers = CommandHandlers(arbiter)
+
+        result = handlers.worker_drain(1001)
+
+        assert result["success"] is False
+        assert "drain" in result["error"]
+
+    def test_repeated_worker_drain_is_safe(self):
+        arbiter = MockArbiter()
+        worker = MockWorker(1001, 1)
+        arbiter.WORKERS = {1001: worker}
+        handlers = CommandHandlers(arbiter)
+
+        with patch('os.kill') as mock_kill:
+            result = handlers.worker_drain(1001)
+
+        assert result["success"] is True
+        mock_kill.assert_called_once_with(1001, signal.SIGWINCH)
+
+    def test_repeated_worker_resume_is_safe(self):
+        arbiter = MockArbiter()
+        worker = MockWorker(1001, 1)
+        arbiter.WORKERS = {1001: worker}
+        handlers = CommandHandlers(arbiter)
+
+        with patch('os.kill') as mock_kill:
+            result = handlers.worker_resume(1001)
+
+        assert result["success"] is True
+        mock_kill.assert_called_once_with(1001, signal.SIGURG)
 
 
 class TestShowDirty:

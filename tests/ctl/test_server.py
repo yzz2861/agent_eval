@@ -25,6 +25,18 @@ class MockWorker:
         self.aborted = aborted
         self.tmp = MagicMock()
         self.tmp.last_update.return_value = time.monotonic()
+        self.stats = MagicMock()
+        self.stats.snapshot.return_value = {
+            "pid": pid,
+            "queued": 0,
+            "active": 0,
+            "pending": 0,
+            "keepalive": 0,
+            "connections": 0,
+            "requests": 0,
+            "accepting": True,
+            "draining": False,
+        }
 
 
 class MockConfig:

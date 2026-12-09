@@ -96,7 +96,22 @@ gunicorn> quit
 |---------|-------------|
 | `worker add [N]` | Spawn N workers (default 1) |
 | `worker remove [N]` | Remove N workers (default 1) |
+| `worker drain <PID>` | Stop a worker accepting while it finishes current work |
+| `worker resume <PID>` | Resume accepting on a drained worker |
 | `worker kill <PID>` | Gracefully terminate specific worker |
+
+Use `show workers` while traffic is running to see each worker's accept state,
+thread-pool queue, active requests, pending connections, and keep-alive
+connections. A drained worker remains alive and continues the requests it has
+already accepted; new connections go to workers that are still accepting.
+
+To recover a saturated worker without restarting it, run `worker add 1`, use
+`show workers` to find the saturated worker PID, then run
+`worker drain <PID>`. The worker keeps running and finishes its accepted
+requests; run `worker resume <PID>` after the queue is empty to put it back in
+the accept rotation.
+Drain and resume are one-way, idempotent control actions; sending the same
+command again does not toggle the worker state.
 
 ### Dirty Worker Management
 
