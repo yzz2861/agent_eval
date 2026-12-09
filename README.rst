@@ -41,6 +41,21 @@ It can also be used in the traditional, procedural manner:
     await cursor.close()
     await db.close()
 
+Independent transactions use separate SQLite connections while reusing the
+connection's worker thread and pooled database handles. Concurrent write
+transactions are serialized while each transaction keeps its own commit and
+rollback boundary:
+
+.. code-block:: python
+
+    async with aiosqlite.connect(...) as db:
+        async with db.transaction() as transaction:
+            await transaction.execute("INSERT INTO some_table ...")
+
+        async with db.transaction() as transaction:
+            await transaction.execute("UPDATE some_table SET ...")
+            await transaction.rollback()
+
 aiosqlite also replicates most of the advanced features of ``sqlite3``:
 
 .. code-block:: python

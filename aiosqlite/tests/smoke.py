@@ -4,6 +4,7 @@
 import asyncio
 import sqlite3
 import sys
+import time
 from pathlib import Path
 from sqlite3 import OperationalError
 from tempfile import TemporaryDirectory
@@ -106,6 +107,221 @@ class SmokeTest(IsolatedAsyncioTestCase):
             rows = await cursor.fetchall()
 
         assert len(rows) == 10
+
+    async def test_transactions_have_independent_commit_and_rollback(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("pragma journal_mode=wal")
+            await db.execute(
+                "create table records (id integer primary key, owner text)"
+            )
+            await db.commit()
+            release = asyncio.Event()
+
+            async def rollback_task():
+                async with db.transaction() as transaction:
+                    await transaction.execute(
+                        "insert into records (owner) values (?)", ("rollback",)
+                    )
+                    await release.wait()
+                    await transaction.rollback()
+
+            async def committed_task(index):
+                await release.wait()
+                async with db.transaction() as transaction:
+                    await transaction.execute(
+                        "insert into records (owner) values (?)",
+                        (f"committed-{index}",),
+                    )
+
+            rollback = asyncio.create_task(rollback_task())
+            await asyncio.sleep(0.05)
+            committed = [
+                asyncio.create_task(committed_task(index)) for index in range(24)
+            ]
+
+            start = time.perf_counter()
+            release.set()
+            await asyncio.gather(rollback, *committed)
+            elapsed = time.perf_counter() - start
+
+            self.assertLess(elapsed, 0.1)
+
+        async with aiosqlite.connect(self.db) as db:
+            rows = await db.execute_fetchall("select owner from records order by id")
+
+        self.assertEqual(len(rows), 24)
+        self.assertNotIn(("rollback",), rows)
+        self.assertEqual(rows[0], ("committed-0",))
+
+    async def test_wal_transactions_use_low_latency_synchronous_mode(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("pragma journal_mode=wal")
+            await db.execute("create table example (value text)")
+            await db.commit()
+
+            async with db.transaction() as transaction:
+                await transaction.execute(
+                    "insert into example values (?)", ("value",)
+                )
+
+            def read_synchronous():
+                cursor = transaction.connection.execute("PRAGMA synchronous")
+                return cursor.fetchone()
+
+            self.assertEqual(await db._execute(read_synchronous), (0,))
+
+    async def test_transaction_connection_is_reused(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table example (value text)")
+            await db.commit()
+
+            async with db.transaction() as transaction:
+                await transaction.execute(
+                    "insert into example values (?)", ("first",)
+                )
+
+            first_connection = transaction.connection
+
+            async with db.transaction() as transaction:
+                await transaction.execute(
+                    "insert into example values (?)", ("second",)
+                )
+
+            self.assertIs(transaction.connection, first_connection)
+            self.assertEqual(db._transaction_connections.qsize(), 1)
+
+    async def test_transaction_detects_cte_write_statements(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table example (value text)")
+            await db.commit()
+
+            async with db.transaction() as transaction:
+                await transaction.execute(
+                    "with new_value(value) as (select 'cte') "
+                    "insert into example select value from new_value"
+                )
+
+            self.assertFalse(transaction._write_lock_held)
+            rows = await db.execute_fetchall("select value from example")
+            self.assertEqual(rows, [("cte",)])
+
+    async def test_uncommitted_transaction_is_hidden_from_other_connection(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table example (value text)")
+            await db.commit()
+            release = asyncio.Event()
+
+            async def open_transaction():
+                async with db.transaction() as transaction:
+                    await transaction.execute(
+                        "insert into example values (?)", ("uncommitted",)
+                    )
+                    await release.wait()
+                    await transaction.rollback()
+
+            task = asyncio.create_task(open_transaction())
+            await asyncio.sleep(0.05)
+
+            async with aiosqlite.connect(self.db) as reader:
+                self.assertEqual(
+                    await reader.execute_fetchall("select * from example"), []
+                )
+
+            release.set()
+            await task
+
+            async with aiosqlite.connect(self.db) as reader:
+                self.assertEqual(
+                    await reader.execute_fetchall("select * from example"), []
+                )
+
+    async def test_failed_transaction_can_be_replayed_on_new_connection(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table example (value text primary key)")
+            await db.commit()
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                async with db.transaction() as transaction:
+                    await transaction.execute(
+                        "insert into example values (?)", ("value",)
+                    )
+                    await transaction.execute(
+                        "insert into example values (?)", ("value",)
+                    )
+
+            async with aiosqlite.connect(self.db) as replay:
+                async with replay.transaction() as transaction:
+                    await transaction.execute(
+                        "insert into example values (?)", ("value",)
+                    )
+
+            async with aiosqlite.connect(self.db) as reader:
+                self.assertEqual(
+                    await reader.execute_fetchall("select * from example"),
+                    [("value",)],
+                )
+
+    async def test_transaction_connection_failure_releases_write_lock(self):
+        def failing_connector():
+            raise OperationalError("unable to open database")
+
+        async with aiosqlite.connect(":memory:") as connection:
+            connection._connector = failing_connector
+            transaction = await connection.transaction()
+
+            with self.assertRaises(OperationalError):
+                await transaction.execute("select 1")
+
+            await transaction.close()
+            self.assertFalse(connection._transaction_write_lock.locked())
+            self.assertEqual(connection._transaction_connections.qsize(), 0)
+
+    async def test_transaction_close_is_idempotent(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table example (value text)")
+            await db.commit()
+
+            transaction = await db.transaction()
+            await transaction.execute(
+                "insert into example values (?)", ("value",)
+            )
+            await transaction.close()
+            await transaction.close()
+
+            self.assertEqual(db._transaction_connections.qsize(), 1)
+
+    async def test_transaction_close_rolls_back_uncommitted_changes(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table example (value text)")
+            await db.commit()
+
+            transaction = await db.transaction()
+            await transaction.execute(
+                "insert into example values (?)", ("value",)
+            )
+            await transaction.close()
+
+            self.assertEqual(
+                await db.execute_fetchall("select * from example"), []
+            )
+
+    async def test_transaction_keeps_non_wal_synchronous_setting(self):
+        async with aiosqlite.connect(self.db) as db:
+            await db.execute("create table example (value text)")
+            await db.commit()
+
+            transaction = await db.transaction()
+            await transaction.execute(
+                "insert into example values (?)", ("value",)
+            )
+            await transaction.commit()
+            await transaction.close()
+
+            def read_synchronous():
+                cursor = transaction.connection.execute("PRAGMA synchronous")
+                return cursor.fetchone()
+
+            self.assertEqual(await db._execute(read_synchronous), (2,))
 
     async def test_iterable_cursor(self):
         async with aiosqlite.connect(self.db) as db:

@@ -12,6 +12,13 @@ Connection
 .. autoclass:: Connection
     :special-members: __aenter__, __aexit__, __await__
 
+Transactions
+------------
+
+.. autoclass:: aiosqlite.transaction.Transaction
+    :members:
+    :special-members: __aenter__, __aexit__
+
 Cursors
 -------
 
@@ -48,4 +55,3 @@ Advanced
 .. autofunction:: register_adapter
 
 .. autofunction:: register_converter
-

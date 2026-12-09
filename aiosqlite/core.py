@@ -11,13 +11,14 @@ import sqlite3
 from collections.abc import AsyncIterator, Generator, Iterable
 from functools import partial
 from pathlib import Path
-from queue import Empty, Queue, SimpleQueue
+from queue import Empty, Queue
 from threading import Thread
 from typing import Any, Callable, Literal, Optional, Union
 from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .transaction import Transaction
 
 __all__ = ["connect", "Connection", "Cursor"]
 
@@ -42,7 +43,7 @@ def set_exception(fut: asyncio.Future, e: BaseException) -> None:
 
 
 _STOP_RUNNING_SENTINEL = object()
-_TxQueue = SimpleQueue[tuple[Optional[asyncio.Future], Callable[[], Any]]]
+_TxQueue = Queue[tuple[Optional[asyncio.Future], Callable[[], Any]]]
 
 
 def _connection_worker_thread(tx: _TxQueue):
@@ -85,9 +86,13 @@ class Connection:
         self._running = True
         self._connection: Optional[sqlite3.Connection] = None
         self._connector = connector
-        self._tx: _TxQueue = SimpleQueue()
+        self._tx: _TxQueue = Queue()
         self._iter_chunk_size = iter_chunk_size
         self._thread = Thread(target=_connection_worker_thread, args=(self._tx,))
+        self._transaction_lock = asyncio.Lock()
+        self._transaction_write_lock = asyncio.Lock()
+        self._transaction_connections: Queue[sqlite3.Connection] = Queue()
+        self._active_transaction_connections: set[sqlite3.Connection] = set()
 
         if loop is not None:
             warn(
@@ -196,6 +201,43 @@ class Connection:
         """Roll back the current transaction."""
         await self._execute(self._conn.rollback)
 
+    @contextmanager
+    async def transaction(self) -> Transaction:
+        """Create a transaction backed by an independent SQLite connection."""
+        return Transaction(self)
+
+    async def _create_transaction_connection(self) -> sqlite3.Connection:
+        async with self._transaction_lock:
+            try:
+                connection = self._transaction_connections.get_nowait()
+            except Empty:
+                connection = await self._execute(self._connector)
+
+                def configure_wal_connection() -> None:
+                    journal_mode = connection.execute("PRAGMA journal_mode")
+                    current_mode = str(journal_mode.fetchone()[0]).lower()
+                    if current_mode == "wal":
+                        connection.execute("PRAGMA busy_timeout=5000")
+                        connection.execute("PRAGMA synchronous=OFF")
+
+                await self._execute(configure_wal_connection)
+            self._active_transaction_connections.add(connection)
+            return connection
+
+    async def _release_transaction_connection(
+        self, connection: sqlite3.Connection
+    ) -> None:
+        async with self._transaction_lock:
+            self._active_transaction_connections.discard(connection)
+            if connection not in self._transaction_connections.queue:
+                self._transaction_connections.put_nowait(connection)
+
+    async def _transaction_connection_snapshot(self) -> set[sqlite3.Connection]:
+        async with self._transaction_lock:
+            return self._active_transaction_connections.union(
+                self._transaction_connections.queue
+            )
+
     async def close(self) -> None:
         """Complete queued queries/cursors and close the connection."""
 
@@ -203,6 +245,10 @@ class Connection:
             return
 
         try:
+            connections = await self._transaction_connection_snapshot()
+            for connection in connections:
+                await self._execute(connection.close)
+
             await self._execute(self._conn.close)
         except Exception:
             LOG.info("exception occurred while closing connection")
