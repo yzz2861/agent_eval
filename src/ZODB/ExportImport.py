@@ -18,6 +18,8 @@ import os
 from io import BytesIO
 from tempfile import TemporaryFile
 
+from persistent.wref import WeakRef
+
 from ZODB._compat import PersistentPickler
 from ZODB._compat import Unpickler
 from ZODB._compat import _protocol
@@ -27,6 +29,7 @@ from ZODB.POSException import ExportError
 from ZODB.serialize import referencesf
 from ZODB.utils import cp
 from ZODB.utils import mktemp
+from ZODB.utils import oid_repr
 from ZODB.utils import p64
 from ZODB.utils import u64
 
@@ -89,6 +92,9 @@ class ExportImport:
                 return customImporters[magic](self, f, clue)
             raise ExportError("Invalid export header")
 
+        self._checkExportFile(f)
+        f.seek(4)
+
         t = self.transaction_manager.get()
         if clue:
             t.note(clue)
@@ -103,6 +109,47 @@ class ExportImport:
         else:
             return None
 
+    def _checkExportFile(self, f):
+        exported_oids = set()
+        f.seek(4)
+
+        for source_oid, data in self._iterExportRecords(f):
+            exported_oids.add(source_oid)
+        if not exported_oids:
+            raise ExportError("Empty export file")
+
+        # Re-scan after all exported OIDs are known. This keeps only one
+        # object pickle in memory at a time.
+        f.seek(4)
+        for source_oid, data in self._iterExportRecords(f):
+            for referenced_oid in referencesf(data):
+                if referenced_oid not in exported_oids:
+                    raise ExportError(
+                        "Missing strong reference from record %s to %s" %
+                        (oid_repr(source_oid), oid_repr(referenced_oid)))
+
+    def _iterExportRecords(self, f):
+        while True:
+            header = f.read(16)
+            if header == export_end_marker:
+                break
+            if len(header) != 16:
+                raise ExportError("Truncated export file")
+
+            source_oid = header[:8]
+            length = u64(header[8:16])
+            data = f.read(length)
+            if len(data) != length:
+                raise ExportError("Truncated export file")
+
+            yield source_oid, data
+
+            if (b'blob' in data and
+                    isinstance(self._reader.getGhost(data), Blob)):
+                if f.read(len(blob_begin_marker)) != blob_begin_marker:
+                    raise ValueError("No data for blob object")
+                f.seek(u64(f.read(8)), os.SEEK_CUR)
+
     def _importDuringCommit(self, transaction, f, return_oid_list):
         """Import data during two-phase commit.
 
@@ -112,16 +159,30 @@ class ExportImport:
         """
         oids = {}
 
-        # IMPORTANT: This code should be consistent with the code in
-        # serialize.py. It is currently out of date and doesn't handle
-        # weak references.
-
-        def persistent_load(ooid):
+        def persistent_load(reference):
             """Remap a persistent id to a new ID and create a ghost for it."""
 
             klass = None
-            if isinstance(ooid, tuple):
-                ooid, klass = ooid
+            weak_reference = False
+            database_name = None
+            if isinstance(reference, list):
+                if len(reference) == 1:
+                    ooid = reference[0]
+                    weak_reference = True
+                else:
+                    reference_type, args = reference
+                    if reference_type != 'w':
+                        raise ExportError(
+                            "Unsupported export reference: %r" %
+                            (reference,))
+                    ooid = args[0]
+                    if len(args) > 1:
+                        database_name = args[1]
+                    weak_reference = True
+            else:
+                ooid = reference
+                if isinstance(ooid, tuple):
+                    ooid, klass = ooid
 
             if not isinstance(ooid, bytes):
                 assert isinstance(ooid, str)
@@ -137,6 +198,11 @@ class ExportImport:
                     oid = self._storage.new_oid(), klass
                 oids[ooid] = oid
 
+            if weak_reference:
+                weak_oid = oid[0] if isinstance(oid, tuple) else oid
+                if isinstance(database_name, str):
+                    return WeakGhost((weak_oid, database_name))
+                return WeakGhost(weak_oid)
             return Ghost(oid)
 
         while 1:
@@ -209,6 +275,23 @@ class Ghost:
         self.oid = oid
 
 
+class WeakGhost(WeakRef):
+    __slots__ = ("oid", "database_name")
+    _p_oid = WeakRef._p_oid
+
+    def __init__(self, oid):
+        if isinstance(oid, tuple):
+            self.oid, self.database_name = oid
+        else:
+            self.oid = oid
+            self.database_name = None
+        self.dm = None
+
+
 def persistent_id(obj):
+    if isinstance(obj, WeakGhost):
+        if obj.database_name is None:
+            return ['w', (obj.oid,)]
+        return ['w', (obj.oid, obj.database_name)]
     if isinstance(obj, Ghost):
         return obj.oid
