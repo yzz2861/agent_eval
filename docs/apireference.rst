@@ -33,6 +33,12 @@ Reading TDMS Files
 .. autoclass:: nptdms.tdms.ChannelSegmentStatus()
   :members:
 
+.. autoclass:: ReadError()
+  :members:
+
+.. autoclass:: TdmsReadError()
+  :members:
+
 .. autofunction:: merge_byte_ranges
 
 .. autofunction:: extract_segments

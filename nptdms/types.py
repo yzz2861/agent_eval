@@ -1,7 +1,10 @@
 """Conversions to and from bytes representation of values in TDMS files"""
 
+from array import array
 import numpy as np
 import struct
+
+from nptdms.errors import ReadError, StringReadContext
 from nptdms.timestamp import TdmsTimestamp, TimestampArray
 from nptdms.log import log_manager
 
@@ -218,18 +221,110 @@ class String(TdmsType):
         return String._decode(file.read(size))
 
     @classmethod
-    def read_values(cls, file, number_values, endianness="<"):
+    def read_values(cls, file, number_values, endianness="<", context=None, error_collector=None):
         """ Read string raw data
 
             This is stored as an array of offsets
             followed by the contiguous string data.
         """
-        offsets = [0]
-        for i in range(number_values):
-            offsets.append(Uint32.read(file, endianness))
+        offset_table_position = file.tell()
+        offset_bytes = file.read(number_values * 4)
+        if len(offset_bytes) != number_values * 4:
+            read_error = ReadError(
+                channel_path=context.channel_path if context is not None else None,
+                segment_index=context.segment_index if context is not None else None,
+                chunk_index=context.chunk_index if context is not None else None,
+                record_range=(0, number_values),
+                string_byte_range=(0, 0),
+                file_byte_range=(
+                    offset_table_position + len(offset_bytes),
+                    offset_table_position + number_values * 4),
+                message="Truncated string offset table")
+            if error_collector is not None:
+                error_collector.add(read_error)
+            else:
+                raise ValueError(str(read_error))
+            log.warning(str(read_error))
+            return []
+        if endianness == '>':
+            offsets = array('I')
+            offsets.frombytes(offset_bytes)
+            offsets.byteswap()
+        else:
+            offsets = memoryview(offset_bytes).cast('I')
+
+        payload_position = offset_table_position + number_values * 4
+        payload_size = None
+        declared_payload_size = None
+        if context is not None:
+            declared_payload_size = context.data_size - number_values * 4
+            if context.available_size is None:
+                payload_size = None
+            else:
+                payload_size = context.available_size - number_values * 4
+
+        first_invalid_index = None
+        for index in range(number_values):
+            if offsets[index] < (offsets[index - 1] if index > 0 else 0):
+                first_invalid_index = index
+                break
+
+        if first_invalid_index is None and payload_size is not None and offsets[-1] != payload_size:
+            first_invalid_index = number_values - 1
+        elif (
+                first_invalid_index is None and payload_size is None and declared_payload_size is not None and
+                offsets[-1] > declared_payload_size):
+            first_invalid_index = number_values - 1
+
+        if first_invalid_index is not None:
+            invalid_index = first_invalid_index
+            range_start = offsets[invalid_index - 1] if invalid_index > 0 else 0
+            range_end = offsets[invalid_index]
+            read_error = ReadError(
+                channel_path=context.channel_path if context is not None else None,
+                segment_index=context.segment_index if context is not None else None,
+                chunk_index=context.chunk_index if context is not None else None,
+                record_range=(invalid_index, invalid_index + 1),
+                string_byte_range=(range_start, range_end),
+                file_byte_range=(
+                    payload_position + range_start,
+                    payload_position + range_end),
+                message=(
+                    "Invalid string offset for record %d in channel %s: "
+                    "string byte range is (%d, %d)" % (
+                        invalid_index,
+                        context.channel_path if context is not None else None,
+                        range_start,
+                        range_end)))
+            if error_collector is not None:
+                error_collector.add(read_error)
+            else:
+                raise ValueError(str(read_error))
+            log.warning(str(read_error))
+
+            block_end_position = payload_position + (
+                declared_payload_size if context is not None else range_end)
+            number_values = invalid_index
+            strings = []
+            file.seek(payload_position)
+            for i in range(number_values):
+                s = file.read(offsets[i] - (offsets[i - 1] if i > 0 else 0))
+                strings.append(String._decode(s))
+
+            if context is not None:
+                file.seek(block_end_position)
+            else:
+                file.seek(payload_position + range_start)
+            return strings
+        else:
+            if payload_size is not None and offsets[-1] > payload_size:
+                raise ValueError(
+                    "String payload extends beyond available data: offset %d but available size is %d" %
+                    (offsets[-1], payload_size))
+
         strings = []
         for i in range(number_values):
-            s = file.read(offsets[i + 1] - offsets[i])
+            s = file.read(offsets[i] - (offsets[i - 1] if i > 0 else 0))
             strings.append(String._decode(s))
         return strings
 

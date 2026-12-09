@@ -10,6 +10,7 @@ import struct
 from nptdms.common import toc_properties
 from nptdms.utils import Timer
 from nptdms.base_segment import RawChannelDataChunk
+from nptdms.errors import ReadErrorCollector
 from nptdms.tdms_segment import TdmsSegment, SegmentIndexCache
 from nptdms.byte_ranges import merge_byte_ranges
 from nptdms.log import log_manager
@@ -26,7 +27,7 @@ class TdmsReader(object):
     :ivar object_metadata: Dictionary of object path to ObjectMetadata
     """
 
-    def __init__(self, tdms_file):
+    def __init__(self, tdms_file, strict=False):
         """ Initialise a new TdmsReader
 
         :param tdms_file: Either the path to the tdms file to read
@@ -41,6 +42,8 @@ class TdmsReader(object):
         self._prev_segment_objects = {}
         self.object_metadata = OrderedDict()
         self._segment_channel_offsets = {}
+        self.read_errors = ReadErrorCollector(strict)
+        self._channel_actual_lengths = {}
         self.tdms_version = None
 
         if hasattr(tdms_file, "read"):
@@ -154,6 +157,7 @@ class TdmsReader(object):
             self._verify_segment_start(segment)
             for chunk in segment.read_raw_data(self._file):
                 yield chunk
+            self._apply_actual_segment_lengths(segment)
 
     def read_raw_data_for_channel(self, channel_path, offset=0, length=None):
         """ Read raw data for a single channel, chunk by chunk
@@ -231,6 +235,7 @@ class TdmsReader(object):
                 values_read += len(chunk) - skip
                 trim = 0 if values_read < length else values_read - length
                 yield _trim_channel_chunk(chunk, skip, trim)
+            self._apply_actual_segment_lengths(segment)
 
     def read_channel_chunk_for_index(self, channel_path, index):
         """ Read the chunk containing the given index
@@ -278,7 +283,8 @@ class TdmsReader(object):
             file, segment_position, is_index_file)
 
         segment = TdmsSegment(
-            position, toc_mask, next_segment_pos, data_position, segment_incomplete, len(self._segments))
+            position, toc_mask, next_segment_pos, data_position, segment_incomplete, len(self._segments),
+            self.read_errors)
 
         properties = segment.read_segment_objects(
             file, self._prev_segment_objects, index_cache, previous_segment)
@@ -460,7 +466,8 @@ class TdmsReader(object):
             obj_index = segment.object_index.get(channel_path)
             if obj_index is not None:
                 segment_obj = segment.ordered_objects[obj_index]
-                num_values = _number_of_segment_values(segment_obj, segment)
+                num_values = segment.actual_object_lengths.get(
+                    channel_path, _number_of_segment_values(segment_obj, segment))
                 if num_values > 0:
                     segment_num_values[i] = num_values
                     last_segment = i
@@ -484,6 +491,20 @@ class TdmsReader(object):
         if self._file is None and self._index_file is None:
             raise RuntimeError(
                 "Cannot read data after the underlying TDMS reader is closed")
+
+    def _apply_actual_segment_lengths(self, segment):
+        if not segment.actual_object_lengths:
+            return
+        for path, actual_length in segment.actual_object_lengths.items():
+            self._channel_actual_lengths[path] = (
+                self._channel_actual_lengths.get(path, 0) + actual_length)
+            self._segment_channel_offsets.pop(path, None)
+        segment.actual_object_lengths = {}
+
+    def get_actual_channel_length(self, channel_path):
+        if channel_path in self._channel_actual_lengths:
+            return self._channel_actual_lengths[channel_path]
+        return self.object_metadata[channel_path].num_values
 
 
 def _number_of_segment_values(segment_object, segment):

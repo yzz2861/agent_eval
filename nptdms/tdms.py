@@ -56,7 +56,7 @@ class TdmsFile(object):
     """
 
     @staticmethod
-    def read(file, raw_timestamps=False, memmap_dir=None, byte_ranges=False):
+    def read(file, raw_timestamps=False, memmap_dir=None, byte_ranges=False, strict=False):
         """ Creates a new TdmsFile object and reads all data in the file
 
         :param file: Either the path to the tdms file to read
@@ -71,11 +71,14 @@ class TdmsFile(object):
             temporary file directory.
         :param byte_ranges: Whether to record the byte ranges of the file required to read each object,
             which are returned by the ``byte_ranges`` methods of the file, groups and channels.
+        :param strict: If True, raise an error as soon as unreadable data is encountered.
+            By default unreadable values are omitted and reported by ``file_status``.
         """
-        return TdmsFile(file, raw_timestamps=raw_timestamps, memmap_dir=memmap_dir, byte_ranges=byte_ranges)
+        return TdmsFile(
+            file, raw_timestamps=raw_timestamps, memmap_dir=memmap_dir, byte_ranges=byte_ranges, strict=strict)
 
     @staticmethod
-    def open(file, raw_timestamps=False, memmap_dir=None, byte_ranges=False):
+    def open(file, raw_timestamps=False, memmap_dir=None, byte_ranges=False, strict=False):
         """ Creates a new TdmsFile object and reads metadata, leaving the file open
             to allow reading channel data
 
@@ -91,13 +94,15 @@ class TdmsFile(object):
             temporary file directory.
         :param byte_ranges: Whether to record the byte ranges of the file required to read each object,
             which are returned by the ``byte_ranges`` methods of the file, groups and channels.
+        :param strict: If True, raise an error as soon as unreadable data is encountered.
+            By default unreadable values are omitted and reported by ``file_status``.
         """
         return TdmsFile(
-            file, raw_timestamps=raw_timestamps, memmap_dir=memmap_dir, read_metadata_only=True, keep_open=True,
-            byte_ranges=byte_ranges)
+            file, raw_timestamps=raw_timestamps, memmap_dir=memmap_dir, read_metadata_only=True,
+            keep_open=True, byte_ranges=byte_ranges, strict=strict)
 
     @staticmethod
-    def read_metadata(file, raw_timestamps=False, byte_ranges=False):
+    def read_metadata(file, raw_timestamps=False, byte_ranges=False, strict=False):
         """ Creates a new TdmsFile object and only reads the metadata
 
         :param file: Either the path to the tdms file to read
@@ -107,12 +112,15 @@ class TdmsFile(object):
             Setting this to true will read timestamps as a custom TdmsTimestamp type.
         :param byte_ranges: Whether to record the byte ranges of the file required to read each object,
             which are returned by the ``byte_ranges`` methods of the file, groups and channels.
+        :param strict: If True, raise an error as soon as unreadable data is encountered.
+            By default unreadable values are omitted and reported by ``file_status``.
         """
-        return TdmsFile(file, raw_timestamps=raw_timestamps, read_metadata_only=True, byte_ranges=byte_ranges)
+        return TdmsFile(
+            file, raw_timestamps=raw_timestamps, read_metadata_only=True, byte_ranges=byte_ranges, strict=strict)
 
     def __init__(
             self, file, raw_timestamps=False, memmap_dir=None, read_metadata_only=False, keep_open=False,
-            byte_ranges=False):
+            byte_ranges=False, strict=False):
         """Initialise a new TdmsFile object
 
         :param file: Either the path to the tdms file to read
@@ -131,6 +139,8 @@ class TdmsFile(object):
             is read initially.
         :param byte_ranges: Whether to record the byte ranges of the file required to read each object,
             which are returned by the ``byte_ranges`` methods of the file, groups and channels.
+        :param strict: If True, raise an error as soon as unreadable data is encountered.
+            By default unreadable values are omitted and reported by ``file_status``.
         """
 
         self._memmap_dir = memmap_dir
@@ -142,7 +152,7 @@ class TdmsFile(object):
         self._tdms_version = 0
         self.data_read = False
 
-        self._reader = TdmsReader(file)
+        self._reader = TdmsReader(file, strict=strict)
         try:
             self._read_file(
                 self._reader,
@@ -211,7 +221,8 @@ class TdmsFile(object):
                     for obj in last_segment.ordered_objects
                     if obj.has_data)
 
-        return FileStatus(incomplete_final_segment, channel_statuses)
+        return FileStatus(
+            incomplete_final_segment, channel_statuses, list(self._reader.read_errors.errors))
 
     def as_dataframe(self, time_index=False, absolute_time=False, scaled_data=True,
                      arrow_dtypes=False, align_time=False):
@@ -386,6 +397,8 @@ class TdmsFile(object):
                     channel_data = self._channel_data[channel.path]
                     if channel_data is not None:
                         channel._set_raw_data(channel_data)
+                        if channel_data.data is not None:
+                            channel._length = len(channel_data.data)
 
         self.data_read = True
 
@@ -916,13 +929,18 @@ class TdmsChannel(object):
             raise ValueError("length must be non-negative")
         if self._reader.is_index_file_only():
             raise RuntimeError("Data cannot be read from index file only")
+        is_full_read = offset == 0 and length is None
+        if is_full_read:
+            declared_length = self._reader.get_actual_channel_length(self.path)
+        else:
+            declared_length = len(self)
 
         with Timer(log, "Allocate space for channel"):
             # Allocate space for data
             if length is None:
-                num_values = len(self) - offset
+                num_values = declared_length - offset
             else:
-                num_values = min(length, len(self) - offset)
+                num_values = min(length, declared_length - offset)
             num_values = max(0, num_values)
             channel_data = get_data_receiver(self, num_values, self._raw_timestamps, self._memmap_dir)
 
@@ -935,7 +953,13 @@ class TdmsChannel(object):
                     for scaler_id, scaler_data in chunk.scaler_data.items():
                         channel_data.append_scaler_data(scaler_id, scaler_data)
 
-        return channel_data
+        raw_data = channel_data
+        if is_full_read:
+            if raw_data.data is not None:
+                self._length = len(raw_data.data)
+            elif raw_data.scaler_data:
+                self._length = len(next(iter(raw_data.scaler_data.values())))
+        return raw_data
 
     def _set_raw_data(self, data):
         self._raw_data = data
@@ -1057,13 +1081,15 @@ class FileStatus:
     """
     Contains status information about a read TDMS file
     """
-    def __init__(self, incomplete_final_segment, channel_statuses):
+    def __init__(self, incomplete_final_segment, channel_statuses, read_errors=None):
         #: Boolean indicating whether the last data segment was not written completely,
         #: meaning it may contain less data than expected
         self.incomplete_final_segment = incomplete_final_segment
         #: Dictionary mapping from channel paths to ChannelSegmentStatus objects
         #: when the last segment is incomplete or had an unexpected length
         self.channel_statuses = channel_statuses
+        #: Read errors encountered while reading data in tolerant mode
+        self.read_errors = read_errors if read_errors is not None else []
 
 
 class ChannelSegmentStatus:

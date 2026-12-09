@@ -54,8 +54,8 @@ def group_metadata():
         "00 00 00 00")
 
 
-def channel_metadata(channel_name, data_type, num_values, properties=None):
-    return (
+def channel_metadata(channel_name, data_type, num_values, properties=None, data_size=None):
+    metadata = (
         # Length of the object path
         hexlify_value('<I', len(channel_name)) +
         # Object path
@@ -67,9 +67,14 @@ def channel_metadata(channel_name, data_type, num_values, properties=None):
         # Dimension
         "01 00 00 00" +
         # Number of raw data values
-        hexlify_value('<Q', num_values) +
-        hex_properties(properties)
+        hexlify_value('<Q', num_values)
     )
+    if data_type == 0x20:
+        if data_size is None:
+            raise ValueError("data_size is required for string channel metadata")
+        metadata += hexlify_value('<Q', data_size)
+    metadata += hex_properties(properties)
+    return metadata
 
 
 def hex_properties(properties):

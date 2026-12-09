@@ -5,6 +5,7 @@ import struct
 
 from nptdms import types
 from nptdms.common import toc_properties
+from nptdms.errors import StringReadContext
 from nptdms.log import log_manager
 from nptdms.base_segment import (
     BaseSegmentObject,
@@ -52,9 +53,13 @@ class TdmsSegment(object):
         'list_source',
         'index_dependencies',
         'dependencies',
+        'read_errors',
+        'actual_object_lengths',
     ]
 
-    def __init__(self, position, toc_mask, next_segment_pos, data_position, segment_incomplete, index=0):
+    def __init__(
+            self, position, toc_mask, next_segment_pos, data_position, segment_incomplete, index=0,
+            read_errors=None):
         self.position = position
         self.toc_mask = toc_mask
         self.next_segment_pos = next_segment_pos
@@ -76,6 +81,8 @@ class TdmsSegment(object):
         self.index_dependencies = None
         # Indexes of the earlier segments required to read this segment, when recording byte ranges
         self.dependencies = ()
+        self.read_errors = read_errors
+        self.actual_object_lengths = {}
 
     def __repr__(self):
         return "<TdmsSegment at position %d>" % self.position
@@ -287,6 +294,7 @@ class TdmsSegment(object):
             total_data_size, f.tell(), self.num_chunks)
 
         data_objects = [o for o in self.ordered_objects if o.has_data]
+        self.actual_object_lengths = {}
         for chunk in self._read_data_chunks(f, data_objects, self.num_chunks):
             yield chunk
 
@@ -305,6 +313,7 @@ class TdmsSegment(object):
             yield RawChannelDataChunk.empty()
 
         f.seek(self.data_position)
+        self.actual_object_lengths = {}
 
         chunk_size = self._get_chunk_size()
 
@@ -361,7 +370,9 @@ class TdmsSegment(object):
         obj_chunk_sizes = {}
 
         if any(o for o in self.ordered_objects if o.has_data and o.data_type.size is None):
-            # Don't try to handle truncated segments with unsized data
+            if self.segment_incomplete:
+                return None
+            # Don't try to handle non-incomplete segments with unsized data
             return obj_chunk_sizes
 
         interleaved_data = self.toc_mask & toc_properties['kTocInterleavedData']
@@ -429,11 +440,15 @@ class TdmsSegment(object):
     def _get_data_reader(self):
         endianness = '>' if (self.toc_mask & toc_properties['kTocBigEndian']) else '<'
         if self._have_daqmx_objects():
-            return DaqmxDataReader(self.num_chunks, self.final_chunk_lengths_override, endianness)
+            reader = DaqmxDataReader(self.num_chunks, self.final_chunk_lengths_override, endianness, self.read_errors)
         elif self._have_interleaved_data():
-            return InterleavedDataReader(self.num_chunks, self.final_chunk_lengths_override, endianness)
+            reader = InterleavedDataReader(
+                self.num_chunks, self.final_chunk_lengths_override, endianness, self.read_errors)
         else:
-            return ContiguousDataReader(self.num_chunks, self.final_chunk_lengths_override, endianness)
+            reader = ContiguousDataReader(
+                self.num_chunks, self.final_chunk_lengths_override, endianness, self.read_errors)
+        reader.segment = self
+        return reader
 
     def _have_daqmx_objects(self):
         if self.has_daqmx_objects_cached is not None:
@@ -543,12 +558,19 @@ class ContiguousDataReader(BaseDataReader):
     """ Reads data in a TDMS segment with contiguous (non-interleaved) data
     """
 
+    def read_data_chunks(self, file, data_objects, num_chunks):
+        for chunk_index in range(num_chunks):
+            yield self._read_data_chunk(file, data_objects, chunk_index)
+
     def _read_data_chunk(self, file, data_objects, chunk_index):
         log.debug("Reading contiguous data chunk")
         object_data = {}
         for obj in data_objects:
             number_values = self._get_channel_number_values(obj, chunk_index)
-            object_data[obj.path] = obj.read_values(file, number_values, self.endianness)
+            values = self._read_object_values(file, obj, number_values, chunk_index)
+            self.segment.actual_object_lengths[obj.path] = (
+                self.segment.actual_object_lengths.get(obj.path, 0) + len(values))
+            object_data[obj.path] = values
         return RawDataChunk.channel_data(object_data)
 
     def _read_channel_data_chunk(self, file, data_objects, chunk_index, channel_path):
@@ -560,7 +582,10 @@ class ContiguousDataReader(BaseDataReader):
             number_values = self._get_channel_number_values(obj, chunk_index)
             if obj.path == channel_path:
                 file.seek(current_position)
-                channel_data = RawChannelDataChunk.channel_data(obj.read_values(file, number_values, self.endianness))
+                values = self._read_object_values(file, obj, number_values, chunk_index)
+                self.segment.actual_object_lengths[channel_path] = (
+                    self.segment.actual_object_lengths.get(channel_path, 0) + len(values))
+                channel_data = RawChannelDataChunk.channel_data(values)
                 current_position = file.tell()
                 break
             elif number_values == obj.number_values:
@@ -573,6 +598,31 @@ class ContiguousDataReader(BaseDataReader):
                 raise Exception("Cannot skip over channel with unsized type in a truncated segment")
 
         return channel_data
+
+    def _read_object_values(self, file, obj, number_values, chunk_index):
+        if obj.data_type == types.String:
+            context = StringReadContext(
+                obj.path,
+                self.segment.index,
+                chunk_index,
+                obj.data_size,
+                self._get_available_object_size(obj, chunk_index))
+            return obj.read_values(file, number_values, self.endianness, context, self.read_errors)
+        return obj.read_values(file, number_values, self.endianness)
+
+    def _get_available_object_size(self, obj, chunk_index):
+        if self.final_chunk_lengths_override is None and self.segment.segment_incomplete:
+            return None
+        if self.final_chunk_lengths_override is None:
+            return obj.data_size
+        if chunk_index != self.num_chunks - 1:
+            return obj.data_size
+        available_values = self.final_chunk_lengths_override.get(obj.path, 0)
+        if available_values == obj.number_values:
+            return obj.data_size
+        if available_values == 0:
+            return 0
+        return None
 
     def _get_channel_number_values(self, obj, chunk_index):
         if self.final_chunk_lengths_override is not None and chunk_index == (self.num_chunks - 1):
@@ -628,7 +678,7 @@ class TdmsSegmentObject(BaseSegmentObject):
         else:
             self.data_size = self.number_values * self.data_type.size
 
-    def read_values(self, file, number_values, endianness):
+    def read_values(self, file, number_values, endianness, context=None, error_collector=None):
         """Read all values for this object from a contiguous segment"""
 
         if self.data_type.nptype is not None:
@@ -638,7 +688,7 @@ class TdmsSegmentObject(BaseSegmentObject):
             byte_data = fromfile(file, dtype=np.dtype('uint8'), count=number_values * self.data_type.size)
             return self.data_type.from_bytes(byte_data, endianness)
         else:
-            return self.data_type.read_values(file, number_values, endianness)
+            return self.data_type.read_values(file, number_values, endianness, context, error_collector)
 
     def new_segment_data(self):
         """Return a new array to read the data of the current section into"""

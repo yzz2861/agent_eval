@@ -16,6 +16,11 @@ the file open and allow channel data to be read on demand::
         # Use tdms_file
         ...
 
+By default, data that cannot be read safely is omitted and details are available
+from the file's ``file_status.read_errors`` list, while later segments continue
+to be read. Pass ``strict=True`` to raise a :py:class:`~nptdms.TdmsReadError`
+as soon as unreadable data is encountered.
+
 Using an instance of :py:class:`~nptdms.TdmsFile`, groups within the file
 can be accessed by indexing into the file with a group name, or all groups
 can be retrieved as a list with the :py:meth:`~nptdms.TdmsFile.groups` method::
