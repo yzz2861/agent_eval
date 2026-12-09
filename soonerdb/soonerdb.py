@@ -4,7 +4,7 @@ from threading import Lock
 from .memtable import MemTable, SortedKeyList
 from .sstable import SSTable
 from .wal import WAL
-from .merge import MergeThread
+from .merge import MergeThread, merge_iterables
 
 write_mutex = Lock()
 _sentinel = object()
@@ -30,11 +30,10 @@ class SoonerDB:
         self._merge_daemon.start()
 
     def __iter__(self):
-        memtable = SSTable.merge_all(
+        return merge_iterables(
             self._memtable.items(),
             *reversed(self._sstables),
         )
-        return iter(memtable.items())
 
     def __getitem__(self, key):
         return self.get(key)
@@ -117,8 +116,10 @@ class SoonerDB:
 
         # all merge can be done without locking
         old_tables = self._sstables[:]
-        memtable = SSTable.merge_all(*reversed(self._sstables))
-        merged_sstable = SSTable(self.path, memtable)
+        merged_sstable = SSTable(
+            self.path,
+            merge_iterables(*reversed(old_tables)),
+        )
 
         with write_mutex:
             self._sstables.add(merged_sstable)

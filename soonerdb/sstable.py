@@ -42,11 +42,12 @@ class SSTable:
 
     def _write_sstable_from_memtable(self, memtable: MemTable):
         search_index = self.search_index
+        items = memtable.items() if hasattr(memtable, 'items') else memtable
 
         with open(self.path, 'ab+') as ss_file:
             write_fn = ss_file.write
             position_fn = ss_file.tell
-            for key, value in memtable.items():
+            for key, value in items:
                 position = position_fn()
                 write_pair(write_fn, key, value)
                 search_index[key] = position
