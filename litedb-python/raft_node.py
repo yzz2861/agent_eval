@@ -80,6 +80,7 @@ class RaftGroup:
         # Volatile state
         self.commit_index = 0
         self.last_applied = 0
+        self.apply_results: dict[int, object] = {}
         self._last_applied_term = 0  # term of the most-recently-applied entry (for readiness)
         self.role = Role.FOLLOWER
         self.leader_id: Optional[str] = None
@@ -498,7 +499,7 @@ class RaftGroup:
             self.last_applied += 1
             entry = self.log[self.last_applied - 1]
             self._last_applied_term = entry["term"]
-            self._apply(entry["index"], entry["command"])
+            self.apply_results[entry["index"]] = self._apply(entry["index"], entry["command"])
             self._emit("apply", f"{self.group_id}: entry idx {entry['index']} reached a majority → "
                                 f"COMMITTED; applied to the storage engine "
                                 f"({self._summarize(entry['command'])})")

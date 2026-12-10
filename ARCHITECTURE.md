@@ -188,6 +188,13 @@ cross-node snapshot isolation.)
   txn can still commit on the new leader. A newly-elected leader commits a **no-op** and is **not
   "ready"** to serve conflict-checked writes until it applies that no-op — guaranteeing it has
   applied every inherited intent first (Raft's commit-point rule).
+- **Redelivered messages / queue replay** — resolving a PREPARE writes the intent; resolving
+  COMMIT or ABORT atomically replaces it with a durable terminal record containing the decision,
+  commit timestamp, key count, and a fingerprint of the original PREPARE content. A late PREPARE,
+  COMMIT, or CANCEL for the same transaction answers from that terminal record in memory and never
+  recreates a released lock; identical content returns the original verifiable outcome, while the
+  same identity with different content returns `request_identity_conflict`. Terminal records are
+  rebuilt from storage on restart.
 
 ### Dynamic membership + rebalancing — [`pd.py`](litedb-python/pd.py)
 The cluster can grow and shrink online, with data moving. Two pieces:

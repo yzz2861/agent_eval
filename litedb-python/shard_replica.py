@@ -18,7 +18,7 @@ from typing import Callable, Optional
 
 from hlc import HLC
 from raft_node import RaftGroup, SendFn
-from shard_store import ShardStore
+from shard_store import ShardStore, normalize_writes, prepare_fingerprint
 
 
 class ShardReplica:
@@ -103,7 +103,16 @@ class ShardReplica:
         """Phase 1: conflict-check, then replicate a PREPARE intent through Raft. Once the intent is
         committed to a majority it is durable AND survives a leadership change (any new leader has
         it in its log), so the vote can't be lost — the participant-recovery property."""
+        normalized_writes = normalize_writes(writes)
+        fingerprint = prepare_fingerprint(txn_id, commit_ts, normalized_writes)
+        cached = self.store.prepare_replay_response(txn_id, fingerprint)
+        if cached is not None:
+            return cached
+
         with self._lock:
+            cached = self.store.prepare_replay_response(txn_id, fingerprint)
+            if cached is not None:
+                return cached
             if not self.raft.is_leader():
                 return {"ok": False, "error": "not_leader", "leader": self.raft.leader_id}
             if not self.raft.is_ready():
@@ -112,27 +121,54 @@ class ShardReplica:
             if conflict is not None:
                 return {"ok": False, **conflict}
             index = self.raft.propose({"op": "prepare", "txn_id": txn_id, "commit_ts": commit_ts,
-                                       "writes": [[k, v] for k, v in writes.items()]})
+                                       "writes": normalized_writes,
+                                       "read_ts": read_ts,
+                                       "coordinator": coordinator,
+                                       "fingerprint": fingerprint})
             if index is None:
                 return {"ok": False, "error": "not_leader"}
             ok = self.raft.wait_commit(index, timeout=3.0)  # hold lock until the intent is applied
-            return {"ok": True} if ok else {"ok": False, "error": "timeout"}
+            if not ok:
+                return {"ok": False, "error": "timeout"}
+            applied = self.raft.apply_results.get(index)
+            return applied if isinstance(applied, dict) else {"ok": True}
 
     def commit_prepared(self, txn_id: str, timeout: float = 3.0) -> dict:
         """Phase 2 (commit): replicate a COMMIT entry; apply turns the intent's writes into committed
-        versions. Idempotent — committing an already-resolved txn is a no-op on apply."""
-        index = self.raft.propose({"op": "commit", "txn_id": txn_id})
-        if index is None:
-            return {"ok": False, "error": "not_leader"}
-        ok = self.raft.wait_commit(index, timeout=timeout)
-        return {"ok": True} if ok else {"ok": False, "error": "timeout"}
+        versions. A redelivered COMMIT for a durable terminal state returns that result without a new
+        consensus entry; the state-machine apply path is also idempotent for replicated replays."""
+        cached = self.store.decision_replay_response(txn_id, "commit")
+        if cached is not None:
+            return cached
+        with self._lock:
+            cached = self.store.decision_replay_response(txn_id, "commit")
+            if cached is not None:
+                return cached
+            index = self.raft.propose({"op": "commit", "txn_id": txn_id})
+            if index is None:
+                return {"ok": False, "error": "not_leader"}
+            ok = self.raft.wait_commit(index, timeout=timeout)
+            if not ok:
+                return {"ok": False, "error": "timeout"}
+            applied = self.raft.apply_results.get(index)
+            return applied if isinstance(applied, dict) else {"ok": True}
 
     def abort_prepared(self, txn_id: str, timeout: float = 3.0) -> dict:
-        index = self.raft.propose({"op": "abort", "txn_id": txn_id})
-        if index is None:
-            return {"ok": False, "error": "not_leader"}
-        ok = self.raft.wait_commit(index, timeout=timeout)
-        return {"ok": True} if ok else {"ok": False, "error": "timeout"}
+        cached = self.store.decision_replay_response(txn_id, "abort")
+        if cached is not None:
+            return cached
+        with self._lock:
+            cached = self.store.decision_replay_response(txn_id, "abort")
+            if cached is not None:
+                return cached
+            index = self.raft.propose({"op": "abort", "txn_id": txn_id})
+            if index is None:
+                return {"ok": False, "error": "not_leader"}
+            ok = self.raft.wait_commit(index, timeout=timeout)
+            if not ok:
+                return {"ok": False, "error": "timeout"}
+            applied = self.raft.apply_results.get(index)
+            return applied if isinstance(applied, dict) else {"ok": True}
 
     # ---- reads ------------------------------------------------------------
 

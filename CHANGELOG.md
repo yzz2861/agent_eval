@@ -9,6 +9,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Python 2PC participant (`litedb-python/shard_store.py`) now persists a terminal commit/abort
+  ledger with the winning PREPARE content fingerprint. Redelivered late PREPARE, COMMIT, and
+  CANCEL messages for a finished transaction return the durable terminal result without recreating
+  released intent locks; reusing one transaction/request identity with different content returns an
+  explicit `request_identity_conflict`. Added `litedb-python/test_idempotent_replay.py` covering
+  140-key replay timing, restart recovery, content mismatch, and abort precedence.
+
 ---
 
 ## [1.0.0] — 2026-05-02

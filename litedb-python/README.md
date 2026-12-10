@@ -225,6 +225,9 @@ End to end, it demonstrates:
 - **2PC failure recovery** — the coordinator persists a txn record and a sweep finishes in-doubt
   transactions if it crashes; PREPARE intents are replicated through Raft, so a prepared intent
   survives a participant leader crash (a new leader inherits it — isolation preserved)
+- **Replay-safe 2PC** — durable terminal commit/abort records and PREPARE content fingerprints let
+  redelivered PREPARE/COMMIT/CANCEL return the confirmed outcome without recreating released locks;
+  the same transaction identity carrying different content gets an explicit conflict response
 - **Failover** — kill an instance from the UI and watch its shards re-elect leaders on the
   survivors, data intact (persisted Raft logs replay on restart)
 - **Dynamic membership + rebalancing** — add a node (shards + their data rebalance onto it via Raft
