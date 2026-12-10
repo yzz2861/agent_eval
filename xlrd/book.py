@@ -5,6 +5,7 @@
 from __future__ import print_function
 
 import struct
+import threading
 
 from . import compdoc, formatting, sheet
 from .biffh import *
@@ -276,6 +277,21 @@ class Book(BaseObject):
       You should not instantiate this class yourself. You use the :class:`Book`
       object that was returned when you called :func:`~xlrd.open_workbook`.
     """
+
+    @property
+    def _position(self):
+        stack = getattr(self._parse_state, 'position_stack', None)
+        if stack:
+            return stack[-1]
+        return self._position_value
+
+    @_position.setter
+    def _position(self, value):
+        stack = getattr(self._parse_state, 'position_stack', None)
+        if stack:
+            stack[-1] = value
+        else:
+            self._position_value = value
 
     #: The number of worksheets present in the workbook file.
     #: This information is available even when no sheets have yet been loaded.
@@ -563,6 +579,10 @@ class Book(BaseObject):
     name_map = {}
 
     def __init__(self):
+        self._parse_state = threading.local()
+        self._position_value = 0
+        self._sheet_load_locks = {}
+        self._sheet_load_locks_guard = threading.Lock()
         self._sheet_list = []
         self._sheet_names = []
         self._sheet_visibility = [] # from BOUNDSHEET record
@@ -693,26 +713,56 @@ class Book(BaseObject):
         self._position = pos + length
         return (code, length, data)
 
+    def _get_sheet_load_lock(self, sh_number):
+        with self._sheet_load_locks_guard:
+            lock = self._sheet_load_locks.get(sh_number)
+            if lock is None:
+                lock = threading.Lock()
+                self._sheet_load_locks[sh_number] = lock
+            return lock
+
     def get_sheet(self, sh_number, update_pos=True):
         if self._resources_released:
             raise XLRDError("Can't load sheets after releasing resources.")
-        if update_pos:
-            self._position = self._sh_abs_posn[sh_number]
-        self.getbof(XL_WORKSHEET)
-        # assert biff_version == self.biff_version ### FAILS
-        # Have an example where book is v7 but sheet reports v8!!!
-        # It appears to work OK if the sheet version is ignored.
-        # Confirmed by Daniel Rentz: happens when Excel does "save as"
-        # creating an old version file; ignore version details on sheet BOF.
-        sh = sheet.Sheet(
-            self,
-            self._position,
-            self._sheet_names[sh_number],
-            sh_number,
-        )
-        sh.read(self)
-        self._sheet_list[sh_number] = sh
-        return sh
+        # Serialise only loads of the same sheet. Different sheets can be
+        # decoded in parallel because each thread has its own parse cursor.
+        with self._get_sheet_load_lock(sh_number):
+            if self._resources_released:
+                raise XLRDError("Can't load sheets after releasing resources.")
+            # Another thread may have completed this sheet while we waited.
+            # Sharing the immutable Sheet avoids reading the same records
+            # twice, and never shares a failed/partial load.
+            sh = self._sheet_list[sh_number]
+            if sh is not None:
+                return sh
+            stack = getattr(self._parse_state, 'position_stack', None)
+            if stack is None:
+                stack = []
+                self._parse_state.position_stack = stack
+            stack.append(
+                self._sh_abs_posn[sh_number] if update_pos else self._position
+            )
+            try:
+                self.getbof(XL_WORKSHEET)
+                # assert biff_version == self.biff_version ### FAILS
+                # Have an example where book is v7 but sheet reports v8!!!
+                # It appears to work OK if the sheet version is ignored.
+                # Confirmed by Daniel Rentz: happens when Excel does "save as"
+                # creating an old version file; ignore version details on sheet BOF.
+                sh = sheet.Sheet(
+                    self,
+                    self._position,
+                    self._sheet_names[sh_number],
+                    sh_number,
+                )
+                sh.read(self)
+                # Publish only after the whole sheet has been decoded.  A
+                # short/corrupt record must not leave a usable-looking Sheet
+                # behind for later requests.
+                self._sheet_list[sh_number] = sh
+                return sh
+            finally:
+                stack.pop()
 
     def get_sheets(self):
         # DEBUG = 0
