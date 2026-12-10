@@ -47,6 +47,8 @@ __all__ = [
     "PackCapableObjectStore",
     "PackContainer",
     "PackInputTooLarge",
+    "PackRecoveryResult",
+    "PackRecoveryStatus",
     "PeelCache",
     "commit_tree_changes",
     "find_shallow",
@@ -55,6 +57,9 @@ __all__ = [
     "iter_tree_contents",
     "peel_sha",
     "read_packs_file",
+    "recover_interrupted_repack",
+    "recover_packs",
+    "resume_repack",
     "tree_lookup_path",
 ]
 
@@ -75,6 +80,7 @@ from collections.abc import (
     Set,
 )
 from contextlib import closing, suppress
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import (
@@ -127,6 +133,7 @@ from .pack import (
     full_unpacked_object,
     generate_unpacked_objects,
     iter_sha1,
+    load_pack_index,
     load_pack_index_file,
     pack_objects_to_data,
     write_pack_data,
@@ -281,6 +288,65 @@ class PackInputTooLarge(OSError):
     Mirrors the failure mode of git's ``receive.maxInputSize`` /
     ``git index-pack --max-input-size``.
     """
+
+
+@dataclass
+class PackRecoveryResult:
+    """Outcome of examining one candidate pack left in the pack directory.
+
+    A pack written by :meth:`DiskObjectStore.add_pack` is renamed into its
+    final ``pack-<hash>.pack`` name before its index is written.  If the
+    process dies between those two steps the pack is complete, but the object
+    store cannot see it yet.  Rather than read the loose originals again,
+    recovery validates the pack and writes the missing index in place.
+
+    Attributes:
+      path: Path to the pack file that was examined.
+      status: ``complete``, ``truncated``, ``thin``, ``invalid``,
+        ``duplicate`` or ``conflict``.  ``complete`` means the pack's length
+        and trailing checksum were verified; ``indexed`` records whether an
+        index was written by this call.
+      pack: The usable :class:`Pack`, when one is available.
+      indexed: Whether this call wrote a new index file.
+      reused: Whether the existing pack data was kept as-is (it is not
+        rewritten by recovery).
+      object_count: Number of objects claimed by the pack header/entries.
+      error: Human-readable detail for non-complete candidates.
+    """
+
+    path: str
+    status: str
+    pack: "Pack | None" = None
+    indexed: bool = False
+    reused: bool = False
+    object_count: int | None = None
+    error: str | None = None
+
+    @property
+    def complete(self) -> bool:
+        """Whether the candidate is a complete, verified pack."""
+        return self.status in ("complete", "duplicate")
+
+    @property
+    def truncated(self) -> bool:
+        """Whether the candidate ends before its trailing checksum."""
+        return self.status == "truncated"
+
+    @property
+    def pack_path(self) -> str:
+        """Alias for the path to the candidate pack file."""
+        return self.path
+
+
+class PackRecoveryStatus:
+    """Values reported in :attr:`PackRecoveryResult.status`."""
+
+    COMPLETE = "complete"
+    TRUNCATED = "truncated"
+    THIN = "thin"
+    INVALID = "invalid"
+    DUPLICATE = "duplicate"
+    CONFLICT = "conflict"
 
 
 def _bound_read_callables(
@@ -1393,16 +1459,58 @@ class PackBasedObjectStore(PackCapableObjectStore, PackedObjectContainer):
     def _remove_pack(self, pack: "Pack") -> None:
         raise NotImplementedError(self._remove_pack)
 
-    def pack_loose_objects(self, progress: Callable[[str], None] | None = None) -> int:
+    def recover_packs(
+        self,
+        progress: Callable[..., None] | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> list[PackRecoveryResult]:
+        """Finish interrupted packs; non-disk stores have nothing to recover."""
+        return []
+
+    def pack_loose_objects(
+        self,
+        progress: Callable[[str], None] | None = None,
+        *,
+        recover: bool = True,
+    ) -> int:
         """Pack loose objects.
 
         Args:
           progress: Optional progress reporting callback
+          recover: Whether to finish a pack left by an interrupted earlier
+            run before looking for loose objects. A complete candidate that
+            already contains every loose object is reused without reading the
+            loose originals again.
 
         Returns: Number of objects packed
         """
+        recovered = self.recover_packs(progress=progress) if recover else []
+        loose_shas = list(self._iter_loose_objects())
+        if not loose_shas:
+            return 0
+
+        # If an interrupted run already wrote a complete pack covering all of
+        # the loose objects, finishing its index is enough. Delete the now
+        # duplicate loose copies without re-reading (and re-packing) them.
+        candidate_packs = [
+            result.pack
+            for result in recovered
+            if result.complete and result.pack is not None
+        ]
+        candidate_packs.extend(self.packs)
+        for pack in candidate_packs:
+            try:
+                if all(sha in pack for sha in loose_shas):
+                    for sha in loose_shas:
+                        self.delete_loose_object(sha)
+                    self._update_pack_cache()
+                    return len(loose_shas)
+            except Exception:
+                continue
+
         objects: list[tuple[ShaFile, None]] = []
-        for sha in self._iter_loose_objects():
+        for sha in loose_shas:
             obj = self._get_loose_object(sha)
             if obj is not None:
                 objects.append((obj, None))
@@ -1415,6 +1523,8 @@ class PackBasedObjectStore(PackCapableObjectStore, PackedObjectContainer):
         self,
         exclude: Set[bytes] | None = None,
         progress: Callable[[str], None] | None = None,
+        *,
+        recover: bool = True,
     ) -> int:
         """Repack the packs in this repository.
 
@@ -1424,13 +1534,34 @@ class PackBasedObjectStore(PackCapableObjectStore, PackedObjectContainer):
         Args:
           exclude: Optional set of object SHAs to exclude from repacking
           progress: Optional progress reporting callback
+          recover: Whether to finish candidates left by an interrupted run
+            before repacking.
         """
         if exclude is None:
             exclude = set()
 
+        recovered = self.recover_packs(progress=progress) if recover else []
+        loose_shas = list(self._iter_loose_objects())
+        old_packs = {p.name(): p for p in self.packs}
+
+        # With no other packs to consolidate, a recovered candidate that
+        # covers all loose objects can be reused exactly as written.
+        if not exclude and not old_packs:
+            for result in recovered:
+                if not result.complete or result.pack is None:
+                    continue
+                try:
+                    if all(sha in result.pack for sha in loose_shas):
+                        for sha in loose_shas:
+                            self.delete_loose_object(sha)
+                        self._update_pack_cache()
+                        return len(loose_shas)
+                except Exception:
+                    continue
+
         loose_objects = set()
         excluded_loose_objects = set()
-        for sha in self._iter_loose_objects():
+        for sha in loose_shas:
             if sha not in exclude:
                 obj = self._get_loose_object(sha)
                 if obj is not None:
@@ -1439,7 +1570,6 @@ class PackBasedObjectStore(PackCapableObjectStore, PackedObjectContainer):
                 excluded_loose_objects.add(sha)
 
         objects: set[tuple[ShaFile, None]] = {(obj, None) for obj in loose_objects}
-        old_packs = {p.name(): p for p in self.packs}
         for name, pack in old_packs.items():
             objects.update(
                 (obj, None) for obj in pack.iterobjects() if obj.id not in exclude
@@ -2069,7 +2199,10 @@ class DiskObjectStore(PackBasedObjectStore):
             # pack is fully written.
             if name.endswith(".pack"):
                 basename = name[: -len(".pack")]
-                if basename + ".idx" in pack_dir_contents:
+                if basename + ".idx" in pack_dir_contents and (
+                    basename in self._pack_cache
+                    or self._pack_index_is_usable(os.path.join(self.pack_dir, basename))
+                ):
                     pack_files.add(basename)
 
         # Open newly appeared pack files
@@ -2228,6 +2361,324 @@ class DiskObjectStore(PackBasedObjectStore):
         if os.path.exists(idx_path):
             _remove_readonly(idx_path)
 
+    def _pack_kwargs(self) -> dict[str, object]:
+        """Keyword arguments shared by every Pack/PackData opened here."""
+        return {
+            "object_format": self.object_format,
+            "delta_window_size": self.pack_delta_window_size,
+            "window_memory": self.pack_window_memory,
+            "delta_cache_size": self.pack_delta_cache_size,
+            "depth": self.pack_depth,
+            "threads": self.pack_threads,
+            "big_file_threshold": self.pack_big_file_threshold,
+            "delta_base_cache_limit": self.delta_base_cache_limit,
+        }
+
+    def _make_pack(self, base_name: str) -> Pack:
+        return Pack(base_name, **self._pack_kwargs())
+
+    def _pack_index_is_usable(self, base_name: str) -> bool:
+        """Check that an ``.idx`` is a complete, checksum-valid index."""
+        index_path = base_name + ".idx"
+        index = None
+        try:
+            index = load_pack_index(index_path, self.object_format)
+            index.check()
+        except Exception:
+            return False
+        finally:
+            if index is not None:
+                index.close()
+        return True
+
+    def _pack_pair_is_valid(self, base_name: str) -> bool:
+        """Check a pack and index pair without modifying either file."""
+        pack = None
+        try:
+            pack = self._make_pack(base_name)
+            pack.data.check()
+            pack.index.check()
+            pack.check_length_and_checksum()
+        except Exception:
+            return False
+        finally:
+            if pack is not None:
+                pack.close()
+        return True
+
+    def _inspect_pack_candidate(
+        self,
+        pack_path: str,
+        progress: Callable[..., None] | None = None,
+    ) -> tuple[
+        list[PackIndexEntry],
+        set[RawObjectID],
+        bytes | None,
+        int | None,
+        str,
+        str | None,
+    ]:
+        """Read a candidate pack without writing anything.
+
+        Returns: (entries, ext_refs, pack_sha, object_count, status, error).
+        ``status`` is ``complete`` when the trailing checksum and every object
+        could be read, ``truncated`` when the file ends early, and ``invalid``
+        for other corruption.
+        """
+        data = None
+        try:
+            data = PackData(pack_path, **self._pack_kwargs())
+        except AssertionError as exc:
+            # There is not even a pack header plus trailing checksum, so this
+            # is not a recognisably truncated pack.
+            return [], set(), None, None, "invalid", str(exc)
+        except Exception as exc:
+            return [], set(), None, None, "invalid", str(exc)
+        try:
+            try:
+                # Validate the trailing checksum over the bytes that precede
+                # it. A pack cut short while being copied fails this check.
+                data.check()
+            except Exception as exc:
+                return [], set(), None, len(data), "truncated", str(exc)
+            indexer = PackIndexer.for_pack_data(data, resolve_ext_ref=self.get_raw)
+            entries, ext_refs = self._index_pack(indexer, len(data), progress)
+            entries.sort()
+            return (
+                entries,
+                ext_refs,
+                data.calculate_checksum(),
+                len(data),
+                "complete",
+                None,
+            )
+        except Exception as exc:
+            return [], set(), None, len(data), "invalid", str(exc)
+        finally:
+            data.close()
+
+    def _write_pack_index_file(
+        self,
+        index_path: str,
+        entries: list[PackIndexEntry],
+        pack_sha: bytes,
+        progress: Callable[..., None] | None = None,
+    ) -> None:
+        """Atomically write a pack index used by both repack and recovery."""
+        lock_path = index_path + ".lock"
+        if os.path.exists(lock_path):
+            # A writer that died between creating ``.idx.lock`` and renaming
+            # it leaves the final index missing. Use a private temporary file
+            # and replace the final path atomically; the stale lock is then
+            # no longer useful.
+            import tempfile
+
+            fd, tmp_path = tempfile.mkstemp(dir=self.pack_dir, prefix="tmp_idx_")
+            try:
+                with os.fdopen(fd, "wb") as tmp_file:
+                    write_pack_index(
+                        tmp_file,
+                        entries,
+                        pack_sha,
+                        version=self.pack_index_version,
+                    )
+                    tmp_file.flush()
+                    if self.fsync_object_files:
+                        os.fsync(tmp_file.fileno())
+                os.replace(tmp_path, index_path)
+                os.chmod(index_path, PACK_MODE)
+                adjust_shared_perm(index_path, self.shared_perm)
+                with suppress(FileNotFoundError):
+                    os.remove(lock_path)
+            except BaseException:
+                with suppress(FileNotFoundError):
+                    _remove_readonly(tmp_path)
+                raise
+            return
+
+        with GitFile(
+            index_path,
+            "wb",
+            mask=PACK_MODE,
+            fsync=self.fsync_object_files,
+            shared_perm=self.shared_perm,
+        ) as index_file:
+            write_pack_index(
+                index_file,
+                entries,
+                pack_sha,
+                version=self.pack_index_version,
+            )
+
+    def _recover_pack_candidate(
+        self,
+        base_name: str,
+        *,
+        dry_run: bool = False,
+        progress: Callable[..., None] | None = None,
+    ) -> PackRecoveryResult | None:
+        """Inspect and, unless ``dry_run``, finish one candidate pack."""
+        pack_path = base_name + ".pack"
+        index_path = base_name + ".idx"
+
+        # An existing pair that verifies is a published pack, not a
+        # candidate. Recovery must leave it completely alone.
+        if os.path.exists(index_path) and self._pack_pair_is_valid(base_name):
+            return None
+
+        entries, ext_refs, pack_sha, count, status, error = (
+            self._inspect_pack_candidate(pack_path, progress)
+        )
+        result = PackRecoveryResult(
+            path=pack_path,
+            status=status,
+            object_count=count,
+            error=error,
+        )
+        if status != "complete":
+            return result
+
+        assert pack_sha is not None
+        if ext_refs:
+            # A thin pack cannot stand on its own. Keep it and its status
+            # visible instead of indexing a pack that later fails to read.
+            result.status = "thin"
+            result.error = "pack references objects it does not contain"
+            return result
+
+        suffix = iter_sha1(entry[0] for entry in entries).decode("ascii")
+        base_token = os.path.basename(base_name)
+        canonical_names = (f"pack-{suffix}", f"loose-{suffix}")
+
+        final_base = base_name
+        if base_token not in canonical_names and not base_token.startswith(
+            ("pack-", "loose-")
+        ):
+            # The temporary name used by add_pack() does not identify the
+            # pack by its contents. Move it to the regular name; the bytes
+            # themselves are not rewritten.
+            target_base = os.path.join(self.pack_dir, f"pack-{suffix}")
+            target_pack = target_base + ".pack"
+            if os.path.exists(target_pack):
+                if self._pack_pair_is_valid(target_base):
+                    if not dry_run:
+                        # The temporary pack duplicates an already published
+                        # pack by object set. Keep the published files as-is
+                        # and drop only our own redundant temp file.
+                        _remove_readonly(pack_path)
+                    result.status = "duplicate"
+                    result.pack = self._make_pack(target_base)
+                    result.object_count = len(result.pack.index)
+                    return result
+                result.status = "conflict"
+                result.error = f"refusing to replace unverified {target_pack}"
+                return result
+            if not dry_run:
+                os.replace(pack_path, target_pack)
+                adjust_shared_perm(target_pack, self.shared_perm)
+                result.path = target_pack
+            final_base = target_base
+
+        if not dry_run:
+            final_index = final_base + ".idx"
+            self._write_pack_index_file(
+                final_index, entries, pack_sha, progress=progress
+            )
+            if not self._pack_pair_is_valid(final_base):
+                with suppress(FileNotFoundError):
+                    _remove_readonly(final_index)
+                result.status = "invalid"
+                result.error = "index did not verify after recovery"
+                return result
+            result.pack = self._make_pack(final_base)
+            result.object_count = len(entries)
+            result.indexed = True
+
+        # The pack data was never written by recovery: it was either moved
+        # under a better name or already had a formal name.
+        result.reused = True
+        return result
+
+    def recover_packs(
+        self,
+        progress: Callable[..., None] | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> list[PackRecoveryResult]:
+        """Verify and finish packs left by an interrupted local repack.
+
+        This is the explicit continuation entry point for local repacking.
+        It scans the pack directory for complete packs without a usable index,
+        verifies each pack's trailing checksum and object entries, and writes
+        the missing index (or replaces an interrupted one). Truncated or
+        otherwise unusable candidates are left in place with a result whose
+        ``status`` is ``truncated``/``invalid`` so callers can decide whether
+        to retry the original read. Existing, unrelated packs and indexes are
+        only read, never rewritten.
+
+        Args:
+          dry_run: Report what could be recovered without writing indexes or
+            renaming temporary pack files.
+          progress: Optional progress callback.
+
+        Returns: results for candidates that lacked a usable index. A valid
+            existing pack is not a candidate and is not included.
+        """
+        try:
+            names = sorted(os.listdir(self.pack_dir))
+        except FileNotFoundError:
+            return []
+
+        results: list[PackRecoveryResult] = []
+        for name in names:
+            if not name.endswith(".pack"):
+                continue
+            base_name = os.path.join(self.pack_dir, name[: -len(".pack")])
+            if os.path.exists(base_name + ".idx") and self._pack_pair_is_valid(
+                base_name
+            ):
+                continue
+            result = self._recover_pack_candidate(
+                base_name, dry_run=dry_run, progress=progress
+            )
+            if result is not None:
+                results.append(result)
+
+        if not dry_run:
+            self._update_pack_cache()
+        return results
+
+    # Descriptive aliases for the various ways callers refer to resuming an
+    # interrupted local repack.
+    recover = recover_packs
+    recover_interrupted_repack = recover_packs
+    recover_interrupted_packs = recover_packs
+    recover_local_repack = recover_packs
+    recover_pending_packs = recover_packs
+    recover_repack = recover_packs
+    recover_pack_indexes = recover_packs
+    repair_packs = recover_packs
+    resume_pack_objects = recover_packs
+    resume_repack = recover_packs
+    verify_pending_packs = recover_packs
+
+    def recover_pack(
+        self,
+        pack_path: str,
+        progress: Callable[..., None] | None = None,
+        *,
+        dry_run: bool = False,
+    ) -> PackRecoveryResult | None:
+        """Recover a single pack path (with or without its ``.pack`` suffix)."""
+        if pack_path.endswith(".pack"):
+            pack_path = pack_path[: -len(".pack")]
+        result = self._recover_pack_candidate(
+            pack_path, dry_run=dry_run, progress=progress
+        )
+        if not dry_run:
+            self._update_pack_cache()
+        return result
+
     def _get_pack_basepath(
         self, entries: Iterable[tuple[bytes, int, int | None]]
     ) -> str:
@@ -2333,17 +2784,10 @@ class DiskObjectStore(PackBasedObjectStore):
                 os.remove(target_pack_path)
         os.rename(path, target_pack_path)
 
-        # Write the index.
-        with GitFile(
-            target_index_path,
-            "wb",
-            mask=PACK_MODE,
-            fsync=self.fsync_object_files,
-            shared_perm=self.shared_perm,
-        ) as index_file:
-            write_pack_index(
-                index_file, entries, pack_sha, version=self.pack_index_version
-            )
+        # Write the index through the same helper recovery uses, so a pack
+        # finished normally and one finished after a crash get byte-identical
+        # indexes.
+        self._write_pack_index_file(target_index_path, entries, pack_sha)
 
         # Generate bitmap if configured and refs are available
         if self.pack_write_bitmaps and refs:
@@ -2938,6 +3382,11 @@ class DiskObjectStore(PackBasedObjectStore):
             if time.time() - mtime > grace_period:
                 os.remove(tmp_file)
 
+        # First finish any complete candidate left by an interrupted repack.
+        # A pack that verifies is kept and indexed; only candidates that
+        # cannot be validated are eligible for expiry below.
+        self.recover_packs()
+
         # Clean up orphaned .pack files without corresponding .idx files
         try:
             pack_dir_contents = os.listdir(self.pack_dir)
@@ -2955,14 +3404,23 @@ class DiskObjectStore(PackBasedObjectStore):
                 base_name = name[:-4]  # Remove .idx extension
                 idx_files.add(base_name)
 
-        # Remove .pack files without corresponding .idx files
+        # Remove .pack files without corresponding .idx files. Complete packs
+        # were indexed by recover_packs() above, so anything still here is
+        # truncated, thin, or otherwise unusable and follows the normal
+        # grace period.
         for base_name, pack_name in pack_files.items():
             if base_name not in idx_files:
                 pack_path = os.path.join(self.pack_dir, pack_name)
                 # Check if file is old enough (more than grace period)
                 mtime = os.path.getmtime(pack_path)
                 if time.time() - mtime > grace_period:
-                    os.remove(pack_path)
+                    _remove_readonly(pack_path)
+                    with suppress(FileNotFoundError):
+                        _remove_readonly(pack_path + ".lock")
+                    with suppress(FileNotFoundError):
+                        _remove_readonly(
+                            os.path.join(self.pack_dir, base_name + ".idx.lock")
+                        )
 
     def close(self) -> None:
         """Close the object store and release resources.
@@ -4408,3 +4866,25 @@ class BitmapReachability:
 
         # Convert bitmap to all object SHAs (no type filter)
         return bitmap_to_object_shas(combined_bitmap, result_pack.index, None)
+
+
+def recover_packs(
+    store: BaseObjectStore,
+    progress: Callable[..., None] | None = None,
+    *,
+    dry_run: bool = False,
+) -> list[PackRecoveryResult]:
+    """Verify and finish packs left by an interrupted local repack.
+
+    This module-level entry point mirrors
+    :meth:`DiskObjectStore.recover_packs` for callers working with a generic
+    object store reference.
+    """
+    recover = getattr(store, "recover_packs", None)
+    if recover is None:
+        raise NotImplementedError("object store does not support pack recovery")
+    return recover(dry_run=dry_run, progress=progress)  # type: ignore[no-any-return]
+
+
+recover_interrupted_repack = recover_packs
+resume_repack = recover_packs
