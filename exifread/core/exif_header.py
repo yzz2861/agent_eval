@@ -55,6 +55,7 @@ class ExifHeader:
         debug=False,
         detailed=True,
         truncate_tags=True,
+        exif_end: Optional[int] = None,
     ) -> None:
         self.file_handle = file_handle
         self.endian = endian
@@ -64,7 +65,17 @@ class ExifHeader:
         self.debug = debug
         self.detailed = detailed
         self.truncate_tags = truncate_tags
+        self.exif_end = exif_end
         self.tags: Dict[str, Any] = {}
+
+    def _read(self, offset: int, length: int) -> bytes:
+        """Read bytes without crossing the containing TIFF structure."""
+        position = self.offset + offset
+        read_length = length
+        if self.exif_end is not None:
+            read_length = max(0, min(length, self.exif_end - position))
+        self.file_handle.seek(position)
+        return self.file_handle.read(read_length)
 
     def s2n(self, offset: int, length: int, signed=False) -> int:
         """
@@ -92,8 +103,7 @@ class ExifHeader:
             }[(length, signed)]
         except KeyError as err:
             raise ValueError("unexpected unpacking length: %d" % length) from err
-        self.file_handle.seek(self.offset + offset)
-        buf = self.file_handle.read(length)
+        buf = self._read(offset, length)
 
         if buf:
             # Make sure the buffer is the proper length.
@@ -173,8 +183,11 @@ class ExifHeader:
                         unpack_format += "f"
                     else:
                         unpack_format += "d"
-                    self.file_handle.seek(self.offset + offset)
-                    byte_str = self.file_handle.read(type_length)
+                    byte_str = self._read(offset, type_length)
+                    if len(byte_str) != type_length:
+                        logger.warning("Possibly corrupted field %s", tag_name)
+                        offset = offset + type_length
+                        continue
                     try:
                         values.append(struct.unpack(unpack_format, byte_str))
                     except struct.error:
@@ -202,30 +215,51 @@ class ExifHeader:
         # XXX investigate
         # sometimes gets too big to fit in int value
         if count != 0:  # and count < (2**31):  # 2E31 is hardware dependent. --gd
-            file_position = self.offset + offset
             try:
-                self.file_handle.seek(file_position)
-                values = self.file_handle.read(count)
-
-                # Drop any garbage after a null.
-                values = values.split(b"\x00", 1)[0]
-                if isinstance(values, bytes):
-                    try:
-                        values = values.decode("utf-8")
-                    except UnicodeDecodeError:
+                values = self._read(offset, count)
+                if len(values) != count:
+                    if b"\x00" in values:
                         logger.warning(
-                            "Possibly corrupted field %s in %s IFD", tag_name, ifd_name
+                            "Truncated ASCII field %s in %s IFD: expected %d "
+                            "bytes, got %d",
+                            tag_name,
+                            ifd_name,
+                            count,
+                            len(values),
                         )
+                    else:
+                        logger.warning(
+                            "Truncated unterminated ASCII field %s in %s IFD: "
+                            "expected %d bytes, got %d",
+                            tag_name,
+                            ifd_name,
+                            count,
+                            len(values),
+                        )
+
+                if isinstance(values, bytes):
+                    if len(values) == count:
+                        values = values.split(b"\x00", 1)[0]
+                        try:
+                            values = values.decode("utf-8")
+                        except UnicodeDecodeError:
+                            logger.warning(
+                                "Possibly corrupted field %s in %s IFD",
+                                tag_name,
+                                ifd_name,
+                            )
             except OverflowError:
-                logger.warning(
-                    "OverflowError at position: %s, length: %s", file_position, count
-                )
+                logger.warning("OverflowError at offset: %s, length: %s", offset, count)
                 values = ""
             except MemoryError:
-                logger.warning(
-                    "MemoryError at position: %s, length: %s", file_position, count
-                )
+                logger.warning("MemoryError at offset: %s, length: %s", offset, count)
                 values = ""
+        return values
+
+    @staticmethod
+    def _printable_ascii(values: Union[str, bytes]) -> str:
+        if isinstance(values, bytes):
+            return values.split(b"\x00", 1)[0].decode("utf-8", "ignore")
         return values
 
     def _get_printable_for_field(
@@ -237,7 +271,9 @@ class ExifHeader:
         stop_tag: str,
     ) -> Tuple[str, bool]:
         # TODO: use only one type
-        if count == 1 and field_type != FieldType.ASCII:
+        if field_type == FieldType.ASCII and isinstance(values, bytes):
+            printable = self._printable_ascii(values)
+        elif count == 1 and field_type != FieldType.ASCII:
             printable = str(values[0])
         elif count > 50 and len(values) > 20 and not isinstance(values, str):
             if self.truncate_tags:
@@ -246,6 +282,8 @@ class ExifHeader:
                 printable = str(values[0:-1])
         else:
             printable = str(values)
+            if field_type == FieldType.ASCII and isinstance(values, bytes):
+                printable = self._printable_ascii(values)
 
         prefer_printable = False
 
@@ -257,7 +295,7 @@ class ExifHeader:
 
                 # call mapping function
                 if callable(tag_entry[1]):
-                    printable = tag_entry[1](values)
+                    printable = tag_entry[1](printable)
                 # handle sub-ifd
                 elif isinstance(tag_entry[1], tuple):
                     ifd_info = tag_entry[1]
@@ -413,8 +451,7 @@ class ExifHeader:
         else:
             tiff = b"II*\x00\x08\x00\x00\x00"
             # ... plus thumbnail IFD data plus a null "next IFD" pointer
-        self.file_handle.seek(self.offset + thumb_ifd)
-        tiff += self.file_handle.read(entries * 12 + 2) + b"\x00\x00\x00\x00"
+        tiff += self._read(thumb_ifd, entries * 12 + 2) + b"\x00\x00\x00\x00"
 
         # fix up large value offset pointers into data area
         for i in range(entries):
@@ -443,8 +480,7 @@ class ExifHeader:
                     strip_off = newoff
                     strip_len = 4
                 # get original data and store it
-                self.file_handle.seek(self.offset + old_offset)
-                tiff += self.file_handle.read(count * type_length)
+                tiff += self._read(old_offset, count * type_length)
 
         # add pixel strips and update strip offset info
         old_offsets = self.tags["Thumbnail StripOffsets"].values
@@ -455,8 +491,7 @@ class ExifHeader:
             tiff = tiff[:strip_off] + offset + tiff[strip_off + strip_len :]
             strip_off += strip_len
             # add pixel strip to end
-            self.file_handle.seek(self.offset + old_offset)
-            tiff += self.file_handle.read(old_counts[i])
+            tiff += self._read(old_offset, old_counts[i])
 
         self.tags["TIFFThumbnail"] = tiff
 
@@ -469,18 +504,16 @@ class ExifHeader:
         thumb_offset = self.tags.get("Thumbnail JPEGInterchangeFormat")
         thumb_length = self.tags.get("Thumbnail JPEGInterchangeFormatLength")
         if thumb_offset and thumb_length:
-            self.file_handle.seek(self.offset + thumb_offset.values[0])
             size = thumb_length.values[0]
-            self.tags["JPEGThumbnail"] = self.file_handle.read(size)
+            self.tags["JPEGThumbnail"] = self._read(thumb_offset.values[0], size)
 
         # Sometimes in a TIFF file, a JPEG thumbnail is hidden in the MakerNote
         # since it's not allowed in a uncompressed TIFF IFD
         if "JPEGThumbnail" not in self.tags:
             thumb_offset = self.tags.get("MakerNote JPEGThumbnail")
             if thumb_offset:
-                self.file_handle.seek(self.offset + thumb_offset.values[0])
-                self.tags["JPEGThumbnail"] = self.file_handle.read(
-                    thumb_offset.field_length
+                self.tags["JPEGThumbnail"] = self._read(
+                    thumb_offset.values[0], thumb_offset.field_length
                 )
 
     def decode_maker_note(self) -> None:

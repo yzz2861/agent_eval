@@ -1,7 +1,7 @@
 """Utilities to find the EXIF offset and endian."""
 
 import struct
-from typing import BinaryIO, Dict, Tuple
+from typing import BinaryIO, Dict, Optional, Tuple
 
 from exifread.core.exceptions import ExifNotFound, InvalidExif
 from exifread.core.heic import HEICExifFinder, find_heic_tiff
@@ -26,13 +26,15 @@ def get_endian_str(endian_bytes) -> Tuple[str, str]:
     return endian_str, ENDIAN_TYPES.get(endian_str, "Unknown")
 
 
-def find_tiff_exif(fh: BinaryIO) -> Tuple[int, bytes]:
+def find_tiff_exif(fh: BinaryIO) -> Tuple[int, bytes, int]:
     logger.debug("TIFF format recognized in data[0:2]")
+    fh.seek(0, 2)
+    exif_end = fh.tell()
     fh.seek(0)
     endian = fh.read(1)
     fh.read(1)
     offset = 0
-    return offset, endian
+    return offset, endian, exif_end
 
 
 def find_webp_exif(fh: BinaryIO) -> Tuple[int, bytes]:
@@ -89,14 +91,15 @@ def find_jxl_exif(fh: BinaryIO) -> Tuple[int, bytes]:
     raise ExifNotFound("JPEG XL file does not have exif data.")
 
 
-def determine_type(fh: BinaryIO) -> Tuple[int, bytes, int]:
+def determine_type(fh: BinaryIO) -> Tuple[int, bytes, int, Optional[int]]:
     # by default do not fake an EXIF beginning
     fake_exif = 0
+    exif_end: Optional[int] = None
 
     data = fh.read(12)
     if data[0:2] in [b"II", b"MM"]:
         # it's a TIFF file
-        offset, endian = find_tiff_exif(fh)
+        offset, endian, exif_end = find_tiff_exif(fh)
     elif data[4:12] in [b"ftypheic", b"ftypavif", b"ftypmif1"]:
         fh.seek(0)
         heic = HEICExifFinder(fh)
@@ -108,11 +111,11 @@ def determine_type(fh: BinaryIO) -> Tuple[int, bytes, int]:
         offset, endian = find_webp_exif(fh)
     elif data[0:2] == b"\xff\xd8":
         # it's a JPEG file
-        offset, endian, fake_exif = find_jpeg_exif(fh, data, fake_exif)
+        offset, endian, fake_exif, exif_end = find_jpeg_exif(fh, data, fake_exif)
     elif data[0:8] == b"\x89PNG\r\n\x1a\n":
         offset, endian = find_png_exif(fh, data)
     elif data == b"\0\0\0\x0cJXL\x20\x0d\x0a\x87\x0a":
         offset, endian = find_jxl_exif(fh)
     else:
         raise ExifNotFound("File format not recognized.")
-    return offset, endian, fake_exif
+    return offset, endian, fake_exif, exif_end

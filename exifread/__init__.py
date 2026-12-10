@@ -70,7 +70,7 @@ def process_file(
         fh.seek(0)
 
     try:
-        offset, endian_bytes, fake_exif = determine_type(fh)
+        offset, endian_bytes, fake_exif, exif_end = determine_type(fh)
     except ExifNotFound as err:
         logger.warning(err)
         return {}
@@ -83,7 +83,15 @@ def process_file(
     logger.debug("Endian format is %s (%s)", endian_str, endian_type)
 
     hdr = ExifHeader(
-        fh, endian_str, offset, fake_exif, strict, debug, details, truncate_tags
+        fh,
+        endian_str,
+        offset,
+        fake_exif,
+        strict,
+        debug,
+        details,
+        truncate_tags,
+        exif_end,
     )
     thumb_ifd = 0
     ctr = 0
