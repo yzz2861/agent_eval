@@ -21,6 +21,13 @@ from ._message_queue import KeyedMessage, LogTimeOrderQueue
 from .data_stream import ReadDataStream, RecordBuilder
 from .decoder import DecoderFactory
 from .exceptions import DecoderNotFoundError, EndOfFile, McapError
+from .metadata_recovery import (
+    MetadataRecoveryResult,
+    build_metadata_recovery_result,
+    iter_data_section_metadata,
+    reconcile_metadata_indexes,
+    warn_about_metadata_index_issues,
+)
 from .opcode import Opcode
 from .records import (
     Attachment,
@@ -353,6 +360,7 @@ class SeekingReader(McapReader):
         self._validate_crcs = validate_crcs
         self._summary: Optional[Summary] = None
         self._record_size_limit = record_size_limit
+        self._metadata_recovery: Optional[MetadataRecoveryResult] = None
 
     def iter_messages(
         self,
@@ -596,29 +604,94 @@ class SeekingReader(McapReader):
     def iter_metadata(self) -> Iterator[Metadata]:
         """Iterates through metadata records in the MCAP."""
         summary = self.get_summary()
-        if summary is None or (
-            summary.statistics.metadata_count > len(summary.metadata_indexes)
-            if summary.statistics is not None
-            else len(summary.metadata_indexes) == 0
-        ):
-            # no usable index: walk the data section, skipping every record we do not want.
+        if self._metadata_recovery is not None:
+            yield from self._metadata_recovery.records
+            return
+
+        if self._metadata_indexes_are_incomplete(summary):
+            # No complete derived index set: walk the data section, skipping every record
+            # we do not want.
             for record in self._scan_data_section(Opcode.METADATA):
                 if isinstance(record, Metadata):
                     yield record
             return
-        for metadata_index in summary.metadata_indexes:
-            self._stream.seek(metadata_index.offset)
-            record = next(
-                StreamReader(
-                    self._stream,
-                    skip_magic=True,
-                    record_size_limit=self._record_size_limit,
-                ).records
-            )
-            if isinstance(record, Metadata):
-                yield record
-            else:
-                raise McapError(f"expected attachment record, got {type(record)}")
+
+        if not summary.metadata_indexes:
+            # Statistics explicitly report no metadata and no index was written.
+            return
+
+        yield from self._iter_reconciled_metadata(summary)
+
+    def _metadata_indexes_are_incomplete(self, summary: Optional[Summary]) -> bool:
+        """Return True when the existing linear scan fallback is the appropriate path."""
+        if summary is None:
+            return True
+        if summary.statistics is not None:
+            return summary.statistics.metadata_count > len(summary.metadata_indexes)
+        return len(summary.metadata_indexes) == 0
+
+    def _iter_reconciled_metadata(self, summary: Summary) -> Iterator[Metadata]:
+        """Yield physical metadata in file order while checking every index entry.
+
+        The data section is scanned once.  Index pointers are not followed independently,
+        so a bad pointer cannot start another scan and a physical metadata record is read
+        at most once.
+        """
+        located_records = []
+        headers = {}
+        for located in iter_data_section_metadata(
+            self._stream,
+            record_size_limit=self._record_size_limit,
+            headers=headers,
+        ):
+            located_records.append(located)
+            yield located.metadata
+
+        result = MetadataRecoveryResult(
+            records=[located.metadata for located in located_records],
+            located_records=located_records,
+            indexes=list(summary.metadata_indexes),
+            issues=reconcile_metadata_indexes(
+                summary.metadata_indexes, located_records, headers
+            ),
+        )
+        self._metadata_recovery = result
+        warn_about_metadata_index_issues(result)
+
+    def recover_metadata(self, *, force: bool = False) -> MetadataRecoveryResult:
+        """Reconcile metadata indexes with physical records and return a recovery report.
+
+        The returned ``records`` list is always in data-section order and never deduplicates
+        records by name, so two genuine metadata records with the same name are both kept.
+        Structural index problems are available separately as ``result.issues``.
+        """
+        if self._metadata_recovery is not None and not force:
+            return self._metadata_recovery
+
+        summary = self.get_summary()
+        indexes = summary.metadata_indexes if summary is not None else []
+        result = build_metadata_recovery_result(
+            self._stream,
+            indexes,
+            record_size_limit=self._record_size_limit,
+        )
+        self._metadata_recovery = result
+        return result
+
+    def read_metadata_catalog(self, *, force: bool = False) -> MetadataRecoveryResult:
+        """Alias for :meth:`recover_metadata`."""
+        return self.recover_metadata(force=force)
+
+    def inspect_metadata_indexes(
+        self, *, force: bool = False
+    ) -> MetadataRecoveryResult:
+        """Alias for :meth:`recover_metadata`."""
+        return self.recover_metadata(force=force)
+
+    @property
+    def metadata_recovery_report(self) -> Optional[MetadataRecoveryResult]:
+        """The report from the most recent completed metadata reconciliation, if any."""
+        return self._metadata_recovery
 
 
 class NonSeekingReader(McapReader):
