@@ -235,6 +235,49 @@ def stream_iseof(stream):
         raise StreamError("stream. read() seek() tell() failed", path="???")
 
 
+def _array_element_error(index, stream, context, path):
+    r"""
+    Used internally. Builds a StreamError that pinpoints a truncated array element by its index and its offset within the root record being parsed. Both Array parsing and compiled array parsers use this so that interpreted and compiled entries report the same diagnostics. The stream is only queried for its current position, already consumed data is never read again.
+    """
+    try:
+        params = getattr(context, "_params", None) or context
+        recordstart = params.get("_recordstart", 0)
+        offset = stream.tell() - recordstart
+    except Exception:
+        offset = -1
+    e = StreamError("error parsing array element, index %d, offset %d" % (index, offset), path=path)
+    e.index = index
+    e.offset = offset
+    return e
+
+
+def _compilearrayparse(code, count, subconparse, discard=False):
+    r"""
+    Used internally. Emits a specialized parser function for array-like constructs (Array and PrefixedArray) and returns the expression calling it. Unlike a plain generator expression, the emitted loop converts low level read failures (struct.error) into StreamError and annotates StreamError instances with the index of the element that failed and its offset within the root record, matching interpreted parsing diagnostics. Healthy input performance is on par with the generator expression form.
+    """
+    fname = f"parsearray_{code.allocateId()}"
+    if discard:
+        loopbody = f"({subconparse})"
+    else:
+        loopbody = f"obj.append(({subconparse}))"
+    code.append(f"""
+        def {fname}(io, this):
+            obj = ListContainer()
+            i = 0
+            try:
+                for i in range({count}):
+                    {loopbody}
+            except struct.error:
+                raise _array_element_error(i, io, this, None)
+            except StreamError as e:
+                if not hasattr(e, 'index'):
+                    raise _array_element_error(i, io, this, None)
+                raise
+            return obj
+    """)
+    return f"{fname}(io, this)"
+
+
 class BytesIOWithOffsets(io.BytesIO):
     @staticmethod
     def from_reading(stream, length: int, path: str):
@@ -414,6 +457,10 @@ class Construct(object):
         context._sizing = False
         context._params = context
         try:
+            context._recordstart = stream.tell()
+        except Exception:
+            context._recordstart = 0
+        try:
             return self._parsereport(stream, context, "(parsing)")
         except CancelParsing:
             pass
@@ -523,6 +570,7 @@ class Construct(object):
 
             from construct import *
             from construct.lib import *
+            from construct.core import _array_element_error
             from io import BytesIO
             import struct
             import collections
@@ -2506,6 +2554,8 @@ class Array(Subconstruct):
     :raises RangeError: specified count is not valid
     :raises RangeError: given object has different length than specified count
 
+    When an element cannot be parsed because the stream is truncated, StreamError is raised that identifies the faulty element by its array index and its offset within the parsed record. Both interpreted parsing and compiled parsing report the same element index and record offset, and the stream is left positioned right after the consumed bytes.
+
     Can propagate any exception from the lambdas, possibly non-ConstructError.
 
     Example::
@@ -2530,7 +2580,12 @@ class Array(Subconstruct):
         obj = ListContainer()
         for i in range(count):
             context._index = i
-            e = self.subcon._parsereport(stream, context, path)
+            try:
+                e = self.subcon._parsereport(stream, context, path)
+            except StreamError as e2:
+                if hasattr(e2, "index"):
+                    raise
+                raise _array_element_error(i, stream, context, path)
             if not discard:
                 obj.append(e)
         return obj
@@ -2558,7 +2613,7 @@ class Array(Subconstruct):
         return count * self.subcon._sizeof(context, path)
 
     def _emitparse(self, code):
-        return f"ListContainer(({self.subcon._compileparse(code)}) for i in range({self.count}))"
+        return _compilearrayparse(code, self.count, self.subcon._compileparse(code), self.discard)
 
     def _emitbuild(self, code):
         return f"ListContainer(reuse(obj[i], lambda obj: ({self.subcon._compilebuild(code)})) for i in range({self.count}))"
@@ -4959,7 +5014,7 @@ def PrefixedArray(countfield, subcon):
     )
 
     def _emitparse(code):
-        return "ListContainer((%s) for i in range(%s))" % (subcon._compileparse(code), countfield._compileparse(code), )
+        return _compilearrayparse(code, countfield._compileparse(code), subcon._compileparse(code))
     macro._emitparse = _emitparse
 
     def _emitbuild(code):
