@@ -3,6 +3,14 @@
 All notable changes to this project will be documented here.
 
 ## [Unreleased]
+### Added
+- `PlyStream` and `iter_ply` for reading multiple PLY objects written
+  consecutively to one binary stream. Each complete object is delivered
+  exactly once together with its physical byte offset and length. An
+  incomplete trailing object raises `PlyTruncated`, which reports a
+  resume offset and the element rows already confirmed; after more bytes
+  are appended, reading resumes from that offset without re-reading any
+  delivered object.
 
 ## [1.1.5] - 2026-07-25
 ### Fixed

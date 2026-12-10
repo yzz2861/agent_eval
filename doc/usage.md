@@ -233,6 +233,39 @@ memory mappings behave very differently from `plyfile`'s default.
 Thus, these modes must be used with caution.
 ```
 
+### Reading consecutive and partially received PLY objects
+
+Multiple PLY objects can be written one after another into the same
+binary stream (for example, a sequence of small meshes produced by a
+long-running device). `PlyData.read` only reads the first such object,
+but `PlyStream` walks through all of them. Every complete object is
+delivered exactly once, and each delivered `PlyData` is annotated with
+the physical bytes it occupied:
+
+- `PlyStream(stream).read()` returns the next complete `PlyData`, or
+  `None` when the stream currently ends after a complete object. The
+  returned object has `byte_offset` and `byte_length` attributes giving
+  its physical extent in the stream. A `PlyStream` is also iterable.
+- `iter_ply(stream)` yields every complete object currently available
+  and stops gracefully at the end of the stream.
+- If the next object is incomplete, `read` raises `PlyTruncated` rather
+  than treating partial data as a complete object. The exception exposes
+  `resume_offset` (the byte at which parsing continues),
+  `object_offset`, `header_complete`, and `partial_elements`, the latter
+  being the elements with only their already confirmed rows.
+- After the missing bytes have been appended to the underlying stream,
+  call `read` again. Parsing continues at `resume_offset`, so the final
+  objects are identical to reading the complete bytes in one pass.
+  Resuming only touches the single unfinished object, re-reading at most
+  its one incomplete row; already delivered objects are never visited
+  again and each verifiable object is delivered exactly once.
+- `byte_offset` and `byte_length` allow seeking back to any object's raw
+  bytes on disk and re-reading it independently with `PlyData.read`.
+
+The underlying stream must be opened in binary mode (both ASCII and
+binary PLY encodings are supported), and data is always read without
+memory mapping so that reading stays incremental.
+
 ## Creating a PLY file
 
 The first step is to get your data into `numpy` structured arrays.  Note

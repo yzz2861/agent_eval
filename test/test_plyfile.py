@@ -11,7 +11,8 @@ import numpy
 import plyfile
 from plyfile import (
     PlyData, PlyElement, PlyProperty,
-    PlyHeaderParseError, PlyElementParseError,
+    PlyHeaderParseError, PlyElementParseError, PlyTruncated,
+    PlyStream, iter_ply,
 )
 
 
@@ -1016,3 +1017,378 @@ def test_text_io_bad_read(tet_ply_txt):
     with Raises(ValueError) as e:
         PlyData.read(stream1)
     assert str(e) == "can't read binary-format PLY from text stream"
+
+
+# ---------------------------------------------------------------------------
+# Concatenated, resumable PLY streams (PlyStream / iter_ply)
+# ---------------------------------------------------------------------------
+
+
+class AppendableStream(object):
+    """
+    Binary in-memory stream that supports appending at the end while a
+    reader seeks around inside it, and counts the bytes handed out by
+    `read` so the amount of parsing work can be asserted.
+    """
+
+    def __init__(self, initial=b''):
+        self._buf = bytearray(initial)
+        self._pos = 0
+        self.bytes_read = 0
+
+    def append(self, data):
+        self._buf.extend(data)
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            chunk = bytes(self._buf[self._pos:])
+        else:
+            chunk = bytes(self._buf[self._pos:self._pos + size])
+        self._pos += len(chunk)
+        self.bytes_read += len(chunk)
+        return chunk
+
+    def readline(self):
+        end = self._buf.find(b'\n', self._pos)
+        if end == -1:
+            line = bytes(self._buf[self._pos:])
+            self._pos = len(self._buf)
+        else:
+            line = bytes(self._buf[self._pos:end + 1])
+            self._pos = end + 1
+        self.bytes_read += len(line)
+        return line
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            self._pos = offset
+        elif whence == 1:
+            self._pos += offset
+        else:
+            self._pos = len(self._buf) + offset
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def __len__(self):
+        return len(self._buf)
+
+
+def _small_ply(index, text=False, byte_order='<'):
+    vertex = numpy.array(
+        [(index, index + 1, index + 2)],
+        dtype=[('x', 'i4'), ('y', 'i4'), ('z', 'i4')])
+    face = numpy.array(
+        [([0, 1, 2], index % 255)],
+        dtype=[('vertex_indices', object), ('quality', 'u1')])
+    return PlyData(
+        [PlyElement.describe(vertex, 'vertex'),
+         PlyElement.describe(face, 'face')],
+        text=text, byte_order=byte_order)
+
+
+def _serialize(objects):
+    stream = BytesIO()
+    for obj in objects:
+        obj.write(stream)
+    return stream.getvalue()
+
+
+def test_ply_stream_delivers_each_object_once():
+    objects = [_small_ply(k) for k in range(10)]
+    raw = _serialize(objects)
+
+    delivered = list(PlyStream(BytesIO(raw)))
+
+    assert len(delivered) == len(objects)
+    for (expected, got) in zip(objects, delivered):
+        verify(expected, got)
+
+    # The reported physical extents are contiguous and cover the whole
+    # stream without gaps or overlaps.
+    offsets = [d.byte_offset for d in delivered]
+    assert offsets == sorted(offsets)
+    assert offsets[0] == 0
+    boundaries = [d.byte_offset + d.byte_length for d in delivered]
+    assert offsets[1:] == boundaries[:-1]
+    assert boundaries[-1] == len(raw)
+    for data in delivered:
+        for element in data:
+            assert element.byte_offset == data.byte_offset
+
+
+def test_ply_stream_read_returns_none_at_clean_end():
+    obj = _small_ply(0)
+    stream = BytesIO()
+    obj.write(stream)
+    ply_stream = PlyStream(BytesIO(stream.getvalue()))
+
+    assert ply_stream.read() is not None
+    assert ply_stream.read() is None
+    # Still None on repeated calls.
+    assert ply_stream.read() is None
+
+
+def test_ply_stream_empty_stream():
+    assert PlyStream(BytesIO()).read() is None
+
+
+def test_iter_ply_stops_at_end():
+    objects = [_small_ply(k) for k in range(4)]
+    delivered = list(iter_ply(BytesIO(_serialize(objects))))
+    assert [d['vertex']['x'][0] for d in delivered] == list(range(4))
+
+
+def test_ply_stream_physical_bytes_roundtrip(tmpdir):
+    # Each delivered object must be independently re-readable from its
+    # reported physical location on disk.
+    objects = [_small_ply(k) for k in range(5)]
+    path = tmpdir.join('concat.ply')
+    with open(str(path), 'wb') as f:
+        f.write(_serialize(objects))
+
+    with PlyStream(str(path)) as ply_stream:
+        delivered = []
+        while True:
+            data = ply_stream.read()
+            if data is None:
+                break
+            delivered.append(data)
+
+    with open(str(path), 'rb') as f:
+        disk = f.read()
+    for (expected, data) in zip(objects, delivered):
+        chunk = disk[data.byte_offset:
+                      data.byte_offset + data.byte_length]
+        reread = PlyData.read(BytesIO(chunk))
+        verify(expected, reread)
+        verify(reread, data)
+
+
+def test_truncated_header_resumes_after_append():
+    objects = [_small_ply(k) for k in range(2)]
+    raw = _serialize(objects)
+    first_end = PlyStream(BytesIO(raw)).read().byte_length
+
+    # Cut inside the second object's header.
+    cut = first_end + 7
+    stream = AppendableStream(raw[:cut])
+    ply_stream = PlyStream(stream)
+
+    first = ply_stream.read()
+    verify(objects[0], first)
+
+    with Raises(PlyTruncated) as e:
+        ply_stream.read()
+    assert e.exc_val.header_complete is False
+    assert e.exc_val.object_offset == first_end
+    assert e.exc_val.resume_offset == first_end
+    assert e.exc_val.partial_elements == ()
+
+    stream.append(raw[cut:])
+    second = ply_stream.read()
+    verify(objects[1], second)
+    assert ply_stream.read() is None
+
+
+@pytest.mark.parametrize('text,byte_order',
+                         [(False, '<'), (False, '>'), (True, '=')])
+def test_truncated_data_resumes_with_partial_rows(text, byte_order):
+    obj = _small_ply(0, text=text, byte_order=byte_order)
+    raw = _serialize([obj])
+    header_end = raw.find(b'end_header') + len(b'end_header') + 1
+
+    # Cut a few bytes into the data section.
+    cut = header_end + 3
+    stream = AppendableStream(raw[:cut])
+    ply_stream = PlyStream(stream)
+
+    with Raises(PlyTruncated) as e:
+        ply_stream.read()
+    assert e.exc_val.header_complete is True
+    assert e.exc_val.object_offset == 0
+    assert e.exc_val.resume_offset >= header_end
+    # Nothing beyond confirmed rows is reported.
+    for element in e.exc_val.partial_elements:
+        assert element.count <= obj[element.name].count
+
+    stream.append(raw[cut:])
+    completed = ply_stream.read()
+    verify(obj, completed)
+    assert ply_stream.read() is None
+
+
+def test_chunked_tail_object_matches_one_shot_read():
+    # Two complete objects followed by a tail object delivered in many
+    # small append chunks; the assembled result must equal a single
+    # full read of the same bytes.
+    objects = [_small_ply(k) for k in range(3)]
+    raw = _serialize(objects)
+    second_end = [d.byte_offset + d.byte_length
+                  for d in iter_ply(BytesIO(raw))][1]
+
+    stream = AppendableStream(raw[:second_end])
+    ply_stream = PlyStream(stream)
+    delivered = [ply_stream.read(), ply_stream.read()]
+    verify(objects[0], delivered[0])
+    verify(objects[1], delivered[1])
+
+    # Feed the tail object a few bytes at a time and keep retrying.
+    pos = second_end
+    chunk_size = 5
+    truncations = 0
+    while pos < len(raw):
+        nxt = min(len(raw), pos + chunk_size)
+        stream.append(raw[pos:nxt])
+        pos = nxt
+        try:
+            tail = ply_stream.read()
+        except PlyTruncated as exc:
+            truncations += 1
+            # The resume point always stays within the tail object;
+            # completed objects are never revisited.
+            assert exc.resume_offset >= second_end
+            assert exc.object_offset == second_end
+            continue
+        break
+
+    assert truncations > 0
+    verify(objects[2], tail)
+
+    one_shot = list(PlyStream(BytesIO(raw)))
+    verify(one_shot[2], tail)
+    assert ply_stream.read() is None
+
+
+def test_confirmed_partial_grows_with_each_append():
+    objects = [_small_ply(k) for k in range(3)]
+    raw = _serialize(objects)
+    full = list(PlyStream(BytesIO(raw)))
+    second_end = full[1].byte_offset + full[1].byte_length
+
+    stream = AppendableStream(raw[:second_end])
+    ply_stream = PlyStream(stream)
+    ply_stream.read()
+    ply_stream.read()
+
+    snapshots = []
+    pos = second_end
+    while pos < len(raw):
+        stream.append(raw[pos:pos + 4])
+        pos += 4
+        try:
+            tail = ply_stream.read()
+            break
+        except PlyTruncated as exc:
+            snapshots.append(
+                tuple((element.name, element.count)
+                      for element in exc.partial_elements))
+
+    # Confirmed row counts never go backwards within an element.
+    element_rows = {}
+    for snapshot in snapshots:
+        for (name, count) in snapshot:
+            assert count >= element_rows.get(name, -1)
+            element_rows[name] = count
+    assert snapshots[0] == ()
+    verify(full[2], tail)
+    # The tail object is delivered exactly once, never again.
+    assert ply_stream.read() is None
+
+
+def test_resume_work_is_limited_to_unfinished_object():
+    # 512 small complete objects plus a tail object.  After an
+    # interruption, resuming must not re-read any delivered object; the
+    # observed read work stays confined to the tail object and at most
+    # one adjacent segment.
+    count = 512
+    objects = [_small_ply(k) for k in range(count + 1)]
+    raw = _serialize(objects)
+    tail_offset = sum(len(_serialize([o])) for o in objects[:-1])
+    assert tail_offset < len(raw)
+
+    cut = tail_offset + 11
+    stream = AppendableStream(raw[:cut])
+    ply_stream = PlyStream(stream)
+
+    delivered = []
+    while True:
+        try:
+            data = ply_stream.read()
+        except PlyTruncated:
+            break
+        assert data is not None
+        delivered.append(data)
+    assert len(delivered) == count
+
+    # Every delivered object is unique and matches its source.
+    seen = set()
+    for (expected, got) in zip(objects[:count], delivered):
+        assert got.byte_offset not in seen
+        seen.add(got.byte_offset)
+        verify(expected, got)
+
+    bytes_before_append = stream.bytes_read
+    stream.append(raw[cut:])
+    tail = ply_stream.read()
+    bytes_during_resume = stream.bytes_read - bytes_before_append
+
+    verify(objects[count], tail)
+    assert tail.byte_offset == tail_offset
+
+    # Resume work is confined to the single unfinished object (the one
+    # adjacent segment), allowing only for its partially read row to be
+    # re-read once.  No byte from a delivered object is read again.
+    tail_size = len(raw) - tail_offset
+    max_row_size = max(
+        element.dtype(objects[count].byte_order).itemsize
+        for element in objects[count].elements
+        if not element._have_list)
+    assert bytes_during_resume <= tail_size + max_row_size
+    assert ply_stream.offset == len(raw)
+    assert stream.tell() == len(raw)
+
+
+def test_ply_stream_rejects_text_stream():
+    obj = _small_ply(0)
+    binary = BytesIO()
+    obj.write(binary)
+    text_stream = TextIOWrapper(BytesIO(binary.getvalue()), 'ascii')
+    with Raises(ValueError):
+        PlyStream(text_stream)
+
+
+def test_ply_stream_distinguishes_garbage_from_truncation():
+    # Random bytes ending at the stream boundary are malformed input,
+    # not a recoverable truncated header.
+    with Raises(PlyHeaderParseError):
+        PlyStream(BytesIO(b'\x00\x01\x02garbage')).read()
+
+    complete_bad_header = (b'ply\nformat weird 1.0\n'
+                           b'end_header\n')
+    with Raises(PlyHeaderParseError):
+        PlyStream(BytesIO(complete_bad_header)).read()
+
+    # A cut-off magic prefix is still recoverable.
+    with Raises(PlyTruncated) as e:
+        PlyStream(BytesIO(b'ply\nformat binary_litt')).read()
+    assert e.exc_val.header_complete is False
+
+
+def test_iter_ply_propagates_truncation_with_stream():
+    objects = [_small_ply(k) for k in range(2)]
+    raw = _serialize(objects)
+    first_end = PlyStream(BytesIO(raw)).read().byte_length
+    stream = AppendableStream(raw[:first_end + 4])
+
+    iterator = iter_ply(stream)
+    first = next(iterator)
+    verify(objects[0], first)
+    with Raises(PlyTruncated) as e:
+        next(iterator)
+    # The live reader is exposed so the caller can append and resume.
+    assert isinstance(e.exc_val.stream, PlyStream)
+    stream.append(raw[first_end + 4:])
+    second = e.exc_val.stream.read()
+    verify(objects[1], second)

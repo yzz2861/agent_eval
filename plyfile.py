@@ -20,6 +20,7 @@ NumPy-based PLY format input and output for Python.
 """
 
 import io as _io
+import sys as _sys
 from itertools import islice as _islice
 
 import numpy as _np
@@ -1104,6 +1105,55 @@ class PlyHeaderParseError(PlyParseError):
                  self.message, self.line))
 
 
+class PlyTruncated(Exception):
+    """
+    Raised by `PlyStream.read` when the next PLY object in the stream
+    is incomplete because the underlying stream has reached its end.
+
+    The exception is recoverable: once more bytes have been appended to
+    the underlying stream, calling `PlyStream.read` again resumes
+    parsing at `resume_offset` without re-reading any PLY object that
+    has already been delivered.
+
+    Attributes
+    ----------
+    resume_offset : int
+        Byte offset in the underlying stream from which parsing should
+        resume.  For a truncated header this is the offset at which the
+        header began; otherwise it is the offset of the first byte that
+        has not been consumed as part of a confirmed element row.
+    object_offset : int
+        Byte offset at which the incomplete PLY object begins.
+    partial_elements : tuple of PlyElement
+        The elements belonging to the incomplete object whose rows have
+        already been fully confirmed.  An element whose first row is
+        incomplete is not included.
+    header_complete : bool
+        Whether the complete header of the incomplete object was
+        available.  When False, `partial_elements` is empty.
+    """
+
+    def __init__(self, resume_offset, object_offset=None,
+                 partial_elements=(), header_complete=True):
+        self.resume_offset = resume_offset
+        self.object_offset = (
+            resume_offset if object_offset is None else object_offset
+        )
+        self.partial_elements = tuple(partial_elements)
+        self.header_complete = header_complete
+
+        message = ("incomplete PLY object at byte %d; "
+                   "resume at byte %d" %
+                   (self.object_offset, self.resume_offset))
+        Exception.__init__(self, message)
+
+    def __repr__(self):
+        return ('PlyTruncated(resume_offset=%r, object_offset=%r, '
+                'partial_elements=%r, header_complete=%r)' %
+                (self.resume_offset, self.object_offset,
+                 self.partial_elements, self.header_complete))
+
+
 class _PlyHeaderParser(object):
     """
     Parser for PLY format header.
@@ -1324,6 +1374,428 @@ class _PlyHeaderLines(object):
             if line == 'end_header':
                 self.done = True
             yield line
+
+
+class _PendingPly(object):
+    """
+    Mutable state of a PLY object whose header has already been parsed
+    but whose element data has not (yet) all been confirmed.
+
+    Attributes
+    ----------
+    data : PlyData
+    object_offset : int
+        Absolute byte offset where the object begins in the stream.
+    resume_offset : int
+        Absolute byte offset of the first unconsumed data byte.
+    element_index : int
+        Index of the element currently being read.
+    row_index : int
+        Number of fully confirmed rows in the current element.
+    _row_buffers : dict
+        Allocated full-size row arrays keyed by element index, so the
+        confirmed rows survive truncation and resumption.
+    """
+
+    def __init__(self, data, object_offset, resume_offset):
+        self.data = data
+        self.object_offset = object_offset
+        self.resume_offset = resume_offset
+        self.element_index = 0
+        self.row_index = 0
+        self._row_buffers = {}
+
+    def get_rows(self, element, dtype):
+        """
+        Return the full-size row array for `element`, creating it on
+        first use and reusing it across truncation and resumption.
+        """
+        index = self.element_index
+        if index not in self._row_buffers:
+            self._row_buffers[index] = _np.empty(element.count,
+                                                 dtype=dtype)
+        return self._row_buffers[index]
+
+    def confirmed_partial(self):
+        """
+        Build the tuple of elements with confirmed data for reporting
+        through `PlyTruncated`.  Earlier elements are complete; the
+        current element is exposed with only its confirmed rows.
+        """
+        confirmed = list(self.data.elements[:self.element_index])
+        current = self.data.elements[self.element_index]
+        rows = self._row_buffers.get(self.element_index)
+        if rows is not None:
+            partial_element = PlyElement(
+                current.name, current.properties, self.row_index,
+                current.comments
+            )
+            partial_element._data = rows[:self.row_index].copy()
+            partial_element._count = self.row_index
+            confirmed.append(partial_element)
+        return tuple(confirmed)
+
+    def read_remaining(self, ply_stream):
+        """
+        Read every not-yet-confirmed element, raising `PlyTruncated`
+        if the stream runs out first.
+        """
+        ply_stream._read_elements(self)
+
+
+class PlyStream(object):
+    """
+    Sequential reader for a stream containing zero or more complete
+    PLY objects written one after another, possibly followed by a
+    single object whose bytes have not all been received yet.
+
+    Every complete PLY object encountered is delivered exactly once by
+    `read` (or by iteration).  Delivered `PlyData` instances carry the
+    additional attributes `byte_offset` and `byte_length`, which give
+    the physical location and size of the object in the underlying
+    stream, so each delivered object can be independently verified
+    against the raw bytes it was parsed from.
+
+    When the next object is incomplete, `read` raises `PlyTruncated`
+    instead of delivering anything.  The exception exposes a byte
+    offset at which parsing should resume and the element rows already
+    confirmed for the incomplete object.  After additional bytes have
+    been appended to the underlying stream, calling `read` again
+    resumes from that offset, so the eventual result is identical to
+    reading the complete bytes in one pass.
+
+    The underlying stream must be a binary (bytes) stream; both ASCII
+    and binary PLY encodings can be read from it.  Data is always read
+    without memory mapping so that reading stays incremental.
+    Resuming never re-processes a delivered object: at most the single
+    unfinished object is re-examined.
+
+    Parameters
+    ----------
+    stream : str or readable binary file-like object
+        File name or binary stream supporting `read`, `seek`, and
+        `tell` (and `readline` for ASCII-format PLY).  If a file name
+        is given, the file is opened and closed by the `PlyStream`
+        instance.
+    known_list_len : dict, optional
+        Accepted for interface compatibility with `PlyData.read`;
+        streaming reads never memory-map, so it has no effect.
+
+    Attributes
+    ----------
+    offset : int
+        Byte position of the next PLY object to parse.
+    """
+
+    def __init__(self, stream, known_list_len={}):
+        (must_close, stream) = _open_stream(stream, 'read')
+        if isinstance(stream.read(0), str):
+            if must_close:
+                stream.close()
+            raise ValueError("can't read binary-format PLY "
+                             "from text stream")
+        self._stream = stream
+        self._must_close = must_close
+        self._closed = False
+        self._known_list_len = known_list_len
+        self.offset = stream.tell()
+        # State of an object whose header has been consumed but whose
+        # data is not yet fully available.  None when no object is in
+        # progress.
+        self._pending = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def close(self):
+        """
+        Close the underlying stream if it was opened by this instance
+        from a file name.  Streams supplied by the caller are left
+        open.  This method is idempotent.
+        """
+        if self._must_close and not self._closed:
+            self._stream.close()
+            self._closed = True
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        data = self.read()
+        if data is None:
+            raise StopIteration
+        return data
+
+    def read(self):
+        """
+        Read the next complete PLY object from the stream.
+
+        Returns
+        -------
+        PlyData or None
+            The next complete PLY object, or None if no further complete
+            object is currently available because the stream has ended.
+            A None result at one point does not preclude a later
+            successful read after more bytes have been appended.
+
+        Raises
+        ------
+        PlyTruncated
+            If bytes of another PLY object are present but the object
+            is not yet complete.  See the exception's attributes for
+            the resume offset and the confirmed partial content.
+        PlyParseError
+            If the available bytes describe an invalid PLY object.
+        """
+        stream = self._stream
+
+        if self._pending is not None:
+            # Resume an object whose header was already fully parsed.
+            # Only this single unfinished object is touched.
+            return self._resume_pending()
+
+        stream.seek(self.offset)
+        object_offset = stream.tell()
+
+        if not stream.read(1):
+            return None
+        stream.seek(object_offset)
+
+        try:
+            data = PlyData._parse_header(stream)
+        except PlyHeaderParseError as exc:
+            # A header cut short by the end of the stream is
+            # recoverable once more bytes arrive.  Other header errors
+            # describe genuinely malformed input and must propagate.
+            stream.seek(0, 2)
+            end_of_stream = stream.tell()
+            truncated = exc.message == 'early end-of-file'
+            if not truncated and exc.message == "expected 'ply'":
+                # A complete first line that simply does not start with
+                # the magic word is malformed; a magic word cut off by
+                # the end of the stream is recoverable.
+                stream.seek(object_offset)
+                prefix = stream.read(4)
+                truncated = (prefix[:3] == b'ply' and
+                             prefix[3:4] not in (b'\n', b'\r'))
+            if end_of_stream > object_offset and truncated:
+                self.offset = object_offset
+                raise PlyTruncated(object_offset, object_offset,
+                                   header_complete=False)
+            stream.seek(object_offset)
+            raise
+
+        self._pending = _PendingPly(data, object_offset, stream.tell())
+        return self._resume_pending()
+
+    def _resume_pending(self):
+        """
+        Continue reading the pending object's element data, starting at
+        the byte following the last confirmed element row.
+
+        Returns
+        -------
+        PlyData
+            The completed pending object.
+
+        Raises
+        ------
+        PlyTruncated
+            If the stream still ends before the object is complete.
+        """
+        pending = self._pending
+        stream = self._stream
+        stream.seek(pending.resume_offset)
+        try:
+            pending.read_remaining(self)
+        except PlyTruncated as exc:
+            # Row readers record the start of every unconfirmed row in
+            # PlyTruncated.resume_offset before attempting the row, so
+            # the partially consumed row is re-read as a whole after
+            # more bytes arrive.
+            resume_offset = exc.resume_offset
+            stream.seek(resume_offset)
+            pending.resume_offset = resume_offset
+            self.offset = resume_offset
+            exc.object_offset = pending.object_offset
+            exc.partial_elements = pending.confirmed_partial()
+            exc.header_complete = True
+            # Keep self._pending so the next call resumes the data
+            # section instead of re-parsing the header.
+            raise
+
+        data = pending.data
+        data.byte_offset = pending.object_offset
+        data.byte_length = stream.tell() - pending.object_offset
+        for element in data:
+            element.byte_offset = pending.object_offset
+        self.offset = stream.tell()
+        self._pending = None
+        return data
+
+    def _read_elements(self, pending):
+        """
+        Read all elements of one PLY object, tracking a resume offset
+        and the confirmed element rows so an incomplete object can be
+        resumed after more bytes arrive.
+
+        Parameters
+        ----------
+        pending : _PendingPly
+
+        Returns
+        -------
+        None; the pending object is updated in place.
+
+        Raises
+        ------
+        PlyTruncated
+            If the stream ends before all element rows are confirmed.
+        """
+        data = pending.data
+
+        for element in data.elements[pending.element_index:]:
+            if data.text:
+                self._read_element_txt(element, pending)
+            elif element._have_list:
+                self._read_element_bin_lists(element, data.byte_order,
+                                             pending)
+            else:
+                self._read_element_bin_fixed(element, data.byte_order,
+                                             pending)
+            element._check_sanity()
+            pending.element_index += 1
+            pending.row_index = 0
+
+    def _read_element_bin_fixed(self, element, byte_order, pending):
+        """
+        Stream a binary element without list properties one row at a
+        time, keeping a resume offset before every unconfirmed row.
+        """
+        stream = self._stream
+        dtype = element.dtype(byte_order)
+        rows = pending.get_rows(element, dtype)
+        start = pending.row_index
+        row_size = dtype.itemsize
+        for k in range(start, element.count):
+            resume_offset = stream.tell()
+            chunk = stream.read(row_size)
+            if len(chunk) < row_size:
+                pending.row_index = k
+                raise PlyTruncated(resume_offset)
+            rows[k] = _np.frombuffer(chunk, dtype, 1)[0]
+        element._data = rows
+        pending.row_index = 0
+
+    def _read_element_bin_lists(self, element, byte_order, pending):
+        """
+        Stream a binary element containing list properties row by row.
+        Each fully read row is confirmed; an incomplete row leaves the
+        stream positioned at its first unconsumed byte for resumption.
+        """
+        stream = self._stream
+        rows = pending.get_rows(element, element.dtype(byte_order))
+        start = pending.row_index
+        for k in range(start, element.count):
+            row_start = stream.tell()
+            try:
+                for prop in element.properties:
+                    rows[prop.name][k] = prop._read_bin(stream,
+                                                        byte_order)
+            except StopIteration:
+                pending.row_index = k
+                stream.seek(row_start)
+                raise PlyTruncated(row_start)
+        element._data = rows
+        pending.row_index = 0
+
+    def _read_element_txt(self, element, pending):
+        """
+        Stream an ASCII element line by line with resume support.
+        """
+        stream = self._stream
+        rows = pending.get_rows(element, element.dtype())
+        start = pending.row_index
+        for k in range(start, element.count):
+            row_start = stream.tell()
+            raw_line = stream.readline()
+            if not raw_line:
+                pending.row_index = k
+                raise PlyTruncated(row_start)
+            if not raw_line.endswith(b'\n'):
+                # The last line currently available has no terminator,
+                # so it may be a partially received row.
+                pending.row_index = k
+                stream.seek(row_start)
+                raise PlyTruncated(row_start)
+            line = raw_line.decode('ascii')
+            fields = iter(line.strip().split())
+            try:
+                for prop in element.properties:
+                    rows[prop.name][k] = prop._from_fields(fields)
+            except StopIteration:
+                raise PlyElementParseError("early end-of-line",
+                                           element, k)
+            except ValueError:
+                raise PlyElementParseError("malformed input",
+                                           element, k)
+            try:
+                next(fields)
+            except StopIteration:
+                pass
+            else:
+                raise PlyElementParseError("expected end-of-line",
+                                           element, k)
+        element._data = rows
+        pending.row_index = 0
+
+
+def iter_ply(stream, known_list_len={}):
+    """
+    Yield complete PLY objects from a stream containing several PLY
+    objects written consecutively.
+
+    Iteration stops gracefully when the stream currently ends after a
+    complete object.  If an incomplete trailing object is present, a
+    `PlyTruncated` exception propagates to the caller and the stream is
+    left positioned at the exception's `resume_offset`; after more
+    bytes are appended, iterate again with the same stream (or with a
+    newly opened stream first seeked to `resume_offset`) to continue.
+
+    Parameters
+    ----------
+    stream : str or readable binary file-like object
+        Passed to `PlyStream`.
+    known_list_len : dict, optional
+        Passed to `PlyStream`.
+
+    Yields
+    ------
+    PlyData
+        Each complete PLY object, with `byte_offset` and `byte_length`
+        attributes describing its physical extent in the stream.
+    """
+    ply_stream = PlyStream(stream, known_list_len)
+    try:
+        while True:
+            data = ply_stream.read()
+            if data is None:
+                return
+            yield data
+    except PlyTruncated as exc:
+        # Attach the live reader and leave the stream open so the
+        # caller can append more bytes and resume parsing.
+        exc.stream = ply_stream
+        raise
+    finally:
+        # On normal exhaustion there is no active exception; a file we
+        # opened from a name is closed then.  Truncation (and any other
+        # error) leaves the stream positioned for the caller's resume.
+        if not any(_sys.exc_info()):
+            ply_stream.close()
 
 
 def _open_stream(stream, read_or_write):
