@@ -456,6 +456,35 @@ class KaitaiStream:
         res &= mask
         return res
 
+    def _peek_bits_int(self, reader, n):
+        """Call a bit reader without changing stream state."""
+        state = (
+            self._io.tell(),
+            self.bits_left,
+            self.bits,
+            self.bits_le,
+            self.bits_write_mode,
+        )
+        try:
+            return reader(n)
+        finally:
+            (
+                io_pos,
+                self.bits_left,
+                self.bits,
+                self.bits_le,
+                self.bits_write_mode,
+            ) = state
+            self._io.seek(io_pos)
+
+    def peek_bits_int_be(self, n):
+        """Preview an unsigned `n`-bit integer without consuming stream state."""
+        return self._peek_bits_int(self.read_bits_int_be, n)
+
+    def peek_bits_int_le(self, n):
+        """Preview an unsigned `n`-bit integer without consuming stream state."""
+        return self._peek_bits_int(self.read_bits_int_le, n)
+
     # endregion
 
     # region Byte arrays
