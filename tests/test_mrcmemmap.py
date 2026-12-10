@@ -54,6 +54,30 @@ class MrcMemmapTest(test_mrcfile.MrcFileTest):
         with self.assertRaisesRegex(Exception, expected_error_msg):
             self.newmrc(self.temp_mrc_name)
 
+    def test_recovery_mode_data_is_read_only_memmap(self):
+        data = self._write_truncated_stack(247, partial_bytes=1024)
+        file_size = os.path.getsize(self.temp_mrc_name)
+        with self.assertWarnsRegex(RuntimeWarning, "truncated"):
+            mrc = MrcMemmap(self.temp_mrc_name, recovery=True)
+        with mrc:
+            assert isinstance(mrc.data, np.memmap)
+            assert not mrc.data.flags.writeable
+            assert mrc.data.shape == (247, 32, 32)
+            # Lazy access works starting from any complete slice
+            np.testing.assert_array_equal(mrc.data[200:], data[200:247])
+            np.testing.assert_array_equal(mrc.data[0], data[0])
+        # The truncated file is not modified by recovery mode
+        assert os.path.getsize(self.temp_mrc_name) == file_size
+
+    def test_recovery_mode_with_no_data_gives_empty_array(self):
+        self._write_truncated_stack(0)
+        with self.assertWarnsRegex(RuntimeWarning, "truncated"):
+            mrc = MrcMemmap(self.temp_mrc_name, recovery=True)
+        with mrc:
+            assert mrc.data.shape == (0, 32, 32)
+            assert not mrc.data.flags.writeable
+            assert mrc.recovery_info.first_missing_slice == 0
+
     def test_data_is_not_copied_unnecessarily(self):
         """Override test because data has to be copied for mmap."""
         data = np.arange(6, dtype=np.int16).reshape(1, 2, 3)

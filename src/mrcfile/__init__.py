@@ -68,10 +68,12 @@ from .load_functions import (
     read,
     write,
 )
+from .mrcobject import RecoveryInfo
 from .validator import validate
 from .version import __version__
 
 __all__ = [
+    "RecoveryInfo",
     "__version__",
     "mmap",
     "new",

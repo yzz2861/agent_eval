@@ -27,6 +27,9 @@ class GzipMrcFile(MrcFile):
 
     """
 
+    #: Recovery mode is not supported for gzipped files
+    _recovery_supported = False
+
     def __repr__(self) -> str:
         """Return a string representation of the GzipMrcFile object."""
         return f"GzipMrcFile('{self._fileobj.name}', mode='{self._mode}')"

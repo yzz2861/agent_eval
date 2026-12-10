@@ -17,7 +17,11 @@ import os
 import warnings
 from typing import Literal, TextIO
 
+import numpy as np
+
+from . import utils
 from .mrcinterpreter import MrcInterpreter
+from .mrcobject import RecoveryInfo
 
 
 class MrcFile(MrcInterpreter):
@@ -46,7 +50,12 @@ class MrcFile(MrcInterpreter):
 
     """
 
-    def __init__(
+    #: Whether this class supports recovery mode. Compressed subclasses
+    #: override this to :data:`False` because the number of complete slices
+    #: cannot be determined cheaply from a compressed stream.
+    _recovery_supported = True
+
+    def __init__(  # noqa: PLR0913
         self,
         name: str | os.PathLike[str],
         mode: Literal["r", "r+", "w+"] = "r",
@@ -54,6 +63,7 @@ class MrcFile(MrcInterpreter):
         overwrite: bool = False,
         permissive: bool = False,
         header_only: bool = False,
+        recovery: bool = False,
     ) -> None:
         """Initialise a new :class:`MrcFile` object.
 
@@ -76,6 +86,14 @@ class MrcFile(MrcInterpreter):
                 The default is :data:`False`.
             header_only: Only read the header (and extended header) from the
                 file. The default is :data:`False`.
+            recovery: Read the file in recovery mode. If the data block is
+                truncated (for example, because a previous writing process
+                stopped before finishing the file), only the complete slices
+                are read and the incomplete trailing data is ignored. The
+                file is always opened read-only in recovery mode. Details of
+                the recovery are available from the
+                :attr:`~mrcfile.mrcobject.MrcObject.recovery_info` attribute.
+                The default is :data:`False`.
 
         Raises:
             :exc:`ValueError`: If the mode is not one of ``r``, ``r+`` or
@@ -84,6 +102,9 @@ class MrcFile(MrcInterpreter):
                 ``permissive`` is :data:`False`.
             :exc:`ValueError`: If the mode is ``w+``, the file already exists
                 and overwrite is :data:`False`.
+            :exc:`ValueError`: If ``recovery`` is :data:`True` and the mode
+                is ``w+``, or if recovery mode is not supported for this
+                type of file.
             :exc:`OSError`: If the mode is ``r`` or ``r+`` and the file does
                 not exist.
 
@@ -108,8 +129,23 @@ class MrcFile(MrcInterpreter):
                 f"File '{name}' already exists; set overwrite=True to overwrite it"
             )
 
+        if recovery:
+            if not self._recovery_supported:
+                raise ValueError(
+                    f"Recovery mode is not supported by {type(self).__name__}"
+                )
+            if "w" in mode:
+                raise ValueError(
+                    f"Mode '{mode}' not supported in recovery mode;"
+                    " recovery mode is read-only"
+                )
+
         self._mode: Literal["r", "r+", "w+"] = mode
         self._read_only = self._mode == "r"
+        self._recovery = recovery
+        if recovery:
+            # Recovery mode never writes to the file, even for mode 'r+'
+            self._read_only = True
 
         self._open_file(name)
 
@@ -145,6 +181,8 @@ class MrcFile(MrcInterpreter):
             raise RuntimeError(
                 "Cannot read data from an uninitialised or closed MRC object"
             )
+        if self._recovery and self._read_recovery_data():
+            return
         file_size = self._get_file_size()
         # Need to use self.header.nsymbt rather than self.extended_header.nbytes because
         # self.extended_header might be None in permissive read mode. Need to convert to
@@ -163,6 +201,111 @@ class MrcFile(MrcInterpreter):
                     " expected"
                 )
                 warnings.warn(msg, RuntimeWarning)
+
+    def _compute_recovery(
+        self,
+    ) -> tuple[RecoveryInfo, np.dtype, tuple[int, ...]] | None:
+        """Work out how many complete slices can be recovered from the file.
+
+        The number of complete slices is calculated from the file size, so
+        the data block itself does not need to be read first.
+
+        Returns:
+            A 3-tuple of a :class:`~mrcfile.mrcobject.RecoveryInfo` object,
+            the data dtype and the recovered data shape, or :data:`None` if
+            the file is not truncated and can be read normally.
+        """
+        if self.header is None:
+            raise RuntimeError(
+                "Cannot read data from an uninitialised or closed MRC object"
+            )
+        try:
+            dtype = utils.data_dtype_from_header(self.header)
+        except ValueError:
+            # Invalid mode - let the normal read path handle it
+            return None
+
+        declared_shape = utils.data_shape_from_header(self.header)
+        # Need to use self.header.nsymbt rather than
+        # self.extended_header.nbytes because self.extended_header might be
+        # None in permissive read mode.
+        header_nbytes = self.header.nbytes + int(self.header.nsymbt)
+        available_nbytes = max(0, self._get_file_size() - header_nbytes)
+
+        slice_nbytes = declared_shape[-1] * declared_shape[-2] * dtype.itemsize
+        declared_slices = 1
+        for axis_length in declared_shape[:-2]:
+            declared_slices *= axis_length
+        complete_slices = min(available_nbytes // slice_nbytes, declared_slices)
+
+        if complete_slices >= declared_slices:
+            return None
+
+        if len(declared_shape) > 3:
+            # Volume stack: only complete volumes can be recovered
+            mz = declared_shape[1]
+            recovered_slices = complete_slices // mz * mz
+            recovered_shape = (recovered_slices // mz, *declared_shape[1:])
+        else:
+            recovered_slices = complete_slices
+            recovered_shape = (complete_slices, *declared_shape[-2:])
+
+        info = RecoveryInfo(
+            declared_slices=declared_slices,
+            recovered_slices=recovered_slices,
+            first_missing_slice=complete_slices,
+            declared_shape=tuple(int(length) for length in declared_shape),
+            recovered_shape=tuple(int(length) for length in recovered_shape),
+        )
+        return info, dtype, info.recovered_shape
+
+    def _read_recovery_data(self) -> bool:
+        """Read only the complete slices from a truncated data block.
+
+        Returns:
+            :data:`True` if the file was truncated and the complete slices
+            were read, or :data:`False` if the file is not truncated and
+            should be read normally.
+        """
+        recovery = self._compute_recovery()
+        if recovery is None:
+            return False
+        info, dtype, shape = recovery
+        self._recovery_info = info
+
+        nbytes = dtype.itemsize
+        for axis_length in shape:
+            nbytes *= axis_length
+
+        data_arr, bytes_read = self._read_bytearray_from_stream(nbytes)
+        if bytes_read < nbytes:
+            # The file shrank after its size was checked. Trim to the
+            # complete slices that could actually be read.
+            slice_nbytes = shape[-1] * shape[-2] * dtype.itemsize
+            complete_slices = bytes_read // slice_nbytes
+            if len(shape) > 3:
+                shape = (complete_slices // shape[1], *shape[1:])
+            else:
+                shape = (complete_slices, *shape[-2:])
+            nbytes = complete_slices * slice_nbytes
+            data_arr = data_arr[:nbytes]
+            self._recovery_info = info = RecoveryInfo(
+                declared_slices=info.declared_slices,
+                recovered_slices=complete_slices,
+                first_missing_slice=complete_slices,
+                declared_shape=info.declared_shape,
+                recovered_shape=tuple(int(length) for length in shape),
+            )
+
+        self._data = np.frombuffer(data_arr, dtype=dtype).reshape(shape)
+        self._data.flags.writeable = not self._read_only
+        warnings.warn(
+            f"Data block is truncated: recovered {info.recovered_slices} of"
+            f" {info.declared_slices} declared slices; slice"
+            f" {info.first_missing_slice} is missing or incomplete",
+            RuntimeWarning,
+        )
+        return True
 
     def _get_file_size(self) -> int:
         """Return the size of the underlying file object, in bytes."""

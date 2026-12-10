@@ -128,6 +128,25 @@ class MrcMemmap(MrcFile):
             raise RuntimeError(
                 "Cannot read data from an uninitialised or closed MRC object"
             )
+        if self._recovery:
+            recovery = self._compute_recovery()
+            if recovery is not None:
+                info, dtype, shape = recovery
+                self._recovery_info = info
+                if info.recovered_slices == 0:
+                    # No complete slices to map - use an empty read-only
+                    # array instead of trying to map a zero-length block
+                    self._data = np.empty(shape, dtype=dtype)
+                    self._data.flags.writeable = False
+                else:
+                    self._open_memmap(dtype, shape)
+                warnings.warn(
+                    f"Data block is truncated: recovered {info.recovered_slices} of"
+                    f" {info.declared_slices} declared slices; slice"
+                    f" {info.first_missing_slice} is missing or incomplete",
+                    RuntimeWarning,
+                )
+                return
         try:
             dtype = utils.data_dtype_from_header(self.header)
         except ValueError as err:
@@ -171,7 +190,7 @@ class MrcMemmap(MrcFile):
                 raise
 
         # Check if the file is the expected size.
-        if self.data is not None:
+        if self.data is not None and not self._recovery:
             file_size = self._get_file_size()
             remaining_file_size = file_size - header_nbytes
             data_size = self.data.nbytes
@@ -196,7 +215,10 @@ class MrcMemmap(MrcFile):
         change the file contents.
         """
         if self._data is not None:
-            self._data.flush()
+            # The data might be a plain ndarray if it was created by
+            # recovery mode finding no complete slices to map
+            if isinstance(self._data, np.memmap):
+                self._data.flush()
             self._data.flags.writeable = False
             self._data = None
 

@@ -83,6 +83,7 @@ def open(  # noqa: A001
     *,
     permissive: bool = False,
     header_only: bool = False,
+    recovery: bool = False,
 ) -> MrcFile:
     """Open an MRC file.
 
@@ -107,6 +108,13 @@ def open(  # noqa: A001
             :data:`False`.
         header_only: Only read the header (and extended header) from the file.
             The default is :data:`False`.
+        recovery: Read the file in recovery mode. If the data block is
+            truncated (for example, because a previous writing process
+            stopped before finishing the file), only the complete slices
+            are read and the incomplete trailing data is ignored. The file
+            is always opened read-only in recovery mode, and recovery mode
+            is not supported for compressed files. The default is
+            :data:`False`.
 
     Returns:
         An :class:`~mrcfile.mrcfile.MrcFile` object (or a
@@ -120,6 +128,8 @@ def open(  # noqa: A001
         :exc:`ValueError`: If the mode is ``w+`` and the file already exists.
             (Call :func:`new` with ``overwrite=True`` to deliberately overwrite
             an existing file.)
+        :exc:`ValueError`: If ``recovery`` is :data:`True` and the file is
+            compressed, or the mode is ``w+``.
         :exc:`OSError`: If the mode is ``r`` or ``r+`` and the file does not
             exist.
 
@@ -154,7 +164,13 @@ def open(  # noqa: A001
                 NewMrc = GzipMrcFile  # noqa: N806
             elif start[:2] == b"BZ":
                 NewMrc = Bzip2MrcFile  # noqa: N806
-    return NewMrc(name, mode=mode, permissive=permissive, header_only=header_only)
+    return NewMrc(
+        name,
+        mode=mode,
+        permissive=permissive,
+        header_only=header_only,
+        recovery=recovery,
+    )
 
 
 def read(name: str | os.PathLike[str]) -> np.ndarray | None:
@@ -275,6 +291,7 @@ def mmap(
     mode: Literal["r", "r+", "w+"] = "r",
     *,
     permissive: bool = False,
+    recovery: bool = False,
 ) -> MrcMemmap:
     """Open a memory-mapped MRC file.
 
@@ -295,11 +312,17 @@ def mmap(
         mode: The file mode (one of ``r``, ``r+`` or ``w+``).
         permissive: Read the file in permissive mode. The default is
             :data:`False`.
+        recovery: Read the file in recovery mode. If the data block is
+            truncated (for example, because a previous writing process
+            stopped before finishing the file), only the complete slices
+            are mapped and the incomplete trailing data is ignored. The
+            file is always opened read-only in recovery mode. The default
+            is :data:`False`.
 
     Returns:
         An :class:`~mrcfile.mrcmemmap.MrcMemmap` object.
     """
-    return MrcMemmap(name, mode=mode, permissive=permissive)
+    return MrcMemmap(name, mode=mode, permissive=permissive, recovery=recovery)
 
 
 def new_mmap(  # noqa: PLR0913

@@ -29,6 +29,9 @@ class Bzip2MrcFile(MrcFile):
 
     """
 
+    #: Recovery mode is not supported for bzip2-compressed files
+    _recovery_supported = False
+
     def __repr__(self) -> str:
         """Return a string representation of the Bzip2MrcFile object."""
         return f"Bzip2MrcFile('{self._fname}', mode='{self._mode}')"

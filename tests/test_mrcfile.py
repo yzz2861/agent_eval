@@ -307,6 +307,106 @@ class MrcFileTest(test_mrcobject.MrcObjectTest):
         with self.assertRaisesRegex(ValueError, expected_error_msg):
             self.newmrc(self.temp_mrc_name)
 
+    def _write_truncated_stack(self, complete_slices, partial_bytes=0):
+        """Write a 256x32x32 int16 file truncated after the given slices."""
+        data = np.arange(256 * 32 * 32, dtype=np.int16).reshape(256, 32, 32)
+        with self.newmrc(self.temp_mrc_name, mode="w+") as mrc:
+            mrc.set_data(data)
+            mrc.voxel_size = 1.5
+        slice_nbytes = 32 * 32 * 2
+        file_size = 1024 + complete_slices * slice_nbytes + partial_bytes
+        with open(self.temp_mrc_name, "r+b") as f:
+            f.truncate(file_size)
+        return data
+
+    def _skip_if_recovery_unsupported(self):
+        if not self.newmrc._recovery_supported:
+            self.skipTest("recovery mode not supported for this class")
+
+    def test_recovery_mode_recovers_complete_slices(self):
+        self._skip_if_recovery_unsupported()
+        # 247 complete slices plus half of slice 248 (index 247)
+        data = self._write_truncated_stack(247, partial_bytes=1024)
+        # Strict reading still detects the incomplete slice
+        # (The exception message differs between normal and mmap files)
+        expected_error_msg = (
+            "Expected .* bytes in data block but limit is .*"
+            "|mmap length is greater than file size"
+            "|Not enough storage is available"
+            "|Not enough memory resources are available"
+        )
+        with self.assertRaisesRegex(Exception, expected_error_msg):
+            self.newmrc(self.temp_mrc_name)
+        with self.assertWarnsRegex(RuntimeWarning, "truncated"):
+            mrc = self.newmrc(self.temp_mrc_name, recovery=True)
+        with mrc:
+            info = mrc.recovery_info
+            assert info is not None
+            assert info.declared_slices == 256
+            assert info.recovered_slices == 247
+            assert info.first_missing_slice == 247
+            assert info.declared_shape == (256, 32, 32)
+            assert info.recovered_shape == (247, 32, 32)
+            # Header metadata still matches the original slices
+            assert mrc.header.nz == 256
+            assert mrc.header.mode == 1
+            assert mrc.voxel_size.x == 1.5
+            # Only the complete slices are delivered, not the partial one
+            assert mrc.data.shape == (247, 32, 32)
+            assert not mrc.data.flags.writeable
+            np.testing.assert_array_equal(mrc.data, data[:247])
+            # Data can be read starting from any complete slice
+            np.testing.assert_array_equal(mrc.data[100:], data[100:247])
+            np.testing.assert_array_equal(mrc.data[246], data[246])
+
+    def test_recovery_mode_with_only_one_incomplete_slice(self):
+        self._skip_if_recovery_unsupported()
+        data = self._write_truncated_stack(255, partial_bytes=100)
+        with self.assertWarnsRegex(RuntimeWarning, "truncated"):
+            mrc = self.newmrc(self.temp_mrc_name, recovery=True)
+        with mrc:
+            assert mrc.data.shape == (255, 32, 32)
+            assert mrc.recovery_info.declared_slices == 256
+            assert mrc.recovery_info.recovered_slices == 255
+            assert mrc.recovery_info.first_missing_slice == 255
+            np.testing.assert_array_equal(mrc.data, data[:255])
+
+    def test_recovery_mode_with_no_data(self):
+        self._skip_if_recovery_unsupported()
+        self._write_truncated_stack(0)
+        with self.assertWarnsRegex(RuntimeWarning, "truncated"):
+            mrc = self.newmrc(self.temp_mrc_name, recovery=True)
+        with mrc:
+            assert mrc.data.shape == (0, 32, 32)
+            assert not mrc.data.flags.writeable
+            assert mrc.recovery_info.declared_slices == 256
+            assert mrc.recovery_info.recovered_slices == 0
+            assert mrc.recovery_info.first_missing_slice == 0
+
+    def test_recovery_mode_with_complete_file(self):
+        self._skip_if_recovery_unsupported()
+        data = np.arange(12, dtype=np.int16).reshape(3, 4)
+        with self.newmrc(self.temp_mrc_name, mode="w+") as mrc:
+            mrc.set_data(data)
+        with self.newmrc(self.temp_mrc_name, recovery=True) as mrc:
+            assert mrc.recovery_info is None
+            np.testing.assert_array_equal(mrc.data, data)
+
+    def test_recovery_mode_rejects_write_mode(self):
+        self._skip_if_recovery_unsupported()
+        with self.assertRaisesRegex(ValueError, "recovery mode is read-only"):
+            self.newmrc(self.temp_mrc_name, mode="w+", recovery=True)
+
+    def test_recovery_mode_is_read_only_even_for_rplus(self):
+        self._skip_if_recovery_unsupported()
+        self._write_truncated_stack(247)
+        with self.assertWarnsRegex(RuntimeWarning, "truncated"):
+            mrc = self.newmrc(self.temp_mrc_name, mode="r+", recovery=True)
+        with mrc:
+            assert not mrc.data.flags.writeable
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                mrc.set_data(np.zeros((1, 32, 32), dtype=np.int16))
+
     @unittest.skipIf(sys.maxsize <= np.iinfo(np.int32).max, "can't run test on 32-bit")
     def test_data_is_not_read_if_dimensions_are_too_huge(self):
         # Prepare x, y and z counts to try to trigger an out-of-memory error

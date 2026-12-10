@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import warnings
 from datetime import datetime
-from typing import SupportsFloat, SupportsInt, TextIO
+from typing import NamedTuple, SupportsFloat, SupportsInt, TextIO
 
 import numpy as np
 
@@ -28,6 +28,29 @@ from .constants import (
     VOLUME_STACK_SPACEGROUP,
 )
 from .dtypes import HEADER_DTYPE, NSTART_DTYPE, VOXEL_SIZE_DTYPE, get_ext_header_dtype
+
+
+class RecoveryInfo(NamedTuple):
+    """Information about a truncated MRC file opened in recovery mode.
+
+    Attributes:
+        declared_slices: The total number of slices declared in the file's
+            header.
+        recovered_slices: The number of complete slices actually recovered
+            from the file.
+        first_missing_slice: The index of the first slice that is missing or
+            incomplete in the file. All slices before this index are complete;
+            the slice at this index (and any after it) could not be recovered.
+        declared_shape: The full data shape declared in the file's header.
+        recovered_shape: The shape of the recovered data array, containing
+            only the complete slices.
+    """
+
+    declared_slices: int
+    recovered_slices: int
+    first_missing_slice: int
+    declared_shape: tuple[int, ...]
+    recovered_shape: tuple[int, ...]
 
 
 class MrcObject:
@@ -67,6 +90,7 @@ class MrcObject:
     * :attr:`extended_header`
     * :attr:`indexed_extended_header`
     * :attr:`data`
+    * :attr:`recovery_info`
     * :attr:`voxel_size`
     * :attr:`nstart`
 
@@ -116,6 +140,7 @@ class MrcObject:
         self._extended_header: np.ndarray | None = None
         self._data: np.ndarray | None = None
         self._read_only: bool = False
+        self._recovery_info: RecoveryInfo | None = None
 
     def _check_writeable(self) -> None:
         """Check that this MRC object is writeable.
@@ -287,6 +312,16 @@ class MrcObject:
     def data(self) -> np.ndarray | None:
         """Get the data as a :class:`numpy array <numpy.ndarray>` or :data:`None`."""
         return self._data
+
+    @property
+    def recovery_info(self) -> RecoveryInfo | None:
+        """Get information about a truncated file opened in recovery mode.
+
+        This is :data:`None` unless the file was opened with
+        ``recovery=True`` and the data block was found to be truncated. See
+        :class:`RecoveryInfo` for details of the available fields.
+        """
+        return self._recovery_info
 
     def set_data(self, data: np.ndarray) -> None:
         """Replace the data array.

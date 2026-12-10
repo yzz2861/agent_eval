@@ -9,6 +9,8 @@ import bz2
 import os
 import unittest
 
+import numpy as np
+
 from mrcfile.bzip2mrcfile import Bzip2MrcFile
 
 from . import test_mrcfile
@@ -71,6 +73,12 @@ class Bzip2MrcFileTest(test_mrcfile.MrcFileTest):
         # Flush and re-read to ensure underlying file is valid bzip2
         self.mrcobject.flush()
         self.mrcobject._read()
+
+    def test_recovery_mode_is_not_supported(self):
+        with self.newmrc(self.temp_mrc_name, mode="w+") as mrc:
+            mrc.set_data(np.arange(12, dtype=np.int16).reshape(3, 4))
+        with self.assertRaisesRegex(ValueError, "Recovery mode is not supported"):
+            self.newmrc(self.temp_mrc_name, recovery=True)
 
     def test_non_mrc_file_is_rejected(self):
         """Override test to change expected error message."""

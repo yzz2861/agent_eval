@@ -337,6 +337,61 @@ might help you to work out how to approach the problem (start with
 
 .. _CCP-EM mailing list: https://www.jiscmail.ac.uk/CCPEM
 
+.. _recovery-mode:
+
+Recovery read mode
+~~~~~~~~~~~~~~~~~~
+
+Sometimes an MRC file is left truncated because the process writing it
+stopped before finishing - for example, an acquisition program might crash
+after writing only some of the slices declared in the header. Such a file
+cannot be opened normally: the data block is smaller than the header
+declares, so opening it raises an exception (and permissive mode gives up
+on the data block entirely).
+
+To recover the complete slices from a truncated file,
+:func:`~mrcfile.open` and :func:`~mrcfile.mmap` provide an optional
+``recovery`` argument. If this is set to :data:`True` and the data block is
+found to be truncated, only the complete slices are read and the incomplete
+trailing data is ignored. The number of complete slices is calculated from
+the file size, so opening a file in recovery mode does not require reading
+the whole data block first. A warning is issued whenever a truncated file
+is recovered.
+
+.. doctest::
+
+   >>> # Make a file and truncate it after 2 1/2 of its 3 declared slices
+   >>> with mrcfile.new('truncated.mrc') as mrc:
+   ...     mrc.set_data(np.arange(12, dtype=np.int16).reshape(3, 2, 2))
+   >>> import os
+   >>> with open('truncated.mrc', 'r+b') as f:
+   ...     f.truncate(1024 + 2 * 8 + 4)
+   1044
+   >>> # Opening in recovery mode succeeds, with a warning:
+   >>> with warnings.catch_warnings(record=True) as w:
+   ...     mrc = mrcfile.open('truncated.mrc', recovery=True)
+   ...     print(w[0].message)
+   Data block is truncated: recovered 2 of 3 declared slices; slice 2 is missing or incomplete
+   >>> mrc.data.shape
+   (2, 2, 2)
+   >>> mrc.close()
+
+Files opened in recovery mode are always read-only. Details of the recovery
+are available from the
+:attr:`~mrcfile.mrcobject.MrcObject.recovery_info` attribute, including the
+number of slices declared in the header, the number of complete slices
+recovered and the index of the first missing slice:
+
+.. doctest::
+
+   >>> with mrcfile.open('truncated.mrc', recovery=True) as mrc:
+   ...     print(mrc.recovery_info)
+   RecoveryInfo(declared_slices=3, recovered_slices=2, first_missing_slice=2, declared_shape=(3, 2, 2), recovered_shape=(2, 2, 2))
+
+If the file is not truncated, recovery mode behaves exactly like a normal
+read and ``recovery_info`` is :data:`None`. Recovery mode is not supported
+for compressed files.
+
 A note on axis ordering
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1285,3 +1340,9 @@ Methods:
 * :meth:`~mrcfile.mrcfile.MrcFile.validate`
 * :meth:`~mrcfile.mrcinterpreter.MrcInterpreter.flush`
 * :meth:`~mrcfile.mrcinterpreter.MrcInterpreter.close`
+   ...     mrc.set_data(np.arange(12, dtype=np.int16).reshape(3, 2, 2))
+   >>> import os
+   >>> with open('truncated.mrc', 'r+b') as f:
+   ...     mrc.set_data(np.arange(12, dtype=np.int16).reshape(3, 2, 2))
+   >>> import os
+   >>> with open('truncated.mrc', 'r+b') as f:

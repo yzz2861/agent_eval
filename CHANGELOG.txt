@@ -1,6 +1,14 @@
 Change log for mrcfile
 ======================
 
+Unreleased
+----------
+
+* Add recovery read mode (``recovery=True`` in :func:`mrcfile.open` and
+  :func:`mrcfile.mmap`) for reading the complete slices from a file whose
+  data block was truncated, for example because a previous writing process
+  stopped before finishing the file
+
 Version 1.5.4 (2025-01-21)
 --------------------------
 
