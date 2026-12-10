@@ -60,6 +60,41 @@ class MrcMemmapTest(test_mrcfile.MrcFileTest):
         self.mrcobject.set_data(data)
         assert self.mrcobject.data is not data
 
+    def test_setting_extended_header(self):
+        ext = np.empty((5, 10))
+        self.mrcobject.set_extended_header(ext)
+        assert self.mrcobject.extended_header.tobytes() == ext.tobytes()
+        assert self.mrcobject.header.nsymbt == ext.nbytes
+
+    def test_replacing_extended_header_different_size(self):
+        ext = np.array("example extended header", dtype="S")
+        self.mrcobject.set_extended_header(ext)
+        ext2 = np.array("second example extended header", dtype="S")
+        self.mrcobject.set_extended_header(ext2)
+        assert self.mrcobject.extended_header.tobytes() == ext2.tobytes()
+        assert self.mrcobject.header.nsymbt == ext2.nbytes
+
+    def test_replacing_extended_header_same_size(self):
+        ext = np.array("example extended header", dtype="S")
+        self.mrcobject.set_extended_header(ext)
+        ext2 = np.array("EXAMPLE EXTENDED HEADER", dtype="S")
+        self.mrcobject.set_extended_header(ext2)
+        assert self.mrcobject.extended_header.tobytes() == ext2.tobytes()
+        assert self.mrcobject.header.nsymbt == ext2.nbytes
+
+    def test_removing_extended_header(self):
+        data = np.arange(12, dtype=np.int16).reshape(3, 4)
+        extended_header = np.array("example extended header", dtype="S")
+        with self.newmrc(self.temp_mrc_name, mode="w+") as mrc:
+            mrc.set_data(data)
+            mrc.set_extended_header(extended_header)
+        with self.newmrc(self.temp_mrc_name, mode="r+") as mrc:
+            mrc.set_extended_header(np.array(()))
+            mrc.flush()
+            assert mrc.header.nsymbt == 0
+            file_size = os.path.getsize(self.temp_mrc_name)
+            assert file_size == mrc.header.nbytes + mrc.data.nbytes
+
     def test_data_array_cannot_be_changed_after_closing_file(self):
         mrc = self.newmrc(self.temp_mrc_name, mode="w+")
         mrc.set_data(np.arange(12, dtype=np.int16).reshape(3, 4))
