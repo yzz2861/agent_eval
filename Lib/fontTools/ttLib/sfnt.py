@@ -15,17 +15,38 @@ a table's length changes you need to rewrite the whole file anyway.
 
 from __future__ import annotations
 
+import copy
+import os
 from collections.abc import KeysView
 from io import BytesIO, UnsupportedOperation
-from types import SimpleNamespace
 from fontTools.misc.textTools import Tag
 from fontTools.misc import sstruct
 from fontTools.ttLib import TTLibError, TTLibFileIsCollectionError
 import struct
 from collections import OrderedDict
 import logging
+from types import SimpleNamespace
 
 log = logging.getLogger(__name__)
+
+
+def _fileIdentity(file):
+    if not hasattr(file, "fileno"):
+        return None
+    try:
+        stat = os.fstat(file.fileno())
+    except (OSError, UnsupportedOperation, ValueError):
+        return None
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _checkFileIdentity(file, identity, filename):
+    currentIdentity = _fileIdentity(file)
+    if currentIdentity != identity:
+        raise TTLibError(
+            "font file '%s' changed since it was opened; refusing to read a "
+            "different font version" % filename
+        )
 
 
 class SFNTReader(object):
@@ -48,6 +69,7 @@ class SFNTReader(object):
 
     def __init__(self, file, checkChecksums=0, fontNumber=-1, _useLegacyTTC=False):
         self.file = file
+        self._fileIdentity = _fileIdentity(file)
         self.checkChecksums = checkChecksums
 
         self.flavor = None
@@ -149,6 +171,31 @@ class SFNTReader(object):
     def close(self) -> None:
         self.file.close()
 
+    def __copy__(self):
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        return clone
+
+    def __deepcopy__(self, memo):
+        clone = object.__new__(type(self))
+        state = {key: value for key, value in self.__dict__.items() if key != "file"}
+        state = copy.deepcopy(state, memo)
+        if self._fileIdentity is not None:
+            try:
+                duplicate = os.fdopen(os.dup(self.file.fileno()), "rb")
+            except (OSError, UnsupportedOperation, ValueError) as error:
+                raise TTLibError("unable to duplicate lazy font file") from error
+            try:
+                duplicate.seek(self.file.tell())
+            except OSError:
+                duplicate.close()
+                raise
+            state["file"] = duplicate
+        else:
+            state["file"] = self.file
+        clone.__dict__.update(state)
+        return clone
+
     # We define custom __getstate__ and __setstate__ to make SFNTReader pickle-able
     # and deepcopy-able. When a TTFont is loaded as lazy=True, SFNTReader holds a
     # reference to an external file object which is not pickleable. So in __getstate__
@@ -165,12 +212,19 @@ class SFNTReader(object):
         del state["file"]
         state["_filename"] = self.file.name
         state["_filepos"] = self.file.tell()
+        state["_fileIdentity"] = self._fileIdentity
         return state
 
     def __setstate__(self, state):
         if "file" not in state:
-            self.file = open(state.pop("_filename"), "rb")
-            self.file.seek(state.pop("_filepos"))
+            filename = state.pop("_filename")
+            position = state.pop("_filepos")
+            identity = state.get("_fileIdentity")
+            file = open(filename, "rb")
+            if identity is not None:
+                _checkFileIdentity(file, identity, filename)
+            self.file = file
+            self.file.seek(position)
         self.__dict__.update(state)
 
 
