@@ -125,6 +125,8 @@ PACKED_TYPES = [
 WIRE_VARINT = 0
 WIRE_FIXED_64 = 1
 WIRE_LEN_DELIM = 2
+WIRE_START_GROUP = 3
+WIRE_END_GROUP = 4
 WIRE_FIXED_32 = 5
 
 # Mappings of which Proto 3 types correspond to which wire types.
@@ -145,6 +147,21 @@ WIRE_LEN_DELIM_TYPES = [TYPE_STRING, TYPE_BYTES, TYPE_MESSAGE, TYPE_MAP]
 
 # Indicator of message delimitation in streams
 SIZE_DELIMITED = -1
+
+
+# The maximum amount of data read from an underlying stream at once while
+# parsing.  This keeps temporary buffers bounded even for very large unknown
+# fields.  The raw unknown field bytes themselves are still retained so they
+# can be written back unchanged.
+_STREAM_READ_CHUNK_SIZE = 64 * 1024
+
+
+class MessageTruncatedError(EOFError, ValueError):
+    """The stream ended before the declared message record was complete."""
+
+
+class MessageBoundaryError(ValueError):
+    """A message record's declared size is inconsistent with its fields."""
 
 
 # Protobuf datetimes start at the Unix Epoch in 1970 in UTC.
@@ -566,23 +583,248 @@ def _dump_float(value: float) -> Union[float, str]:
     return value
 
 
-def load_varint(stream: "SupportsRead[bytes]") -> Tuple[int, bytes]:
-    """
-    Load a single varint value from a stream. Returns the value and the raw bytes read.
-    """
+class _BoundedReader:
+    """A non-seeking view that never reads past a message record's boundary."""
+
+    __slots__ = ("_stream", "limit", "remaining")
+
+    def __init__(self, stream: "SupportsRead[bytes]", limit: int) -> None:
+        self._stream = stream
+        self.limit = limit
+        self.remaining = limit
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = self.remaining
+        else:
+            size = min(size, self.remaining)
+
+        if size <= 0:
+            return b""
+
+        data = self._stream.read(size)
+        if data is None:
+            data = b""
+        self.remaining -= len(data)
+        return data
+
+
+def _read_varint_impl(
+    stream: "SupportsRead[bytes]", *, eof_is_end: bool = False
+) -> Tuple[Optional[int], Optional[bytes]]:
     result = 0
-    raw = b""
+    raw = bytearray()
     for shift in count(0, 7):
         if shift >= 64:
             raise ValueError("Too many bytes when decoding varint.")
+
         b = stream.read(1)
         if not b:
+            bounded = isinstance(stream, _BoundedReader)
+            if not raw and eof_is_end:
+                if bounded and stream.remaining > 0:
+                    raise MessageTruncatedError(
+                        f"Expected message of size {stream.limit}, but the "
+                        "stream ended before it was complete."
+                    )
+                return None, None
+            if bounded and stream.remaining == 0:
+                raise MessageBoundaryError(
+                    f"Expected message of size {stream.limit}, but the record "
+                    "ended in the middle of a varint field."
+                )
+            if bounded:
+                raise MessageTruncatedError(
+                    f"Expected message of size {stream.limit}, but the "
+                    "stream ended before it was complete."
+                )
             raise EOFError("Stream ended unexpectedly while attempting to load varint.")
+
         raw += b
         b_int = int.from_bytes(b, byteorder="little")
         result |= (b_int & 0x7F) << shift
         if not (b_int & 0x80):
-            return result, raw
+            return result, bytes(raw)
+
+
+def _read_exact(
+    stream: "SupportsRead[bytes]",
+    size: int,
+    *,
+    field_number: Optional[int] = None,
+) -> bytes:
+    """Read exactly ``size`` bytes without reading past a bounded record."""
+    if size == 0:
+        return b""
+
+    bounded = isinstance(stream, _BoundedReader)
+    if bounded and size > stream.remaining:
+        raise MessageBoundaryError(
+            f"Expected message of size {stream.limit}, but field {field_number} "
+            f"requires {size} bytes and only {stream.remaining} remain."
+        )
+
+    chunks = bytearray()
+    left = size
+    while left:
+        chunk = stream.read(min(left, _STREAM_READ_CHUNK_SIZE))
+        if not chunk:
+            if bounded and stream.remaining > 0:
+                raise MessageTruncatedError(
+                    f"Expected message of size {stream.limit}, but the "
+                    "stream ended before it was complete."
+                )
+            if bounded:
+                raise MessageBoundaryError(
+                    f"Expected message of size {stream.limit}, but the record "
+                    "ended before field data was complete."
+                )
+            raise EOFError("Stream ended unexpectedly while reading field data.")
+        chunks += chunk
+        left -= len(chunk)
+
+    return bytes(chunks)
+
+
+def _copy_exact(
+    stream: "SupportsRead[bytes]",
+    size: int,
+    sink: Optional[bytearray],
+    *,
+    field_number: Optional[int] = None,
+) -> None:
+    """Copy exactly ``size`` bytes to ``sink`` using bounded temporary reads."""
+    if size == 0:
+        return
+
+    bounded = isinstance(stream, _BoundedReader)
+    if bounded and size > stream.remaining:
+        raise MessageBoundaryError(
+            f"Expected message of size {stream.limit}, but field {field_number} "
+            f"requires {size} bytes and only {stream.remaining} remain."
+        )
+
+    left = size
+    while left:
+        chunk = stream.read(min(left, _STREAM_READ_CHUNK_SIZE))
+        if not chunk:
+            if bounded and stream.remaining > 0:
+                raise MessageTruncatedError(
+                    f"Expected message of size {stream.limit}, but the "
+                    "stream ended before it was complete."
+                )
+            if bounded:
+                raise MessageBoundaryError(
+                    f"Expected message of size {stream.limit}, but the record "
+                    "ended before field data was complete."
+                )
+            raise EOFError("Stream ended unexpectedly while reading field data.")
+        if sink is not None:
+            sink += chunk
+        left -= len(chunk)
+
+
+def _consume_group(
+    stream: "SupportsRead[bytes]",
+    field_number: int,
+    *,
+    keep: bool,
+    sink: Optional[bytearray],
+) -> Tuple[None, Optional[bytes]]:
+    body = bytearray() if keep else None
+    while True:
+        nested_number, nested_wire, tag_raw = _read_tag(stream)
+        if keep:
+            body += tag_raw
+        if sink is not None:
+            sink += tag_raw
+
+        if nested_wire == WIRE_END_GROUP:
+            if nested_number != field_number:
+                raise MessageBoundaryError(
+                    f"End group for field {nested_number} does not match "
+                    f"start group for field {field_number}."
+                )
+            return None, bytes(body) if body is not None else None
+
+        _, value_raw = _consume_value(
+            stream,
+            nested_wire,
+            field_number=nested_number,
+            keep=keep,
+            sink=sink,
+        )
+        if keep and value_raw is not None:
+            body += value_raw
+
+
+def _consume_value(
+    stream: "SupportsRead[bytes]",
+    wire_type: int,
+    *,
+    field_number: Optional[int],
+    keep: bool,
+    sink: Optional[bytearray],
+) -> Tuple[Any, Optional[bytes]]:
+    if wire_type == WIRE_VARINT:
+        value, raw = _read_varint_impl(stream)
+        assert raw is not None
+        if sink is not None:
+            sink += raw
+        return value, raw if keep else None
+
+    if wire_type == WIRE_FIXED_64:
+        if keep:
+            value = _read_exact(stream, 8, field_number=field_number)
+            return value, value
+        _copy_exact(stream, 8, sink, field_number=field_number)
+        return None, None
+
+    if wire_type == WIRE_LEN_DELIM:
+        length, length_raw = _read_varint_impl(stream)
+        assert length is not None and length_raw is not None
+        if sink is not None:
+            sink += length_raw
+        if keep:
+            value = _read_exact(stream, length, field_number=field_number)
+            return value, length_raw + value
+        _copy_exact(stream, length, sink, field_number=field_number)
+        return None, None
+
+    if wire_type == WIRE_FIXED_32:
+        if keep:
+            value = _read_exact(stream, 4, field_number=field_number)
+            return value, value
+        _copy_exact(stream, 4, sink, field_number=field_number)
+        return None, None
+
+    if wire_type == WIRE_START_GROUP:
+        if field_number is None:
+            raise MessageBoundaryError("A group field must have a field number.")
+        return _consume_group(stream, field_number, keep=keep, sink=sink)
+
+    if wire_type == WIRE_END_GROUP:
+        raise MessageBoundaryError("Unexpected end-group tag.")
+
+    raise MessageBoundaryError(f"Unsupported protobuf wire type {wire_type}.")
+
+
+def _read_tag(
+    stream: "SupportsRead[bytes]", *, eof_is_end: bool = False
+) -> Tuple[int, int, bytes]:
+    number_wire, raw = _read_varint_impl(stream, eof_is_end=eof_is_end)
+    if number_wire is None or raw is None:
+        raise EOFError("Stream ended unexpectedly while reading a field tag.")
+    return number_wire >> 3, number_wire & 0x7, raw
+
+
+def load_varint(stream: "SupportsRead[bytes]") -> Tuple[int, bytes]:
+    """
+    Load a single varint value from a stream. Returns the value and the raw bytes read.
+    """
+    value, raw = _read_varint_impl(stream)
+    assert value is not None and raw is not None
+    return value, raw
 
 
 def decode_varint(buffer: bytes, pos: int) -> Tuple[int, int]:
@@ -604,32 +846,56 @@ class ParsedField:
     raw: bytes
 
 
-def load_fields(stream: "SupportsRead[bytes]") -> Generator[ParsedField, None, None]:
+def _iter_fields(
+    stream: "SupportsRead[bytes]",
+    known_numbers: Optional[Mapping[int, Any]] = None,
+    unknown_sink: Optional[bytearray] = None,
+) -> Generator[ParsedField, None, None]:
     while True:
-        try:
-            num_wire, raw = load_varint(stream)
-        except EOFError:
+        number_wire, raw_tag = _read_varint_impl(stream, eof_is_end=True)
+        if number_wire is None or raw_tag is None:
             return
-        number = num_wire >> 3
-        wire_type = num_wire & 0x7
 
-        decoded: Any = None
-        if wire_type == WIRE_VARINT:
-            decoded, r = load_varint(stream)
-            raw += r
-        elif wire_type == WIRE_FIXED_64:
-            decoded = stream.read(8)
-            raw += decoded
-        elif wire_type == WIRE_LEN_DELIM:
-            length, r = load_varint(stream)
-            decoded = stream.read(length)
-            raw += r
-            raw += decoded
-        elif wire_type == WIRE_FIXED_32:
-            decoded = stream.read(4)
-            raw += decoded
+        number = number_wire >> 3
+        wire_type = number_wire & 0x7
+        if number == 0:
+            raise MessageBoundaryError("Protobuf field number 0 is invalid.")
+        if wire_type == WIRE_END_GROUP:
+            raise MessageBoundaryError("Unexpected end-group tag.")
 
-        yield ParsedField(number=number, wire_type=wire_type, value=decoded, raw=raw)
+        known = (
+            known_numbers is None
+            or number in known_numbers
+            and wire_type not in (WIRE_START_GROUP, WIRE_END_GROUP)
+        )
+        if known:
+            value, value_raw = _consume_value(
+                stream,
+                wire_type,
+                field_number=number,
+                keep=True,
+                sink=None,
+            )
+            yield ParsedField(
+                number=number,
+                wire_type=wire_type,
+                value=value,
+                raw=raw_tag + (value_raw or b""),
+            )
+        else:
+            if unknown_sink is not None:
+                unknown_sink += raw_tag
+            _consume_value(
+                stream,
+                wire_type,
+                field_number=number,
+                keep=False,
+                sink=unknown_sink,
+            )
+
+
+def load_fields(stream: "SupportsRead[bytes]") -> Generator[ParsedField, None, None]:
+    yield from _iter_fields(stream)
 
 
 def parse_fields(value: bytes) -> Generator[ParsedField, None, None]:
@@ -756,7 +1022,7 @@ class Message(ABC):
     """
 
     _serialized_on_wire: bool
-    _unknown_fields: bytes
+    _unknown_fields: Union[bytes, bytearray]
     _group_current: Dict[str, str]
     _betterproto_meta: ClassVar[ProtoClassMetadata]
 
@@ -1285,80 +1551,84 @@ class Message(ABC):
         --------
         :class:`Message`
             The initialized message.
+
+        Raises
+        ------
+        MessageTruncatedError
+            The stream ended before the declared message size was reached.
+        MessageBoundaryError
+            A field crosses or does not exactly fill the declared message size.
         """
         # If the message is delimited, parse the message delimiter
         if size == SIZE_DELIMITED:
             size, _ = load_varint(stream)
 
+        if size is not None and size < 0:
+            raise ValueError(f"Invalid message size {size}.")
+
         # Got some data over the wire
         self._serialized_on_wire = True
         proto_meta = self._betterproto
-        read = 0
-        for parsed in load_fields(stream):
-            field_name = proto_meta.field_name_by_number.get(parsed.number)
-            if not field_name:
-                self._unknown_fields += parsed.raw
-                continue
+        reader = _BoundedReader(stream, size) if size is not None else stream
+        unknown_sink = bytearray(self._unknown_fields)
+        unknown_size = len(unknown_sink)
+        try:
+            for parsed in _iter_fields(
+                reader, proto_meta.field_name_by_number, unknown_sink
+            ):
+                field_name = proto_meta.field_name_by_number.get(parsed.number)
+                if not field_name:
+                    continue
 
-            meta = proto_meta.meta_by_field_name[field_name]
+                meta = proto_meta.meta_by_field_name[field_name]
 
-            value: Any
-            if parsed.wire_type == WIRE_LEN_DELIM and meta.proto_type in PACKED_TYPES:
-                # This is a packed repeated field.
-                pos = 0
-                value = []
-                while pos < len(parsed.value):
-                    if meta.proto_type in (TYPE_FLOAT, TYPE_FIXED32, TYPE_SFIXED32):
-                        decoded, pos = parsed.value[pos : pos + 4], pos + 4
-                        wire_type = WIRE_FIXED_32
-                    elif meta.proto_type in (TYPE_DOUBLE, TYPE_FIXED64, TYPE_SFIXED64):
-                        decoded, pos = parsed.value[pos : pos + 8], pos + 8
-                        wire_type = WIRE_FIXED_64
-                    else:
-                        decoded, pos = decode_varint(parsed.value, pos)
-                        wire_type = WIRE_VARINT
-                    decoded = self._postprocess_single(
-                        wire_type, meta, field_name, decoded
-                    )
-                    value.append(decoded)
-            else:
-                value = self._postprocess_single(
-                    parsed.wire_type, meta, field_name, parsed.value
-                )
-
-            try:
-                current = getattr(self, field_name)
-            except AttributeError:
-                current = self._get_field_default(field_name)
-                setattr(self, field_name, current)
-
-            if meta.proto_type == TYPE_MAP:
-                # Value represents a single key/value pair entry in the map.
-                current[value.key] = value.value
-            elif isinstance(current, list) and not isinstance(value, list):
-                current.append(value)
-            else:
-                setattr(self, field_name, value)
-
-            # If we have now loaded the expected length of the message, stop
-            if size is not None:
-                prev = read
-                read += len(parsed.raw)
-                if read == size:
-                    break
-                elif read > size:
-                    raise ValueError(
-                        f"Expected message of size {size}, can only read "
-                        f"either {prev} or {read} bytes - there is no "
-                        "message of the expected size in the stream."
+                value: Any
+                if (
+                    parsed.wire_type == WIRE_LEN_DELIM
+                    and meta.proto_type in PACKED_TYPES
+                ):
+                    # This is a packed repeated field.
+                    pos = 0
+                    value = []
+                    while pos < len(parsed.value):
+                        if meta.proto_type in (TYPE_FLOAT, TYPE_FIXED32, TYPE_SFIXED32):
+                            decoded, pos = parsed.value[pos : pos + 4], pos + 4
+                            wire_type = WIRE_FIXED_32
+                        elif meta.proto_type in (
+                            TYPE_DOUBLE,
+                            TYPE_FIXED64,
+                            TYPE_SFIXED64,
+                        ):
+                            decoded, pos = parsed.value[pos : pos + 8], pos + 8
+                            wire_type = WIRE_FIXED_64
+                        else:
+                            decoded, pos = decode_varint(parsed.value, pos)
+                            wire_type = WIRE_VARINT
+                        decoded = self._postprocess_single(
+                            wire_type, meta, field_name, decoded
+                        )
+                        value.append(decoded)
+                else:
+                    value = self._postprocess_single(
+                        parsed.wire_type, meta, field_name, parsed.value
                     )
 
-        if size is not None and read < size:
-            raise ValueError(
-                f"Expected message of size {size}, but was only able to "
-                f"read {read} bytes - the stream may have ended too soon,"
-                " or the expected size may have been incorrect."
-            )
+                try:
+                    current = getattr(self, field_name)
+                except AttributeError:
+                    current = self._get_field_default(field_name)
+                    setattr(self, field_name, current)
+
+                if meta.proto_type == TYPE_MAP:
+                    # Value represents a single key/value pair entry in the map.
+                    current[value.key] = value.value
+                elif isinstance(current, list) and not isinstance(value, list):
+                    current.append(value)
+                else:
+                    setattr(self, field_name, value)
+        finally:
+            if len(unknown_sink) != unknown_size:
+                self._unknown_fields = unknown_sink
 
         return self
 
