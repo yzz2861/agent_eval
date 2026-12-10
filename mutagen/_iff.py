@@ -116,6 +116,7 @@ class IffChunk(object):
         self._fileobj = fileobj
         self.id = id
         self.data_size = data_size
+        self.header_data_size = data_size
         self.parent_chunk = parent_chunk
         self.data_offset = fileobj.tell()
         self.offset = self.data_offset - self.HEADER_SIZE
