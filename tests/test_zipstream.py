@@ -11,6 +11,7 @@ import os
 import random
 import sys
 import time
+import tracemalloc
 import zipfile
 import zlib
 
@@ -1727,6 +1728,59 @@ def test_sized_zipstream_size_while_adding(monkeypatch, files, zip64):
     assert len(zf.infolist()) == len(files)
     for f in files:
         _verify_zip_contains(zf, f)
+
+
+def test_footer_only_contains_completed_members():
+    """A footer must index only members whose data has already been sent"""
+    partial = ZipStream()
+    complete = ZipStream()
+    for index in range(4):
+        data = str(index).encode("ascii")
+        partial.add(data, f"{index}.txt")
+        complete.add(data, f"{index}.txt")
+
+    partial_data = b"".join(partial.file())
+    partial_data += b"".join(partial.file())
+    partial_data += b"".join(partial.footer())
+    partial_archive = _get_zip(partial_data)
+    assert [x.filename for x in partial_archive.infolist()] == ["0.txt", "1.txt"]
+    assert [partial_archive.read(x) for x in partial_archive.infolist()] == [b"0", b"1"]
+
+    data = b"".join(complete.all_files())
+    data += b"".join(complete.footer())
+
+    zf = _get_zip(data)
+    assert [x.filename for x in zf.infolist()] == ["0.txt", "1.txt", "2.txt", "3.txt"]
+    assert [zf.read(x) for x in zf.infolist()] == [b"0", b"1", b"2", b"3"]
+
+
+def test_many_small_members_have_bounded_output_memory(tmp_path):
+    """Keep output-phase metadata bounded for thousands of tiny members"""
+    count = 3700
+    output_path = tmp_path / "many-small.zip"
+    zs = ZipStream()
+    for index in range(count):
+        zs.add(b"x", f"member-{index:04d}.dat")
+
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        with open(str(output_path), "wb") as fp:
+            for chunk in zs.finalize():
+                fp.write(chunk)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak - before <= 768 * 1024
+
+    with zipfile.ZipFile(str(output_path)) as zf:
+        infos = zf.infolist()
+        assert len(infos) == count
+        assert [x.filename for x in infos] == [
+            f"member-{index:04d}.dat" for index in range(count)
+        ]
+        assert all(zf.read(x) == b"x" for x in infos)
 
 
 # Warning: skipped because it creates a 4GB+ temp file

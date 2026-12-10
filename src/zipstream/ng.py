@@ -18,7 +18,7 @@ from zipfile import (
     # Classes
     ZipInfo,
     # Constants
-    ZIP_STORED, ZIP64_LIMIT, ZIP_FILECOUNT_LIMIT, ZIP_MAX_COMMENT,
+    ZIP_STORED, ZIP64_LIMIT, ZIP_FILECOUNT_LIMIT, ZIP_MAX_COMMENT, DEFAULT_VERSION,
     ZIP64_VERSION, BZIP2_VERSION, ZIP_BZIP2, LZMA_VERSION, ZIP_LZMA,
     ZIP_DEFLATED,
     # Byte sequence constants
@@ -48,6 +48,12 @@ _FLAG_UTF8_FILENAME = 1 << 11
 # Note that when compressing data the compressor will operate on bigger chunks
 # than this - it keeps a cache as new chunks are fed to it.
 READ_BUFFER = 1024 * 64  # 64K
+
+# Compact records used to store the information required to generate central
+# directory headers after file data has already been streamed.
+_STREAMED_INFO_FORMAT = "<HBBBBBIIQQQHIIHHH"
+_STREAMED_INFO_SIZE = struct.calcsize(_STREAMED_INFO_FORMAT)
+_COMPRESS_LEVEL_UNKNOWN = 0xFFFF
 
 # Min and max dates the Zip format can support
 MIN_DATE = (1980, 1, 1, 0, 0, 0)
@@ -136,6 +142,126 @@ def _timestamp_to_dos(ts):
         (ts[0] - 1980) << 9 | ts[1] << 5 | ts[2],
         ts[3] << 11 | ts[4] << 5 | (ts[5] // 2)
     )
+
+
+def _pack_streamed_info(zinfo):
+    """Pack the metadata needed to generate a streamed member's directory entry"""
+    filename, flag_bits = zinfo._encodeFilenameFlags()
+    compress_level = getattr(zinfo, "_compresslevel", None)
+    if compress_level is None:
+        compress_level = _COMPRESS_LEVEL_UNKNOWN
+
+    return struct.pack(
+        _STREAMED_INFO_FORMAT,
+        zinfo.date_time[0], zinfo.date_time[1], zinfo.date_time[2],
+        zinfo.date_time[3], zinfo.date_time[4], zinfo.date_time[5],
+        zinfo.CRC,
+        flag_bits,
+        zinfo.header_offset,
+        zinfo.file_size,
+        zinfo.compress_size,
+        zinfo.compress_type,
+        zinfo.internal_attr,
+        zinfo.external_attr,
+        compress_level,
+        zinfo.extract_version,
+        len(filename),
+    ) + filename
+
+
+def _unpack_streamed_info(data, offset):
+    """Unpack one compact streamed-member record from data at offset"""
+    (
+        year, month, day, hour, minute, second,
+        crc, flag_bits, header_offset,
+        file_size, compress_size, compress_type,
+        internal_attr, external_attr, compress_level, version,
+        filename_size,
+    ) = struct.unpack_from(_STREAMED_INFO_FORMAT, data, offset)
+    offset += _STREAMED_INFO_SIZE
+
+    filename_bytes = bytes(data[offset:offset + filename_size])
+    offset += filename_size
+    if flag_bits & _FLAG_UTF8_FILENAME:
+        filename = filename_bytes.decode("utf-8")
+    else:
+        filename = filename_bytes.decode("ascii")
+
+    if compress_level == _COMPRESS_LEVEL_UNKNOWN:
+        compress_level = None
+
+    return (
+        (year, month, day, hour, minute, second),
+        crc, flag_bits, header_offset,
+        file_size, compress_size, compress_type,
+        internal_attr, external_attr, compress_level, version,
+        filename, filename_bytes,
+    ), offset
+
+
+def _iter_streamed_infos(data):
+    """Iterate compact streamed-member records without retaining decoded objects"""
+    offset = 0
+    while offset < len(data):
+        info, offset = _unpack_streamed_info(data, offset)
+        yield info
+
+
+def _streamed_central_directory_header(info):
+    """Build one central directory header from compact member metadata"""
+    (
+        date_time, crc, flag_bits, header_offset,
+        file_size, compress_size, compress_type,
+        internal_attr, external_attr, compress_level, version,
+        filename, filename_bytes,
+    ) = info
+
+    dosdate, dostime = _timestamp_to_dos(date_time)
+    extra = []
+
+    if max(file_size, compress_size) > ZIP64_LIMIT:
+        extra.extend((file_size, compress_size))
+        central_file_size = 0xFFFFFFFF
+        central_compress_size = 0xFFFFFFFF
+    else:
+        central_file_size = file_size
+        central_compress_size = compress_size
+
+    if header_offset > ZIP64_LIMIT:
+        extra.append(header_offset)
+        central_header_offset = 0xFFFFFFFF
+    else:
+        central_header_offset = header_offset
+
+    extra_data = b""
+    if extra:
+        extra_data = struct.pack(
+            "<HH" + "Q" * len(extra), 1, 8 * len(extra), *extra
+        )
+
+    centdir = struct.pack(
+        structCentralDir,
+        stringCentralDir,
+        version,
+        3,  # ZIP files created by this library use Unix semantics
+        version,
+        0,
+        flag_bits,
+        compress_type,
+        dostime,
+        dosdate,
+        crc,
+        central_compress_size,
+        central_file_size,
+        len(filename_bytes),
+        len(extra_data),
+        0,
+        0,
+        internal_attr,
+        external_attr,
+        central_header_offset
+    )
+    return centdir + filename_bytes + extra_data
 
 
 class ZipStreamInfo(ZipInfo):
@@ -587,8 +713,9 @@ class ZipStream:
         self._comment = b""
         self._last_modified = None
 
-        # For adding files
-        self._filelist = []
+        # Compact metadata for files that have already been streamed
+        self._filelist = bytearray()
+        self._file_count = 0
         self._queue = collections.deque()
 
         # For calculating the size
@@ -902,7 +1029,7 @@ class ZipStream:
 
     def is_empty(self):
         """Check if any files have been added to the ZipStream"""
-        return not self._queue and not self._filelist
+        return not self._queue and not self._file_count
 
     def num_queued(self):
         """The number of files queued up to be added to the stream"""
@@ -910,7 +1037,7 @@ class ZipStream:
 
     def num_streamed(self):
         """The number of files that have already been added to the stream"""
-        return len(self._filelist)
+        return self._file_count
 
     def info_list(self):
         """Get a list of dicts containing data about each file in the ZipStream
@@ -929,17 +1056,17 @@ class ZipStream:
         with self._gen_lock:
             info = [
                 {
-                    "name": x.filename,
-                    "size": x.file_size,
-                    "compressed_size": x.compress_size,
-                    "datetime": x.date_time,
-                    "is_dir": x.is_dir(),
-                    "CRC": x.CRC,
-                    "compress_type": x.compress_type,
-                    "compress_level": getattr(x, "_compresslevel", None),  # <3.7 compat
+                    "name": x[11],
+                    "size": x[4],
+                    "compressed_size": x[5],
+                    "datetime": x[0],
+                    "is_dir": x[11][-1] == "/",
+                    "CRC": x[1],
+                    "compress_type": x[6],
+                    "compress_level": x[9],
                     "streamed": True,
                 }
-                for x in self._filelist
+                for x in _iter_streamed_infos(self._filelist)
             ]
             for x in self._queue:
                 is_dir = x["arcname"][-1] == "/"
@@ -977,19 +1104,24 @@ class ZipStream:
             "version. Use ZipStream.info_list instead",
             DeprecationWarning,
         )
-        return [
-            {
-                "name": x.filename,
-                "size": x.file_size,
-                "compressed_size": x.compress_size,
-                "datetime": datetime.datetime(*x.date_time).isoformat(),
-                "CRC": x.CRC,
-                "compress_type": x.compress_type,
-                "compress_level": getattr(x, "_compresslevel", None),  # <3.7 compat
-                "extract_version": x.extract_version,
-            }
-            for x in self._filelist
-        ]
+        result = []
+        for (
+            date_time, crc, _flag_bits, _header_offset,
+            file_size, compress_size, compress_type,
+            _internal_attr, _external_attr, compress_level, version,
+            filename, _filename_bytes,
+        ) in _iter_streamed_infos(self._filelist):
+            result.append({
+                "name": filename,
+                "size": file_size,
+                "compressed_size": compress_size,
+                "datetime": datetime.datetime(*date_time).isoformat(),
+                "CRC": crc,
+                "compress_type": compress_type,
+                "compress_level": compress_level,
+                "extract_version": version,
+            })
+        return result
 
     @classmethod
     def from_path(cls, path, *, compress_type=ZIP_STORED, compress_level=None, sized=None, **kwargs):
@@ -1157,7 +1289,8 @@ class ZipStream:
                     "actual size did not match the computed size".format(arcname)
                 )
 
-        self._filelist.append(zinfo)
+        self._filelist.extend(_pack_streamed_info(zinfo))
+        self._file_count += 1
 
     def _gen_archive_footer(self):
         """Yield data for the end of central directory record"""
@@ -1168,12 +1301,12 @@ class ZipStream:
 
         # Write central directory file headers
         centDirOffset = self._pos
-        for zinfo in self._filelist:
-            yield self._track(zinfo._central_directory_header_data())
+        for info in _iter_streamed_infos(self._filelist):
+            yield self._track(_streamed_central_directory_header(info))
 
         # Write end of central directory record
         zip64EndRecStart = self._pos
-        centDirCount = len(self._filelist)
+        centDirCount = self._file_count
         centDirSize = zip64EndRecStart - centDirOffset
         if (centDirCount >= ZIP_FILECOUNT_LIMIT or
             centDirOffset > ZIP64_LIMIT or
