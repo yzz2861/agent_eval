@@ -23,7 +23,7 @@ from typing import Type
 
 from mutagen import FileType
 from mutagen._util import cdata, resize_bytes, MutagenError, loadfile, \
-    seek_end, bchr, reraise
+    seek_end, bchr, reraise, get_size
 from mutagen._file import StreamInfo
 from mutagen._tags import Tags
 
@@ -32,6 +32,442 @@ class error(MutagenError):
     """Ogg stream parsing errors."""
 
     pass
+
+
+class _OggPageTruncated(error):
+    """A page header or body was cut short."""
+
+    def __init__(self, message, offset=None):
+        super().__init__(message)
+        self.offset = offset
+
+
+def _ogg_page_crc(header, lacing_data, body):
+    """Return the four Ogg CRC bytes for a page."""
+
+    data = header + lacing_data + body
+    # Python's CRC is swapped relative to Ogg's needs.
+    crc = (~zlib.crc32(data.translate(cdata.bitswap), -1)) & 0xffffffff
+    # Although we're using to_uint_be, this actually makes the CRC
+    # a proper le integer, since Python's CRC is byteswapped.
+    return cdata.to_uint_be(crc).translate(cdata.bitswap)
+
+
+def _renumbered_header(header, sequence, body):
+    """Return only the header bytes for a page with a new sequence."""
+
+    prefix = struct.pack(
+        "<4sBBqIIi", b"OggS", header.version, header.type_flags,
+        header.position, header.serial, sequence, 0) + bchr(header.segments)
+    data = prefix + header.lacing + body
+    crc = _ogg_page_crc(prefix, header.lacing, body)
+    return (data[:22] + crc + data[26:])[:27 + header.segments]
+
+
+class OggPageHeader(object):
+    """A page header without its body.
+
+    This is the same information :class:`OggPage` exposes, but reading it
+    only touches the fixed header and the lacing table.  The body is skipped
+    so callers can build an index of a multiplexed stream without reading
+    unrelated tracks.
+
+    Attributes:
+        offset (int): offset of the page in the file
+        size (int): total page size, including the body
+        body_offset (int): offset of the first body byte
+        body_size (int): size of the body
+        lacing (bytes): raw lacing table
+        segments (int): number of lacing values
+        truncated (bool): the body extends past the end of the file
+    """
+
+    version = 0
+    type_flags = 0
+    position = 0
+    serial = 0
+    sequence = 0
+    offset = None
+    body_offset = 0
+    body_size = 0
+    lacing = b""
+    segments = 0
+    crc = 0
+    crc_bytes = b""
+    complete = True
+    truncated = False
+
+    def __init__(self, fileobj=None, file_size=None):
+        if fileobj is None:
+            return
+
+        self.offset = fileobj.tell()
+        header = fileobj.read(27)
+
+        if len(header) == 0:
+            raise EOFError
+        if len(header) < 27:
+            if all(byte == 0 for byte in header):
+                raise EOFError
+            if header.startswith(b"OggS"):
+                raise _OggPageTruncated(
+                    "unable to read full header; got %r" % header,
+                    self.offset)
+            raise error("unable to read full header; got %r" % header)
+
+        try:
+            (oggs, self.version, self.type_flags, self.position,
+             self.serial, self.sequence, self.crc,
+             self.segments) = struct.unpack("<4sBBqIIiB", header)
+        except struct.error:
+            raise error("unable to read full header; got %r" % header)
+
+        if oggs != b"OggS":
+            raise error("read %r, expected %r, at 0x%x" % (
+                oggs, b"OggS", self.offset))
+        if self.version != 0:
+            raise error("version %r unsupported" % self.version)
+
+        self.crc_bytes = header[22:26]
+        lacing = fileobj.read(self.segments)
+        if len(lacing) != self.segments:
+            raise _OggPageTruncated(
+                "unable to read %r lacing bytes" % self.segments,
+                self.offset)
+
+        self.lacing = lacing
+        total = 0
+        packet_ends = []
+        for value in bytearray(lacing):
+            total += value
+            if value < 255:
+                packet_ends.append(total)
+                total = 0
+        if total:
+            packet_ends.append(total)
+
+        self.packet_ends = packet_ends
+        self.body_size = sum(packet_ends)
+        self.body_offset = fileobj.tell()
+        self.size = 27 + self.segments + self.body_size
+        self.complete = not (lacing and lacing[-1] == 255)
+
+        body_end = self.body_offset + self.body_size
+        if file_size is not None and body_end > file_size:
+            self.truncated = True
+            fileobj.seek(file_size, 0)
+        else:
+            fileobj.seek(self.body_size, 1)
+
+    @property
+    def continued(self):
+        return cdata.test_bit(self.type_flags, 0)
+
+    @property
+    def first(self):
+        return cdata.test_bit(self.type_flags, 1)
+
+    @property
+    def last(self):
+        return cdata.test_bit(self.type_flags, 2)
+
+    def read_body(self, fileobj):
+        """Read and return this page's body without parsing it."""
+
+        if self.truncated:
+            raise _OggPageTruncated("unable to read full data", self.offset)
+        fileobj.seek(self.body_offset, 0)
+        body = fileobj.read(self.body_size)
+        if len(body) != self.body_size:
+            raise _OggPageTruncated("unable to read full data", self.offset)
+        return body
+
+    def read_page(self, fileobj, allow_truncated=False, file_size=None):
+        """Read the body and return a full :class:`OggPage`.
+
+        With ``allow_truncated`` a short tail page is represented with only
+        the packets that are complete in the bytes which are present.
+        """
+
+        if self.truncated and not allow_truncated:
+            raise _OggPageTruncated("unable to read full data", self.offset)
+        fileobj.seek(self.body_offset, 0)
+        body = fileobj.read(self.body_size)
+        if len(body) != self.body_size and not allow_truncated:
+            raise _OggPageTruncated("unable to read full data", self.offset)
+
+        ends = list(self.packet_ends)
+        page_complete = self.complete
+        if self.truncated:
+            if not self.complete and ends:
+                ends = ends[:-1]
+            available = len(body)
+            ends = [end for end in ends if end <= available]
+            page_complete = True
+        if not ends and self.packet_ends:
+            return None
+
+        page = OggPage()
+        page.version = self.version
+        page.position = self.position
+        page.serial = self.serial
+        page.sequence = self.sequence
+        page.offset = self.offset
+        page.complete = page_complete
+        page.continued = self.continued
+        page.first = self.first
+        page.last = self.last
+        start = 0
+        packets = []
+        for end in ends:
+            packets.append(body[start:end])
+            start = end
+        page.packets = packets
+        return page
+
+
+class OggPageIndex(object):
+    """A header-only index of an Ogg file.
+
+    ``scan`` only reads page headers and lacing tables.  Page bodies are
+    skipped with ``seek`` and are read later, on demand.
+
+    A cut-off final page is recorded instead of aborting the scan so all
+    complete pages before it remain usable.
+    """
+
+    def __init__(self, pages=None, start=0, file_size=None,
+                 truncated_offset=None, truncated_size=0,
+                 invalid_error=None):
+        self.pages = list(pages or [])
+        self.start = start
+        self.file_size = file_size
+        self.truncated_offset = truncated_offset
+        self.truncated_size = truncated_size
+        self.invalid_error = invalid_error
+
+    @classmethod
+    def scan(cls, fileobj, start=None, strict=True, file_size=None):
+        """Build an index starting at the current position.
+
+        Invalid data raises :class:`error` if ``strict`` is true.  A partial
+        final page never raises; it is recorded in ``truncated_offset``.
+        """
+
+        old_pos = fileobj.tell()
+        if start is None:
+            start = old_pos
+        if file_size is None:
+            try:
+                file_size = get_size(fileobj)
+            except (IOError, OSError):
+                file_size = None
+
+        pages = []
+        truncated_offset = None
+        truncated_size = 0
+        invalid_error = None
+        offset = start
+
+        try:
+            while file_size is None or offset < file_size:
+                fileobj.seek(offset, 0)
+                try:
+                    page = OggPageHeader(fileobj, file_size=file_size)
+                except EOFError:
+                    break
+                except _OggPageTruncated:
+                    truncated_offset = offset
+                    if file_size is not None:
+                        truncated_size = file_size - offset
+                    break
+                except error as exc:
+                    invalid_error = exc
+                    if strict:
+                        raise
+                    break
+
+                pages.append(page)
+                if page.truncated:
+                    truncated_offset = offset
+                    if file_size is not None:
+                        truncated_size = file_size - offset
+                    break
+                offset = page.offset + page.size
+        finally:
+            fileobj.seek(old_pos, 0)
+
+        return cls(pages, start, file_size, truncated_offset,
+                   truncated_size, invalid_error)
+
+    build = scan
+    from_file = scan
+
+    @property
+    def truncated(self):
+        return self.truncated_offset is not None
+
+    @property
+    def complete(self):
+        return not self.truncated and self.invalid_error is None
+
+    @property
+    def complete_pages(self):
+        return [page for page in self.pages
+                if not getattr(page, "truncated", False)]
+
+    def pages_for_serial(self, serial, include_truncated=True):
+        return [page for page in self.pages
+                if page.serial == serial and
+                (include_truncated or not getattr(page, "truncated", False))]
+
+    def read_pages(self, fileobj, serial=None, include_truncated=False):
+        """Read full pages, optionally filtered by logical stream."""
+
+        pages = []
+        for header in self.pages:
+            if serial is not None and header.serial != serial:
+                continue
+            if header.truncated and not include_truncated:
+                continue
+            page = header.read_page(
+                fileobj, allow_truncated=include_truncated,
+                file_size=self.file_size)
+            if page is not None:
+                pages.append(page)
+        return pages
+
+    def extract_packets(self, fileobj, serial, strict=False):
+        """Extract all complete packets belonging to one logical stream.
+
+        Pages after a truncated tail are not included, but all complete
+        pages before it are still returned.
+        """
+
+        pages = self.read_pages(fileobj, serial, include_truncated=True)
+        if not pages:
+            return []
+        return OggPage.to_packets(pages, strict=strict)
+
+    extract = extract_packets
+    to_packets = extract_packets
+
+
+class OggPageNumberChange(object):
+    """One planned page-number change."""
+
+    def __init__(self, offset, size, old_sequence, new_sequence):
+        self.offset = offset
+        self.size = size
+        self.old_sequence = old_sequence
+        self.new_sequence = new_sequence
+        self.current_sequence = old_sequence
+        self.status = "pending"
+        self.written = False
+        self.verified = False
+
+    @property
+    def changed(self):
+        return self.current_sequence != self.old_sequence
+
+    @property
+    def done(self):
+        return self.current_sequence == self.new_sequence
+
+    @property
+    def pending(self):
+        return self.current_sequence != self.new_sequence
+
+    def to_dict(self):
+        return {
+            "offset": self.offset,
+            "size": self.size,
+            "old_sequence": self.old_sequence,
+            "new_sequence": self.new_sequence,
+            "current_sequence": self.current_sequence,
+            "status": self.status,
+            "written": self.written,
+        }
+
+
+class OggPageRenumberResult(object):
+    """The plan and progress of a renumber operation.
+
+    The result is also attached to exceptions raised while renumbering as
+    ``exception.renumber_result`` so an interrupted caller can persist the
+    completed portion and resume from it.
+    """
+
+    def __init__(self, serial, start, pages, file_truncated=False,
+                 invalid_error=None, complete=True):
+        self.serial = serial
+        self.start = start
+        self.pages = pages
+        self.file_truncated = file_truncated
+        self.invalid_error = invalid_error
+        self.complete = complete
+
+    @property
+    def pending(self):
+        return [page for page in self.pages if page.pending]
+
+    @property
+    def changed(self):
+        return [page for page in self.pages if page.changed]
+
+    def __iter__(self):
+        return iter(self.pages)
+
+    def __len__(self):
+        return len(self.pages)
+
+    @property
+    def pending_range(self):
+        pending = self.pending
+        if not pending:
+            return None
+        return (pending[0].offset,
+                pending[-1].offset + pending[-1].size)
+
+    unfinished_range = pending_range
+
+    @property
+    def pending_sequence_range(self):
+        pending = self.pending
+        if not pending:
+            return None
+        return (pending[0].new_sequence, pending[-1].new_sequence)
+
+    def to_dict(self):
+        return {
+            "serial": self.serial,
+            "start": self.start,
+            "complete": self.complete,
+            "file_truncated": self.file_truncated,
+            "pending_range": self.pending_range,
+            "pages": [page.to_dict() for page in self.pages],
+        }
+
+
+def _as_page_index(index):
+    """Normalize an index or page list for renumbering."""
+
+    if isinstance(index, OggPageIndex):
+        return index
+    if hasattr(index, "pages"):
+        pages = list(index.pages)
+    elif isinstance(index, dict):
+        pages = list(index.values())
+    else:
+        pages = list(index)
+    truncated_offset = getattr(index, "truncated_offset", None)
+    if truncated_offset is None and getattr(index, "truncated", False):
+        truncated_offset = 0
+    return OggPageIndex(
+        pages, file_size=getattr(index, "file_size", None),
+        truncated_offset=truncated_offset,
+        truncated_size=getattr(index, "truncated_size", 0),
+        invalid_error=getattr(index, "invalid_error", None))
 
 
 class OggPage(object):
@@ -210,19 +646,30 @@ class OggPage(object):
         doc="This is the last page of a logical bitstream.")
 
     @staticmethod
-    def renumber(fileobj, serial, start):
+    def renumber(fileobj, serial, start, index=None, progress=None,
+                 verify=True):
         """Renumber pages belonging to a specified logical stream.
 
         fileobj must be opened with mode r+b or w+b.
 
         Starting at page number 'start', renumber all pages belonging
-        to logical stream 'serial'. Other pages will be ignored.
+        to logical stream 'serial'. Other pages will be ignored and their
+        bytes will not be read or written.
 
         fileobj must point to the start of a valid Ogg page; any
         occurring after it and part of the specified logical stream
-        will be numbered. No adjustment will be made to the data in
-        the pages nor the granule position; only the page number, and
-        so also the CRC.
+        will be numbered.  ``index`` may be an :class:`OggPageIndex` or a
+        list of :class:`OggPageHeader` objects from a previous scan.  Only
+        page headers and lacing tables are read while scanning; target page
+        bodies are read only to calculate their new CRC.
+
+        Renumbering is idempotent.  A page which already has its planned
+        number is verified and only rewritten if its header CRC is stale,
+        so an interrupted operation can be restarted without touching
+        completed pages.  ``progress`` is called with an
+        :class:`OggPageNumberChange` after each target page is processed.
+        No adjustment is made to page data or granule positions; only the
+        page number and CRC are changed.
 
         If an error occurs (e.g. non-Ogg data is found), fileobj will
         be left pointing to the place in the stream the error occurred,
@@ -230,23 +677,135 @@ class OggPage(object):
         does not change the total file size).
         """
 
+        if index is None:
+            index = OggPageIndex.scan(fileobj, strict=False)
+        else:
+            index = _as_page_index(index)
+
         number = start
-        while True:
-            try:
-                page = OggPage(fileobj)
-            except EOFError:
-                break
-            else:
-                if page.serial != serial:
-                    # Wrong stream, skip this page.
-                    continue
-                # Changing the number can't change the page size,
-                # so seeking back based on the current size is safe.
-                fileobj.seek(-page.size, 1)
-            page.sequence = number
-            fileobj.write(page.write())
-            fileobj.seek(page.offset + page.size, 0)
+        changes = []
+        for header in index.pages:
+            if header.serial != serial:
+                continue
+            changes.append(OggPageNumberChange(
+                header.offset, header.size, header.sequence, number))
             number += 1
+
+        result = OggPageRenumberResult(
+            serial, start, changes, file_truncated=index.truncated,
+            invalid_error=index.invalid_error)
+        file_size = index.file_size
+
+        try:
+            for change in changes:
+                fileobj.seek(change.offset, 0)
+                try:
+                    header = OggPageHeader(fileobj, file_size=file_size)
+                except _OggPageTruncated:
+                    change.status = "truncated"
+                    result.complete = False
+                    raise
+
+                if header.serial != serial or header.size != change.size:
+                    raise error("page index does not match file")
+
+                change.current_sequence = header.sequence
+                expected = change.new_sequence
+
+                if header.sequence != expected:
+                    body = header.read_body(fileobj)
+                    new_header = _renumbered_header(header, expected, body)
+                    fileobj.seek(header.offset, 0)
+                    fileobj.write(new_header)
+                    change.status = "rewritten"
+                    change.written = True
+                    change.current_sequence = expected
+                elif verify:
+                    body = header.read_body(fileobj)
+                    new_header = _renumbered_header(header, expected, body)
+                    if new_header[22:26] != header.crc_bytes:
+                        fileobj.seek(header.offset, 0)
+                        fileobj.write(new_header)
+                        change.status = "rewritten"
+                        change.written = True
+                    else:
+                        change.status = "verified"
+                        change.verified = True
+                else:
+                    change.status = "unchanged"
+
+                if progress is not None:
+                    progress(change)
+
+            if index.invalid_error is not None:
+                result.complete = False
+                raise index.invalid_error
+        except BaseException as exc:
+            result.complete = False
+            try:
+                exc.renumber_result = result
+            except (AttributeError, TypeError):
+                pass
+            raise
+
+        result.complete = not result.pending
+        return result
+
+    @staticmethod
+    def index(fileobj, **kwargs):
+        """Build a header-only :class:`OggPageIndex`."""
+
+        return OggPageIndex.scan(fileobj, **kwargs)
+
+    @staticmethod
+    def renumber_status(fileobj, serial, start, index=None):
+        """Report old, planned and current numbers for a rename operation.
+
+        Pass the index from before the operation to retain the old page
+        numbers.  The returned result exposes ``pending`` and
+        ``pending_range`` for the unfinished portion left by an interrupted
+        run.  Only headers are read.
+        """
+
+        if index is None:
+            index = OggPageIndex.scan(fileobj, strict=False)
+        else:
+            index = _as_page_index(index)
+
+        number = start
+        changes = []
+        for header in index.pages:
+            if header.serial != serial:
+                continue
+            changes.append(OggPageNumberChange(
+                header.offset, header.size, header.sequence, number))
+            number += 1
+
+        result = OggPageRenumberResult(
+            serial, start, changes, file_truncated=index.truncated,
+            invalid_error=index.invalid_error)
+
+        for change in changes:
+            fileobj.seek(change.offset, 0)
+            try:
+                header = OggPageHeader(
+                    fileobj, file_size=index.file_size)
+            except (_OggPageTruncated, EOFError):
+                change.status = "truncated"
+                continue
+
+            change.current_sequence = header.sequence
+            if header.sequence == change.old_sequence:
+                change.status = "unchanged"
+            elif header.sequence == change.new_sequence:
+                change.status = "changed"
+            else:
+                change.status = "pending"
+
+        result.complete = not result.pending
+        return result
+
+    verify_renumber = renumber_status
 
     @staticmethod
     def to_packets(pages, strict=False):
