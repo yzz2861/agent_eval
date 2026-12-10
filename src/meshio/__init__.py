@@ -32,7 +32,7 @@ from . import (
     xdmf,
 )
 from .__about__ import __version__
-from ._exceptions import ReadError, WriteError
+from ._exceptions import CorruptionError, ReadError, WriteError
 from ._helpers import (
     deregister_format,
     extension_to_filetypes,
@@ -85,6 +85,7 @@ __all__ = [
     "CellBlock",
     "ReadError",
     "WriteError",
+    "CorruptionError",
     "topological_dimension",
     "__version__",
 ]

@@ -7,7 +7,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from ._common import error, num_nodes_per_cell
-from ._exceptions import ReadError, WriteError
+from ._exceptions import CorruptionError, ReadError, WriteError
 from ._files import is_buffer
 from ._mesh import CellBlock, Mesh
 
@@ -101,6 +101,10 @@ def _read_file(path: Path, file_format: str | None):
 
         try:
             return reader_map[file_format](str(path))
+        except CorruptionError:
+            # A damaged file was positively identified. Trying the extension's
+            # other readers would only hide the actionable diagnostic.
+            raise
         except ReadError as e:
             print(e)
 
