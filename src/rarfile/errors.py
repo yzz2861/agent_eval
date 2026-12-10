@@ -7,6 +7,7 @@ __all__ = (
     "NotRarFile",
     "BadRarName",
     "NoRarEntry",
+    "VolumeUnavailable",
     "PasswordRequired",
     "BadSymLinkError",
     "NeedFirstVolume",
@@ -49,6 +50,13 @@ class BadRarName(Error):
 
 class NoRarEntry(Error):
     """File not found in RAR"""
+
+
+class VolumeUnavailable(BadRarFile, FileNotFoundError):
+    """Next archive volume is temporarily unavailable.
+
+    The same reader handle can be retried after the volume is restored.
+    """
 
 
 class PasswordRequired(Error):

@@ -19,7 +19,7 @@ from .bits import (
     RAR_OS_MSDOS, RAR_OS_UNIX, RAR_OS_WIN32, RAR_V3, RAR_V5,
 )
 from .errors import (
-    BadRarFile, BadSymLinkError, NotRarFile,
+    BadRarFile, BadSymLinkError, NoRarEntry, NotRarFile,
     PasswordRequired, UnsupportedWarning,
 )
 from .format import RAR3Parser, RAR5Parser
@@ -230,7 +230,16 @@ class RarFile:
         """Return RarInfo for file.
         """
         assert self._file_parser is not None
-        return self._file_parser.getinfo(name)
+        try:
+            return self._file_parser.getinfo(name)
+        except NoRarEntry:
+            # A volume can arrive after the archive was first parsed.  Retry
+            # the parse once before reporting the member as missing.
+            if not self._file_parser.strerror():
+                raise
+            self._parse()
+            assert self._file_parser is not None
+            return self._file_parser.getinfo(name)
 
     def getinfo_orig(self, name: str | Path | RarInfo) -> RarInfo:
         """Return RarInfo for file source.

@@ -9,9 +9,11 @@ from typing import TYPE_CHECKING, cast
 
 from . import config
 from .backend import check_returncode, custom_popen, empty_read, tool_setup
-from .bits import RAR_BLOCK_MAIN, RAR_BLOCK_MARK, RAR_FILE_SPLIT_AFTER
+from .bits import (
+    RAR_BLOCK_MAIN, RAR_BLOCK_MARK, RAR_FILE_SPLIT_AFTER, RAR_FILE_SPLIT_BEFORE,
+)
 from .crypto import HashContext, NoHashContext
-from .errors import BadRarFile
+from .errors import BadRarFile, VolumeUnavailable
 from .info import RarInfo
 from .utils import PathLike, RawFileLike, WritableBuffer, XFile
 
@@ -298,6 +300,8 @@ class DirectReader(RarExtFile):
     _cur: RarInfo | None = None
     _cur_avail: int | None = None
     _volfile: PathLike | None = None
+    _vol_index: int = 0
+    _pending: bytes = b""
     _parser: "CommonParser"
 
     def __init__(self, parser: "CommonParser", inf: RarInfo):
@@ -312,6 +316,8 @@ class DirectReader(RarExtFile):
         assert self._inf.volume_file is not None
         assert self._inf.header_offset is not None
         self._volfile = cast(PathLike, self._inf.volume_file)
+        self._vol_index = self._inf.volume
+        self._pending = b""
         self._fd = XFile(self._volfile, 0)
         self._fd.seek(self._inf.header_offset, 0)
         cur = self._parser._parse_header(self._fd)
@@ -323,6 +329,12 @@ class DirectReader(RarExtFile):
         """RAR Seek, skipping through rar files to get to correct position
         """
         assert self._fd is not None and self._cur_avail is not None
+
+        if self._pending:
+            take = min(cnt, len(self._pending))
+            self._pending = self._pending[take:]
+            self._remain -= take
+            cnt -= take
 
         while cnt > 0:
             # next vol needed?
@@ -351,24 +363,41 @@ class DirectReader(RarExtFile):
             self._fd.seek(need, 0)
 
         buf: list[bytes] = []
-        while cnt > 0:
-            # next vol needed?
-            if self._cur_avail == 0:
-                if not self._open_next():
+        pending = self._pending
+        try:
+            # Data read before a volume went away was not delivered yet.
+            # Keep it so a retry can continue instead of reading it again.
+            if pending:
+                take = min(cnt, len(pending))
+                buf.append(pending[:take])
+                pending = pending[take:]
+                cnt -= take
+
+            while cnt > 0:
+                # next vol needed?
+                if self._cur_avail == 0:
+                    if not self._open_next():
+                        break
+
+                # fd is in read pos, do the read
+                if cnt > self._cur_avail:
+                    data = self._fd.read(self._cur_avail)
+                else:
+                    data = self._fd.read(cnt)
+                if not data:
                     break
 
-            # fd is in read pos, do the read
-            if cnt > self._cur_avail:
-                data = self._fd.read(self._cur_avail)
-            else:
-                data = self._fd.read(cnt)
-            if not data:
-                break
+                # got some data
+                cnt -= len(data)
+                self._cur_avail -= len(data)
+                buf.append(data)
+        except BaseException:
+            # A failed volume switch must not make the bytes that were read
+            # for this call disappear.  Roll them into the pending prefix.
+            self._pending = b"".join(buf) + pending
+            raise
 
-            # got some data
-            cnt -= len(data)
-            self._cur_avail -= len(data)
-            buf.append(data)
+        self._pending = pending
 
         if len(buf) == 1:
             return buf[0]
@@ -382,40 +411,85 @@ class DirectReader(RarExtFile):
         if (self._cur.flags & RAR_FILE_SPLIT_AFTER) == 0:
             return False
 
-        if self._fd:
-            self._fd.close()
-            self._fd = None
-
-        # open next part
+        # Open next part without disturbing current state until it has been
+        # fully validated.  A missing, wrong or damaged volume can then be
+        # replaced while the same reader handle stays usable.
         assert self._volfile is not None
-        self._volfile = self._parser._next_volname(self._volfile)
-        fd = open(self._volfile, "rb", 0)
-        self._fd = fd
-        sig = fd.read(len(self._parser._expect_sig))
-        if sig != self._parser._expect_sig:
-            raise BadRarFile("Invalid signature")
+        next_volfile = self._parser._next_volname(self._volfile)
+        next_index = self._vol_index + 1
 
-        # loop until first file header
-        while True:
-            cur = self._parser._parse_header(fd)
-            if not cur:
-                raise BadRarFile("Unexpected EOF")
-            if cur.type in (RAR_BLOCK_MARK, RAR_BLOCK_MAIN):
-                if cur.add_size:
-                    fd.seek(cur.add_size, 1)
-                continue
-            assert isinstance(cur, RarInfo)
-            if cur.orig_filename != self._inf.orig_filename:
-                raise BadRarFile("Did not found file entry")
-            self._cur = cur
-            self._cur_avail = cur.add_size
-            return True
+        fd: RawFileLike | None = None
+        new_cur: RarInfo | None = None
+        try:
+            fd = open(next_volfile, "rb", 0)
+            sig = fd.read(len(self._parser._expect_sig))
+            if sig != self._parser._expect_sig:
+                raise BadRarFile("Invalid signature")
+
+            # loop until first file header
+            while True:
+                cur = self._parser._parse_header(fd)
+                if not cur:
+                    raise BadRarFile("Unexpected EOF")
+                if cur.type in (RAR_BLOCK_MARK, RAR_BLOCK_MAIN):
+                    # RAR5 carries the physical volume number in the main
+                    # header.  Use it to reject a same-named wrong part.
+                    volnr = getattr(cur, "main_volume_number", None)
+                    if volnr is not None and volnr != next_index:
+                        raise BadRarFile("Unexpected volume number: %r" % (volnr,))
+                    if cur.add_size:
+                        fd.seek(cur.add_size, 1)
+                    continue
+                assert isinstance(cur, RarInfo)
+                if cur.orig_filename != self._inf.orig_filename:
+                    raise BadRarFile("Did not found file entry")
+                if (cur.flags & RAR_FILE_SPLIT_BEFORE) == 0:
+                    raise BadRarFile("Unexpected file entry: " + self._inf.filename)
+                new_cur = cur
+                break
+        except OSError as ex:
+            if fd is not None:
+                fd.close()
+            err = getattr(ex, "errno", None)
+            msg = getattr(ex, "strerror", None) or str(ex)
+            filename = getattr(ex, "filename", None) or str(next_volfile)
+            raise VolumeUnavailable(err, msg, filename) from ex
+        except BaseException:
+            if fd is not None:
+                fd.close()
+            raise
+
+        assert fd is not None and new_cur is not None
+        oldfd = self._fd
+        self._fd = fd
+        self._cur = new_cur
+        self._cur_avail = new_cur.add_size
+        self._volfile = next_volfile
+        self._vol_index = next_index
+        if (new_cur.flags & RAR_FILE_SPLIT_AFTER) == 0:
+            # The final part carries the checksum for the complete member.
+            # An archive opened while later parts were missing only knows
+            # the checksum of its first part, so adopt the final one now.
+            if new_cur._md_expect is not None:
+                self._inf._md_expect = new_cur._md_expect
+            if new_cur._md_class is not None:
+                self._inf._md_class = new_cur._md_class
+        if oldfd is not None:
+            oldfd.close()
+        return True
 
     def readinto(self, buf: WritableBuffer) -> int:
         """Zero-copy read directly into buffer."""
         assert self._fd is not None and self._cur_avail is not None and self._md_context is not None
         got = 0
         vbuf = memoryview(buf)
+        if self._pending:
+            take = min(len(vbuf), len(self._pending))
+            vbuf[:take] = self._pending[:take]
+            self._md_context.update(vbuf[:take])
+            self._remain -= take
+            self._pending = self._pending[take:]
+            got = take
         while got < len(vbuf):
             # next vol needed?
             if self._cur_avail == 0:
