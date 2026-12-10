@@ -14,6 +14,7 @@ from .memo import find_memofile, open_memofile, FakeMemoFile
 from .codepages import guess_encoding
 from .dbversions import get_dbversion_string
 from .exceptions import DBFNotFound, MissingMemoFile
+from .audit import AuditSession, DEFAULT_MAX_READ_RATIO
 
 _py_version = (sys.version_info.major, sys.version_info.minor)
 _py_impl = platform.python_implementation()
@@ -339,6 +340,25 @@ class DBF(object):
 
     def __len__(self):
         return len(self.records)
+
+    def audit(self, checkpoint=None, max_read_ratio=DEFAULT_MAX_READ_RATIO):
+        """Audit the table in a single pass and return an AuditSession.
+
+        Iterating the session yields the live records while the audit
+        evidence (declared, complete, deleted and unconfirmed records,
+        tail range) is collected in the same pass, so consumption and
+        review together read no more than ``max_read_ratio`` times the
+        file size.
+
+        ``checkpoint`` is the path of a checkpoint file used to save
+        the audit state.  If the file exists the audit resumes where
+        the previous (possibly interrupted) run stopped, without
+        re-reading the already audited bytes.  The checkpoint can be
+        verified against the DBF file in another process with
+        ``AuditReport.load(path).verify(filename)``.
+        """
+        return AuditSession(self, checkpoint=checkpoint,
+                            max_read_ratio=max_read_ratio)
 
     def __repr__(self):
         if self.loaded:

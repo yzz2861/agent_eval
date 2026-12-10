@@ -7,6 +7,12 @@ Release History
 (Next Version)
 ^^^^^^^^^^^^^^^^^^
 
+* added ``DBF.audit()`` which scans a DBF file in a single pass and
+  reports declared, complete, deleted and unconfirmed records plus
+  the tail range of the file.  The audit state can be saved to a
+  checkpoint file, resumed in another process and verified against
+  the DBF file later.
+
 * records are now returned ``dict`` instead of ``collections.OrderedDict``
   in Python 3.7 and up (as well as CPython 3.6) since normal Python
   dictionaries are now ordered.
