@@ -967,8 +967,16 @@ class Message(ABC):
                 field_name=field_name, meta=meta
             )
 
-            if value == self._get_field_default(field_name) and not (
-                selected_in_group or serialize_empty or include_default_value_for_oneof
+            if (
+                value == self._get_field_default(field_name)
+                # A parsed timestamp may remember sub-microsecond nanoseconds
+                # that the datetime default comparison cannot see.
+                and not getattr(value, "_nanos", None)
+                and not (
+                    selected_in_group
+                    or serialize_empty
+                    or include_default_value_for_oneof
+                )
             ):
                 # Default (zero) values are not serialized. Two exceptions are
                 # if this is the selected oneof item or if we know we have to
@@ -1073,8 +1081,16 @@ class Message(ABC):
                 field_name=field_name, meta=meta
             )
 
-            if value == self._get_field_default(field_name) and not (
-                selected_in_group or serialize_empty or include_default_value_for_oneof
+            if (
+                value == self._get_field_default(field_name)
+                # A parsed timestamp may remember sub-microsecond nanoseconds
+                # that the datetime default comparison cannot see.
+                and not getattr(value, "_nanos", None)
+                and not (
+                    selected_in_group
+                    or serialize_empty
+                    or include_default_value_for_oneof
+                )
             ):
                 # Default (zero) values are not serialized. Two exceptions are
                 # if this is the selected oneof item or if we know we have to
@@ -1439,6 +1455,9 @@ class Message(ABC):
                 if isinstance(value, datetime):
                     if (
                         value != DATETIME_ZERO
+                        # A parsed timestamp may remember sub-microsecond
+                        # nanoseconds that the datetime comparison cannot see.
+                        or getattr(value, "_nanos", None)
                         or include_default_values
                         or self._include_default_value_for_oneof(
                             field_name=field_name, meta=meta
@@ -1734,6 +1753,9 @@ class Message(ABC):
                 if isinstance(value, datetime):
                     if (
                         value != DATETIME_ZERO
+                        # A parsed timestamp may remember sub-microsecond
+                        # nanoseconds that the datetime comparison cannot see.
+                        or getattr(value, "_nanos", None)
                         or include_default_values
                         or self._include_default_value_for_oneof(
                             field_name=field_name, meta=meta
@@ -1975,6 +1997,68 @@ class _Duration(Duration):
         return f"{'.'.join(parts)}s"
 
 
+# Valid range of a google.protobuf.Timestamp: 0001-01-01T00:00:00Z to
+# 9999-12-31T23:59:59.999999999Z, as seconds/nanos since the Unix epoch.
+TIMESTAMP_MIN_SECONDS = -62135596800
+TIMESTAMP_MAX_SECONDS = 253402300799
+TIMESTAMP_MAX_NANOS = 999_999_999
+
+
+class InvalidTimestampError(ValueError):
+    """
+    A ``google.protobuf.Timestamp`` whose fields cannot represent a real point
+    in time, e.g. a nanosecond fraction outside of ``[0, 999999999]``.
+    """
+
+
+class TimestampOutOfRangeError(ValueError):
+    """
+    A ``google.protobuf.Timestamp`` whose seconds fall outside of the range the
+    format allows (0001-01-01T00:00:00Z to 9999-12-31T23:59:59.999999999Z).
+    """
+
+
+class _TimestampDatetime(datetime):
+    """
+    A :class:`datetime` that remembers the exact nanosecond fraction of the
+    ``google.protobuf.Timestamp`` it was parsed from.
+
+    ``datetime`` only stores microseconds, so without this the sub-microsecond
+    digits of a parsed timestamp would be lost when the message is serialized
+    again. Any operation that produces a new point in time (``replace``,
+    arithmetic, assigning a plain ``datetime``) drops the remembered value and
+    the field is serialized from the ``datetime`` as before.
+    """
+
+    __slots__ = ("_nanos",)
+
+    def __new__(
+        cls, *args: Any, _nanos: Optional[int] = None, **kwargs: Any
+    ) -> "_TimestampDatetime":
+        self = super().__new__(cls, *args, **kwargs)
+        self._nanos = _nanos
+        return self
+
+    def __copy__(self) -> "_TimestampDatetime":
+        # The value is immutable, so it can be shared as-is.
+        return self
+
+    def __deepcopy__(self, memo: Any) -> "_TimestampDatetime":
+        # The value is immutable, so it can be shared as-is.
+        return self
+
+    def __reduce_ex__(self, protocol: int) -> Tuple[Any, ...]:
+        _, args, *rest = super().__reduce_ex__(protocol)
+        return (_reconstruct_timestamp_datetime, (args, self._nanos))
+
+
+def _reconstruct_timestamp_datetime(
+    args: Tuple[Any, ...], nanos: Optional[int]
+) -> _TimestampDatetime:
+    """Unpickling helper that restores the remembered nanoseconds."""
+    return _TimestampDatetime(*args, _nanos=nanos)
+
+
 class _Timestamp(Timestamp):
     @classmethod
     def from_datetime(cls, dt: datetime) -> "_Timestamp":
@@ -1988,35 +2072,65 @@ class _Timestamp(Timestamp):
             offset.days * 24 * 60 * 60 + offset.seconds
         ) * 10**6 + offset.microseconds
         seconds, us = divmod(offset_us, 10**6)
-        return cls(seconds, us * 1000)
+        # A parsed-but-unedited timestamp remembers its exact nanoseconds.
+        nanos = getattr(dt, "_nanos", None)
+        return cls(seconds, us * 1000 if nanos is None else nanos)
 
     def to_datetime(self) -> datetime:
+        if not 0 <= self.nanos <= TIMESTAMP_MAX_NANOS:
+            raise InvalidTimestampError(
+                f"Timestamp nanos must be in [0, {TIMESTAMP_MAX_NANOS}], got "
+                f"{self.nanos} - no such point in time exists."
+            )
+        if not TIMESTAMP_MIN_SECONDS <= self.seconds <= TIMESTAMP_MAX_SECONDS:
+            raise TimestampOutOfRangeError(
+                f"Timestamp seconds must be in [{TIMESTAMP_MIN_SECONDS}, "
+                f"{TIMESTAMP_MAX_SECONDS}], got {self.seconds}."
+            )
         # datetime.fromtimestamp() expects a timestamp in seconds, not microseconds
         # if we pass it as a floating point number, we will run into rounding errors
         # see also #407
         offset = timedelta(seconds=self.seconds, microseconds=self.nanos // 1000)
-        return DATETIME_ZERO + offset
+        dt = DATETIME_ZERO + offset
+        if self.nanos % 1000:
+            # Remember the exact nanoseconds so that re-serializing this value
+            # without editing it does not lose the sub-microsecond digits.
+            dt = _TimestampDatetime(
+                dt.year,
+                dt.month,
+                dt.day,
+                dt.hour,
+                dt.minute,
+                dt.second,
+                dt.microsecond,
+                dt.tzinfo,
+                _nanos=self.nanos,
+            )
+        return dt
 
     @staticmethod
     def timestamp_to_json(dt: datetime) -> str:
-        nanos = dt.microsecond * 1e3
+        # A parsed-but-unedited timestamp remembers its exact nanoseconds.
+        nanos = getattr(dt, "_nanos", None)
+        if nanos is None:
+            nanos = dt.microsecond * 1000
         if dt.tzinfo is not None:
             # change timezone aware datetime objects to utc
             dt = dt.astimezone(timezone.utc)
         copy = dt.replace(microsecond=0, tzinfo=None)
         result = copy.isoformat()
-        if (nanos % 1e9) == 0:
+        if (nanos % 1_000_000_000) == 0:
             # If there are 0 fractional digits, the fractional
             # point '.' should be omitted when serializing.
             return f"{result}Z"
-        if (nanos % 1e6) == 0:
+        if (nanos % 1_000_000) == 0:
             # Serialize 3 fractional digits.
-            return f"{result}.{int(nanos // 1e6):03d}Z"
-        if (nanos % 1e3) == 0:
+            return f"{result}.{nanos // 1_000_000:03d}Z"
+        if (nanos % 1_000) == 0:
             # Serialize 6 fractional digits.
-            return f"{result}.{int(nanos // 1e3):06d}Z"
+            return f"{result}.{nanos // 1_000:06d}Z"
         # Serialize 9 fractional digits.
-        return f"{result}.{nanos:09d}"
+        return f"{result}.{nanos:09d}Z"
 
 
 def _get_wrapper(proto_type: str) -> Type:

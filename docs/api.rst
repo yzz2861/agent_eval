@@ -29,3 +29,11 @@ Enumerations
 
 .. autoclass:: betterproto.Casing()
     :members:
+
+
+Exceptions
+----------
+
+.. autoexception:: betterproto.InvalidTimestampError
+
+.. autoexception:: betterproto.TimestampOutOfRangeError
