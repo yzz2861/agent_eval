@@ -215,6 +215,33 @@ Finally, you can save your PointCloud as a .pcd file:
 pc.save("nice_point_cloud.pcd")
 ```
 
+### Inspecting Truncated Files
+
+A PCD header may declare more points than the payload actually contains. The
+library preserves the header count and reports the usable count separately:
+
+```python
+pc = PointCloud.from_path("short.pcd")
+
+pc.declared_points   # 3, from the header
+pc.available_points  # 2, complete point records present
+pc.status            # LoadStatus.MISSING_LAST_POINT
+```
+
+`status` distinguishes a missing final point, a final point missing only its
+last field, and malformed row organization. Partial records are never padded
+with zeros to make them look complete. Saving such a cloud rewrites `POINTS`
+and `WIDTH` to the number of records actually written while preserving the
+original `FIELDS`/`SIZE`/`TYPE`/`COUNT` definitions.
+
+Binary payloads are read only up to the declared record size, and callers can
+opt into chunked I/O or a field subset:
+
+```python
+pc = PointCloud.from_path("cloud.pcd", fields=("x", "y", "z"))
+pc = PointCloud.from_path("cloud.pcd", chunk_size=1 << 20)
+```
+
 ## Contributing
 
 We are always looking for contributors. If you are interested in contributing,

@@ -4,8 +4,9 @@ import random
 import re
 import string
 import struct
+from dataclasses import dataclass
 from enum import Enum
-from io import BufferedReader
+from io import BufferedReader, BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, List, Literal, Optional, Sequence, Tuple, Union, cast
 
@@ -70,6 +71,86 @@ class Encoding(str, Enum):
     BINARY = "binary"
     BINARY_COMPRESSED = "binary_compressed"
     BINARYSCOMPRESSED = "binaryscompressed"
+
+
+class LoadStatus(str, Enum):
+    """How completely a PCD file's payload matches its header.
+
+    ``MISSING_LAST_POINT`` means the payload ends exactly at a point-record
+    boundary, but one or more whole trailing points are absent.
+    ``MISSING_LAST_FIELD`` means the last point record starts but is missing
+    only its final field (or part of that final field).
+    ``INCOMPLETE_ROW`` means a data row/record is malformed in a way that
+    cannot be interpreted as just the final field being absent.
+    ``INCOMPLETE_ROW_ORGANIZATION`` means all declared points are present,
+    but ``WIDTH * HEIGHT`` does not describe the declared point count.
+    """
+
+    COMPLETE = "complete"
+    MISSING_LAST_POINT = "missing_last_point"
+    MISSING_LAST_FIELD = "missing_last_field"
+    INCOMPLETE_ROW = "incomplete_row"
+    INCOMPLETE_ROW_ORGANIZATION = "incomplete_row_organization"
+
+    # Common spelling variants are aliases of the same status value.
+    MISSING_POINT = "missing_last_point"
+    TRUNCATED_POINT = "missing_last_point"
+    MISSING_FIELD = "missing_last_field"
+    TRUNCATED_FIELD = "missing_last_field"
+    INVALID_ROW = "incomplete_row"
+    INVALID_ROW_ORGANIZATION = "incomplete_row_organization"
+    INCOMPLETE_ROW_LAYOUT = "incomplete_row_organization"
+
+
+# Descriptive aliases kept so callers can use the terminology that fits their
+# application without importing a differently named enum.
+PointCloudStatus = LoadStatus
+IntegrityStatus = LoadStatus
+
+
+@dataclass(frozen=True)
+class PointCloudDiagnostics:
+    declared_points: int
+    available_points: int
+    status: LoadStatus
+    partial_record_bytes: int = 0
+    row_layout_valid: bool = True
+
+    @property
+    def missing_points(self) -> int:
+        return max(self.declared_points - self.available_points, 0)
+
+    @property
+    def declared_count(self) -> int:
+        return self.declared_points
+
+    @property
+    def available_count(self) -> int:
+        return self.available_points
+
+    @property
+    def total_points(self) -> int:
+        return self.declared_points
+
+    @property
+    def loaded_points(self) -> int:
+        return self.available_points
+
+    @property
+    def is_complete(self) -> bool:
+        return self.status is LoadStatus.COMPLETE
+
+    @property
+    def has_missing_points(self) -> bool:
+        return self.missing_points > 0
+
+    @property
+    def is_truncated(self) -> bool:
+        return not self.is_complete
+
+    @property
+    def reason(self) -> LoadStatus:
+        return self.status
 
 
 class MetaData(BaseModel):
@@ -211,36 +292,449 @@ def _validate_metadata(data: dict) -> MetaData:
         return MetaData.parse_obj(data)
 
 
-def _parse_pc_data(fp: BufferedReader, metadata: MetaData) -> npt.NDArray:
-    dtype = metadata.build_dtype()
+def _row_layout_is_valid(metadata: MetaData) -> bool:
+    return metadata.width * metadata.height == metadata.points
 
-    if metadata.points > 0:
-        if metadata.data == Encoding.ASCII:
-            pc_data = np.loadtxt(fp, dtype, delimiter=" ")
-        elif metadata.data == Encoding.BINARY:
-            buffer = fp.read(metadata.points * dtype.itemsize)
-            pc_data = np.frombuffer(buffer, dtype)
+
+@dataclass(frozen=True)
+class _FieldSelection:
+    metadata: MetaData
+    names: Tuple[str, ...]
+    source_indices: Tuple[int, ...]
+    offsets: Tuple[int, ...]
+    dtypes: Tuple[np.dtype, ...]
+    record_size: int
+
+    @property
+    def last_offset(self) -> int:
+        if not self.offsets:
+            return 0
+        return self.offsets[-1] + self.dtypes[-1].itemsize
+
+    @property
+    def required_bytes(self) -> int:
+        if not self.offsets:
+            return 0
+        return max(offset + dtype.itemsize for offset, dtype in zip(self.offsets, self.dtypes))
+
+    @property
+    def final_field_bytes(self) -> int:
+        if not self.offsets:
+            return 0
+        ends = [offset + dtype.itemsize for offset, dtype in zip(self.offsets, self.dtypes)]
+        return self.dtypes[ends.index(max(ends))].itemsize
+
+
+def _expanded_field_layout(
+    metadata: MetaData,
+) -> Tuple[Tuple[str, ...], Tuple[int, ...], Tuple[np.dtype, ...]]:
+    names: List[str] = []
+    offsets: List[int] = []
+    dtypes: List[np.dtype] = []
+    offset = 0
+    for i, (field, count) in enumerate(zip(metadata.fields, metadata.count)):
+        dt = np.dtype(PCD_TYPE_TO_NUMPY_TYPE[(metadata.type[i], metadata.size[i])])
+        for j in range(count):
+            names.append(field if count == 1 else f"{field}__{j:04d}")
+            offsets.append(offset)
+            dtypes.append(dt)
+            offset += dt.itemsize
+
+    return tuple(names), tuple(offsets), tuple(dtypes)
+
+
+def _resolve_field_selection(
+    metadata: MetaData, fields: Optional[Sequence[str]]
+) -> Optional[_FieldSelection]:
+    if fields is None:
+        return None
+
+    requested = (fields,) if isinstance(fields, str) else tuple(fields)
+    expanded_names, expanded_offsets, expanded_dtypes = _expanded_field_layout(metadata)
+    layout_by_name = dict(zip(expanded_names, zip(expanded_offsets, expanded_dtypes)))
+
+    selected_names: List[str] = []
+    selected_indices: List[int] = []
+    for field in requested:
+        if field in layout_by_name:
+            selected_names.append(field)
+            selected_indices.append(expanded_names.index(field))
+            continue
+
+        # A collapsed multi-count name selects all of its expanded values.
+        if field in metadata.fields:
+            field_index = metadata.fields.index(field)
+            matching = [
+                name for name in expanded_names if name == field or name.startswith(f"{field}__")
+            ]
+            if metadata.count[field_index] > 1 and all(
+                name.startswith(f"{field}__") for name in matching
+            ):
+                selected_names.extend(matching)
+                selected_indices.extend(expanded_names.index(name) for name in matching)
+                continue
+
+        raise ValueError(f"Invalid field name(s): {requested}")
+
+    offsets = tuple(expanded_offsets[i] for i in selected_indices)
+    dtypes = tuple(expanded_dtypes[i] for i in selected_indices)
+    selected_metadata = metadata.derive(
+        fields=tuple(selected_names),
+        size=tuple(dt.itemsize for dt in dtypes),
+        type=tuple(NUMPY_TYPE_TO_PCD_TYPE[dt][0] for dt in dtypes),
+        count=(1,) * len(selected_names),
+    )
+
+    return _FieldSelection(
+        metadata=selected_metadata,
+        names=tuple(selected_names),
+        source_indices=tuple(selected_indices),
+        offsets=offsets,
+        dtypes=dtypes,
+        record_size=metadata.build_dtype().itemsize,
+    )
+
+
+def _selected_dtype(selection: _FieldSelection) -> np.dtype:
+    return np.dtype([(name, dt) for name, dt in zip(selection.names, selection.dtypes)])
+
+
+def _make_diagnostics(
+    metadata: MetaData,
+    available_points: int,
+    *,
+    partial_record_bytes: int = 0,
+    status: Optional[LoadStatus] = None,
+) -> PointCloudDiagnostics:
+    row_layout_valid = _row_layout_is_valid(metadata)
+
+    if status is None:
+        if available_points < metadata.points:
+            if partial_record_bytes == 0:
+                status = LoadStatus.MISSING_LAST_POINT
+            else:
+                record_size = metadata.build_dtype().itemsize
+                last_field_bytes = metadata.size[-1] * metadata.count[-1]
+                # A record whose missing tail fits entirely within its last
+                # field is the "only the last attribute is missing" case.
+                # Anything larger means an earlier field was also cut off,
+                # which is a malformed row rather than a missing tail field.
+                if (record_size - partial_record_bytes) <= last_field_bytes:
+                    status = LoadStatus.MISSING_LAST_FIELD
+                else:
+                    status = LoadStatus.INCOMPLETE_ROW
+        elif not row_layout_valid:
+            status = LoadStatus.INCOMPLETE_ROW_ORGANIZATION
         else:
-            compressed_size, uncompressed_size = struct.unpack("II", fp.read(8))
+            status = LoadStatus.COMPLETE
 
-            buffer = lzf.decompress(fp.read(compressed_size), uncompressed_size)
-            if (actual_size := len(buffer)) != uncompressed_size:
-                raise RuntimeError(
-                    f"Failed to decompress data. "
-                    f"Expected decompressed file size is {uncompressed_size}, but got {actual_size}"
-                )
+    return PointCloudDiagnostics(
+        declared_points=metadata.points,
+        available_points=available_points,
+        status=status,
+        partial_record_bytes=partial_record_bytes,
+        row_layout_valid=row_layout_valid,
+    )
 
-            offset = 0
-            pc_data = np.zeros(metadata.points, dtype=dtype)
-            for name in _dtype_names(dtype):
-                dt: np.dtype = dtype[name]
-                bytes = dt.itemsize * metadata.points
-                pc_data[name] = np.frombuffer(buffer[offset : (offset + bytes)], dtype=dt)
-                offset += bytes
+
+def _read_binary_payload(
+    fp: BufferedReader, expected_bytes: int, chunk_size: Optional[int]
+) -> bytes:
+    if chunk_size is None:
+        return fp.read(expected_bytes)
+
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer")
+
+    chunks: List[bytes] = []
+    remaining = expected_bytes
+    while remaining > 0:
+        chunk = fp.read(min(chunk_size, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+
+    return b"".join(chunks)
+
+
+def _ascii_line_is_complete(
+    column_count: int, expected_columns: int, selection: Optional[_FieldSelection]
+) -> bool:
+    if selection is not None:
+        return column_count >= expected_columns
+    return column_count == expected_columns
+
+
+def _ascii_partial_status(
+    column_count: int,
+    expected_columns: int,
+    metadata: MetaData,
+    selection: Optional[_FieldSelection],
+) -> LoadStatus:
+    if selection is not None:
+        missing_selected = [index for index in selection.source_indices if index >= column_count]
+        if missing_selected and all(
+            index == selection.source_indices[-1] for index in missing_selected
+        ):
+            return LoadStatus.MISSING_LAST_FIELD
+        return LoadStatus.INCOMPLETE_ROW
+
+    if column_count > expected_columns:
+        return LoadStatus.INCOMPLETE_ROW
+
+    missing_columns = expected_columns - column_count
+    if missing_columns in (1, metadata.count[-1]):
+        return LoadStatus.MISSING_LAST_FIELD
+    return LoadStatus.INCOMPLETE_ROW
+
+
+def _parse_ascii_data(
+    fp: BufferedReader, metadata: MetaData, selection: Optional[_FieldSelection] = None
+) -> Tuple[npt.NDArray, PointCloudDiagnostics]:
+    dtype = _selected_dtype(selection) if selection is not None else metadata.build_dtype()
+    if selection is not None:
+        expected_columns = max(selection.source_indices) + 1 if selection.source_indices else 0
     else:
-        pc_data = np.empty(0, dtype)
+        expected_columns = sum(metadata.count)
+    expected_points = metadata.points
+    complete_lines: List[bytes] = []
+    status: Optional[LoadStatus] = None
 
-    return pc_data
+    while len(complete_lines) < expected_points:
+        bline = fp.readline()
+        if not bline:
+            break
+
+        line = bline.strip()
+        if not line or line.startswith(b"#"):
+            continue
+
+        columns = line.split()
+        if _ascii_line_is_complete(len(columns), expected_columns, selection):
+            complete_lines.append(line + b"\n")
+            continue
+
+        # Keep every complete row before the malformed one, but never pad the
+        # malformed row into a normal point.
+        status = _ascii_partial_status(len(columns), expected_columns, metadata, selection)
+        break
+
+    if status is None and len(complete_lines) < expected_points:
+        status = LoadStatus.MISSING_LAST_POINT
+
+    if complete_lines:
+        if selection is None:
+            pc_data = np.loadtxt(
+                BytesIO(b"".join(complete_lines)), dtype=dtype, delimiter=None, ndmin=1
+            )
+        else:
+            pc_data = np.loadtxt(
+                BytesIO(b"".join(complete_lines)),
+                dtype=dtype,
+                delimiter=None,
+                usecols=selection.source_indices,
+                ndmin=1,
+            )
+    else:
+        pc_data = np.empty(0, dtype=dtype)
+
+    return pc_data, _make_diagnostics(metadata, len(pc_data), status=status)
+
+
+def _parse_binary_data(
+    fp: BufferedReader,
+    metadata: MetaData,
+    chunk_size: Optional[int],
+    selection: Optional[_FieldSelection] = None,
+) -> Tuple[npt.NDArray, PointCloudDiagnostics]:
+    dtype = metadata.build_dtype()
+    expected_bytes = metadata.points * dtype.itemsize
+    buffer = _read_binary_payload(fp, expected_bytes, chunk_size)
+
+    if selection is not None:
+        selected_dtype = _selected_dtype(selection)
+        available_points = 0
+        partial_record_bytes = 0
+        for point_index in range(metadata.points):
+            record_start = point_index * selection.record_size
+            bytes_in_record = min(selection.record_size, max(0, len(buffer) - record_start))
+            if bytes_in_record >= selection.required_bytes:
+                available_points += 1
+                continue
+            partial_record_bytes = bytes_in_record
+            break
+
+        pc_data = np.empty(available_points, dtype=selected_dtype)
+        for name, offset, field_dtype in zip(selection.names, selection.offsets, selection.dtypes):
+            if available_points == 0:
+                continue
+            pc_data[name] = np.ndarray(
+                shape=(available_points,),
+                dtype=field_dtype,
+                buffer=buffer,
+                offset=offset,
+                strides=(selection.record_size,),
+            )
+
+        status: Optional[LoadStatus] = None
+        if available_points < metadata.points:
+            if partial_record_bytes == 0:
+                status = LoadStatus.MISSING_LAST_POINT
+            elif selection.required_bytes - partial_record_bytes <= selection.final_field_bytes:
+                status = LoadStatus.MISSING_LAST_FIELD
+            else:
+                status = LoadStatus.INCOMPLETE_ROW
+
+        return pc_data, _make_diagnostics(
+            metadata,
+            len(pc_data),
+            partial_record_bytes=partial_record_bytes,
+            status=status,
+        )
+
+    available_points = len(buffer) // dtype.itemsize
+    available_bytes = available_points * dtype.itemsize
+    partial_record_bytes = len(buffer) - available_bytes
+    pc_data = np.frombuffer(buffer[:available_bytes], dtype=dtype)
+
+    return pc_data, _make_diagnostics(
+        metadata, len(pc_data), partial_record_bytes=partial_record_bytes
+    )
+
+
+def _read_compressed_payload(fp: BufferedReader) -> bytes:
+    header = fp.read(8)
+    if len(header) != 8:
+        raise RuntimeError("Failed to read compressed PCD size header")
+
+    compressed_size, uncompressed_size = struct.unpack("II", header)
+    compressed = fp.read(compressed_size)
+    if len(compressed) != compressed_size:
+        raise RuntimeError(
+            f"Failed to read compressed PCD data. "
+            f"Expected {compressed_size} bytes, but got {len(compressed)}"
+        )
+
+    try:
+        return lzf.decompress(compressed, uncompressed_size)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to decompress PCD data: {exc}") from exc
+
+
+def _compressed_field_counts(
+    usable_bytes: int, points: int, offsets: Sequence[int], dtypes: Sequence[np.dtype]
+) -> Tuple[List[int], List[int]]:
+    field_counts: List[int] = []
+    field_starts: List[int] = []
+    for offset, field_dtype in zip(offsets, dtypes):
+        field_start = offset * points
+        field_bytes = field_dtype.itemsize * points
+        field_starts.append(field_start)
+        bytes_in_buffer = max(0, min(field_bytes, usable_bytes - field_start))
+        field_counts.append(bytes_in_buffer // field_dtype.itemsize)
+    return field_counts, field_starts
+
+
+def _compressed_truncation_status(field_counts: Sequence[int], points: int) -> Optional[LoadStatus]:
+    available_points = min(field_counts, default=points)
+    if available_points >= points:
+        return None
+    if all(count == available_points for count in field_counts):
+        return LoadStatus.MISSING_LAST_POINT
+    if all(count == points for count in field_counts[:-1]):
+        return LoadStatus.MISSING_LAST_FIELD
+    return LoadStatus.INCOMPLETE_ROW
+
+
+def _parse_compressed_selection(
+    buffer: bytes,
+    metadata: MetaData,
+    selection: _FieldSelection,
+    usable_bytes: int,
+) -> Tuple[npt.NDArray, PointCloudDiagnostics]:
+    selected_dtype = _selected_dtype(selection)
+    field_counts, field_starts = _compressed_field_counts(
+        usable_bytes, metadata.points, selection.offsets, selection.dtypes
+    )
+    available_points = min(field_counts, default=metadata.points)
+    pc_data = np.empty(available_points, dtype=selected_dtype)
+    for name, field_start, field_dtype in zip(selection.names, field_starts, selection.dtypes):
+        field_available_bytes = min(available_points, metadata.points) * field_dtype.itemsize
+        if field_available_bytes:
+            pc_data[name] = np.frombuffer(
+                buffer[field_start : field_start + field_available_bytes], dtype=field_dtype
+            )
+
+    return pc_data, _make_diagnostics(
+        metadata,
+        len(pc_data),
+        partial_record_bytes=max(0, usable_bytes - available_points * selection.record_size),
+        status=_compressed_truncation_status(field_counts, metadata.points),
+    )
+
+
+def _parse_compressed_all(
+    buffer: bytes, metadata: MetaData, usable_bytes: int
+) -> Tuple[npt.NDArray, PointCloudDiagnostics]:
+    dtype = metadata.build_dtype()
+    offsets = [0]
+    for name in _dtype_names(dtype)[:-1]:
+        offsets.append(offsets[-1] + dtype[name].itemsize)
+
+    field_dtypes = [dtype[name] for name in _dtype_names(dtype)]
+    field_counts, _ = _compressed_field_counts(usable_bytes, metadata.points, offsets, field_dtypes)
+
+    available_points = min(field_counts, default=metadata.points)
+    available_points = min(available_points, metadata.points)
+
+    pc_data = np.zeros(available_points, dtype=dtype)
+    offset = 0
+    for name, field_count in zip(_dtype_names(dtype), field_counts):
+        dt = dtype[name]
+        field_bytes = dt.itemsize * metadata.points
+        field_available = min(field_count, available_points) * dt.itemsize
+        if field_available:
+            pc_data[name] = np.frombuffer(buffer[offset : offset + field_available], dtype=dt)
+        offset += field_bytes
+
+    partial_record_bytes = max(0, usable_bytes - available_points * dtype.itemsize)
+    return pc_data, _make_diagnostics(
+        metadata,
+        len(pc_data),
+        partial_record_bytes=partial_record_bytes,
+        status=_compressed_truncation_status(field_counts, metadata.points),
+    )
+
+
+def _parse_compressed_data(
+    fp: BufferedReader,
+    metadata: MetaData,
+    selection: Optional[_FieldSelection] = None,
+) -> Tuple[npt.NDArray, PointCloudDiagnostics]:
+    buffer = _read_compressed_payload(fp)
+    dtype = metadata.build_dtype()
+    usable_bytes = min(len(buffer), metadata.points * dtype.itemsize)
+    if selection is not None:
+        return _parse_compressed_selection(buffer, metadata, selection, usable_bytes)
+    return _parse_compressed_all(buffer, metadata, usable_bytes)
+
+
+def _parse_pc_data(
+    fp: BufferedReader,
+    metadata: MetaData,
+    chunk_size: Optional[int] = None,
+    selection: Optional[_FieldSelection] = None,
+) -> Tuple[npt.NDArray, PointCloudDiagnostics]:
+    if metadata.points == 0:
+        dtype = _selected_dtype(selection) if selection is not None else metadata.build_dtype()
+        return np.empty(0, dtype), _make_diagnostics(metadata, 0)
+
+    if metadata.data == Encoding.ASCII:
+        return _parse_ascii_data(fp, metadata, selection)
+    if metadata.data == Encoding.BINARY:
+        return _parse_binary_data(fp, metadata, chunk_size, selection)
+    return _parse_compressed_data(fp, metadata, selection)
 
 
 def _compose_pc_data(
@@ -252,12 +746,22 @@ def _compose_pc_data(
 
 
 class PointCloud:
-    def __init__(self, metadata: MetaData, pc_data: npt.NDArray) -> None:
+    def __init__(
+        self,
+        metadata: MetaData,
+        pc_data: npt.NDArray,
+        diagnostics: Optional[PointCloudDiagnostics] = None,
+    ) -> None:
         self.metadata = metadata
         self.pc_data = pc_data
+        self._diagnostics = diagnostics or _make_diagnostics(metadata, len(pc_data))
 
     @staticmethod
-    def from_fileobj(fp: BufferedReader) -> PointCloud:
+    def from_fileobj(
+        fp: BufferedReader,
+        fields: Optional[Sequence[str]] = None,
+        chunk_size: Optional[int] = None,
+    ) -> PointCloud:
         lines: List[str] = []
         for bline in fp:
             if (line := bline.decode(encoding="utf-8").strip()).startswith("#") or not line:
@@ -269,18 +773,26 @@ class PointCloud:
                 break
 
         metadata = MetaData.parse_header(lines)
-        pc_data = _parse_pc_data(fp, metadata)
+        selection = _resolve_field_selection(metadata, fields)
+        pc_data, diagnostics = _parse_pc_data(fp, metadata, chunk_size, selection)
 
         fp.seek(0)
 
-        return PointCloud(metadata, pc_data)
+        output_metadata = selection.metadata if selection is not None else metadata
+        return PointCloud(output_metadata, pc_data, diagnostics)
 
     @staticmethod
-    def from_path(path: PathLike) -> PointCloud:
+    def from_path(
+        path: PathLike,
+        fields: Optional[Sequence[str]] = None,
+        chunk_size: Optional[int] = None,
+    ) -> PointCloud:
         """Create PointCloud from file path
 
         Args:
             path (PathLike): File path
+            fields (Optional[Sequence[str]]): Restrict the returned cloud to these fields.
+            chunk_size (Optional[int]): Read binary payloads in at most this many bytes per call.
 
         Raises:
             FileNotFoundError: Raise if `path` does not exist.
@@ -297,7 +809,7 @@ class PointCloud:
         """
 
         with open(path, mode="rb") as fp:
-            return PointCloud.from_fileobj(fp)
+            return PointCloud.from_fileobj(fp, fields=fields, chunk_size=chunk_size)
 
     @staticmethod
     def from_points(
@@ -871,16 +1383,160 @@ class PointCloud:
 
     @property
     def points(self) -> int:
-        """Returns number of points in the point cloud
+        """Returns the point count declared by the PCD header.
+
+        This is the complete/declared count. For a truncated file it can be
+        larger than the number of point records that were actually available;
+        use :attr:`available_points` (or :func:`len`) for the usable count.
 
         Returns:
-            int: The number of points
+            int: The point count declared by the header
 
         >>> pc.points
         1000
         """
 
         return self.metadata.points
+
+    @property
+    def declared_points(self) -> int:
+        """Return the complete point count declared by the PCD header."""
+
+        return self.metadata.points
+
+    @property
+    def expected_points(self) -> int:
+        """Alias for :attr:`declared_points`."""
+
+        return self.declared_points
+
+    @property
+    def total_points(self) -> int:
+        """Alias for :attr:`declared_points`."""
+
+        return self.declared_points
+
+    @property
+    def declared_count(self) -> int:
+        """Alias for :attr:`declared_points`."""
+
+        return self.declared_points
+
+    @property
+    def complete_points(self) -> int:
+        """Alias for :attr:`declared_points`."""
+
+        return self.declared_points
+
+    @property
+    def available_points(self) -> int:
+        """Return the number of complete point records that can be used."""
+
+        return len(self.pc_data)
+
+    @property
+    def loaded_points(self) -> int:
+        """Alias for :attr:`available_points`."""
+
+        return self.available_points
+
+    @property
+    def usable_points(self) -> int:
+        """Alias for :attr:`available_points`."""
+
+        return self.available_points
+
+    @property
+    def actual_points(self) -> int:
+        """Alias for :attr:`available_points`."""
+
+        return self.available_points
+
+    @property
+    def available_count(self) -> int:
+        """Alias for :attr:`available_points`."""
+
+        return self.available_points
+
+    @property
+    def missing_points(self) -> int:
+        """Return how many declared points are not available as full records."""
+
+        return max(self.declared_points - self.available_points, 0)
+
+    @property
+    def diagnostics(self) -> PointCloudDiagnostics:
+        """Return declared/available counts and the payload-integrity result."""
+
+        return self._diagnostics
+
+    @property
+    def status(self) -> LoadStatus:
+        """Return the integrity status of the loaded payload."""
+
+        return self._diagnostics.status
+
+    @property
+    def load_status(self) -> LoadStatus:
+        """Alias for :attr:`status`."""
+
+        return self.status
+
+    @property
+    def reason(self) -> LoadStatus:
+        """Alias for :attr:`status`."""
+
+        return self.status
+
+    @property
+    def is_complete(self) -> bool:
+        """Return whether every declared point is available and row layout is valid."""
+
+        return self._diagnostics.is_complete
+
+    @property
+    def is_truncated(self) -> bool:
+        """Return whether the loaded payload differs from a complete file."""
+
+        return not self.is_complete
+
+    @property
+    def has_missing_points(self) -> bool:
+        """Return whether at least one declared point is unavailable."""
+
+        return self._diagnostics.has_missing_points
+
+    @property
+    def incomplete_points(self) -> int:
+        """Alias for :attr:`missing_points`."""
+
+        return self.missing_points
+
+    @property
+    def row_layout_valid(self) -> bool:
+        """Return whether the header's WIDTH * HEIGHT equals POINTS."""
+
+        return self._diagnostics.row_layout_valid
+
+    @property
+    def has_incomplete_row_organization(self) -> bool:
+        return not self.row_layout_valid
+
+    @property
+    def missing_last_point(self) -> bool:
+        return self.status is LoadStatus.MISSING_LAST_POINT
+
+    @property
+    def missing_last_field(self) -> bool:
+        return self.status is LoadStatus.MISSING_LAST_FIELD
+
+    @property
+    def incomplete_row(self) -> bool:
+        return self.status is LoadStatus.INCOMPLETE_ROW
+
+    @property
+    def incomplete_row_organization(self) -> bool:
+        return self.status is LoadStatus.INCOMPLETE_ROW_ORGANIZATION
 
     def numpy(self, fields: Optional[Sequence[str]] = None) -> npt.NDArray:
         """Returns numpy array of the point cloud
@@ -974,6 +1630,40 @@ class PointCloud:
         fp.write(struct.pack("II", len(compressed), len(uncompressed)))
         fp.write(compressed)
 
+    def _metadata_for_save(self) -> MetaData:
+        """Build a header that describes exactly the records being written.
+
+        A truncated in-memory cloud can still declare more points than its
+        payload contains. Saving the raw header in that state produces a file
+        that lies about its size, so only complete available records are
+        written and the header is normalized to that count. Field definitions
+        (FIELDS/SIZE/TYPE/COUNT) are carried over one-to-one.
+        """
+
+        available_points = self.available_points
+        preserves_layout = (
+            available_points == self.metadata.points
+            and self.metadata.width * self.metadata.height == available_points
+            and self.metadata.height >= 1
+        )
+
+        if preserves_layout:
+            width = self.metadata.width
+            height = self.metadata.height
+        elif available_points == 0:
+            width = 0
+            height = 1
+        else:
+            # A subset of points is not guaranteed to form the original grid.
+            width = available_points
+            height = 1
+
+        return self.metadata.derive(
+            points=available_points,
+            width=width,
+            height=height,
+        )
+
     def save(self, fp: Union[PathLike, BinaryIO], encoding: Encoding = Encoding.BINARY) -> None:
         """Saves point cloud to a file
 
@@ -991,10 +1681,10 @@ class PointCloud:
             is_open = True
 
         try:
-            header = self.metadata.compose_header(data=encoding).encode()
+            header = self._metadata_for_save().compose_header(data=encoding).encode()
             fp.write(header)
 
-            if self.metadata.points < 1:
+            if self.available_points < 1:
                 return
 
             if encoding == Encoding.ASCII:
@@ -1130,10 +1820,15 @@ class PointCloud:
         else:
             raise ValueError(f"Invalid subscript type: {type(subscript).__name__}")
 
+        if isinstance(subscript, tuple) and all(isinstance(s, str) for s in subscript):
+            # Field selection does not change which point records exist, so
+            # retain the original truncation/row-layout diagnostics.
+            return PointCloud(metadata, pc_data, self._diagnostics)
+
         return PointCloud(metadata, pc_data)
 
     def __str__(self) -> str:
         return f"PointCloud({self.metadata})"
 
     def __len__(self) -> int:
-        return self.points
+        return self.available_points
