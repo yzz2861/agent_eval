@@ -44,6 +44,10 @@ class Result(AbstractAsyncContextManager[_T], Coroutine[Any, Any, _T]):
     async def __aexit__(self, exc_type, exc, tb) -> None:
         if isinstance(self._obj, Cursor):
             await self._obj.close()
+        else:
+            aclose = getattr(self._obj, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
 
 def contextmanager(

@@ -18,6 +18,7 @@ from warnings import warn
 
 from .context import contextmanager
 from .cursor import Cursor
+from .subscription import Subscription
 
 __all__ = ["connect", "Connection", "Cursor"]
 
@@ -187,6 +188,21 @@ class Connection:
     async def cursor(self) -> Cursor:
         """Create an aiosqlite cursor wrapping a sqlite3 cursor object."""
         return Cursor(self, await self._execute(self._conn.cursor))
+
+    @contextmanager
+    async def subscribe(
+        self,
+        sql: str,
+        parameters: Optional[Iterable[Any]] = None,
+        *,
+        chunk_size: Optional[int] = None,
+    ) -> Subscription:
+        """Create an explicitly closable read subscription over one snapshot."""
+        cursor = await self.execute(sql, parameters)
+        return Subscription(
+            cursor,
+            self._iter_chunk_size if chunk_size is None else chunk_size,
+        )
 
     async def commit(self) -> None:
         """Commit the current transaction."""

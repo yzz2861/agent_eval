@@ -1,12 +1,16 @@
 # Copyright Amethyst Reese
 # Licensed under the MIT license
 
+import logging
 import sqlite3
 from collections.abc import AsyncIterator, Iterable
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .core import Connection
+
+
+LOG = logging.getLogger("aiosqlite.cursor")
 
 
 class Cursor:
@@ -20,12 +24,21 @@ class Cursor:
         return self._fetch_chunked()
 
     async def _fetch_chunked(self):
-        while True:
-            rows = await self.fetchmany(self.iter_chunk_size)
-            if not rows:
-                return
-            for row in rows:
-                yield row
+        exhausted = False
+        try:
+            while True:
+                rows = await self.fetchmany(self.iter_chunk_size)
+                if not rows:
+                    exhausted = True
+                    return
+                for row in rows:
+                    yield row
+        finally:
+            if not exhausted:
+                try:
+                    await self.close()
+                except Exception:
+                    LOG.debug("failed to close abandoned cursor", exc_info=True)
 
     async def _execute(self, fn, *args, **kwargs):
         """Execute the given function on the shared connection's thread."""
