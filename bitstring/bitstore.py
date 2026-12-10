@@ -220,12 +220,24 @@ class _BitStoreBase:
         return type(self)(self.tibs >> n)
 
     def find(self, bs: _BitStoreBase, start: int, end: int, bytealigned: bool = False,
-             mask: _BitStoreBase | None = None) -> int | None:
+             mask: _BitStoreBase | None = None, origin: int | None = None) -> int | None:
+        if bytealigned and origin is not None and origin % 8:
+            # Byte alignment is relative to the search window, so that a record
+            # starting at a non-byte position can be searched in place.
+            window = self.tibs[origin:end]
+            found = window.find(bs.tibs, start - origin, end - origin, byte_aligned=True,
+                                mask=None if mask is None else mask.tibs)
+            return None if found is None else found + origin
         return self.tibs.find(bs.tibs, start, end, byte_aligned=bytealigned,
                               mask=None if mask is None else mask.tibs)
 
     def rfind(self, bs: _BitStoreBase, start: int, end: int, bytealigned: bool = False,
-              mask: _BitStoreBase | None = None) -> int | None:
+              mask: _BitStoreBase | None = None, origin: int | None = None) -> int | None:
+        if bytealigned and origin is not None and origin % 8:
+            window = self.tibs[origin:end]
+            found = window.rfind(bs.tibs, start - origin, end - origin, byte_aligned=True,
+                                 mask=None if mask is None else mask.tibs)
+            return None if found is None else found + origin
         return self.tibs.rfind(bs.tibs, start, end, byte_aligned=bytealigned,
                                mask=None if mask is None else mask.tibs)
 

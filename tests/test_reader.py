@@ -390,6 +390,43 @@ def test_reader_with_pack_result():
     assert r.read_value("uint8") == 2
 
 
+def test_searching_uses_the_record_start_and_end():
+    # A record starts at bit three of the file. Its flags are byte aligned within
+    # the record, and a similar unaligned value appears earlier in the body.
+    values = ["0b101", "0b011", "0b110", "0b010", "0b001"]
+    data = BitArray.from_zeros(3 + 8 * 7)
+    data[7:10] = "0b101"  # record offset 4, so not byte aligned in the record
+    for i, value in enumerate(values, 1):
+        data[3 + i * 8: 3 + i * 8 + 3] = value
+
+    # Without a range the search remains aligned to the bitstring, so it misses
+    # the record's aligned flags and would match the unaligned body value.
+    assert data.find("0b101", 3, len(data), bytealigned=True) is None
+    assert data.find("0b101", 3, len(data), bytealigned=False) == 7
+
+    # A Reader can search the record in place: start is its alignment origin and
+    # start and end delimit the record without slicing it out.
+    r = Reader(data)
+    r.read_bits(3)
+    for expected in (11, 19, 27, 35, 43):
+        assert r.seek_to(values[(expected - 11) // 8], bytealigned=True,
+                         start=3, end=len(data))
+        assert r.pos == expected
+
+    r.pos = 3
+    assert r.seek_to("0b111", bytealigned=True, start=3, end=len(data)) is False
+    assert r.pos == 3
+    r.pos = 43
+    assert r.seek_to("0b001", bytealigned=True, start=3, end=43) is False
+    assert r.pos == 43
+    r.pos = 3
+    assert r.seek_to("0b101", bytealigned=True, start=100, end=200) is False
+    assert r.pos == 3
+    with pytest.raises(bitstring.ReadError):
+        r.read_past("0b101", bytealigned=True, start=3, end=5)
+    assert r.pos == 3
+
+
 @pytest.mark.parametrize(
     "name",
     ["read", "readlist", "peek", "peek_list", "peeklist", "readto",

@@ -5,6 +5,15 @@
 
 This is a bug fix release, with several minor edge cases fixed.
 
+#### New features
+
+* `Reader.seek_to()`, `seek_past()`, `seek_back_to()`, `read_to()` and
+  `read_past()` now take optional `start` and `end` positions. They bound the
+  search within a record and use `start` as the byte-alignment origin, so a
+  record that begins part way through a larger bitstring can be searched in
+  place. A missed search or a range outside the data leaves the reader's
+  position unchanged.
+
 #### Fixes
 
 * Fixed extended slice assignment from an `Array` sharing the same data, when using the

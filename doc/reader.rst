@@ -19,10 +19,11 @@ position and a set of methods that read from it and move it along. ::
     >>> r.pos
     12
 
-Every method is anchored at :attr:`~Reader.pos`. None of them take an absolute
-range to work on, so a reader works forwards through the data unless you move
-it back yourself, either by setting the position or with
-:meth:`~Reader.seek_back_to`. Whole-bitstring operations remain available
+Every method is anchored at :attr:`~Reader.pos`. A reader works forwards
+through the data unless you move it back yourself, either by setting the
+position or with :meth:`~Reader.seek_back_to`. Searching methods also accept
+an optional absolute *start* and *end* range, which is useful for a record
+inside a larger bitstring. Whole-bitstring operations remain available
 on the wrapped object, which is exposed as :attr:`Reader.bits` and is the
 original object rather than a copy. If it is a :class:`BitArray` then it can be
 mutated through the reader, for example ``r.bits.append('0xff')``. Mutating the
@@ -135,7 +136,11 @@ Searching
 Searching moves the reader to a marker in the data. Searches run forwards from
 the current position, and return ``True`` or ``False`` rather than a position,
 so that a match at bit zero isn't mistaken for a failure. On a failure the
-position is not moved.
+position is not moved. Searches can also be bounded by optional *start* and
+*end* positions. *start* is the beginning of the record and the origin for
+byte alignment, while *end* is one past the last bit searched. This lets a
+record that starts part way through a larger bitstring be searched in place,
+without first taking a copy of it.
 
 :meth:`Reader.seek_to` leaves the position at the start of the match, and
 :meth:`Reader.seek_past` leaves it just after the match. The search starts at
@@ -171,7 +176,8 @@ position always ends up further back than it started and
 it leaves the position at the start of the match.
 
 All five searching methods take the same optional *bytealigned* argument, to
-match only on byte boundaries::
+match only on byte boundaries measured from *start* (or from the current
+position when *start* isn't given)::
 
     >>> r = Reader(Bits('0x00120034'))
     >>> r.seek_to('0x0034', bytealigned=True)
@@ -311,11 +317,12 @@ Methods
         >>> r.read_list('u12, u12, bin3')
         [352, 288, '111']
 
-.. method:: Reader.read_past(bs: BitsType, /, *, bytealigned: bool = False) -> Bits
+.. method:: Reader.read_past(bs: BitsType, /, start: int | None = None, end: int | None = None, *, bytealigned: bool = False) -> Bits
 
     Searches forwards for *bs* and reads up to and including it, leaving
     :attr:`Reader.pos` just after the match. A loop of ``read_past`` calls
-    therefore always makes progress.
+    therefore always makes progress. The optional *start* and *end* positions
+    bound the search; *start* is also the byte-alignment origin.
 
     Raises a :exc:`ReadError` if *bs* is not found, in which case the position
     does not move, and a ``ValueError`` if it is empty. Use
@@ -325,11 +332,12 @@ Methods
         >>> r.read_past('0x00', bytealigned=True).hex
         'aabbcc00'
 
-.. method:: Reader.read_to(bs: BitsType, /, *, bytealigned: bool = False) -> Bits
+.. method:: Reader.read_to(bs: BitsType, /, start: int | None = None, end: int | None = None, *, bytealigned: bool = False) -> Bits
 
     Searches forwards for *bs* and reads up to but not including it, leaving
     :attr:`Reader.pos` at the start of the match. The match itself is left to be
-    read next.
+    read next. The optional *start* and *end* positions bound the search;
+    *start* is also the byte-alignment origin.
 
     Raises a :exc:`ReadError` if *bs* is not found, in which case the position
     does not move, and a ``ValueError`` if it is empty. ::
@@ -361,14 +369,15 @@ Methods
         >>> r.read_value('ue')
         3
 
-.. method:: Reader.seek_back_to(bs: BitsType, /, *, bytealigned: bool = False) -> bool
+.. method:: Reader.seek_back_to(bs: BitsType, /, start: int | None = None, end: int | None = None, *, bytealigned: bool = False) -> bool
 
     Searches backwards for the previous occurrence of *bs*. Only matches that
     end at or before :attr:`Reader.pos` are considered, so the position always
     ends up further back than it started and ``while r.seek_back_to(bs)`` makes
-    progress. If it is found then the position is moved to the start of the
-    match and ``True`` is returned, otherwise the position is left alone and
-    ``False`` is returned.
+    progress. The optional *start* and *end* positions bound the search, with
+    *start* as the byte-alignment origin. If it is found then the position is
+    moved to the start of the match and ``True`` is returned, otherwise the
+    position is left alone and ``False`` is returned.
 
     Raises a ``ValueError`` if *bs* is empty. ::
 
@@ -378,11 +387,13 @@ Methods
         >>> r.pos
         24
 
-.. method:: Reader.seek_past(bs: BitsType, /, *, bytealigned: bool = False) -> bool
+.. method:: Reader.seek_past(bs: BitsType, /, start: int | None = None, end: int | None = None, *, bytealigned: bool = False) -> bool
 
     Searches forwards from :attr:`Reader.pos` for *bs*. If it is found then the
     position is moved to just after the match and ``True`` is returned,
-    otherwise the position is left alone and ``False`` is returned.
+    otherwise the position is left alone and ``False`` is returned. The optional
+    *start* and *end* positions bound the search; *start* is also the
+    byte-alignment origin.
 
     Raises a ``ValueError`` if *bs* is empty. This is the method to use for
     loops, as it always makes progress::
@@ -393,11 +404,13 @@ Methods
         12
         31
 
-.. method:: Reader.seek_to(bs: BitsType, /, *, bytealigned: bool = False) -> bool
+.. method:: Reader.seek_to(bs: BitsType, /, start: int | None = None, end: int | None = None, *, bytealigned: bool = False) -> bool
 
     Searches forwards from :attr:`Reader.pos` for *bs*. If it is found then the
     position is moved to the start of the match and ``True`` is returned,
-    otherwise the position is left alone and ``False`` is returned.
+    otherwise the position is left alone and ``False`` is returned. The optional
+    *start* and *end* positions bound the search; *start* is also the
+    byte-alignment origin.
 
     Raises a ``ValueError`` if *bs* is empty. A match already under the cursor
     is found where it is and nothing moves, so repeating this call without

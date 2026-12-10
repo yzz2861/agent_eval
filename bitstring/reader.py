@@ -376,8 +376,8 @@ class Reader:
 
     # ----- Searching -----
 
-    def _search(self, bs: BitsType, bytealigned: bool,
-                backwards: bool = False) -> tuple[int | None, int]:
+    def _search(self, bs: BitsType, bytealigned: bool, backwards: bool = False,
+                start: int | None = None, end: int | None = None) -> tuple[int | None, int]:
         """Search for bs, returning the position it was found at (or None) and its length."""
         if isinstance(bs, int):
             raise TypeError("Integers cannot be searched for. "
@@ -385,14 +385,51 @@ class Reader:
         needle = Bits._create_from_bitstype(bs)
         if len(needle) == 0:
             raise ValueError("Cannot search for an empty bitstring.")
+        length = len(self._bits)
         # The position is clamped rather than checked, so that a reader left beyond the
         # end of a BitArray that has since shrunk searches what is there now.
-        pos = min(self._pos, len(self._bits))
+        pos = min(self._pos, length)
+        origin = None
         if backwards:
-            found = self._bits._bitstore.rfind(needle._bitstore, 0, pos, bytealigned)
+            search_start, search_end = 0, pos
+            if start is not None:
+                origin = Reader._as_search_pos(start, "start position")
+            if end is not None:
+                search_end = min(Reader._as_search_pos(end, "end position"), search_end)
         else:
-            found = self._bits._bitstore.find(needle._bitstore, pos, len(self._bits), bytealigned)
+            search_start, search_end = pos, length
+            if start is not None:
+                origin = Reader._as_search_pos(start, "start position")
+                search_start = max(origin, pos)
+            if end is not None:
+                search_end = Reader._as_search_pos(end, "end position")
+        # Clamp like slice indices, so an empty or out-of-range window simply
+        # doesn't match rather than raising and moving the position.
+        if origin is not None:
+            origin, _, _ = slice(origin, None).indices(length)
+        search_start, search_end, _ = slice(search_start, search_end).indices(length)
+        if not backwards and origin is not None:
+            search_start = max(search_start, origin)
+        search_end = max(search_start, search_end)
+        if backwards:
+            search_origin = 0 if origin is None else origin
+            if search_end <= search_origin:
+                return None, len(needle)
+            found = self._bits._bitstore.rfind(needle._bitstore, search_origin, search_end, bytealigned,
+                                               origin=origin)
+        else:
+            if search_end <= search_start:
+                return None, len(needle)
+            found = self._bits._bitstore.find(needle._bitstore, search_start, search_end, bytealigned,
+                                              origin=origin)
         return found, len(needle)
+
+    @staticmethod
+    def _as_search_pos(value: Any, description: str) -> int:
+        # A bare True here is too easy to mistake for bytealigned=True.
+        if isinstance(value, bool):
+            raise TypeError(f"The {description} must be an integer, not a bool.")
+        return Reader._as_int(value, description)
 
     def _found_or_raise(self, found: int | None) -> int:
         if found is None:
@@ -401,70 +438,90 @@ class Reader:
                 f"Use seek_to() or seek_past() if not finding them is expected.")
         return found
 
-    def seek_to(self, bs: BitsType, /, *, bytealigned: bool = False) -> bool:
+    def seek_to(self, bs: BitsType, /, start: int | None = None, end: int | None = None, *,
+                bytealigned: bool = False) -> bool:
         """Search forwards for bs, moving the position to the start of the match.
 
         Returns True if it was found, otherwise False with the position unchanged. A
         match already under the cursor is found where it is and nothing moves, so
         seek_past() is the one to loop on.
 
+        start is an optional search and byte-alignment origin, and end is one past the
+        last bit searched. They default to the current position and the end of the data.
+
         """
-        found, _ = self._search(bs, bytealigned)
+        found, _ = self._search(bs, bytealigned, start=start, end=end)
         if found is None:
             return False
         self._pos = found
         return True
 
-    def seek_past(self, bs: BitsType, /, *, bytealigned: bool = False) -> bool:
+    def seek_past(self, bs: BitsType, /, start: int | None = None, end: int | None = None, *,
+                  bytealigned: bool = False) -> bool:
         """Search forwards for bs, moving the position to just after the match.
 
         Returns True if it was found, otherwise False with the position unchanged. This
         is the method to loop on, as it always makes progress.
 
+        start is an optional search and byte-alignment origin, and end is one past the
+        last bit searched. They default to the current position and the end of the data.
+
         """
-        found, needle_length = self._search(bs, bytealigned)
+        found, needle_length = self._search(bs, bytealigned, start=start, end=end)
         if found is None:
             return False
         self._pos = found + needle_length
         return True
 
-    def seek_back_to(self, bs: BitsType, /, *, bytealigned: bool = False) -> bool:
+    def seek_back_to(self, bs: BitsType, /, start: int | None = None, end: int | None = None, *,
+                     bytealigned: bool = False) -> bool:
         """Search backwards for bs, moving the position to the start of the match.
 
         Only matches that end at or before the current position are considered, so the
         position always ends up further back than it started. Returns True if it was
         found, otherwise False with the position unchanged.
 
+        start and end optionally delimit the range searched, and start is the
+        byte-alignment origin. They default to 0 and the current position.
+
         """
-        found, _ = self._search(bs, bytealigned, backwards=True)
+        found, _ = self._search(bs, bytealigned, backwards=True, start=start, end=end)
         if found is None:
             return False
         self._pos = found
         return True
 
-    def read_to(self, bs: BitsType, /, *, bytealigned: bool = False) -> Bits:
+    def read_to(self, bs: BitsType, /, start: int | None = None, end: int | None = None, *,
+                bytealigned: bool = False) -> Bits:
         """Read up to but not including the next occurrence of bs.
 
         The position is left at the start of the match, so the match itself is read by
         whatever comes next. Raises ReadError if bs isn't found, in which case the
         position doesn't move.
 
+        start is an optional search and byte-alignment origin, and end is one past the
+        last bit searched. They default to the current position and the end of the data.
+
         """
-        found, _ = self._search(bs, bytealigned)
+        found, _ = self._search(bs, bytealigned, start=start, end=end)
         found = self._found_or_raise(found)
         value = self._bits._slice(self._pos, found)
         self._pos = found
         return value
 
-    def read_past(self, bs: BitsType, /, *, bytealigned: bool = False) -> Bits:
+    def read_past(self, bs: BitsType, /, start: int | None = None, end: int | None = None, *,
+                  bytealigned: bool = False) -> Bits:
         """Read up to and including the next occurrence of bs.
 
         The position is left just after the match, so a loop of read_past() calls always
         makes progress. Raises ReadError if bs isn't found, in which case the position
         doesn't move.
 
+        start is an optional search and byte-alignment origin, and end is one past the
+        last bit searched. They default to the current position and the end of the data.
+
         """
-        found, needle_length = self._search(bs, bytealigned)
+        found, needle_length = self._search(bs, bytealigned, start=start, end=end)
         found = self._found_or_raise(found)
         end = found + needle_length
         value = self._bits._slice(self._pos, end)
