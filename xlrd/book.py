@@ -1386,89 +1386,181 @@ def display_cell_address(rowx, colx, relrow, relcol):
         colpart = "$" + colname(colx)
     return colpart + rowpart
 
+class _SSTReader(object):
+    """Read a BIFF8 SST payload which may span CONTINUE records."""
+    __slots__ = ('datatab', 'ndatas', 'datainx', 'data', 'datalen', 'pos')
+
+    def __init__(self, datatab, pos):
+        self.datatab = datatab
+        self.ndatas = len(datatab)
+        self.datainx = 0
+        self.data = datatab[0]
+        self.datalen = len(self.data)
+        self.pos = pos
+
+    def _advance(self):
+        self.datainx += 1
+        if self.datainx >= self.ndatas:
+            raise XLRDError("SST record ended before all strings were read")
+        self.data = self.datatab[self.datainx]
+        self.datalen = len(self.data)
+        self.pos = 0
+
+    def available(self):
+        return self.datalen - self.pos
+
+    def read(self, nbytes):
+        """Read bytes, crossing record boundaries without options bytes."""
+        if nbytes <= self.available():
+            start = self.pos
+            self.pos += nbytes
+            return self.data[start:self.pos]
+        pieces = []
+        while nbytes:
+            if self.pos == self.datalen:
+                self._advance()
+                continue
+            take = min(nbytes, self.datalen - self.pos)
+            pieces.append(self.data[self.pos:self.pos+take])
+            self.pos += take
+            nbytes -= take
+        return b''.join(pieces)
+
+    def skip(self, nbytes):
+        while nbytes:
+            if self.pos == self.datalen:
+                self._advance()
+                continue
+            take = min(nbytes, self.datalen - self.pos)
+            self.pos += take
+            nbytes -= take
+
+    def read_byte(self):
+        return BYTES_ORD(self.read(1)[0])
+
+    def read_u16(self):
+        return unpack('<H', self.read(2))[0]
+
+    def read_i32(self):
+        return unpack('<i', self.read(4))[0]
+
+    def read_continue_options(self):
+        # A CONTINUE record which continues string characters starts with
+        # a fresh options byte. Other continuations (runs, phonetic data,
+        # string headers) are read with read()/skip() and have no such byte.
+        self._advance()
+        return self.read_byte()
+
+
+def _sst_string_error(string_index, exc=None, encoding='utf-16-le',
+                      raw=None, start=0, reason=None):
+    if exc is not None:
+        encoding = exc.encoding
+        raw = exc.object
+        start = exc.start
+        end = exc.end
+        reason = exc.reason
+    else:
+        end = len(raw) if raw is not None else start
+    full_reason = "SST string index %d: %s" % (string_index, reason)
+    err = UnicodeDecodeError(encoding, raw, start, end, full_reason)
+    err.sst_index = string_index
+    err.string_index = string_index
+    return err
+
+
 def unpack_SST_table(datatab, nstrings):
     "Return list of strings"
-    datainx = 0
-    ndatas = len(datatab)
-    data = datatab[0]
-    datalen = len(data)
-    pos = 8
+    reader = _SSTReader(datatab, 8)
     strings = []
     strappend = strings.append
     richtext_runs = {}
     local_unpack = unpack
-    local_min = min
-    local_BYTES_ORD = BYTES_ORD
     latin_1 = "latin_1"
-    for _unused_i in xrange(nstrings):
-        nchars = local_unpack('<H', data[pos:pos+2])[0]
-        pos += 2
-        options = local_BYTES_ORD(data[pos])
-        pos += 1
+    utf_16_le = "utf_16_le"
+    for string_index in xrange(nstrings):
+        nchars = reader.read_u16()
+        options = reader.read_byte()
         rtcount = 0
         phosz = 0
         if options & 0x08: # richtext
-            rtcount = local_unpack('<H', data[pos:pos+2])[0]
-            pos += 2
+            rtcount = reader.read_u16()
         if options & 0x04: # phonetic
-            phosz = local_unpack('<i', data[pos:pos+4])[0]
-            pos += 4
-        accstrg = UNICODE_LITERAL('')
+            phosz = reader.read_i32()
+        accparts = []
         charsgot = 0
-        while 1:
-            charsneed = nchars - charsgot
-            if options & 0x01:
-                # Uncompressed UTF-16
-                charsavail = local_min((datalen - pos) >> 1, charsneed)
-                rawstrg = data[pos:pos+2*charsavail]
-                # if DEBUG: print "SST U16: nchars=%d pos=%d rawstrg=%r" % (nchars, pos, rawstrg)
+        carry = b''
+        high_surrogate = b''
+        while charsgot < nchars:
+            if reader.pos == reader.datalen:
                 try:
-                    accstrg += unicode(rawstrg, "utf_16_le")
-                except Exception:
-                    # print "SST U16: nchars=%d pos=%d rawstrg=%r" % (nchars, pos, rawstrg)
-                    # Probable cause: dodgy data e.g. unfinished surrogate pair.
-                    # E.g. file unicode2.xls in pyExcelerator's examples has cells containing
-                    # unichr(i) for i in range(0x100000)
-                    # so this will include 0xD800 etc
+                    options = reader.read_continue_options()
+                except XLRDError:
+                    if high_surrogate or carry:
+                        raise _sst_string_error(
+                            string_index, encoding=utf_16_le,
+                            raw=high_surrogate or carry, reason=
+                            'unfinished surrogate pair' if high_surrogate else
+                            'truncated UTF-16 code unit')
                     raise
-                pos += 2*charsavail
+                if (carry or high_surrogate) and not (options & 0x01):
+                    raise _sst_string_error(
+                        string_index, encoding=utf_16_le,
+                        raw=high_surrogate or carry, reason=
+                        'unfinished surrogate pair' if high_surrogate else
+                        'truncated UTF-16 code unit')
+            if options & 0x01:
+                # Uncompressed UTF-16. A code unit can itself be split
+                # between records, and a surrogate pair can be split
+                # between its two code units.
+                bytesneeded = (nchars - charsgot) * 2 - len(carry)
+                take = min(reader.available(), bytesneeded)
+                chunk = carry + reader.data[reader.pos:reader.pos+take]
+                reader.pos += take
+                carry = b''
+                if len(chunk) & 1:
+                    carry = chunk[-1:]
+                    chunk = chunk[:-1]
+                charsgot += len(chunk) >> 1
+                if high_surrogate:
+                    chunk = high_surrogate + chunk
+                    high_surrogate = b''
+                if len(chunk) >= 2:
+                    lastunit = local_unpack('<H', chunk[-2:])[0]
+                    if 0xD800 <= lastunit <= 0xDBFF:
+                        high_surrogate = chunk[-2:]
+                        chunk = chunk[:-2]
+                try:
+                    accparts.append(unicode(chunk, utf_16_le))
+                except UnicodeDecodeError as exc:
+                    raise _sst_string_error(string_index, exc=exc)
             else:
                 # Note: this is COMPRESSED (not ASCII!) encoding!!!
-                charsavail = local_min(datalen - pos, charsneed)
-                rawstrg = data[pos:pos+charsavail]
-                # if DEBUG: print "SST CMPRSD: nchars=%d pos=%d rawstrg=%r" % (nchars, pos, rawstrg)
-                accstrg += unicode(rawstrg, latin_1)
-                pos += charsavail
-            charsgot += charsavail
-            if charsgot == nchars:
-                break
-            datainx += 1
-            data = datatab[datainx]
-            datalen = len(data)
-            options = local_BYTES_ORD(data[0])
-            pos = 1
+                if carry or high_surrogate:
+                    raise _sst_string_error(
+                        string_index, encoding=utf_16_le,
+                        raw=high_surrogate or carry, reason=
+                        'unfinished surrogate pair' if high_surrogate else
+                        'truncated UTF-16 code unit')
+                take = min(reader.available(), nchars - charsgot)
+                rawstrg = reader.data[reader.pos:reader.pos+take]
+                reader.pos += take
+                accparts.append(unicode(rawstrg, latin_1))
+                charsgot += take
+        if carry or high_surrogate:
+            raise _sst_string_error(
+                string_index, encoding=utf_16_le,
+                raw=high_surrogate or carry, reason=
+                'unfinished surrogate pair' if high_surrogate else
+                'truncated UTF-16 code unit')
 
         if rtcount:
             runs = []
-            for runindex in xrange(rtcount):
-                if pos == datalen:
-                    pos = 0
-                    datainx += 1
-                    data = datatab[datainx]
-                    datalen = len(data)
-                runs.append(local_unpack("<HH", data[pos:pos+4]))
-                pos += 4
+            for _unused_runindex in xrange(rtcount):
+                runs.append(local_unpack("<HH", reader.read(4)))
             richtext_runs[len(strings)] = runs
 
-        pos += phosz # size of the phonetic stuff to skip
-        if pos >= datalen:
-            # adjust to correct position in next record
-            pos = pos - datalen
-            datainx += 1
-            if datainx < ndatas:
-                data = datatab[datainx]
-                datalen = len(data)
-            else:
-                assert _unused_i == nstrings - 1
-        strappend(accstrg)
+        if phosz:
+            reader.skip(phosz) # size of the phonetic stuff to skip
+        strappend(UNICODE_LITERAL('').join(accparts))
     return strings, richtext_runs
