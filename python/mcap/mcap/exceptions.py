@@ -17,7 +17,50 @@ class DecoderNotFoundError(McapError):
 
 
 class EndOfFile(McapError):
-    pass
+    """Raised when the input ends before a complete record can be read.
+
+    ``offset`` is the absolute input position at which the incomplete read began,
+    ``last_record_offset`` is the position immediately after the last record that was
+    fully read and delivered, and ``record_start_offset`` is the position of the record
+    whose read was cut short. The latter two are filled in by
+    :class:`~mcap.stream_reader.StreamReader`, which is what makes partial results safe
+    to persist: everything before ``last_record_offset`` is complete.
+    """
+
+    def __init__(
+        self,
+        offset: Any = None,
+        requested: Any = None,
+        received: Any = None,
+    ):
+        self.offset = offset
+        self.requested = requested
+        self.received = received
+        self.last_record_offset = None
+        self.record_start_offset = None
+        if offset is None:
+            message = "unexpected end of file"
+        elif requested is None:
+            message = f"unexpected end of file at offset {offset}"
+        else:
+            message = (
+                f"unexpected end of file at offset {offset}: wanted {requested} bytes, "
+                f"got {received}"
+            )
+        super().__init__(message)
+
+    @property
+    def last_record_end(self) -> Any:
+        """Alias for :attr:`last_record_offset`."""
+        return self.last_record_offset
+
+    def __str__(self) -> str:
+        message = super().__str__()
+        if self.last_record_offset is not None:
+            message += (
+                f"; last complete record ends at offset {self.last_record_offset}"
+            )
+        return message
 
 
 class RecordLengthLimitExceeded(McapError):

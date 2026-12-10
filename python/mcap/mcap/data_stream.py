@@ -11,30 +11,92 @@ _U32 = struct.Struct("<I")
 _U64 = struct.Struct("<Q")
 _RECORD_PREFIX = struct.Struct("<BQ")
 
+# Skipped records are discarded a block at a time so that a large record never has to
+# be resident just to advance past it.
+_DISCARD_CHUNK_SIZE = 512
+
 
 class ReadDataStream:
     def __init__(self, stream: IO[bytes], calculate_crc: bool = False):
         self._count = 0
         self._stream = stream
+        try:
+            self._start_offset = int(stream.tell())
+        except (AttributeError, OSError, TypeError, ValueError):
+            # Pipes and other forward-only sources do not have a position to report.
+            self._start_offset = 0
         self._crc: Optional[int] = None
         if calculate_crc:
             self._crc = 0
 
     @property
     def count(self) -> int:
+        """Bytes consumed since this stream was created."""
         return self._count
 
+    @property
+    def offset(self) -> int:
+        """Absolute input position of the next byte to read, when the source can tell."""
+        return self._start_offset + self._count
+
     def read(self, length: int) -> bytes:
+        """Reads exactly ``length`` bytes, or raises :class:`EndOfFile`.
+
+        Sources such as pipes and sockets are allowed to return fewer bytes than asked
+        for, so a single ``read`` is not enough: short reads are accumulated until the
+        request is satisfied. This also means a record that claims to extend past the end
+        of the input is reported as truncation even when it is being skipped.
+        """
+        if length < 0:
+            raise ValueError("read length cannot be negative")
         if length == 0:
             return b""
 
-        data = self._stream.read(length)
-        self._count += len(data)
-        if self._crc is not None:
-            self._crc = zlib.crc32(data, self._crc)
-        if data == b"":
-            raise EndOfFile()
-        return data
+        start = self.offset
+        remaining = length
+        chunks = []
+        while remaining > 0:
+            data = self._stream.read(remaining)
+            if data is None:
+                data = b""
+            if not data:
+                break
+            chunks.append(data)
+            got = len(data)
+            remaining -= got
+            self._count += got
+            if self._crc is not None:
+                self._crc = zlib.crc32(data, self._crc)
+        if remaining != 0:
+            raise EndOfFile(
+                offset=start,
+                requested=length,
+                received=length - remaining,
+            )
+        if len(chunks) == 1:
+            return chunks[0]
+        return b"".join(chunks)
+
+    def skip(self, length: int) -> None:
+        """Consumes and validates ``length`` bytes without retaining them."""
+        if length < 0:
+            raise ValueError("skip length cannot be negative")
+        start = self.offset
+        remaining = length
+        while remaining > 0:
+            data = self._stream.read(min(remaining, _DISCARD_CHUNK_SIZE))
+            if data is None:
+                data = b""
+            if not data:
+                raise EndOfFile(
+                    offset=start,
+                    requested=length,
+                    received=length - remaining,
+                )
+            remaining -= len(data)
+            self._count += len(data)
+            if self._crc is not None:
+                self._crc = zlib.crc32(data, self._crc)
 
     def checksum(self) -> int:
         if self._crc is not None:

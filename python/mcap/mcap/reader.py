@@ -28,14 +28,17 @@ from .records import (
     Channel,
     Chunk,
     ChunkIndex,
+    DataEnd,
     Footer,
     Header,
     McapRecord,
     Message,
+    MessageIndex,
     Metadata,
     MetadataIndex,
     Schema,
     Statistics,
+    SummaryOffset,
 )
 from .stream_reader import (
     _RECORD_PREFIX,
@@ -110,7 +113,8 @@ FOOTER_SIZE = _get_record_size(Footer(0, 0, 0))
 def _read_summary_from_stream_reader(stream_reader: StreamReader) -> Optional[Summary]:
     """read summary records from an MCAP stream reader, collecting them into a Summary."""
     summary = Summary()
-    for record in stream_reader.records:
+    records = getattr(stream_reader, "records", stream_reader)
+    for record in records:
         if isinstance(record, Statistics):
             summary.statistics = record
         elif isinstance(record, Schema):
@@ -130,6 +134,113 @@ def _read_summary_from_stream_reader(stream_reader: StreamReader) -> Optional[Su
             else:
                 return summary
     return summary
+
+
+_RECORD_OPCODES = {
+    Header: Opcode.HEADER,
+    Footer: Opcode.FOOTER,
+    Schema: Opcode.SCHEMA,
+    Channel: Opcode.CHANNEL,
+    Message: Opcode.MESSAGE,
+    Chunk: Opcode.CHUNK,
+    MessageIndex: Opcode.MESSAGE_INDEX,
+    ChunkIndex: Opcode.CHUNK_INDEX,
+    Attachment: Opcode.ATTACHMENT,
+    AttachmentIndex: Opcode.ATTACHMENT_INDEX,
+    Statistics: Opcode.STATISTICS,
+    Metadata: Opcode.METADATA,
+    MetadataIndex: Opcode.METADATA_INDEX,
+    SummaryOffset: Opcode.SUMMARY_OFFSET,
+    DataEnd: Opcode.DATA_END,
+}
+
+
+def _record_matches(record: McapRecord, selector: Any) -> bool:
+    """Returns whether a record matches a type, opcode, collection, or predicate."""
+    if selector is None:
+        return True
+    if callable(selector) and not isinstance(selector, type):
+        return bool(selector(record))
+    if isinstance(selector, (type, Opcode, int)):
+        choices = (selector,)
+    else:
+        choices = selector
+    record_opcode = _RECORD_OPCODES.get(type(record))
+    for choice in choices:
+        if isinstance(choice, type):
+            if isinstance(record, choice):
+                return True
+        elif isinstance(choice, Opcode):
+            if record_opcode == choice:
+                return True
+        elif isinstance(choice, int):
+            if record_opcode is not None and int(record_opcode) == choice:
+                return True
+        elif callable(choice) and choice(record):
+            return True
+    return False
+
+
+def _materialize_selector(selector: Any) -> Any:
+    """Consumes a one-shot selector once so selecting and filtering see the same values."""
+    if selector is None or isinstance(selector, (type, Opcode, int)):
+        return selector
+    if callable(selector) and not isinstance(selector, type):
+        return selector
+    if isinstance(selector, (list, tuple, set, frozenset)):
+        return selector
+    try:
+        return tuple(selector)
+    except TypeError:
+        return selector
+
+
+def _selector_opcodes(selector: Any) -> Optional[set]:
+    """Maps a pure type/opcode selector to opcodes, or returns None when it cannot."""
+    if selector is None:
+        return None
+    if callable(selector) and not isinstance(selector, type):
+        return None
+    if isinstance(selector, (type, Opcode, int)):
+        choices = (selector,)
+    else:
+        try:
+            choices = tuple(selector)
+        except TypeError:
+            return None
+    opcodes = set()
+    for choice in choices:
+        if isinstance(choice, type):
+            opcode = _RECORD_OPCODES.get(choice)
+            if opcode is None:
+                return None
+            opcodes.add(int(opcode))
+        elif isinstance(choice, Opcode):
+            opcodes.add(int(choice))
+        elif isinstance(choice, int):
+            opcodes.add(choice)
+        else:
+            return None
+    return opcodes
+
+
+def _skip_opcodes_for(record_types: Any, skip_types: Any) -> Optional[set]:
+    """Chooses opcodes whose bodies can be discarded for a record-type filter."""
+    skipped = _selector_opcodes(skip_types)
+    if skipped is None:
+        skipped = set()
+    selected = _selector_opcodes(record_types)
+    if selected is not None:
+        keep = set(selected)
+        keep.update((int(Opcode.HEADER), int(Opcode.FOOTER), int(Opcode.DATA_END)))
+        # Chunks contain message, schema, and channel records, so they cannot be
+        # discarded when one of those inner types is wanted.
+        if selected.intersection(
+            (int(Opcode.MESSAGE), int(Opcode.SCHEMA), int(Opcode.CHANNEL))
+        ):
+            keep.add(int(Opcode.CHUNK))
+        skipped.update({int(opcode) for opcode in Opcode} - keep)
+    return skipped or None
 
 
 def _chunks_matching_topics(
@@ -296,6 +407,44 @@ class McapReader(ABC):
         """Reads the (optional) summary section from the MCAP file."""
         raise NotImplementedError()
 
+    def iter_records(
+        self,
+        record_types: Any = None,
+        *,
+        skip_types: Any = None,
+        types: Any = None,
+        skip: Any = None,
+    ) -> Iterator[McapRecord]:
+        """Iterates through records in file order, including records inside chunks.
+
+        This is the single-pass entry point for sources that can only be read once. A
+        caller can take the Header first with :meth:`get_header`, then use this iterator
+        to consume messages, metadata, attachments, and the other record types in the
+        order they appear in the file.
+
+        :param record_types: an optional type, opcode, collection of either, or predicate
+            selecting which records to yield. Records that do not match are still read and
+            validated, then skipped.
+        :param skip_types: like ``record_types``, but records matching it are skipped.
+        """
+        raise NotImplementedError()
+
+    def iter_all_records(
+        self,
+        record_types: Any = None,
+        *,
+        skip_types: Any = None,
+        types: Any = None,
+        skip: Any = None,
+    ) -> Iterator[McapRecord]:
+        """Alias for :meth:`iter_records`."""
+        return self.iter_records(
+            record_types,
+            skip_types=skip_types,
+            types=types,
+            skip=skip,
+        )
+
     @abstractmethod
     def iter_attachments(self) -> Iterator[Attachment]:
         """Iterates through attachment records in the MCAP."""
@@ -353,6 +502,75 @@ class SeekingReader(McapReader):
         self._validate_crcs = validate_crcs
         self._summary: Optional[Summary] = None
         self._record_size_limit = record_size_limit
+        self._records_iter: Optional[Iterator[McapRecord]] = None
+        self._last_stream_reader: Optional[StreamReader] = None
+
+    @property
+    def offset(self) -> int:
+        """Position of the underlying seekable source, if it has one."""
+        if self._last_stream_reader is not None:
+            return self._last_stream_reader.offset
+        try:
+            return int(self._stream.tell())
+        except (AttributeError, OSError, TypeError, ValueError):
+            return 0
+
+    @property
+    def last_record_offset(self) -> int:
+        """Position immediately after the last record delivered by ``iter_records``."""
+        if self._last_stream_reader is None:
+            return 0
+        return self._last_stream_reader.last_record_offset
+
+    @property
+    def last_record_end(self) -> int:
+        """Alias for :attr:`last_record_offset`."""
+        return self.last_record_offset
+
+    @property
+    def last_record_start_offset(self) -> int:
+        """Position where the last delivered record began."""
+        if self._last_stream_reader is None:
+            return 0
+        return self._last_stream_reader.last_record_start_offset
+
+    @property
+    def records(self) -> Iterator[McapRecord]:
+        """Iterates over all records in file order, with the same semantics as
+        :meth:`iter_records`."""
+        if self._records_iter is None:
+            self._records_iter = self.iter_records()
+        return self._records_iter
+
+    def iter_records(
+        self,
+        record_types: Any = None,
+        *,
+        skip_types: Any = None,
+        types: Any = None,
+        skip: Any = None,
+    ) -> Iterator[McapRecord]:
+        """Iterates through records in file order, including records inside chunks."""
+        if record_types is None:
+            record_types = types
+        if skip_types is None:
+            skip_types = skip
+        record_types = _materialize_selector(record_types)
+        skip_types = _materialize_selector(skip_types)
+        self._stream.seek(0)
+        stream_reader = StreamReader(
+            self._stream,
+            validate_crcs=self._validate_crcs,
+            record_size_limit=self._record_size_limit,
+        )
+        stream_reader.set_skip_opcodes(_skip_opcodes_for(record_types, skip_types))
+        self._last_stream_reader = stream_reader
+        for record in stream_reader.records:
+            if not _record_matches(record, record_types):
+                continue
+            if skip_types is not None and _record_matches(record, skip_types):
+                continue
+            yield record
 
     def iter_messages(
         self,
@@ -381,19 +599,30 @@ class SeekingReader(McapReader):
         summary = self.get_summary()
         if summary is None or len(summary.chunk_indexes) == 0:
             # No chunk indices available, so there is no index to search for messages.
-            # use a non-seeking reader to read linearly through the stream.
+            # Read linearly through the stream. Log-time ordering is still possible here
+            # because the source is seekable but has no index; it costs memory, as it did
+            # before this fallback existed. A truly forward-only reader never does this.
             self._stream.seek(0, io.SEEK_SET)
-            yield from NonSeekingReader(
+            messages = NonSeekingReader(
                 self._stream,
                 validate_crcs=self._validate_crcs,
                 record_size_limit=self._record_size_limit,
             ).iter_messages(
                 topics,
-                log_time_order=log_time_order,
-                reverse=reverse,
+                log_time_order=False,
                 starting_at=starting_at,
                 ending_before=ending_before,
             )
+            if not log_time_order:
+                if reverse:
+                    raise ValueError("reverse is only valid with log_time_order=True")
+                yield from messages
+                return
+            ordered = list(messages)
+            ordered.sort(key=lambda tup: tup[2].log_time)
+            if reverse:
+                ordered.reverse()
+            yield from ordered
             return
 
         chunk_indexes = _chunks_matching_topics(
@@ -550,8 +779,11 @@ class SeekingReader(McapReader):
             # Seek on every pass: the caller may move the stream between yields.
             self._stream.seek(offset, io.SEEK_SET)
             prefix = self._stream.read(_RECORD_PREFIX_SIZE)
-            if len(prefix) < _RECORD_PREFIX_SIZE:
-                raise EndOfFile()
+            while len(prefix) < _RECORD_PREFIX_SIZE:
+                more = self._stream.read(_RECORD_PREFIX_SIZE - len(prefix))
+                if not more:
+                    raise EndOfFile(offset=offset + len(prefix))
+                prefix += more
             found, length = _RECORD_PREFIX.unpack(prefix)
             if found == Opcode.DATA_END or found == Opcode.FOOTER:
                 return
@@ -649,9 +881,55 @@ class NonSeekingReader(McapReader):
             validate_crcs=validate_crcs,
             record_size_limit=record_size_limit,
         )
+        self._validate_crcs = validate_crcs
         self._schemas: Dict[int, Schema] = {}
         self._channels: Dict[int, Channel] = {}
+        self._header: Optional[Header] = None
+        self._header_requested = False
         self._spent: bool = False
+        self._records_iter: Optional[Iterator[McapRecord]] = None
+        self._records_public: Optional[Iterator[McapRecord]] = None
+
+    @property
+    def offset(self) -> int:
+        """Absolute position of the next byte to read from the source."""
+        return self._stream_reader.offset
+
+    @property
+    def last_record_offset(self) -> int:
+        """Position immediately after the last record that was delivered."""
+        return self._stream_reader.last_record_offset
+
+    @property
+    def last_record_end(self) -> int:
+        """Alias for :attr:`last_record_offset`."""
+        return self.last_record_offset
+
+    @property
+    def last_record_start_offset(self) -> int:
+        """Position where the last delivered record began."""
+        return self._stream_reader.last_record_start_offset
+
+    def _source_records(self) -> Iterator[McapRecord]:
+        """The one underlying record iterator this reader is allowed to consume."""
+        if self._records_iter is None:
+            self._records_iter = self._remember_header(self._stream_reader.records)
+        return self._records_iter
+
+    def _remember_header(
+        self, records: Iterator[McapRecord]
+    ) -> Iterator[McapRecord]:
+        for record in records:
+            if self._header is None and isinstance(record, Header):
+                self._header = record
+            yield record
+
+    @staticmethod
+    def _skip_except(keep: Iterable[Opcode]) -> set:
+        """Opcode set that discards everything except the named record types."""
+        skipped = {int(opcode) for opcode in Opcode}
+        skipped.difference_update(int(opcode) for opcode in keep)
+        return skipped
 
     def _check_spent(self):
         if self._spent:
@@ -661,14 +939,81 @@ class NonSeekingReader(McapReader):
         self._spent = True
 
     def get_header(self) -> Header:
-        """Reads the Header record from the beginning of the MCAP file."""
-        self._check_spent()
-        header = next(self._stream_reader.records)
+        """Reads the Header record without ending the single allowed pass.
+
+        The header is the first record on the source. Taking it here leaves the source
+        positioned at the following record, so a later ``iter_messages`` or
+        ``iter_records`` call continues from that point instead of reopening the source.
+        """
+        if self._header_requested and self._header is not None:
+            return self._header
+        if self._spent:
+            raise RuntimeError(
+                "cannot use more than one query against a non-seeking data source"
+            )
+        header = next(self._source_records())
         if not isinstance(header, Header):
             raise McapError(
                 f"expected header at beginning of MCAP file, found {type(header)}"
             )
+        self._header = header
+        self._header_requested = True
         return header
+
+    def iter_records(
+        self,
+        record_types: Any = None,
+        *,
+        skip_types: Any = None,
+        types: Any = None,
+        skip: Any = None,
+    ) -> Iterator[McapRecord]:
+        """Iterates through records in file order, including records inside chunks.
+
+        Records matching ``record_types`` are yielded; records matching ``skip_types``
+        are read and validated but not yielded. Either may be a record class, an
+        :class:`~mcap.opcode.Opcode`, a collection of those, or a callable predicate.
+        """
+        if record_types is None:
+            record_types = types
+        if skip_types is None:
+            skip_types = skip
+        record_types = _materialize_selector(record_types)
+        skip_types = _materialize_selector(skip_types)
+        self._check_spent()
+        self._stream_reader.set_skip_opcodes(
+            _skip_opcodes_for(record_types, skip_types)
+        )
+        for record in self._source_records():
+            if not _record_matches(record, record_types):
+                continue
+            if skip_types is not None and _record_matches(record, skip_types):
+                continue
+            yield record
+
+    def _all_records(self) -> Iterator[McapRecord]:
+        if self._records_public is None:
+            self._records_public = self.iter_records()
+        return self._records_public
+
+    @property
+    def records(self) -> Iterator[McapRecord]:
+        """Iterates over every record in file order, resuming where it left off."""
+        return self._all_records()
+
+    def read_record(self) -> Optional[McapRecord]:
+        """Returns the next record in file order, or ``None`` at the end.
+
+        Repeated calls share one cursor, so bytes already read are never read again.
+        """
+        try:
+            return next(self._all_records())
+        except StopIteration:
+            return None
+
+    def next_record(self) -> Optional[McapRecord]:
+        """Alias for :meth:`read_record`."""
+        return self.read_record()
 
     def iter_messages(
         self,
@@ -687,9 +1032,9 @@ class NonSeekingReader(McapReader):
 
         See :py:meth:`McapReader.iter_messages` for a description of the arguments.
 
-        .. warning::
-            setting log_time_order to True on a non-seekable stream will cause the entire content
-            of the MCAP to be loaded into memory.
+        A non-seekable source cannot be rewound or merged across chunks, so messages are
+        yielded in file order. ``reverse`` is rejected rather than buffering the whole
+        file to reverse it.
         """
         starting_at, ending_before = _resolve_time_range(
             start_time, end_time, starting_at, starting_after, ending_at, ending_before
@@ -698,19 +1043,14 @@ class NonSeekingReader(McapReader):
             topics = [topics]
         if topics is not None:
             topics = set(topics)
-        if not log_time_order:
-            if reverse:
+        if reverse:
+            if not log_time_order:
                 raise ValueError("reverse is only valid with log_time_order=True")
-            yield from self._iter_messages_internal(topics, starting_at, ending_before)
-        else:
-            messages = list(
-                self._iter_messages_internal(topics, starting_at, ending_before)
+            raise ValueError(
+                "reverse is not supported on a non-seeking data source because it "
+                "would require buffering the whole file"
             )
-            messages.sort(key=lambda tup: tup[2].log_time)
-            if reverse:
-                # Reverse the stable sort so tied messages mirror the forward order.
-                messages.reverse()
-            yield from messages
+        yield from self._iter_messages_internal(topics, starting_at, ending_before)
 
     def _iter_messages_internal(
         self,
@@ -721,7 +1061,18 @@ class NonSeekingReader(McapReader):
         self._check_spent()
         channels = self._channels
         schemas = self._schemas
-        for record in self._stream_reader.records:
+        self._stream_reader.set_skip_opcodes(
+            self._skip_except(
+                (
+                    Opcode.HEADER,
+                    Opcode.SCHEMA,
+                    Opcode.CHANNEL,
+                    Opcode.MESSAGE,
+                    Opcode.CHUNK,
+                )
+            )
+        )
+        for record in self._source_records():
             if isinstance(record, Message):
                 channel = channels.get(record.channel_id)
                 if channel is None:
@@ -751,18 +1102,38 @@ class NonSeekingReader(McapReader):
     def get_summary(self) -> Optional[Summary]:
         """Returns a Summary object containing records from the (optional) summary section."""
         self._check_spent()
-        return _read_summary_from_stream_reader(self._stream_reader)
+        return _read_summary_from_stream_reader(self._source_records())
 
     def iter_attachments(self) -> Iterator[Attachment]:
         """Iterates through attachment records in the MCAP."""
         self._check_spent()
-        for record in self._stream_reader.records:
+        keep = [
+            Opcode.HEADER,
+            Opcode.SCHEMA,
+            Opcode.CHANNEL,
+            Opcode.ATTACHMENT,
+            Opcode.ATTACHMENT_INDEX,
+        ]
+        if self._validate_crcs:
+            keep.append(Opcode.CHUNK)
+        self._stream_reader.set_skip_opcodes(self._skip_except(keep))
+        for record in self._source_records():
             if isinstance(record, Attachment):
                 yield record
 
     def iter_metadata(self) -> Iterator[Metadata]:
         """Iterates through metadata records in the MCAP."""
         self._check_spent()
-        for record in self._stream_reader.records:
+        keep = [
+            Opcode.HEADER,
+            Opcode.SCHEMA,
+            Opcode.CHANNEL,
+            Opcode.METADATA,
+            Opcode.METADATA_INDEX,
+        ]
+        if self._validate_crcs:
+            keep.append(Opcode.CHUNK)
+        self._stream_reader.set_skip_opcodes(self._skip_except(keep))
+        for record in self._source_records():
             if isinstance(record, Metadata):
                 yield record

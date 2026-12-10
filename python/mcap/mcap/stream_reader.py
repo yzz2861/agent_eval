@@ -1,7 +1,7 @@
 import struct
 import zlib
 from io import BufferedReader, BytesIO, RawIOBase
-from typing import IO, Iterator, List, Optional, Tuple, Union
+from typing import IO, Iterable, Iterator, List, Optional, Tuple, Union
 
 try:
     import lz4.frame as lz4
@@ -17,6 +17,7 @@ from .data_stream import ReadDataStream
 from .exceptions import (
     EndOfFile,
     InvalidMagic,
+    McapError,
     RecordLengthLimitExceeded,
     UnsupportedCompressionError,
 )
@@ -72,10 +73,12 @@ def breakup_chunk(chunk: Chunk, validate_crc: bool = False) -> List[McapRecord]:
 
 
 def _parse_chunk_records(data: bytes) -> List[McapRecord]:
-    """Parses a chunk's decompressed contents: the hot loop of every reader, so messages
-    are unpacked in place."""
-    records: List[McapRecord] = []
-    append = records.append
+    """Parses a chunk's decompressed contents into a list."""
+    return list(_iter_chunk_records(data))
+
+
+def _iter_chunk_records(data: bytes) -> Iterator[McapRecord]:
+    """Parses a chunk's decompressed contents one record at a time."""
     prefix_unpack = _RECORD_PREFIX.unpack_from
     fields_unpack = MESSAGE_FIELDS.unpack_from
     pos = 0
@@ -90,23 +93,19 @@ def _parse_chunk_records(data: bytes) -> List[McapRecord]:
             raise EndOfFile()
         if opcode == _OPCODE_MESSAGE:
             channel_id, sequence, log_time, publish_time = fields_unpack(data, pos)
-            append(
-                Message(
-                    channel_id,
-                    log_time,
-                    data[pos + MESSAGE_FIELDS_SIZE : record_end],
-                    publish_time,
-                    sequence,
-                )
+            yield Message(
+                channel_id,
+                log_time,
+                data[pos + MESSAGE_FIELDS_SIZE : record_end],
+                publish_time,
+                sequence,
             )
         elif opcode == _OPCODE_CHANNEL:
-            append(Channel.read(ReadDataStream(BytesIO(data[pos:record_end]))))
+            yield Channel.read(ReadDataStream(BytesIO(data[pos:record_end])))
         elif opcode == _OPCODE_SCHEMA:
-            append(Schema.read(ReadDataStream(BytesIO(data[pos:record_end]))))
+            yield Schema.read(ReadDataStream(BytesIO(data[pos:record_end])))
         # Unknown chunk record types are skipped.
         pos = record_end
-
-    return records
 
 
 def _get_chunk_data(chunk: Chunk, validate_crc: bool = False) -> bytes:
@@ -178,10 +177,6 @@ class StreamReader:
             self._stream = ReadDataStream(
                 open(input, "rb"), calculate_crc=validate_crcs
             )
-        elif isinstance(input, RawIOBase):
-            self._stream = ReadDataStream(
-                BufferedReader(input), calculate_crc=validate_crcs
-            )
         else:
             self._stream = ReadDataStream(input, calculate_crc=validate_crcs)
         self._footer: Optional[Footer] = None
@@ -190,14 +185,90 @@ class StreamReader:
         self._validate_crcs: bool = validate_crcs
         self._calculated_data_section_crc = None
         self._record_size_limit = record_size_limit
+        self._last_record_start_offset = self._stream.offset
+        self._last_record_offset = self._stream.offset
+        self._records_iter: Optional[Iterator[McapRecord]] = None
+        self._skip_opcodes: Optional[set] = None
+
+    def set_skip_opcodes(self, opcodes: Optional[Iterable[int]]) -> None:
+        """Selects record types whose bodies may be discarded without parsing.
+
+        The header, footer, and data-end records are always parsed: the header is the
+        archive identity, the footer ends the stream, and the data-end record carries the
+        data-section checksum. Skipped bodies are still read to their declared end, so
+        truncation remains an error.
+        """
+        if opcodes is None:
+            self._skip_opcodes = None
+            return
+        skipped = {int(opcode) for opcode in opcodes}
+        skipped.discard(int(Opcode.HEADER))
+        skipped.discard(int(Opcode.FOOTER))
+        skipped.discard(int(Opcode.DATA_END))
+        self._skip_opcodes = skipped
+
+    @property
+    def offset(self) -> int:
+        """Absolute position of the next byte to read from the input."""
+        return self._stream.offset
+
+    @property
+    def last_record_offset(self) -> int:
+        """Absolute position immediately after the last record that was delivered."""
+        return self._last_record_offset
+
+    @property
+    def last_record_end(self) -> int:
+        """Alias for :attr:`last_record_offset`."""
+        return self._last_record_offset
+
+    @property
+    def last_record_start_offset(self) -> int:
+        """Absolute position where the last delivered record began."""
+        return self._last_record_start_offset
 
     @property
     def records(self) -> Iterator[McapRecord]:
         """
         Returns records encountered in the MCAP in order.
+
+        The iterator is created once and then reused, so stopping after a record and
+        asking for the next one does not re-read or re-parse anything already consumed.
         """
+        if self._records_iter is None:
+            self._records_iter = self._iter_records()
+        return self._records_iter
+
+    def read_record(self) -> Optional[McapRecord]:
+        """Returns the next record, or ``None`` at the end of the input."""
+        try:
+            return next(self.records)
+        except StopIteration:
+            return None
+
+    def skip_record(self) -> bool:
+        """Reads and discards one record, returning whether one was available."""
+        try:
+            next(self.records)
+            return True
+        except StopIteration:
+            return False
+
+    def _annotate_end_of_file(self, error: EndOfFile, record_start: int) -> None:
+        if error.offset is None:
+            error.offset = record_start
+        if error.last_record_offset is None:
+            error.last_record_offset = self._last_record_offset
+        if error.record_start_offset is None:
+            error.record_start_offset = record_start
+
+    def _iter_records(self) -> Iterator[McapRecord]:
         if not self._skip_magic:
-            read_magic(self._stream)
+            try:
+                read_magic(self._stream)
+            except EndOfFile as error:
+                self._annotate_end_of_file(error, self._last_record_offset)
+                raise
 
         checksum_before_read: int = 0
 
@@ -205,13 +276,34 @@ class StreamReader:
             # Can't validate the data_end crc if we skip magic.
             if self._validate_crcs and not self._skip_magic:
                 checksum_before_read = self._stream.checksum()
-            opcode, length = _RECORD_PREFIX.unpack(
-                self._stream.read(_RECORD_PREFIX_SIZE)
-            )
-            if self._record_size_limit is not None and length > self._record_size_limit:
-                raise RecordLengthLimitExceeded(opcode, length, self._record_size_limit)
-            count = self._stream.count
-            record = self._read_record(opcode, length)
+            record_start = self._stream.offset
+            try:
+                opcode, length = _RECORD_PREFIX.unpack(
+                    self._stream.read(_RECORD_PREFIX_SIZE)
+                )
+                if self._skip_opcodes is not None and opcode in self._skip_opcodes:
+                    self._stream.skip(length)
+                    continue
+                if (
+                    self._record_size_limit is not None
+                    and length > self._record_size_limit
+                ):
+                    raise RecordLengthLimitExceeded(
+                        opcode, length, self._record_size_limit
+                    )
+                count = self._stream.count
+                record = self._read_record(opcode, length)
+                padding = length - (self._stream.count - count)
+                if padding < 0:
+                    raise McapError(
+                        f"record at offset {record_start} is longer than its declared "
+                        f"length {length}"
+                    )
+                if padding > 0:
+                    self._stream.read(padding)
+            except EndOfFile as error:
+                self._annotate_end_of_file(error, record_start)
+                raise
             if (
                 self._validate_crcs
                 and not self._skip_magic
@@ -224,18 +316,33 @@ class StreamReader:
                     actual=checksum_before_read,
                     record=record,
                 )
-            padding = length - (self._stream.count - count)
-            if padding > 0:
-                self._stream.read(padding)
             if isinstance(record, Chunk) and not self._emit_chunks:
-                chunk_records = breakup_chunk(record, validate_crc=self._validate_crcs)
-                for chunk_record in chunk_records:
-                    yield chunk_record
+                chunk_data = _get_chunk_data(
+                    record, validate_crc=self._validate_crcs
+                )
+                delivered = False
+                try:
+                    for chunk_record in _iter_chunk_records(chunk_data):
+                        if not delivered:
+                            delivered = True
+                            self._last_record_start_offset = record_start
+                            self._last_record_offset = self._stream.offset
+                        yield chunk_record
+                except EndOfFile as error:
+                    self._annotate_end_of_file(error, record_start)
+                    raise
             elif record:
+                self._last_record_start_offset = record_start
+                self._last_record_offset = self._stream.offset
                 yield record
             if isinstance(record, Footer):
                 self._footer = record
-                read_magic(self._stream)
+                magic_start = self._stream.offset
+                try:
+                    read_magic(self._stream)
+                except EndOfFile as error:
+                    self._annotate_end_of_file(error, magic_start)
+                    raise
 
     def _read_record(self, opcode: int, length: int) -> Optional[McapRecord]:
         # Messages first: in an unchunked file they are almost every record.
@@ -278,8 +385,8 @@ class StreamReader:
         if opcode == Opcode.SUMMARY_OFFSET:
             return SummaryOffset.read(self._stream)
 
-        # Skip unknown record types
-        self._stream.read(length)
+        # Skip unknown record types without retaining their payload.
+        self._stream.skip(length)
 
 
 __all__ = ["StreamReader"]
