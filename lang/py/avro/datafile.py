@@ -27,7 +27,7 @@ import io
 import json
 import warnings
 from types import TracebackType
-from typing import IO, AnyStr, MutableMapping, Optional, Type, cast
+from typing import IO, AnyStr, Generator, List, MutableMapping, NamedTuple, Optional, Tuple, Type, cast
 
 import avro.codecs
 import avro.errors
@@ -69,6 +69,76 @@ class HeaderType(TypedDict):
     magic: bytes
     meta: MutableMapping[str, bytes]
     sync: bytes
+
+
+class BlockStatus:
+    """Outcome of verifying a single block of an Avro object container file.
+
+    Every block checked by :meth:`DataFileReader.verify_blocks` ends in exactly
+    one of these states, so an offline audit can tell precisely which blocks
+    matched their declared byte length and which did not.
+    """
+
+    OK = "ok"
+    """The declared length was exactly consumed by the block's items. This is
+    also the expected result for zero-byte types such as null, where any
+    number of items legitimately decode from zero bytes."""
+
+    LENGTH_MISMATCH = "length_mismatch"
+    """All items decoded, but the bytes they consumed do not match the length
+    declared in the block header (e.g. a crash shortened the length field)."""
+
+    TRUNCATED = "truncated"
+    """An item, typically the last one, ends before it is fully encoded."""
+
+
+class BlockVerification(NamedTuple):
+    """The result of verifying one block of an Avro object container file.
+
+    Offsets are absolute byte positions in the underlying stream, so the
+    ranges reported here remain meaningful after the verification pass and
+    may be re-checked later. `header_offset` and `next_block_offset` may
+    be passed to :meth:`DataFileReader.read_block_at` to re-read this block
+    or to read a later, independently verifiable block on its own.
+    """
+
+    index: int
+    """Zero-based position of the block in the file."""
+
+    header_offset: int
+    """Offset of the block header (the item-count field)."""
+
+    data_offset: int
+    """Offset of the first byte of the block's serialized data."""
+
+    declared_length: int
+    """Block data length in bytes, as recorded in the block header."""
+
+    consumed_length: int
+    """Bytes actually consumed decoding the block's items. For compressed
+    blocks this is measured in the decompressed byte space."""
+
+    item_count: int
+    """Item count declared in the block header."""
+
+    items_verified: int
+    """Items successfully decoded (or skipped) during verification."""
+
+    status: str
+    """One of the :class:`BlockStatus` values."""
+
+    next_block_offset: Optional[int]
+    """Offset of the following block header, located via the sync marker, or
+    None when no sync marker could be found after this block."""
+
+    samples: Tuple[object, ...] = ()
+    """The first items of the block, decoded in order, when a nonzero
+    `sample_items` was requested."""
+
+    @property
+    def byte_range(self) -> Tuple[int, int]:
+        """The half-open byte range [start, end) the block header declares for this block's data."""
+        return (self.data_offset, self.data_offset + self.declared_length)
 
 
 class _DataFileMetadata:
@@ -296,6 +366,7 @@ class DataFileReader(_DataFileMetadata):
     """Read files written by DataFileWriter."""
 
     __slots__ = (
+        "_blocks_start",
         "_datum_decoder",
         "_datum_reader",
         "_file_length",
@@ -304,6 +375,7 @@ class DataFileReader(_DataFileMetadata):
         "block_count",
         "sync_marker",
     )
+    _blocks_start: int
     _datum_decoder: Optional[avro.io.BinaryDecoder]
     _datum_reader: avro.io.DatumReader
     _file_length: int
@@ -326,6 +398,10 @@ class DataFileReader(_DataFileMetadata):
 
         # read the header: magic, meta, sync
         self._read_header()
+
+        # blocks start right after the header; remember the offset so a
+        # verification pass can restart from the first block at any time
+        self._blocks_start = self.reader.tell()
 
         # get file length
         self._file_length = self.determine_file_length()
@@ -396,6 +472,124 @@ class DataFileReader(_DataFileMetadata):
             return True
         self.reader.seek(pos)  # Reset position if sync doesn't match
         return False
+
+    def verify_blocks(self, sample_items: int = 0) -> Generator[BlockVerification, None, None]:
+        """Verify each block's declared byte length against its decoded content.
+
+        Streams through the file from the first block without buffering a whole
+        block on the Python heap: items past the first `sample_items` of each
+        block are skipped rather than materialized, so peak memory stays
+        bounded even for multi-megabyte uncompressed blocks. The first
+        `sample_items` items of each block are decoded in order and returned
+        in :attr:`BlockVerification.samples`.
+
+        Each yielded :class:`BlockVerification` carries the block's byte
+        ranges and a status of :attr:`BlockStatus.OK` (the declared length
+        was exactly consumed, including zero-byte types such as null),
+        :attr:`BlockStatus.LENGTH_MISMATCH` (the decoded content does not
+        match the declared length) or :attr:`BlockStatus.TRUNCATED` (an
+        item, typically the last, ends before it is fully encoded).
+
+        Verification repositions the stream; afterwards sequential iteration
+        continues from the last verified block boundary.
+        """
+        if sample_items < 0:
+            raise ValueError(f"sample_items must be >= 0, got {sample_items}")
+        writers_schema = self.datum_reader.writers_schema
+        if writers_schema is None:
+            raise avro.errors.DataFileException("DataFile is not ready to verify because it has no writer's schema")
+        codec = avro.codecs.get_codec(self.codec)
+        uncompressed = self.codec == NULL_CODEC
+        # Verification re-reads from the first block; reset iteration state.
+        self.block_count = 0
+        self._datum_decoder = None
+        self.reader.seek(self._blocks_start)
+        index = 0
+        while self.reader.tell() < self.file_length:
+            if self._skip_sync() and self.is_EOF():
+                break
+            header_offset = self.reader.tell()
+            count = self.raw_decoder.read_long()
+            length_offset = self.reader.tell()
+            declared = self.raw_decoder.read_long()
+            data_offset = self.reader.tell()
+            if uncompressed:
+                datum_decoder = self.raw_decoder
+                expected = declared
+                available = self.file_length - data_offset
+            else:
+                # Compressed blocks are decoded from their decompressed form,
+                # so let the codec re-read the declared (compressed) length
+                # and measure consumption against the decompressed size.
+                self.reader.seek(length_offset)
+                try:
+                    datum_decoder = codec.decompress(self.raw_decoder)
+                except (avro.errors.AvroException, EOFError, UnicodeDecodeError):
+                    yield BlockVerification(index, header_offset, data_offset, declared, 0, count, 0, BlockStatus.TRUNCATED, None, ())
+                    return
+                expected = datum_decoder.bytes_remaining() or 0
+                available = expected
+            samples: List[object] = []
+            items_verified = 0
+            status = BlockStatus.OK
+            try:
+                for _ in range(count):
+                    if len(samples) < sample_items:
+                        samples.append(self.datum_reader.read(datum_decoder))
+                    else:
+                        self.datum_reader.skip_data(writers_schema, datum_decoder)
+                    items_verified += 1
+            except (avro.errors.AvroException, EOFError, UnicodeDecodeError):
+                # Typically the final item of a power-cut file ends early.
+                status = BlockStatus.TRUNCATED
+            consumed = (self.reader.tell() - data_offset) if uncompressed else datum_decoder.reader.tell()
+            if status == BlockStatus.OK:
+                if consumed > available:
+                    # Decoding ran past the end of the available data.
+                    status = BlockStatus.TRUNCATED
+                    items_verified -= 1  # the final item ran past the available bytes
+                elif consumed != expected:
+                    status = BlockStatus.LENGTH_MISMATCH
+            # Locate the sync marker terminating the block data, preferring the
+            # end of the decoded content and falling back to the declared end.
+            next_block_offset: Optional[int] = None
+            if self._skip_sync():
+                next_block_offset = self.reader.tell()
+            elif uncompressed:
+                self.reader.seek(data_offset + max(declared, 0))
+                if self._skip_sync():
+                    next_block_offset = self.reader.tell()
+            yield BlockVerification(
+                index, header_offset, data_offset, declared, consumed, count, items_verified, status, next_block_offset, tuple(samples)
+            )
+            if next_block_offset is None:
+                return
+            index += 1
+
+    def read_block_at(self, offset: int, limit: Optional[int] = None) -> List[object]:
+        """Read items from the single block whose header starts at `offset`.
+
+        `offset` is an absolute block-header offset as reported by
+        :attr:`BlockVerification.header_offset` or
+        :attr:`BlockVerification.next_block_offset`, so a known-good later
+        block can be read independently of any corrupt block before it. With
+        `limit` set, only the first `limit` items are decoded, in order,
+        which samples a large uncompressed block without copying the whole
+        block onto the Python heap.
+
+        The stream is left inside or just past the block; the next sequential
+        read re-reads a block header from the new position.
+        """
+        self.reader.seek(offset)
+        count = self.raw_decoder.read_long()
+        codec = avro.codecs.get_codec(self.codec)
+        datum_decoder = codec.decompress(self.raw_decoder)
+        to_read = count if limit is None else min(limit, count)
+        items = [self.datum_reader.read(datum_decoder) for _ in range(to_read)]
+        # Force the next sequential read to start from a fresh block header.
+        self.block_count = 0
+        self._datum_decoder = None
+        return items
 
     def __next__(self) -> object:
         """Return the next datum in the file."""
