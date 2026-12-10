@@ -4,12 +4,161 @@ from collections import OrderedDict
 from datetime import datetime
 from functools import cached_property
 from io import UnsupportedOperation
+import os
 import struct
 import numpy as np
 from nptdms.common import toc_properties, ObjectPath
 from nptdms.timestamp import TdmsTimestamp, TimestampArray
 from nptdms.types import *
 from nptdms import TdmsFile
+
+
+_TDMS_LEAD_IN_SIZE = 28
+_TDMS_UINT64_MAX = (1 << 64) - 1
+
+
+class _SegmentHeader(object):
+    __slots__ = (
+        "position",
+        "version",
+        "toc_mask",
+        "next_segment_offset",
+        "raw_data_offset",
+    )
+
+    def __init__(self, position, version, toc_mask, next_segment_offset, raw_data_offset):
+        self.position = position
+        self.version = version
+        self.toc_mask = toc_mask
+        self.next_segment_offset = next_segment_offset
+        self.raw_data_offset = raw_data_offset
+
+
+def _read_segment_headers(path, is_index_file=False):
+    """Read segment lead-in headers without reading segment sample payloads."""
+    expected_tag = b"TDSh" if is_index_file else b"TDSm"
+    headers = []
+    position = 0
+
+    with open(path, "rb") as segment_file:
+        file_size = segment_file.seek(0, os.SEEK_END)
+        segment_file.seek(0, os.SEEK_SET)
+
+        while True:
+            lead_in = segment_file.read(_TDMS_LEAD_IN_SIZE)
+            if not lead_in:
+                break
+            if len(lead_in) < _TDMS_LEAD_IN_SIZE:
+                raise ValueError(
+                    "Truncated TDMS segment header at byte offset %d in %s" % (position, path))
+
+            tag = lead_in[:4]
+            if tag != expected_tag:
+                raise ValueError(
+                    "Expected %s segment tag %r at byte offset %d in %s, but found %r"
+                    % (
+                        "index" if is_index_file else "data",
+                        expected_tag,
+                        position,
+                        path,
+                        tag,
+                    ))
+
+            toc_mask = struct.unpack("<l", lead_in[4:8])[0]
+            endianness = ">" if (toc_mask & toc_properties["kTocBigEndian"]) else "<"
+            (version, next_segment_offset, raw_data_offset) = struct.unpack(
+                endianness + "lQQ", lead_in[8:_TDMS_LEAD_IN_SIZE])
+            headers.append(_SegmentHeader(
+                position, version, toc_mask, next_segment_offset, raw_data_offset))
+
+            if is_index_file:
+                # Index segments contain metadata but no raw sample data. Their
+                # physical next segment follows the metadata, at raw_data_offset.
+                advance = _TDMS_LEAD_IN_SIZE + raw_data_offset
+            elif next_segment_offset == _TDMS_UINT64_MAX:
+                # An unknown final segment length marks the end of a recoverable file.
+                break
+            else:
+                advance = _TDMS_LEAD_IN_SIZE + next_segment_offset
+
+            next_position = position + advance
+            if next_position > file_size:
+                raise ValueError(
+                    "Invalid TDMS segment layout at byte offset %d in %s: next segment "
+                    "starts at %d but the file is only %d bytes"
+                    % (position, path, next_position, file_size))
+            if next_position == file_size:
+                break
+
+            segment_file.seek(next_position)
+            position = next_position
+
+    return headers
+
+
+def _validate_append_versions(data_path, requested_version, index_path=None):
+    if not os.path.exists(data_path):
+        return [], []
+
+    data_headers = _read_segment_headers(data_path, is_index_file=False)
+    _validate_header_versions(
+        data_path, data_headers, requested_version, "TDMS data file")
+
+    index_headers = []
+    if index_path is not None and os.path.exists(index_path):
+        index_headers = _read_segment_headers(index_path, is_index_file=True)
+        _validate_header_versions(
+            index_path, index_headers, requested_version, "TDMS index file")
+        _validate_index_layout(data_path, data_headers, index_path, index_headers)
+
+    return data_headers, index_headers
+
+
+def _validate_header_versions(path, headers, requested_version, file_description):
+    for segment_number, header in enumerate(headers):
+        if header.version != requested_version:
+            raise ValueError(
+                "Cannot append TDMS version %d to %s %s: segment %d at byte offset %d "
+                "has version %d. Check every existing segment in both the data file and "
+                "index, and open the writer with the matching version %d."
+                % (
+                    requested_version,
+                    file_description,
+                    path,
+                    segment_number,
+                    header.position,
+                    header.version,
+                    header.version,
+                ))
+
+
+def _validate_index_layout(data_path, data_headers, index_path, index_headers):
+    if len(index_headers) != len(data_headers):
+        raise ValueError(
+            "TDMS index %s has %d segments but data file %s has %d segments; "
+            "refusing to append because the existing layouts do not match"
+            % (index_path, len(index_headers), data_path, len(data_headers)))
+
+    for segment_number, (data_header, index_header) in enumerate(
+            zip(data_headers, index_headers)):
+        if (data_header.version != index_header.version or
+                data_header.next_segment_offset != index_header.next_segment_offset or
+                data_header.raw_data_offset != index_header.raw_data_offset):
+            raise ValueError(
+                "TDMS index %s does not match data file %s layout for segment %d "
+                "(data version=%d offsets=%d/%d; index version=%d offsets=%d/%d); "
+                "refusing to append incompatible files"
+                % (
+                    index_path,
+                    data_path,
+                    segment_number,
+                    data_header.version,
+                    data_header.next_segment_offset,
+                    data_header.raw_data_offset,
+                    index_header.version,
+                    index_header.next_segment_offset,
+                    index_header.raw_data_offset,
+                ))
 
 
 class TdmsWriter(object):
@@ -68,6 +217,10 @@ class TdmsWriter(object):
             This will be passed through to Python's ``open`` function with 'b' appended
             to ensure the file is opened in binary mode.
             For example, use 'w' (the default) to open a new file or 'a' to append to an existing TDMS file.
+            When appending to an existing path, every segment header in the data file and
+            any existing index file is checked against the writer version and segment layout.
+            An incompatible version or layout raises ValueError before either file is opened
+            for writing, so existing data and index bytes are left unchanged.
         :param version: The TDMS format version to write, which must be either 4712 (the default) or 4713.
             It's important that if you are appending segments to an
             existing TDMS file, this matches the existing file version (this can be queried with the
@@ -103,10 +256,11 @@ class TdmsWriter(object):
                     "but is {type(index_file)}"
                 )
         else:
-            self._file_path = file
+            self._file_path = os.fspath(file)
             if isinstance(index_file, bool):
                 if index_file:
-                    self._index_file_path = file + "_index"
+                    index_suffix = b"_index" if isinstance(self._file_path, bytes) else "_index"
+                    self._index_file_path = self._file_path + index_suffix
             else:
                 raise ValueError(
                     f"Invalid type, ``index_file`` can  only be ``False`` or ``True`` but is {type(index_file)}."
@@ -114,6 +268,9 @@ class TdmsWriter(object):
 
     def open(self):
         if self._file_path is not None:
+            if "a" in self._file_mode:
+                _validate_append_versions(
+                    self._file_path, self._tdms_version, self._index_file_path)
             self._file = open(self._file_path, self._file_mode + 'b')
             if self._index_file_path is not None:
                 self._index_file = open(self._index_file_path, self._file_mode + 'b')

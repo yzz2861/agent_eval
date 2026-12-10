@@ -140,6 +140,7 @@ class TdmsFile(object):
         self._byte_ranges_reader = None
         self._channel_data = {}
         self._tdms_version = 0
+        self._segment_versions = []
         self.data_read = False
 
         self._reader = TdmsReader(file)
@@ -167,6 +168,15 @@ class TdmsFile(object):
         """ The TDMS format version of this file
         """
         return self._tdms_version
+
+    @property
+    def segment_versions(self):
+        """ The TDMS format version recorded in each segment lead-in.
+
+        When an index file is used, these are the versions from the index
+        segments, which correspond to the segments in the data file.
+        """
+        return list(self._segment_versions)
 
     @property
     def properties(self):
@@ -309,6 +319,7 @@ class TdmsFile(object):
     def _read_file(self, tdms_reader, read_metadata_only, keep_open, record_byte_ranges):
         tdms_reader.read_metadata(require_segment_indexes=keep_open, record_byte_ranges=record_byte_ranges)
         self._tdms_version = tdms_reader.tdms_version
+        self._segment_versions = list(tdms_reader.segment_versions)
 
         # Use object metadata to build group and channel objects
         group_properties = OrderedDict()

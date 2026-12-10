@@ -42,6 +42,7 @@ class TdmsReader(object):
         self.object_metadata = OrderedDict()
         self._segment_channel_offsets = {}
         self.tdms_version = None
+        self.segment_versions = []
 
         if hasattr(tdms_file, "read"):
             # Is a file
@@ -309,6 +310,7 @@ class TdmsReader(object):
         # Next four bytes are version number, then 8 bytes each for the offset values
         (version, next_segment_offset, raw_data_offset) = _struct_unpack(endianness + 'lQQ', lead_in_bytes[8:28])
 
+        self.segment_versions.append(version)
         if self.tdms_version is None:
             if version not in (4712, 4713):
                 log.warning("Unrecognised version number: %d" % version)
