@@ -1,6 +1,7 @@
 import io
 from typing import BinaryIO, Iterable, Optional, Union
 
+from ._append_recovery import AppendRecovery, flush_stream
 from ._pointappender import IPointAppender
 from .compression import LazBackend
 from .errors import LaspyException
@@ -13,6 +14,10 @@ class LasAppender:
     """Allows to append points to and existing LAS/LAZ file.
 
     Appending to LAZ is only supported by the lazrs backend
+
+    Uncompressed path-backed LAS appends use a small sidecar recovery journal
+    to restore the original header/prefix and post-point notes after a failed
+    write; reopening append mode recovers an interrupted transaction.
     """
 
     def __init__(
@@ -24,6 +29,7 @@ class LasAppender:
     ) -> None:
         if not dest.seekable():
             raise TypeError("Expected the 'dest' to be a seekable file object")
+        AppendRecovery.recover_existing(dest)
         header = LasHeader.read_from(dest)
         if laz_backend is None:
             laz_backend = [
@@ -59,6 +65,32 @@ class LasAppender:
 
         self.closefd = closefd
         self.encoding_errors = encoding_errors
+        self._closed = False
+        self._abort_requested = False
+        self._append_failed = False
+        self._batch_bytes = 0
+        self.recovery: Optional[AppendRecovery] = None
+
+        if not header.are_points_compressed:
+            self._base_point_end = (
+                self.header.offset_to_point_data
+                + self.header.point_count * self.header.point_format.size
+            )
+            prefix_length = self.header.offset_to_point_data
+
+            self.dest.seek(0, io.SEEK_SET)
+            prefix_backup = self.dest.read(prefix_length)
+            self.dest.seek(self._base_point_end, io.SEEK_SET)
+            tail_backup = self.dest.read()
+            self.dest.seek(self._base_point_end, io.SEEK_SET)
+
+            self.recovery = AppendRecovery.begin(
+                self.dest,
+                prefix_length=prefix_length,
+                base_point_end=self._base_point_end,
+                prefix_backup=prefix_backup,
+                tail_backup=tail_backup,
+            )
 
     def append_points(self, points: PackedPointRecord) -> None:
         """Append the points to the file, the points
@@ -78,16 +110,63 @@ class LasAppender:
                 )
             )
 
-        self.points_appender.append_points(points)
-        self.header.grow(points)
+        try:
+            self.points_appender.append_points(points)
+            self.header.grow(points)
+        except Exception:
+            self._append_failed = True
+            raise
+
+        self._batch_bytes += len(points) * self.header.point_format.size
+        if self.recovery is not None:
+            self.recovery.record.batch_bytes = self._batch_bytes
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+
+        try:
+            if self.recovery is not None and (
+                self._abort_requested or self._append_failed
+            ):
+                self._rollback_transaction()
+            elif self.recovery is not None:
+                self._commit_recoverable_append()
+            else:
+                self._commit_append()
+        except BaseException:
+            if self.recovery is not None:
+                self._safe_rollback()
+            raise
+        finally:
+            if self.closefd:
+                self.dest.close()
+
+    def _commit_append(self) -> None:
         self.points_appender.done()
         self._write_evlrs()
         self._write_updated_header()
 
-        if self.closefd:
-            self.dest.close()
+    def _commit_recoverable_append(self) -> None:
+        self._commit_append()
+        flush_stream(self.dest)
+        if self.recovery is not None:
+            self.recovery.finish_success()
+
+    def _rollback_transaction(self) -> None:
+        if self.recovery is None:
+            return
+        self.recovery.rollback(self.dest)
+        self.recovery.discard()
+
+    def _safe_rollback(self) -> None:
+        try:
+            self._rollback_transaction()
+        except Exception:
+            # The persisted journal lets the next append opening retry
+            # the rollback after a hard process failure.
+            pass
 
     def _write_evlrs(self) -> None:
         if (
@@ -95,7 +174,7 @@ class LasAppender:
             and self.evlrs is not None
             and len(self.evlrs) > 0
         ):
-            self.header.number_of_evlr = len(self.evlrs)
+            self.header.number_of_evlrs = len(self.evlrs)
             self.header.start_of_first_evlr = self.dest.tell()
             self.evlrs.write_to(self.dest, as_extended=True)
 
@@ -134,6 +213,8 @@ class LasAppender:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if exc_type is not None:
+            self._abort_requested = True
         self.close()
 
 
