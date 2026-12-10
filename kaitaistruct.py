@@ -175,6 +175,15 @@ class KaitaiStream:
         self.bits_le = False
         self.bits_write_mode = False
 
+        # Bytes that were read from the underlying stream but logically not
+        # consumed yet (a terminator that was read ahead but must be left for
+        # the next field, see read_bytes_term()/read_bytes_term_multi() with
+        # consume_term=False). This pushback buffer is only used when the
+        # underlying stream is not seekable and thus the terminator cannot be
+        # "unread" by seeking back. It only ever holds a single terminator
+        # (a few bytes at most), never the whole field that preceded it.
+        self._unread = b""
+
         self.write_back_handler = None
         self.child_streams = []
 
@@ -216,6 +225,9 @@ class KaitaiStream:
         if not self.bits_write_mode and self.bits_left > 0:
             return False
 
+        if self._unread:
+            return False
+
         # NB: previously, we first tried if self._io.read(1) did in fact read 1
         # byte from the stream (and then seeked 1 byte back if so), but given
         # that is_eof() may be called from both read and write contexts, it's
@@ -236,8 +248,10 @@ class KaitaiStream:
         self._io.seek(n)
 
     def pos(self):
-        return self._io.tell() + (
-            1 if self.bits_write_mode and self.bits_left > 0 else 0
+        return (
+            self._io.tell()
+            + (1 if self.bits_write_mode and self.bits_left > 0 else 0)
+            - len(self._unread)
         )
 
     def size(self):
@@ -464,6 +478,24 @@ class KaitaiStream:
         self.align_to_byte()
         return self._read_bytes_not_aligned(n)
 
+    def _read_bytes_from_io(self, n):
+        if not self._unread:
+            return self._io.read(n)
+
+        if n < 0:
+            r = self._unread + self._io.read()
+            self._unread = b""
+            return r
+
+        if n <= len(self._unread):
+            r = self._unread[:n]
+            self._unread = self._unread[n:]
+            return r
+
+        r = self._unread + self._io.read(n - len(self._unread))
+        self._unread = b""
+        return r
+
     def _read_bytes_not_aligned(self, n):
         if n < 0:
             msg = f"requested invalid {n} amount of bytes"
@@ -483,7 +515,7 @@ class KaitaiStream:
             is_satisfiable = n <= num_bytes_available
 
         if is_satisfiable:
-            r = self._io.read(n)
+            r = self._read_bytes_from_io(n)
             num_bytes_available = len(r)
             is_satisfiable = n <= num_bytes_available
 
@@ -497,14 +529,14 @@ class KaitaiStream:
 
     def read_bytes_full(self):
         self.align_to_byte()
-        return self._io.read()
+        return self._read_bytes_from_io(-1)
 
     def read_bytes_term(self, term, include_term, consume_term, eos_error):
         self.align_to_byte()
         term_byte = KaitaiStream.byte_from_int(term)
         r = bytearray()
         while True:
-            c = self._io.read(1)
+            c = self._read_bytes_from_io(1)
             if not c:
                 if eos_error:
                     raise NoTerminatorFoundError(term_byte, 0)
@@ -515,7 +547,7 @@ class KaitaiStream:
                 if include_term:
                     r += c
                 if not consume_term:
-                    self._io.seek(-1, SEEK_CUR)
+                    self._unread_term(c)
                 return bytes(r)
 
             r += c
@@ -525,7 +557,7 @@ class KaitaiStream:
         unit_size = len(term)
         r = bytearray()
         while True:
-            c = self._io.read(unit_size)
+            c = self._read_bytes_from_io(unit_size)
             if len(c) < unit_size:
                 if eos_error:
                     raise NoTerminatorFoundError(term, len(c))
@@ -537,10 +569,23 @@ class KaitaiStream:
                 if include_term:
                     r += c
                 if not consume_term:
-                    self._io.seek(-unit_size, SEEK_CUR)
+                    self._unread_term(c)
                 return bytes(r)
 
             r += c
+
+    def _unread_term(self, term):
+        # Leave a just-read terminator to be consumed by the next read. On
+        # seekable streams, this is done by seeking back, preserving the
+        # original semantics. On non-seekable (forward-only) streams, seeking
+        # back would fail, so the terminator is stashed in a small pushback
+        # buffer that subsequent reads drain first - this neither re-reads
+        # the source nor requires buffering the whole field that preceded
+        # the terminator.
+        if self._io.seekable():
+            self._io.seek(-len(term), SEEK_CUR)
+        else:
+            self._unread = term + self._unread
 
     def ensure_fixed_contents(self, expected):
         """Check that the `expected` bytes follow in the stream.
@@ -557,7 +602,7 @@ class KaitaiStream:
             DeprecationWarning,
             stacklevel=2,
         )
-        actual = self._io.read(len(expected))
+        actual = self._read_bytes_from_io(len(expected))
         if actual != expected:
             msg = (
                 f"unexpected fixed contents: got {actual!r}, "
