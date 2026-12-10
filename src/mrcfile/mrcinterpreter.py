@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import warnings
 from contextlib import suppress
+import os
 from typing import BinaryIO
 
 import numpy as np
@@ -24,6 +25,13 @@ from . import utils
 from .constants import MAP_ID
 from .dtypes import HEADER_DTYPE
 from .mrcobject import MrcObject
+
+
+# In header-only mode the header takes 1024 bytes, so at most another 1020
+# bytes are read.  This keeps a size-only query within a 2 KiB read budget even
+# when load_functions.open() has already consumed a few bytes to detect
+# compression.
+_HEADER_ONLY_EXTENDED_HEADER_BYTES = 1020
 
 
 class MrcInterpreter(MrcObject):
@@ -170,7 +178,7 @@ class MrcInterpreter(MrcObject):
                  as a valid MRC file and ``permissive`` is :data:`True`.
         """
         self._read_header()
-        self._read_extended_header()
+        self._read_extended_header(header_only=header_only)
         if not header_only:
             self._read_data()
 
@@ -211,15 +219,61 @@ class MrcInterpreter(MrcObject):
             else:
                 raise ValueError(msg)
 
-        # Read the machine stamp to get the file's byte order
-        try:
-            byte_order = utils.byte_order_from_machine_stamp(header.machst)
-        except ValueError as err:
-            if self._permissive:
-                byte_order = "<"  # try little-endian as a sensible default
-                warnings.warn(str(err), RuntimeWarning)
+        # A machine stamp alone is not enough: old exporters sometimes write a
+        # stamp that disagrees with the body, and 8-bit mode-0 files look valid
+        # in either byte order.  Use the header fields and the file boundary as
+        # corroborating evidence.
+        file_size = self._get_layout_file_size()
+        diagnosis = utils.diagnose_byte_order(header_arr, file_size=file_size)
+        self._byte_order_diagnosis = diagnosis
+        byte_order = diagnosis.byte_order
+        stamp_order = diagnosis.machine_stamp_byte_order
+
+        if byte_order is None:
+            if diagnosis.status in ("ambiguous", "inconsistent"):
+                if self._permissive:
+                    warnings.warn(diagnosis.reason, RuntimeWarning)
+                    byte_order = stamp_order or "<"
+                else:
+                    error_type = (
+                        utils.ByteOrderAmbiguityError
+                        if diagnosis.status == "ambiguous"
+                        else utils.ByteOrderInconsistencyError
+                    )
+                    raise error_type(diagnosis.reason)
+            elif stamp_order is not None:
+                # The stamp is valid even though no full layout could be
+                # confirmed.  Preserve the historical behaviour and let the
+                # downstream mode/data checks report any remaining problem.
+                byte_order = stamp_order
+            elif self._permissive:
+                byte_order = "<"
+                warnings.warn(diagnosis.reason, RuntimeWarning)
             else:
-                raise
+                raise ValueError(diagnosis.reason)
+        elif stamp_order is None:
+            # A single layout was supported by evidence but the stamp was
+            # unusable.  Explain the correction rather than silently applying
+            # it.
+            warnings.warn(diagnosis.reason, RuntimeWarning)
+        elif byte_order != stamp_order:
+            stamp_candidate = next(
+                (
+                    candidate
+                    for candidate in diagnosis.candidates
+                    if candidate.byte_order == stamp_order
+                ),
+                None,
+            )
+            if self._permissive or (
+                stamp_candidate is not None and stamp_candidate.fields_valid
+            ):
+                warnings.warn(diagnosis.reason, RuntimeWarning)
+            else:
+                # In strict mode a valid machine stamp still wins when its own
+                # layout is too corrupt for an automatic correction.  The
+                # existing mode/data checks will then produce the usual error.
+                byte_order = stamp_order
 
         # Create a new dtype with the correct byte order and update the header
         # Assigning to .dtype is discouraged but not yet deprecated, and none of the
@@ -256,7 +310,7 @@ class MrcInterpreter(MrcObject):
         header.flags.writeable = not self._read_only
         self._header = header
 
-    def _read_extended_header(self) -> None:
+    def _read_extended_header(self, *, header_only: bool = False) -> None:
         """Read the extended header from the stream.
 
         If there is no extended header, a zero-length array is assigned to the
@@ -279,11 +333,25 @@ class MrcInterpreter(MrcObject):
             raise RuntimeError(
                 "Cannot read extended header from an uninitialised or closed MRC object"
             )
-        ext_header_arr, bytes_read = self._read_bytearray_from_stream(
-            int(self.header.nsymbt)
-        )
+        declared_size = int(self.header.nsymbt)
+        requested_size = declared_size
+        intentionally_capped = False
+        if header_only and requested_size > _HEADER_ONLY_EXTENDED_HEADER_BYTES:
+            requested_size = _HEADER_ONLY_EXTENDED_HEADER_BYTES
+            intentionally_capped = True
 
-        if bytes_read < self.header.nsymbt:
+        ext_header_arr, bytes_read = self._read_bytearray_from_stream(requested_size)
+
+        if bytes_read < declared_size:
+            file_size = getattr(self._byte_order_diagnosis, "file_size", None)
+            file_has_full_extended_header = (
+                file_size is not None and file_size >= self.header.nbytes + declared_size
+            )
+            if intentionally_capped and file_has_full_extended_header:
+                self._extended_header = np.frombuffer(ext_header_arr, dtype="V1")
+                self._extended_header.flags.writeable = not self._read_only
+                self._extended_header_complete = False
+                return
             msg = (
                 f"Expected {self.header.nsymbt} bytes in extended header but could only"
                 f" read {bytes_read}"
@@ -291,6 +359,7 @@ class MrcInterpreter(MrcObject):
             if self._permissive:
                 warnings.warn(msg, RuntimeWarning)
                 self._extended_header = None
+                self._extended_header_complete = False
                 return
             else:
                 raise ValueError(msg)
@@ -298,6 +367,7 @@ class MrcInterpreter(MrcObject):
         self._extended_header = np.frombuffer(ext_header_arr, dtype="V1")
 
         self._extended_header.flags.writeable = not self._read_only
+        self._extended_header_complete = True
 
     def _read_data(self) -> None:
         """Read the data array from the stream.
