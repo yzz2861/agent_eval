@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pickleDB documentation</title>
+  <meta name="description" content="Install pickleDB, work with JSON and SQLite databases, and look up Python methods and examples.">
+  <link rel="icon" href="favicon.ico">
+  <link rel="stylesheet" href="docs.css">
+  <script src="contents.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#getting-started">Skip to documentation</a>
+  <header class="masthead">
+    <a href="#getting-started"><img src="logo.png" width="804" height="211" alt="pickleDB"></a>
+    <div class="project-links">
+      <a href="https://github.com/patx/pickledb">GitHub</a>
+      <a href="https://pypi.org/project/pickledb/">PyPI</a>
+    </div>
+  </header>
+  <div class="layout">
+    <nav aria-label="Contents">
+      <strong>Contents</strong>
+      <ul>
+        <li><a href="#getting-started">Getting started</a></li>
+        <li><a href="#context-managers">Context managers</a></li>
+        <li><a href="#storage">Storage backends</a></li>
+        <li><a href="#api">API reference</a>
+          <ul>
+            <li><a href="#pickledb">PickleDB</a></li>
+            <li><a href="#pickledbsqlite">PickleDBSQLite</a></li>
+          </ul>
+        </li>
+        <li><a href="#recipes">Recipes</a></li>
+        <li><a href="#benchmarks">Benchmarks</a></li>
+      </ul>
+    </nav>
+    <main id="getting-started">
+      <h1>Getting started</h1>
+      <p class="intro">pickleDB keeps key-value pairs in memory and saves them to a JSON file. You can use it from a Python script or an <code>asyncio</code> event loop.</p>
+      <h2>Installation</h2>
+      <pre><code>pip install pickledb</code></pre>
+      <p>For the <a href="#pickledbsqlite">SQLite backend</a>, run <code>pip install "pickledb[sqlite]"</code>.</p>
+      <h2>Open a database</h2>
+      <p>Pass a filename to <code>PickleDB</code>. Call <code>load()</code> to read the file, then <code>save()</code> to write your changes. A missing or empty file starts you with an empty database.</p>
+      <pre><code><span class="keyword">from</span> pickledb <span class="keyword">import</span> PickleDB
+
+db = PickleDB(<span class="string">"data.json"</span>)
+db.load()
+
+db.set(<span class="string">"username"</span>, <span class="string">"alice"</span>)
+<span class="function">print</span>(db.get(<span class="string">"username"</span>))  <span class="comment"># → "alice"</span>
+
+db.save()  <span class="comment"># atomically write to disk</span></code></pre>
+      <h3>In async code</h3>
+      <pre><code><span class="keyword">import</span> asyncio
+<span class="keyword">from</span> pickledb <span class="keyword">import</span> PickleDB
+
+<span class="keyword">async def</span> <span class="function">main</span>():
+    db = PickleDB(<span class="string">"data.json"</span>)
+    <span class="keyword">await</span> db.load()
+
+    <span class="keyword">await</span> db.set(<span class="string">"score"</span>, <span class="number">42</span>)
+    value = <span class="keyword">await</span> db.get(<span class="string">"score"</span>)
+    <span class="function">print</span>(value)  <span class="comment"># → 42</span>
+
+    <span class="keyword">await</span> db.save()
+
+asyncio.run(main())</code></pre>
+      <h2 id="context-managers">Context managers</h2>
+      <p>A <code>with</code> block loads the file on entry and saves on a successful exit. If an exception escapes the block, it skips the save.</p>
+      <pre><code><span class="keyword">from</span> pickledb <span class="keyword">import</span> PickleDB
+
+<span class="keyword">with</span> PickleDB(<span class="string">"data.json"</span>) <span class="keyword">as</span> db:
+    <span class="comment"># On enter: db.load()</span>
+    db.set(<span class="string">"foo"</span>, <span class="string">"bar"</span>)
+    db.set(<span class="string">"hello"</span>, <span class="string">"world"</span>)
+    <span class="comment"># On exit: db.save()</span></code></pre>
+      <p>Use <code>async with</code> when an event loop is running. Plain <code>with</code> in that context raises <code>TypeError</code> before the block starts.</p>
+      <pre><code><span class="keyword">import</span> asyncio
+<span class="keyword">from</span> pickledb <span class="keyword">import</span> PickleDB
+
+<span class="keyword">async def</span> <span class="function">main</span>():
+    <span class="keyword">async with</span> PickleDB(<span class="string">"data.json"</span>) <span class="keyword">as</span> db:
+        <span class="comment"># On enter: await db.load()</span>
+        <span class="keyword">await</span> db.set(<span class="string">"foo"</span>, <span class="string">"bar"</span>)
+        <span class="keyword">await</span> db.set(<span class="string">"hello"</span>, <span class="string">"world"</span>)
+        <span class="comment"># On exit: await db.save()</span>
+
+asyncio.run(main())</code></pre>
+      <h2 id="storage">Storage backends</h2>
+      <p>Choose <code>PickleDB</code> when one writer owns the file and the data fits in memory. Each save replaces the whole file atomically. Writers with separate in-memory copies can overwrite each other’s changes.</p>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th scope="col">Backend</th><th scope="col">Reads and writes</th><th scope="col">Dependencies</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">PickleDB</th><td>Reads and edits a dictionary in memory. Writes JSON on save.</td><td><code>orjson</code>, <code>aiofiles</code></td></tr>
+            <tr><th scope="row">PickleDBSQLite</th><td>Reads individual rows. Commits each change in a SQLite transaction.</td><td>Also requires <code>aiosqlite</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>SQLite can handle separate connections to the same file on one machine. Give each thread or process its own <code>PickleDBSQLite</code> instance. Per-operation database access costs more than a dictionary lookup, but the dataset can exceed available memory.</p>
+      <p>For a service shared across machines or web workers, consider Redis, PostgreSQL, MongoDB, or <a href="https://github.com/patx/mongokv">mongoKV</a>. For queries that need indexes or joins, use a database interface that exposes them directly.</p>
+      <h2 id="api">API reference</h2>
+      <p>Choose <a href="#pickledb">PickleDB</a> for a JSON file or <a href="#pickledbsqlite">PickleDBSQLite</a> for a SQLite database. Call the methods directly in synchronous code and await them inside a running event loop. Use <code>db.get(key)</code> and <code>db.set(key, value)</code> for item access.</p>
+      <h3 id="pickledb"><code>class PickleDB(location: str)</code></h3>
+      <p>In-memory JSON database backed by a single file on disk.</p>
+      <p class="method-index"><a href="#pickledb-load">load()</a> <a href="#pickledb-save">save()</a> <a href="#pickledb-set">set()</a> <a href="#pickledb-get">get()</a> <a href="#pickledb-remove">remove()</a> <a href="#pickledb-all">all()</a> <a href="#pickledb-purge">purge()</a></p>
+      <h4 id="pickledb-load"><code>load() -&gt; self</code></h4>
+      <p>Load (or reload) the JSON file at <code>location</code> into memory. If the file is missing or empty, the in-memory database becomes an empty dict. A nonempty file must contain a JSON object. An invalid root raises <code>ValueError</code> and preserves the current in-memory data.</p>
+      <p>Returns the database instance itself, allowing method chaining.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>db.load()</code></dd>
+        <dt>Async</dt><dd><code>await db.load()</code></dd>
+      </dl>
+      <h4 id="pickledb-save"><code>save() -&gt; bool</code></h4>
+      <p>Atomically write the in-memory database to disk at <code>location</code> using a temporary file + <code>os.replace()</code>.</p>
+      <p>Returns <code>True</code> on success.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>db.save()</code></dd>
+        <dt>Async</dt><dd><code>await db.save()</code></dd>
+      </dl>
+      <h4 id="pickledb-set"><code>set(key: Any, value: Any) -&gt; bool</code></h4>
+      <p>Store <code>value</code> under <code>key</code> in the in-memory database. Keys are coerced to <code>str</code>, and values must be JSON-serializable (via <code>orjson</code>).</p>
+      <p>Returns <code>True</code> after updating the in-memory store (does not write to disk until <code>save()</code>).</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>db.set("name", "alice")</code></dd>
+        <dt>Async</dt><dd><code>await db.set("name", "alice")</code></dd>
+      </dl>
+      <h4 id="pickledb-get"><code>get(key: Any, default: Any | None = None) -&gt; Any | None</code></h4>
+      <p>Retrieve the value stored under <code>key</code>, or <code>default</code> if it doesn't exist.</p>
+      <p>Returns the stored value, or <code>default</code> (default is <code>None</code>).</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>db.get("name", default="guest")</code></dd>
+        <dt>Async</dt><dd><code>await db.get("name")</code></dd>
+      </dl>
+      <h4 id="pickledb-remove"><code>remove(key: Any) -&gt; bool</code></h4>
+      <p>Remove <code>key</code> from the in-memory database.</p>
+      <p>Returns <code>True</code> when it removes a key, even if the stored value was <code>None</code>. Returns <code>False</code> if the key was missing.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>db.remove("name")</code></dd>
+        <dt>Async</dt><dd><code>await db.remove("name")</code></dd>
+      </dl>
+      <h4 id="pickledb-all"><code>all() -&gt; list[str]</code></h4>
+      <p>Return a list of all keys currently stored in memory.</p>
+      <p>Returns a list of <code>str</code> keys. Order is not guaranteed.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>db.all()</code></dd>
+        <dt>Async</dt><dd><code>await db.all()</code></dd>
+      </dl>
+      <h4 id="pickledb-purge"><code>purge() -&gt; bool</code></h4>
+      <p>Clear the in-memory database (equivalent to <code>db.all()</code> becoming an empty list). Does not touch disk until you call <code>save()</code>.</p>
+      <p>Returns <code>True</code>.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>db.purge()</code></dd>
+        <dt>Async</dt><dd><code>await db.purge()</code></dd>
+      </dl>
+      <h3 id="pickledbsqlite"><code>class PickleDBSQLite(sqlite_path: str = "pickledb.sqlite3", table_name: str = "kv")</code></h3>
+      <p>Optional SQLite-backed key-value store using the same sync/async method names.</p>
+      <p class="method-index"><a href="#pickledbsqlite-set">set()</a> <a href="#pickledbsqlite-get">get()</a> <a href="#pickledbsqlite-remove">remove()</a> <a href="#pickledbsqlite-all">all()</a> <a href="#pickledbsqlite-purge">purge()</a> <a href="#pickledbsqlite-close">close()</a></p>
+      <h4 id="pickledbsqlite-set"><code>set(key: str | None, value: Any) -&gt; str</code></h4>
+      <p>Store <code>value</code> in a SQLite table as an orjson-encoded BLOB. If <code>key</code> is
+        <code>None</code>, a new UUID key is generated and returned.</p>
+      <p>Returns the key used (either the provided string or the generated UUID).</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>key = kv.set(None, {"foo": "bar"})</code></dd>
+        <dt>Async</dt><dd><code>key = await kv.set(None, {"foo": "bar"})</code></dd>
+      </dl>
+      <h4 id="pickledbsqlite-get"><code>get(key: str, default: Any = MISSING) -&gt; Any</code></h4>
+      <p>Look up a key in SQLite and deserialize it from orjson. If the key does not exist and no <code>default</code> is
+        provided, a <code>KeyError</code> is raised.</p>
+      <p>Returns the stored value, <code>default</code>, or raises <code>KeyError</code>.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>kv.get("missing", default=None)</code></dd>
+        <dt>Async</dt><dd><code>await kv.get(key)</code></dd>
+      </dl>
+      <h4 id="pickledbsqlite-remove"><code>remove(key: str) -&gt; bool</code></h4>
+      <p>Delete <code>key</code> from the SQLite table.</p>
+      <p>Returns <code>True</code> if a row was deleted, <code>False</code> otherwise.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>kv.remove("key")</code></dd>
+        <dt>Async</dt><dd><code>await kv.remove("key")</code></dd>
+      </dl>
+      <h4 id="pickledbsqlite-all"><code>all() -&gt; list[str]</code></h4>
+      <p>Return a list of all keys stored in the SQLite table.</p>
+      <p>Returns a list of key strings sorted by key.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>kv.all()</code></dd>
+        <dt>Async</dt><dd><code>await kv.all()</code></dd>
+      </dl>
+      <h4 id="pickledbsqlite-purge"><code>purge() -&gt; bool</code></h4>
+      <p>Remove all rows from the SQLite table.</p>
+      <p>Returns <code>True</code>.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>kv.purge()</code></dd>
+        <dt>Async</dt><dd><code>await kv.purge()</code></dd>
+      </dl>
+      <h4 id="pickledbsqlite-close"><code>close() -&gt; None</code></h4>
+      <p>Close the underlying synchronous SQLite connection. In async code, returns a coroutine you should <code>await</code>.</p>
+      <dl class="usage">
+        <dt>Sync</dt><dd><code>kv.close()</code></dd>
+        <dt>Async</dt><dd><code>await kv.close()</code></dd>
+      </dl>
+      <h2 id="recipes">Recipes</h2>
+      <h3>Update a dictionary</h3>
+      <pre><code><span class="comment"># Store a dictionary</span>
+db.set(<span class="string">"user"</span>, {<span class="string">"name"</span>: <span class="string">"Alice"</span>, <span class="string">"age"</span>: <span class="number">30</span>})
+
+<span class="comment"># Update it</span>
+user = db.get(<span class="string">"user"</span>)
+user[<span class="string">"age"</span>] += <span class="number">1</span>
+db.set(<span class="string">"user"</span>, user)
+
+<span class="function">print</span>(db.get(<span class="string">"user"</span>))
+<span class="comment"># {'name': 'Alice', 'age': 31}</span></code></pre>
+      <h3>Append to a list</h3>
+      <pre><code>db.set(<span class="string">"tasks"</span>, [<span class="string">"write"</span>, <span class="string">"test"</span>, <span class="string">"deploy"</span>])
+
+tasks = db.get(<span class="string">"tasks"</span>, [])
+tasks.append(<span class="string">"celebrate"</span>)
+db.set(<span class="string">"tasks"</span>, tasks)
+
+<span class="function">print</span>(db.get(<span class="string">"tasks"</span>))
+<span class="comment"># ['write', 'test', 'deploy', 'celebrate']</span></code></pre>
+      <h3>Find keys by prefix</h3>
+      <pre><code>db.set(<span class="string">"user:1"</span>, {<span class="string">"name"</span>: <span class="string">"Alice"</span>})
+db.set(<span class="string">"user:2"</span>, {<span class="string">"name"</span>: <span class="string">"Bob"</span>})
+
+<span class="keyword">def</span> <span class="function">keys_with_prefix</span>(db, prefix):
+    <span class="keyword">return</span> [k <span class="keyword">for</span> k <span class="keyword">in</span> db.all() <span class="keyword">if</span> k.startswith(prefix)]
+
+<span class="function">print</span>(keys_with_prefix(db, <span class="string">"user:"</span>))
+<span class="comment"># ['user:1', 'user:2']</span></code></pre>
+      <h3>Expire a value after a timeout</h3>
+      <pre><code><span class="keyword">import</span> time
+
+<span class="keyword">def</span> <span class="function">set_with_ttl</span>(db, key, value, ttl_seconds):
+    db.set(key, {
+        <span class="string">"value"</span>: value,
+        <span class="string">"expires_at"</span>: time.time() + ttl_seconds,
+    })
+
+<span class="keyword">def</span> <span class="function">get_if_fresh</span>(db, key):
+    data = db.get(key)
+    <span class="keyword">if not</span> data:
+        <span class="keyword">return</span> <span class="keyword">None</span>
+    <span class="keyword">if</span> time.time() &lt; data.get(<span class="string">"expires_at"</span>, <span class="number">0</span>):
+        <span class="keyword">return</span> data[<span class="string">"value"</span>]
+    db.remove(key)
+    <span class="keyword">return</span> <span class="keyword">None</span>
+
+set_with_ttl(db, <span class="string">"session"</span>, <span class="string">"active"</span>, ttl_seconds=<span class="number">5</span>)
+time.sleep(<span class="number">3</span>)
+<span class="function">print</span>(get_if_fresh(db, <span class="string">"session"</span>))  <span class="comment"># 'active'</span>
+time.sleep(<span class="number">3</span>)
+<span class="function">print</span>(get_if_fresh(db, <span class="string">"session"</span>))  <span class="comment"># None</span></code></pre>
+      <h2 id="benchmarks">Benchmarks</h2>
+      <p>These timings are for the JSON backend in async mode on a Dell XPS 9350 running Ubuntu 24.04. The bulk read runs against the in-memory database.</p>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th scope="col">Entries</th><th scope="col">Load</th><th scope="col">Bulk read</th><th scope="col">Save</th></tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">1M</th><td>0.68 s</td><td>0.64 s</td><td>0.03 s</td></tr>
+            <tr><th scope="row">10M</th><td>7.48 s</td><td>7.27 s</td><td>0.22 s</td></tr>
+            <tr><th scope="row">50M</th><td>43.36 s</td><td>36.53 s</td><td>1.09 s</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><a href="https://gist.github.com/patx/025ed3a10482459f35c738228ebd0721">Read the benchmark script</a>.</p>
+    </main>
+  </div>
+  <footer>
+    <span>Made with 🍺 by <a href="https://harrisonerd.com/">Harrison Erd</a> · BSD 3-Clause License</span>
+    <a href="https://github.com/patx/pickledb/issues">Issue tracker</a>
+  </footer>
+</body>
+</html>
