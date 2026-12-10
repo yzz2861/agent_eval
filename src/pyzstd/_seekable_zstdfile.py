@@ -1,12 +1,13 @@
 from array import array
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from enum import StrEnum
 import io
 from os import PathLike
 from os.path import isfile
 from struct import Struct
 import sys
-from typing import BinaryIO, ClassVar, Literal, Self, cast
+from typing import BinaryIO, ClassVar, Literal, NamedTuple, Self, cast
 import warnings
 
 from pyzstd import (
@@ -24,7 +25,12 @@ if sys.version_info < (3, 12):
     from typing_extensions import Buffer
 else:
     from collections.abc import Buffer
-__all__ = ("SeekableFormatError", "SeekableZstdFile")
+__all__ = (
+    "FrameCheckResult",
+    "FrameVerificationStatus",
+    "SeekableFormatError",
+    "SeekableZstdFile",
+)
 
 _MODE_CLOSED = 0
 _MODE_READ = 1
@@ -36,6 +42,29 @@ class SeekableFormatError(Exception):
 
     def __init__(self, msg: str) -> None:
         super().__init__("Zstandard Seekable Format error: " + msg)
+
+
+class FrameVerificationStatus(StrEnum):
+    """Per-frame verification state reported by a seekable archive reader."""
+
+    NO_CHECKSUM = "no_checksum"
+    VERIFIED = "verified"
+    MISMATCH = "mismatch"
+
+
+FrameCheckStatus = FrameVerificationStatus
+
+
+class FrameCheckResult(NamedTuple):
+    """Result of verifying one seek-table frame."""
+
+    index: int
+    status: FrameVerificationStatus
+    expected_checksum: int | None
+    actual_checksum: int | None
+    compressed_offset: int
+    compressed_size: int
+    decompressed_size: int
 
 
 __doc__ = """\
@@ -62,6 +91,125 @@ D. Seek_Table_Descriptor:
 __format_version__ = "0.1.0"
 
 
+_XXH64_MASK = (1 << 64) - 1
+_XXH64_PRIME1 = 0x9E3779B185EBCA87
+_XXH64_PRIME2 = 0xC2B2AE3D27D4EB4F
+_XXH64_PRIME3 = 0x165667B19E3779F9
+_XXH64_PRIME4 = 0x85EBCA77C2B2AE63
+_XXH64_PRIME5 = 0x27D4EB2F165667C5
+
+try:
+    from xxhash import xxh64 as _native_xxh64
+except ImportError:
+    _native_xxh64 = None
+
+
+def _rotl64(value: int, bits: int) -> int:
+    return ((value << bits) | (value >> (64 - bits))) & _XXH64_MASK
+
+
+def _xxh64_round(accumulator: int, lane: int) -> int:
+    accumulator = (accumulator + lane * _XXH64_PRIME2) & _XXH64_MASK
+    accumulator = _rotl64(accumulator, 31)
+    return (accumulator * _XXH64_PRIME1) & _XXH64_MASK
+
+
+def _xxh64_merge_round(accumulator: int, lane: int) -> int:
+    lane = _xxh64_round(0, lane)
+    accumulator ^= lane
+    return (accumulator * _XXH64_PRIME1 + _XXH64_PRIME4) & _XXH64_MASK
+
+
+class _XXH64Hasher:
+    def __init__(self, seed: int = 0) -> None:
+        self._seed = seed & _XXH64_MASK
+        if _native_xxh64 is not None:
+            self._native = _native_xxh64(seed=self._seed)
+            return
+        self._v1 = (self._seed + _XXH64_PRIME1 + _XXH64_PRIME2) & _XXH64_MASK
+        self._v2 = (self._seed + _XXH64_PRIME2) & _XXH64_MASK
+        self._v3 = self._seed
+        self._v4 = (self._seed - _XXH64_PRIME1) & _XXH64_MASK
+        self._pending = bytearray()
+        self._total = 0
+
+    def update(self, data: Buffer) -> None:
+        if _native_xxh64 is not None:
+            self._native.update(data)
+            return
+        view = memoryview(data).cast("B")
+        self._total += view.nbytes
+        self._pending.extend(view)
+        while len(self._pending) >= 32:
+            block = bytes(self._pending[:32])
+            self._v1 = _xxh64_round(self._v1, int.from_bytes(block[0:8], "little"))
+            self._v2 = _xxh64_round(self._v2, int.from_bytes(block[8:16], "little"))
+            self._v3 = _xxh64_round(self._v3, int.from_bytes(block[16:24], "little"))
+            self._v4 = _xxh64_round(self._v4, int.from_bytes(block[24:32], "little"))
+            del self._pending[:32]
+
+    def digest(self) -> int:
+        if _native_xxh64 is not None:
+            return self._native.intdigest()
+
+        if self._total >= 32:
+            digest = (
+                _rotl64(self._v1, 1)
+                + _rotl64(self._v2, 7)
+                + _rotl64(self._v3, 12)
+                + _rotl64(self._v4, 18)
+            ) & _XXH64_MASK
+            for value in (self._v1, self._v2, self._v3, self._v4):
+                digest = _xxh64_merge_round(digest, value)
+        else:
+            digest = (self._seed + _XXH64_PRIME5) & _XXH64_MASK
+
+        digest = (digest + self._total) & _XXH64_MASK
+        offset = 0
+        while len(self._pending) - offset >= 8:
+            lane = int.from_bytes(self._pending[offset : offset + 8], "little")
+            digest ^= _xxh64_round(0, lane)
+            digest = (_rotl64(digest, 27) * _XXH64_PRIME1 + _XXH64_PRIME4) & _XXH64_MASK
+            offset += 8
+
+        if len(self._pending) - offset >= 4:
+            lane = int.from_bytes(self._pending[offset : offset + 4], "little")
+            digest ^= lane * _XXH64_PRIME1
+            digest = (_rotl64(digest, 23) * _XXH64_PRIME2 + _XXH64_PRIME3) & _XXH64_MASK
+            offset += 4
+
+        while offset < len(self._pending):
+            digest ^= self._pending[offset] * _XXH64_PRIME5
+            digest = _rotl64(digest, 11) * _XXH64_PRIME1 & _XXH64_MASK
+            offset += 1
+
+        digest ^= digest >> 33
+        digest = (digest * _XXH64_PRIME2) & _XXH64_MASK
+        digest ^= digest >> 29
+        digest = (digest * _XXH64_PRIME3) & _XXH64_MASK
+        digest ^= digest >> 32
+        return digest & _XXH64_MASK
+
+
+def _xxh64_low32(data: Buffer) -> int:
+    hasher = _XXH64Hasher()
+    hasher.update(data)
+    return hasher.digest() & 0xFFFFFFFF
+
+
+def _read_exact(fp: BinaryIO, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = fp.read(remaining)
+        if not chunk:
+            msg = "Unexpected end of file while reading a seekable frame."
+            raise SeekableFormatError(msg)
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 class _SeekTable:
     _s_2uint32 = Struct("<II")
     _s_3uint32 = Struct("<III")
@@ -82,6 +230,7 @@ class _SeekTable:
         self._frames_count = 0
         self._full_c_size = 0
         self._full_d_size = 0
+        self._checksums = array("I")
 
         if self._read_mode:
             # Item: cumulated_size
@@ -99,7 +248,12 @@ class _SeekTable:
             # I is uint32_t.
             self._frames = array("I")
 
-    def append_entry(self, compressed_size: int, decompressed_size: int) -> None:
+    def append_entry(
+        self,
+        compressed_size: int,
+        decompressed_size: int,
+        checksum: int | None = None,
+    ) -> None:
         if compressed_size == 0:
             if decompressed_size == 0:
                 # (0, 0) frame is no sense
@@ -110,6 +264,8 @@ class _SeekTable:
         self._frames_count += 1
         self._full_c_size += compressed_size
         self._full_d_size += decompressed_size
+        if checksum is not None:
+            self._checksums.append(checksum)
 
         if self._read_mode:
             self._cumulated_c_size.append(self._full_c_size)
@@ -148,7 +304,7 @@ class _SeekTable:
             raise SeekableFormatError(msg)
 
         # Seek_Table_Descriptor
-        self._has_checksum = descriptor & 0b10000000
+        self._has_checksum = bool(descriptor & 0b10000000)
         if descriptor & 0b01111100:
             msg = (
                 f"In Zstandard Seekable Format version {__format_version__}, the "
@@ -187,15 +343,18 @@ class _SeekTable:
         offset = 8
         for idx in range(frames_number):
             if self._has_checksum:
-                compressed_size, decompressed_size, _ = self._s_3uint32.unpack_from(
-                    skippable_frame, offset
-                )
+                (
+                    compressed_size,
+                    decompressed_size,
+                    expected_checksum,
+                ) = self._s_3uint32.unpack_from(skippable_frame, offset)
                 offset += 12
             else:
                 compressed_size, decompressed_size = self._s_2uint32.unpack_from(
                     skippable_frame, offset
                 )
                 offset += 8
+                expected_checksum = None
 
             # Check format
             if compressed_size == 0 and decompressed_size != 0:
@@ -207,7 +366,11 @@ class _SeekTable:
                 raise SeekableFormatError(msg)
 
             # Append to seek table
-            self.append_entry(compressed_size, decompressed_size)
+            self.append_entry(
+                compressed_size,
+                decompressed_size,
+                expected_checksum,
+            )
 
             # Check format
             if self._full_c_size > fsize - skippable_frame_size:
@@ -239,6 +402,20 @@ class _SeekTable:
 
     def get_frame_sizes(self, i: int) -> tuple[int, int]:
         return (self._cumulated_c_size[i - 1], self._cumulated_d_size[i - 1])
+
+    def get_checksum(self, index: int) -> int | None:
+        if not self._has_checksum:
+            return None
+        return self._checksums[index]
+
+    @property
+    def has_checksum(self) -> bool:
+        return self._has_checksum
+
+    def get_checksums(self) -> tuple[int | None, ...]:
+        if self._has_checksum:
+            return tuple(self._checksums)
+        return (None,) * self._frames_count
 
     def get_full_c_size(self) -> int:
         return self._full_c_size
@@ -293,7 +470,8 @@ class _SeekTable:
 
         # The skippable frame
         offset = 0
-        size = 17 + 8 * self._frames_count
+        entry_size = 12 if self._has_checksum else 8
+        size = 17 + entry_size * self._frames_count
         ba = bytearray(size)
 
         # Header
@@ -301,11 +479,19 @@ class _SeekTable:
         offset += 8
         # Entries
         iter_frames = iter(self._frames)
-        for frame_c, frame_d in zip(iter_frames, iter_frames, strict=True):
-            self._s_2uint32.pack_into(ba, offset, frame_c, frame_d)
-            offset += 8
+        for frame_index, (frame_c, frame_d) in enumerate(
+            zip(iter_frames, iter_frames, strict=True)
+        ):
+            if self._has_checksum:
+                checksum = self._checksums[frame_index]
+                self._s_3uint32.pack_into(ba, offset, frame_c, frame_d, checksum)
+                offset += 12
+            else:
+                self._s_2uint32.pack_into(ba, offset, frame_c, frame_d)
+                offset += 8
         # Footer
-        self._s_footer.pack_into(ba, offset, self._frames_count, 0, 0x8F92EAB1)
+        descriptor = 0b10000000 if self._has_checksum else 0
+        self._s_footer.pack_into(ba, offset, self._frames_count, descriptor, 0x8F92EAB1)
 
         # Write
         fp.write(ba)
@@ -365,10 +551,64 @@ class _SeekableDecompressReader(io.RawIOBase):
         self._decompressor: ZstdDecompressor | None = ZstdDecompressor(
             self._zstd_dict, self._option
         )
+        self._frame_check_results: dict[int, FrameCheckResult] = {}
 
     def close(self) -> None:
         self._decompressor = None
         return super().close()
+
+    @property
+    def seek_table(self) -> _SeekTable:
+        return self._seek_table
+
+    def verify_frame(self, index: int) -> FrameCheckResult:
+        table = self._seek_table
+        frame_count = len(table)
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("frame index must be an int")
+        if index < 0 or index >= frame_count:
+            raise IndexError(
+                f"Frame index {index} is out of range (0..{frame_count - 1})"
+            )
+
+        start_c_size, _ = table.get_frame_sizes(index + 1)
+        end_c_size, end_d_size = table.get_frame_sizes(index + 2)
+        _, start_d_size = table.get_frame_sizes(index + 1)
+        compressed_size = end_c_size - start_c_size
+        decompressed_size = end_d_size - start_d_size
+
+        saved_fp_position = self._fp.tell()
+        try:
+            self._fp.seek(start_c_size)
+            compressed_frame = _read_exact(self._fp, compressed_size)
+            decompressor = ZstdDecompressor(self._zstd_dict, self._option)
+            decompressed_frame = decompressor.decompress(compressed_frame)
+            if not decompressor.eof or decompressor.unused_data:
+                msg = f"Frame {index} did not decode as one complete zstd frame"
+                raise SeekableFormatError(msg)
+
+            actual_checksum = _xxh64_low32(decompressed_frame)
+            expected_checksum = table.get_checksum(index)
+            if expected_checksum is None:
+                status = FrameVerificationStatus.NO_CHECKSUM
+            elif actual_checksum == expected_checksum:
+                status = FrameVerificationStatus.VERIFIED
+            else:
+                status = FrameVerificationStatus.MISMATCH
+
+            result = FrameCheckResult(
+                index=index,
+                status=status,
+                expected_checksum=expected_checksum,
+                actual_checksum=actual_checksum,
+                compressed_offset=start_c_size,
+                compressed_size=compressed_size,
+                decompressed_size=decompressed_size,
+            )
+            self._frame_check_results[index] = result
+            return result
+        finally:
+            self._fp.seek(saved_fp_position)
 
     def readable(self) -> bool:
         return True
@@ -654,7 +894,14 @@ class SeekableZstdFile(io.BufferedIOBase):
                 self._fp.truncate()
             else:
                 # Add the seek table frame
-                self._seek_table.append_entry(self._seek_table.seek_frame_size, 0)  # type: ignore[union-attr]
+                seek_table = self._seek_table
+                if seek_table is None:
+                    raise RuntimeError("Seekable seek table is unavailable")
+                seek_table.append_entry(
+                    seek_table.seek_frame_size,
+                    0,
+                    checksum=0 if seek_table.has_checksum else None,
+                )
                 # Emit a warning
                 warnings.warn(
                     (
@@ -675,6 +922,7 @@ class SeekableZstdFile(io.BufferedIOBase):
         self._current_c_size = 0
         self._current_d_size = 0
         self._left_d_size = self._max_frame_content_size
+        self._current_checksum = _XXH64Hasher()
 
     def _check_not_closed(self) -> None:
         if self.closed:
@@ -737,6 +985,8 @@ class SeekableZstdFile(io.BufferedIOBase):
                 # Write size
                 write_size = min(nbytes, self._left_d_size)
 
+                self._current_checksum.update(byte_view[pos : pos + write_size])
+
                 # Compress & write
                 compressed = self._compressor.compress(  # type: ignore[union-attr]
                     byte_view[pos : pos + write_size]
@@ -798,7 +1048,19 @@ class SeekableZstdFile(io.BufferedIOBase):
 
         if mode == self.FLUSH_FRAME and self._current_c_size != 0:
             # Add an entry to seek table
-            self._seek_table.append_entry(self._current_c_size, self._current_d_size)  # type: ignore[union-attr]
+            seek_table = self._seek_table
+            if seek_table is None:
+                raise RuntimeError("Seekable seek table is unavailable")
+            checksum = (
+                self._current_checksum.digest() & 0xFFFFFFFF
+                if seek_table.has_checksum
+                else None
+            )
+            seek_table.append_entry(
+                self._current_c_size,
+                self._current_d_size,
+                checksum,
+            )
             self._reset_frame_sizes()
 
     def read(self, size: int | None = -1) -> bytes:
@@ -941,6 +1203,108 @@ class SeekableZstdFile(io.BufferedIOBase):
         if self._mode == _MODE_READ:
             return self._buffer.raw.get_seek_table_info()  # type: ignore[union-attr]
         return None
+
+    def _get_read_raw(self) -> _SeekableDecompressReader:
+        buffer = self._get_buffer()
+        return cast("_SeekableDecompressReader", buffer.raw)
+
+    def _get_buffer(self) -> io.BufferedReader:
+        self._check_can_read()
+        buffer = self._buffer
+        if buffer is None:
+            raise RuntimeError("Seekable read buffer is unavailable")
+        return buffer
+
+    def _get_seek_table(self) -> _SeekTable:
+        self._check_not_closed()
+        if self._mode == _MODE_READ:
+            return self._get_read_raw().seek_table
+        seek_table = self._seek_table
+        if seek_table is None:
+            raise RuntimeError("Seekable seek table is unavailable")
+        return seek_table
+
+    @property
+    def frame_count(self) -> int:
+        """Number of complete frames currently represented by the seek table."""
+        return len(self._get_seek_table())
+
+    @property
+    def has_frame_checksums(self) -> bool:
+        """Whether the seek table contains a checksum field for every frame."""
+        return self._get_seek_table().has_checksum
+
+    @property
+    def frame_checksums(self) -> tuple[int | None, ...]:
+        """Declared 32-bit frame checksums, or None for unchecked tables."""
+        return self._get_seek_table().get_checksums()
+
+    def verify_frame(self, index: int) -> FrameCheckResult:
+        """Verify one zero-based frame using only that frame's compressed range.
+
+        The reader's logical position is restored before this method returns.
+        Verification is opt-in; ordinary reads do not treat a checksum mismatch
+        as a decode failure.
+        """
+        raw_reader = self._get_read_raw()
+        buffer = self._get_buffer()
+        saved_position = buffer.tell()
+        try:
+            return raw_reader.verify_frame(index)
+        finally:
+            buffer.seek(saved_position)
+
+    def verify_frames(
+        self, indices: Iterable[int] | None = None
+    ) -> tuple[FrameCheckResult, ...]:
+        """Verify selected zero-based frames, or every frame when omitted."""
+        raw_reader = self._get_read_raw()
+        buffer = self._get_buffer()
+        if indices is None:
+            indices = range(len(raw_reader.seek_table))
+        saved_position = buffer.tell()
+        try:
+            return tuple(raw_reader.verify_frame(index) for index in indices)
+        finally:
+            buffer.seek(saved_position)
+
+    def frame_statuses(
+        self, indices: Iterable[int] | None = None
+    ) -> tuple[FrameVerificationStatus, ...]:
+        """Return verification statuses for selected frames, or all frames."""
+        return tuple(result.status for result in self.verify_frames(indices))
+
+    def frame_verification_status(self, index: int) -> FrameVerificationStatus:
+        """Verify one frame and return its no_checksum, verified or mismatch."""
+        return self.verify_frame(index).status
+
+    def get_frame_status(self, index: int) -> FrameVerificationStatus:
+        """Alias for frame_verification_status."""
+        return self.frame_verification_status(index)
+
+    def verify_frame_checksum(self, index: int) -> FrameCheckResult:
+        """Alias for verify_frame."""
+        return self.verify_frame(index)
+
+    def verify_all_frames(self) -> tuple[FrameCheckResult, ...]:
+        """Verify every frame in the seek table."""
+        return self.verify_frames()
+
+    def read_frame(self, index: int) -> bytes:
+        """Read and return one zero-based frame's complete decompressed data."""
+        raw_reader = self._get_read_raw()
+        table = raw_reader.seek_table
+        frame_count = len(table)
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("frame index must be an int")
+        if index < 0 or index >= frame_count:
+            raise IndexError(
+                f"Frame index {index} is out of range (0..{frame_count - 1})"
+            )
+        _, start_decompressed = table.get_frame_sizes(index + 1)
+        _, end_decompressed = table.get_frame_sizes(index + 2)
+        self.seek(start_decompressed)
+        return self.read(end_decompressed - start_decompressed)
 
     @staticmethod
     def is_seekable_format_file(filename: _StrOrBytesPath | BinaryIO) -> bool:

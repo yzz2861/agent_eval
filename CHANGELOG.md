@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Preserve optional per-frame seek-table checksums when appending to a checked SeekableZstdFile archive
+- Add on-demand frame verification with FrameVerificationStatus, FrameCheckResult, verify_frame(), verify_frames(), frame_statuses(), and read_frame()
+
 ## 0.20.1 (November 29, 2026)
 
 - Fix issue with `max_length` not always being respected in `EndlessZstdDecompressor`

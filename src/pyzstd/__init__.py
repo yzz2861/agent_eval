@@ -45,6 +45,8 @@ __all__ = (
     "CParameter",
     "DParameter",
     "EndlessZstdDecompressor",
+    "FrameCheckResult",
+    "FrameVerificationStatus",
     "RichMemZstdCompressor",
     "SeekableFormatError",
     "SeekableZstdFile",
@@ -787,4 +789,9 @@ zstd_support_multithread = CParameter.nbWorkers.bounds() != (0, 0)
 
 
 # import here to avoid circular dependency issues
-from ._seekable_zstdfile import SeekableFormatError, SeekableZstdFile  # noqa: E402
+from ._seekable_zstdfile import (  # noqa: E402
+    FrameCheckResult,
+    FrameVerificationStatus,
+    SeekableFormatError,
+    SeekableZstdFile,
+)

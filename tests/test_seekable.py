@@ -19,6 +19,7 @@ from pyzstd import (
     CParameter,
     decompress,
     DParameter,
+    FrameVerificationStatus,
     get_frame_size,
     SeekableZstdFile,
     SeekableFormatError,
@@ -27,7 +28,19 @@ from pyzstd import (
     ZstdError,
     ZstdFile
 )
-from pyzstd._seekable_zstdfile import _SeekTable
+from pyzstd._seekable_zstdfile import _SeekTable, _xxh64_low32
+
+
+class _CountingBytesIO(BytesIO):
+    def __init__(self, data):
+        super().__init__(data)
+        self.read_calls = []
+
+    def read(self, size=-1):
+        position = self.tell()
+        data = super().read(size)
+        self.read_calls.append((position, len(data), size))
+        return data
 
 @contextmanager
 def _check_deprecated(testcase):
@@ -424,6 +437,9 @@ class SeekTableCase(unittest.TestCase):
         t.load_seek_table(b, seek_to_0=False)
         self.assertTrue(t._has_checksum)
         self.assertEqual(len(t), 2)
+        self.assertEqual(t.get_checksums(), (123, 456))
+        self.assertEqual(t.get_checksum(0), 123)
+        self.assertEqual(t.get_checksum(1), 456)
 
     def test_load_bad1(self):
         # 0 < length < 17
@@ -1768,6 +1784,193 @@ class SeekableZstdFileCase(unittest.TestCase):
 
         # closed
         self.assertIsNone(f.seek_table_info)
+
+class FrameChecksumCase(unittest.TestCase):
+    contents = (
+        b"first-frame-contents-" + b"a" * 128,
+        b"middle-frame-contents-" + b"b" * 128,
+        b"last-frame-contents-" + b"c" * 128,
+    )
+    appended = b"appended-complete-frame-" + b"d" * 256
+
+    @staticmethod
+    def _build_archive(contents, mode):
+        frames = [compress(item) for item in contents]
+        if mode == "none":
+            checksums = None
+            descriptor = 0
+        else:
+            checksums = [_xxh64_low32(item) for item in contents]
+            if mode == "bad":
+                checksums[1] = _xxh64_low32(b"different-checksum-ledger")
+            descriptor = 0x80
+
+        if checksums is None:
+            entries = b"".join(
+                _SeekTable._s_2uint32.pack(len(frame), len(content))
+                for frame, content in zip(frames, contents, strict=True)
+            )
+        else:
+            entries = b"".join(
+                _SeekTable._s_3uint32.pack(
+                    len(frame), len(content), checksum
+                )
+                for frame, content, checksum in zip(
+                    frames, contents, checksums, strict=True
+                )
+            )
+
+        footer = _SeekTable._s_footer.pack(
+            len(frames), descriptor, 0x8F92EAB1
+        )
+        table = _SeekTable._s_2uint32.pack(
+            0x184D2A5E, len(entries) + len(footer)
+        ) + entries + footer
+        return b"".join(frames) + table, checksums
+
+    def test_three_original_modes_after_append_and_reopen(self):
+        cases = (
+            ("good", (
+                FrameVerificationStatus.VERIFIED,
+                FrameVerificationStatus.VERIFIED,
+                FrameVerificationStatus.VERIFIED,
+            )),
+            ("bad", (
+                FrameVerificationStatus.VERIFIED,
+                FrameVerificationStatus.MISMATCH,
+                FrameVerificationStatus.VERIFIED,
+            )),
+            ("none", (
+                FrameVerificationStatus.NO_CHECKSUM,
+                FrameVerificationStatus.NO_CHECKSUM,
+                FrameVerificationStatus.NO_CHECKSUM,
+            )),
+        )
+
+        for mode, initial_statuses in cases:
+            with self.subTest(mode=mode):
+                raw, declared_checksums = self._build_archive(
+                    self.contents, mode
+                )
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    filename = pathlib.Path(tmp_dir) / "archive.zst"
+                    filename.write_bytes(raw)
+
+                    with SeekableZstdFile(filename, "r") as archive:
+                        self.assertEqual(
+                            archive.has_frame_checksums, mode != "none"
+                        )
+                        if declared_checksums is None:
+                            self.assertEqual(
+                                archive.frame_checksums, (None, None, None)
+                            )
+                        else:
+                            self.assertEqual(
+                                archive.frame_checksums,
+                                tuple(declared_checksums),
+                            )
+
+                        middle = archive.verify_frame(1)
+                        self.assertEqual(middle.status, initial_statuses[1])
+                        self.assertEqual(
+                            archive.read_frame(1), self.contents[1]
+                        )
+
+                        archive.seek(23)
+                        archive.verify_frame(2)
+                        self.assertEqual(archive.tell(), 23)
+
+                    with SeekableZstdFile(filename, "a") as archive:
+                        archive.write(self.appended)
+
+                    self.assertEqual(
+                        filename.read_bytes()[-5],
+                        0x80 if mode != "none" else 0,
+                    )
+
+                    with SeekableZstdFile(filename, "r") as archive:
+                        self.assertEqual(archive.frame_count, 4)
+                        appended_status = (
+                            FrameVerificationStatus.VERIFIED
+                            if mode != "none"
+                            else FrameVerificationStatus.NO_CHECKSUM
+                        )
+                        expected_statuses = initial_statuses + (appended_status,)
+                        self.assertEqual(
+                            archive.frame_statuses(), expected_statuses
+                        )
+                        self.assertEqual(
+                            archive.read(),
+                            b"".join(self.contents) + self.appended,
+                        )
+                        self.assertEqual(
+                            archive.read_frame(1), self.contents[1]
+                        )
+                        self.assertEqual(
+                            archive.read_frame(3), self.appended
+                        )
+
+                        if declared_checksums is not None:
+                            self.assertEqual(
+                                archive.frame_checksums[:3],
+                                tuple(declared_checksums),
+                            )
+                            self.assertEqual(
+                                archive.frame_checksums[3],
+                                _xxh64_low32(self.appended),
+                            )
+                        else:
+                            self.assertEqual(
+                                archive.frame_checksums, (None,) * 4
+                            )
+
+                        if mode == "bad":
+                            mismatch = archive.verify_frame(1)
+                            self.assertEqual(
+                                mismatch.status,
+                                FrameVerificationStatus.MISMATCH,
+                            )
+                            self.assertEqual(
+                                mismatch.expected_checksum,
+                                declared_checksums[1],
+                            )
+                            self.assertEqual(
+                                mismatch.actual_checksum,
+                                _xxh64_low32(self.contents[1]),
+                            )
+
+    def test_verify_late_frame_reads_only_that_frame_range(self):
+        contents = tuple(
+            f"frame-{index:02d}-".encode() + bytes([65 + index]) * 64
+            for index in range(16)
+        )
+        raw, _ = self._build_archive(contents, "good")
+        stream = _CountingBytesIO(raw)
+
+        with SeekableZstdFile(stream, "r") as archive:
+            table = archive._buffer.raw._seek_table
+            index = len(contents) - 1
+            start_c_size, _ = table.get_frame_sizes(index + 1)
+            end_c_size, _ = table.get_frame_sizes(index + 2)
+            target_size = end_c_size - start_c_size
+
+            stream.read_calls.clear()
+            result = archive.verify_frame(index)
+
+            self.assertEqual(
+                result.status, FrameVerificationStatus.VERIFIED
+            )
+            self.assertEqual(
+                stream.read_calls,
+                [(start_c_size, target_size, target_size)],
+            )
+            self.assertEqual(archive.read_frame(index), contents[-1])
+
+    def test_status_enum_matches_plain_strings(self):
+        self.assertEqual(FrameVerificationStatus.VERIFIED, "verified")
+        self.assertEqual(FrameVerificationStatus.MISMATCH, "mismatch")
+        self.assertEqual(FrameVerificationStatus.NO_CHECKSUM, "no_checksum")
+
 
 if __name__ == "__main__":
     unittest.main()

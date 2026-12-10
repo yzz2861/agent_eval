@@ -733,7 +733,18 @@ SeekableZstdFile class
 
     Subclass of :py:class:`ZstdFile`. This class can **only** create/write/read `Zstandard Seekable Format <https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md>`_ file, or read 0-size file. It provides relatively fast seeking ability in read mode.
 
-    Note that it doesn't verify/write the XXH64 checksum fields. Using :py:attr:`~CParameter.checksumFlag` is faster and more flexible.
+    The seek table may contain an optional 32-bit checksum for each frame.
+    These checksums are the lower 32 bits of the XXH64 digest of the
+    uncompressed frame. The reader parses and preserves them; use
+    :py:meth:`~SeekableZstdFile.verify_frame` or
+    :py:meth:`~SeekableZstdFile.verify_frames` to check them on
+    demand. Verification seeks to the selected frame and decodes only that
+    frame. Ordinary reads remain available when a declared checksum disagrees
+    with the decoded content. Appending to an archive that already has checksum
+    entries preserves the old entries and writes checksums for the new frames.
+    New archives created with the default writer still use the compact
+    eight-byte seek-table entries. The per-frame Zstandard content checksum
+    enabled by :py:attr:`~CParameter.checksumFlag` is separate.
 
     :py:class:`ZstdFile` class can also read "Zstandard Seekable Format" file, but no fast seeking ability.
 
@@ -783,6 +794,57 @@ SeekableZstdFile class
 
         # return True
         SeekableZstdFile.is_seekable_format_file(OUT_FILE)
+
+    .. py:method:: frame_count
+
+        Number of frames represented by the current seek table.
+
+    .. py:attribute:: has_frame_checksums
+
+        True when the seek table uses the twelve-byte entry layout with a
+        checksum field for every frame.
+
+    .. py:attribute:: frame_checksums
+
+        Declared checksum for each zero-based frame, or None when the table
+        has no checksum field.
+
+    .. py:method:: verify_frame(index)
+
+        Verify one zero-based frame and return a FrameCheckResult. The status
+        is one of FrameVerificationStatus.NO_CHECKSUM,
+        FrameVerificationStatus.VERIFIED, or FrameVerificationStatus.MISMATCH.
+        The reader position is restored after verification.
+
+    .. py:method:: verify_frames(indices=None)
+
+        Verify the selected zero-based frames, or every frame when indices is
+        omitted. Returns a tuple of FrameCheckResult.
+
+    .. py:method:: frame_statuses(indices=None)
+
+        Return the FrameVerificationStatus tuple for selected frames, or for
+        every frame.
+
+    .. py:method:: read_frame(index)
+
+        Read the complete decompressed content of one zero-based frame. This
+        does not require the frame seek-table checksum to match.
+
+.. py:class:: FrameVerificationStatus
+
+    String enumeration of per-frame seek-table verification states:
+
+    * NO_CHECKSUM (no_checksum): the frame table entry has no checksum field.
+    * VERIFIED (verified): the decoded frame digest matches the declared
+      checksum.
+    * MISMATCH (mismatch): the table declares a checksum that does not match
+      the decoded frame.
+
+.. py:class:: FrameCheckResult
+
+    Named tuple containing index, status, expected_checksum, actual_checksum,
+    compressed_offset, compressed_size and decompressed_size.
 
 Advanced parameters
 -------------------
