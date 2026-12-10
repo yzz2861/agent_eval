@@ -80,6 +80,7 @@ class RaftGroup:
         # Volatile state
         self.commit_index = 0
         self.last_applied = 0
+        self.queryable_index = 0
         self._last_applied_term = 0  # term of the most-recently-applied entry (for readiness)
         self.role = Role.FOLLOWER
         self.leader_id: Optional[str] = None
@@ -115,18 +116,33 @@ class RaftGroup:
                 meta = json.load(f)
             self.current_term = meta.get("term", 0)
             self.voted_for = meta.get("voted_for")
+            self.commit_index = int(meta.get("commit_index", 0) or 0)
+            self.last_applied = int(meta.get("last_applied", meta.get("applied_index", 0)) or 0)
+            self.queryable_index = int(meta.get("queryable_index", self.last_applied) or 0)
+            self._last_applied_term = int(meta.get("last_applied_term", 0) or 0)
         if os.path.exists(self._log_path):
             with open(self._log_path) as f:
                 for line in f:
                     line = line.strip()
                     if line:
                         self.log.append(json.loads(line))
+        log_length = len(self.log)
+        self.commit_index = min(self.commit_index, log_length)
+        self.last_applied = min(self.last_applied, log_length)
+        self.queryable_index = min(self.queryable_index, self.last_applied)
         self._refresh_voters_from_log()
 
     def _persist_meta(self) -> None:
         tmp = self._meta_path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"term": self.current_term, "voted_for": self.voted_for}, f)
+            json.dump({
+                "term": self.current_term,
+                "voted_for": self.voted_for,
+                "commit_index": self.commit_index,
+                "last_applied": self.last_applied,
+                "queryable_index": self.queryable_index,
+                "last_applied_term": self._last_applied_term,
+            }, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self._meta_path)
@@ -161,10 +177,17 @@ class RaftGroup:
         threading.Thread(target=self._leader_loop, daemon=True).start()
 
     def stop(self) -> None:
-        self._running = False
-        if self._log_fh is not None:
+        with self._lock:
+            self._running = False
             try:
-                self._log_fh.close()
+                self._persist_meta()
+            except OSError:
+                pass
+            log_fh = self._log_fh
+            self._log_fh = None
+        if log_fh is not None:
+            try:
+                log_fh.close()
             except OSError:
                 pass
 
@@ -482,9 +505,10 @@ class RaftGroup:
                                           f"(idx {first}..{last}) from leader {req['leader_id']} — "
                                           f"appended to my log (durably, fsync'd)")
 
-            if req["leader_commit"] > self.commit_index:
+            leader_commit = int(req.get("leader_commit", 0))
+            if leader_commit > self.commit_index:
                 self.commit_index = min(req["leader_commit"], len(self.log))
-                self._apply_committed()
+            self._apply_committed()
 
             return {"term": self.current_term, "success": True,
                     "follower_id": self.node_id, "match_index": len(self.log)}
@@ -495,10 +519,14 @@ class RaftGroup:
 
     def _apply_committed(self) -> None:
         while self.last_applied < self.commit_index:
-            self.last_applied += 1
-            entry = self.log[self.last_applied - 1]
-            self._last_applied_term = entry["term"]
-            self._apply(entry["index"], entry["command"])
+            next_index = self.last_applied + 1
+            entry = self.log[next_index - 1]
+            entry_index = int(entry["index"])
+            self._apply(entry_index, entry["command"])
+            self.last_applied = entry_index
+            self.queryable_index = entry_index
+            self._last_applied_term = entry.get("term", 0)
+            self._persist_meta()
             self._emit("apply", f"{self.group_id}: entry idx {entry['index']} reached a majority → "
                                 f"COMMITTED; applied to the storage engine "
                                 f"({self._summarize(entry['command'])})")
@@ -583,5 +611,16 @@ class RaftGroup:
                 "log_len": len(self.log),
                 "commit_index": self.commit_index,
                 "last_applied": self.last_applied,
+                "queryable_index": self.queryable_index,
+                "log_confirmed_index": len(self.log),
                 "voters": sorted(self.voters),
+            }
+
+    def watermarks(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "log_confirmed": len(self.log),
+                "committed": self.commit_index,
+                "applied": self.last_applied,
+                "queryable": self.queryable_index,
             }
