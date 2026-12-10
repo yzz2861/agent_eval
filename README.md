@@ -1179,6 +1179,12 @@ By default when reading the attribute records of a shapefile, pyshp unpacks and 
 	>>> rec
 	Record #4595: ['Birgu', 'Malta']
 
+### Missing attribute records
+
+A dBASE deletion flag is part of an existing record and remains paired with its shape. By default, deleted attribute records are returned as `None`; pass `include_deleted=True` to `DbfReader` methods or `include_deleted_recs=True` to `Reader.iterShapeRecords` to read the record and inspect its `deletion_flag` instead.
+
+If the .dbf header declares more records than its file body contains, PyShp keeps the declared OIDs and preserves the corresponding shapes. The missing attribute is represented by `shapefile.MissingDbfRecord`, which is distinct from both a healthy `_Record` and the `None` used for an active deletion flag. `DbfReader.missing_record_oids` exposes the contiguous missing OID range lazily. Sequential reads, start/stop windows, projected field reads, and spatial reads all use the same OID pairing. Random access seeks directly to the requested OID and does not scan the whole attribute table.
+
 ### Attribute filtering
 
 In many cases, we aren't interested in all entries of a shapefile, but rather only want to retrieve a small subset of records by filtering on some attribute. To avoid wasting time reading records and shapes that we don't need, we can start by iterating only the records and fields of interest, check if the record matches some condition as a way to filter the data, and finally load the full record and shape geometry for those that meet the condition:

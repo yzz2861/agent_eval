@@ -163,6 +163,10 @@ class dbfFileException(ShapefileException):
     """Indicates a problem with the .dbf file."""
 
 
+class MissingDbfRecordError(dbfFileException):
+    """A declared .dbf record is absent from the file body."""
+
+
 class UnsuccessfulFileDownload(Warning):
     """E.g. 404s"""
 
@@ -197,6 +201,24 @@ class LazyDeletion(Warning):
     """Shape offset doesn't follow on immediately after the
     previous shape in the .shx file.
     """
+
+
+class MissingDbfRecord:
+    """Sentinel for a record OID declared by the .dbf header but absent on disk."""
+
+    __slots__ = ("oid",)
+
+    def __init__(self, oid: int):
+        self.oid = oid
+
+    def __repr__(self) -> str:
+        return f"MissingDbfRecord(oid={self.oid})"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, MissingDbfRecord) and self.oid == other.oid
+
+    def __hash__(self) -> int:
+        return hash((type(self), self.oid))
 
 
 def _min_not_None(m1: float | None, m2: float | None) -> float | None:
@@ -2724,7 +2746,11 @@ class ShapeRecord:
     """A ShapeRecord object containing a shape along with its attributes.
     Provides the GeoJSON __geo_interface__ to return a Feature dictionary."""
 
-    def __init__(self, shape: Shape | None = None, record: _Record | None = None):
+    def __init__(
+        self,
+        shape: Shape | None = None,
+        record: _Record | None | MissingDbfRecord = None,
+    ):
         self.shape = shape
         self.record = record
 
@@ -2733,7 +2759,7 @@ class ShapeRecord:
         return {
             "type": "Feature",
             "properties": None
-            if self.record is None
+            if not isinstance(self.record, _Record)
             else self.record.as_dict(date_strings=True),
             "geometry": None
             if self.shape is None or self.shape.shapeType == NULL
@@ -2776,6 +2802,9 @@ class ShapeRecords(list[ShapeRecord]):
             type="FeatureCollection",
             features=[shaperec.__geo_interface__ for shaperec in self],
         )
+
+
+DbfRecord = _Record | None | MissingDbfRecord
 
 
 def _save_to_named_tmp_file(
@@ -3080,6 +3109,7 @@ class DbfReader(_HasExitStack):
         # cache entries can be added in any order.
         self._deletion_flags_cache: dict[int, bytes] = {}
         self._undeleted_records_indices: list[int] = []
+        self._missing_record_oid_start: int | None = None
 
         self._dbfHeader()
 
@@ -3087,11 +3117,10 @@ class DbfReader(_HasExitStack):
         self._last_byte = self.file.read(1)
         last_byte_int = int.from_bytes(self._last_byte, byteorder="big")
 
-        declared_file_length_B = (
-            self._dbfHdrLength + self.numRecords * self._record_length + 1
-        )
+        body_size_B = self.file_size_B - self._dbfHdrLength
+        complete_record_size_B, remainder_B = divmod(body_size_B, self._record_length)
 
-        if declared_file_length_B == self.file_size_B:
+        if remainder_B == 1 and complete_record_size_B == self.numRecords:
             if last_byte_int != 0x1A:
                 msg = (
                     "Actual file size matches declared file size (header and records size + 1) "
@@ -3100,30 +3129,88 @@ class DbfReader(_HasExitStack):
                 if self.strict:
                     raise dbfFileException(msg)
                 warnings.warn(msg)
-        elif declared_file_length_B - 1 == self.file_size_B:
-            # Missing EOF byte
-            msg = (
-                "File length is exactly the declared header and records size, "
-                "but misses the EOF byte. "
-            )
-            if last_byte_int == 0x1A:
-                msg += f"Last byte: {last_byte_int:#x} is not 0x1a (EOF byte special value) "
-            else:
-                msg += "Last byte is 0x1a, but that value could also be from the last record's data. "
-            msg += "Note: In previous versions of PyShp, Writers did not output a .dbf EOF byte "
-            if self.strict:
-                raise PossiblyCorruptFileHeader(msg)
-            msg += "so no warning will be given.  Set strict=True to raise an Exception for this instead. "
-            logger.info(msg)
+        elif remainder_B == 0 and complete_record_size_B == self.numRecords:
+            self._warn_missing_eof_byte(last_byte_int)
+        elif complete_record_size_B < self.numRecords:
+            self._missing_record_oid_start = complete_record_size_B
+            if remainder_B == 1:
+                if last_byte_int != 0x1A:
+                    logger.info(
+                        "Ignoring one trailing byte after %s complete "
+                        ".dbf records: %#x",
+                        complete_record_size_B,
+                        last_byte_int,
+                    )
+            elif remainder_B:
+                msg = (
+                    f".dbf record {complete_record_size_B} is truncated at "
+                    f"{remainder_B} of {self._record_length} bytes."
+                )
+                if self.strict:
+                    raise dbfFileException(msg)
+                warnings.warn(msg, category=CorruptDbfRecord)
 
+            msg = (
+                f".dbf header declares {self.numRecords} records, but only "
+                f"{complete_record_size_B} complete records are present. "
+                f"Missing record OIDs: {list(self.missing_record_oids)}."
+            )
+            if self.strict:
+                raise MissingDbfRecordError(msg)
+            warnings.warn(msg, category=CorruptDbfRecord)
         else:
+            declared_file_length_B = (
+                self._dbfHdrLength + self.numRecords * self._record_length + 1
+            )
             _check_file_length(
                 declared_file_length_B, self.file_size_B, self.file, self._ctx, strict
             )
 
+    def _warn_missing_eof_byte(self, last_byte_int: int) -> None:
+        msg = (
+            "File length is exactly the declared header and records size, "
+            "but misses the EOF byte. "
+        )
+        if last_byte_int == 0x1A:
+            msg += (
+                f"Last byte: {last_byte_int:#x} is not 0x1a (EOF byte special value) "
+            )
+        else:
+            msg += (
+                "Last byte is 0x1a, but that value could also be "
+                "from the last record's data. "
+            )
+        msg += (
+            "Note: In previous versions of PyShp, Writers did not output "
+            "a .dbf EOF byte "
+        )
+        if self.strict:
+            raise PossiblyCorruptFileHeader(msg)
+        msg += (
+            "so no warning will be given. Set strict=True to raise "
+            "an Exception for this instead. "
+        )
+        logger.info(msg)
+
     def __len__(self) -> int:
         """Returns the number of records in the .dbf file."""
         return self.numRecords
+
+    def is_missing_record(self, index: int) -> bool:
+        index = ensure_within_bounds(index, self.numRecords)
+        return (
+            self._missing_record_oid_start is not None
+            and index >= self._missing_record_oid_start
+        )
+
+    @property
+    def missing_record_oids(self) -> range:
+        if self._missing_record_oid_start is None:
+            return range(0)
+        return range(self._missing_record_oid_start, self.numRecords)
+
+    def _missing_record(self, index: int) -> MissingDbfRecord:
+        return MissingDbfRecord(index)
 
     def _dbfHeader(self) -> None:
         """Reads a dbf header. Xbase-related code borrows heavily from
@@ -3178,6 +3265,9 @@ class DbfReader(_HasExitStack):
 
     def record_deletion_flag(self, i: int) -> bytes:
         if i not in self._deletion_flags_cache:
+            if self.is_missing_record(i):
+                self._deletion_flags_cache[i] = b""
+                return self._deletion_flags_cache[i]
             self.seek_to_rec(i)
             del_flag = self.file.read(1)
             self._add_deletion_flag_to_cache(del_flag, i)
@@ -3186,6 +3276,9 @@ class DbfReader(_HasExitStack):
     @functools.cache  # Only read through record headers at most once.
     def _deletion_flags_gen(self) -> Iterator[bytes]:
         for i in range(self.numRecords):
+            if self.is_missing_record(i):
+                yield b""
+                continue
             del_flag = self.record_deletion_flag(i)
             if not self._is_deleted(del_flag):
                 # We do this here instead of in either record_deletion_flag
@@ -3205,17 +3298,24 @@ class DbfReader(_HasExitStack):
                 next(self._deletion_flags_gen())
             except StopIteration:
                 break
-        if n >= len(self._undeleted_records_indices):
+        if n < 0 or n >= self.numRecords or n >= len(self._undeleted_records_indices):
             return None
         return self._undeleted_records_indices[n]
 
     def cache_all_deletion_flags(self) -> None:
-        self.nth_undeleted_rec_index(-1)
+        for __ in range(self.numRecords):
+            try:
+                next(self._deletion_flags_gen())
+            except StopIteration:
+                break
 
     @functools.cache
     def get_num_deleted_records(self) -> int:
         self.cache_all_deletion_flags()
-        return self.numRecords - len(self._undeleted_records_indices)
+        return sum(
+            self._is_deleted(del_flag)
+            for del_flag in self._deletion_flags_cache.values()
+        )
 
     @property
     def undeleted_records_indices(self) -> Iterator[int]:
@@ -3308,21 +3408,33 @@ class DbfReader(_HasExitStack):
         recStruct: Struct,
         oid: int | None = None,
         include_deleted: bool = False,
-    ) -> _Record | None:
+    ) -> _Record | None | MissingDbfRecord:
         """Reads and returns a dbf record row as a list of values. Requires self.file
         to already be pointing to the start of the record (e.g. from a previous call
         to self.file.seek).  Also requires specifying a list of field info Field
         namedtuples 'fieldTuples', a record name-index dict 'recLookup', and a Struct
         instance 'recStruct' for unpacking these fields.
 
-        None is returned for 'deleted' records (those with their deletion flag marked).
+        None is returned for deleted records, while a physically absent declared
+        record is returned as MissingDbfRecord.
         """
         # The only format chars from self._record_fmt, in recStruct from _record_fields,
         # are s and x (ascii encoded str and pad byte) so everything in recordContents is bytes
         # https://docs.python.org/3/library/struct.html#format-characters
-        deletion_flag, *recordContents = recStruct.unpack(
-            self.file.read(recStruct.size)
-        )
+        record_bytes = self.file.read(recStruct.size)
+        if len(record_bytes) != recStruct.size:
+            if oid is None:
+                raise MissingDbfRecordError(
+                    "Reached the end of the .dbf file while reading a record."
+                )
+            if (
+                self._missing_record_oid_start is None
+                or oid < self._missing_record_oid_start
+            ):
+                self._missing_record_oid_start = oid
+            return self._missing_record(oid)
+
+        deletion_flag, *recordContents = recStruct.unpack(record_bytes)
 
         if oid is not None and oid not in self._deletion_flags_cache:
             self._add_deletion_flag_to_cache(deletion_flag, oid)
@@ -3410,7 +3522,7 @@ class DbfReader(_HasExitStack):
         i: int = 0,
         fields: list[str] | None = None,
         ignore_deletion_flag: bool = False,
-    ) -> _Record | None:
+    ) -> DbfRecord:
         """Returns a specific dbf record based on the supplied index i.
         To only read some of the fields, specify the 'fields' arg as a
         list of one or more fieldnames.
@@ -3419,6 +3531,8 @@ class DbfReader(_HasExitStack):
         ignore_deletion_flag=True).
         """
         i = ensure_within_bounds(i, self.numRecords)
+        if self.is_missing_record(i):
+            return self._missing_record(i)
         self.seek_to_rec(index=i)
         fieldTuples, recLookup, recStruct = self._record_fields(fields)
         return self._record(
@@ -3467,7 +3581,7 @@ class DbfReader(_HasExitStack):
         stop: int | None = None,
         deleted_as_None: bool = False,
         include_deleted: bool = False,
-    ) -> list[_Record | None]:
+    ) -> list[DbfRecord]:
         """Returns a list of records in a dbf file.
         To only read some of the fields, specify the 'fields' arg as a
         list of one or more fieldnames.
@@ -3502,7 +3616,7 @@ class DbfReader(_HasExitStack):
         stop: int | None = None,
         deleted_as_None: bool = False,
         include_deleted: bool = False,
-    ) -> Iterator[_Record | None]:
+    ) -> Iterator[DbfRecord]:
         """Returns a generator of records in a dbf file.
         Useful for large shapefiles or dbf files.
         To only read some of the fields, specify the 'fields' arg as a
@@ -3542,6 +3656,9 @@ class DbfReader(_HasExitStack):
         self.seek_to_rec(index=start)
         fieldTuples, recLookup, recStruct = self._record_fields(fields)
         for i in range(start, stop):
+            if self.is_missing_record(i):
+                yield self._missing_record(i)
+                continue
             # This will read the wrong data if self.file.seek(elsewhere)
             # is called before the returned iterator is consumed,
             # e.g. if self.record is called in the middle of iteration.
@@ -4248,7 +4365,7 @@ class Reader(_HasExitStack):
         return self.dbf_reader.data_fields
 
     @functools.wraps(DbfReader.records)
-    def record(self, i: int = 0, fields: list[str] | None = None) -> _Record | None:
+    def record(self, i: int = 0, fields: list[str] | None = None) -> DbfRecord:
         return self.dbf_reader.record(i, fields)
 
     @functools.wraps(DbfReader.records)
@@ -4259,7 +4376,7 @@ class Reader(_HasExitStack):
         stop: int | None = None,
         deleted_as_None: bool = False,
         include_deleted: bool = False,
-    ) -> list[_Record | None]:
+    ) -> list[DbfRecord]:
         return self.dbf_reader.records(
             fields=fields,
             start=start,
@@ -4276,7 +4393,7 @@ class Reader(_HasExitStack):
         stop: int | None = None,
         deleted_as_None: bool = False,
         include_deleted: bool = False,
-    ) -> Iterator[_Record | None]:
+    ) -> Iterator[DbfRecord]:
         return self.dbf_reader.iterRecords(
             fields=fields,
             start=start,
@@ -4609,7 +4726,11 @@ class Reader(_HasExitStack):
         i = ensure_within_bounds(i, self.numRecords)
         shape = self.shape(i, bbox=bbox)
         if shape:
-            record = self.dbf_reader.record(i, fields=fields)
+            record = self._record_for_shape_oid(
+                shape.oid,
+                fields=fields,
+                include_deleted=False,
+            )
             return ShapeRecord(shape=shape, record=record)
         return None
 
@@ -4656,14 +4777,15 @@ class Reader(_HasExitStack):
 
         if bbox is None:
             # iterate through all shapes and records
-            for shape, record in zip(
-                self.iterShapes(),
-                self.dbf_reader.iterRecords(
-                    fields=fields,
-                    deleted_as_None=True,
+            fieldTuples, recLookup, recStruct = self.dbf_reader._record_fields(fields)
+            for shape in self.iterShapes():
+                record = self._record_for_shape_oid(
+                    shape.oid,
+                    fieldTuples=fieldTuples,
+                    recLookup=recLookup,
+                    recStruct=recStruct,
                     include_deleted=include_deleted_recs,
-                ),
-            ):
+                )
                 if record is None and skip_shaperecs_with_del_flag_marked:
                     continue
                 yield ShapeRecord(shape=shape, record=record)
@@ -4673,23 +4795,44 @@ class Reader(_HasExitStack):
         # Only yield ShapeRecords whose shape.bbox overlaps with bbox.
 
         fieldTuples, recLookup, recStruct = self.dbf_reader._record_fields(fields)
-        last_oid: None | int = None
         for shape in self.iterShapes(bbox=bbox, outside_bbox_as_None=True):
             if shape:
-                if shape.oid - 1 != last_oid:
-                    self.dbf_reader.seek_to_rec(index=shape.oid)
-
-                record = self.dbf_reader._record(
+                record = self._record_for_shape_oid(
+                    shape.oid,
                     fieldTuples=fieldTuples,
                     recLookup=recLookup,
                     recStruct=recStruct,
-                    oid=shape.oid,
                     include_deleted=include_deleted_recs,
                 )
-                last_oid = shape.oid
                 if record is None and skip_shaperecs_with_del_flag_marked:
                     continue
                 yield ShapeRecord(shape=shape, record=record)
+
+    def _record_for_shape_oid(
+        self,
+        oid: int,
+        fields: list[str] | None = None,
+        fieldTuples: list[Field] | None = None,
+        recLookup: dict[str, int] | None = None,
+        recStruct: Struct | None = None,
+        include_deleted: bool = False,
+    ) -> DbfRecord:
+        dbf_reader = self.dbf_reader
+        if dbf_reader.is_missing_record(oid):
+            return dbf_reader._missing_record(oid)
+
+        if fieldTuples is None or recLookup is None or recStruct is None:
+            fieldTuples, recLookup, recStruct = dbf_reader._record_fields(fields)
+
+        dbf_reader.seek_to_rec(index=oid)
+        record = dbf_reader._record(
+            fieldTuples=fieldTuples,
+            recLookup=recLookup,
+            recStruct=recStruct,
+            oid=oid,
+            include_deleted=include_deleted,
+        )
+        return record
 
 
 def _is_file_obj_open(f: WriteSeekableBinStream | str | None) -> bool:

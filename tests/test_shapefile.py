@@ -9,6 +9,7 @@ import json
 import os.path
 import shutil
 import struct
+import tracemalloc
 from pathlib import Path
 
 # third party deps
@@ -1510,6 +1511,169 @@ def test_bboxfilter_itershaperecords():
             # same record as manual
             assert shaperec.record.oid == man.record.oid
             assert shaperec.record == man.record
+
+
+def _reader_with_deleted_and_missing_dbf_records():
+    streams = {
+        "shp": io.BytesIO(),
+        "shx": io.BytesIO(),
+        "dbf": io.BytesIO(),
+    }
+    with shapefile.Writer(shapeType=shapefile.POINT, strict=True, **streams) as writer:
+        writer.field("ID", "N", size=10, decimal=0)
+        for oid in range(300):
+            writer.record(oid)
+            writer.point(oid, oid)
+
+    dbf = bytearray(streams["dbf"].getvalue())
+    header_length = int.from_bytes(dbf[8:10], "little")
+    record_length = int.from_bytes(dbf[10:12], "little")
+    dbf[header_length + 10 * record_length] = ord("*")
+    streams["dbf"] = io.BytesIO(bytes(dbf[: -record_length - 1]))
+    return shapefile.Reader(strict=False, **streams)
+
+
+def test_missing_dbf_record_keeps_geometry_pairing():
+    with pytest.warns(shapefile.CorruptDbfRecord):
+        reader = _reader_with_deleted_and_missing_dbf_records()
+
+    with reader:
+        assert len(reader) == reader.numShapes == reader.numRecords == 300
+        assert list(reader.dbf_reader.missing_record_oids) == [299]
+        assert reader.dbf_reader.get_num_deleted_records() == 1
+        assert reader.dbf_reader.record_deletion_flag(10) == b"*"
+
+        sequential = list(reader.iterShapeRecords())
+        projected = list(reader.iterShapeRecords(fields=["ID"]))
+        tail_window = list(reader.iterShapeRecords())[-5:]
+        bbox_window = list(reader.iterShapeRecords(bbox=(-1, -1, 300, 300)))[-5:]
+
+        assert len(sequential) == len(projected) == 300
+        assert [item.shape.oid for item in sequential] == list(range(300))
+        assert [item.shape.oid for item in projected] == list(range(300))
+        assert [item.shape.oid for item in tail_window] == list(range(295, 300))
+        assert [item.shape.oid for item in bbox_window] == list(range(295, 300))
+
+        assert sequential[10].record is None
+        assert isinstance(sequential[299].record, shapefile.MissingDbfRecord)
+        assert sequential[299].record.oid == 299
+        assert sequential[299].shape.oid == 299
+        assert isinstance(reader.record(299), shapefile.MissingDbfRecord)
+        assert isinstance(reader.shapeRecord(299).record, shapefile.MissingDbfRecord)
+        dbf_sequential = list(reader.iterRecords(deleted_as_None=True))
+        dbf_window = list(reader.iterRecords(start=295, deleted_as_None=True))
+        dbf_projected = list(reader.iterRecords(fields=["ID"], deleted_as_None=True))
+        assert len(dbf_sequential) == len(dbf_projected) == 300
+        sequential_oids = [
+            record.oid
+            for record in dbf_sequential
+            if record is not None and not isinstance(record, shapefile.MissingDbfRecord)
+        ]
+        assert sequential_oids == [oid for oid in range(299) if oid != 10]
+        assert dbf_sequential[10] is None
+        assert dbf_projected[10] is None
+        assert [record.oid for record in dbf_window[:4]] == list(range(295, 299))
+        assert all(
+            isinstance(record, shapefile.MissingDbfRecord)
+            for record in (
+                dbf_sequential[299],
+                dbf_window[299 - 295],
+                dbf_projected[299],
+            )
+        )
+
+        included_deleted = list(reader.iterShapeRecords(include_deleted_recs=True))
+        assert included_deleted[10].record.oid == 10
+        assert included_deleted[10].record.deletion_flag == b"*"
+        assert isinstance(included_deleted[299].record, shapefile.MissingDbfRecord)
+
+        for group in (projected, tail_window, bbox_window):
+            for shape_record in group:
+                if shape_record.shape.oid == 299:
+                    assert isinstance(shape_record.record, shapefile.MissingDbfRecord)
+                elif shape_record.shape.oid != 10:
+                    assert shape_record.record.oid == shape_record.shape.oid
+
+
+def test_missing_dbf_record_streaming_first_40_low_memory():
+    with pytest.warns(shapefile.CorruptDbfRecord):
+        reader = _reader_with_deleted_and_missing_dbf_records()
+
+    with reader:
+        tracemalloc.start(1)
+        snapshot_before = tracemalloc.take_snapshot()
+        first_40 = []
+        for index, shape_record in enumerate(reader.iterShapeRecords(fields=["ID"])):
+            first_40.append(shape_record)
+            if index == 39:
+                break
+        snapshot_after = tracemalloc.take_snapshot()
+        tracemalloc.stop()
+
+    assert len(first_40) == 40
+    allocated = sum(
+        statistic.size_diff
+        for statistic in snapshot_after.compare_to(snapshot_before, "lineno")
+    )
+    assert allocated < 256 * 1024
+
+
+def test_missing_dbf_random_read_does_not_scan_table():
+    with pytest.warns(shapefile.CorruptDbfRecord):
+        reader = _reader_with_deleted_and_missing_dbf_records()
+
+    class CountingFile:
+        def __init__(self, fileobj):
+            self.fileobj = fileobj
+            self.read_count = 0
+            self.seek_count = 0
+
+        def read(self, size=-1):
+            self.read_count += 1
+            return self.fileobj.read(size)
+
+        def seek(self, offset, whence=0):
+            self.seek_count += 1
+            return self.fileobj.seek(offset, whence)
+
+        def tell(self):
+            return self.fileobj.tell()
+
+    with reader:
+        original_dbf = reader.dbf_reader.file
+        counting_dbf = CountingFile(original_dbf)
+        reader.dbf_reader.file = counting_dbf
+
+        shape_record = reader.shapeRecord(298, fields=["ID"])
+
+        assert shape_record.record.oid == 298
+        assert shape_record.record == [298]
+        assert counting_dbf.read_count == 1
+        assert counting_dbf.seek_count == 1
+
+        missing_shape_record = reader.shapeRecord(299, fields=["ID"])
+        assert isinstance(missing_shape_record.record, shapefile.MissingDbfRecord)
+        assert counting_dbf.read_count == 1
+        assert counting_dbf.seek_count == 1
+
+
+def test_missing_dbf_record_strict_reader_raises():
+    streams = {
+        "shp": io.BytesIO(),
+        "shx": io.BytesIO(),
+        "dbf": io.BytesIO(),
+    }
+    with shapefile.Writer(shapeType=shapefile.POINT, strict=True, **streams) as writer:
+        writer.field("ID", "N", size=10, decimal=0)
+        writer.record(1)
+        writer.point(1, 1)
+
+    dbf = streams["dbf"].getvalue()
+    record_length = int.from_bytes(dbf[10:12], "little")
+    streams["dbf"] = io.BytesIO(dbf[: -record_length - 1])
+
+    with pytest.raises(shapefile.MissingDbfRecordError):
+        shapefile.Reader(strict=True, **streams)
 
 
 def test_shaperecords_shaperecord():
