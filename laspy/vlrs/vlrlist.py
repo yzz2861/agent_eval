@@ -1,8 +1,10 @@
+import io
 import logging
 from typing import BinaryIO, List
 
 import numpy as np
 
+from ..errors import LaspyException
 from ..utils import read_string, write_as_c_string
 from .known import IKnownVLR, vlr_factory
 from .vlr import VLR
@@ -12,6 +14,24 @@ logger = logging.getLogger(__name__)
 RESERVED_LEN = 2
 USER_ID_LEN = 16
 DESCRIPTION_LEN = 32
+
+
+def _read_exact(stream: BinaryIO, size: int, *, what: str) -> bytes:
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+
+    data = b"".join(chunks)
+    if len(data) != size:
+        raise LaspyException(
+            f"Truncated VLR {what}: expected {size} bytes, read {len(data)}"
+        )
+    return data
 
 
 class VLRList(list):
@@ -153,22 +173,59 @@ class VLRList(list):
 
         """
         vlrlist = cls()
-        for _ in range(num_to_read):
-            data_stream.read(RESERVED_LEN)
-            user_id = data_stream.read(USER_ID_LEN).split(b"\0")[0].decode()
+        length_field_size = 8 if extended else 2
+        for record_index in range(num_to_read):
+            _read_exact(
+                data_stream,
+                RESERVED_LEN,
+                what=f"reserved field for record {record_index}",
+            )
+            user_id_raw = _read_exact(
+                data_stream,
+                USER_ID_LEN,
+                what=f"user id for record {record_index}",
+            )
+            user_id = user_id_raw.split(b"\x00", 1)[0].decode()
             record_id = int.from_bytes(
-                data_stream.read(2), byteorder="little", signed=False
+                _read_exact(
+                    data_stream,
+                    2,
+                    what=f"record id for record {record_index}",
+                ),
+                byteorder="little",
+                signed=False,
             )
             if extended:
                 record_data_len = int.from_bytes(
-                    data_stream.read(8), byteorder="little", signed=False
+                    _read_exact(
+                        data_stream,
+                        length_field_size,
+                        what=f"record data length for record {record_index}",
+                    ),
+                    byteorder="little",
+                    signed=False,
                 )
             else:
                 record_data_len = int.from_bytes(
-                    data_stream.read(2), byteorder="little", signed=False
+                    _read_exact(
+                        data_stream,
+                        length_field_size,
+                        what=f"record data length for record {record_index}",
+                    ),
+                    byteorder="little",
+                    signed=False,
                 )
-            description = read_string(data_stream, DESCRIPTION_LEN)
-            record_data_bytes = data_stream.read(record_data_len)
+            description_raw = _read_exact(
+                data_stream,
+                DESCRIPTION_LEN,
+                what=f"description for record {record_index}",
+            )
+            description = read_string(io.BytesIO(description_raw), DESCRIPTION_LEN)
+            record_data_bytes = _read_exact(
+                data_stream,
+                record_data_len,
+                what=f"record data for {user_id!r}#{record_id}",
+            )
 
             vlr = VLR(user_id, record_id, description, record_data_bytes)
 

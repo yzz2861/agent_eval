@@ -14,6 +14,12 @@ from .compression import DecompressionSelection
 from .header import LasHeader
 from .lasdata import LasData
 from .point import record
+from .vlrs.diagnostics import (
+    ByteRange,
+    EvlrScanReport,
+    point_range_for_header,
+    scan_evlr_frames,
+)
 from .vlrs.vlrlist import VLRList
 from .waveform import WaveformRecord
 from .waveform.descriptor import (
@@ -83,6 +89,20 @@ class LasReader:
     @evlrs.setter
     def evlrs(self, evlrs: VLRList) -> None:
         self.header.evlrs = evlrs
+
+    @property
+    def evlr_report(self) -> Optional[EvlrScanReport]:
+        """Completeness and declared/actual range report for loaded EVLRs."""
+        return self.header.evlr_report
+
+    @property
+    def point_range(self) -> Optional[ByteRange]:
+        """Logical byte range occupied by this reader's uncompressed points."""
+        return point_range_for_header(self.header)
+
+    @property
+    def valid_point_range(self) -> Optional[ByteRange]:
+        return self.point_range
 
     @property
     def point_source(self) -> "IPointReader":
@@ -387,6 +407,35 @@ class LasReader:
 
     def read_evlrs(self):
         self.header.read_evlrs(self._source)
+
+    def diagnose_evlrs(self, *, read_payloads: bool = False) -> EvlrScanReport:
+        """Scan trailing EVLR headers and ranges without decoding payloads.
+
+        The underlying stream position is restored, so a point chunk iterator
+        can continue from the same logical point. Set read_payloads to True
+        for a full decode of complete records and any available bytes from a
+        truncated final record.
+        """
+        if not self._source.seekable():
+            raise errors.LaspyException(
+                "EVLR diagnostics require a seekable binary stream"
+            )
+
+        return scan_evlr_frames(
+            self._source,
+            start_offset=self.header.start_of_first_evlr,
+            count=self.header.number_of_evlrs,
+            extended=True,
+            read_payloads=read_payloads,
+            point_range=point_range_for_header(self.header),
+            restore_position=True,
+        )
+
+    inspect_evlrs = diagnose_evlrs
+    scan_evlrs = diagnose_evlrs
+    evlr_diagnostics = diagnose_evlrs
+    diagnose_evlr = diagnose_evlrs
+    read_evlr_diagnostics = diagnose_evlrs
 
     def close(self) -> None:
         """closes the file object used by the reader"""

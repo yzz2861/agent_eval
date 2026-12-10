@@ -22,6 +22,13 @@ from .point.format import ExtraBytesParams, PointFormat
 from .point.record import PackedPointRecord
 from .utils import read_string, write_string
 from .vlrs import VLR
+from .vlrs.diagnostics import (
+    EvlrScanReport,
+    MetadataStatus,
+    absent_evlr_report,
+    point_range_for_header,
+    scan_evlr_frames,
+)
 from .vlrs.geotiff import create_geotiff_projection_vlrs
 from .vlrs.known import (
     ExtraBytesStruct,
@@ -279,6 +286,8 @@ class LasHeader:
         #: as they contain same information as vlr.
         #: None when the file does not support EVLR
         self.evlrs: Optional[VLRList] = None
+        #: Range and completeness report for the EVLR section.
+        self.evlr_report: Optional[EvlrScanReport] = None
 
         # Info we keep because it's useful for us but not the user
         self.offset_to_point_data: int = 0
@@ -931,18 +940,51 @@ class LasHeader:
         """
         if self.version.minor >= 4:
             if self.number_of_evlrs > 0 and stream.seekable():
-                saved_pos = stream.tell()
-                stream.seek(self.start_of_first_evlr, io.SEEK_SET)
-                self.evlrs = VLRList.read_from(
-                    stream, self.number_of_evlrs, extended=True
+                report = scan_evlr_frames(
+                    stream,
+                    start_offset=self.start_of_first_evlr,
+                    count=self.number_of_evlrs,
+                    extended=True,
+                    read_payloads=True,
+                    point_range=point_range_for_header(self),
                 )
-                stream.seek(saved_pos)
+                self.evlr_report = report
+                self.evlrs = report.records
+
+                if report.status is MetadataStatus.TRUNCATED:
+                    bad_entry = report.truncated_entry
+                    logger.warning(
+                        "Truncated EVLR tail at offset %s: declared end %s, "
+                        "actual end %s, file size %s; %s. Complete preceding "
+                        "EVLRs remain available.",
+                        report.start_offset,
+                        report.declared_end,
+                        report.actual_end,
+                        report.file_size,
+                        bad_entry.detail if bad_entry is not None else report.message,
+                    )
             elif self.number_of_evlrs > 0 and not stream.seekable():
                 self.evlrs = None
+                self.evlr_report = None
             else:
                 self.evlrs = VLRList()
+                if stream.seekable():
+                    self.evlr_report = scan_evlr_frames(
+                        stream,
+                        start_offset=self.start_of_first_evlr,
+                        count=0,
+                        extended=True,
+                        point_range=point_range_for_header(self),
+                    )
+                else:
+                    self.evlr_report = absent_evlr_report(
+                        start_offset=self.start_of_first_evlr,
+                        file_size=None,
+                        point_range=point_range_for_header(self),
+                    )
         else:
             self.evlrs = None
+            self.evlr_report = None
 
     @staticmethod
     def _prefetch_header_data(source) -> bytes:

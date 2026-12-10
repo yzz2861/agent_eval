@@ -19,6 +19,20 @@ from .point.dims import supported_point_formats, supported_versions
 from .point.format import lost_dimensions
 from .point.record import PackedPointRecord, ScaleAwarePointRecord
 from .vlrs import VLR
+from .vlrs.diagnostics import (
+    ByteRange,
+    EntryStatus,
+    EvlrDiagnosticReport,
+    EvlrEntryReport,
+    EvlrRangeReport,
+    EvlrScanReport,
+    MetadataStatus,
+    diagnose_evlrs,
+    inspect_evlrs,
+    read_evlr_diagnostics,
+    scan_evlr_frames,
+    scan_evlrs,
+)
 from .waveform.mode import WaveformMode
 
 logging.getLogger(__name__).addHandler(logging.NullHandler())
