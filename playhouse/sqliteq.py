@@ -1,4 +1,5 @@
 import logging
+from collections import deque
 from queue import Queue
 from threading import Event
 from threading import Lock
@@ -24,19 +25,39 @@ class ResultTimeout(Exception):
 class WriterPaused(Exception):
     pass
 
+
+class WriteWatermark(object):
+    __slots__ = ('sequence', 'event')
+
+    def __init__(self, sequence, event):
+        self.sequence = sequence
+        self.event = event
+
+    def fail(self):
+        self.event.set()
+
+    def complete(self):
+        self.event.set()
+
+    def wait(self, timeout=None):
+        if not self.event.wait(timeout=timeout) and timeout is not None:
+            raise ResultTimeout('write watermark not reached, timed out.')
+
+
 class ShutdownException(Exception):
     pass
 
 
 class AsyncCursor(object):
-    __slots__ = ('sql', 'params', 'timeout',
+    __slots__ = ('sql', 'params', 'timeout', 'watermark',
                  '_event', '_cursor', '_exc', '_idx', '_rows', '_ready')
 
-    def __init__(self, event, sql, params, timeout):
+    def __init__(self, event, sql, params, timeout, watermark=None):
         self._event = event
         self.sql = sql
         self.params = params
         self.timeout = timeout
+        self.watermark = watermark
         self._cursor = self._exc = self._idx = self._rows = None
         self._ready = False
 
@@ -111,16 +132,22 @@ class AsyncCursor(object):
 
 SHUTDOWN = StopIteration
 QUERY = object()
+WATERMARK = object()
 PAUSE = object()
 UNPAUSE = object()
 
 
 class Writer(object):
-    __slots__ = ('database', 'queue')
+    __slots__ = ('database', 'queue', 'operations', 'operation_lock',
+                 'operation_states')
 
-    def __init__(self, database, queue):
+    def __init__(self, database, queue, operations, operation_lock,
+                 operation_states):
         self.database = database
         self.queue = queue
+        self.operations = operations
+        self.operation_lock = operation_lock
+        self.operation_states = operation_states
 
     def run(self):
         conn = self.database.connection()
@@ -148,17 +175,21 @@ class Writer(object):
             return True
         elif op is SHUTDOWN:
             raise ShutdownException()
+        elif op is WATERMARK:
+            self.reject(obj, WriterPaused())
         elif op is PAUSE:
             logger.error('writer received pause, but is already paused.')
             obj.set()
         else:
-            obj.set_result(None, WriterPaused())
+            self.reject(obj, WriterPaused())
             logger.warning('writer paused, not handling %s', obj)
 
     def loop(self, conn):
         op, obj = self.queue.get()
         if op is QUERY:
             self.execute(obj)
+        elif op is WATERMARK:
+            self.complete(obj)
         elif op is PAUSE:
             logger.info('writer paused - closing database connection.')
             self.database._close(conn)
@@ -176,14 +207,38 @@ class Writer(object):
 
     def execute(self, obj):
         logger.debug('received query %s', obj.sql)
+        cursor = None
         try:
             cursor = self.database._execute(obj.sql, obj.params)
         except Exception as execute_err:
-            cursor = None
-            exc = execute_err  # python3 is so fucking lame.
-        else:
-            exc = None
-        return obj.set_result(cursor, exc)
+            self.reject(obj, execute_err)
+        if cursor is not None:
+            self.complete(obj)
+            obj.set_result(cursor, None)
+
+    def complete(self, obj):
+        watermark = obj if isinstance(obj, WriteWatermark) else obj.watermark
+        with self.operation_lock:
+            try:
+                self.operations.remove(watermark)
+            except ValueError:
+                pass
+            self.operation_states[watermark.sequence] = True
+        watermark.complete()
+
+    def reject(self, obj, exception):
+        watermark = obj if isinstance(obj, WriteWatermark) else obj.watermark
+        with self.operation_lock:
+            try:
+                self.operations.remove(watermark)
+            except ValueError:
+                pass
+            self.operation_states[watermark.sequence] = exception
+            if not isinstance(exception, WriterPaused):
+                self.database._failed_writes[watermark.sequence] = exception
+        watermark.fail()
+        if isinstance(obj, AsyncCursor):
+            obj.set_result(None, exception)
 
 
 class SqliteQueueDatabase(SqliteDatabase):
@@ -199,6 +254,11 @@ class SqliteQueueDatabase(SqliteDatabase):
 
         # Lock around starting and stopping write thread operations.
         self._qlock = Lock()
+        self._write_lock = Lock()
+        self._next_write_sequence = 0
+        self._pending_writes = deque()
+        self._write_states = {}
+        self._failed_writes = {}
 
         # Ensure that journal_mode is WAL. This value is passed to the parent
         # class constructor below.
@@ -246,15 +306,76 @@ class SqliteQueueDatabase(SqliteDatabase):
     def queue_size(self):
         return self._write_queue.qsize()
 
-    def execute_sql(self, sql, params=None, timeout=None):
-        if sql.lower().startswith('select'):
+    def _is_select(self, sql):
+        return sql.lower().startswith('select')
+
+    def _register_write(self):
+        with self._write_lock:
+            self._next_write_sequence += 1
+            watermark = WriteWatermark(
+                self._next_write_sequence,
+                self._thread_helper.event())
+            self._pending_writes.append(watermark)
+        return watermark
+
+    def write_watermark(self):
+        watermark = self._register_write()
+        self._write_queue.put((WATERMARK, watermark))
+        return watermark
+
+    def watermark(self):
+        return self.write_watermark()
+
+    def wait_for_watermark(self, watermark, timeout=None):
+        if isinstance(watermark, AsyncCursor):
+            watermark = watermark.watermark
+        if watermark is None:
+            return
+        watermark.wait(timeout)
+        with self._write_lock:
+            failure_sequence = 0
+            for sequence in sorted(self._failed_writes, reverse=True):
+                if sequence <= watermark.sequence:
+                    failure_sequence = sequence
+                    break
+            state = self._write_states.get(watermark.sequence)
+            if state is True and not failure_sequence:
+                self._write_states.pop(watermark.sequence, None)
+            elif state is WriterPaused:
+                self._write_states.pop(watermark.sequence, None)
+        if failure_sequence:
+            raise self._failed_writes[failure_sequence]
+        if state is not True:
+            if state is None:
+                raise ResultTimeout(
+                    'write watermark result is not ready.')
+            raise state
+
+    def wait_until_watermark(self, watermark, timeout=None):
+        return self.wait_for_watermark(watermark, timeout)
+
+    def read_until_watermark(self, sql, params=None, watermark=None,
+                             timeout=None):
+        self.wait_for_watermark(watermark, timeout)
+        return self._execute(sql, params)
+
+    def execute_sql(self, sql, params=None, timeout=None,
+                    watermark=None, wait_timeout=None):
+        if self._is_select(sql):
+            if watermark is not None:
+                if wait_timeout is None:
+                    wait_timeout = timeout
+                return self.read_until_watermark(
+                    sql, params, watermark, wait_timeout)
             return self._execute(sql, params)
 
+        write_watermark = self._register_write()
         cursor = AsyncCursor(
             event=self._thread_helper.event(),
             sql=sql,
             params=params,
-            timeout=self._results_timeout if timeout is None else timeout)
+            timeout=self._results_timeout if timeout is None else timeout,
+            watermark=write_watermark)
         self._write_queue.put((QUERY, cursor))
         return cursor
 
@@ -262,9 +383,14 @@ class SqliteQueueDatabase(SqliteDatabase):
         with self._qlock:
             if not self._is_stopped:
                 return False
+            self._pending_writes.clear()
+            self._write_states.clear()
+            self._failed_writes.clear()
             def run():
-                writer = Writer(self, self._write_queue)
-                writer.run()
+                self._writer_worker = Writer(
+                    self, self._write_queue, self._pending_writes,
+                    self._write_lock, self._write_states)
+                self._writer_worker.run()
 
             self._writer = self._thread_helper.thread(run)
             self._writer.start()
@@ -286,10 +412,22 @@ class SqliteQueueDatabase(SqliteDatabase):
         # Empty queue of any remaining tasks.
         while not self._write_queue.empty():
             op, obj = self._write_queue.get()
-            if op is PAUSE or op is UNPAUSE:
+            if op is QUERY or op is WATERMARK:
+                watermark = obj if op is WATERMARK else obj.watermark
+                with self._write_lock:
+                    try:
+                        self._pending_writes.remove(watermark)
+                    except ValueError:
+                        pass
+                    self._write_states[
+                        watermark.sequence] = ShutdownException()
+                    self._failed_writes[
+                        watermark.sequence] = ShutdownException()
+                watermark.fail()
+                if op is QUERY:
+                    obj.set_result(None, ShutdownException())
+            elif op is PAUSE or op is UNPAUSE:
                 obj.set()
-            elif op is QUERY:
-                obj.set_result(None, ShutdownException())
 
         return True
 

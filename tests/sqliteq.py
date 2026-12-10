@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import threading
 import time
 from functools import partial
@@ -193,6 +194,83 @@ class BaseTestQueueDatabase(object):
         self.database.stop()
 
         self.assertEqual(sorted(D), ['charlie', 'huey', 'users', 'zaizee'])
+
+    def test_write_watermark_read(self):
+        self.database.start()
+        table = User._meta.table_name
+        gate = self.create_event()
+        original_execute = self.database._execute
+
+        def delayed_execute(sql, params=None):
+            if sql.startswith('INSERT'):
+                gate.wait(timeout=2)
+            return original_execute(sql, params)
+
+        self.database._execute = delayed_execute
+        cursors = [
+            self.database.execute_sql(
+                'INSERT INTO "%s" ("name") VALUES (?)' % table,
+                ('u-%03d' % i,))
+            for i in range(60)]
+        watermark = self.database.write_watermark()
+        self.assertRaises(ResultTimeout,
+                          self.database.wait_for_watermark,
+                          cursors[0],
+                          0.01)
+
+        time.sleep(0.05)
+        self.assertEqual(User.select().count(), 0)
+        gate.set()
+        cursor = self.database.execute_sql(
+            'SELECT COUNT(*) FROM "%s"' % table,
+            watermark=watermark)
+        self.assertEqual(cursor.fetchone()[0], 60)
+        self.assertEqual([cursor.fetchone() for cursor in cursors],
+                         [None] * 60)
+
+        external = sqlite3.connect(self.database.database)
+        try:
+            count = external.execute(
+                'SELECT COUNT(*) FROM "%s"' % table).fetchone()[0]
+            self.assertEqual(count, 60)
+        finally:
+            external.close()
+        self.database.stop()
+
+    def test_watermark_failure_is_visible(self):
+        self.database.start()
+        User.create(name='a')
+        failed = User.insert(name='a')
+
+        self.assertRaises(IntegrityError, failed.execute)
+        watermark = self.database.write_watermark()
+        self.assertRaises(IntegrityError,
+                          self.database.wait_for_watermark, watermark)
+        self.assertEqual(User.select().count(), 1)
+        self.database.stop()
+
+    def test_watermark_wait_while_paused(self):
+        database = self.database
+        database.start()
+        User.create(name='a')
+        watermark = database.write_watermark()
+        database.wait_for_watermark(watermark)
+        database.pause()
+        pending = database.write_watermark()
+
+        started = time.monotonic()
+        self.assertEqual(User.select().count(), 1)
+        self.assertLess(time.monotonic() - started, 0.05)
+        self.assertRaises(WriterPaused, database.wait_for_watermark,
+                          pending, 0.01)
+
+        database.unpause()
+        recovered = database.write_watermark()
+        started = time.monotonic()
+        database.wait_for_watermark(recovered, timeout=0.2)
+        self.assertLess(time.monotonic() - started, 0.2)
+        self.assertEqual(User.select().count(), 1)
+        database.stop()
 
     def test_next_method(self):
         self.database.start()

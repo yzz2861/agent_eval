@@ -872,6 +872,22 @@ Stop the writer thread on application shutdown (waits for pending writes):
 Read queries work as normal. Open and close the connection per-request as you
 would with any other database. Only writes are funneled through the queue.
 
+To wait until all writes submitted before a particular point have been
+processed, create a write watermark and either wait for it explicitly or pass
+it to a read query. Ordinary reads without a watermark continue to return the
+current state immediately.
+
+.. code-block:: python
+
+   watermark = db.write_watermark()
+   db.wait_for_watermark(watermark)
+
+   # Equivalently, wait and read in one call. If any write at or before the
+   # watermark failed, its original exception is raised here.
+   cursor = db.execute_sql(
+       'SELECT COUNT(*) FROM events',
+       watermark=watermark)
+
 Transactions are not supported. Because writes from different threads
 are interleaved, there is no way to guarantee that the statements in a
 transaction from one thread execute atomically without statements from
@@ -904,6 +920,24 @@ disconnected, and writes submitted through the queue raise ``WriterPaused``.
    .. method:: is_stopped()
 
       Return ``True`` if the writer thread is not running.
+
+   .. method:: write_watermark()
+
+      Enqueue a marker after all currently queued writes and return a
+      watermark object. The marker is reached only when every write submitted
+      before it has completed. A failed write causes waits for that watermark
+      and later watermarks to raise the original write exception.
+
+   .. method:: wait_for_watermark(watermark, timeout=None)
+
+      Block until the watermark is reached. Reads that do not supply a
+      watermark remain non-blocking. If the timeout expires, raise
+      ``ResultTimeout``.
+
+   .. method:: read_until_watermark(sql, params=None, watermark=None, timeout=None)
+
+      Wait for the watermark, then execute the read query on a separate
+      reader connection.
 
    .. method:: pause()
 
@@ -2828,4 +2862,3 @@ STRING
    SequenceMatcher's algorithm.
 
    .. note:: Only available if you compiled the ``_sqlite_udf`` extension.
-
