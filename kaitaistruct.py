@@ -848,10 +848,26 @@ class KaitaiStream:
             msg = f"writing {size} bytes, but {n} bytes were given"
             raise ValueError(msg)
 
+        # Check in advance that the whole fixed-size field fits into the
+        # stream, so that if it doesn't, the stream is left completely
+        # untouched (both its contents and position stay as they were).
+        self._ensure_bytes_left_to_write(size, self._io.tell())
+
         self.write_bytes(buf)
         if n < size:
             self.write_u1(term)
-            self.write_bytes(KaitaiStream.byte_from_int(pad_byte) * (size - n - 1))
+            self._write_bytes_fill(KaitaiStream.byte_from_int(pad_byte), size - n - 1)
+
+    def _write_bytes_fill(self, byte, count):
+        # Write `count` copies of `byte` in chunks of at most 64 KiB, so
+        # that neither the intermediate buffer nor a single write to the
+        # underlying stream gets excessively large, no matter how big
+        # `count` is.
+        chunk = byte * min(count, 64 * 1024)
+        while count > 0:
+            n = min(count, len(chunk))
+            self._write_bytes_not_aligned(chunk[:n])
+            count -= n
 
     # endregion
 
